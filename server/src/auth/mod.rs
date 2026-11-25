@@ -70,6 +70,11 @@ pub enum Principal {
         /// Set by `session::resolve_session`; the per-op `session_still_valid`
         /// check reads it to deny a revoked session on its next op.
         session_hash: Option<String>,
+        /// The session row's PUBLIC `session_id`, set only when the row
+        /// carries a stamped revoke capability (bearer-mode logins) — the
+        /// wire `AuthedUser.sessionId` binding target. Cookie-mode and
+        /// machine principals hold `None`.
+        session_id: Option<String>,
     },
 }
 
@@ -516,6 +521,51 @@ impl Principal {
     }
 }
 
+/// Schema-read authorization for a machine token on the admin introspection
+/// routes. `Ok` only when the token is live (un-revoked AND un-expired, the
+/// same per-op check as `authorize`), scoped to `db`, carries the additive
+/// `schema_read` grant, and is NOT host-capability restricted (a restricted
+/// credential is denied outright — the grant never widens a host restriction).
+/// GET-only enforcement lives in the router: only GET routes are registered on
+/// the schema-read router, so no method filtering happens here.
+pub async fn authorize_schema_read(
+    pool: &PgPool,
+    token_id: &str,
+    token_db: &str,
+    db: &str,
+) -> Result<(), RtDbError> {
+    if token_db != db {
+        return Err(RtDbError::forbidden("token is not valid for this database"));
+    }
+    // Live check, re-queried per request: a token revoked or expired after the
+    // mint is denied on its very next schema read.
+    let (live,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM rtdb_auth.machine_tokens \
+         WHERE id = $1 AND NOT revoked AND (expires_at IS NULL OR expires_at > $2))",
+    )
+    .bind(token_id)
+    .bind(now_ms())
+    .fetch_one(pool)
+    .await?;
+    if !live {
+        return Err(RtDbError::unauthorized("token revoked or expired"));
+    }
+    // The grant itself, plus the host-capability deny. A dedicated query keeps
+    // `Principal` (and every transport's resolution path) untouched.
+    let (granted,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM rtdb_auth.machine_tokens \
+         WHERE id = $1 AND schema_read AND capability IS NULL)",
+    )
+    .bind(token_id)
+    .fetch_one(pool)
+    .await?;
+    if granted {
+        Ok(())
+    } else {
+        Err(RtDbError::forbidden("token is not scoped for schema reads"))
+    }
+}
+
 /// ENH-005 Task 4: table allowlist gate for machine tokens. The executor
 /// boundary (reads in `query::execute_query`, every write step in
 /// `txn::execute_txn`, subscription registration in `subs::register`) calls this
@@ -611,6 +661,7 @@ pub fn authed_user(p: &Principal) -> AuthedUser {
             github_login: None,
             github_id: None,
             user_id: None,
+            session_id: None,
         },
         Principal::User {
             user_id,
@@ -618,6 +669,7 @@ pub fn authed_user(p: &Principal) -> AuthedUser {
             name,
             github_id,
             github_login,
+            session_id,
             ..
         } => AuthedUser {
             kind: UserKind::User,
@@ -626,6 +678,7 @@ pub fn authed_user(p: &Principal) -> AuthedUser {
             github_login: github_login.clone(),
             github_id: *github_id,
             user_id: Some(user_id.clone()),
+            session_id: session_id.clone(),
         },
     }
 }
@@ -873,6 +926,7 @@ mod tests {
             github_id: None,
             github_login: None,
             session_hash: None,
+            session_id: None,
         };
         let user = authed_user(&principal);
         assert_eq!(user.kind, UserKind::User);
@@ -894,6 +948,7 @@ mod tests {
             github_id: Some(42),
             github_login: Some("alice".to_string()),
             session_hash: None,
+            session_id: None,
         };
         let user = authed_user(&principal);
         assert_eq!(user.github_id, Some(42));

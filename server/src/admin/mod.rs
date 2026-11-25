@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, RawPathParams, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -228,6 +228,69 @@ pub(super) async fn require_admin_mw(
     }
 }
 
+/// Gate for the four admin schema-introspection GET routes, which live on
+/// their own router (see `admin_routes`) instead of under `require_admin_mw`:
+/// an existing admin credential is admitted exactly as before (and the
+/// `AdminPrincipal` extension is stashed and the SEC-106 CSRF-heal cookie
+/// minted, matching `require_admin_mw`), and a machine token is admitted ONLY
+/// with a live, un-restricted, db-matching `schema_read` grant. Every other
+/// credential fails with the same error the admin gate would have produced, so
+/// non-admin behavior is unchanged.
+pub(super) async fn require_schema_read_mw(
+    State(state): State<Arc<AppState>>,
+    path_params: RawPathParams,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(e) = crate::http_api::check_protocol_version(req.headers()) {
+        return e.into_response();
+    }
+    let Some((_, db)) = path_params.iter().find(|(key, _)| *key == "db") else {
+        return RtDbError::not_found("unknown database").into_response();
+    };
+    let token = match bearer_value(req.headers()) {
+        Ok(token) => token.to_owned(),
+        Err(e) => return e.into_response(),
+    };
+    match authenticate_admin(&state, &token).await {
+        Ok(principal) => {
+            // Same CSRF-heal side effect as `require_admin_mw`: an
+            // authenticated cookie-mode request without the nonce cookie gets
+            // one minted on the response.
+            let heal = csrf_heal_cookie(
+                req.headers(),
+                state.config.cookie_secure,
+                state.config.trusted_proxy,
+            );
+            let mut req = req;
+            req.extensions_mut().insert(principal);
+            let mut response = next.run(req).await;
+            if let Some(cookie) = heal
+                && response.status().is_success()
+            {
+                response
+                    .headers_mut()
+                    .append(axum::http::header::SET_COOKIE, cookie);
+            }
+            response
+        }
+        Err(admin_err) => {
+            if let Ok(auth::Principal::Machine {
+                db: token_db,
+                token_id,
+                ..
+            }) = auth::resolve_bearer(&state.pool, &token).await
+            {
+                match auth::authorize_schema_read(&state.pool, &token_id, &token_db, db).await {
+                    Ok(()) => return next.run(req).await,
+                    Err(e) => return e.into_response(),
+                }
+            }
+            admin_err.into_response()
+        }
+    }
+}
+
 /// HTTP header name the dashboard echoes the admin-CSRF nonce back in
 /// (SEC-106). Paired with the readable `rtdb-admin-csrf` cookie: a same-origin
 /// script reads the cookie via `document.cookie` and sets this header on every
@@ -346,6 +409,23 @@ pub(super) struct OkResponse {
 /// the CSRF double-submit guard (SEC-106). `state` is threaded into the
 /// auth middleware via `from_fn_with_state` so it can resolve `State<Arc<AppState>>`.
 pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    // The four schema-introspection GET routes live on their OWN router, gated
+    // by `require_schema_read_mw` (admin credentials unchanged; additionally a
+    // machine token with a live `schema_read` grant may read). `route_layer`
+    // wraps only this router's routes, so the merged router's
+    // `require_admin_mw` never sees them — a `schema_read`-only token would
+    // otherwise be double-gated and rejected before its grant is consulted.
+    // Only GET handlers are registered here: any other method falls to axum's
+    // 405 fallback without reaching the gate.
+    let schema_read_routes = Router::new()
+        .route("/admin/dbs/{db}/schema", get(get_schema))
+        .route("/admin/db/{db}/schema/json-schema", get(get_json_schema))
+        .route("/admin/db/{db}/schema/history", get(schema_history_list))
+        .route(
+            "/admin/db/{db}/schema/history/{version}",
+            get(schema_history_get),
+        )
+        .route_layer(from_fn_with_state(state.clone(), require_schema_read_mw));
     Router::new()
         .route("/admin/login", post(admin_login))
         .route("/admin/logout", post(admin_logout))
@@ -369,14 +449,7 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/admins",
             get(list_admins).post(add_admin).delete(remove_admin),
         )
-        .route("/admin/dbs/{db}/schema", get(get_schema))
-        .route("/admin/db/{db}/schema/json-schema", get(get_json_schema))
         .route("/admin/db/{db}/schema/preview", post(preview_schema))
-        .route("/admin/db/{db}/schema/history", get(schema_history_list))
-        .route(
-            "/admin/db/{db}/schema/history/{version}",
-            get(schema_history_get),
-        )
         .route("/admin/dbs/{db}/stats", get(db_stats))
         .route("/admin/db/{db}/query", post(admin_query))
         .route("/admin/db/{db}/mutate", post(admin_mutate))
@@ -495,6 +568,7 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         // stream are exempt (see `require_admin_mw`). Runs inside the CSRF
         // guard so a cookie-authenticated CSRF attack is caught first.
         .layer(from_fn_with_state(state.clone(), require_admin_mw))
+        .merge(schema_read_routes)
         .layer(from_fn_with_state(
             state.clone(),
             crate::http_api::stamp_admission_epoch,

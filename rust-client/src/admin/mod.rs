@@ -183,7 +183,7 @@ impl RtDbAdminClient {
             .await
     }
 
-    /// `POST /admin/mint-token` `{db, name, expiresAt?, readOnly?, tables?}` →
+    /// `POST /admin/mint-token` `{db, name, expiresAt?, readOnly?, schemaRead?, tables?}` →
     /// `{tokenId, token}`. Fields left `None` on
     /// [`MintTokenOptions`](crate::wire::admin::MintTokenOptions) are omitted
     /// from the body so the server applies its defaults (no expiry, read-write,
@@ -202,6 +202,7 @@ impl RtDbAdminClient {
                     name,
                     expires_at: opts.expires_at,
                     read_only: opts.read_only,
+                    schema_read: opts.schema_read,
                     tables: opts.tables.as_deref(),
                     host_capability: opts.host_capability.as_ref(),
                 },

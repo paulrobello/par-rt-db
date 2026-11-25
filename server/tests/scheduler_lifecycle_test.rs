@@ -93,3 +93,79 @@ async fn cold_guard_ensure_memoizes_per_process() -> anyhow::Result<()> {
     assert!(present, "uncached boot-path ensure must self-heal");
     Ok(())
 }
+
+#[tokio::test]
+async fn side_table_request_guards_skip_warm_ddl_and_preserve_self_healing() -> anyhow::Result<()> {
+    use rtdb_server::ddl::{SideTableGuard, ensure_side_table, pg_schema};
+    let state = crate::common::test_state().await;
+    let db = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    db::create_database(&state.pool, &db).await?;
+    let schema = pg_schema(&db);
+    for (guard, table) in [
+        (SideTableGuard::Workflows, "workflows"),
+        (SideTableGuard::Storage, "storage"),
+        (SideTableGuard::ChangeLog, "changes"),
+        (SideTableGuard::SchemaHistory, "schema_history"),
+    ] {
+        ensure_side_table(guard, &state.pool, &db).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE \"{schema}\".{table}"
+        )))
+        .execute(&state.pool)
+        .await?;
+        ensure_side_table(guard, &state.pool, &db).await?;
+        let absent: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NULL")
+            .bind(format!("\"{schema}\".{table}"))
+            .fetch_one(&state.pool)
+            .await?;
+        assert!(absent, "warm {guard:?} guard must not run DDL");
+        match guard {
+            SideTableGuard::Workflows => {
+                rtdb_server::workflows::ensure_table(&state.pool, &db).await?
+            }
+            SideTableGuard::Storage => rtdb_server::storage::ensure_table(&state.pool, &db).await?,
+            SideTableGuard::ChangeLog => {
+                rtdb_server::change_log::ensure_table(&state.pool, &db).await?
+            }
+            SideTableGuard::SchemaHistory => {
+                rtdb_server::schema_history::ensure_table(&state.pool, &db).await?
+            }
+        }
+        let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(format!("\"{schema}\".{table}"))
+            .fetch_one(&state.pool)
+            .await?;
+        assert!(present, "raw {guard:?} ensure must self-heal");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn side_table_request_guards_retry_failed_cold_ddl() -> anyhow::Result<()> {
+    use rtdb_server::ddl::{SideTableGuard, ensure_side_table};
+    let state = crate::common::test_state().await;
+    let db = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    for guard in [
+        SideTableGuard::Workflows,
+        SideTableGuard::Storage,
+        SideTableGuard::ChangeLog,
+        SideTableGuard::SchemaHistory,
+    ] {
+        assert!(ensure_side_table(guard, &state.pool, &db).await.is_err());
+    }
+    db::create_database(&state.pool, &db).await?;
+    for guard in [
+        SideTableGuard::Workflows,
+        SideTableGuard::Storage,
+        SideTableGuard::ChangeLog,
+        SideTableGuard::SchemaHistory,
+    ] {
+        let (a, b) = tokio::join!(
+            ensure_side_table(guard, &state.pool, &db),
+            ensure_side_table(guard, &state.pool, &db)
+        );
+        a?;
+        b?;
+    }
+    Ok(())
+}

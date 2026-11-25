@@ -1,4 +1,4 @@
-//! Per-database machine tokens on `rtdb_auth.tokens`: mint (with optional
+//! Per-database machine tokens on `rtdb_auth.machine_tokens`: mint (with optional
 //! scope/expiry and host capability), verify via sha256 hash, list, and revoke
 //! — the `Principal::Machine` source that bypasses per-row rules but never the
 //! db-level gate.
@@ -27,6 +27,25 @@ pub async fn mint_token_with_capability(
     tables: Option<&[String]>,
     capability: Option<&HostCapability>,
 ) -> Result<(String /* id */, String /* plaintext */), RtDbError> {
+    mint_token_with_schema_read(
+        pool, db, name, expires_at, read_only, tables, capability, false,
+    )
+    .await
+}
+
+/// Mints a token with an additive, database-scoped schema introspection grant.
+/// This does not grant admin access or relax a host capability restriction.
+#[allow(clippy::too_many_arguments)]
+pub async fn mint_token_with_schema_read(
+    pool: &PgPool,
+    db: &str,
+    name: &str,
+    expires_at: Option<i64>,
+    read_only: bool,
+    tables: Option<&[String]>,
+    capability: Option<&HostCapability>,
+    schema_read: bool,
+) -> Result<(String, String), RtDbError> {
     let id = new_id();
     let token = random_token();
     let hash = sha256_hex(&token);
@@ -40,8 +59,8 @@ pub async fn mint_token_with_capability(
 
     sqlx::query(
         "INSERT INTO rtdb_auth.machine_tokens \
-         (id, db_name, name, token_hash, revoked, created_at, expires_at, read_only, tables, capability) \
-         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9)",
+         (id, db_name, name, token_hash, revoked, created_at, expires_at, read_only, tables, capability, schema_read) \
+         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(db)
@@ -52,6 +71,7 @@ pub async fn mint_token_with_capability(
     .bind(read_only)
     .bind(tables)
     .bind(capability_json)
+    .bind(schema_read)
     .execute(pool)
     .await?;
 

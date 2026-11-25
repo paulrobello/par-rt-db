@@ -17,6 +17,7 @@ data class MintTokenOptions(
     val readOnly: Boolean? = null,
     val tables: List<String>? = null,
     val hostCapability: HostCapability? = null,
+    val schemaRead: Boolean = false,
 ) {
     internal fun fields(): List<Pair<String, JsonElement?>> =
         listOf(
@@ -24,6 +25,7 @@ data class MintTokenOptions(
             "readOnly" to readOnly?.let { jsonBool(it) },
             "tables" to tables?.takeIf { it.isNotEmpty() }?.let { jsonStrArr(it) },
             "hostCapability" to hostCapability?.toJson(),
+            "schemaRead" to schemaRead.takeIf { it }?.let { jsonBool(it) },
         )
 }
 

@@ -1371,6 +1371,25 @@ async fn live_session_count_for_email(state: &Arc<AppState>, email: &str) -> i64
 
 /// Bearer login end to end: returns `(session_token, session_id, revoke_secret)`
 /// — the full client-side triple after the one-shot poll.
+/// Bare (cookie-jar-less) capability VERIFY — read-only, same body shape as
+/// `revoke_session`. `None` secret simulates the missing-secret case.
+async fn verify_session(
+    addr: SocketAddr,
+    session_id: &str,
+    revoke_secret: Option<&str>,
+) -> reqwest::Response {
+    let body = match revoke_secret {
+        Some(secret) => json!({"sessionId": session_id, "revokeSecret": secret}),
+        None => json!({"sessionId": session_id}),
+    };
+    reqwest::Client::new()
+        .post(format!("http://{addr}/auth/session/verify"))
+        .json(&body)
+        .send()
+        .await
+        .expect("send verify")
+}
+
 async fn bearer_login(client: &reqwest::Client, addr: SocketAddr) -> (String, String, String) {
     let (state_token, secret) = begin_bearer(client, addr).await;
     let cb = callback(client, addr, &state_token).await;
@@ -1816,6 +1835,191 @@ async fn logout_still_deletes_noncapability_sessions() -> anyhow::Result<()> {
     assert_eq!(
         rows, 0,
         "non-capability logout must hard-delete, no tombstone"
+    );
+    Ok(())
+}
+
+// --- /auth/session/verify: read-only capability binding (card 01a2100f4) ----
+
+/// `bound` is the server-verifiable binding for a LIVE session, and verifying
+/// consumes nothing: repeat verifies answer identically, the subsequent revoke
+/// still confirms from the untouched capability, and only then does the pair
+/// turn `unknown` (tombstone).
+#[tokio::test]
+async fn session_verify_bound_idempotent_then_unknown_after_revoke() -> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    let email = unique_email("sesver");
+    mount_github_mocks(&mock, unique_github_id(), "paul", &email, Duration::ZERO, 1).await;
+    let (state, addr) = bearer_state(&mock).await;
+
+    let client = no_redirect_client();
+    let (_token, session_id, secret) = bearer_login(&client, addr).await;
+    assert_eq!(live_session_count_for_email(&state, &email).await, 1);
+
+    for _ in 0..3 {
+        let resp = verify_session(addr, &session_id, Some(&secret)).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.json::<Value>().await?, json!({"status": "bound"}));
+    }
+
+    // Nothing consumed: the destructive route still confirms from the row.
+    let resp = revoke_session(addr, &session_id, Some(&secret)).await;
+    assert_eq!(resp.json::<Value>().await?, json!({"status": "revoked"}));
+
+    // Tombstone: liveness proof turns `unknown` after the confirmed revoke.
+    let resp = verify_session(addr, &session_id, Some(&secret)).await;
+    assert_eq!(resp.json::<Value>().await?, json!({"status": "unknown"}));
+    Ok(())
+}
+
+// Invalid capabilities answer `unknown` without consuming anything: wrong
+// secret, missing secret, never-minted identifier, cross-session pair, and a
+// cookie-mode session (no capability stamp at all).
+#[tokio::test]
+async fn session_verify_invalid_or_stale_capabilities_are_unknown() -> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    let email = unique_email("sesverbad");
+    mount_github_mocks(&mock, unique_github_id(), "paul", &email, Duration::ZERO, 3).await;
+    let (state, addr) = bearer_state(&mock).await;
+
+    let client = no_redirect_client();
+    let (_token, session_id, secret) = bearer_login(&client, addr).await;
+    let (_t2, _session_id_b, secret_b) = bearer_login(&client, addr).await;
+
+    for (label, sid, sec) in [
+        ("wrong secret", session_id.as_str(), Some("wrong")),
+        ("missing secret", session_id.as_str(), None),
+        ("unknown sessionId", "no-such-session", Some(&secret)),
+        (
+            "cross-session pair",
+            session_id.as_str(),
+            Some(secret_b.as_str()),
+        ),
+    ] {
+        let resp = verify_session(addr, sid, sec).await;
+        assert_eq!(
+            resp.json::<Value>().await?,
+            json!({"status": "unknown"}),
+            "{label}"
+        );
+    }
+    // Both bearer sessions untouched by the read-only probes.
+    assert_eq!(live_session_count_for_email(&state, &email).await, 2);
+
+    // A cookie-mode login mints NO capability; there is no sessionId to
+    // present, and an unknown identifier stays `unknown`.
+    let cookie_state = begin_login(&client, addr, Some("cookie")).await;
+    let cb = callback(&client, addr, &cookie_state).await;
+    assert_eq!(cb.status(), reqwest::StatusCode::OK);
+    let pv = poll_state(&client, addr, &cookie_state).await;
+    assert_eq!(pv["status"], json!("complete"));
+    assert_eq!(live_session_count_for_email(&state, &email).await, 3);
+    Ok(())
+}
+
+// --- /auth/me + /auth/validate sessionId binding (card 01a2100f4, option a) -
+
+/// A bearer-mode (capability-stamped) session surfaces its `sessionId` on
+/// both `/auth/me` and `/auth/validate` — the token-to-capability binding a
+/// backend compares against a handed pair at confirm time.
+#[tokio::test]
+async fn validate_and_me_expose_bearer_capability_session_id() -> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    let email = unique_email("sessid");
+    mount_github_mocks(&mock, unique_github_id(), "paul", &email, Duration::ZERO, 1).await;
+    let (state, addr) = bearer_state(&mock).await;
+
+    let client = no_redirect_client();
+    let (token, session_id, _secret) = bearer_login(&client, addr).await;
+
+    let me = reqwest::Client::new()
+        .get(format!("http://{addr}/auth/me"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await?;
+    assert_eq!(me.status(), reqwest::StatusCode::OK);
+    let body: Value = me.json().await?;
+    assert_eq!(
+        body["user"]["sessionId"],
+        json!(session_id),
+        "bearer-mode /auth/me must carry the capability session id"
+    );
+
+    let validate = reqwest::Client::new()
+        .get(format!("http://{addr}/auth/validate"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await?;
+    assert_eq!(validate.status(), reqwest::StatusCode::OK);
+    let body: Value = validate.json().await?;
+    assert_eq!(body["user"]["sessionId"], json!(session_id));
+    let _ = state;
+    Ok(())
+}
+
+/// The omission cases are load-bearing: a cookie-mode session (no capability
+/// stamp) and a machine token both validate fine but carry NO `sessionId` —
+/// exposing an identifier for rows that can never verify would hand out a
+/// binding target that cannot exist.
+#[tokio::test]
+async fn cookie_mode_and_machine_tokens_omit_session_id() -> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    let email = unique_email("sessidomit");
+    mount_github_mocks(&mock, unique_github_id(), "paul", &email, Duration::ZERO, 1).await;
+    let (state, addr) = bearer_state(&mock).await;
+
+    // Machine token: validates, no sessionId key.
+    let machine = rtdb_server::auth::tokens::mint_token(
+        &state.pool,
+        "nomachine",
+        "validate-omit",
+        None,
+        false,
+        None,
+    )
+    .await?
+    .1;
+    let validate = reqwest::Client::new()
+        .get(format!("http://{addr}/auth/validate"))
+        .header("Authorization", format!("Bearer {machine}"))
+        .send()
+        .await?;
+    assert_eq!(validate.status(), reqwest::StatusCode::OK);
+    let body: Value = validate.json().await?;
+    assert_eq!(body["user"]["kind"], json!("machine"));
+    assert!(
+        body["user"].get("sessionId").is_none(),
+        "machine tokens must omit sessionId entirely"
+    );
+
+    // Cookie-mode login: the callback sets the HttpOnly session cookie; its
+    // session row carries no capability stamp, so /auth/me omits sessionId.
+    let client = no_redirect_client();
+    let cookie_state = begin_login(&client, addr, Some("cookie")).await;
+    let cb = callback(&client, addr, &cookie_state).await;
+    assert_eq!(cb.status(), reqwest::StatusCode::OK);
+    let session_cookie = cb
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .find_map(|v| {
+            let s = v.to_str().ok()?;
+            s.strip_prefix("rtdb_session=")
+                .map(|rest| rest.split(';').next().unwrap_or("").to_string())
+        })
+        .expect("callback sets rtdb_session cookie");
+    assert!(!session_cookie.is_empty());
+    let me = reqwest::Client::new()
+        .get(format!("http://{addr}/auth/me"))
+        .header("Cookie", format!("rtdb_session={session_cookie}"))
+        .send()
+        .await?;
+    assert_eq!(me.status(), reqwest::StatusCode::OK);
+    let body: Value = me.json().await?;
+    assert_eq!(body["user"]["kind"], json!("user"));
+    assert!(
+        body["user"].get("sessionId").is_none(),
+        "cookie-mode sessions must omit sessionId entirely"
     );
     Ok(())
 }

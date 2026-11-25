@@ -207,6 +207,120 @@ pub(super) async fn session_revoke(
     }
 }
 
+/// Body of `POST /auth/session/verify` — the same capability pair as the
+/// revoke route, answered without consuming or extending it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionVerifyBody {
+    session_id: String,
+    revoke_secret: Option<String>,
+}
+
+/// Response of `POST /auth/session/verify`. `bound` proves the pair matches a
+/// LIVE session (row present, secret verified constant-time, not expired, not
+/// revoked) — the server-side evidence a holding backend needs before it may
+/// act on the capability. `unknown` = no live match: missing row, wrong or
+/// missing secret, expired row, or a tombstone (a confirmed revoke moves the
+/// pair to `unknown`; verify-before-revoke ordering keeps every outcome
+/// evidentiary). Same no-existence-leak shape as the revoke route.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum SessionVerifyResponse {
+    Bound,
+    Unknown,
+}
+
+/// Per-IP budget for `/auth/session/verify` — same limiter, key shape, and
+/// sizing rationale as `SESSION_REVOKE_PER_IP_RPM`; a separate route key so
+/// verify traffic cannot exhaust revoke's budget or vice versa.
+const SESSION_VERIFY_PER_IP_RPM: u32 = 30;
+/// Total-body bound: same 4 KiB rationale as the revoke gate.
+const SESSION_VERIFY_MAX_BODY_BYTES: usize = 4096;
+/// Per-field bound (`sessionId`, `revokeSecret`): 43-char random tokens.
+const SESSION_VERIFY_MAX_FIELD_CHARS: usize = 256;
+
+/// `POST /auth/session/verify` `{sessionId, revokeSecret}`: read-only proof
+/// that a held capability belongs to a specific LIVE session. Mirrors the
+/// revoke route's guards (per-IP budget, body gate, constant-time digest
+/// compare) minus the mutation: no `FOR UPDATE`, no transaction, nothing
+/// consumed or extended, no cookies. A backend can therefore bind a handed
+/// `{sessionId, revokeSecret}` pair to the session it validates before
+/// trusting it, instead of settling for client attestation. Revoked or
+/// expired rows answer `unknown` — the pair proves liveness, not history.
+pub(super) async fn session_verify(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
+    match state
+        .limits
+        .rate_limiter
+        .check(
+            crate::rate_limit::RateKey::Ip {
+                route: "session_verify",
+                ip: ip_key,
+            },
+            SESSION_VERIFY_PER_IP_RPM,
+        )
+        .await
+    {
+        crate::rate_limit::RateDecision::Allowed => {}
+        crate::rate_limit::RateDecision::Denied { .. } => {
+            return Json(SessionVerifyResponse::Unknown).into_response();
+        }
+    }
+
+    let bytes = match axum::body::to_bytes(req.into_body(), SESSION_VERIFY_MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Json(SessionVerifyResponse::Unknown).into_response(),
+    };
+    let body: SessionVerifyBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(_) => return Json(SessionVerifyResponse::Unknown).into_response(),
+    };
+    if body.session_id.len() > SESSION_VERIFY_MAX_FIELD_CHARS
+        || body
+            .revoke_secret
+            .as_deref()
+            .is_some_and(|s| s.len() > SESSION_VERIFY_MAX_FIELD_CHARS)
+    {
+        return Json(SessionVerifyResponse::Unknown).into_response();
+    }
+
+    type CapabilityRow = (Option<i64>, Option<String>, i64);
+    let row: Result<Option<CapabilityRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT revoked_at, revoke_secret_hash, expires_at \
+         FROM rtdb_auth.sessions \
+         WHERE session_id = $1",
+    )
+    .bind(&body.session_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let Some((revoked_at, stored_hash, expires_at)) = row.ok().flatten() else {
+        return Json(SessionVerifyResponse::Unknown).into_response();
+    };
+
+    let secret_ok = body
+        .revoke_secret
+        .as_deref()
+        .zip(stored_hash.as_deref())
+        .is_some_and(|(presented, stored)| {
+            bool::from(
+                crate::db::sha256_hex(presented)
+                    .as_bytes()
+                    .ct_eq(stored.as_bytes()),
+            )
+        });
+    let live = secret_ok && revoked_at.is_none() && expires_at > now_ms();
+    if live {
+        Json(SessionVerifyResponse::Bound).into_response()
+    } else {
+        Json(SessionVerifyResponse::Unknown).into_response()
+    }
+}
+
 #[derive(serde::Serialize)]
 struct OkResponse {
     ok: bool,
@@ -377,6 +491,8 @@ pub(super) async fn anonymous(
         github_id: None,
         github_login: None,
         session_hash: None,
+        // Anonymous sessions are never capability-stamped: no wire binding.
+        session_id: None,
     };
     let secure = state.config.cookie_secure
         || crate::auth::cookie::request_is_secure(&headers, state.config.trusted_proxy);

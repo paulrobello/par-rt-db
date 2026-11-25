@@ -74,6 +74,7 @@ mod scheduler_lifecycle_test;
 mod schema_collision_test;
 mod schema_evolution_test;
 mod schema_history_test;
+mod schema_scope_test;
 mod schema_validators_test;
 mod search_test;
 mod semantics_corpus_test;

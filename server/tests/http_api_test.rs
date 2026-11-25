@@ -406,6 +406,7 @@ async fn authorize_user_branch_matches_allowlist_case_insensitively() -> anyhow:
         github_id: None,
         github_login: None,
         session_hash: None,
+        session_id: None,
     };
     authorize(&state.pool, &allowed, &name)
         .await
@@ -420,6 +421,7 @@ async fn authorize_user_branch_matches_allowlist_case_insensitively() -> anyhow:
         github_id: None,
         github_login: None,
         session_hash: None,
+        session_id: None,
     };
     let err = authorize(&state.pool, &not_allowed, &name)
         .await
@@ -782,6 +784,7 @@ async fn authorize_user_branch_rejects_expired_session() -> anyhow::Result<()> {
         github_id: None,
         github_login: None,
         session_hash: None,
+        session_id: None,
     };
     let err = authorize(&state.pool, &expired, &name)
         .await

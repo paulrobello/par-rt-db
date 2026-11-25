@@ -96,6 +96,7 @@ fn user(id: &str) -> rtdb_server::auth::Principal {
         github_id: None,
         github_login: None,
         session_hash: None,
+        session_id: None,
     }
 }
 

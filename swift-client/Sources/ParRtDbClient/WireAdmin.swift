@@ -137,6 +137,8 @@ public struct MintTokenOptions: Equatable, Sendable {
     public var expiresAt: Int64?
     /// `readOnly` on the wire. nil = read-write (server default).
     public var readOnly: Bool?
+    /// Grants schema inspection access when true; nil leaves the server default unchanged.
+    public var schemaRead: Bool?
     /// `tables` allowlist on the wire. nil = all tables (server default).
     public var tables: [String]?
     /// Host machine authorization: attach a host capability to the minted
@@ -145,17 +147,18 @@ public struct MintTokenOptions: Equatable, Sendable {
 
     public init(
         expiresAt: Int64? = nil, readOnly: Bool? = nil, tables: [String]? = nil,
-        hostCapability: HostCapability? = nil
+        hostCapability: HostCapability? = nil, schemaRead: Bool? = nil
     ) {
         self.expiresAt = expiresAt
         self.readOnly = readOnly
+        self.schemaRead = schemaRead
         self.tables = tables
         self.hostCapability = hostCapability
     }
 }
 
 /// One row of the token list returned by `GET /admin/tokens?db=…`. The
-/// capability fields (`expiresAt`/`readOnly`/`tables`) default so an older
+/// capability fields (`expiresAt`/`readOnly`/`schemaRead`/`tables`) default so an older
 /// server that omits them still parses.
 public struct TokenInfo: Equatable, Codable, Sendable {
     /// Stable token id (for revoke).
@@ -170,6 +173,8 @@ public struct TokenInfo: Equatable, Codable, Sendable {
     public var expiresAt: Int64?
     /// Server always emits `readOnly`; defaults false for older servers.
     public var readOnly: Bool
+    /// Schema inspection capability; defaults false for older servers.
+    public var schemaRead: Bool
     /// nil = all tables (defaults nil for older servers).
     public var tables: [String]?
     /// Host machine authorization: the token's capability, when it carries
@@ -185,7 +190,8 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         expiresAt: Int64? = nil,
         readOnly: Bool = false,
         tables: [String]? = nil,
-        hostCapability: HostCapability? = nil
+        hostCapability: HostCapability? = nil,
+        schemaRead: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -193,12 +199,13 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         self.revoked = revoked
         self.expiresAt = expiresAt
         self.readOnly = readOnly
+        self.schemaRead = schemaRead
         self.tables = tables
         self.hostCapability = hostCapability
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, createdAt, revoked, expiresAt, readOnly, tables
+        case id, name, createdAt, revoked, expiresAt, readOnly, schemaRead, tables
         case hostCapability
     }
 
@@ -210,6 +217,7 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         revoked = try container.decode(Bool.self, forKey: .revoked)
         expiresAt = try container.decodeIfPresent(Int64.self, forKey: .expiresAt)
         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+        schemaRead = try container.decodeIfPresent(Bool.self, forKey: .schemaRead) ?? false
         tables = try container.decodeIfPresent([String].self, forKey: .tables)
         hostCapability = try container.decodeIfPresent(
             HostCapability.self, forKey: .hostCapability

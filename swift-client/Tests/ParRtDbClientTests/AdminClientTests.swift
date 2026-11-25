@@ -639,6 +639,46 @@ struct AdminClientTests {
         _ = try await makeAdminClient().mintToken("app", name: "ci")
     }
 
+    @Test(arguments: [true, false])
+    func mintTokenPostsExplicitSchemaRead(schemaRead: Bool) async throws {
+        StubProtocol.handler = { request in
+            try demand(request.httpMethod == "POST", "expected POST")
+            try demand(request.url?.path == "/admin/mint-token", "expected /admin/mint-token")
+            let body = try jsonObjectBody(request)
+            try demand(body["schemaRead"] as? Bool == schemaRead, "schemaRead mismatch: \(body)")
+            try demand(Set(body.keys) == ["db", "name", "schemaRead"], "unexpected mint fields")
+            return (200, Data(#"{"tokenId":"t1","token":"tok"}"#.utf8))
+        }
+        _ = try await makeAdminClient().mintToken(
+            "app", name: "ci", options: MintTokenOptions(schemaRead: schemaRead)
+        )
+    }
+
+    @Test func tokenInfoDefaultsAbsentSchemaReadToFalse() throws {
+        let token = try JSONDecoder().decode(
+            TokenInfo.self,
+            from: Data(#"{"id":"t1","name":"legacy","createdAt":5,"revoked":false}"#.utf8)
+        )
+        #expect(!token.schemaRead)
+        #expect(!TokenInfo(id: "t1", name: "legacy", createdAt: 5, revoked: false).schemaRead)
+    }
+
+    @Test(arguments: [true, false])
+    func tokenInfoSchemaReadRoundTrips(schemaRead: Bool) throws {
+        let json = """
+        {"id":"t1","name":"ci","createdAt":5,"revoked":false,"schemaRead":\(schemaRead)}
+        """
+        let token = try JSONDecoder().decode(TokenInfo.self, from: Data(json.utf8))
+        #expect(token.schemaRead == schemaRead)
+        #expect(token == TokenInfo(
+            id: "t1", name: "ci", createdAt: 5, revoked: false, schemaRead: schemaRead
+        ))
+        let encoded = try JSONEncoder().encode(token)
+        let body = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(body["schemaRead"] as? Bool == schemaRead)
+        #expect(try JSONDecoder().decode(TokenInfo.self, from: encoded) == token)
+    }
+
     @Test func revokeTokenPostsTokenId() async throws {
         StubProtocol.handler = { request in
             try demand(request.url?.path == "/admin/revoke-token", "expected /admin/revoke-token")

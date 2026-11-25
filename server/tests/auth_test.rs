@@ -217,6 +217,46 @@ async fn table_scoped_token_restricted() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn read_only_table_scoped_token_can_read_database_schema() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let (_, token) = auth::tokens::mint_token(
+        &state.pool,
+        &name,
+        "schema-reader",
+        None,
+        true,
+        Some(&["projects".to_string()]),
+    )
+    .await?;
+
+    let response = reqwest::Client::new()
+        .get(format!("http://{addr}/api/db/{name}/schema"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let schema: serde_json::Value = response.json().await?;
+    let expected = state.schemas.get(&state.pool, &name).await?;
+    assert_eq!(schema, serde_json::to_value(expected.as_ref())?);
+    assert!(
+        schema["tables"].get("workItems").is_some(),
+        "table-scoped tokens can introspect tables they cannot query"
+    );
+
+    let denied = api_post(
+        addr,
+        "/api/query",
+        &token,
+        json!({"db": name, "query": {"table": "workItems"}}),
+    )
+    .await;
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    Ok(())
+}
+
 /// ENH-005 Task 4 regression: a full-access machine token (`tables = None`)
 /// and a `tables = Some([])` (empty ⇒ no restriction, per the mint-time
 /// contract) must behave exactly as before — unrestricted on every table. This

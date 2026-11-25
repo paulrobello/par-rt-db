@@ -724,3 +724,79 @@ func TestAdminChangesOmittedOptionalParamsAndCursorExpired(t *testing.T) {
 		t.Fatalf("want CURSOR_EXPIRED, got %v", err)
 	}
 }
+
+func TestMintTokenOptionsSchemaReadMarshal(t *testing.T) {
+	for _, schemaRead := range []bool{false, true} {
+		name := "omitted_when_false"
+		if schemaRead {
+			name = "included_when_true"
+		}
+		t.Run(name, func(t *testing.T) {
+			body, err := json.Marshal(MintTokenOptions{SchemaRead: schemaRead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(body, &fields); err != nil {
+				t.Fatal(err)
+			}
+			value, present := fields["schemaRead"]
+			if present != schemaRead {
+				t.Fatalf("schemaRead presence = %v, want %v; body = %s", present, schemaRead, body)
+			}
+			if present && string(value) != "true" {
+				t.Fatalf("schemaRead = %s, want true", value)
+			}
+		})
+	}
+}
+
+func TestMintTokenWithOptionsSchemaReadBody(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		schemaRead bool
+		body       string
+	}{
+		{"omitted_when_false", false, `{"db":"app","name":"ci"}`},
+		{"included_when_true", true, `{"db":"app","name":"ci","schemaRead":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &capture{t: t, method: "POST", path: "/admin/mint-token", body: &tc.body,
+				bearer: wantStr(testAdminKey), status: 200, respBody: `{"tokenId":"t1","token":"k"}`}
+			client := stub(t, c.handler)
+			tok, err := client.MintTokenWithOptions(context.Background(), "app", "ci", MintTokenOptions{
+				SchemaRead: tc.schemaRead,
+			})
+			if err != nil {
+				t.Fatalf("MintTokenWithOptions: %v", err)
+			}
+			if tok.TokenID != "t1" || tok.Token != "k" {
+				t.Fatalf("unexpected token: %+v", tok)
+			}
+		})
+	}
+}
+
+func TestTokenInfoSchemaReadAbsentOptional(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		field      string
+		schemaRead bool
+	}{
+		{"missing_defaults_false", "", false},
+		{"explicit_false", `,"schemaRead":false`, false},
+		{"explicit_true", `,"schemaRead":true`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"t1","name":"ci","createdAt":1,"revoked":false,` +
+				`"expiresAt":null,"readOnly":false,"tables":null` + tc.field + `}`
+			var row TokenInfo
+			if err := json.Unmarshal([]byte(body), &row); err != nil {
+				t.Fatalf("token row: %v", err)
+			}
+			if row.SchemaRead != tc.schemaRead {
+				t.Fatalf("SchemaRead = %v, want %v", row.SchemaRead, tc.schemaRead)
+			}
+		})
+	}
+}

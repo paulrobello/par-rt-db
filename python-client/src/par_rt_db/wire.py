@@ -62,8 +62,8 @@ class AuthedUser(_Camel):
     """Authenticated principal.
 
     ``email``/``name`` serialize as JSON ``null`` when absent; ``githubLogin``/
-    ``githubId``/``userId`` are omitted entirely on the wire when ``None`` (mirrors the
-    server's ``#[serde(skip_serializing_if = "Option::is_none")]``).
+    ``githubId``/``userId``/``sessionId`` are omitted entirely on the wire when
+    ``None`` (mirrors the server's ``#[serde(skip_serializing_if = "Option::is_none")]``).
 
     ``kind`` is narrowed to ``Literal["user", "machine"]`` (ARC-004/QA-008) so a
     typo is rejected at parse time, mirroring the server's ``UserKind`` enum.
@@ -75,11 +75,12 @@ class AuthedUser(_Camel):
     github_login: str | None = None
     github_id: int | None = None
     user_id: str | None = None
+    session_id: str | None = None
 
     @model_serializer(mode="wrap")
     def _drop_none_github(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
-        for alias in ("githubLogin", "githubId", "userId"):
+        for alias in ("githubLogin", "githubId", "userId", "sessionId"):
             if out.get(alias) is None:
                 out.pop(alias, None)
         return out

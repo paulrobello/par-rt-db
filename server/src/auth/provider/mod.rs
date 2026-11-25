@@ -517,6 +517,9 @@ pub(super) async fn stamp_session_capability(state: &Arc<AppState>, token: &str,
     }
 }
 
+// Same shape-for-shape rationale as StateResponse: the Complete variant
+// carries AuthedUser against unit variants and never outlives the poll reply.
+#[allow(clippy::large_enum_variant)]
 enum PollResult {
     Pending,
     /// `cookie_mode` (SEC-207): the login began with `mode=cookie`, so the
@@ -695,6 +698,7 @@ pub fn auth_routes() -> Router<Arc<AppState>> {
         .route("/auth/state", get(revoke::auth_state))
         .route("/auth/state/revoke", post(revoke::state_revoke))
         .route("/auth/session/revoke", post(session::session_revoke))
+        .route("/auth/session/verify", post(session::session_verify))
         .route("/auth/logout", post(session::logout))
         .route("/auth/me", get(session::me))
         .route("/auth/validate", get(session::validate))

@@ -28,11 +28,17 @@ use crate::error::RtDbError;
 /// rather than ~1M.
 pub const STORAGE_CHUNK_BYTES: usize = 1024 * 1024;
 
+/// Request-path cold guard: single-flight once per database and pool after success.
+/// Startup paths keep using the uncached ensure for table self-healing.
+pub async fn ensure_table_cached(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
+    crate::ddl::ensure_side_table(crate::ddl::SideTableGuard::Storage, pool, db).await
+}
+
 /// `CREATE TABLE IF NOT EXISTS` for the per-db `storage` + `storage_chunks`
 /// tables, for databases that predate this feature (and for fresh dbs so the
 /// committer path that calls `ensure_table` is idempotent with
 /// `create_database`). Mirrors `mutation_log::ensure_table`; called once at
-/// committer startup and before every upload (`upload_handler`), so it also
+/// committer startup and by the first upload/list cold guard, so it also
 /// retrofits the content-addressed dedup index (`ENH-008`) onto tables created
 /// before the index existed, the nullable `owner_id` column (SEC-118), and the
 /// `storage_chunks` table (ENH-021) onto tables created before chunked storage

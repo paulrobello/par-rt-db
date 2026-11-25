@@ -525,6 +525,17 @@ pub fn document() -> Value {
     );
     add(
         &mut paths,
+        "/auth/session/verify",
+        &[(
+            "post",
+            op(
+                "Verify a session capability pair against a live session (read-only)",
+                "Auth",
+            ),
+        )],
+    );
+    add(
+        &mut paths,
         "/auth/logout",
         &[("post", op("End the session", "Auth"))],
     );

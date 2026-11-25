@@ -73,7 +73,7 @@ pub(crate) async fn list_workflows_handler(
     check_http_rate_limits(&state, &principal, &body.db).await?;
     // Cold-db guard (the table is ensured only at scheduler startup): ensure
     // inline so a db with no spawned tasks lists empty, not 500.
-    workflows::ensure_table(&state.pool, &body.db).await?;
+    workflows::ensure_table_cached(&state.pool, &body.db).await?;
     let workflows = workflows::list(&state.pool, &body.db, body.status.as_ref(), 100).await?;
     Ok(Json(ListWorkflowsResponse { workflows }))
 }
@@ -101,7 +101,7 @@ pub(crate) async fn cancel_workflow_handler(
     // Cold-db guard (the table is ensured only at scheduler startup): ensure
     // inline so cancel on a db with no spawned tasks is a clean `false`, not
     // a 500.
-    workflows::ensure_table(&state.pool, &body.db).await?;
+    workflows::ensure_table_cached(&state.pool, &body.db).await?;
     let cancelled = workflows::cancel(&state.pool, &body.db, &id).await?;
     Ok(Json(CancelWorkflowResponse { cancelled }))
 }
@@ -145,7 +145,7 @@ pub(crate) async fn signal_workflow_handler(
     }
     // Cold-db guard (the table is ensured only at scheduler startup): ensure
     // inline so signal on a db with no spawned tasks is a typed 404, not a 500.
-    workflows::ensure_table(&state.pool, &body.db).await?;
+    workflows::ensure_table_cached(&state.pool, &body.db).await?;
     match workflows::deliver_signal(&state.pool, &body.db, &id, &body.name, body.payload).await? {
         workflows::SignalDelivery::Delivered => {
             Ok(Json(SignalWorkflowResponse { delivered: true }))

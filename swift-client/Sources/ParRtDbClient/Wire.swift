@@ -86,10 +86,16 @@ public struct AuthedUser: Equatable, Codable, Sendable {
     /// Stable opaque identity of a validated user principal (the server's
     /// users.id). Absent on the wire for machine tokens.
     public var userId: String?
+    /// The bearer-mode session's public id, present only when the validated
+    /// session row carries a stamped revoke capability (the
+    /// `/auth/session/verify` binding target). Cookie-mode and machine
+    /// principals omit the key.
+    public var sessionId: String?
 
     public init(
         kind: UserKind, email: String? = nil, name: String? = nil,
-        githubLogin: String? = nil, githubId: Int64? = nil, userId: String? = nil
+        githubLogin: String? = nil, githubId: Int64? = nil, userId: String? = nil,
+        sessionId: String? = nil
     ) {
         self.kind = kind
         self.email = email
@@ -97,10 +103,11 @@ public struct AuthedUser: Equatable, Codable, Sendable {
         self.githubLogin = githubLogin
         self.githubId = githubId
         self.userId = userId
+        self.sessionId = sessionId
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case kind, email, name, githubLogin, githubId, userId
+        case kind, email, name, githubLogin, githubId, userId, sessionId
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,6 +118,7 @@ public struct AuthedUser: Equatable, Codable, Sendable {
         githubLogin = try container.decodeIfPresent(String.self, forKey: .githubLogin)
         githubId = try container.decodeIfPresent(Int64.self, forKey: .githubId)
         userId = try container.decodeIfPresent(String.self, forKey: .userId)
+        sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -121,6 +129,7 @@ public struct AuthedUser: Equatable, Codable, Sendable {
         try container.encodeIfPresent(githubLogin, forKey: .githubLogin)
         try container.encodeIfPresent(githubId, forKey: .githubId)
         try container.encodeIfPresent(userId, forKey: .userId)
+        try container.encodeIfPresent(sessionId, forKey: .sessionId)
     }
 }
 

@@ -21,6 +21,7 @@ import (
 type MintTokenOptions struct {
 	ExpiresAt      *int64               `json:"expiresAt,omitempty"`
 	ReadOnly       *bool                `json:"readOnly,omitempty"`
+	SchemaRead     bool                 `json:"schemaRead,omitempty"`
 	Tables         []string             `json:"tables,omitempty"`
 	HostCapability *wire.HostCapability `json:"hostCapability,omitempty"`
 }
@@ -141,6 +142,7 @@ type TokenInfo struct {
 	Revoked        bool                 `json:"revoked"`
 	ExpiresAt      *int64               `json:"expiresAt"`
 	ReadOnly       bool                 `json:"readOnly"`
+	SchemaRead     bool                 `json:"schemaRead"`
 	Tables         []string             `json:"tables"`
 	HostCapability *wire.HostCapability `json:"hostCapability,omitempty"`
 }

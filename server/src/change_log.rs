@@ -46,9 +46,15 @@ pub(crate) fn kind_str(kind: OpKind) -> &'static str {
     }
 }
 
+/// Request-path cold guard: single-flight once per database and pool after success.
+/// Startup paths keep using the uncached ensure for table self-healing.
+pub async fn ensure_table_cached(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
+    crate::ddl::ensure_side_table(crate::ddl::SideTableGuard::ChangeLog, pool, db).await
+}
+
 /// Ensures the per-db change-log tables exist and the singleton head row is
 /// seeded. Idempotent — safe to call from `create_database`, every committer
-/// startup, and the read handler (old dbs, or a db whose committer never ran
+/// startup, and the cached read guard (old dbs, or a db whose committer never ran
 /// on this replica). `log_id` is minted once at seed time and echoed on every
 /// read so a consumer can detect the one hole seqs cannot: a db dropped and
 /// recreated under the same name restarts at seq 0.

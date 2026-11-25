@@ -468,6 +468,7 @@ fn presence_member(cid: &str) -> crate::wire::PresenceMember {
             github_login: None,
             github_id: None,
             user_id: None,
+            session_id: None,
         },
         state: json!({}),
     }

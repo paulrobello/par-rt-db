@@ -1122,6 +1122,7 @@ class RtDbAdminClient:
         read_only: bool = False,
         tables: list[str] | None = None,
         host_capability: HostCapability | None = None,
+        schema_read: bool = False,
     ) -> MintedToken:
         """``POST /admin/mint-token`` → :class:`MintedToken`.
 
@@ -1130,7 +1131,9 @@ class RtDbAdminClient:
         always sent — the server's ``#[serde(default)]`` treats absent as
         ``false``, so sending it explicitly is harmless and clearer.
         ``hostCapability`` is omitted when ``None`` — the field's absence mints
-        legacy semantics unchanged (host-machine-auth).
+        legacy semantics unchanged (host-machine-auth). ``schemaRead`` is sent
+        only when ``True`` — its absence mints a token without admin schema
+        introspection. Older servers ignore the unknown field either way.
         """
         return self._executor.run(
             _op_mint_token(
@@ -1140,6 +1143,7 @@ class RtDbAdminClient:
                 read_only=read_only,
                 tables=tables,
                 host_capability=host_capability,
+                schema_read=schema_read,
             )
         )
 
@@ -2019,6 +2023,7 @@ class AsyncRtDbAdminClient:
         read_only: bool = False,
         tables: list[str] | None = None,
         host_capability: HostCapability | None = None,
+        schema_read: bool = False,
     ) -> MintedToken:
         """``POST /admin/mint-token`` → :class:`MintedToken` (async).
 
@@ -2032,6 +2037,7 @@ class AsyncRtDbAdminClient:
                 read_only=read_only,
                 tables=tables,
                 host_capability=host_capability,
+                schema_read=schema_read,
             )
         )
 

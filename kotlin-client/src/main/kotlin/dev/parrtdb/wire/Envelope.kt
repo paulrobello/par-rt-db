@@ -44,6 +44,7 @@ data class AuthedUser(
     val githubLogin: String? = null,
     val githubId: Long? = null,
     val userId: String? = null,
+    val sessionId: String? = null,
 ) {
     fun toJson(): JsonObject {
         val m = LinkedHashMap<String, JsonElement>()
@@ -53,6 +54,7 @@ data class AuthedUser(
         githubLogin?.let { m["githubLogin"] = jsonStr(it) }
         githubId?.let { m["githubId"] = jsonNum(it) }
         userId?.let { m["userId"] = jsonStr(it) }
+        sessionId?.let { m["sessionId"] = jsonStr(it) }
         return JsonObject(m)
     }
 
@@ -66,6 +68,7 @@ data class AuthedUser(
                 o.optStr("githubLogin"),
                 o.optLong("githubId"),
                 o.optStr("userId"),
+                o.optStr("sessionId"),
             ).also { o.finish() }
         }
     }

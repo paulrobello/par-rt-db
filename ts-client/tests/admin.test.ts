@@ -73,6 +73,7 @@ describe("RtDbAdminClient", () => {
 
     await admin.mintToken("dbx", "scraper", {
       readOnly: true,
+      schemaRead: true,
       tables: ["users"],
       expiresAt: 1700000000000,
     });
@@ -84,8 +85,31 @@ describe("RtDbAdminClient", () => {
       db: "dbx",
       name: "scraper",
       readOnly: true,
+      schemaRead: true,
       tables: ["users"],
       expiresAt: 1700000000000,
+    });
+  });
+
+  it("mintToken omits schemaRead when unset and preserves explicit false", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ tokenId: "id3", token: "s3" }))
+      .mockResolvedValueOnce(jsonResponse({ tokenId: "id4", token: "s4" }));
+    const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });
+
+    await admin.mintToken("dbx", "legacy", { readOnly: true });
+    await admin.mintToken("dbx", "explicit", { schemaRead: false });
+
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      db: "dbx",
+      name: "legacy",
+      readOnly: true,
+    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      db: "dbx",
+      name: "explicit",
+      schemaRead: false,
     });
   });
 

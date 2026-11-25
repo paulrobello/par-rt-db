@@ -519,6 +519,16 @@ pub struct AuthedUser {
     /// Stable opaque identity of a validated user principal; omitted on the
     /// wire for machine tokens. Never the raw provider subject.
     pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The bearer-mode session's public identifier (`rtdb_auth.sessions.
+    /// session_id`), exposed ONLY when the validated session row carries a
+    /// stamped revoke capability — so a backend can bind a handed
+    /// `{sessionId, revokeSecret}` pair to the bearer it validated
+    /// (`/auth/session/verify` proves the pair server-side). Cookie-mode and
+    /// machine-token principals omit the key entirely: their rows carry no
+    /// capability, so exposing an identifier would hand out a binding target
+    /// that can never verify.
+    pub session_id: Option<String>,
 }
 
 /// One entry in a presence room's member list. `connectionId` is the opaque,

@@ -58,7 +58,7 @@ pub(super) async fn admin_list_workflows(
     // The `workflows` table is ensured only at per-db scheduler startup, so a
     // cold db (no Mutate/Subscribe since creation) has none — ensure it
     // inline (the `admin_storage_list` precedent) instead of 500ing.
-    workflows::ensure_table(&state.pool, &db).await?;
+    workflows::ensure_table_cached(&state.pool, &db).await?;
     let status = params
         .status
         .as_deref()
@@ -97,7 +97,7 @@ pub(super) async fn admin_get_workflow(
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
     }
-    workflows::ensure_table(&state.pool, &db).await?;
+    workflows::ensure_table_cached(&state.pool, &db).await?;
     let workflow = workflows::get(&state.pool, &db, &id)
         .await?
         .ok_or_else(|| RtDbError::not_found("unknown workflow"))?;
@@ -114,7 +114,7 @@ pub(super) async fn admin_cancel_workflow(
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
     }
-    workflows::ensure_table(&state.pool, &db).await?;
+    workflows::ensure_table_cached(&state.pool, &db).await?;
     let ok = workflows::cancel(&state.pool, &db, &id).await?;
     Ok(Json(AdminWorkflowManageResponse { ok }))
 }
@@ -138,7 +138,7 @@ pub(super) async fn admin_signal_workflow(
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
     }
-    workflows::ensure_table(&state.pool, &db).await?;
+    workflows::ensure_table_cached(&state.pool, &db).await?;
     match workflows::deliver_signal(&state.pool, &db, &id, &params.name, params.payload).await? {
         workflows::SignalDelivery::Delivered => Ok(Json(AdminWorkflowManageResponse { ok: true })),
         workflows::SignalDelivery::NotFound => Err(RtDbError::not_found("unknown workflow")),
@@ -161,7 +161,7 @@ pub(super) async fn admin_delete_workflow(
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
     }
-    workflows::ensure_table(&state.pool, &db).await?;
+    workflows::ensure_table_cached(&state.pool, &db).await?;
     let ok = workflows::delete(&state.pool, &db, &id).await?;
     Ok(Json(AdminWorkflowManageResponse { ok }))
 }

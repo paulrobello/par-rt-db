@@ -356,7 +356,7 @@ public actor RtDbAdminClient {
             MintTokenRequest(
                 db: db, name: name, expiresAt: options.expiresAt,
                 readOnly: options.readOnly, tables: options.tables,
-                hostCapability: options.hostCapability
+                hostCapability: options.hostCapability, schemaRead: options.schemaRead
             )
         )
     }
@@ -1399,9 +1399,10 @@ private struct MintTokenRequest: Encodable {
     let readOnly: Bool?
     let tables: [String]?
     let hostCapability: HostCapability?
+    let schemaRead: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case db, name, expiresAt, readOnly, tables, hostCapability
+        case db, name, expiresAt, readOnly, tables, hostCapability, schemaRead
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1412,6 +1413,7 @@ private struct MintTokenRequest: Encodable {
         try container.encodeIfPresent(readOnly, forKey: .readOnly)
         try container.encodeIfPresent(tables, forKey: .tables)
         try container.encodeIfPresent(hostCapability, forKey: .hostCapability)
+        try container.encodeIfPresent(schemaRead, forKey: .schemaRead)
     }
 }
 

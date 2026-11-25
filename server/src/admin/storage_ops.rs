@@ -27,8 +27,8 @@ pub(super) struct AdminStorageUploadResponse {
 }
 
 /// `GET /admin/db/{db}/storage` — list stored files (metadata only), newest
-/// first. `ensure_table` first so a database that predates the storage feature
-/// (or had its table dropped) returns an empty list rather than erroring.
+/// first. A cached cold guard covers databases that predate the storage feature.
+/// Startup ensures retain out-of-band dropped-table self-healing.
 pub(super) async fn admin_storage_list(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
@@ -37,7 +37,7 @@ pub(super) async fn admin_storage_list(
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
     }
-    storage::ensure_table(&state.pool, &db).await?;
+    storage::ensure_table_cached(&state.pool, &db).await?;
     let files = storage::list(&state.pool, &db, 1000, 0).await?;
     Ok(Json(AdminStorageListResponse { files }))
 }
@@ -60,7 +60,7 @@ pub(super) async fn admin_storage_upload(
     if db::is_quiesced(&state.pool, &db).await? {
         return Err(RtDbError::read_only());
     }
-    storage::ensure_table(&state.pool, &db).await?;
+    storage::ensure_table_cached(&state.pool, &db).await?;
     let limit = crate::config::HARD_MAX_FILE_SIZE.min(state.runtime.hot.load().max_file_size);
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await

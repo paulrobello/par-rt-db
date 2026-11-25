@@ -173,6 +173,21 @@ def test_token_info_model_validate_omitted_optional_fields_default() -> None:
     assert row.tables is None
 
 
+@pytest.mark.parametrize("schema_read", [False, True])
+def test_token_info_schema_read_wire_mapping(schema_read: bool) -> None:
+    body: dict[str, Any] = {
+        "id": "schema-reader",
+        "name": "introspection",
+        "createdAt": 700,
+        "revoked": False,
+    }
+    if schema_read:
+        body["schemaRead"] = True
+    row = TokenInfo.model_validate(body)
+    assert row.schema_read is schema_read
+    assert row.model_dump(by_alias=True)["schemaRead"] is schema_read
+
+
 # --- sync: mint_token -----------------------------------------------------
 
 
@@ -225,6 +240,24 @@ def test_mint_token_omits_expiresat_and_tables_when_none() -> None:
     assert captured["body"] == {"db": "dbx", "name": "ci", "readOnly": False}
     assert "expiresAt" not in captured["body"]
     assert "tables" not in captured["body"]
+    assert "schemaRead" not in captured["body"]
+
+
+def test_mint_token_schema_read_forwarded_only_when_true() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"tokenId": "sid", "token": "s"})
+
+    with _sync_client(handler) as c:
+        c.mint_token("dbx", "introspector", schema_read=True)
+    assert captured["body"] == {
+        "db": "dbx",
+        "name": "introspector",
+        "readOnly": False,
+        "schemaRead": True,
+    }
 
 
 # --- host machine authorization (hostCapability + enrollment grants) ------
@@ -818,6 +851,23 @@ async def test_async_mint_token_posts_capabilities_and_parses_response() -> None
         "readOnly": True,
         "expiresAt": 1700000000000,
         "tables": ["users"],
+    }
+
+
+async def test_async_mint_token_schema_read_forwarded_only_when_true() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"tokenId": "asid", "token": "as"})
+
+    async with _async_client(handler) as c:
+        await c.mint_token("dbx", "introspector", schema_read=True)
+    assert captured["body"] == {
+        "db": "dbx",
+        "name": "introspector",
+        "readOnly": False,
+        "schemaRead": True,
     }
 
 

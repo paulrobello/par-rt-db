@@ -432,6 +432,7 @@ mod tests {
                 github_login: None,
                 github_id: None,
                 user_id: None,
+                session_id: None,
             },
             protocol_version: None,
         })
@@ -447,6 +448,7 @@ mod tests {
                 github_login: None,
                 github_id: None,
                 user_id: None,
+                session_id: None,
             },
             protocol_version: Some(PROTOCOL_VERSION),
         })
@@ -622,6 +624,7 @@ mod tests {
             github_login: None,
             github_id: None,
             user_id: Some("u_123".into()),
+            session_id: None,
         };
         let v = serde_json::to_value(&user).unwrap();
         assert_eq!(v["userId"], json!("u_123"));
@@ -635,6 +638,7 @@ mod tests {
             github_login: None,
             github_id: None,
             user_id: None,
+            session_id: None,
         };
         let v = serde_json::to_value(&machine).unwrap();
         assert!(v.get("userId").is_none());
@@ -651,6 +655,7 @@ mod tests {
                 github_login: None,
                 github_id: None,
                 user_id: None,
+                session_id: None,
             },
             state: json!({"x": 1}),
         };

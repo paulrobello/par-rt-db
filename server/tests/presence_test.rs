@@ -539,6 +539,7 @@ async fn presence_manager_is_wired_and_disabled_by_default() {
                 github_login: None,
                 github_id: None,
                 user_id: None,
+                session_id: None,
             },
             t,
             Some(3),

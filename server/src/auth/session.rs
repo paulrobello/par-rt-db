@@ -107,7 +107,12 @@ pub async fn resolve_admin_session(pool: &PgPool, token: &str) -> Result<bool, R
 pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Principal>, RtDbError> {
     let hash = sha256_hex(token);
 
-    // `(user_id, expires_at, email, github_id, login, anonymous, name)`.
+    // `(user_id, expires_at, email, github_id, login, anonymous, name,
+    // session_id, has_capability)` — the last two feed the wire-only
+    // `sessionId` binding (AuthedUser.sessionId): the public identifier is
+    // exposed ONLY when the row carries a stamped revoke capability, i.e. a
+    // bearer-mode login. Cookie-mode rows keep `revoke_secret_hash` NULL, so
+    // their principals hold `None` and the wire omits the key.
     type SessionUserRow = (
         String,
         i64,
@@ -116,9 +121,12 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
         String,
         bool,
         Option<String>,
+        Option<String>,
+        bool,
     );
     let row: Option<SessionUserRow> = sqlx::query_as(
-        "SELECT s.user_id, s.expires_at, u.email, u.github_id, u.login, u.anonymous, u.name \
+        "SELECT s.user_id, s.expires_at, u.email, u.github_id, u.login, u.anonymous, u.name, \
+                s.session_id, s.revoke_secret_hash IS NOT NULL \
          FROM rtdb_auth.sessions s JOIN rtdb_auth.users u ON u.id = s.user_id \
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL",
     )
@@ -126,7 +134,18 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
     .fetch_optional(pool)
     .await?;
 
-    let Some((user_id, expires_at, email, github_id, login, anonymous, name)) = row else {
+    let Some((
+        user_id,
+        expires_at,
+        email,
+        github_id,
+        login,
+        anonymous,
+        name,
+        session_id,
+        has_capability,
+    )) = row
+    else {
         return Ok(None);
     };
 
@@ -147,6 +166,9 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
         github_id,
         github_login: github_id.is_some().then_some(login),
         session_hash: Some(hash),
+        // Capability-less rows carry a NULL `session_id`; decode it as
+        // `Option` so a cookie-mode row resolves normally.
+        session_id: has_capability.then(|| session_id.unwrap_or_default()),
     }))
 }
 

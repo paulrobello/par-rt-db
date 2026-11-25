@@ -51,7 +51,7 @@ pub(crate) async fn changes_handler(
     check_http_rate_limits(&state, &principal, &db).await?;
     // Idempotent: covers old dbs and replicas whose committer never ran —
     // a read must never 500 on a missing table, and must seed the head row.
-    crate::change_log::ensure_table(&state.pool, &db).await?;
+    crate::change_log::ensure_table_cached(&state.pool, &db).await?;
     let head = crate::change_log::head(&state.pool, &db).await?;
     let since = query.since.unwrap_or(0);
     if since > head.seq {

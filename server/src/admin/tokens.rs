@@ -25,6 +25,8 @@ pub(super) struct MintTokenRequest {
     #[serde(default)]
     read_only: bool,
     #[serde(default)]
+    schema_read: bool,
+    #[serde(default)]
     tables: Option<Vec<String>>,
     /// Host machine authorization: optional host capability; the field's
     /// absence (`None`) mints legacy semantics unchanged.
@@ -47,7 +49,7 @@ pub(super) async fn mint_token(
     if !db::database_exists(&state.pool, &body.db).await? {
         return Err(RtDbError::bad_request("unknown database"));
     }
-    let (token_id, token) = auth::tokens::mint_token_with_capability(
+    let (token_id, token) = auth::tokens::mint_token_with_schema_read(
         &state.pool,
         &body.db,
         &body.name,
@@ -55,6 +57,7 @@ pub(super) async fn mint_token(
         body.read_only,
         body.tables.as_deref(),
         body.host_capability.as_ref(),
+        body.schema_read,
     )
     .await?;
     Ok(Json(MintTokenResponse { token_id, token }))
@@ -146,6 +149,7 @@ pub(super) struct TokenRow {
     revoked: bool,
     expires_at: Option<i64>,
     read_only: bool,
+    schema_read: bool,
     tables: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_capability: Option<HostCapability>,
@@ -181,7 +185,7 @@ pub(super) async fn list_tokens(
     // only never-expiring, `false` = only expiring) so the statement stays a
     // static &str — no interpolated SQL, values bind via $n.
     // Column order matches the SELECT below; aliased to keep clippy's
-    // type-complexity lint happy without inlining an 8-tuple into the
+    // type-complexity lint happy without inlining a token-row tuple into the
     // signature.
     type TokenRowDb = (
         String,
@@ -192,9 +196,10 @@ pub(super) async fn list_tokens(
         bool,
         Option<Vec<String>>,
         Option<serde_json::Value>,
+        bool,
     );
     let rows: Vec<TokenRowDb> = sqlx::query_as(
-        "SELECT id, name, created_at, revoked, expires_at, read_only, tables, capability \
+        "SELECT id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read \
          FROM rtdb_auth.machine_tokens \
          WHERE db_name = $1 \
            AND CASE WHEN $2 IS NULL THEN true \
@@ -207,7 +212,9 @@ pub(super) async fn list_tokens(
     .fetch_all(&state.pool)
     .await?;
     let mut tokens = Vec::with_capacity(rows.len());
-    for (id, name, created_at, revoked, expires_at, read_only, tables, capability) in rows {
+    for (id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read) in
+        rows
+    {
         // Stored capabilities were validated at mint time; a row that fails
         // to parse is a server bug and fails closed rather than listing a
         // capability the server would not enforce.
@@ -222,6 +229,7 @@ pub(super) async fn list_tokens(
             revoked,
             expires_at,
             read_only,
+            schema_read,
             tables,
             host_capability,
         });

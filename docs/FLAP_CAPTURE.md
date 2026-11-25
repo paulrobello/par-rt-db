@@ -46,14 +46,23 @@ checkpoints mean the size limit still binds (the tuning did not take or the
 write volume outgrew it); `time`-triggered ones are the planned phases the
 tuning intends.
 
-## Signal 2 — server migration-notice bursts (the reconnect fingerprint)
+## Signal 2 — server migration-notice bursts (DDL execution fingerprint)
 
-The server's idempotent DDL (bootstrap/migration `... already exists,
-skipping` notices surfaced by sqlx through `tracing`) does not fire on a
-healthy steady state — a burst of them mid-uptime means the pool tore down
-and re-established postgres connections. That makes each burst a usable
-**postgres reconnect marker**, one per flap (2026-11-16: bursts at 06:54:51,
-08:44:51, 09:05:39Z matching the 00:30-class flaps' recovery moments):
+The server's idempotent DDL emits `... already exists, skipping` notices
+through sqlx tracing. A mid-uptime burst proves that an ensure path executed,
+not that postgres connections reconnected. The main pool has no migration
+`after_connect` hook: `main.rs` calls version-gated `db::bootstrap` once at
+startup. Per-db committer/scheduler starts also run uncached side-table
+ensures, and request-path cold guards can run DDL on their first successful
+call per database and pool. The schedule request guards were memoized in
+573af68. Workflow, storage, change-feed and schema-history request guards now
+also single-flight successful initialization. Startup/self-healing ensures
+remain uncached, so this is not a once-per-boot guarantee.
+
+Capture relation names and align bursts with process starts, per-db task
+respawns, request traffic, slow statements and pool/checkpoint signals. The
+2026-11-16 notice bursts coincided with recovery windows, but notices alone
+do not establish reconnects or the cause of a stall.
 
 ```sh
 docker logs par-rt-db-server-1 --since 6h 2>&1 \
@@ -61,8 +70,10 @@ docker logs par-rt-db-server-1 --since 6h 2>&1 \
   | awk '{print $1, $2}' | sort | uniq -c
 ```
 
-A clump of timestamps = reconnect burst = flap moment (times are UTC in the
-logs).
+A clump of timestamps marks DDL execution (times are UTC in the logs).
+Retain the full notice lines as well as counts so relation names identify
+the ensure set that ran. Some DDL emits no skip notice, so zero notices
+alone do not prove zero DDL.
 
 ## Signal 3 — the live pool signals (landed 2026-11-18)
 
@@ -90,9 +101,9 @@ Since the pool-watch increment, the silence during an episode is closed:
 
 | Server notice burst | Checkpoint spike | Class |
 | --- | --- | --- |
-| yes | yes | I/O-degradation stall, checkpoint-correlated (the 22:45 / 01:06 class) |
-| yes | no | plain I/O stall (the 00:30 class) |
-| no | no | not this class — look client-side (the 2026-11-14 finding: macdaddy load bursts wedging local clients) |
+| yes | yes | DDL and checkpoint activity overlap. Correlate pool and slow-statement evidence before assigning cause. |
+| yes | no | DDL ran. Check request cadence and task respawns, then pool/statement evidence for a stall. |
+| no | no | Neither marker observed. A pool stall is still possible. Check pool and client-side signals. |
 
 `degraded_reason: "pool_stalled"` + rising `rtdb_pool_probe_failures_total`
 during the same window is the in-process confirmation that the pool (not the

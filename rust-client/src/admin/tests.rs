@@ -461,6 +461,7 @@ async fn mint_token_with_options_posts_capabilities() {
             "name": "scraper",
             "expiresAt": 1700000000000_i64,
             "readOnly": true,
+            "schemaRead": true,
             "tables": ["users"],
         })))
         .respond_with(
@@ -475,6 +476,7 @@ async fn mint_token_with_options_posts_capabilities() {
             &crate::wire::admin::MintTokenOptions {
                 expires_at: Some(1700000000000),
                 read_only: Some(true),
+                schema_read: Some(true),
                 tables: Some(vec!["users".to_string()]),
                 host_capability: None,
             },
@@ -526,6 +528,7 @@ async fn list_tokens_returns_capability_fields() {
                     "revoked": false,
                     "expiresAt": null,
                     "readOnly": false,
+                    "schemaRead": false,
                     "tables": null
                 },
                 {
@@ -546,6 +549,7 @@ async fn list_tokens_returns_capability_fields() {
     // Full-access token: null/None/false means "no limit".
     assert_eq!(tokens[0].expires_at, None);
     assert!(!tokens[0].read_only);
+    assert!(!tokens[0].schema_read);
     assert_eq!(tokens[0].tables, None);
     // Restricted token: every capability field populated.
     assert_eq!(tokens[1].expires_at, Some(1700000000000));
@@ -573,6 +577,7 @@ async fn list_tokens_deserializes_legacy_fixture() {
     assert_eq!(tokens[0].id, "old");
     assert_eq!(tokens[0].expires_at, None);
     assert!(!tokens[0].read_only);
+    assert!(!tokens[0].schema_read);
     assert_eq!(tokens[0].tables, None);
 }
 
@@ -589,6 +594,7 @@ fn mint_token_request_serializes_wire_shape() {
         name: "cli",
         expires_at: None,
         read_only: None,
+        schema_read: None,
         tables: None,
         host_capability: None,
     };
@@ -604,6 +610,7 @@ fn mint_token_request_serializes_wire_shape() {
         name: "scraper",
         expires_at: Some(1700000000000),
         read_only: Some(true),
+        schema_read: None,
         tables: Some(&tables),
         host_capability: None,
     };
@@ -624,6 +631,7 @@ fn mint_token_request_serializes_wire_shape() {
         name: "reader",
         expires_at: None,
         read_only: Some(true),
+        schema_read: None,
         tables: None,
         host_capability: None,
     };
@@ -642,6 +650,7 @@ fn mint_token_request_serializes_wire_shape() {
         name: "macdaddy",
         expires_at: None,
         read_only: None,
+        schema_read: None,
         tables: None,
         host_capability: Some(&cap),
     };
@@ -653,6 +662,29 @@ fn mint_token_request_serializes_wire_shape() {
             "hostCapability": {"type": "parMeshV1", "host": "macdaddy"},
         }),
     );
+}
+
+#[test]
+fn mint_token_request_serializes_schema_read_only_when_set() {
+    use crate::wire::admin::MintTokenRequest;
+
+    for schema_read in [None, Some(true), Some(false)] {
+        let request = MintTokenRequest {
+            db: "kanban",
+            name: "reader",
+            expires_at: None,
+            read_only: None,
+            schema_read,
+            tables: None,
+            host_capability: None,
+        };
+        let body = serde_json::to_value(&request).unwrap();
+        let expected = match schema_read {
+            Some(value) => json!({"db": "kanban", "name": "reader", "schemaRead": value}),
+            None => json!({"db": "kanban", "name": "reader"}),
+        };
+        assert_eq!(body, expected);
+    }
 }
 
 /// Wire-parity for `TokenInfo`: deserializes both the restricted fixture
@@ -670,12 +702,14 @@ fn token_info_deserializes_wire_shapes() {
         "revoked": false,
         "expiresAt": 1700000000000_i64,
         "readOnly": true,
+        "schemaRead": true,
         "tables": ["users"],
         "hostCapability": {"type": "parMeshV1", "host": "macdaddy"},
     }))
     .unwrap();
     assert_eq!(restricted.expires_at, Some(1700000000000));
     assert!(restricted.read_only);
+    assert!(restricted.schema_read);
     assert_eq!(restricted.tables, Some(vec!["users".to_string()]));
     assert_eq!(
         restricted.host_capability,
@@ -691,11 +725,13 @@ fn token_info_deserializes_wire_shapes() {
         "revoked": false,
         "expiresAt": null,
         "readOnly": false,
+        "schemaRead": false,
         "tables": null,
     }))
     .unwrap();
     assert_eq!(full.expires_at, None);
     assert!(!full.read_only);
+    assert!(!full.schema_read);
     assert_eq!(full.tables, None);
     assert_eq!(full.host_capability, None);
 
@@ -708,6 +744,7 @@ fn token_info_deserializes_wire_shapes() {
     .unwrap();
     assert_eq!(legacy.expires_at, None);
     assert!(!legacy.read_only);
+    assert!(!legacy.schema_read);
     assert_eq!(legacy.tables, None);
     assert_eq!(legacy.host_capability, None);
 }

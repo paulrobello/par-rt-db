@@ -1176,6 +1176,12 @@
       "name": null,
       "githubLogin": "ci-bot",
       "githubId": 999
+    },
+    {
+      "kind": "user",
+      "email": "a@b.com",
+      "name": "Alice",
+      "sessionId": "t01a2100f4ed27477a9cb69e7c9b0be7c"
     }
   ],
   "schedule_whens": [

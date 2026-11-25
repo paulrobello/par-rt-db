@@ -37,6 +37,12 @@ pub struct HistoryEntry {
     pub schema: serde_json::Value,
 }
 
+/// Request-path cold guard: single-flight once per database and pool after success.
+/// Startup paths keep using the uncached ensure for table self-healing.
+pub async fn ensure_table_cached(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
+    crate::ddl::ensure_side_table(crate::ddl::SideTableGuard::SchemaHistory, pool, db).await
+}
+
 /// Idempotent. Self-heals databases created before this feature shipped.
 /// Mirrors the per-db side tables created in `db::create_database`.
 pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
@@ -67,7 +73,7 @@ pub async fn capture(
     principal: Option<&str>,
     schema: &SchemaDef,
 ) -> Result<(), RtDbError> {
-    ensure_table(pool, db).await?;
+    ensure_table_cached(pool, db).await?;
     let schema_name = pg_schema(db);
     let value = serde_json::to_value(schema).map_err(|e| {
         tracing::error!(error = %e, db, "failed to serialize schema for schema_history");
@@ -99,7 +105,7 @@ pub async fn list(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<HistorySummary>, RtDbError> {
-    ensure_table(pool, db).await?;
+    ensure_table_cached(pool, db).await?;
     let schema_name = pg_schema(db);
     let rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT version, captured_at, source, principal \
@@ -121,7 +127,7 @@ pub async fn list(
 }
 
 pub async fn get(pool: &PgPool, db: &str, version: i64) -> Result<Option<HistoryEntry>, RtDbError> {
-    ensure_table(pool, db).await?;
+    ensure_table_cached(pool, db).await?;
     let schema_name = pg_schema(db);
     let row: Option<(i64, i64, String, Option<String>, serde_json::Value)> =
         sqlx::query_as(AssertSqlSafe(format!(

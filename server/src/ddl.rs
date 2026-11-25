@@ -5,7 +5,8 @@
 //! Identifier quoting and the 63-byte physical-name cap live here: every
 //! identifier is validated and double-quoted, every value is bound via `$n`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sqlx::{AssertSqlSafe, PgPool};
 
@@ -54,6 +55,99 @@ pub(crate) async fn ensure_module_table(
     sqlx::query(AssertSqlSafe(qualified_ddl))
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// Independent request-path initialization sets. Startup ensures bypass this memo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SideTableGuard {
+    Workflows,
+    Storage,
+    ChangeLog,
+    SchemaHistory,
+}
+
+type GuardKey = (SideTableGuard, String, usize);
+/// Identity is a WEAK handle on the pool's shared options allocation: the
+/// address distinguishes pools (clones share one allocation; distinct pools
+/// don't) while the weak reference never keeps the pool — or its lease
+/// connections, and therefore its session advisory locks — alive. When the
+/// pool drops, the dead entry is pruned on the next cold call for that key
+/// (its address may then be reused by the allocator). Production never
+/// closes the process-lifetime main pool; test and lease pools that drop
+/// release everything through this prune instead of being retained.
+type GuardEntry = (
+    std::sync::Weak<sqlx::postgres::PgConnectOptions>,
+    Arc<tokio::sync::OnceCell<()>>,
+);
+static ENSURE_REGISTRY: OnceLock<Mutex<HashMap<GuardKey, GuardEntry>>> = OnceLock::new();
+
+/// Single-flight successful initialization per module, database and pool.
+/// Initialization is never retained on failure or cancellation — the next
+/// caller retries. Raw module ensures remain available to startup paths for
+/// out-of-band table self-healing.
+pub async fn ensure_side_table(
+    guard: SideTableGuard,
+    pool: &PgPool,
+    db: &str,
+) -> Result<(), RtDbError> {
+    ensure_side_table_with(guard, pool, db, async {
+        match guard {
+            SideTableGuard::Workflows => crate::workflows::ensure_table(pool, db).await,
+            SideTableGuard::Storage => crate::storage::ensure_table(pool, db).await,
+            SideTableGuard::ChangeLog => crate::change_log::ensure_table(pool, db).await,
+            SideTableGuard::SchemaHistory => crate::schema_history::ensure_table(pool, db).await,
+        }
+    })
+    .await
+}
+
+async fn ensure_side_table_with(
+    guard: SideTableGuard,
+    pool: &PgPool,
+    db: &str,
+    initialize: impl std::future::Future<Output = Result<(), RtDbError>>,
+) -> Result<(), RtDbError> {
+    validate_db_name(db)?;
+    let options = pool.connect_options();
+    let key = (
+        guard,
+        db.to_string(),
+        std::ptr::from_ref(options.as_ref()) as usize,
+    );
+    let cell = {
+        let mut registry = ENSURE_REGISTRY
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let warm = registry
+            .get(&key)
+            .and_then(|(options, cell)| options.upgrade().map(|_| Arc::clone(cell)));
+        match warm {
+            Some(cell) => cell,
+            None => {
+                // Cold path: prune entries whose pool dropped (their options
+                // address may be reused by the allocator), then insert fresh.
+                registry.retain(|_, (options, _)| options.upgrade().is_some());
+                Arc::clone(
+                    &registry
+                        .entry(key)
+                        .or_insert_with(|| {
+                            (
+                                Arc::downgrade(&options),
+                                Arc::new(tokio::sync::OnceCell::new()),
+                            )
+                        })
+                        .1,
+                )
+            }
+        }
+    };
+    cell.get_or_try_init(|| async {
+        initialize.await?;
+        Ok::<(), RtDbError>(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -1109,6 +1203,93 @@ pub async fn reconcile_schema_destructive(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn request_ddl_guard_single_flights_and_isolates_pools() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        let calls = AtomicUsize::new(0);
+        let run = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        let guard = SideTableGuard::Workflows;
+        let (a, b) = tokio::join!(
+            ensure_side_table_with(guard, &pool, "guard_test", run()),
+            ensure_side_table_with(guard, &pool, "guard_test", run())
+        );
+        a?;
+        b?;
+        ensure_side_table_with(guard, &pool.clone(), "guard_test", run()).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        ensure_side_table_with(guard, &pool, "another_db", run()).await?;
+        ensure_side_table_with(SideTableGuard::Storage, &pool, "guard_test", run()).await?;
+        let other_pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        ensure_side_table_with(guard, &other_pool, "guard_test", run()).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        pool.close().await;
+        other_pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_ddl_guard_does_not_retain_pool_lifetime() -> anyhow::Result<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        let weak_options = Arc::downgrade(&pool.connect_options());
+        ensure_side_table_with(SideTableGuard::Storage, &pool, "guard_drop", async {
+            Ok(())
+        })
+        .await?;
+        drop(pool);
+        assert_eq!(
+            weak_options.strong_count(),
+            0,
+            "the registry must not retain the pool or its connections"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_ddl_guard_retries_failure() -> anyhow::Result<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        let guard = SideTableGuard::SchemaHistory;
+        assert!(
+            ensure_side_table_with(guard, &pool, "guard_retry", async {
+                Err(RtDbError::internal("test failure"))
+            })
+            .await
+            .is_err()
+        );
+        ensure_side_table_with(guard, &pool, "guard_retry", async { Ok(()) }).await?;
+        ensure_side_table_with(guard, &pool, "guard_retry", async {
+            Err(RtDbError::internal("must not run"))
+        })
+        .await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_ddl_guard_retries_cancelled_initialization() -> anyhow::Result<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        let guard = SideTableGuard::ChangeLog;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task_pool = pool.clone();
+        let task = tokio::spawn(async move {
+            ensure_side_table_with(guard, &task_pool, "guard_cancel", async {
+                let _ = started_tx.send(());
+                std::future::pending::<Result<(), RtDbError>>().await
+            })
+            .await
+        });
+        started_rx.await?;
+        task.abort();
+        assert!(task.await.is_err_and(|error| error.is_cancelled()));
+        ensure_side_table_with(guard, &pool, "guard_cancel", async { Ok(()) }).await?;
+        pool.close().await;
+        Ok(())
+    }
 
     fn lit(s: &str) -> FieldType {
         FieldType::Literal {

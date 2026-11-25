@@ -918,7 +918,7 @@ async fn handle_cancel_workflow(fctx: &FrameCtx<'_>, workflow_id: String, id: St
             // Cold-db guard (the table is ensured only at scheduler startup):
             // ensure inline so cancel on a db with no spawned tasks is a clean
             // `ok: false`, not an error.
-            Ok(()) => match workflows::ensure_table(&state.pool, db).await {
+            Ok(()) => match workflows::ensure_table_cached(&state.pool, db).await {
                 Ok(()) => match workflows::cancel(&state.pool, db, &id).await {
                     Ok(ok) => (ok, None),
                     Err(error) => (false, Some(error)),
@@ -968,7 +968,7 @@ async fn handle_signal_workflow(
                 // Cold-db guard (the table is ensured only at scheduler startup):
                 // ensure inline so signal on a db with no spawned tasks is a clean
                 // typed error, not a 500.
-                Ok(false) => match workflows::ensure_table(&state.pool, db).await {
+                Ok(false) => match workflows::ensure_table_cached(&state.pool, db).await {
                     Ok(()) => {
                         match workflows::deliver_signal(&state.pool, db, &id, &name, payload).await
                         {
@@ -1020,7 +1020,7 @@ async fn handle_list_workflows(
         // Cold-db guard (the table is ensured only at scheduler startup):
         // ensure inline so list on a db with no spawned tasks returns an
         // empty page, not an error.
-        Ok(()) => match workflows::ensure_table(&state.pool, db).await {
+        Ok(()) => match workflows::ensure_table_cached(&state.pool, db).await {
             Ok(()) => match workflows::list(&state.pool, db, status.as_ref(), 100).await {
                 Ok(workflows) => ServerMessage::ListWorkflowsOk {
                     workflow_id,

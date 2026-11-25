@@ -24,7 +24,7 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 /// DDL (and its locks) only ever runs on a genuinely stale or fresh cluster.
 /// Bump the version when changing the DDL of its bootstrap fn, or the new
 /// statements will be skipped on already-bootstrapped clusters.
-const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "9";
+const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "10";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
 const WEBHOOKS_BOOTSTRAP_VERSION: &str = "1";
 
@@ -485,6 +485,11 @@ async fn machine_token_tables(conn: &mut PgConnection) -> Result<(), RtDbError> 
     .await?;
     sqlx::query(
         "ALTER TABLE rtdb_auth.machine_tokens ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT false",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "ALTER TABLE rtdb_auth.machine_tokens ADD COLUMN IF NOT EXISTS schema_read BOOLEAN NOT NULL DEFAULT false",
     )
     .execute(&mut *conn)
     .await?;

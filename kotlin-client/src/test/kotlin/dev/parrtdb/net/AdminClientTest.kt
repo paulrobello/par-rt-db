@@ -169,6 +169,38 @@ class AdminClientTest {
     }
 
     @Test
+    fun `mint token omits schemaRead unless true`() = run10 {
+        TestHttpServer().use { srv ->
+            val a = AdminClient(srv.baseUrl, "k")
+            srv.reply(200, """{"tokenId":"t1","token":"secret"}""")
+            for (options in listOf(MintTokenOptions(), MintTokenOptions(schemaRead = false))) {
+                val token = a.mintToken("app", "ci", options)
+                assertEquals("t1", token.tokenId)
+                assertEquals("secret", token.token)
+                assertEquals(setOf("db", "name"), body(srv.requests.last()).keys)
+            }
+            a.mintToken("app", "ci", MintTokenOptions(schemaRead = true))
+            assertEquals(
+                """{"db":"app","name":"ci","schemaRead":true}""",
+                srv.requests.last().body,
+            )
+        }
+    }
+
+    @Test
+    fun `list tokens defaults absent schemaRead to false and parses booleans`() = run10 {
+        TestHttpServer().use { srv ->
+            val a = AdminClient(srv.baseUrl, "k")
+            srv.reply(
+                200,
+                """{"tokens":[{"id":"legacy","name":"old","createdAt":1,"revoked":false,"readOnly":false,"tables":[]},{"id":"enabled","schemaRead":true},{"id":"disabled","schemaRead":false}]}""",
+            )
+            val tokens = a.listTokens("app")
+            assertEquals(listOf(false, true, false), tokens.map { it.schemaRead })
+        }
+    }
+
+    @Test
     fun `response dto rejects unknown fields`() = run10 {
         TestHttpServer().use { srv ->
             val a = AdminClient(srv.baseUrl, "k")

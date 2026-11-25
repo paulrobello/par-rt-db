@@ -29,6 +29,10 @@ pub(super) struct StateQuery {
 
 #[derive(serde::Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
+// The Complete variant carries the full AuthedUser against unit variants;
+// the enum lives for one response serialization, so boxing would be churn
+// without a real footprint win.
+#[allow(clippy::large_enum_variant)]
 enum StateResponse {
     Pending,
     /// SEC-207: `token` is omitted entirely for a cookie-mode login — the

@@ -129,6 +129,8 @@ export interface TokenInfo {
   expiresAt: number | null;
   readOnly: boolean;
   tables: string[] | null;
+  /** Absent on older servers, equivalent to false. */
+  schemaRead?: boolean;
   /** Host machine authorization: the token's capability, when it carries one.
    *  The server omits the key entirely (`skip_serializing_if`) for legacy
    *  tokens — absent, never `null`. */
@@ -177,6 +179,8 @@ export interface MergeReport {
 export interface MintTokenOptions {
   expiresAt?: number;
   readOnly?: boolean;
+  /** Grant read access to the database's schema endpoints. Absent = false. */
+  schemaRead?: boolean;
   tables?: string[];
   /** Host machine authorization: attach a host capability to the minted
    *  token. Absence mints legacy semantics unchanged. */

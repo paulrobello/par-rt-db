@@ -25,6 +25,11 @@ type AuthedUser struct {
 	GithubID    *int64   `json:"githubId,omitempty"`
 	// Stable opaque identity of a validated user principal; omitted for machine tokens.
 	UserID *string `json:"userId,omitempty"`
+	// The bearer-mode session's public id, present only when the validated
+	// session row carries a stamped revoke capability (the
+	// /auth/session/verify binding target). Cookie-mode and machine
+	// principals omit the key.
+	SessionID *string `json:"sessionId,omitempty"`
 }
 
 // Mirrors server/src/protocol.rs::RtDbError — the wire error envelope

@@ -31,6 +31,7 @@ def _op_mint_token(
     read_only: bool = False,
     tables: list[str] | None = None,
     host_capability: HostCapability | None = None,
+    schema_read: bool = False,
 ) -> _AdminRequest:
     body: dict[str, Any] = {"db": db, "name": name, "readOnly": read_only}
     if expires_at is not None:
@@ -39,6 +40,8 @@ def _op_mint_token(
         body["tables"] = list(tables)
     if host_capability is not None:
         body["hostCapability"] = host_capability.model_dump(by_alias=True, mode="json")
+    if schema_read:
+        body["schemaRead"] = True
     return _AdminRequest("POST", "/admin/mint-token", {"json": body}, _parse_model(MintedToken))
 
 

@@ -439,6 +439,7 @@ impl InMemoryRtDbClient {
                 github_login: None,
                 github_id: None,
                 user_id: None,
+                session_id: None,
             }),
             connection_id,
             joined_rooms: BTreeSet::new(),

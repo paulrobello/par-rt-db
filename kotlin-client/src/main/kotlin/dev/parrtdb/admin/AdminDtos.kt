@@ -112,6 +112,8 @@ data class TokenInfo(
     val readOnly: Boolean,
     val tables: List<String>,
     val hostCapability: HostCapability?,
+    /** Token may read the admin schema introspection family; absent on older servers. */
+    val schemaRead: Boolean = false,
 ) {
     companion object {
         fun fromJson(e: JsonElement) =
@@ -119,6 +121,7 @@ data class TokenInfo(
                 TokenInfo(
                     it.s("id"), it.s("name"), it.l("createdAt"), it.b("revoked"), it.optLong("expiresAt"), it.b("readOnly"),
                     it.strs("tables"), it.opt("hostCapability")?.let { h -> HostCapability.fromJson(h) },
+                    it.b("schemaRead"),
                 )
             }
     }

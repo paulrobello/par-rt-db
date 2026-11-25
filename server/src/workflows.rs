@@ -113,6 +113,12 @@ pub struct WorkflowRow {
     pub enqueuer: Option<crate::auth::EnqueuerIdentity>,
 }
 
+/// Request-path cold guard: single-flight once per database and pool after success.
+/// Startup paths keep using the uncached ensure for table self-healing.
+pub async fn ensure_table_cached(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
+    crate::ddl::ensure_side_table(crate::ddl::SideTableGuard::Workflows, pool, db).await
+}
+
 /// `CREATE TABLE IF NOT EXISTS` for databases that predate this feature.
 /// Mirrors `scheduler::ensure_table`; called once at scheduler startup
 /// (`run_scheduler`), alongside the `scheduled_txns` ensure.
@@ -275,7 +281,7 @@ pub async fn start(
     // ordered against this insert, so ensure the table inline too or a
     // cold-db insert can lose the race and error once.
     state.realtime.committers.ensure_spawned(db).await?;
-    ensure_table(&state.pool, db).await?;
+    ensure_table_cached(&state.pool, db).await?;
     insert(
         &state.pool,
         db,

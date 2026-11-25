@@ -156,7 +156,7 @@ async fn stream(
     };
     let nothing_allowed = !req.tables.is_empty() && effective.is_empty();
 
-    change_log::ensure_table(&state.pool, db).await?;
+    change_log::ensure_table_cached(&state.pool, db).await?;
     let mut wake = state.realtime.op_feed.subscribe();
     let head = change_log::head(&state.pool, db).await?;
     if let Some(epoch) = &req.feed_epoch

@@ -58,6 +58,8 @@ pub(crate) struct MintTokenRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) schema_read: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tables: Option<&'a [String]>,
     /// Host machine authorization: absent (`skip_serializing_if`) when
     /// `None`, minting legacy semantics unchanged. The server's
@@ -77,6 +79,8 @@ pub struct MintTokenOptions {
     pub expires_at: Option<i64>,
     /// `readOnly` on the wire. `None` = read-write (server default).
     pub read_only: Option<bool>,
+    /// `schemaRead` on the wire. `None` = no schema introspection access.
+    pub schema_read: Option<bool>,
     /// `tables` allowlist on the wire. `None` = all tables (server default).
     pub tables: Option<Vec<String>>,
     /// Host machine authorization: the `hostCapability` the token carries.
@@ -256,6 +260,9 @@ pub struct TokenInfo {
     /// servers that omit the field.
     #[serde(default)]
     pub read_only: bool,
+    /// Schema introspection access. Defaults to `false` for older servers.
+    #[serde(default)]
+    pub schema_read: bool,
     /// `null` = all tables. Defaults to `None` for older servers that
     /// omit the field.
     #[serde(default)]

@@ -47,7 +47,7 @@ pub(crate) async fn upload_handler(
         return Err(RtDbError::read_only());
     }
     check_http_rate_limits(&state, &principal, &db).await?;
-    storage::ensure_table(&state.pool, &db).await?; // revive storage for old dbs
+    storage::ensure_table_cached(&state.pool, &db).await?; // revive storage for old dbs
 
     // `max_file_size` is admin-mutable via PATCH /admin/config; clamp to the
     // compile-time HARD_MAX_FILE_SIZE so a misconfigured persisted row (or a
@@ -830,7 +830,7 @@ pub(crate) async fn storage_list_handler(
 ) -> Result<Json<StorageListResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     check_http_rate_limits(&state, &principal, &db).await?;
-    storage::ensure_table(&state.pool, &db).await?;
+    storage::ensure_table_cached(&state.pool, &db).await?;
     let limit = parse_page_limit(&q)?;
     let offset = parse_page_offset(&q)?;
     let files: Vec<storage::FileMeta> = storage::list(&state.pool, &db, limit, offset)

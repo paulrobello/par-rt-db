@@ -103,9 +103,9 @@ class AdminMember(_Wire):
 
 class TokenInfo(_Wire):
     """``GET /admin/tokens`` row — ``{id, name, createdAt, revoked, expiresAt,
-    readOnly, tables, hostCapability?}``.
+    readOnly, tables, schemaRead, hostCapability?}``.
 
-    The last three fields default so an older server that omits them still
+    The optional fields default so an older server that omits them still
     deserializes (matches the server's ``#[serde(default)]`` on
     ``TokenRow``); a current server always sends them. ``expiresAt``/``tables``
     are ``None`` for a full-access token; ``readOnly`` is ``False`` for a
@@ -122,6 +122,7 @@ class TokenInfo(_Wire):
     expires_at: int | None = None
     read_only: bool = False
     tables: list[str] | None = None
+    schema_read: bool = False
     host_capability: HostCapability | None = None
 
 

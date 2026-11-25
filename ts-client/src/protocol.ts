@@ -728,6 +728,8 @@ export interface AuthedUser {
   githubId?: number | null;
   /** Stable opaque identity of a validated user principal (rtdb_auth.users.id). Absent on the wire for machine tokens. Never the raw provider subject. */
   userId?: string | null;
+  /** The bearer-mode session's public id, present only when the validated session row carries a stamped revoke capability (the /auth/session/verify binding target). Cookie-mode and machine principals omit the key. */
+  sessionId?: string | null;
 }
 
 /** One entry in a presence room's member list. Mirrors server
