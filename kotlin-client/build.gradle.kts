@@ -1,6 +1,6 @@
 plugins {
-    kotlin("jvm") version "2.4.21"
-    kotlin("plugin.serialization") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.serialization") version "2.5.0"
     // ENH-054: JaCoCo (bundled with Gradle, unlike Kover which breaks on
     // KotlinWithJavaCompilation) produces the XML line-coverage report the
     // in_memory engine floor check parses. Local coverage leg only —

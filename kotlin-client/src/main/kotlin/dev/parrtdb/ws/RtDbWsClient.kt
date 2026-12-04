@@ -202,6 +202,8 @@ class RtDbWsClient(
         }
     }
 
+    // Kotlin 2.5's RETURN_VALUE_NOT_USED check flags the deliberate fire-and-forget sends below.
+    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun heartbeat() {
         while (true) {
             delay(options.heartbeatMs)
@@ -211,6 +213,7 @@ class RtDbWsClient(
         }
     }
 
+    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun replay(c: WsSession) {
         val (subList, roomList, feedFrames) =
             synchronized(lock) {
@@ -251,6 +254,7 @@ class RtDbWsClient(
         }
     }
 
+    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun feedEvents(msg: ServerMessage.FeedEvents) {
         var ackSeq: Long? = null
         synchronized(lock) {
@@ -279,6 +283,7 @@ class RtDbWsClient(
         synchronized(lock) { pending.remove(corr) }?.complete(msg)
     }
 
+    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun presenceFrame(name: String, fold: (Room) -> PresenceFold.Outcome) {
         var resync: JsonElement? = null
         var targets: List<Channel<List<PresenceMember>>> = emptyList()
@@ -354,6 +359,7 @@ class RtDbWsClient(
      * and is never retried. Cancelling collection sends `feedUnsubscribe`. Delivery is at-least-once
      * across epochs; dedupe key is `(feedEpoch, seq)`.
      */
+    @Suppress("RETURN_VALUE_NOT_USED")
     fun watchChanges(tables: List<String> = emptyList(), since: Long? = null, feedEpoch: String? = null): Flow<ChangeFeedBatch> =
         flow {
             val id = newCorrelationId()

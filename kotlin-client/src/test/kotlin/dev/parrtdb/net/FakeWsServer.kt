@@ -112,6 +112,7 @@ class FakeWsServer : AutoCloseable {
     }
 
     /** Drops the TCP connection without a close frame. */
+    @Suppress("RETURN_VALUE_NOT_USED")
     fun dropClient() {
         runCatching { sock?.close() }
     }
@@ -120,6 +121,7 @@ class FakeWsServer : AutoCloseable {
     fun next(timeoutMs: Long = 5000): String =
         received.poll(timeoutMs, TimeUnit.MILLISECONDS) ?: error("timed out waiting for a client frame")
 
+    @Suppress("RETURN_VALUE_NOT_USED")
     override fun close() {
         runCatching { ss.close() }
         dropClient()

@@ -85,7 +85,7 @@ base64.workspace = true
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
-croner = "4"
+croner = "5"
 # Declarative field constraints: push-time pattern validation (and the write
 # path's `is_match`) under the `regex` crate's unanchored-search semantics.
 regex = "1"
