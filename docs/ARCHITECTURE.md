@@ -1364,10 +1364,14 @@ authoritative persisted row while holding it, and publishes the `rtdb_config`
 NOTIFY channel; a sibling listener reloads the row into the local `ArcSwap`
 on every notification and every listener (re)connect (ARC-201), retrying a
 reload that fails until it succeeds — so a patch on one replica converges the
-others without restart, and a sequenced patch
-chain never reverts an earlier patch (two replicas patching in the same
-instant remains a documented residual: the reload happens at lock-acquire,
-not under a cross-replica CAS). The `CorsLayer` is built once but its
+others without restart, and a sequenced patch chain never reverts an earlier
+patch (two replicas patching in the same instant remains a documented
+residual: the reload happens at lock-acquire, not under a cross-replica CAS).
+That listener and the write-set listener's reconnect sweep depend on seeing
+a lost connection, so their loops poll `PgListener::try_recv` with eager
+reconnect switched off: sqlx 0.9's `recv` reconnects on its own without
+reporting the loss, and only a reported loss brings the loop back round to
+reload or sweep. The `CorsLayer` is built once but its
 origin check is an `AllowOrigin::predicate` that re-reads live
 `allowed_origins` per request. `GET /admin/config` is structurally redacted —
 `admin_key`, OAuth secrets, and `database_url` are configured-bools, never
