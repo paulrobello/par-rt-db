@@ -186,6 +186,12 @@ function Board({ projectId }: { projectId: string }) {
 }
 ```
 
+```ts
+// Point read by id: `get` is on the table surface (`api.<table>.get(id)`),
+// not on the query builder that `api.<table>.query()` returns.
+const item = await client.query(api.items.get(itemId)); // Doc<typeof schema, "items"> | null
+```
+
 ### Authentication & token storage
 
 The server's recommended auth mode is **cookie mode**: after OAuth sign-in the

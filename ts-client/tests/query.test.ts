@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { encodeCursor, decodeCursor } from "../src/pagination.js";
-import { createApi } from "../src/query.js";
+import { createApi, TableQuery } from "../src/query.js";
 import { defineSchema, defineTable, t } from "../src/schema.js";
 import type { FilterExpr } from "../src/protocol.js";
 
@@ -158,6 +158,17 @@ describe("query builder", () => {
       order: "desc",
       take: 10,
     });
+  });
+});
+
+describe("point read", () => {
+  it("lives on the table surface; the query builder has no get", () => {
+    expect(api.items.get("abc")).toEqual({ json: { table: "items", get: "abc" } });
+    expect(Object.getOwnPropertyNames(TableQuery.prototype)).not.toContain("get");
+    // @ts-expect-error - read one doc with api.<table>.get(id); a builder started with query() ends in a terminal such as first() or collect()
+    const readThroughTheBuilder = (): unknown => api.items.query().get("abc");
+    // Never called: the point is that the call does not typecheck.
+    expect(typeof readThroughTheBuilder).toBe("function");
   });
 });
 

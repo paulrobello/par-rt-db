@@ -75,7 +75,7 @@ export class TableQuery<DocT, Indexes extends string> {
    * and synthetics like `_searchSnippet` — always present; listing one is an
    * accepted no-op). Calling with no arguments (`fields()`) is the meaningful
    * system-fields-only (ids-only) view. Composes with every doc-bearing
-   * terminal (get/collect/first/unique/paginate and the search family);
+   * terminal (collect/first/unique/paginate and the search family);
    * doc-less terminals (count/distinct/aggregate) are unaffected. Not a
    * terminal. Unknown names are rejected `BAD_REQUEST` by the server (and the
    * in-memory harness) at compile time. */
