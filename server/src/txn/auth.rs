@@ -8,8 +8,32 @@ use crate::ddl::pg_table;
 use crate::dsl::{StepTableExt, filter_matches};
 use crate::error::RtDbError;
 use crate::scheduler;
-use crate::schema::TableDef;
-use crate::txn::{Step, StepCtx, Transaction, row_visible_to};
+use crate::schema::{SchemaDef, SchemaDefExt, TableDef};
+use crate::txn::{Step, StepCtx, Transaction, enforce_insert_only, row_visible_to};
+
+/// Per-step guard rails, run before any step's work: the host-capability
+/// operation gate, then — for steps that name a table — the `ParMeshV1`
+/// schema contract, the machine-token table allowlist, and the `insertOnly`
+/// gate. ENH-005 Task 4: a scoped token cannot write a forbidden table via
+/// any step variant. `tables = None` (admin/scheduled/`User`/full-access
+/// machine tokens) bypasses; the gate is a pure read. Runs inside the sqlx
+/// tx so a `Forbidden` returns via `?` before commit and rolls back the
+/// whole transaction. The schedule control-flow steps carry no table
+/// (`table() == None`); `Step::Schedule` checks its NESTED steps
+/// recursively in `step_schedule`.
+pub(crate) fn authorize_step(
+    step: &Step,
+    ctx: &PrincipalCtx,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    crate::auth::host_policy::operation(ctx, step)?;
+    if let Some(table) = step.table() {
+        crate::auth::host_policy::schema_contract(ctx, table, schema.table(table)?)?;
+        authorize_table(ctx, table)?;
+        enforce_insert_only(ctx, schema, table, step)?;
+    }
+    Ok(())
+}
 
 // ARC-202: the wire types this module used to define live in `dsl.rs` now;
 // re-exported so every `crate::txn::` path (and the integration tests'

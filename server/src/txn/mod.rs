@@ -21,13 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqlx::PgPool;
 use tracing::Instrument;
 
-use crate::auth::{PrincipalCtx, authorize_table};
+use crate::auth::PrincipalCtx;
 use crate::db::now_ms;
 use crate::ddl::pg_schema;
-use crate::dsl::StepTableExt;
 use crate::error::{ErrorCode, RtDbError};
 use crate::schema::SchemaDef;
-use crate::schema::SchemaDefExt;
 
 // ARC-202: the wire types this module used to define live in `dsl.rs` now;
 // re-exported so every `crate::txn::` path (and the integration tests'
@@ -464,143 +462,9 @@ pub async fn execute_txn_with_side(
         if deadline.is_some_and(|value| now_ms() >= value) {
             return Err(RtDbError::precondition("transaction deadline expired"));
         }
-        for step in &txn.steps {
-            crate::auth::host_policy::operation(sctx.ctx, step)?;
-            if let Some(table) = step.table() {
-                crate::auth::host_policy::schema_contract(
-                    sctx.ctx,
-                    table,
-                    sctx.schema.table(table)?,
-                )?;
-            }
-            // ENH-005 Task 4: gate each step against the machine-token table
-            // allowlist BEFORE any work. A scoped token cannot write a forbidden
-            // table via any step variant. `tables = None` (admin/scheduled/`User`/
-            // full-access machine tokens) bypasses; the gate is a pure read. Runs
-            // inside the sqlx tx so a `Forbidden` returns via `?` before commit and
-            // rolls back the whole transaction. The schedule control-flow steps
-            // carry no table (`table() == None`); `Step::Schedule` checks its
-            // NESTED steps recursively in `step_schedule`.
-            if let Some(table) = step.table() {
-                authorize_table(sctx.ctx, table)?;
-                enforce_insert_only(sctx.ctx, sctx.schema, table, step)?;
-            }
-            match step {
-                Step::Insert { table, doc } => step_insert(&mut sctx, table, doc).await?,
-                Step::InsertMany { table, docs } => {
-                    step_insert_many(&mut sctx, table, docs).await?
-                }
-                Step::UpsertMany { table, index, docs } => {
-                    step_upsert_many(&mut sctx, table, index, docs).await?
-                }
-                Step::Patch { table, id, fields } => {
-                    step_patch(&mut sctx, table, id, fields).await?
-                }
-                Step::AdjustCounter {
-                    table,
-                    id,
-                    field,
-                    delta,
-                    min,
-                    max,
-                    expected,
-                } => {
-                    step_adjust_counter(
-                        &mut sctx,
-                        table,
-                        id,
-                        field,
-                        *delta,
-                        *min,
-                        *max,
-                        expected.as_ref(),
-                    )
-                    .await?
-                }
-                Step::Replace { table, id, doc } => step_replace(&mut sctx, table, id, doc).await?,
-                Step::Delete { table, id } => step_delete(&mut sctx, table, id).await?,
-                Step::Undelete { table, id } => step_undelete(&mut sctx, table, id).await?,
-                Step::ExpectVersion { table, id, version } => {
-                    step_expect_version(&mut sctx, table, id, *version).await?
-                }
-                Step::ExpectFields {
-                    table,
-                    id,
-                    expected,
-                } => step_expect_fields(&mut sctx, table, id, expected).await?,
-                Step::ExpectBefore { .. } => sctx.results.push(serde_json::Value::Null),
-                Step::ExpectAbsent { table, index, eq } => {
-                    step_expect_absent(&mut sctx, table, index, eq).await?
-                }
-                Step::ExpectNoMatch { table, filter } => {
-                    step_expect_no_match(&mut sctx, table, filter).await?
-                }
-                Step::Upsert {
-                    table,
-                    index,
-                    eq,
-                    insert,
-                    patch,
-                } => step_upsert(&mut sctx, table, index, eq, insert, patch).await?,
-                Step::PatchByQuery {
-                    table,
-                    filter,
-                    patch,
-                    limit,
-                } => step_patch_by_query(&mut sctx, table, filter, patch, *limit).await?,
-                Step::DeleteByQuery {
-                    table,
-                    filter,
-                    limit,
-                } => step_delete_by_query(&mut sctx, table, filter, *limit).await?,
-                Step::Schedule {
-                    when,
-                    txn,
-                    external,
-                } => step_schedule(&mut sctx, when, txn, external.is_some_and(|e| e)).await?,
-                Step::CancelSchedule { id } => step_cancel_schedule(&mut sctx, id).await?,
-                Step::StartWorkflow { spec } => step_start_workflow(&mut sctx, spec).await?,
-                Step::CancelWorkflow { id } => step_cancel_workflow(&mut sctx, id).await?,
-            }
-        }
+        steps::run_steps(&mut sctx, &txn.steps).await?;
 
-        // Durable change-feed stamp — INSIDE the transaction, so the documents
-        // and their change rows commit (or roll back) together. This is the
-        // mutate/scheduled/workflow choke point; the reaper/merge/migrate arms
-        // append on their own transactions (see the change-feed design spec).
-        // The tables are ensured at committer startup and db creation, so the
-        // append itself never needs DDL.
-        // ARC-003: record the dedup row in the SAME transaction as the writes,
-        // so "committed" and "deduplicated" are atomic — a crash between the
-        // write and a post-commit cache fill can no longer let a takeover
-        // resubmit re-apply an already-committed mutation. A `false` return
-        // means the key was already committed; rolling back here leaves the
-        // first execution's result in place for the caller to replay.
-        if let Some((key, ttl)) = idem {
-            let inserted = crate::mutation_log::store_on(&mut tx, db, key, &results, ttl).await?;
-            if !inserted {
-                return Err(RtDbError::internal(IDEMPOTENCY_REPLAY_MSG));
-            }
-        }
-
-        // ENH-047: the audit and webhook side-writes join the write's
-        // transaction (before `change_log::append`, mirroring the previous
-        // tap order) so they commit or roll back together with the documents
-        // — a crash between commit and enqueue can no longer lose audit rows
-        // or webhook deliveries. An insert failure propagates (`?`), rolling
-        // the whole write back: the intended outbox semantics (documented in
-        // docs/ARCHITECTURE.md). These are server-owned global tables ensured
-        // at boot, so a failure means Postgres is unhealthy.
-        if side.audit {
-            crate::audit::write_audit_rows_on(&mut tx, db, owner, side.source, &write_set.ops)
-                .await?;
-        }
-        if side.webhooks {
-            crate::webhook::enqueue_for_ops_on(&mut tx, db, owner, side.source, &write_set.ops)
-                .await?;
-        }
-
-        crate::change_log::append(&mut tx, pg_schema_name.as_str(), &write_set).await?;
+        write_txn_tail(&mut sctx, idem, side).await?;
 
         // All asynchronous document, dedup and outbox work is still rollbackable here.
         if deadline.is_some_and(|value| now_ms() >= value) {
@@ -611,6 +475,68 @@ pub async fn execute_txn_with_side(
     }
     .instrument(span)
     .await
+}
+
+/// The non-document rows that share the documents' transaction, written
+/// after the last step and before the commit: the idempotency dedup row,
+/// the audit and webhook side-writes `side` requests, and the change-feed
+/// stamp. Any failure propagates and rolls the whole write back.
+async fn write_txn_tail(
+    sctx: &mut StepCtx<'_>,
+    idem: Option<(&str, i64)>,
+    side: TxnSideWrites,
+) -> Result<(), RtDbError> {
+    // ARC-003: record the dedup row in the SAME transaction as the writes,
+    // so "committed" and "deduplicated" are atomic — a crash between the
+    // write and a post-commit cache fill can no longer let a takeover
+    // resubmit re-apply an already-committed mutation. A `false` return
+    // means the key was already committed; rolling back here leaves the
+    // first execution's result in place for the caller to replay.
+    if let Some((key, ttl)) = idem {
+        let inserted =
+            crate::mutation_log::store_on(sctx.tx, sctx.db, key, sctx.results, ttl).await?;
+        if !inserted {
+            return Err(RtDbError::internal(IDEMPOTENCY_REPLAY_MSG));
+        }
+    }
+
+    // ENH-047: the audit and webhook side-writes join the write's
+    // transaction (before `change_log::append`, mirroring the previous
+    // tap order) so they commit or roll back together with the documents
+    // — a crash between commit and enqueue can no longer lose audit rows
+    // or webhook deliveries. An insert failure propagates (`?`), rolling
+    // the whole write back: the intended outbox semantics (documented in
+    // docs/ARCHITECTURE.md). These are server-owned global tables ensured
+    // at boot, so a failure means Postgres is unhealthy.
+    if side.audit {
+        crate::audit::write_audit_rows_on(
+            sctx.tx,
+            sctx.db,
+            sctx.owner,
+            side.source,
+            &sctx.write_set.ops,
+        )
+        .await?;
+    }
+    if side.webhooks {
+        crate::webhook::enqueue_for_ops_on(
+            sctx.tx,
+            sctx.db,
+            sctx.owner,
+            side.source,
+            &sctx.write_set.ops,
+        )
+        .await?;
+    }
+
+    // Durable change-feed stamp — INSIDE the transaction, so the documents
+    // and their change rows commit (or roll back) together. This is the
+    // mutate/scheduled/workflow choke point; the reaper/merge/migrate arms
+    // append on their own transactions (see the change-feed design spec).
+    // The tables are ensured at committer startup and db creation, so the
+    // append itself never needs DDL.
+    crate::change_log::append(sctx.tx, sctx.pg_schema_name, sctx.write_set).await?;
+    Ok(())
 }
 
 /// No-side-write form of [`execute_txn_with_side`]: the audit/webhook taps
@@ -653,8 +579,8 @@ mod steps;
 use admission::TxnAdmission;
 
 pub(crate) use auth::{
-    authorize_spec_tables, authorize_txn_tables, check_owner, check_owner_doc, doc_visible_to,
-    step_cancel_schedule, step_cancel_workflow, step_schedule, step_start_workflow,
+    authorize_spec_tables, authorize_step, authorize_txn_tables, check_owner, check_owner_doc,
+    doc_visible_to,
 };
 pub(crate) use cascade::{CascadeCtx, delete_row_cascade, has_on_delete_children};
 pub(crate) use row_ops::{
@@ -665,10 +591,4 @@ pub(crate) use stamp::{
     apply_defaults, stamp_authorize, stamp_auto_increment, stamp_computed, stamp_owner,
     stamp_ttl_default, stamp_updated_at, verify_authorize_doc,
 };
-pub(crate) use steps::{
-    StepCtx, step_adjust_counter, step_delete, step_delete_by_query, step_expect_absent,
-    step_expect_fields, step_expect_no_match, step_expect_version, step_insert, step_insert_many,
-    step_patch, step_patch_by_query, step_replace, step_undelete, step_upsert, step_upsert_many,
-};
-
-pub(crate) use steps::{counter_next, counter_value};
+pub(crate) use steps::{StepCtx, counter_next, counter_value};

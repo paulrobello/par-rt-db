@@ -1,4 +1,4 @@
-//! The per-step step_* handlers execute_txn dispatches to, the shared StepCtx borrow bundle, and the moved unit tests (ARC-008 split; pure move from the former single-file `txn.rs`).
+//! The step dispatch loop (`run_steps`), the per-step step_* handlers it dispatches to, the shared StepCtx borrow bundle, and the moved unit tests (ARC-008 split; pure move from the former single-file `txn.rs`).
 
 use std::collections::HashSet;
 
@@ -13,10 +13,14 @@ use crate::db::now_ms;
 use crate::ddl::pg_table;
 use crate::error::{ErrorCode, RtDbError};
 use crate::schema::{FieldType, SchemaDef, SchemaDefExt, TableDefExt};
+use crate::txn::auth::{
+    step_cancel_schedule, step_cancel_workflow, step_schedule, step_start_workflow,
+};
 use crate::txn::{
-    CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, WriteSet, apply_defaults, apply_patch,
-    check_owner, check_owner_doc, delete_row_cascade, doc_visible_to, stamp_authorize,
-    stamp_auto_increment, stamp_owner, stamp_ttl_default, stamp_updated_at, verify_authorize_doc,
+    CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, Step, WriteSet, apply_defaults, apply_patch,
+    authorize_step, check_owner, check_owner_doc, delete_row_cascade, doc_visible_to,
+    stamp_authorize, stamp_auto_increment, stamp_owner, stamp_ttl_default, stamp_updated_at,
+    verify_authorize_doc,
 };
 use crate::txn::{
     apply_update, do_expect_version, do_insert, do_patch, do_replace, do_soft_delete, eq_lookup,
@@ -48,6 +52,89 @@ pub(crate) struct StepCtx<'a> {
     pub(crate) write_set: &'a mut WriteSet,
     pub(crate) results: &'a mut Vec<serde_json::Value>,
 }
+/// Run `steps` in order inside `sctx`'s open transaction: each step passes
+/// the [`authorize_step`] guard rails before its write runs, and any step's
+/// error aborts the whole transaction through the caller's `?`.
+pub(crate) async fn run_steps(sctx: &mut StepCtx<'_>, steps: &[Step]) -> Result<(), RtDbError> {
+    for step in steps {
+        authorize_step(step, sctx.ctx, sctx.schema)?;
+        match step {
+            Step::Insert { table, doc } => step_insert(sctx, table, doc).await?,
+            Step::InsertMany { table, docs } => step_insert_many(sctx, table, docs).await?,
+            Step::UpsertMany { table, index, docs } => {
+                step_upsert_many(sctx, table, index, docs).await?
+            }
+            Step::Patch { table, id, fields } => step_patch(sctx, table, id, fields).await?,
+            Step::AdjustCounter {
+                table,
+                id,
+                field,
+                delta,
+                min,
+                max,
+                expected,
+            } => {
+                step_adjust_counter(
+                    sctx,
+                    table,
+                    id,
+                    field,
+                    *delta,
+                    *min,
+                    *max,
+                    expected.as_ref(),
+                )
+                .await?
+            }
+            Step::Replace { table, id, doc } => step_replace(sctx, table, id, doc).await?,
+            Step::Delete { table, id } => step_delete(sctx, table, id).await?,
+            Step::Undelete { table, id } => step_undelete(sctx, table, id).await?,
+            Step::ExpectVersion { table, id, version } => {
+                step_expect_version(sctx, table, id, *version).await?
+            }
+            Step::ExpectFields {
+                table,
+                id,
+                expected,
+            } => step_expect_fields(sctx, table, id, expected).await?,
+            Step::ExpectBefore { .. } => sctx.results.push(serde_json::Value::Null),
+            Step::ExpectAbsent { table, index, eq } => {
+                step_expect_absent(sctx, table, index, eq).await?
+            }
+            Step::ExpectNoMatch { table, filter } => {
+                step_expect_no_match(sctx, table, filter).await?
+            }
+            Step::Upsert {
+                table,
+                index,
+                eq,
+                insert,
+                patch,
+            } => step_upsert(sctx, table, index, eq, insert, patch).await?,
+            Step::PatchByQuery {
+                table,
+                filter,
+                patch,
+                limit,
+            } => step_patch_by_query(sctx, table, filter, patch, *limit).await?,
+            Step::DeleteByQuery {
+                table,
+                filter,
+                limit,
+            } => step_delete_by_query(sctx, table, filter, *limit).await?,
+            Step::Schedule {
+                when,
+                txn,
+                external,
+            } => step_schedule(sctx, when, txn, external.is_some_and(|e| e)).await?,
+            Step::CancelSchedule { id } => step_cancel_schedule(sctx, id).await?,
+            Step::StartWorkflow { spec } => step_start_workflow(sctx, spec).await?,
+            Step::CancelWorkflow { id } => step_cancel_workflow(sctx, id).await?,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn step_insert(
     sctx: &mut StepCtx<'_>,
     table: &str,
