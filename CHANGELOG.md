@@ -647,6 +647,16 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **Multi-instance LISTEN reconnect recovery now runs (cards `01a247295`,
+  `01a246eda`).** Under sqlx 0.9 `PgListener::recv` reconnects on its own
+  after a lost connection without reporting it, so two recovery paths written
+  against an error-returning `recv` never ran: the write-set listener's
+  ARC-205 sweep (a shadow replica kept stale live-query results until the
+  next write touched those tables) and the config listener's
+  reload-on-reconnect (a replica kept stale hot config until the next patch).
+  Both listeners now poll `try_recv` with eager reconnect off and run their
+  recovery on the reported loss. The config listener also retries a failed
+  reload instead of dropping that notification. `RTDB_MULTI_INSTANCE` only.
 - **The remaining five request-path schedule cold guards no longer run
   scheduler DDL per op (card `01a1f99b`).** The `38a98a6` memoization missed
   the WS `ListSchedules`/cancel/pause/resume arms and the three

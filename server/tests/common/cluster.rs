@@ -540,6 +540,27 @@ pub async fn replica(
     replica_state(pool, &opts).await
 }
 
+/// A pool whose sessions carry `app` as their `application_name`, so a test
+/// can find exactly one replica's sessions in `pg_stat_activity`.
+pub fn named_pool(app: &str) -> PgPool {
+    let options = crate::common::test_config()
+        .database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("parse test database url")
+        .application_name(app);
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .idle_timeout(Duration::from_secs(1))
+        .acquire_timeout(crate::common::TEST_POOL_ACQUIRE_TIMEOUT)
+        .connect_lazy_with(options)
+}
+
+/// A replica on its own pool, for tests that single one out: terminate its
+/// LISTEN sessions, or starve its pool. The caller keeps it alive.
+pub async fn standalone_replica(pool: &PgPool, opts: ReplicaOpts) -> Replica {
+    spawn_replica(pool, "", opts).await
+}
+
 pub async fn shared_pool() -> PgPool {
     let config = crate::common::test_config();
     let pool = crate::common::test_shared_pool(&config.database_url, 30)

@@ -1362,8 +1362,9 @@ mutate-dedup time via the same shared `Arc`); `PATCH /admin/config` validates
 path additionally single-flights on `runtime.config_lock`, re-reads the
 authoritative persisted row while holding it, and publishes the `rtdb_config`
 NOTIFY channel; a sibling listener reloads the row into the local `ArcSwap`
-on every notification and every listener (re)connect (ARC-201) — so a patch
-on one replica converges the others without restart, and a sequenced patch
+on every notification and every listener (re)connect (ARC-201), retrying a
+reload that fails until it succeeds — so a patch on one replica converges the
+others without restart, and a sequenced patch
 chain never reverts an earlier patch (two replicas patching in the same
 instant remains a documented residual: the reload happens at lock-acquire,
 not under a cross-replica CAS). The `CorsLayer` is built once but its

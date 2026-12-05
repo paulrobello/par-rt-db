@@ -22,7 +22,7 @@ const TEST_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// a test-state pool holds one connection, and under host+DB contention a
 /// single checkout can outlive 30s). 60s turns that spurious hard failure into
 /// a slow-but-green acquire; a genuinely stuck query still fails, just later.
-const TEST_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TEST_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 /// ARC-008: per-binary ceiling on concurrent test-state setups (pool connect +
 /// `db::bootstrap`). Every `test_state*` call opens a fresh pool and runs
 /// bootstrap DDL; with the default test-thread parallelism that is a burst of

@@ -81,6 +81,13 @@ static LISTENER_READY: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 > = std::sync::OnceLock::new();
 
+/// Test-support readiness marks for the config listener's recovery paths:
+/// a reload that failed and is being retried, and a lost connection.
+#[cfg(any(test, feature = "test-support"))]
+pub const CONFIG_RELOAD_FAILED: &str = "rtdb_config:reload-failed";
+#[cfg(any(test, feature = "test-support"))]
+pub const CONFIG_CONNECTION_LOST: &str = "rtdb_config:connection-lost";
+
 #[cfg(any(test, feature = "test-support"))]
 fn mark_listener_ready(instance_id: &str, channel: &str) {
     LISTENER_READY
@@ -470,8 +477,15 @@ pub async fn run_schema_listener(
 /// after EVERY successful (re)connect — that single step both catches the
 /// boot race (a patch persisted between this replica's boot-time `load_hot`
 /// and its first LISTEN) and replays any notifications lost to a disconnect
-/// gap. Each notification then triggers one reload. Reads only: no write and
-/// no committer interaction.
+/// gap. Each notification then triggers one reload, and a reload that fails
+/// is retried until it succeeds (`reload_with_retry`). Reads only: no write
+/// and no committer interaction.
+///
+/// sqlx 0.9's `PgListener::recv` reconnects on its own after a lost connection
+/// without reporting it, which would skip the reload-on-reconnect above. The
+/// loop therefore polls `try_recv` with eager reconnect switched off: a lost
+/// connection is reported as `Ok(None)`, and breaking out to the outer loop
+/// is what reconnects and reloads.
 pub async fn run_config_listener(
     pool: PgPool,
     hot: Arc<arc_swap::ArcSwap<crate::config::HotConfig>>,
@@ -500,22 +514,27 @@ pub async fn run_config_listener(
             tokio::time::sleep(backoff).await;
             continue;
         }
+        listener.eager_reconnect(false);
         // Reload-on-(re)connect: boot catch-up and disconnect-gap replay in
         // one idempotent step (see the doc above).
-        if let Err(e) = crate::config::reload_hot_into(&pool, &hot).await {
-            tracing::error!(
-                error = %e,
-                "config listener: post-connect reload failed; continuing (the next notification or reconnect retries)"
-            );
-        }
+        reload_with_retry(&pool, &hot, &own_instance_id, backoff).await;
         tracing::info!(
             "config listener: LISTENing on '{}' for cross-replica hot-config coherence (instance_id={})",
             CONFIG_CHANNEL,
             own_instance_id
         );
         loop {
-            let notif = match listener.recv().await {
-                Ok(n) => n,
+            let notif = match listener.try_recv().await {
+                Ok(Some(n)) => n,
+                Ok(None) => {
+                    tracing::warn!(
+                        "config listener: connection lost; reconnecting in {:?}",
+                        backoff
+                    );
+                    #[cfg(any(test, feature = "test-support"))]
+                    mark_listener_ready(&own_instance_id, CONFIG_CONNECTION_LOST);
+                    break;
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -530,11 +549,38 @@ pub async fn run_config_listener(
             if notif.payload() == own_instance_id {
                 continue;
             }
-            if let Err(e) = crate::config::reload_hot_into(&pool, &hot).await {
+            reload_with_retry(&pool, &hot, &own_instance_id, backoff).await;
+        }
+        tokio::time::sleep(backoff).await;
+    }
+}
+
+/// One authoritative reload of the `rtdb_config` row into `hot`, retried
+/// every `backoff` until it succeeds. Postgres never redelivers a consumed
+/// notification, so a failed reload (a pool acquire timeout, an undecodable
+/// row) must not be dropped: this replica would keep stale limits until an
+/// unrelated later patch. While a retry waits, further notifications only
+/// queue on the listener connection and resolve to idempotent reloads once
+/// this returns.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
+async fn reload_with_retry(
+    pool: &PgPool,
+    hot: &Arc<arc_swap::ArcSwap<crate::config::HotConfig>>,
+    instance_id: &str,
+    backoff: std::time::Duration,
+) {
+    loop {
+        match crate::config::reload_hot_into(pool, hot).await {
+            Ok(()) => return,
+            Err(e) => {
                 tracing::error!(
                     error = %e,
-                    "config listener: reload failed; continuing"
+                    "config listener: reload failed; retrying in {:?}",
+                    backoff
                 );
+                #[cfg(any(test, feature = "test-support"))]
+                mark_listener_ready(instance_id, CONFIG_RELOAD_FAILED);
+                tokio::time::sleep(backoff).await;
             }
         }
     }
@@ -597,6 +643,11 @@ pub async fn run_write_set_listener(
             tokio::time::sleep(backoff).await;
             continue;
         }
+        // sqlx 0.9 reconnects inside `recv()` without reporting a lost
+        // connection, which would skip the sweep below on every reconnect;
+        // `try_recv` reports it, and breaking out is what brings the loop
+        // back here.
+        listener.eager_reconnect(false);
         if ever_connected {
             // ARC-205: the previous LISTEN connection died and everything
             // published on `rtdb_write_sets` while it was down is gone.
@@ -617,8 +668,9 @@ pub async fn run_write_set_listener(
         #[cfg(any(test, feature = "test-support"))]
         mark_listener_ready(&own_instance_id, WRITE_SET_CHANNEL);
         loop {
-            let notif = match listener.recv().await {
-                Ok(n) => n,
+            let notif = match listener.try_recv().await {
+                Ok(Some(n)) => n,
+                Ok(None) => break,
                 Err(e) => {
                     tracing::warn!(
                         error = %e,

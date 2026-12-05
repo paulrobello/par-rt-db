@@ -44,6 +44,7 @@ mod image_transform_test;
 mod insert_many_test;
 mod insert_only_test;
 mod json_schema_test;
+mod listener_recovery_test;
 mod lookup_test;
 mod merge_test;
 mod migration_test;
