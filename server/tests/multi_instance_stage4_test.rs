@@ -802,7 +802,10 @@ async fn lease_backend_termination_demotes_owner() -> anyhow::Result<()> {
 
     // A's next write must not execute unlocked: after B owns the lease, A's
     // write either forwards to B (lands once) or CONFLICTs (then B's write
-    // lands once via retry). Interleave concurrent writes from both sides;
+    // lands once via retry). A write that reaches A's committer as it shuts
+    // down after the demotion gets an internal shutdown error, which
+    // mutate_until_landed retries like CONFLICT. Interleave concurrent writes
+    // from both sides;
     // total rows must equal total landed writes — no lost updates, no
     // double-applies.
     let mut handles = Vec::new();

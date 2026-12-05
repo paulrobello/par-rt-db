@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use rtdb_server::AppState;
 use rtdb_server::auth::PrincipalCtx;
-use rtdb_server::error::ErrorCode;
+use rtdb_server::error::{ErrorCode, RtDbError};
 use rtdb_server::protocol::{ClientMessage, ServerMessage};
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::txn::{Step, Transaction, TxnOutcome, WriteSet};
@@ -587,6 +587,22 @@ pub fn insert_item(title: &str) -> Transaction {
     }
 }
 
+/// Whether `mutate_until_landed` retries `err`. CONFLICT is the documented
+/// multi-instance retry: the write met a replica that is not the lease owner.
+/// The two internal errors are the same takeover seen by a caller that
+/// reached a committer task as it shut down after losing the lease. The
+/// request was never executed (its channel was closed, or its reply was
+/// dropped with the task) and the entry is evicted, so the next attempt meets
+/// a fresh task. Nothing else is retried.
+fn landing_is_retryable(err: &RtDbError) -> bool {
+    err.code == ErrorCode::Conflict
+        || (err.code == ErrorCode::Internal
+            && matches!(
+                err.message.as_str(),
+                "committer task is no longer running" | "committer task dropped the reply"
+            ))
+}
+
 pub async fn mutate_until_landed(
     state: &Arc<AppState>,
     db: &str,
@@ -602,14 +618,42 @@ pub async fn mutate_until_landed(
             .await;
         match result {
             Ok(outcome) => return Ok(outcome),
-            Err(err) if err.code == ErrorCode::Conflict => {
+            Err(err) if landing_is_retryable(&err) => {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "write kept conflicting past the deadline: {err}"
+                    "write kept conflicting, or kept meeting a committer that was shutting down, past the deadline: {err}"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             Err(err) => return Err(err.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod landing_retry_tests {
+    use super::*;
+
+    #[test]
+    fn landing_retries_conflict_and_the_two_shutdown_transients() {
+        assert!(landing_is_retryable(&RtDbError::conflict(
+            "lease held elsewhere"
+        )));
+        assert!(landing_is_retryable(&RtDbError::internal(
+            "committer task is no longer running"
+        )));
+        assert!(landing_is_retryable(&RtDbError::internal(
+            "committer task dropped the reply"
+        )));
+    }
+
+    #[test]
+    fn landing_retries_nothing_else() {
+        assert!(!landing_is_retryable(&RtDbError::internal(
+            "internal error"
+        )));
+        assert!(!landing_is_retryable(&RtDbError::forbidden("no")));
+        assert!(!landing_is_retryable(&RtDbError::bad_request("no")));
+        assert!(!landing_is_retryable(&RtDbError::not_found("no")));
     }
 }
