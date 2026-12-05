@@ -94,6 +94,14 @@ jobs:
         run: make dashboard-install
       - name: Install python-client deps
         run: make python-client-install
+      # nextest: `make test` prefers `cargo nextest run` (per-test processes +
+      # retry quotas, .config/nextest.toml) and falls back to `cargo test` when
+      # absent — without this step the verify gate takes the retry-less
+      # fallback. Keep this pin in step with ci.yml's Install cargo-nextest.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest
       - name: Run make checkall
         run: make checkall
       - name: Run release publish check
@@ -145,10 +153,12 @@ jobs:
           for spec in "par-rt-db-core:core" "par-rt-db-client:rust-client"; do
             crate="${spec%%:*}"
             directory="${spec##*:}"
+            # No grep -q: it exits on the first match and can race curl into
+            # SIGPIPE under pipefail, turning a hit into a miss.
             if curl --fail --silent --show-error \
               -A 'par-rt-db-release/1.0 (+https://github.com/paulrobello/par-rt-db)' \
               "https://crates.io/api/v1/crates/${crate}" |
-              grep -Eq "\"vers\"[[:space:]]*:[[:space:]]*\"${version}\""; then
+              grep -E "\"vers\"[[:space:]]*:[[:space:]]*\"${version}\"" >/dev/null; then
               echo "${crate} ${version} already exists; skipping"
               continue
             fi

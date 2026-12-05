@@ -178,7 +178,8 @@ audit-deps: swift-client-deps
 # nextest runs each test in its own process with per-test retry quotas, so a
 # known-flaky test doesn't force a full gate rerun (retries configured in
 # .config/nextest.toml). Falls back to `cargo test` when the binary is absent
-# (CI installs it; see ci.yml). Doctests are skipped by nextest, but the
+# (CI installs it in both workflows; see the Install cargo-nextest steps in
+# ci.yml and release.yml). Doctests are skipped by nextest, but the
 # workspace's doc tests are all `ignore`-marked (7 ignored, 0 run under
 # `cargo test --doc`), so nothing is lost.
 NEXTEST := $(shell command -v cargo-nextest >/dev/null 2>&1 && echo yes)

@@ -334,8 +334,9 @@ jobs:
       # nextest: `make test` prefers `cargo nextest run` (per-test processes +
       # retry quotas, .config/nextest.toml) and falls back to `cargo test` when
       # absent — this step is what makes the nextest branch the one CI takes.
-      # SEC-138: pinned to the v2.87.28 tag's commit, verified to resolve
-      # (1168f6810a3cb30a3514bf5756a3b7f0422c6df8). Bump deliberately.
+      # SEC-138: pinned to the v2.90.13 tag's commit, verified to resolve
+      # (b581dad4aab2de49d9f6c9a8dfadeeef765c8960). Bump deliberately, in step
+      # with release.yml's Install cargo-nextest.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
