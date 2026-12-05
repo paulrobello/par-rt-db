@@ -603,20 +603,16 @@ fn landing_is_retryable(err: &RtDbError) -> bool {
             ))
 }
 
-pub async fn mutate_until_landed(
-    state: &Arc<AppState>,
-    db: &str,
-    txn: Transaction,
-    principal: PrincipalCtx,
-) -> anyhow::Result<TxnOutcome> {
+/// Runs `attempt` until it lands, retrying while it fails with an error
+/// `landing_is_retryable` accepts, for at most `RETRY_DEADLINE`.
+async fn land_with_retry<F, Fut>(mut attempt: F) -> anyhow::Result<TxnOutcome>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<TxnOutcome, RtDbError>>,
+{
     let deadline = std::time::Instant::now() + RETRY_DEADLINE;
     loop {
-        let result = state
-            .realtime
-            .committers
-            .mutate(db, None, txn.clone(), principal.clone())
-            .await;
-        match result {
+        match attempt().await {
             Ok(outcome) => return Ok(outcome),
             Err(err) if landing_is_retryable(&err) => {
                 assert!(
@@ -628,6 +624,21 @@ pub async fn mutate_until_landed(
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+pub async fn mutate_until_landed(
+    state: &Arc<AppState>,
+    db: &str,
+    txn: Transaction,
+    principal: PrincipalCtx,
+) -> anyhow::Result<TxnOutcome> {
+    land_with_retry(|| {
+        state
+            .realtime
+            .committers
+            .mutate(db, None, txn.clone(), principal.clone())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -655,5 +666,43 @@ mod landing_retry_tests {
         assert!(!landing_is_retryable(&RtDbError::forbidden("no")));
         assert!(!landing_is_retryable(&RtDbError::bad_request("no")));
         assert!(!landing_is_retryable(&RtDbError::not_found("no")));
+    }
+
+    fn outcome() -> TxnOutcome {
+        TxnOutcome {
+            results: Vec::new(),
+            write_set: WriteSet::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_meets_a_shutting_down_committer_still_lands() {
+        let mut attempts = 0;
+        let landed = land_with_retry(|| {
+            attempts += 1;
+            let result = match attempts {
+                1 | 2 => Err(RtDbError::internal("committer task is no longer running")),
+                3 => Err(RtDbError::conflict("lease held elsewhere")),
+                _ => Ok(outcome()),
+            };
+            async move { result }
+        })
+        .await;
+        assert!(landed.is_ok());
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_retryable_is_returned_at_once() {
+        let mut attempts = 0;
+        let err = land_with_retry(|| {
+            attempts += 1;
+            let result = Err(RtDbError::internal("internal error"));
+            async move { result }
+        })
+        .await
+        .expect_err("not retryable");
+        assert_eq!(attempts, 1);
+        assert!(err.to_string().contains("internal error"));
     }
 }
