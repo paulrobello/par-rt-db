@@ -105,6 +105,39 @@ pub mod cluster;
 pub use cluster::{Cluster, Replica, ReplicaId};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+/// Cluster-wide advisory-lock key serializing every test process that
+/// touches the global single-row `rtdb_config` table (id = 1). Arbitrary but
+/// stable.
+pub const RTDB_CONFIG_ADVISORY_KEY: i64 = 0x5254_4442_0000_0001;
+
+/// Serializes tests that touch the global single-row `rtdb_config` table
+/// (id = 1): every multi-instance replica boot wipes it
+/// (`cluster::replica_state`), and the hot-config tests patch and poll it.
+/// That row is shared across the whole dev Postgres, so without this guard
+/// two such tests running in parallel race — one test's `DELETE` lands in
+/// another's window between its `PATCH` and the peer replica's reload, or
+/// between the `DELETE` and a following `load_hot` assertion. Per-db test
+/// isolation doesn't help here because `rtdb_config` is global (not per test
+/// db).
+///
+/// The guard is a cluster-wide advisory lock held on a dedicated connection,
+/// not a process-local `tokio::sync::Mutex`: nextest runs each test in its
+/// own process, where a process-local mutex serializes nothing. Nor is the
+/// lock taken on the shared test pool — `test_pool` allows ONE connection
+/// (`TEST_POOL_MAX_CONNECTIONS`), so a transaction held for the whole body
+/// starves the test's own queries. Dropping the dedicated connection closes
+/// it, which releases the lock; a crashed test process releases it the same
+/// way.
+pub async fn rtdb_config_guard() -> anyhow::Result<sqlx::PgConnection> {
+    use sqlx::Connection as _;
+    let mut conn = sqlx::postgres::PgConnection::connect(&test_config().database_url).await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(RTDB_CONFIG_ADVISORY_KEY)
+        .execute(&mut conn)
+        .await?;
+    Ok(conn)
+}
+
 /// ARC-009: RAII guard that stops an `AppState`'s background tasks (the
 /// PgListener loops, rate-limit sweep, forward listener/sweeper, and —
 /// via `abort` — the presence flush task; see `BackgroundTasks` in `lib.rs`)

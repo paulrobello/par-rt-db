@@ -483,12 +483,16 @@ async fn spawn_replica(pool: &PgPool, _db: &str, opts: ReplicaOpts) -> Replica {
 /// The hot-config row (`rtdb_config`, id=1) is GLOBAL fixture state on the
 /// shared Postgres: `replica_state` wipes it before every multi-instance
 /// spawn, and `config_convergence_test` patches it and polls replicas'
-/// in-memory `ArcSwap`s while the row must stay intact. The lock prevents
-/// a concurrent test from deleting the row during convergence in the same
-/// process. It does not serialize separate nextest processes.
-/// `replica_state` holds it across the DELETE; the convergence tests hold it
-/// across their whole patch→converge span.
-pub static CONFIG_ROW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// in-memory `ArcSwap`s while the row must stay intact. This guard serializes
+/// every test process that touches it (see `common::rtdb_config_guard`):
+/// `replica_state` holds it across the DELETE and the replica's boot, and the
+/// convergence tests hold it across their whole patch→converge span. Not
+/// re-entrant, so never boot a replica while holding it.
+pub async fn config_row_guard() -> sqlx::PgConnection {
+    crate::common::rtdb_config_guard()
+        .await
+        .expect("take the rtdb_config advisory lock")
+}
 
 pub async fn replica_state(pool: &PgPool, opts: &ReplicaOpts) -> Arc<AppState> {
     let mut cfg = crate::common::test_config();
@@ -510,8 +514,8 @@ pub async fn replica_state(pool: &PgPool, opts: &ReplicaOpts) -> Arc<AppState> {
     // exact-limit expectations (the shared rate-budget test denies at 4). The
     // row is this test harness's own fixture state on the dev db — wipe it so
     // every cluster starts config-clean regardless of test order, serialized
-    // against the convergence tests by CONFIG_ROW_LOCK (see that comment).
-    let _row_guard = CONFIG_ROW_LOCK.lock().await;
+    // against every other test process by config_row_guard (see that doc).
+    let _row_guard = config_row_guard().await;
     sqlx::query("DELETE FROM rtdb_config")
         .execute(pool)
         .await

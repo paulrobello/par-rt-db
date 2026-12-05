@@ -1,31 +1,4 @@
-/// Cluster-wide advisory-lock key serializing every test process that touches
-/// the global single-row `rtdb_config` table (id = 1). Arbitrary but stable.
-const RTDB_CONFIG_ADVISORY_KEY: i64 = 0x5254_4442_0000_0001;
-
-/// Serializes tests that touch the global single-row `rtdb_config` table
-/// (id = 1). That row is shared across the whole dev Postgres, so without this
-/// guard two such tests running in parallel race — one test's `DELETE` can be
-/// undone by another's `PATCH`/`save_hot` in the window between the `DELETE`
-/// and the following `load_hot` assertion, making the suite flaky. Per-db test
-/// isolation doesn't help here because `rtdb_config` is global (not per test db).
-///
-/// The guard is a cluster-wide advisory lock held on a dedicated connection,
-/// not a process-local `tokio::sync::Mutex`: nextest runs each test in its own
-/// process, where a process-local mutex serializes nothing. Nor is the lock
-/// taken on the shared test pool — `test_pool` allows ONE connection
-/// (`TEST_POOL_MAX_CONNECTIONS`), so a transaction held for the whole body
-/// starves the test's own queries. Dropping the dedicated connection closes it,
-/// which releases the lock; a crashed test process releases it the same way.
-async fn rtdb_config_guard() -> anyhow::Result<sqlx::PgConnection> {
-    use sqlx::Connection as _;
-    let mut conn =
-        sqlx::postgres::PgConnection::connect(&crate::common::test_config().database_url).await?;
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(RTDB_CONFIG_ADVISORY_KEY)
-        .execute(&mut conn)
-        .await?;
-    Ok(conn)
-}
+use crate::common::rtdb_config_guard;
 
 // Seeding lowercases emails, is idempotent, and stores them with a NULL github_id.
 #[tokio::test]

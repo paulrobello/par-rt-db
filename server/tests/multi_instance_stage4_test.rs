@@ -57,6 +57,22 @@ async fn rate_budget_is_shared_across_replicas() -> anyhow::Result<()> {
     let b = cluster.replica(ReplicaId::B).state.clone();
     let db = cluster.db.as_str().to_string();
 
+    // The per-db ceiling lives in the global hot-config row, which other test
+    // processes patch: pin it through the API under the row guard and hold the
+    // guard across the assertions, so the budget cannot change mid-test.
+    let _row = crate::common::cluster::config_row_guard().await;
+    crate::config_convergence_test::patch_config(
+        cluster.replica(ReplicaId::A).addr,
+        serde_json::json!({ "perDbRpm": 4 }),
+    )
+    .await;
+    crate::config_convergence_test::poll_until(
+        || b.runtime.hot.load().per_db_rpm,
+        |rpm| *rpm == 4,
+        "B did not converge to the perDbRpm=4 budget",
+    )
+    .await;
+
     let principal = Principal::Machine {
         db: db.clone(),
         token_id: "stage4-rate-token".to_string(),

@@ -22,7 +22,7 @@ const CONVERGE_WAIT: Duration = Duration::from_secs(10);
 
 /// `PATCH /admin/config` with the harness admin bearer. Asserts 200 and
 /// panics with the body otherwise.
-async fn patch_config(addr: std::net::SocketAddr, body: serde_json::Value) {
+pub(crate) async fn patch_config(addr: std::net::SocketAddr, body: serde_json::Value) {
     let resp = reqwest::Client::new()
         .patch(format!("http://{addr}/admin/config"))
         .header("Authorization", "Bearer test-admin-key")
@@ -40,7 +40,7 @@ async fn patch_config(addr: std::net::SocketAddr, body: serde_json::Value) {
 
 /// Bounded poll until `pred` holds on `get`'s current value, re-reading on
 /// every tick. Panics with `what` if it never converges.
-async fn poll_until<T, F, G>(mut get: G, pred: F, what: &str)
+pub(crate) async fn poll_until<T, F, G>(mut get: G, pred: F, what: &str)
 where
     G: FnMut() -> T,
     F: Fn(&T) -> bool,
@@ -81,8 +81,8 @@ async fn patch_converges_across_replicas_without_restart() {
 
     // The row is global fixture state: hold the harness lock across the whole
     // patch→converge span so a concurrent test's replica_state DELETE cannot
-    // wipe the row between our PATCH and the peer's reload in this process.
-    let _row = crate::common::cluster::CONFIG_ROW_LOCK.lock().await;
+    // wipe the row between our PATCH and the peer's reload.
+    let _row = crate::common::cluster::config_row_guard().await;
 
     // Patch on A: B's in-memory view converges via the listener, no restart.
     patch_config(a.addr, json!({ "perTokenRpm": 1111 })).await;
@@ -123,7 +123,7 @@ async fn concurrent_patches_same_replica_all_survive() {
 
     // Same global-row hazard as the convergence test: hold the harness lock
     // across the patches and both convergence polls.
-    let _row = crate::common::cluster::CONFIG_ROW_LOCK.lock().await;
+    let _row = crate::common::cluster::config_row_guard().await;
 
     // Five concurrent PATCHes on ONE replica, each touching a different
     // field. Serialized by runtime.config_lock with an authoritative reload

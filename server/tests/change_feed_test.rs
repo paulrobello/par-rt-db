@@ -415,7 +415,7 @@ async fn patch_clamps_retention_and_restores_default_on_zero() -> anyhow::Result
     // lock across each send so the write cannot interleave into
     // config_convergence_test's held span (CI flake).
     let patch = |addr: std::net::SocketAddr, body: serde_json::Value| async move {
-        let _row_guard = crate::common::cluster::CONFIG_ROW_LOCK.lock().await;
+        let _row_guard = crate::common::cluster::config_row_guard().await;
         reqwest::Client::new()
             .patch(format!("http://{addr}/admin/config"))
             .header("Authorization", "Bearer test-admin-key")
