@@ -81,8 +81,7 @@ async fn patch_converges_across_replicas_without_restart() {
 
     // The row is global fixture state: hold the harness lock across the whole
     // patch→converge span so a concurrent test's replica_state DELETE cannot
-    // wipe the row between our PATCH and the peer's reload (tests in this
-    // binary run concurrently under either test runner).
+    // wipe the row between our PATCH and the peer's reload in this process.
     let _row = crate::common::cluster::CONFIG_ROW_LOCK.lock().await;
 
     // Patch on A: B's in-memory view converges via the listener, no restart.

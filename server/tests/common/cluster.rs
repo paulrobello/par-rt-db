@@ -483,11 +483,9 @@ async fn spawn_replica(pool: &PgPool, _db: &str, opts: ReplicaOpts) -> Replica {
 /// The hot-config row (`rtdb_config`, id=1) is GLOBAL fixture state on the
 /// shared Postgres: `replica_state` wipes it before every multi-instance
 /// spawn, and `config_convergence_test` patches it and polls replicas'
-/// in-memory `ArcSwap`s while the row must stay intact. Tests in this binary
-/// run concurrently (as threads under `cargo test`, as processes under
-/// nextest), and a concurrent test's wipe landing between the convergence
-/// test's patch and the peer replica's reload leaves the peer an empty row
-/// forever — the flake this lock removes.
+/// in-memory `ArcSwap`s while the row must stay intact. The lock prevents
+/// a concurrent test from deleting the row during convergence in the same
+/// process. It does not serialize separate nextest processes.
 /// `replica_state` holds it across the DELETE; the convergence tests hold it
 /// across their whole patch→converge span.
 pub static CONFIG_ROW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
