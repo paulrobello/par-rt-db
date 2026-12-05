@@ -153,15 +153,24 @@ jobs:
           for spec in "par-rt-db-core:core" "par-rt-db-client:rust-client"; do
             crate="${spec%%:*}"
             directory="${spec##*:}"
-            # No grep -q: it exits on the first match and can race curl into
-            # SIGPIPE under pipefail, turning a hit into a miss.
-            if curl --fail --silent --show-error \
+            # Per-version endpoint: 200 when this version is already on
+            # crates.io, 404 when it is not. The crate-level listing has no
+            # "vers" field, so a grep over its body can never hit. Any other
+            # outcome aborts: an inconclusive probe must not reach cargo publish.
+            status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
               -A 'par-rt-db-release/1.0 (+https://github.com/paulrobello/par-rt-db)' \
-              "https://crates.io/api/v1/crates/${crate}" |
-              grep -E "\"vers\"[[:space:]]*:[[:space:]]*\"${version}\"" >/dev/null; then
-              echo "${crate} ${version} already exists; skipping"
-              continue
-            fi
+              "https://crates.io/api/v1/crates/${crate}/${version}")" || status="000"
+            case "${status}" in
+              200)
+                echo "${crate} ${version} already exists; skipping"
+                continue
+                ;;
+              404) ;;
+              *)
+                echo "crates.io probe for ${crate} ${version} returned ${status}; not publishing" >&2
+                exit 1
+                ;;
+            esac
             echo "Publishing ${crate} ${version}"
             cargo publish --manifest-path "${directory}/Cargo.toml" --allow-dirty
           done
