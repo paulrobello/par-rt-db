@@ -242,6 +242,12 @@ pub fn patch(
                                     .is_some_and(|note| note.len() <= MAX_CLAIM_ID_LEN)
                             })
                     }
+                    Some("expired") => {
+                        // Terminal non-delivery for a row nobody has claimed
+                        // (par-mesh's gone-session sweep). Exact one-field
+                        // shape, and no transition starts from `expired`.
+                        text(previous, "state") == Some("queued") && fields.len() == 1
+                    }
                     Some("queued") => {
                         // Redelivery revert: a channel push failure un-claims a
                         // row it delivered on this host so the drain surfaces
@@ -554,6 +560,68 @@ mod tests {
             try_message_patch(
                 &delivered_message(""),
                 json!({"state":"queued","delivered_ms":0,"claim_id":"c"})
+            )
+            .is_err()
+        );
+    }
+
+    fn expired_message() -> Value {
+        let mut doc = queued_message("");
+        doc["state"] = json!("expired");
+        doc
+    }
+
+    #[test]
+    fn queued_to_expired_admits_only_the_one_field_shape() {
+        // par-mesh's gone-session sweep marks an unclaimed row for a target
+        // whose session is gone, with and without a stored claim.
+        assert!(try_message_patch(&queued_message(""), json!({"state":"expired"})).is_ok());
+        assert!(try_message_patch(&queued_message("claim-1"), json!({"state":"expired"})).is_ok());
+        // Only a row nobody has claimed can expire.
+        assert!(try_message_patch(&delivered_message(""), json!({"state":"expired"})).is_err());
+        let mut acked = delivered_message("");
+        acked["state"] = json!("acked");
+        assert!(try_message_patch(&acked, json!({"state":"expired"})).is_err());
+        // No other field rides along.
+        for fields in [
+            json!({"state":"expired","delivered_ms":0}),
+            json!({"state":"expired","ack_note":"x"}),
+            json!({"state":"expired","claim_id":"c"}),
+        ] {
+            assert!(try_message_patch(&queued_message(""), fields).is_err());
+        }
+    }
+
+    #[test]
+    fn expired_is_terminal() {
+        for fields in [
+            json!({"state":"delivered","delivered_ms":2}),
+            json!({"state":"acked","acked_ms":3,"ack_note":"late"}),
+            json!({"state":"queued","delivered_ms":0}),
+            json!({"state":"expired"}),
+        ] {
+            let result = try_message_patch(&expired_message(), fields.clone());
+            assert!(result.is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn only_the_recipient_host_may_expire() {
+        let mut ctx = PrincipalCtx::bypass();
+        ctx.host_capability = Some(HostCapability::ParMeshV1 {
+            host: "sender".into(),
+        });
+        let previous = queued_message("");
+        let fields = json!({"state":"expired"});
+        let mut candidate = previous.as_object().unwrap().clone();
+        candidate.extend(fields.as_object().unwrap().clone());
+        assert!(
+            patch(
+                &ctx,
+                "messages",
+                &previous,
+                &candidate,
+                fields.as_object().unwrap()
             )
             .is_err()
         );

@@ -169,6 +169,87 @@ async fn mesh_positive_directory_cross_host_send_and_receipts() {
     }
 }
 
+/// par-mesh's gone-session sweep expires queued rows whose target session is
+/// gone. The recipient host patches exactly `{state: "expired"}`, only a row
+/// nobody has claimed can expire, and nothing leaves the state.
+#[tokio::test]
+async fn mesh_queued_message_expires_and_expired_is_terminal() {
+    let (_state, addr, db, local, remote) = mesh_fixture().await;
+
+    async fn send(addr: SocketAddr, db: &str, token: &str) -> String {
+        let response = mesh_post(addr, token, "/api/mutate", json!({"db":db,"txn":{"steps":[{"op":"insert","table":"messages","doc":message_doc("testhost","otherhost")}]}})).await;
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        response.json::<serde_json::Value>().await.unwrap()["results"][0]["id"]
+            .as_str()
+            .expect("insert id")
+            .to_string()
+    }
+    async fn patch(
+        addr: SocketAddr,
+        db: &str,
+        token: &str,
+        id: &str,
+        fields: serde_json::Value,
+    ) -> reqwest::Response {
+        mesh_post(addr, token, "/api/mutate", json!({"db":db,"txn":{"steps":[{"op":"patch","table":"messages","id":id,"fields":fields}]}})).await
+    }
+
+    let id = send(addr, &db, &local).await;
+    // Only the recipient host may expire a message.
+    let response = patch(addr, &db, &local, &id, json!({"state":"expired"})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let response = patch(addr, &db, &remote, &id, json!({"state":"expired"})).await;
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+    for token in [&local, &remote] {
+        let response = mesh_post(
+            addr,
+            token,
+            "/api/query",
+            json!({"db":db,"query":{"table":"messages","get":id}}),
+        )
+        .await;
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["result"]["state"],
+            "expired"
+        );
+    }
+    // Nothing leaves expired.
+    for fields in [
+        json!({"state":"delivered","delivered_ms":2}),
+        json!({"state":"acked","acked_ms":3,"ack_note":"late"}),
+        json!({"state":"queued","delivered_ms":0}),
+        json!({"state":"expired"}),
+    ] {
+        let response = patch(addr, &db, &remote, &id, fields.clone()).await;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "fields={fields}"
+        );
+    }
+    // A claimed row cannot be expired without the redelivery revert.
+    let id = send(addr, &db, &local).await;
+    let response = patch(
+        addr,
+        &db,
+        &remote,
+        &id,
+        json!({"state":"delivered","delivered_ms":2}),
+    )
+    .await;
+    assert!(response.status().is_success());
+    let response = patch(addr, &db, &remote, &id, json!({"state":"expired"})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn mesh_delivered_claim_may_stamp_claim_id() {
     let (_state, addr, db, local, remote) = mesh_fixture().await;

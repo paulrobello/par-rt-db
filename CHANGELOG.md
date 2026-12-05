@@ -127,6 +127,15 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **ParMeshV1: a `queued → expired` message transition (card `01a214e5`).** A
+  `parMeshV1` credential may now patch a `messages` row from `queued` to
+  `expired` with `state = "expired"` as the only field, so a row whose
+  recipient session no longer exists can end in an honest terminal state
+  instead of `acked` plus a note. Only the row's host may do it, a
+  `delivered` or `acked` row cannot be expired, and nothing leaves
+  `expired`. Inert until a client sends it: par-mesh's readers have to
+  accept the state before its sweep writes it. No schema change, since
+  `state` is a plain string in the bundled schema.
 - **`OVERLOADED` wire error code (503) for pool-acquire timeouts.** A
   connection-pool acquire timeout used to fall into the `From<sqlx::Error>`
   catch-all and surface as a generic `INTERNAL` 500, indistinguishable

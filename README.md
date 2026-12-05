@@ -640,16 +640,18 @@ schema lacks the expected fields:
   the target; `state = "queued"`, `delivered_ms = 0`, `acked_ms = 0`, `ack_note = ""`; and a
   valid priority (`next-turn` or `interrupt`). Routing, content, sender, message identity,
   trace, and `_creationTime` become immutable to restricted tokens after insertion. Only the
-  recipient host may patch a message, with exactly one of two receipt shapes: queued →
+  recipient host may patch a message, with exactly one of these shapes: queued →
   delivered (`state = "delivered"` plus a finite positive `delivered_ms`, optionally also a
   string `claim_id` stamping the delivery claim for transport-failure recovery — the only
   field the delivered transition may set besides its receipt); queued/delivered
-  → acked (`state = "acked"` plus a finite positive `acked_ms` and string `ack_note`); or a
+  → acked (`state = "acked"` plus a finite positive `acked_ms` and string `ack_note`); a
   delivered → queued redelivery revert (`state = "queued"` plus `delivered_ms = 0`), which
   re-queues a delivered row for redelivery after a channel push failure and is never
-  admitted from `acked`. Rewriting a completed receipt, extra fields, arbitrary state
-  transitions, and sender-side forged receipts are rejected. Every other message mutation
-  variant is denied.
+  admitted from `acked`; or queued → expired (`state = "expired"` alone), a terminal
+  non-delivery marker for a row whose recipient session no longer exists, never admitted
+  from `delivered` or `acked` and never left once set. Rewriting a completed receipt, extra
+  fields, arbitrary state transitions, and sender-side forged receipts are rejected. Every
+  other message mutation variant is denied.
 - **Everything else is denied** for a `parMeshV1` credential: schedules and workflows (nested
   and standalone), presence, storage/blob operations, change feeds, and all other
   non-document surfaces. `expectFields`/`expectVersion`/`expectAbsent` preconditions enforce
