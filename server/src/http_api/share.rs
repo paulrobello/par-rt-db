@@ -59,7 +59,7 @@ use crate::auth::PrincipalCtx;
 use crate::db::{now_ms, random_token, sha256_hex, validate_db_name};
 use crate::dsl::{Query, QueryResult};
 use crate::error::RtDbError;
-use crate::http_api::storage::SignedUrlResponse;
+use crate::http_api::storage::{SignedUrlResponse, enforce_blob_owner};
 use crate::http_api::{ApiJson, authed, client_ip_key};
 use crate::query::execute_query;
 use crate::rate_limit::{check_http_rate_limits, check_storage_public_rate_limit};
@@ -161,17 +161,21 @@ async fn resolve_grant(state: &Arc<AppState>, token: &str) -> Result<Grant, RtDb
     })
 }
 
-/// Reads the granted document through the normal read path (`execute_query`
-/// with a bypass context — the grant IS the authorization, the same way a
-/// machine token bypasses per-row rules). Soft-deleted rows are filtered by
-/// the same compiled SQL every other read uses. `Ok(None)` = row gone or
-/// table no longer declared; callers decide the envelope (mint: specific
-/// NotFound; public: generic rejection).
-async fn read_granted_doc(
+/// Reads the granted document through the normal read path (`execute_query`)
+/// under `ctx`. The public serve path passes a bypass context — the grant IS
+/// the authorization, the same way a machine token bypasses per-row rules.
+/// The mint path passes the minting caller's own context (SEC-302), so
+/// `ownerField`, `collaboratorsField` and `authorize` decide whether the
+/// caller may see the row at all. Soft-deleted rows are filtered by the same
+/// compiled SQL every other read uses. `Ok(None)` = row gone, hidden from
+/// `ctx`, or table no longer declared; callers decide the envelope (mint:
+/// specific NotFound; public: generic rejection).
+async fn read_doc_as(
     state: &Arc<AppState>,
     db: &str,
     table_name: &str,
     doc_id: &str,
+    ctx: &PrincipalCtx,
 ) -> Result<Option<serde_json::Value>, RtDbError> {
     validate_db_name(db)?;
     let schema = state.schemas.get(&state.pool, db).await?;
@@ -183,16 +187,7 @@ async fn read_granted_doc(
         get: Some(doc_id.to_string()),
         ..Default::default()
     };
-    match execute_query(
-        &state.pool,
-        db,
-        &schema,
-        &query,
-        &PrincipalCtx::bypass(),
-        false,
-    )
-    .await
-    {
+    match execute_query(&state.pool, db, &schema, &query, ctx, false).await {
         Ok(QueryResult::Doc(doc)) => Ok(doc),
         Ok(_) => Ok(None),
         Err(err) => {
@@ -245,6 +240,9 @@ pub(crate) async fn mint_share_grant_handler(
         ));
     }
     validate_db_name(&db)?;
+    // SEC-302: minting a capability needs at least the access it confers, so a
+    // table-scoped machine token cannot grant a table outside its allowlist.
+    crate::auth::authorize_table(&principal.row_ctx(), &body.table)?;
     // The table must be declared in the pushed schema — the grant row's
     // table_name later parameterizes a read, so it only ever holds a
     // schema-validated name.
@@ -253,8 +251,10 @@ pub(crate) async fn mint_share_grant_handler(
         return Err(RtDbError::not_found("unknown table"));
     }
     // The row must exist at mint time — a grant is a capability for real
-    // content, not a speculative handle.
-    let doc = read_granted_doc(&state, &db, &body.table, &body.id).await?;
+    // content, not a speculative handle. It is read under the caller's own
+    // context (SEC-302), so a row the caller cannot see answers exactly like a
+    // missing one.
+    let doc = read_doc_as(&state, &db, &body.table, &body.id, &principal.row_ctx()).await?;
     if doc.is_none() {
         return Err(RtDbError::not_found("unknown document"));
     }
@@ -267,6 +267,12 @@ pub(crate) async fn mint_share_grant_handler(
         if owner != db {
             return Err(RtDbError::not_found("unknown file"));
         }
+        // SEC-302: the grant lets an anonymous holder mint signed URLs for this
+        // blob, so the minting caller must be allowed to read it.
+        let meta = storage::get_meta(&state.pool, &db, blob_id)
+            .await?
+            .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+        enforce_blob_owner(&principal, &meta.owner_id)?;
     }
     let ttl = body
         .ttl_seconds
@@ -347,9 +353,15 @@ pub(crate) async fn share_read_handler(
     )
     .await?;
     let grant = resolve_grant(&state, &token).await?;
-    let doc = read_granted_doc(&state, &grant.db, &grant.table_name, &grant.doc_id)
-        .await?
-        .ok_or_else(grant_rejected)?;
+    let doc = read_doc_as(
+        &state,
+        &grant.db,
+        &grant.table_name,
+        &grant.doc_id,
+        &PrincipalCtx::bypass(),
+    )
+    .await?
+    .ok_or_else(grant_rejected)?;
     Ok(Json(doc))
 }
 
