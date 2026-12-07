@@ -127,6 +127,55 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **`schemaRead` machine-token grant (`3bf06d7`).** An additive, opt-in grant
+  on `POST /admin/mint-token` (`schemaRead: true`) that lets a machine token
+  for one database read that database's schema through the four admin introspection GET routes
+  (`/admin/dbs/{db}/schema`, `…/schema/json-schema`, `…/schema/history`,
+  `…/schema/history/{version}`) without holding the admin key. The grant is
+  GET-only (the routes sit on a dedicated router, so any other method falls
+  through to 405), is re-checked against the live token row on every request,
+  never crosses databases, and is denied outright for a host-capability
+  restricted token. The data-plane schema GET is unchanged. Mirrored in all six
+  clients' admin token options.
+- **`POST /auth/session/verify` (`3bf06d7`).** An unauthenticated, read-only
+  route that takes `{sessionId, revokeSecret}` and answers
+  `{"status": "bound"}` when the pair matches a live bearer-mode session (row
+  present, secret verified in constant time, not expired, not revoked) and
+  `{"status": "unknown"}` for every other outcome, so a probe learns nothing
+  about which sessions exist. It consumes and extends nothing. Rate limited per
+  IP on its own route key (30 per minute), so verify traffic cannot exhaust the
+  revoke route's budget. It lets a backend that holds a handed capability bind
+  it to the session it validated instead of trusting the client.
+- **`AuthedUser.sessionId` (`3bf06d7`).** A new additive, optional wire field on
+  the validated user principal: the bearer-mode session's public identifier,
+  populated only when the session row carries a stamped revoke capability.
+  Cookie-mode and machine-token principals omit the key. It is the binding
+  target `POST /auth/session/verify` checks. Mirrored in all six clients and
+  pinned by the wire-corpus.
+- **Committer watchdog (`8967400`, degradation hardening).** A background task
+  samples the committer queue gauges every 10s and flips a degraded flag after
+  six consecutive samples with queue-wait p99 at or above 5s. `GET /healthz`
+  then reports `degraded_reason: "committer_queue_sustained_wait"` plus the
+  sampled `committer_queue_wait_p99_us` and `committer_queue_depth`, and
+  `/metrics` exposes `rtdb_committer_degraded` and
+  `rtdb_committer_degraded_transitions_total`. Detection only: nothing sheds or
+  restarts, and the HTTP status stays bound to Postgres reachability so
+  probers and the container healthcheck keep treating the route as alive. See
+  the "Degradation watchdogs" section of `docs/ARCHITECTURE.md` and the
+  Monitoring section of `deploy/README.md`.
+- **Pool-stall watchdog and Postgres checkpoint tuning (`91db350`, degradation
+  hardening).** A monitor probes the connection pool once a second (a bounded
+  acquire plus `SELECT 1`) and WARN-logs every slow or failed probe. Three
+  consecutive probes past 2s flip `/healthz` to `degraded_reason:
+  "pool_stalled"`, which is listed first in the new `degraded_reasons` array
+  whenever both watchdogs have tripped. `/healthz` also gains
+  `pool_probe_wait_us`, and `/metrics` gains `rtdb_pool_probe_wait_us`,
+  `rtdb_pool_probe_slow_total`, `rtdb_pool_probe_failures_total`,
+  `rtdb_pool_stalled` and `rtdb_pool_stalled_transitions_total`. A probe holds
+  at most one pool slot for at most five seconds. The prod compose file also
+  tunes Postgres checkpoints (`max_wal_size=4GB`, `checkpoint_timeout=15min`,
+  `checkpoint_completion_target=0.9`) against the host I/O stalls that
+  motivated the watchdog. Detection only, as above.
 - **ParMeshV1: a `queued → expired` message transition (card `01a214e5`).** A
   `parMeshV1` credential may now patch a `messages` row from `queued` to
   `expired` with `state = "expired"` as the only field, so a row whose
@@ -553,6 +602,14 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **`croner` 4 → 5.0.1 (`d207a6b`).** The scheduler's cron parser moved a
+  major version with the parser configuration unchanged (five fields, sloppy
+  ranges). Checked against both versions with the scheduler's exact parser
+  settings: weekday and month names in either case (`MON-FRI`, `mon`, `JAN`,
+  `JAN-MAR`), `7` as Sunday, `L`, `5#L`, single-number steps (`5/5`) and a bare
+  `/10` all parse identically, so stored schedules keep working. The only form
+  either version rejects that a reader might expect (`FRI-MON`, a wrapped
+  weekday range) was already rejected under croner 4. Not breaking.
 - **The write path is compile-fenced to the committer (ARC-302).**
   `txn::execute_txn_with_side` is now `pub(crate)` and the public
   `txn::execute_txn` wrapper is gone from production builds. Integration tests
@@ -791,6 +848,9 @@ alter observable behavior on upgrade.
 
 ### Security
 
+- **`cookie` 0.18.3 and `url` 2.5.9 (`3bf06d7`).** Clears RUSTSEC-2026-0594
+  (`cookie`) and RUSTSEC-2026-0592 (`url`). `cargo audit --deny warnings` and
+  `make audit-deps` exit 0.
 - **All three cargo-audit vulnerability ignores cleared (SEC-001).**
   jsonwebtoken 11 → 12 moves the tree to p256 0.14 / elliptic-curve 0.14
   (crypto-bigint 0.7.11) and rsa 0.10, clearing RUSTSEC-2026-0387
