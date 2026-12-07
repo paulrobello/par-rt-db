@@ -7,7 +7,7 @@
 > **Plan Source**: AUDIT.md `## Remediation Plan` + AUDIT-REMEDIATION-PLAN.md playbook
 > **Implementation Model**: Sonnet (all fix agents)
 > **Effort**: High
-> **Integration branch**: `fix/audit-remediation` (worktree `.claude/worktrees/fix-audit-remediation-2`), tip `11c4b15`
+> **Integration branch**: `fix/audit-remediation` (worktree `.claude/worktrees/fix-audit-remediation-2`), tip `1315b2a`
 
 ---
 
@@ -25,7 +25,7 @@
 
 **Overall**: 42 of 43 issues resolved. 1 partial (ARC-306, remaining module extractions filed on its card). 0 require human intervention.
 
-**Phase 4 gate**: `make checkall` EXIT 0 at `11c4b15` — 2822/2822 server tests passed (3 flaky under host load ~72, all passed on nextest retry 2; the same three tests are known contention-sensitive: `proptest_parity::txn_dsl_server_vs_in_memory_parity`, two `merge_test` timing tests), ts-client 3491/3491, dashboard page tests 163, all doc/drift/fixture legs green. `make checkall-ci` now exists (ARC-311) and currently aliases `checkall` (memory + ARC-311 note: on Darwin, `checkall` already covers every push-triggered CI job).
+**Phase 4 gate**: `make checkall` EXIT 0 at `11c4b15` — 2822/2822 server tests passed (3 flaky under host load ~72, all passed on nextest retry 2; the same three tests are known contention-sensitive: `proptest_parity::txn_dsl_server_vs_in_memory_parity`, two `merge_test` timing tests), ts-client 3491/3491, dashboard page tests 163, all doc/drift/fixture legs green. `make checkall-ci` now exists (ARC-311) and currently aliases `checkall` (on Darwin, `checkall` already covers every push-triggered CI job).
 
 ---
 
@@ -95,7 +95,7 @@ None. Residual work and review notes:
    - ARC-303: WS schedule/workflow frames are now rate-limited like their HTTP counterparts; clients that burst may hit `RATE_LIMITED`.
    - Card `01a247c1`: a request queued behind a plain `Shutdown` still returns Internal (conservative unknown-outcome), by design.
 3. **ARC-312** ships at the next protocol bump (prepared, comments in `core/src/envelope.rs`).
-4. **Published feature-spec artifact** (`01a17926157b7422ab378097590cd5d5`) was refreshed in this session for the surface changes (push-path auth, mint denials, WS rate limits, shutdown retry).
+4. **Published feature-spec artifact** (`01a17926157b7422ab378097590cd5d5`) — **refresh BLOCKED on par-artifacts storage quota** (update 507s at the 2 GiB cap; high-priority blocker card filed on the par-artifacts backlog). The edited page content was prepared (push-path re-auth, mint denials, WS rate limits, shutdown retry, v4 blob ids, refreshed source stamp) and needs a republish once quota is cleared.
 
 ---
 
@@ -131,6 +131,7 @@ Across 5 agent branches + 3 merges (Phase 2: 6 commits; 3a: 7; 3b: 9; 3c: 10; 3d
 ## Next Steps
 
 1. Merge `fix/audit-remediation` into local `main` (wrap-up step, awaiting Paul's go-ahead), then decide on the push separately.
-2. Next session: pick up ARC-306 remainder from card `01a24e307ce7`.
-3. Optional: ARC-304's deliberately-untouched oversized functions (`compile_query_window`, `execute_aggregate_terminal`) if a future pass wants them; the typedoc theme a11y findings; the stale `$comment` in `spec_corpus_validation_rows.json`.
-4. Re-run `/audit` on the merged tree for a fresh AUDIT.md.
+2. Clear the par-artifacts storage quota, then republish the prepared feature-spec refresh (card on the par-artifacts backlog).
+3. Next session: pick up ARC-306 remainder from card `01a24e307ce7`.
+4. Optional: ARC-304's deliberately-untouched oversized functions (`compile_query_window`, `execute_aggregate_terminal`) if a future pass wants them; the typedoc theme a11y findings; the stale `$comment` in `spec_corpus_validation_rows.json`.
+5. Re-run `/audit` on the merged tree for a fresh AUDIT.md.
