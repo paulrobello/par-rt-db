@@ -246,6 +246,7 @@ fn spawn_listeners(
             pool.clone(),
             deps.op_feed.clone(),
             deps.instance_id.clone(),
+            deps.metrics.clone(),
         ));
         // ARC-001: cross-replica subscription invalidation. Same shape as
         // the op-feed listener — reads only, no committer interaction, so
@@ -264,6 +265,7 @@ fn spawn_listeners(
             pool.clone(),
             schemas.clone(),
             deps.instance_id.clone(),
+            deps.metrics.clone(),
         ));
         // ARC-201: cross-replica hot-config coherence. Same shape as the
         // schema listener — reads the rtdb_config row and swaps the local
@@ -272,6 +274,7 @@ fn spawn_listeners(
             pool.clone(),
             deps.hot.clone(),
             deps.instance_id.clone(),
+            deps.metrics.clone(),
         ));
     }
     // ENH-022 Stage 3: cross-instance presence LISTEN task. Only spawned
@@ -285,6 +288,7 @@ fn spawn_listeners(
             pool.clone(),
             presence.clone(),
             deps.instance_id.clone(),
+            deps.metrics.clone(),
         ));
     }
     // ENH-022 Stage 4c: forwarded-write LISTEN task. Only spawned when
@@ -306,6 +310,7 @@ fn spawn_listeners(
             forwarder.clone(),
             deps.instance_id.clone(),
             config.multi_instance.forward_concurrency,
+            deps.metrics.clone(),
         ));
         // ARC-002: reclaim spool rows nobody consumed. Retention is twice
         // the forward timeout — past that, no live request can still care.

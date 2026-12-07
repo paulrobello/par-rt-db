@@ -60,6 +60,25 @@ async fn terminate_listener_sessions(pool: &PgPool, app: &str) -> u64 {
     .rows_affected()
 }
 
+/// Reads `rtdb_notify_listener_reconnects_total{listener="<name>"}` off the
+/// replica's scrape.
+async fn listener_reconnects(addr: std::net::SocketAddr, listener: &str) -> anyhow::Result<u64> {
+    let body = crate::common::admin_get(addr, "/metrics")
+        .await
+        .text()
+        .await?;
+    let series = format!("rtdb_notify_listener_reconnects_total{{listener=\"{listener}\"}}");
+    let line = body
+        .lines()
+        .find(|line| line.starts_with(&series))
+        .unwrap_or_default();
+    Ok(line
+        .rsplit(' ')
+        .next()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_default())
+}
+
 async fn write_set_reconnects(addr: std::net::SocketAddr) -> anyhow::Result<u64> {
     let body = crate::common::admin_get(addr, "/metrics")
         .await
@@ -211,5 +230,141 @@ async fn config_listener_retries_a_failed_reload() -> anyhow::Result<()> {
         "observer never converged after a failed reload",
     )
     .await;
+    Ok(())
+}
+
+const LISTENERS: [(&str, &str); 6] = [
+    ("write_set", rtdb_server::notify::WRITE_SET_CHANNEL),
+    ("config", rtdb_server::notify::CONFIG_CHANNEL),
+    ("schema", rtdb_server::notify::SCHEMA_CHANNEL),
+    ("op_feed", rtdb_server::notify::OP_FEED_CHANNEL),
+    ("presence", rtdb_server::notify::PRESENCE_CHANNEL),
+    ("forward", rtdb_server::forward::WRITE_FORWARD_CHANNEL),
+];
+
+/// Every cross-replica listener runs on the shared driver, so each must notice
+/// a lost LISTEN connection and report it. sqlx 0.9's `recv` would reconnect
+/// silently, which is the defect this pins for the schema, op-feed, presence
+/// and forward loops that used it.
+#[tokio::test]
+async fn every_listener_reports_a_connection_loss() -> anyhow::Result<()> {
+    let app = unique_app("all-reconnect");
+    let _cluster = two_bare_cluster().await;
+    let observer = standalone_replica(
+        &named_pool(&app),
+        ReplicaOpts {
+            label: "rec-all".into(),
+            presence_enabled: true,
+            ..ReplicaOpts::default()
+        },
+    )
+    .await;
+    let _background = crate::common::background_guard(&observer.state);
+    for (name, channel) in LISTENERS {
+        assert!(
+            rtdb_server::notify::wait_listener_ready(&observer.instance_id, channel, RECOVER_WAIT)
+                .await,
+            "observer's {name} listener did not come up"
+        );
+    }
+
+    let killed = terminate_listener_sessions(&observer.state.pool, &app).await;
+    assert!(killed >= 1, "found no listener session for {app}");
+
+    for (name, _) in LISTENERS {
+        let deadline = tokio::time::Instant::now() + RECOVER_WAIT;
+        loop {
+            if listener_reconnects(observer.addr, name).await? >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name} listener lost its connection but never reported a reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
+}
+
+/// A schema push published while a replica's schema listener is disconnected is
+/// lost (LISTEN/NOTIFY has no replay). The reconnect must drop the cached
+/// schema so the replica converges instead of serving the old shape until the
+/// cache TTL.
+#[tokio::test]
+async fn schema_cache_converges_after_a_missed_invalidation() -> anyhow::Result<()> {
+    let app = unique_app("schema-gap");
+    let cluster = two_bare_cluster().await;
+    let writer = cluster.replica(ReplicaId::A);
+    let observer = standalone_observer(&app).await;
+    let _background = crate::common::background_guard(&observer.state);
+    let db = cluster.db.as_str().to_string();
+
+    let schema = |tables: serde_json::Value| -> rtdb_server::schema::SchemaDef {
+        serde_json::from_value(json!({ "tables": tables })).expect("valid schema")
+    };
+    let items = json!({
+        "fields": { "title": { "type": "string" } },
+        "indexes": [{ "name": "by_title", "fields": ["title"] }]
+    });
+    writer
+        .state
+        .realtime
+        .committers
+        .push_schema(&db, schema(json!({ "items": items })))
+        .await?;
+
+    assert!(
+        rtdb_server::notify::wait_listener_ready(
+            &observer.instance_id,
+            rtdb_server::notify::SCHEMA_CHANNEL,
+            RECOVER_WAIT,
+        )
+        .await,
+        "observer's schema listener did not come up"
+    );
+    let warmed = observer
+        .state
+        .schemas
+        .get(&observer.state.pool, &db)
+        .await?;
+    assert!(!warmed.tables.contains_key("extra"));
+
+    let killed = terminate_listener_sessions(&observer.state.pool, &app).await;
+    assert!(killed >= 1, "found no listener session for {app}");
+
+    // Published while the observer's schema listener is down.
+    writer
+        .state
+        .realtime
+        .committers
+        .push_schema(
+            &db,
+            schema(json!({
+                "items": items,
+                "extra": {
+                    "fields": { "name": { "type": "string" } },
+                    "indexes": [{ "name": "by_name", "fields": ["name"] }]
+                }
+            })),
+        )
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + RECOVER_WAIT;
+    loop {
+        let current = observer
+            .state
+            .schemas
+            .get(&observer.state.pool, &db)
+            .await?;
+        if current.tables.contains_key("extra") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "observer kept serving the stale schema after its listener reconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(())
 }

@@ -19,7 +19,9 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-pub use counters::{DbSubCounterRow, QuotaKind, SkipClass, SlowQueryRecord, WorkflowStepOutcome};
+pub use counters::{
+    DbSubCounterRow, NotifyListener, QuotaKind, SkipClass, SlowQueryRecord, WorkflowStepOutcome,
+};
 pub use snapshot::{MetricsSnapshot, render_prometheus};
 
 use counters::{
@@ -179,6 +181,9 @@ pub struct Metrics {
     /// means Postgres connection churn is starving cross-replica
     /// invalidation.
     notify_write_set_reconnects_total: AtomicU64,
+    /// Per-listener LISTEN reconnects, indexed by [`NotifyListener`].
+    /// Prometheus only, like the write-set series above.
+    notify_listener_reconnects: [AtomicU64; NotifyListener::ALL.len()],
     // ---- Committer watchdog degradation (prod degradation hardening) ----
     // Set by `watchdog::run` when queue-wait p99 stays wedge-scale for 60s
     // (see `watchdog.rs` for the thresholds). Surfaced on `/healthz` as an
@@ -476,6 +481,11 @@ impl Metrics {
     pub fn record_notify_write_set_reconnect(&self) {
         self.notify_write_set_reconnects_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A cross-replica LISTEN loop re-established its connection after a loss.
+    pub fn record_notify_listener_reconnect(&self, listener: NotifyListener) {
+        self.notify_listener_reconnects[listener.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     /// One watchdog sample of the committer write path (see `watchdog.rs`):

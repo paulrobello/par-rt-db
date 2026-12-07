@@ -61,6 +61,12 @@ pub struct SchemaCache {
 /// instances can raise it.
 const DEFAULT_SCHEMA_CACHE_MAX_ENTRIES: u64 = 1024;
 
+/// Upper bound on how long a cached schema outlives its last load. Cross-replica
+/// invalidation is NOTIFY-driven and LISTEN/NOTIFY has no replay, so this bounds
+/// the staleness a lost notification could otherwise leave in place. A reload is
+/// one indexed read.
+const SCHEMA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
 impl SchemaCache {
     /// Constructs a cache with the default entry cap
     /// (`DEFAULT_SCHEMA_CACHE_MAX_ENTRIES`). Kept parameterless so existing
@@ -74,7 +80,7 @@ impl SchemaCache {
     /// no `max_capacity` is set — preserving the prior unbounded semantics for
     /// operators who explicitly disable eviction.
     pub fn with_capacity(max_entries: u64) -> Self {
-        let mut builder = moka::future::Cache::builder();
+        let mut builder = moka::future::Cache::builder().time_to_live(SCHEMA_CACHE_TTL);
         if max_entries > 0 {
             builder = builder.max_capacity(max_entries);
         }
@@ -107,6 +113,13 @@ impl SchemaCache {
     /// when nothing is cached.
     pub async fn invalidate(&self, db: &str) {
         self.cache.invalidate(db).await;
+    }
+
+    /// Drops every cached schema. The schema listener calls this after a LISTEN
+    /// reconnect: invalidations published during the gap are gone, so no entry
+    /// can be trusted, and the next `get` per database reloads from Postgres.
+    pub fn invalidate_all(&self) {
+        self.cache.invalidate_all();
     }
 }
 

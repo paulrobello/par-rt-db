@@ -182,6 +182,45 @@ pub enum SkipClass {
     Ordered,
 }
 
+/// A cross-replica LISTEN loop (`notify.rs`, `forward.rs`). The variant becomes
+/// the `listener` label on `rtdb_notify_listener_reconnects_total`, so a new
+/// listener is a new variant rather than a new metric name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyListener {
+    WriteSet,
+    Config,
+    Schema,
+    OpFeed,
+    Presence,
+    Forward,
+}
+
+impl NotifyListener {
+    pub(super) const ALL: [NotifyListener; 6] = [
+        NotifyListener::WriteSet,
+        NotifyListener::Config,
+        NotifyListener::Schema,
+        NotifyListener::OpFeed,
+        NotifyListener::Presence,
+        NotifyListener::Forward,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyListener::WriteSet => "write_set",
+            NotifyListener::Config => "config",
+            NotifyListener::Schema => "schema",
+            NotifyListener::OpFeed => "op_feed",
+            NotifyListener::Presence => "presence",
+            NotifyListener::Forward => "forward",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Per-database subscription-invalidation counters — the per-db breakdown of
 /// the global skip/re-run/missed counters on [`Metrics`]. Stored inside
 /// [`Metrics::per_db_subs`], a `Mutex<HashMap<String, Self>>`; the mutex is held

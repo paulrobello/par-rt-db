@@ -65,9 +65,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
+use sqlx::postgres::{PgListener, PgNotification};
 
 use crate::db::now_ms;
+use crate::metrics::{Metrics, NotifyListener};
 use crate::op_feed::{OpEvent, OpFeed};
 use crate::presence::{PresenceManager, PresenceNotifyPayload};
 use crate::txn::{DocOp, OpKind, WriteSet};
@@ -397,72 +398,161 @@ pub async fn publish_schema_changed(pool: &PgPool, instance_id: &str, db: &str) 
     }
 }
 
+/// Backoff between LISTEN (re)connect attempts and after a lost connection.
+/// Short enough that a brief Postgres restart recovers within a tick, long
+/// enough not to spin during an outage.
+const LISTENER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What differs between the cross-replica LISTEN loops. [`run_pg_listener`]
+/// owns connecting, LISTENing, reconnecting, and the readiness/metric hooks;
+/// an implementor supplies only how it handles a (re)connect and a
+/// notification.
+#[async_trait::async_trait]
+pub(crate) trait ListenerHandler: Send {
+    /// Runs after every successful LISTEN, before the first notification is
+    /// read. `reconnected` is false for the first connect and true for every
+    /// later one: LISTEN/NOTIFY has no replay, so everything published while
+    /// the previous connection was down is gone and a handler that cares must
+    /// converge here instead.
+    async fn on_connect(&mut self, _reconnected: bool) {}
+
+    /// Runs when a live connection is reported lost, before the backoff.
+    fn on_connection_lost(&mut self) {}
+
+    async fn on_notification(&mut self, notification: PgNotification);
+}
+
+/// The one LISTEN loop every cross-replica listener runs on. sqlx 0.9's
+/// `PgListener::recv` reconnects on its own after a lost connection without
+/// reporting it, which would skip every `on_connect(true)` convergence step. The
+/// loop therefore polls `try_recv` with eager reconnect switched off: a lost
+/// connection is reported as `Ok(None)`, and breaking out to the outer loop is
+/// what reconnects and re-runs `on_connect`.
+pub(crate) async fn run_pg_listener<H: ListenerHandler>(
+    pool: &PgPool,
+    kind: NotifyListener,
+    channels: &[&str],
+    own_instance_id: &str,
+    metrics: &Metrics,
+    mut handler: H,
+) {
+    let name = kind.as_str();
+    let mut ever_connected = false;
+    loop {
+        let mut listener = match PgListener::connect_with(pool).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "{name} listener: connect_with failed; retrying in {LISTENER_BACKOFF:?}"
+                );
+                tokio::time::sleep(LISTENER_BACKOFF).await;
+                continue;
+            }
+        };
+        if let Err(e) = listener.listen_all(channels.iter().copied()).await {
+            tracing::error!(
+                error = %e,
+                "{name} listener: listen_all failed; retrying in {LISTENER_BACKOFF:?}"
+            );
+            tokio::time::sleep(LISTENER_BACKOFF).await;
+            continue;
+        }
+        listener.eager_reconnect(false);
+        if ever_connected {
+            metrics.record_notify_listener_reconnect(kind);
+        }
+        handler.on_connect(ever_connected).await;
+        ever_connected = true;
+        tracing::info!(
+            "{name} listener: LISTENing on {channels:?} (instance_id={own_instance_id})"
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        for channel in channels {
+            mark_listener_ready(own_instance_id, channel);
+        }
+        loop {
+            match listener.try_recv().await {
+                Ok(Some(notification)) => handler.on_notification(notification).await,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "{name} listener: recv failed");
+                    break;
+                }
+            }
+        }
+        tracing::warn!("{name} listener: connection lost; reconnecting in {LISTENER_BACKOFF:?}");
+        handler.on_connection_lost();
+        tokio::time::sleep(LISTENER_BACKOFF).await;
+    }
+}
+
+/// Payload of an `rtdb_schema` notification: the publisher's instance id (the
+/// self-dedupe key) and the database whose schema changed.
+#[derive(Deserialize)]
+struct SchemaNotifyPayload {
+    i: String,
+    db: String,
+}
+
+struct SchemaHandler {
+    schemas: crate::db::SchemaCache,
+    own_instance_id: String,
+}
+
+#[async_trait::async_trait]
+impl ListenerHandler for SchemaHandler {
+    async fn on_connect(&mut self, reconnected: bool) {
+        if reconnected {
+            // Invalidations published during the gap are gone and no cached
+            // entry can be trusted. The next `get` per database reloads from
+            // Postgres.
+            self.schemas.invalidate_all();
+        }
+    }
+
+    async fn on_notification(&mut self, notification: PgNotification) {
+        let payload = match serde_json::from_str::<SchemaNotifyPayload>(notification.payload()) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "schema listener: failed to decode payload");
+                return;
+            }
+        };
+        // Self-dedupe: the publisher already put the fresh schema in its own
+        // cache; invalidating here would just force a wasteful reload.
+        if payload.i == self.own_instance_id {
+            return;
+        }
+        self.schemas.invalidate(&payload.db).await;
+    }
+}
+
 /// Long-lived LISTEN loop for the `rtdb_schema` channel (ARC-004). Spawned by
 /// `AppState::new` only when `RTDB_MULTI_INSTANCE` is true. On a notification
 /// from ANOTHER instance it invalidates THIS replica's in-memory schema cache
-/// entry for that database; the next `schemas.get` reloads from Postgres.
+/// entry for that database; the next `schemas.get` reloads from Postgres. A
+/// reconnect drops the whole cache (see `SchemaHandler::on_connect`).
 /// Performs NO write and NO committer interaction.
 pub async fn run_schema_listener(
     pool: PgPool,
     schemas: crate::db::SchemaCache,
     own_instance_id: String,
+    metrics: Arc<Metrics>,
 ) {
-    let backoff = std::time::Duration::from_secs(2);
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "schema listener: connect_with failed; retrying in {:?}",
-                    backoff
-                );
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener.listen_all([SCHEMA_CHANNEL]).await {
-            tracing::error!(
-                error = %e,
-                "schema listener: listen_all failed; retrying in {:?}",
-                backoff
-            );
-            tokio::time::sleep(backoff).await;
-            continue;
-        }
-        tracing::info!(
-            "schema listener: LISTENing on '{}' for cross-replica schema invalidation (instance_id={})",
-            SCHEMA_CHANNEL,
-            own_instance_id
-        );
-        loop {
-            let notif = match listener.recv().await {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "schema listener: recv failed; reconnecting in {:?}",
-                        backoff
-                    );
-                    break;
-                }
-            };
-            let payload: Result<(String, String), _> = serde_json::from_str(notif.payload());
-            let (instance_id, db) = match payload {
-                Ok((i, db)) => (i, db),
-                Err(e) => {
-                    tracing::warn!(error = %e, "schema listener: failed to decode payload");
-                    continue;
-                }
-            };
-            // Self-dedupe: the publisher already put the fresh schema in its
-            // own cache; invalidating here would just force a wasteful reload.
-            if instance_id == own_instance_id {
-                continue;
-            }
-            schemas.invalidate(&db).await;
-        }
-    }
+    let handler = SchemaHandler {
+        schemas,
+        own_instance_id: own_instance_id.clone(),
+    };
+    run_pg_listener(
+        &pool,
+        NotifyListener::Schema,
+        &[SCHEMA_CHANNEL],
+        &own_instance_id,
+        &metrics,
+        handler,
+    )
+    .await;
 }
 
 /// Long-lived LISTEN loop for the `rtdb_config` channel (ARC-201): converges
@@ -480,78 +570,64 @@ pub async fn run_schema_listener(
 /// gap. Each notification then triggers one reload, and a reload that fails
 /// is retried until it succeeds (`reload_with_retry`). Reads only: no write
 /// and no committer interaction.
-///
-/// sqlx 0.9's `PgListener::recv` reconnects on its own after a lost connection
-/// without reporting it, which would skip the reload-on-reconnect above. The
-/// loop therefore polls `try_recv` with eager reconnect switched off: a lost
-/// connection is reported as `Ok(None)`, and breaking out to the outer loop
-/// is what reconnects and reloads.
 pub async fn run_config_listener(
     pool: PgPool,
     hot: Arc<arc_swap::ArcSwap<crate::config::HotConfig>>,
     own_instance_id: String,
+    metrics: Arc<Metrics>,
 ) {
-    let backoff = std::time::Duration::from_secs(2);
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "config listener: connect_with failed; retrying in {:?}",
-                    backoff
-                );
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener.listen_all([CONFIG_CHANNEL]).await {
-            tracing::error!(
-                error = %e,
-                "config listener: listen_all failed; retrying in {:?}",
-                backoff
-            );
-            tokio::time::sleep(backoff).await;
-            continue;
+    let handler = ConfigHandler {
+        pool: pool.clone(),
+        hot,
+        own_instance_id: own_instance_id.clone(),
+    };
+    run_pg_listener(
+        &pool,
+        NotifyListener::Config,
+        &[CONFIG_CHANNEL],
+        &own_instance_id,
+        &metrics,
+        handler,
+    )
+    .await;
+}
+
+struct ConfigHandler {
+    pool: PgPool,
+    hot: Arc<arc_swap::ArcSwap<crate::config::HotConfig>>,
+    own_instance_id: String,
+}
+
+#[async_trait::async_trait]
+impl ListenerHandler for ConfigHandler {
+    async fn on_connect(&mut self, _reconnected: bool) {
+        reload_with_retry(
+            &self.pool,
+            &self.hot,
+            &self.own_instance_id,
+            LISTENER_BACKOFF,
+        )
+        .await;
+    }
+
+    fn on_connection_lost(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        mark_listener_ready(&self.own_instance_id, CONFIG_CONNECTION_LOST);
+    }
+
+    async fn on_notification(&mut self, notification: PgNotification) {
+        // Self-dedupe: this replica already swapped its own ArcSwap in
+        // patch_config before publishing.
+        if notification.payload() == self.own_instance_id {
+            return;
         }
-        listener.eager_reconnect(false);
-        // Reload-on-(re)connect: boot catch-up and disconnect-gap replay in
-        // one idempotent step (see the doc above).
-        reload_with_retry(&pool, &hot, &own_instance_id, backoff).await;
-        tracing::info!(
-            "config listener: LISTENing on '{}' for cross-replica hot-config coherence (instance_id={})",
-            CONFIG_CHANNEL,
-            own_instance_id
-        );
-        loop {
-            let notif = match listener.try_recv().await {
-                Ok(Some(n)) => n,
-                Ok(None) => {
-                    tracing::warn!(
-                        "config listener: connection lost; reconnecting in {:?}",
-                        backoff
-                    );
-                    #[cfg(any(test, feature = "test-support"))]
-                    mark_listener_ready(&own_instance_id, CONFIG_CONNECTION_LOST);
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "config listener: recv failed; reconnecting in {:?}",
-                        backoff
-                    );
-                    break;
-                }
-            };
-            // Self-dedupe: this replica already swapped its own ArcSwap in
-            // patch_config before publishing.
-            if notif.payload() == own_instance_id {
-                continue;
-            }
-            reload_with_retry(&pool, &hot, &own_instance_id, backoff).await;
-        }
-        tokio::time::sleep(backoff).await;
+        reload_with_retry(
+            &self.pool,
+            &self.hot,
+            &self.own_instance_id,
+            LISTENER_BACKOFF,
+        )
+        .await;
     }
 }
 
@@ -614,123 +690,96 @@ pub async fn run_write_set_listener(
     subs: Arc<crate::subs::SubscriptionManager>,
     schemas: crate::db::SchemaCache,
     own_instance_id: String,
-    metrics: Arc<crate::metrics::Metrics>,
+    metrics: Arc<Metrics>,
 ) {
-    let backoff = std::time::Duration::from_secs(2);
-    // False until the first successful LISTEN; flipped after each successful
-    // connect+listen, so the very next success after a connection loss runs
-    // the ARC-205 convergence sweep exactly once per gap.
-    let mut ever_connected = false;
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "write-set listener: connect_with failed; retrying in {:?}",
-                    backoff
-                );
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener.listen_all([WRITE_SET_CHANNEL]).await {
-            tracing::error!(
-                error = %e,
-                "write-set listener: listen_all failed; retrying in {:?}",
-                backoff
-            );
-            tokio::time::sleep(backoff).await;
-            continue;
-        }
-        // sqlx 0.9 reconnects inside `recv()` without reporting a lost
-        // connection, which would skip the sweep below on every reconnect;
-        // `try_recv` reports it, and breaking out is what brings the loop
-        // back here.
-        listener.eager_reconnect(false);
-        if ever_connected {
+    let handler = WriteSetHandler {
+        pool: pool.clone(),
+        subs,
+        schemas,
+        own_instance_id: own_instance_id.clone(),
+        metrics: metrics.clone(),
+    };
+    run_pg_listener(
+        &pool,
+        NotifyListener::WriteSet,
+        &[WRITE_SET_CHANNEL],
+        &own_instance_id,
+        &metrics,
+        handler,
+    )
+    .await;
+}
+
+struct WriteSetHandler {
+    pool: PgPool,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    schemas: crate::db::SchemaCache,
+    own_instance_id: String,
+    metrics: Arc<Metrics>,
+}
+
+#[async_trait::async_trait]
+impl ListenerHandler for WriteSetHandler {
+    async fn on_connect(&mut self, reconnected: bool) {
+        if reconnected {
             // ARC-205: the previous LISTEN connection died and everything
             // published on `rtdb_write_sets` while it was down is gone.
-            // Re-fan-out every live subscription instead of replaying, count
-            // the reconnect, then resume the recv loop — new notifications
-            // already published between listen_all and here are also covered,
-            // because the sweep re-runs unconditionally rather than
-            // diffing against notification timestamps.
-            metrics.record_notify_write_set_reconnect();
-            refan_all_dbs(&pool, &subs, &schemas).await;
+            // Re-fan-out every live subscription instead of replaying. The
+            // sweep re-runs unconditionally rather than diffing against
+            // notification timestamps, so notifications published between
+            // listen_all and here are covered too.
+            self.metrics.record_notify_write_set_reconnect();
+            refan_all_dbs(&self.pool, &self.subs, &self.schemas).await;
         }
-        ever_connected = true;
-        tracing::info!(
-            "write-set listener: LISTENing on '{}' for cross-replica subscription invalidation (instance_id={})",
-            WRITE_SET_CHANNEL,
-            own_instance_id
-        );
-        #[cfg(any(test, feature = "test-support"))]
-        mark_listener_ready(&own_instance_id, WRITE_SET_CHANNEL);
-        loop {
-            let notif = match listener.try_recv().await {
-                Ok(Some(n)) => n,
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "write-set listener: recv failed; reconnecting in {:?}",
-                        backoff
-                    );
-                    break;
-                }
+    }
+
+    async fn on_notification(&mut self, notification: PgNotification) {
+        let raw = notification.payload().to_string();
+        let json = if raw.starts_with('{') {
+            raw
+        } else {
+            let Ok(id) = raw.parse::<uuid::Uuid>() else {
+                tracing::warn!("write-set listener: payload was neither JSON nor a row id");
+                return;
             };
-            let raw = notif.payload().to_string();
-            let json = if raw.starts_with('{') {
-                raw
-            } else {
-                let Ok(id) = raw.parse::<uuid::Uuid>() else {
-                    tracing::warn!("write-set listener: payload was neither JSON nor a row id");
-                    continue;
-                };
-                match crate::forward::spool_load_broadcast(&pool, id, "writeset").await {
-                    Some(body) => body,
-                    None => continue,
-                }
-            };
-            let payload = match serde_json::from_str::<WriteSetNotifyPayload>(&json) {
-                Ok(p) => p,
-                Err(e) => {
-                    // Version skew between replicas — skip, never fatal.
-                    tracing::warn!(
-                        error = %e,
-                        "write-set listener: failed to decode payload; skipping"
-                    );
-                    continue;
-                }
-            };
-            // Self-notification dedupe: this replica already fanned out inside
-            // its own committer turn.
-            if payload.instance_id == own_instance_id {
-                continue;
+            match crate::forward::spool_load_broadcast(&self.pool, id, "writeset").await {
+                Some(body) => body,
+                None => return,
             }
-            if !subs.has_db(&payload.db).await {
-                continue;
+        };
+        let payload = match serde_json::from_str::<WriteSetNotifyPayload>(&json) {
+            Ok(p) => p,
+            Err(e) => {
+                // Version skew between replicas — skip, never fatal.
+                tracing::warn!(
+                    error = %e,
+                    "write-set listener: failed to decode payload; skipping"
+                );
+                return;
             }
-            let schema = match schemas.get(&pool, &payload.db).await {
-                Ok(schema) => schema,
-                Err(e) => {
-                    tracing::warn!(
-                        db = %payload.db,
-                        error = %e,
-                        "write-set listener: schema fetch failed; skipping invalidation"
-                    );
-                    continue;
-                }
-            };
-            subs.fan_out(&pool, &payload.db, &schema, &payload.write_set)
-                .await;
+        };
+        // Self-notification dedupe: this replica already fanned out inside
+        // its own committer turn.
+        if payload.instance_id == self.own_instance_id {
+            return;
         }
-        tracing::warn!(
-            "write-set listener: connection lost; reconnecting in {:?}",
-            backoff
-        );
-        tokio::time::sleep(backoff).await;
+        if !self.subs.has_db(&payload.db).await {
+            return;
+        }
+        let schema = match self.schemas.get(&self.pool, &payload.db).await {
+            Ok(schema) => schema,
+            Err(e) => {
+                tracing::warn!(
+                    db = %payload.db,
+                    error = %e,
+                    "write-set listener: schema fetch failed; skipping invalidation"
+                );
+                return;
+            }
+        };
+        self.subs
+            .fan_out(&self.pool, &payload.db, &schema, &payload.write_set)
+            .await;
     }
 }
 
@@ -761,6 +810,66 @@ async fn refan_all_dbs(
     }
 }
 
+struct OpFeedHandler {
+    op_feed: Arc<OpFeed>,
+    own_instance_id: String,
+}
+
+#[async_trait::async_trait]
+impl ListenerHandler for OpFeedHandler {
+    async fn on_connect(&mut self, reconnected: bool) {
+        if reconnected {
+            // The op feed is best-effort and never replays.
+            tracing::warn!(
+                "op-feed listener reconnected; peer events published during the gap were not received"
+            );
+        }
+    }
+
+    async fn on_notification(&mut self, notification: PgNotification) {
+        // ARC-006: the payload is either a batch array (the current shape) or
+        // a single object (a peer mid-rolling-deploy still on the
+        // pre-batching one-NOTIFY-per-op sender). `untagged` tries each
+        // variant in turn, so both shapes decode without a version flag on
+        // the wire.
+        let payloads = match serde_json::from_str::<OpNotifyPayloadOrBatch>(notification.payload())
+        {
+            Ok(OpNotifyPayloadOrBatch::Batch(batch)) => batch,
+            Ok(OpNotifyPayloadOrBatch::Single(single)) => vec![single],
+            Err(e) => {
+                // A malformed payload most likely means a version skew between
+                // replicas (a newer field a peer sends that this process
+                // doesn't know). Skip it; never kill the listener.
+                tracing::warn!(
+                    error = %e,
+                    "op-feed listener: failed to decode payload; skipping"
+                );
+                return;
+            }
+        };
+        for payload in payloads {
+            // Self-notification dedupe: a process always receives its own
+            // `pg_notify`. The local `publish` already put this event in the
+            // ring, so re-injecting would double-count it.
+            if payload.instance_id == self.own_instance_id {
+                continue;
+            }
+            let event = OpEvent {
+                db: payload.db,
+                table: payload.table,
+                doc_id: payload.doc_id,
+                kind: payload.kind,
+                ts: payload.ts,
+                owner: payload.owner,
+                // Re-stamped with this feed's (seq, epoch) on inject.
+                seq: 0,
+                feed_epoch: String::new(),
+            };
+            self.op_feed.publish_injected(event).await;
+        }
+    }
+}
+
 /// Long-lived LISTEN loop for the `rtdb_ops` channel. Spawned by `AppState::new`
 /// only when `RTDB_MULTI_INSTANCE` is true. For each notification: decode the
 /// payload, skip self-notifications (dedupe), reconstruct the `OpEvent`, and
@@ -768,99 +877,74 @@ async fn refan_all_dbs(
 /// committer interaction — the single-writer invariant is intact.
 ///
 /// Resilient: a connect/listen error is logged at `error!` and retried with a
-/// 2s backoff. The listener is the whole point of cross-instance fan-out, so a
-/// transient Postgres blip must not kill it silently — it reconnects and keeps
-/// mirroring events once Postgres is reachable again. Bounded-growth backoff
-/// caps at 2s (short enough that a brief restart recovers within one tick;
-/// long enough not to spin during an outage).
-pub async fn run_listener(pool: PgPool, op_feed: std::sync::Arc<OpFeed>, own_instance_id: String) {
-    let backoff = std::time::Duration::from_secs(2);
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
+/// 2s backoff, and a lost connection reconnects through [`run_pg_listener`]. The
+/// feed is best-effort, so events published during a gap are not replayed.
+pub async fn run_listener(
+    pool: PgPool,
+    op_feed: std::sync::Arc<OpFeed>,
+    own_instance_id: String,
+    metrics: Arc<Metrics>,
+) {
+    let handler = OpFeedHandler {
+        op_feed,
+        own_instance_id: own_instance_id.clone(),
+    };
+    run_pg_listener(
+        &pool,
+        NotifyListener::OpFeed,
+        &[OP_FEED_CHANNEL],
+        &own_instance_id,
+        &metrics,
+        handler,
+    )
+    .await;
+}
+
+struct PresenceHandler {
+    presence: Arc<PresenceManager>,
+    own_instance_id: String,
+}
+
+#[async_trait::async_trait]
+impl ListenerHandler for PresenceHandler {
+    async fn on_connect(&mut self, reconnected: bool) {
+        if reconnected {
+            // Peers re-publish full room snapshots on their broadcast
+            // interval, so presence converges without a sweep here.
+            tracing::warn!(
+                "presence listener reconnected; peer snapshots published during the gap were not received"
+            );
+        }
+    }
+
+    async fn on_notification(&mut self, notification: PgNotification) {
+        let payload = match serde_json::from_str::<PresenceNotifyPayload>(notification.payload()) {
+            Ok(p) => p,
             Err(e) => {
-                tracing::error!(
+                tracing::warn!(
                     error = %e,
-                    "notify listener: connect_with failed; retrying in {:?}",
-                    backoff
+                    "presence listener: failed to decode payload; skipping"
                 );
-                tokio::time::sleep(backoff).await;
-                continue;
+                return;
             }
         };
-        if let Err(e) = listener.listen_all([OP_FEED_CHANNEL]).await {
-            tracing::error!(
-                error = %e,
-                "notify listener: listen_all failed; retrying in {:?}",
-                backoff
-            );
-            tokio::time::sleep(backoff).await;
-            continue;
+        // Self-notification dedupe: same contract as the op-feed listener. A
+        // process always receives its own `pg_notify`. For presence, ingest
+        // would only duplicate members the local `peers` map already has under
+        // this instance id (which never happens — local members aren't in
+        // `peers`), so dedupe is defensive rather than load-bearing here, but
+        // skip for clarity.
+        if payload.instance_id == self.own_instance_id {
+            return;
         }
-        tracing::info!(
-            "notify listener: LISTENing on '{}' for cross-instance op-feed (instance_id={})",
-            OP_FEED_CHANNEL,
-            own_instance_id
-        );
-        // `recv` resolves to `Err` on a connection failure. Reconnect from the
-        // top — the loop re-runs `connect_with` + `listen_all` and resumes.
-        loop {
-            let notif = match listener.recv().await {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "notify listener: recv failed; reconnecting in {:?}",
-                        backoff
-                    );
-                    break;
-                }
-            };
-            // ARC-006: the payload is either a batch array (the current
-            // shape) or a single object (a peer mid-rolling-deploy still on
-            // the pre-batching one-NOTIFY-per-op sender). `untagged` tries
-            // each variant in turn, so both shapes decode without a version
-            // flag on the wire.
-            let payloads = match serde_json::from_str::<OpNotifyPayloadOrBatch>(notif.payload()) {
-                Ok(OpNotifyPayloadOrBatch::Batch(batch)) => batch,
-                Ok(OpNotifyPayloadOrBatch::Single(single)) => vec![single],
-                Err(e) => {
-                    // A malformed payload most likely means a version skew
-                    // between replicas (a newer field a peer sends that this
-                    // process doesn't know). Skip it; never kill the listener.
-                    tracing::warn!(
-                        error = %e,
-                        "notify listener: failed to decode payload; skipping"
-                    );
-                    continue;
-                }
-            };
-            for payload in payloads {
-                // Self-notification dedupe: a process always receives its own
-                // `pg_notify`. The local `publish` already put this event in
-                // the ring, so re-injecting would double-count it.
-                if payload.instance_id == own_instance_id {
-                    continue;
-                }
-                let event = OpEvent {
-                    db: payload.db,
-                    table: payload.table,
-                    doc_id: payload.doc_id,
-                    kind: payload.kind,
-                    ts: payload.ts,
-                    owner: payload.owner,
-                    // Re-stamped with this feed's (seq, epoch) on inject.
-                    seq: 0,
-                    feed_epoch: String::new(),
-                };
-                op_feed.publish_injected(event).await;
-            }
-        }
-        tracing::warn!(
-            "notify listener: connection lost; reconnecting in {:?}",
-            backoff
-        );
-        tokio::time::sleep(backoff).await;
+        self.presence
+            .ingest_peer_snapshot(
+                &payload.instance_id,
+                &payload.db,
+                &payload.room,
+                payload.members,
+            )
+            .await;
     }
 }
 
@@ -876,88 +960,23 @@ pub async fn run_listener(pool: PgPool, op_feed: std::sync::Arc<OpFeed>, own_ins
 /// in the in-memory shadow map inside `PresenceManager`. The single-writer
 /// invariant is intact; this listener is a second *reader* of the NOTIFY
 /// channel, not a second writer of document tables.
-///
-/// Resilient: same connect/listen error + 2s backoff loop as
-/// [`run_listener`]; the presence listener is the whole point of cross-
-/// instance presence, so a transient Postgres blip must not kill it silently.
 pub async fn run_presence_listener(
     pool: PgPool,
     presence: Arc<PresenceManager>,
     own_instance_id: String,
+    metrics: Arc<Metrics>,
 ) {
-    let backoff = std::time::Duration::from_secs(2);
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "presence listener: connect_with failed; retrying in {:?}",
-                    backoff
-                );
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener.listen_all([PRESENCE_CHANNEL]).await {
-            tracing::error!(
-                error = %e,
-                "presence listener: listen_all failed; retrying in {:?}",
-                backoff
-            );
-            tokio::time::sleep(backoff).await;
-            continue;
-        }
-        tracing::info!(
-            "presence listener: LISTENing on '{}' for cross-instance presence (instance_id={})",
-            PRESENCE_CHANNEL,
-            own_instance_id
-        );
-        loop {
-            let notif = match listener.recv().await {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "presence listener: recv failed; reconnecting in {:?}",
-                        backoff
-                    );
-                    break;
-                }
-            };
-            let payload = match serde_json::from_str::<PresenceNotifyPayload>(notif.payload()) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "presence listener: failed to decode payload; skipping"
-                    );
-                    continue;
-                }
-            };
-            // Self-notification dedupe: same contract as the op-feed listener.
-            // A process always receives its own `pg_notify`; the local op
-            // already published into the local ring, so re-injecting would
-            // double-count. For presence, ingest would only duplicate members
-            // the local `peers` map already has under this instance id (which
-            // never happens — local members aren't in `peers`), so dedupe is
-            // defensive rather than load-bearing here, but skip for clarity.
-            if payload.instance_id == own_instance_id {
-                continue;
-            }
-            presence
-                .ingest_peer_snapshot(
-                    &payload.instance_id,
-                    &payload.db,
-                    &payload.room,
-                    payload.members,
-                )
-                .await;
-        }
-        tracing::warn!(
-            "presence listener: connection lost; reconnecting in {:?}",
-            backoff
-        );
-        tokio::time::sleep(backoff).await;
-    }
+    let handler = PresenceHandler {
+        presence,
+        own_instance_id: own_instance_id.clone(),
+    };
+    run_pg_listener(
+        &pool,
+        NotifyListener::Presence,
+        &[PRESENCE_CHANNEL],
+        &own_instance_id,
+        &metrics,
+        handler,
+    )
+    .await;
 }

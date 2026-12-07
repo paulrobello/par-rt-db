@@ -531,7 +531,9 @@ watch `rtdb_notify_write_set_reconnects_total`: every write-set LISTEN
 reconnect drops the notifications published during the gap, and the server
 re-fans-out subscriptions for dbs with live subscribers to converge — a
 sustained climb alongside lagging realtime clients means Postgres connection
-churn is starving cross-replica invalidation.
+churn is starving cross-replica invalidation. The same reconnects are counted
+for every cross-replica listener as
+`rtdb_notify_listener_reconnects_total{listener="write_set|config|schema|op_feed|presence|forward"}`.
 
 DB-stall signals (pool): the committer watchdog cannot see the 2026-11-16
 episode class — episodic host I/O degradation stalls postgres and the server's

@@ -6,7 +6,9 @@ use std::sync::atomic::Ordering;
 use serde::Serialize;
 
 use super::Metrics;
-use super::counters::{DbQuotaCounterRow, DbSubCounterRow, DbWorkflowStatusRow, LatencyStats};
+use super::counters::{
+    DbQuotaCounterRow, DbSubCounterRow, DbWorkflowStatusRow, LatencyStats, NotifyListener,
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -575,5 +577,20 @@ pub fn render_prometheus(
         "rtdb_notify_write_set_reconnects_total {}\n",
         m.notify_write_set_reconnects_total.load(Ordering::Relaxed)
     ));
+
+    // Per-listener LISTEN reconnects. Every cross-replica listener loses the
+    // notifications published during a gap, so the label says which channel's
+    // staleness to suspect.
+    s.push_str(
+        "# HELP rtdb_notify_listener_reconnects_total LISTEN reconnects after a connection loss, by listener; notifications published during the gap are lost.\n",
+    );
+    s.push_str("# TYPE rtdb_notify_listener_reconnects_total counter\n");
+    for listener in NotifyListener::ALL {
+        s.push_str(&format!(
+            "rtdb_notify_listener_reconnects_total{{listener=\"{}\"}} {}\n",
+            listener.as_str(),
+            m.notify_listener_reconnects[listener.index()].load(Ordering::Relaxed)
+        ));
+    }
     s
 }

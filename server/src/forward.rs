@@ -61,7 +61,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
+use sqlx::postgres::PgNotification;
 use tokio::sync::{Mutex, Semaphore, oneshot};
 
 use crate::auth::PrincipalCtx;
@@ -677,9 +677,12 @@ fn serialize_result<T: serde::Serialize>(value: T) -> Result<serde_json::Value, 
 /// - `rtdb_write_replies` replies: resolve the local pending oneshot when
 ///   this replica is the target.
 ///
-/// Same resilience contract as the op-feed listener (`notify::run_listener`):
-/// connect/listen errors log and retry on a 2s backoff; a malformed payload
-/// (version skew between replicas) is skipped, never fatal.
+/// Runs on the shared [`crate::notify::run_pg_listener`] loop like every other
+/// cross-replica listener: connect/listen errors log and retry on a 2s backoff,
+/// a lost connection reconnects and is counted, and a malformed payload
+/// (version skew between replicas) is skipped, never fatal. Nothing converges on
+/// reconnect: a forward notification lost to a gap is bounded by the
+/// requester's `RTDB_FORWARD_TIMEOUT_MS` and its lease takeover.
 ///
 /// ARC-008: `concurrency` (`RTDB_FORWARD_CONCURRENCY`) bounds how many
 /// forwarded-write executions this replica runs at once — the previous
@@ -694,189 +697,170 @@ pub async fn run_forward_listener(
     forwarder: Arc<Forwarder>,
     own_instance_id: String,
     concurrency: usize,
+    metrics: Arc<crate::metrics::Metrics>,
 ) {
-    let backoff = std::time::Duration::from_secs(2);
-    // Shared across reconnects: the cap bounds this replica's total in-flight
-    // forwarded-write executions, not per-connection state.
-    let semaphore = Arc::new(Semaphore::new(concurrency));
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "forward listener: connect_with failed; retrying in {:?}",
-                    backoff
-                );
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener
-            .listen_all([WRITE_FORWARD_CHANNEL, WRITE_REPLY_CHANNEL])
-            .await
-        {
-            tracing::error!(
-                error = %e,
-                "forward listener: listen_all failed; retrying in {:?}",
-                backoff
-            );
-            tokio::time::sleep(backoff).await;
-            continue;
-        }
-        tracing::info!(
-            "forward listener: LISTENing on '{WRITE_FORWARD_CHANNEL}' + '{WRITE_REPLY_CHANNEL}' (instance_id={own_instance_id})"
-        );
-        loop {
-            let notif = match listener.recv().await {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "forward listener: recv failed; reconnecting in {:?}",
-                        backoff
-                    );
-                    break;
-                }
-            };
-            // ENH-029 chaos hook (test-support only): a live-but-slow replica.
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(delay) = forwarder.delay_listener_duration() {
-                tracing::debug!(
-                    "chaos: delay_listener sleeping {delay:?} before handling a forward notification"
-                );
-                tokio::time::sleep(delay).await;
-            }
-            match notif.channel() {
-                WRITE_REPLY_CHANNEL => {
-                    // ARC-002: the NOTIFY carries only the spool row id; the
-                    // atomic `DELETE … RETURNING` both claims the reply and
-                    // filters out replicas this reply is not addressed to.
-                    let Ok(id) = notif.payload().parse::<uuid::Uuid>() else {
-                        tracing::warn!("forward listener: reply notify was not a row id; skipping");
-                        continue;
-                    };
-                    let Some(reply) = spool_claim_reply(&pool, id, &own_instance_id).await else {
-                        continue;
-                    };
-                    forwarder.handle_reply(reply).await;
-                }
-                _ => {
-                    let Ok(id) = notif.payload().parse::<uuid::Uuid>() else {
-                        tracing::warn!(
-                            "forward listener: request notify was not a row id; skipping"
-                        );
-                        continue;
-                    };
-                    // Every replica loads the body (the lease on `request.db`
-                    // decides who executes). A miss means the owner already
-                    // consumed it, or the sweeper reclaimed a stale row.
-                    let Some(request) = spool_load_request(&pool, id).await else {
-                        continue;
-                    };
-                    // Self-dedupe: the origin is a non-owner by construction,
-                    // and re-processing its own broadcast would loop.
-                    if request.origin == own_instance_id {
-                        continue;
-                    }
-                    let committers = committers.clone();
-                    let notify_pool = pool.clone();
-                    #[cfg(any(test, feature = "test-support"))]
-                    let chaos = forwarder.clone();
-                    // ARC-008: acquire a permit BEFORE spawning, so the cap
-                    // bounds actual in-flight executions rather than merely
-                    // throttling inside an already-spawned task.
-                    match semaphore.clone().try_acquire_owned() {
-                        Ok(permit) => {
-                            tokio::spawn(async move {
-                                // Held for the task's lifetime; dropped (and
-                                // the slot freed) when the task ends.
-                                let _permit = permit;
-                                match execute_as_owner(&committers, &request.db, request.write)
-                                    .await
-                                {
-                                    Some(result) => {
-                                        let reply = match result {
-                                            Ok(value) => ForwardReply::success(
-                                                request.request_id,
-                                                request.origin.clone(),
-                                                value,
-                                            ),
-                                            Err(err) => ForwardReply::failure(
-                                                request.request_id,
-                                                request.origin,
-                                                err,
-                                            ),
-                                        };
-                                        #[cfg(any(test, feature = "test-support"))]
-                                        let suppress_reply = chaos.drop_replies_enabled();
-                                        #[cfg(not(any(test, feature = "test-support")))]
-                                        let suppress_reply = false;
+    let handler = ForwardHandler {
+        pool: pool.clone(),
+        committers,
+        forwarder,
+        own_instance_id: own_instance_id.clone(),
+        concurrency,
+        // Shared across reconnects: the cap bounds this replica's total
+        // in-flight forwarded-write executions, not per-connection state.
+        semaphore: Arc::new(Semaphore::new(concurrency)),
+    };
+    crate::notify::run_pg_listener(
+        &pool,
+        crate::metrics::NotifyListener::Forward,
+        &[WRITE_FORWARD_CHANNEL, WRITE_REPLY_CHANNEL],
+        &own_instance_id,
+        &metrics,
+        handler,
+    )
+    .await;
+}
 
-                                        if suppress_reply {
-                                            tracing::debug!(
-                                                request_id = %reply.request_id,
-                                                "chaos: drop_replies enabled; owner dropping forward reply"
-                                            );
-                                        } else {
-                                            publish_reply(&notify_pool, reply).await;
-                                        }
-                                        // The request row's work is done on
-                                        // the only replica that will ever
-                                        // execute it.
-                                        let _ = spool_delete(&notify_pool, id).await;
-                                    }
-                                    None => {
-                                        // Not the owner (or lost the lease
-                                        // between the check and the submit,
-                                        // ARC-016) — stay silent so the
-                                        // origin times out into takeover.
+struct ForwardHandler {
+    pool: PgPool,
+    committers: Committers,
+    forwarder: Arc<Forwarder>,
+    own_instance_id: String,
+    concurrency: usize,
+    semaphore: Arc<Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl crate::notify::ListenerHandler for ForwardHandler {
+    async fn on_notification(&mut self, notification: PgNotification) {
+        // ENH-029 chaos hook (test-support only): a live-but-slow replica.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(delay) = self.forwarder.delay_listener_duration() {
+            tracing::debug!(
+                "chaos: delay_listener sleeping {delay:?} before handling a forward notification"
+            );
+            tokio::time::sleep(delay).await;
+        }
+        match notification.channel() {
+            WRITE_REPLY_CHANNEL => {
+                // ARC-002: the NOTIFY carries only the spool row id; the
+                // atomic `DELETE … RETURNING` both claims the reply and
+                // filters out replicas this reply is not addressed to.
+                let Ok(id) = notification.payload().parse::<uuid::Uuid>() else {
+                    tracing::warn!("forward listener: reply notify was not a row id; skipping");
+                    return;
+                };
+                let Some(reply) = spool_claim_reply(&self.pool, id, &self.own_instance_id).await
+                else {
+                    return;
+                };
+                self.forwarder.handle_reply(reply).await;
+            }
+            _ => {
+                let Ok(id) = notification.payload().parse::<uuid::Uuid>() else {
+                    tracing::warn!("forward listener: request notify was not a row id; skipping");
+                    return;
+                };
+                // Every replica loads the body (the lease on `request.db`
+                // decides who executes). A miss means the owner already
+                // consumed it, or the sweeper reclaimed a stale row.
+                let Some(request) = spool_load_request(&self.pool, id).await else {
+                    return;
+                };
+                // Self-dedupe: the origin is a non-owner by construction,
+                // and re-processing its own broadcast would loop.
+                if request.origin == self.own_instance_id {
+                    return;
+                }
+                let committers = self.committers.clone();
+                let notify_pool = self.pool.clone();
+                #[cfg(any(test, feature = "test-support"))]
+                let chaos = self.forwarder.clone();
+                // ARC-008: acquire a permit BEFORE spawning, so the cap
+                // bounds actual in-flight executions rather than merely
+                // throttling inside an already-spawned task.
+                match self.semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        tokio::spawn(async move {
+                            // Held for the task's lifetime; dropped (and
+                            // the slot freed) when the task ends.
+                            let _permit = permit;
+                            match execute_as_owner(&committers, &request.db, request.write).await {
+                                Some(result) => {
+                                    let reply = match result {
+                                        Ok(value) => ForwardReply::success(
+                                            request.request_id,
+                                            request.origin.clone(),
+                                            value,
+                                        ),
+                                        Err(err) => ForwardReply::failure(
+                                            request.request_id,
+                                            request.origin,
+                                            err,
+                                        ),
+                                    };
+                                    #[cfg(any(test, feature = "test-support"))]
+                                    let suppress_reply = chaos.drop_replies_enabled();
+                                    #[cfg(not(any(test, feature = "test-support")))]
+                                    let suppress_reply = false;
+
+                                    if suppress_reply {
                                         tracing::debug!(
-                                            db = %request.db,
-                                            "forward listener: not the owner; dropping forwarded write"
+                                            request_id = %reply.request_id,
+                                            "chaos: drop_replies enabled; owner dropping forward reply"
                                         );
+                                    } else {
+                                        publish_reply(&notify_pool, reply).await;
                                     }
+                                    // The request row's work is done on
+                                    // the only replica that will ever
+                                    // execute it.
+                                    let _ = spool_delete(&notify_pool, id).await;
                                 }
-                            });
-                        }
-                        Err(_) => {
-                            // ARC-008: concurrency cap saturated. Only the
-                            // OWNER answers — a saturated non-owner would
-                            // have dropped this request silently anyway, and
-                            // replying on its behalf would race the real
-                            // owner's reply and could make the origin
-                            // believe an unexecuted write landed.
-                            if committers.is_owner(&request.db).await {
-                                tracing::warn!(
-                                    db = %request.db,
-                                    concurrency,
-                                    "forward listener: forward concurrency saturated; \
-                                     replying RATE_LIMITED instead of executing"
-                                );
-                                let reply = ForwardReply::failure(
-                                    request.request_id,
-                                    request.origin,
-                                    RtDbError::rate_limited(1),
-                                );
-                                publish_reply(&notify_pool, reply).await;
-                                let _ = spool_delete(&notify_pool, id).await;
-                            } else {
-                                tracing::debug!(
-                                    db = %request.db,
-                                    "forward listener: concurrency saturated and not the \
-                                     owner; dropping forwarded write"
-                                );
+                                None => {
+                                    // Not the owner (or lost the lease
+                                    // between the check and the submit,
+                                    // ARC-016) — stay silent so the
+                                    // origin times out into takeover.
+                                    tracing::debug!(
+                                        db = %request.db,
+                                        "forward listener: not the owner; dropping forwarded write"
+                                    );
+                                }
                             }
+                        });
+                    }
+                    Err(_) => {
+                        // ARC-008: concurrency cap saturated. Only the
+                        // OWNER answers — a saturated non-owner would
+                        // have dropped this request silently anyway, and
+                        // replying on its behalf would race the real
+                        // owner's reply and could make the origin
+                        // believe an unexecuted write landed.
+                        if committers.is_owner(&request.db).await {
+                            tracing::warn!(
+                                db = %request.db,
+                                concurrency = self.concurrency,
+                                "forward listener: forward concurrency saturated; \
+                                 replying RATE_LIMITED instead of executing"
+                            );
+                            let reply = ForwardReply::failure(
+                                request.request_id,
+                                request.origin,
+                                RtDbError::rate_limited(1),
+                            );
+                            publish_reply(&notify_pool, reply).await;
+                            let _ = spool_delete(&notify_pool, id).await;
+                        } else {
+                            tracing::debug!(
+                                db = %request.db,
+                                "forward listener: concurrency saturated and not the \
+                                 owner; dropping forwarded write"
+                            );
                         }
                     }
                 }
             }
         }
-        tracing::warn!(
-            "forward listener: connection lost; reconnecting in {:?}",
-            backoff
-        );
-        tokio::time::sleep(backoff).await;
     }
 }
 

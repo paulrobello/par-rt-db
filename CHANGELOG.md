@@ -656,6 +656,17 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **Every cross-replica LISTEN loop now recovers from a silent reconnect
+  (ARC-301).** sqlx 0.9's `PgListener::recv` reconnects on its own without
+  reporting the loss, so the schema, op-feed, presence and forward listeners
+  never noticed a dropped connection: a schema push published during the gap
+  left a replica serving a stale schema until the next push. All six listeners
+  now run on one driver (`notify::run_pg_listener`) that polls `try_recv` with
+  eager reconnect off and runs a per-listener `on_connect(reconnected)` step.
+  The schema listener drops its whole cache on reconnect, and `SchemaCache`
+  gains a 300 s time-to-live as a backstop. New Prometheus counter
+  `rtdb_notify_listener_reconnects_total{listener}`. Multi-instance only; no
+  wire change.
 - **A request that meets a committer shut down by a lease loss is resubmitted
   instead of failing `INTERNAL` (card `01a247c1`).** A caller whose send met a
   closed committer channel got `INTERNAL: committer task is no longer running`

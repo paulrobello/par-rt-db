@@ -765,6 +765,28 @@ fn notify_reconnect_counter_record_and_render() {
 }
 
 #[test]
+fn notify_listener_reconnect_counter_is_labelled_per_listener() {
+    let m = Metrics::default();
+    m.record_notify_listener_reconnect(NotifyListener::Schema);
+    m.record_notify_listener_reconnect(NotifyListener::Schema);
+    m.record_notify_listener_reconnect(NotifyListener::Forward);
+
+    let count = |listener: NotifyListener| {
+        m.notify_listener_reconnects[listener.index()].load(Ordering::Relaxed)
+    };
+    assert_eq!(count(NotifyListener::Schema), 2);
+    assert_eq!(count(NotifyListener::Forward), 1);
+    assert_eq!(count(NotifyListener::WriteSet), 0);
+    // The label set is the enum: one array slot per variant, none shared.
+    let slots: std::collections::HashSet<usize> =
+        NotifyListener::ALL.iter().map(|l| l.index()).collect();
+    assert_eq!(slots.len(), NotifyListener::ALL.len());
+    let labels: std::collections::HashSet<&str> =
+        NotifyListener::ALL.iter().map(|l| l.as_str()).collect();
+    assert_eq!(labels.len(), NotifyListener::ALL.len());
+}
+
+#[test]
 fn slow_query_record_stage_fields_serialize_additively() {
     // The stage split (P1 stall investigation) is additive on the
     // /admin/slow-queries wire: present when measured, entirely absent (not
