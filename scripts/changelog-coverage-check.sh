@@ -25,7 +25,12 @@ if tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null) \
 	base=$tag
 fi
 
-unreleased=$(awk '/^## \[Unreleased\]/{on=1; next} /^## \[/{on=0} on' CHANGELOG.md)
+unreleased_file=$(mktemp)
+trap 'rm -f "$unreleased_file"' EXIT
+# grep a file, not a pipe: `grep -q` exits at the first match, and under
+# `set -o pipefail` the writer's SIGPIPE on a >pipe-buffer stream makes the
+# matched pipeline fail nondeterministically.
+awk '/^## \[Unreleased\]/{on=1; next} /^## \[/{on=0} on' CHANGELOG.md > "$unreleased_file"
 
 user_visible='^(feat|fix|perf|security|deps)(\([^)]*\))?!?:|^chore\(deps\)|!:'
 uncovered=()
@@ -41,7 +46,7 @@ while IFS=$'\t' read -r sha subject; do
 	if [ -n "$trailer" ] && git show --name-only --format= "$sha" | grep -qx CHANGELOG.md; then
 		continue
 	fi
-	if printf '%s\n' "$unreleased" | grep -qF "${sha:0:7}"; then
+	if grep -qF "${sha:0:7}" "$unreleased_file"; then
 		continue
 	fi
 	uncovered+=("${sha:0:7} $subject")

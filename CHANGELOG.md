@@ -134,7 +134,10 @@ alter observable behavior on upgrade.
   source path that no longer resolves; both ship selftests. SwiftFormat
   0.64.8 and SwiftLint 0.65.1 are installed on CI from checksum-verified
   release zips instead of floating brew, with `make swift-tool-versions-check`
-  keeping the local toolchain honest.
+  keeping the local toolchain honest. The coverage gate's match step greps a
+  temp file rather than a pipe: `grep -q` under `set -o pipefail` SIGPIPEs the
+  writer on a matched stream larger than the pipe buffer, which misflagged
+  covered commits nondeterministically.
 - **Per-listener health on `/healthz` and Prometheus (ENH-058, `fc10430`).**
   Under
   `RTDB_MULTI_INSTANCE=true` the shared LISTEN driver (`notify::run_pg_listener`)
