@@ -96,6 +96,7 @@ class RtDbWsClient(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lock = Any()
+    private val logger = System.getLogger("dev.parrtdb.ws.RtDbWsClient")
     private var conn: WsSession? = null
     private var closed = false
     private var manager: Job? = null
@@ -202,18 +203,15 @@ class RtDbWsClient(
         }
     }
 
-    // Kotlin 2.5's RETURN_VALUE_NOT_USED check flags the deliberate fire-and-forget sends below.
-    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun heartbeat() {
         while (true) {
             delay(options.heartbeatMs)
             val c = synchronized(lock) { conn } ?: continue
             c.checkAlive()
-            runCatching { send(ClientMessage.Ping) }
+            sendBestEffort("ping", ClientMessage.Ping)
         }
     }
 
-    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun replay(c: WsSession) {
         val (subList, roomList, feedFrames) =
             synchronized(lock) {
@@ -223,9 +221,9 @@ class RtDbWsClient(
                     feeds.values.map { ClientMessage.FeedSubscribe(it.id, it.lastSeq, it.epoch, it.tables) },
                 )
             }
-        for (f in feedFrames) runCatching { c.send(WireJson.encode(f.toJson())) }
-        for (s in subList) runCatching { c.send(WireJson.encode(ClientMessage.Subscribe(s.id, s.query).toJson())) }
-        for (r in roomList) runCatching { c.send(WireJson.encode(ClientMessage.Presence(r.name, r.state).toJson())) }
+        for (f in feedFrames) sendBestEffort("feedSubscribe", f, c)
+        for (s in subList) sendBestEffort("subscribe", ClientMessage.Subscribe(s.id, s.query), c)
+        for (r in roomList) sendBestEffort("presence", ClientMessage.Presence(r.name, r.state), c)
     }
 
     // ---- frame dispatch ------------------------------------------------------------------
@@ -254,7 +252,6 @@ class RtDbWsClient(
         }
     }
 
-    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun feedEvents(msg: ServerMessage.FeedEvents) {
         var ackSeq: Long? = null
         synchronized(lock) {
@@ -276,14 +273,13 @@ class RtDbWsClient(
             }
         }
         // Fully duplicate frames never reach the collector, so release the server's window here.
-        ackSeq?.let { s -> runCatching { send(ClientMessage.FeedAck(msg.feedId, s)) } }
+        ackSeq?.let { s -> sendBestEffort("feedAck", ClientMessage.FeedAck(msg.feedId, s)) }
     }
 
     private fun reply(corr: String, msg: ServerMessage) {
         synchronized(lock) { pending.remove(corr) }?.complete(msg)
     }
 
-    @Suppress("RETURN_VALUE_NOT_USED")
     private suspend fun presenceFrame(name: String, fold: (Room) -> PresenceFold.Outcome) {
         var resync: JsonElement? = null
         var targets: List<Channel<List<PresenceMember>>> = emptyList()
@@ -300,7 +296,7 @@ class RtDbWsClient(
         if (resync != null) {
             // Re-joining is idempotent server-side and makes the next broadcast a full snapshot.
             val state = if (resync is kotlinx.serialization.json.JsonNull) null else resync
-            runCatching { send(ClientMessage.Presence(name, state)) }
+            sendBestEffort("presence", ClientMessage.Presence(name, state))
         }
     }
 
@@ -309,6 +305,17 @@ class RtDbWsClient(
     private suspend fun send(msg: ClientMessage) {
         val c = synchronized(lock) { conn } ?: throw WsClosedException(1006, "not connected")
         c.send(WireJson.encode(msg.toJson()))
+    }
+
+    /**
+     * Sends a frame whose failure the caller cannot act on (heartbeat, ack, unsubscribe, replay), so it
+     * is logged at debug level instead of surfacing. [session] targets one connection (replay);
+     * otherwise the current one is used.
+     */
+    @Suppress("RETURN_VALUE_NOT_USED")
+    private suspend fun sendBestEffort(kind: String, msg: ClientMessage, session: WsSession? = null) {
+        runCatching { if (session != null) session.send(WireJson.encode(msg.toJson())) else send(msg) }
+            .onFailure { logger.log(System.Logger.Level.DEBUG, "best-effort $kind send failed", it) }
     }
 
     private suspend fun request(corr: String, frame: ClientMessage): ServerMessage {
@@ -344,7 +351,7 @@ class RtDbWsClient(
                 for (v in sub.updates) emit(v)
             } finally {
                 synchronized(lock) { subs.remove(id) }
-                withContext(NonCancellable) { runCatching { send(ClientMessage.Unsubscribe(id)) } }
+                withContext(NonCancellable) { sendBestEffort("unsubscribe", ClientMessage.Unsubscribe(id)) }
             }
         }
 
@@ -359,7 +366,6 @@ class RtDbWsClient(
      * and is never retried. Cancelling collection sends `feedUnsubscribe`. Delivery is at-least-once
      * across epochs; dedupe key is `(feedEpoch, seq)`.
      */
-    @Suppress("RETURN_VALUE_NOT_USED")
     fun watchChanges(tables: List<String> = emptyList(), since: Long? = null, feedEpoch: String? = null): Flow<ChangeFeedBatch> =
         flow {
             val id = newCorrelationId()
@@ -376,11 +382,11 @@ class RtDbWsClient(
                 }
                 for (b in feed.batches) {
                     emit(b)
-                    runCatching { send(ClientMessage.FeedAck(id, b.ops.maxOf { it.seq })) }
+                    sendBestEffort("feedAck", ClientMessage.FeedAck(id, b.ops.maxOf { it.seq }))
                 }
             } finally {
                 val live = synchronized(lock) { feeds.remove(id) != null }
-                if (live) withContext(NonCancellable) { runCatching { send(ClientMessage.FeedUnsubscribe(id)) } }
+                if (live) withContext(NonCancellable) { sendBestEffort("feedUnsubscribe", ClientMessage.FeedUnsubscribe(id)) }
             }
         }
 
@@ -494,7 +500,7 @@ class RtDbWsClient(
                     r?.collectors?.remove(ch)
                     if (r != null && r.collectors.isEmpty()) { rooms.remove(room); true } else false
                 }
-                if (lastOut) withContext(NonCancellable) { runCatching { send(ClientMessage.LeavePresence(room)) } }
+                if (lastOut) withContext(NonCancellable) { sendBestEffort("leavePresence", ClientMessage.LeavePresence(room)) }
             }
         }
 

@@ -141,8 +141,8 @@ extension RtDbClient {
         // the session is dying; the entry stays registered and the next
         // session's replay covers it.
         if let transport = currentTransport, self.state == .connected, sentPresenceRooms.insert(room).inserted {
-            try? await transport.send(
-                try Self.frame(.presence(room: room, state: presenceRooms[room]?.state))
+            await sendBestEffort(
+                "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
             )
         }
         // Watch-channel parity: a late joiner's `current` (and stream) start
@@ -172,8 +172,8 @@ extension RtDbClient {
         // Relay only while joined on this session (rust's Cmd::PresenceUpdate
         // arm checks `sent_rooms`).
         if sentPresenceRooms.contains(room), let transport = currentTransport, self.state == .connected {
-            try? await transport.send(
-                try Self.frame(.presenceState(room: room, state: state, ttlMs: ttlMs))
+            await sendBestEffort(
+                "presenceState", .presenceState(room: room, state: state, ttlMs: ttlMs), on: transport
             )
         }
     }
@@ -195,7 +195,7 @@ extension RtDbClient {
         // (rust's Cmd::PresenceLeave arm): a leave issued while disconnected
         // must not fire on the next session — the room was never joined there.
         if sentPresenceRooms.remove(room) != nil, let transport = currentTransport, state == .connected {
-            try? await transport.send(try Self.frame(.leavePresence(room: room)))
+            await sendBestEffort("leavePresence", .leavePresence(room: room), on: transport)
         }
     }
 
@@ -215,8 +215,8 @@ extension RtDbClient {
     /// and the next session's replay covers it.
     private func resendPresenceJoin(room: String) async {
         guard let transport = currentTransport, state == .connected else { return }
-        try? await transport.send(
-            try Self.frame(.presence(room: room, state: presenceRooms[room]?.state))
+        await sendBestEffort(
+            "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
         )
     }
 

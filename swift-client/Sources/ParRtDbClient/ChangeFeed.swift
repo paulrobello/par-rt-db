@@ -103,7 +103,7 @@ extension RtDbClient {
             feed.continuation.yield(ChangeFeedBatch(feedEpoch: epoch, ops: fresh, head: head))
         }
         if let acked = ops.map(\.seq).max(), let transport = currentTransport, state == .connected {
-            try? await transport.send(Self.frame(.feedAck(feedId: feedId, seq: acked)))
+            await sendBestEffort("feedAck", .feedAck(feedId: feedId, seq: acked), on: transport)
         }
     }
 
@@ -114,7 +114,7 @@ extension RtDbClient {
     private func cancelFeed(_ feedId: String) async {
         guard feedStates.removeValue(forKey: feedId) != nil else { return }
         if let transport = currentTransport, state == .connected {
-            try? await transport.send(Self.frame(.feedUnsubscribe(feedId: feedId)))
+            await sendBestEffort("feedUnsubscribe", .feedUnsubscribe(feedId: feedId), on: transport)
         }
     }
 
