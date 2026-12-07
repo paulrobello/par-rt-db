@@ -111,7 +111,9 @@ pub(in crate::committer) fn fail_forwarded_reply(req: CommitterRequest, err: RtD
 
 /// Decode the owner's serialized outcome into the arm's concrete type. A
 /// decode failure means replica version skew on the result shape — surface
-/// it as an internal error naming the decode, never as a silent success.
+/// it as a generic internal error, never as a silent success. The serde
+/// detail (field and type names of the owner's reply shape) goes to the log,
+/// not the client-facing envelope.
 pub(in crate::committer) fn decode_or_internal<T: serde::de::DeserializeOwned>(
     value: serde_json::Value,
     reply: oneshot::Sender<Result<T, RtDbError>>,
@@ -121,9 +123,12 @@ pub(in crate::committer) fn decode_or_internal<T: serde::de::DeserializeOwned>(
             let _ = reply.send(Ok(result));
         }
         Err(err) => {
-            let _ = reply.send(Err(RtDbError::internal(format!(
-                "forwarded reply failed to decode: {err}"
-            ))));
+            tracing::error!(
+                error = %err,
+                ty = std::any::type_name::<T>(),
+                "forwarded reply failed to decode"
+            );
+            let _ = reply.send(Err(RtDbError::internal("forwarded reply failed to decode")));
         }
     }
 }
