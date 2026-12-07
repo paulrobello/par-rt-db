@@ -29,7 +29,7 @@ SWIFT_SKIP := @echo "Skipping swift-client (non-Darwin host)"
 SWIFT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),$(1),$(SWIFT_SKIP))
 SWIFT_CLIENT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),cd swift-client && $(1),$(SWIFT_SKIP))
 
-.PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-cached dev-db-up dev-db-down dev-db-clean dev-db-clean-check \
+.PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-ci checkall-cacheddev-db-up dev-db-down dev-db-clean dev-db-clean-check \
 	pre-commit pre-commit-update ts-dist-preflight ts-client-build ts-client-install dashboard-install \
 	dashboard-test \
 	python-client-install python-client-test python-client-lint python-client-fmt \
@@ -712,6 +712,17 @@ ts-dist-preflight:
 checkall: ts-dist-preflight env-drift-check dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
 	gen-spec-aggregate-terminals-check gen-spec-pagination-check gen-spec-validation-check gen-spec-cursor-encoding-check gen-spec-patch-semantics-check gen-spec-search-modes-check gen-spec-counter-ops-check gen-spec-filter-operators-check docs-api fmt-check lint typecheck test rust-client-check-features publish-check dev-db-clean-check
 	@mkdir -p target && echo "$(GATE_KEY)" > $(GATE_STAMP)
+
+# CI-parity gate (ARC-311). On Darwin `checkall` runs every leg of the
+# push-triggered jobs in .github/workflows/ci.yml: drift (env-drift-check,
+# dockerfile-stub-check, backup-persistence-check, hostname-leak-check,
+# cli-docs-check), lint (fmt-check, lint), typecheck, test, features
+# (rust-client-check-features), docs (docs-api), and swift (the swift-client
+# legs inside fmt-check/lint/typecheck/test) — so the CI-parity gate is
+# `checkall` itself. The weekly jobs (proptest-weekly, coverage-weekly,
+# deps-audit-weekly) are excluded by design. On a non-Darwin host the Swift
+# legs skip loudly and CI's macOS `swift` job is the only coverage.
+checkall-ci: checkall
 
 # Content-addressed gate reuse for deploys: `checkall` stamps the gate key
 # (committed tree hash, clean trees only) into target/.gate-tree on every green
