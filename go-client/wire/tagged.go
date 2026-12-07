@@ -65,6 +65,8 @@ func PeekTag(data []byte, tagKey string) (string, error) {
 }
 
 func mustQuote(s string) []byte {
+	// json.Marshal of a Go string cannot fail: invalid UTF-8 is replaced, not
+	// rejected.
 	b, _ := json.Marshal(s)
 	return b
 }
