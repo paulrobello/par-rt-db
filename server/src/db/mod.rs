@@ -9,7 +9,7 @@ mod bootstrap;
 mod lifecycle;
 mod quiesce;
 
-pub use crate::util::{SchemaCache, new_id, now_ms, random_token, sha256_hex};
+pub use crate::util::{SchemaCache, new_id, new_random_id, now_ms, random_token, sha256_hex};
 pub use bootstrap::{EXTENSION_LOCK_KEY, bootstrap, ensure_audit_table, ensure_webhooks_tables};
 pub(crate) use lifecycle::validate_db_name;
 pub use lifecycle::{

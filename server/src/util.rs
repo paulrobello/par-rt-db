@@ -27,6 +27,19 @@ pub fn new_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
 
+/// Mints a random (version 4) 32-hex id from the OS CSPRNG, for ids that act as
+/// a credential. Unlike [`new_id`], whose UUIDv7 leaks its creation time and
+/// carries a predictable millisecond prefix, 122 of these bits are random. Same
+/// 32-hex shape as `new_id`, so existing v7 ids stay valid alongside it.
+pub fn new_random_id() -> String {
+    let mut bytes = [0u8; 16];
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .simple()
+        .to_string()
+}
+
 pub fn sha256_hex(s: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(s.as_bytes());
@@ -126,5 +139,20 @@ impl SchemaCache {
 impl Default for SchemaCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_random_id_is_a_v4_uuid_in_the_same_32_hex_shape_as_new_id() {
+        let id = new_random_id();
+        assert_eq!(id.len(), new_id().len());
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let parsed = uuid::Uuid::parse_str(&id).expect("parse as uuid");
+        assert_eq!(parsed.get_version_num(), 4, "version nibble must be 4");
+        assert_ne!(id, new_random_id(), "ids must not repeat");
     }
 }
