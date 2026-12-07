@@ -7,7 +7,7 @@
  */
 
 import type { ChangeOp, TransactionJson } from "@par-rt-db/client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DocumentHistory,
   diffDocuments,
@@ -53,20 +53,10 @@ export function DocumentHistoryPanel({
   const [restoreTarget, setRestoreTarget] = useState<{ seq: number; version: number } | null>(null);
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
-  // Loads on open through the admin session; the button is a manual reload.
-  // The panel remounts per document (key includes db/table/id), so client,
-  // db, table, and id are fixed per mount — a mount-only effect is intended.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: remount-per-doc
-  useEffect(() => {
-    void load();
-    return () => {
-      request.current?.abort();
-    };
-  }, []);
   const [left, setLeft] = useState<number | null>(null);
   const [right, setRight] = useState<number | null>(null);
 
-  async function load() {
+  const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     request.current?.abort();
@@ -84,7 +74,15 @@ export function DocumentHistoryPanel({
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }
+  }, [client, db, table, id]);
+
+  // Loads on open through the admin session; the button is a manual reload.
+  useEffect(() => {
+    void load();
+    return () => {
+      request.current?.abort();
+    };
+  }, [load]);
 
   const entryBySeq = (seq: number | null): ChangeOp | null =>
     (seq !== null && history?.entries.find((entry) => entry.seq === seq)) || null;
