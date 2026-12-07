@@ -433,8 +433,9 @@ pub async fn publish_schema_changed(pool: &PgPool, instance_id: &str, db: &str) 
 const LISTENER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What differs between the cross-replica LISTEN loops. [`run_pg_listener`]
-/// owns connecting, LISTENing, reconnecting, and the readiness/metric hooks;
-/// an implementor supplies only how it handles a (re)connect and a
+/// owns connecting, LISTENing, reconnecting, and the readiness/metric hooks
+/// (including the connected state behind `rtdb_listener_*` and `/healthz`,
+/// ENH-058); an implementor supplies only how it handles a (re)connect and a
 /// notification.
 #[async_trait::async_trait]
 pub(crate) trait ListenerHandler: Send {
@@ -467,6 +468,7 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
 ) {
     let name = kind.as_str();
     let mut ever_connected = false;
+    metrics.listener_register(kind);
     loop {
         let mut listener = match PgListener::connect_with(pool).await {
             Ok(l) => l,
@@ -488,6 +490,7 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
             continue;
         }
         listener.eager_reconnect(false);
+        metrics.listener_set_connected(kind, true);
         if ever_connected {
             metrics.record_notify_listener_reconnect(kind);
         }
@@ -510,6 +513,7 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
                 }
             }
         }
+        metrics.listener_set_connected(kind, false);
         tracing::warn!("{name} listener: connection lost; reconnecting in {LISTENER_BACKOFF:?}");
         handler.on_connection_lost();
         tokio::time::sleep(LISTENER_BACKOFF).await;
@@ -713,7 +717,8 @@ async fn reload_with_retry(
 /// (`refan_all_dbs`, which drives `SubscriptionManager::refan`) — bounded by the
 /// live subscription set, read-only, and idempotent (each re-run pushes only
 /// when the canonical result actually changed). Each reconnect is counted on
-/// the Prometheus scrape (`rtdb_notify_write_set_reconnects_total`).
+/// the Prometheus scrape (`rtdb_listener_reconnects_total{listener="write_set"}`,
+/// plus the deprecated `rtdb_notify_write_set_reconnects_total` alias).
 pub async fn run_write_set_listener(
     pool: PgPool,
     subs: Arc<crate::subs::SubscriptionManager>,

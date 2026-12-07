@@ -6,9 +6,7 @@ use std::sync::atomic::Ordering;
 use serde::Serialize;
 
 use super::Metrics;
-use super::counters::{
-    DbQuotaCounterRow, DbSubCounterRow, DbWorkflowStatusRow, LatencyStats, NotifyListener,
-};
+use super::counters::{DbQuotaCounterRow, DbSubCounterRow, DbWorkflowStatusRow, LatencyStats};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -570,7 +568,7 @@ pub fn render_prometheus(
     // notifications published during the gap and triggers the bounded
     // re-fan-out, so a spike is the first signal of cross-replica staleness.
     s.push_str(
-        "# HELP rtdb_notify_write_set_reconnects_total Write-set LISTEN reconnects after a connection loss; each triggers a subscription re-fan-out to converge notifications missed during the gap.\n",
+        "# HELP rtdb_notify_write_set_reconnects_total DEPRECATED alias of rtdb_listener_reconnects_total{listener=\"write_set\"}, removed after one release. Write-set LISTEN reconnects after a connection loss; each triggers a subscription re-fan-out to converge notifications missed during the gap.\n",
     );
     s.push_str("# TYPE rtdb_notify_write_set_reconnects_total counter\n");
     s.push_str(&format!(
@@ -578,18 +576,32 @@ pub fn render_prometheus(
         m.notify_write_set_reconnects_total.load(Ordering::Relaxed)
     ));
 
-    // Per-listener LISTEN reconnects. Every cross-replica listener loses the
-    // notifications published during a gap, so the label says which channel's
-    // staleness to suspect.
+    // Per-listener LISTEN state (ENH-058). Samples exist only for listeners
+    // whose loop is running, so a single-instance scrape carries the headers
+    // and no series. Every cross-replica listener loses the notifications
+    // published during a gap, so the label says which channel's staleness to
+    // suspect.
+    let listeners = m.listener_snapshots();
     s.push_str(
-        "# HELP rtdb_notify_listener_reconnects_total LISTEN reconnects after a connection loss, by listener; notifications published during the gap are lost.\n",
+        "# HELP rtdb_listener_connected Whether the cross-replica LISTEN loop holds a live connection (1) or is down (0).\n",
     );
-    s.push_str("# TYPE rtdb_notify_listener_reconnects_total counter\n");
-    for listener in NotifyListener::ALL {
+    s.push_str("# TYPE rtdb_listener_connected gauge\n");
+    for l in &listeners {
         s.push_str(&format!(
-            "rtdb_notify_listener_reconnects_total{{listener=\"{}\"}} {}\n",
-            listener.as_str(),
-            m.notify_listener_reconnects[listener.index()].load(Ordering::Relaxed)
+            "rtdb_listener_connected{{listener=\"{}\"}} {}\n",
+            l.listener.as_str(),
+            u8::from(l.connected)
+        ));
+    }
+    s.push_str(
+        "# HELP rtdb_listener_reconnects_total LISTEN reconnects after a connection loss, by listener; notifications published during the gap are lost.\n",
+    );
+    s.push_str("# TYPE rtdb_listener_reconnects_total counter\n");
+    for l in &listeners {
+        s.push_str(&format!(
+            "rtdb_listener_reconnects_total{{listener=\"{}\"}} {}\n",
+            l.listener.as_str(),
+            l.reconnects
         ));
     }
     s

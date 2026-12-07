@@ -772,7 +772,9 @@ fn notify_listener_reconnect_counter_is_labelled_per_listener() {
     m.record_notify_listener_reconnect(NotifyListener::Forward);
 
     let count = |listener: NotifyListener| {
-        m.notify_listener_reconnects[listener.index()].load(Ordering::Relaxed)
+        m.listeners[listener.index()]
+            .reconnects
+            .load(Ordering::Relaxed)
     };
     assert_eq!(count(NotifyListener::Schema), 2);
     assert_eq!(count(NotifyListener::Forward), 1);
@@ -784,6 +786,117 @@ fn notify_listener_reconnect_counter_is_labelled_per_listener() {
     let labels: std::collections::HashSet<&str> =
         NotifyListener::ALL.iter().map(|l| l.as_str()).collect();
     assert_eq!(labels.len(), NotifyListener::ALL.len());
+}
+
+/// An all-zero snapshot for tests that only exercise the live-`Metrics`
+/// series in `render_prometheus`.
+fn empty_snapshot() -> MetricsSnapshot {
+    MetricsSnapshot {
+        queries_total: 0,
+        mutations_total: 0,
+        uploads_total: 0,
+        ws_connections: 0,
+        active_subscriptions: 0,
+        pool_size: 0,
+        pool_idle: 0,
+        uptime_seconds: 0,
+        query_latency: LatencyStats::default(),
+        mutate_latency: LatencyStats::default(),
+        subscribe_latency: LatencyStats::default(),
+        subs_reruns_total: 0,
+        subs_skips_point_total: 0,
+        subs_skips_indexed_total: 0,
+        subs_skips_ordered_total: 0,
+        subs_skip_verifications_total: 0,
+        subs_missed_pushes_total: 0,
+        ttl_expired_total: 0,
+        scheduled_missed_total: 0,
+        merge_docs_total: 0,
+        image_transforms_hit_total: 0,
+        image_transforms_miss_total: 0,
+        image_transforms_error_total: 0,
+        image_transform_bytes_total: 0,
+        presence_updates_total: 0,
+        presence_broadcasts_total: 0,
+        presence_ttl_expiries_total: 0,
+        presence_rooms: 0,
+        presence_sessions: 0,
+        per_db_subs: Vec::new(),
+        quota_rejections_tables_total: 0,
+        quota_rejections_storage_total: 0,
+        quota_rejections_subs_total: 0,
+        admin_auth_failures_total: 0,
+        per_db_quota: Vec::new(),
+        workflow_steps_success_total: 0,
+        workflow_steps_retry_total: 0,
+        workflow_steps_fail_total: 0,
+        per_db_workflows: Vec::new(),
+        presence_detail: Vec::new(),
+    }
+}
+
+#[test]
+fn listener_state_tracks_connect_transitions_and_renders_per_listener() {
+    let m = Metrics::default();
+    // A listener that never started is absent from both surfaces.
+    assert!(m.listener_snapshots().is_empty());
+
+    m.listener_register(NotifyListener::Schema);
+    let first = m.listener_snapshots();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].listener, NotifyListener::Schema);
+    assert!(!first[0].connected, "a registered listener starts down");
+
+    m.listener_set_connected(NotifyListener::Schema, true);
+    m.record_notify_listener_reconnect(NotifyListener::Schema);
+    m.listener_register(NotifyListener::Config);
+    m.listener_set_connected(NotifyListener::Config, true);
+    let snaps = m.listener_snapshots();
+    assert_eq!(snaps.len(), 2);
+    let schema = snaps
+        .iter()
+        .find(|l| l.listener == NotifyListener::Schema)
+        .expect("schema listener registered");
+    assert!(schema.connected);
+    assert_eq!(schema.reconnects, 1);
+
+    // since_ms moves on a state change and holds across a repeated state.
+    let stamp = schema.since_ms;
+    m.listener_set_connected(NotifyListener::Schema, true);
+    let again = m.listener_snapshots();
+    assert_eq!(
+        again
+            .iter()
+            .find(|l| l.listener == NotifyListener::Schema)
+            .map(|l| l.since_ms),
+        Some(stamp)
+    );
+
+    m.listener_set_connected(NotifyListener::Config, false);
+    let body = render_prometheus(&empty_snapshot(), &m, None, "inst-1");
+    assert!(
+        body.contains("rtdb_listener_connected{listener=\"schema\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("rtdb_listener_connected{listener=\"config\"} 0"),
+        "{body}"
+    );
+    assert!(
+        body.contains("rtdb_listener_reconnects_total{listener=\"schema\"} 1"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("rtdb_listener_connected{listener=\"forward\"}"),
+        "unregistered listener must not render: {body}"
+    );
+    // A fresh (single-instance) Metrics renders headers and no series.
+    let body = render_prometheus(&empty_snapshot(), &Metrics::default(), None, "inst-1");
+    assert!(
+        body.contains("# TYPE rtdb_listener_connected gauge"),
+        "{body}"
+    );
+    assert!(!body.contains("rtdb_listener_connected{"), "{body}");
 }
 
 #[test]

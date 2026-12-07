@@ -20,14 +20,23 @@ mod snapshot;
 mod tests;
 
 pub use counters::{
-    DbSubCounterRow, NotifyListener, QuotaKind, SkipClass, SlowQueryRecord, WorkflowStepOutcome,
+    DbSubCounterRow, ListenerSnapshot, NotifyListener, QuotaKind, SkipClass, SlowQueryRecord,
+    WorkflowStepOutcome,
 };
 pub use snapshot::{MetricsSnapshot, render_prometheus};
 
 use counters::{
-    DbQuotaCounterRow, DbSubCounters, DbWorkflowStatusRow, LatencySamples, QuotaCounters,
-    SlowQueryLog,
+    DbQuotaCounterRow, DbSubCounters, DbWorkflowStatusRow, LatencySamples, ListenerSlot,
+    QuotaCounters, SlowQueryLog,
 };
+
+/// Wall-clock unix milliseconds, for listener state-change stamps.
+pub(crate) fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
 
 #[derive(Default)]
 pub struct Metrics {
@@ -181,9 +190,12 @@ pub struct Metrics {
     /// means Postgres connection churn is starving cross-replica
     /// invalidation.
     notify_write_set_reconnects_total: AtomicU64,
-    /// Per-listener LISTEN reconnects, indexed by [`NotifyListener`].
-    /// Prometheus only, like the write-set series above.
-    notify_listener_reconnects: [AtomicU64; NotifyListener::ALL.len()],
+    /// Per-listener LISTEN state (connected flag, last change, reconnect
+    /// count), indexed by [`NotifyListener`] (ENH-058). Prometheus and
+    /// `/healthz` only, like the write-set series above. A slot stays
+    /// unregistered, and out of both surfaces, until its loop starts, so a
+    /// single-instance deploy exposes nothing.
+    listeners: [ListenerSlot; NotifyListener::ALL.len()],
     // ---- Committer watchdog degradation (prod degradation hardening) ----
     // Set by `watchdog::run` when queue-wait p99 stays wedge-scale for 60s
     // (see `watchdog.rs` for the thresholds). Surfaced on `/healthz` as an
@@ -485,7 +497,47 @@ impl Metrics {
 
     /// A cross-replica LISTEN loop re-established its connection after a loss.
     pub fn record_notify_listener_reconnect(&self, listener: NotifyListener) {
-        self.notify_listener_reconnects[listener.index()].fetch_add(1, Ordering::Relaxed);
+        self.listeners[listener.index()]
+            .reconnects
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A LISTEN loop started (ENH-058). It counts as disconnected from this
+    /// moment, so a listener that never manages to LISTEN trips the
+    /// `listener_disconnected` health rule after the threshold.
+    pub fn listener_register(&self, listener: NotifyListener) {
+        let slot = &self.listeners[listener.index()];
+        slot.connected.store(false, Ordering::Relaxed);
+        slot.since_ms.store(unix_ms(), Ordering::Relaxed);
+        slot.registered.store(true, Ordering::Relaxed);
+    }
+
+    /// Records a LISTEN loop's connection state; `since_ms` moves only on a
+    /// change, so it marks how long the current state has held.
+    pub fn listener_set_connected(&self, listener: NotifyListener, connected: bool) {
+        let slot = &self.listeners[listener.index()];
+        if slot.connected.swap(connected, Ordering::Relaxed) != connected {
+            slot.since_ms.store(unix_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// Every registered listener's current state, in `NotifyListener::ALL`
+    /// order. Empty when no LISTEN loop runs (single-instance).
+    pub fn listener_snapshots(&self) -> Vec<ListenerSnapshot> {
+        NotifyListener::ALL
+            .iter()
+            .filter_map(|&listener| {
+                let slot = &self.listeners[listener.index()];
+                slot.registered
+                    .load(Ordering::Relaxed)
+                    .then(|| ListenerSnapshot {
+                        listener,
+                        connected: slot.connected.load(Ordering::Relaxed),
+                        since_ms: slot.since_ms.load(Ordering::Relaxed),
+                        reconnects: slot.reconnects.load(Ordering::Relaxed),
+                    })
+            })
+            .collect()
     }
 
     /// One watchdog sample of the committer write path (see `watchdog.rs`):

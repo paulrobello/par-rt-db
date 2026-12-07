@@ -60,14 +60,14 @@ async fn terminate_listener_sessions(pool: &PgPool, app: &str) -> u64 {
     .rows_affected()
 }
 
-/// Reads `rtdb_notify_listener_reconnects_total{listener="<name>"}` off the
+/// Reads `rtdb_listener_reconnects_total{listener="<name>"}` off the
 /// replica's scrape.
 async fn listener_reconnects(addr: std::net::SocketAddr, listener: &str) -> anyhow::Result<u64> {
     let body = crate::common::admin_get(addr, "/metrics")
         .await
         .text()
         .await?;
-    let series = format!("rtdb_notify_listener_reconnects_total{{listener=\"{listener}\"}}");
+    let series = format!("rtdb_listener_reconnects_total{{listener=\"{listener}\"}}");
     let line = body
         .lines()
         .find(|line| line.starts_with(&series))
@@ -130,6 +130,80 @@ async fn write_set_listener_sweeps_subscriptions_after_a_connection_loss() -> an
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    Ok(())
+}
+
+/// Reads `listeners.<name>` off the replica's unauthenticated `/healthz`.
+async fn healthz_listener(
+    addr: std::net::SocketAddr,
+    listener: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let body: serde_json::Value = reqwest::get(format!("http://{addr}/healthz"))
+        .await?
+        .json()
+        .await?;
+    Ok(body["listeners"].get(listener).cloned())
+}
+
+/// ENH-058: a killed LISTEN backend must show up as a counted reconnect on the
+/// scrape, and `/healthz` must report the listener connected again once the
+/// loop has recovered.
+#[tokio::test]
+async fn listener_health_reports_reconnect_and_recovery() -> anyhow::Result<()> {
+    let app = unique_app("health");
+    let _cluster = two_bare_cluster().await;
+    let observer = standalone_observer(&app).await;
+    let _background = crate::common::background_guard(&observer.state);
+    assert!(
+        rtdb_server::notify::wait_listener_ready(
+            &observer.instance_id,
+            rtdb_server::notify::SCHEMA_CHANNEL,
+            RECOVER_WAIT,
+        )
+        .await,
+        "observer's schema listener did not come up"
+    );
+    let before = healthz_listener(observer.addr, "schema")
+        .await?
+        .expect("multi-instance /healthz lists the schema listener");
+    assert_eq!(before["connected"], true, "{before}");
+    assert_eq!(before["reconnects"], 0, "{before}");
+    let body = crate::common::admin_get(observer.addr, "/metrics")
+        .await
+        .text()
+        .await?;
+    assert!(
+        body.contains("rtdb_listener_connected{listener=\"schema\"} 1"),
+        "{body}"
+    );
+
+    let killed = terminate_listener_sessions(&observer.state.pool, &app).await;
+    assert!(killed >= 1, "found no listener session for {app}");
+
+    let deadline = tokio::time::Instant::now() + RECOVER_WAIT;
+    loop {
+        if listener_reconnects(observer.addr, "schema").await? >= 1
+            && healthz_listener(observer.addr, "schema")
+                .await?
+                .is_some_and(|l| l["connected"] == true && l["reconnects"].as_u64() >= Some(1))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "schema listener never reported a reconnect and a restored connection"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The deprecated alias keeps rendering for existing dashboards.
+    let body = crate::common::admin_get(observer.addr, "/metrics")
+        .await
+        .text()
+        .await?;
+    assert!(
+        body.contains("rtdb_notify_write_set_reconnects_total"),
+        "{body}"
+    );
     Ok(())
 }
 

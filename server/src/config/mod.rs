@@ -267,7 +267,18 @@ pub struct Config {
     // ---- Cross-instance op-feed fan-out (ENH-022 Stage 2) ----
     // Boot-only. See `config::multi_instance` for each knob's field doc.
     pub multi_instance: MultiInstanceConfig,
+    // ---- Listener health (ENH-058) ----
+    // Boot-only. How long a cross-replica LISTEN loop may stay disconnected
+    // before `/healthz` adds `listener_disconnected` to `degraded_reasons`.
+    // Multi-instance only; a single-instance deploy runs no listener.
+    /// RTDB_LISTENER_DOWN_DEGRADED_MS (default 30000).
+    pub listener_down_degraded_ms: u64,
 }
+
+/// `RTDB_LISTENER_DOWN_DEGRADED_MS` default: long enough to ride out the 2s
+/// reconnect backoff and a brief Postgres restart, short enough that a stuck
+/// listener surfaces on `/healthz` within the first probe minute.
+const DEFAULT_LISTENER_DOWN_DEGRADED_MS: u64 = 30_000;
 
 /// Defaults for every field that has a real one (matching the same literal
 /// defaults `Config::from_env` falls back to when its env var is unset).
@@ -327,6 +338,7 @@ impl Default for Config {
             otel_sample_ratio: 0.05,
             log_format: LogFormat::Text,
             multi_instance: MultiInstanceConfig::default(),
+            listener_down_degraded_ms: DEFAULT_LISTENER_DOWN_DEGRADED_MS,
         }
     }
 }
@@ -659,6 +671,10 @@ impl Config {
         // ENH-022 Stage 2: cross-instance op-feed fan-out. Off by default — a
         // single-instance deploy is the supported topology.
         let multi_instance = MultiInstanceConfig::from_env()?;
+        let listener_down_degraded_ms = env_parsed(
+            "RTDB_LISTENER_DOWN_DEGRADED_MS",
+            DEFAULT_LISTENER_DOWN_DEGRADED_MS,
+        )?;
 
         Ok(Self {
             port,
@@ -706,6 +722,7 @@ impl Config {
             otel_sample_ratio: otel.sample_ratio,
             log_format,
             multi_instance,
+            listener_down_degraded_ms,
         })
     }
 }

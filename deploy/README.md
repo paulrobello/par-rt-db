@@ -552,7 +552,18 @@ re-fans-out subscriptions for dbs with live subscribers to converge — a
 sustained climb alongside lagging realtime clients means Postgres connection
 churn is starving cross-replica invalidation. The same reconnects are counted
 for every cross-replica listener as
-`rtdb_notify_listener_reconnects_total{listener="write_set|config|schema|op_feed|presence|forward"}`.
+`rtdb_listener_reconnects_total{listener="write_set|config|schema|op_feed|presence|forward"}`
+(the earlier `rtdb_notify_listener_reconnects_total` series is replaced by it, and
+`rtdb_notify_write_set_reconnects_total` is a deprecated alias that is removed after
+one release, so move dashboards to `rtdb_listener_reconnects_total{listener="write_set"}`).
+`rtdb_listener_connected{listener=...}` is 1 while a loop holds a live LISTEN
+connection and 0 while it is down. Alert on `rtdb_listener_connected == 0` for 1m:
+a replica whose schema, config, op-feed, presence or forward listener is down
+silently misses cross-replica notifications until the loop recovers. `/healthz`
+mirrors the state in its `listeners` map and adds `listener_disconnected` to
+`degraded_reasons` once a loop has been down longer than
+`RTDB_LISTENER_DOWN_DEGRADED_MS` (default 30000); the status stays 200. These
+series and the `listeners` field exist only under `RTDB_MULTI_INSTANCE=true`.
 
 DB-stall signals (pool): the committer watchdog cannot see the 2026-11-16
 episode class — episodic host I/O degradation stalls postgres and the server's

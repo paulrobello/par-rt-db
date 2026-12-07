@@ -232,6 +232,9 @@ services:
       # ARC-008: caps concurrent forwarded-write executions per replica.
       # Only meaningful when RTDB_MULTI_INSTANCE=true.
       RTDB_FORWARD_CONCURRENCY: ${RTDB_FORWARD_CONCURRENCY:-64}
+      # ENH-058: LISTEN-loop downtime (ms) before /healthz reports
+      # `listener_disconnected`. Only meaningful when RTDB_MULTI_INSTANCE=true.
+      RTDB_LISTENER_DOWN_DEGRADED_MS: ${RTDB_LISTENER_DOWN_DEGRADED_MS:-30000}
       RTDB_GITHUB_BASE_URL: ${RTDB_GITHUB_BASE_URL:-https://github.com}
       RTDB_GITHUB_API_URL: ${RTDB_GITHUB_API_URL:-https://api.github.com}
       RTDB_GITLAB_BASE_URL: ${RTDB_GITLAB_BASE_URL:-https://gitlab.com}

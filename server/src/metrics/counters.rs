@@ -3,7 +3,7 @@
 //! types the registry in `super::Metrics` accumulates and the snapshot in
 //! `super::snapshot` serializes.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 
 use serde::Serialize;
 
@@ -183,8 +183,9 @@ pub enum SkipClass {
 }
 
 /// A cross-replica LISTEN loop (`notify.rs`, `forward.rs`). The variant becomes
-/// the `listener` label on `rtdb_notify_listener_reconnects_total`, so a new
-/// listener is a new variant rather than a new metric name.
+/// the `listener` label on `rtdb_listener_connected` and
+/// `rtdb_listener_reconnects_total`, so a new listener is a new variant rather
+/// than a new metric name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyListener {
     WriteSet,
@@ -219,6 +220,27 @@ impl NotifyListener {
     pub(super) fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Live state of one LISTEN loop (ENH-058). A slot is `registered` once its
+/// loop starts, so a listener that never runs (presence disabled, single
+/// instance) stays out of the scrape and `/healthz`.
+#[derive(Default)]
+pub(super) struct ListenerSlot {
+    pub(super) registered: AtomicBool,
+    pub(super) connected: AtomicBool,
+    /// Unix milliseconds of the last `connected` change.
+    pub(super) since_ms: AtomicI64,
+    pub(super) reconnects: AtomicU64,
+}
+
+/// Point-in-time copy of a registered listener's `ListenerSlot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenerSnapshot {
+    pub listener: NotifyListener,
+    pub connected: bool,
+    pub since_ms: i64,
+    pub reconnects: u64,
 }
 
 /// Per-database subscription-invalidation counters — the per-db breakdown of
