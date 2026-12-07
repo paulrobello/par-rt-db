@@ -530,7 +530,11 @@ mint) are namespaced by route as well as address, so a burst against one
 endpoint cannot exhaust another endpoint's budget; the same
 limiter also covers inbound WS `Mutate`/`Subscribe` frames (after the per-op
 `authorize` re-run): a denial replies with a `RATE_LIMITED` `MutateErr`/
-`SubscribeErr` carrying `retryAfter` and the connection stays open; the
+`SubscribeErr` carrying `retryAfter` and the connection stays open (schedule and
+workflow operations are RPM-limited on both transports through that same
+limiter, and their guard chains live once in `scheduler.rs`/`workflows.rs`
+(`manage`, `cancel_guarded`, `signal_guarded`, `list_guarded`) for the HTTP
+handlers and WS arms to share; presence stays exempt); the
 per-connection WS frame cap (200 msgs/10s, closes the socket) is a separate
 coarse flood valve).
 

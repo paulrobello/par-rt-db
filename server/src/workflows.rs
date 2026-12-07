@@ -293,6 +293,82 @@ pub async fn start(
     .await
 }
 
+/// Cancel guard chain shared by HTTP and WS (ARC-303): read-only-principal
+/// rejection, the SEC-002 creator check ([`check_owner_of`]), the cold-db
+/// table ensure, then [`cancel`]. Transport gates (bearer/`authorize`, the RPM
+/// limiter) run before this at each surface. `false` for a missing or
+/// already-terminal run (a no-op, not an error).
+pub async fn cancel_guarded(
+    state: &crate::AppState,
+    principal: &crate::auth::Principal,
+    db: &str,
+    id: &str,
+) -> Result<bool, RtDbError> {
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
+    // SEC-002: only the creator may cancel a run.
+    check_owner_of(&state.pool, db, id, principal).await?;
+    // Cold-db guard (the table is ensured only at scheduler startup): ensure
+    // inline so cancel on a db with no spawned tasks is a clean `false`.
+    ensure_table_cached(&state.pool, db).await?;
+    cancel(&state.pool, db, id).await
+}
+
+/// Signal guard chain shared by HTTP and WS (ARC-303): read-only-principal
+/// rejection, the SEC-002 creator check, the per-db freeze gate, the cold-db
+/// table ensure, then [`deliver_signal`] with its [`SignalDelivery`]
+/// classification mapped onto typed errors (404 unknown run, 409 not waiting
+/// or wrong signal name). `Ok(())` means delivered.
+///
+/// A signal injects the trigger for a frozen database's next document write,
+/// so delivery is rejected under the per-db read-only freeze: a waiting run
+/// stays parked at the signal boundary until unfreeze (retry then). Runs not
+/// waiting on anything keep advancing via the exempt system arm.
+pub async fn signal_guarded(
+    state: &crate::AppState,
+    principal: &crate::auth::Principal,
+    db: &str,
+    id: &str,
+    name: &str,
+    payload: Option<serde_json::Value>,
+) -> Result<(), RtDbError> {
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
+    // SEC-002: only the creator may signal a run.
+    check_owner_of(&state.pool, db, id, principal).await?;
+    if crate::db::is_read_only(&state.pool, db).await? {
+        return Err(RtDbError::read_only());
+    }
+    // Cold-db guard: ensure inline so a signal on a db with no spawned tasks
+    // is a typed 404, not a 500.
+    ensure_table_cached(&state.pool, db).await?;
+    match deliver_signal(&state.pool, db, id, name, payload).await? {
+        SignalDelivery::Delivered => Ok(()),
+        SignalDelivery::NotFound => Err(RtDbError::not_found("unknown workflow")),
+        SignalDelivery::NotWaiting => {
+            Err(RtDbError::conflict("workflow is not waiting for a signal"))
+        }
+        SignalDelivery::NameMismatch { waiting_on } => Err(RtDbError::conflict(format!(
+            "workflow waiting on '{waiting_on}', got '{name}'"
+        ))),
+    }
+}
+
+/// The shared list guard (ARC-303): cold-db table ensure, then the db's runs
+/// (optional status filter, newest first, capped at 100), so a db with no
+/// spawned tasks lists empty instead of erroring. Transport gates run before
+/// this at each surface.
+pub async fn list_guarded(
+    state: &crate::AppState,
+    db: &str,
+    status: Option<&WorkflowStatus>,
+) -> Result<Vec<WorkflowInfo>, RtDbError> {
+    ensure_table_cached(&state.pool, db).await?;
+    list(&state.pool, db, status, 100).await
+}
+
 /// Shared submit-time validation + FM-29 recursive table-scope check over the
 /// caller's principal (the admin bypass when `None`), used by [`start`].
 fn workflows_validate_and_scope(

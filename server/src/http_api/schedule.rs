@@ -15,7 +15,7 @@ use crate::error::RtDbError;
 use crate::http_api::{ApiJson, authed};
 use crate::protocol::{ClaimedSchedule, ScheduleInfo, ScheduleKind, ScheduleWhen};
 use crate::rate_limit::check_http_rate_limits;
-use crate::scheduler;
+use crate::scheduler::{self, ManageOp};
 use crate::txn::Transaction;
 
 #[derive(Deserialize)]
@@ -251,14 +251,10 @@ pub(crate) struct ManageResponse {
     ok: bool,
 }
 
-pub(crate) enum ManageOp {
-    Cancel,
-    Pause,
-    Resume,
-}
-
-/// Shared authorize-then-op body for the three boolean manage handlers.
-pub(crate) async fn run_manage_op(
+/// Shared authorize-then-op body for the three boolean manage handlers: the
+/// bearer gate and RPM limiter here, then the transport-neutral
+/// [`scheduler::manage`] guard chain (ARC-303).
+async fn run_manage_op(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     db: &str,
@@ -266,21 +262,8 @@ pub(crate) async fn run_manage_op(
     op: ManageOp,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     let principal = authed(state, headers, db).await?;
-    if principal.is_read_only() {
-        return Err(RtDbError::forbidden("read-only token cannot mutate"));
-    }
-    // SEC-002: only the creator may cancel/pause/resume.
-    scheduler::check_owner_of(&state.pool, db, id, &principal).await?;
     check_http_rate_limits(state, &principal, db).await?;
-    // Cold-db guard (the table is ensured only at scheduler startup for dbs
-    // predating the create-time side-table rollout): ensure inline so manage
-    // ops on a db with no spawned tasks are a clean `false`, not a 500.
-    scheduler::ensure_table_cached(&state.pool, db).await?;
-    let ok = match op {
-        ManageOp::Cancel => scheduler::cancel(&state.pool, db, id).await?,
-        ManageOp::Pause => scheduler::set_paused(&state.pool, db, id, true).await?,
-        ManageOp::Resume => scheduler::set_paused(&state.pool, db, id, false).await?,
-    };
+    let ok = scheduler::manage(state, &principal, db, id, op).await?;
     Ok(Json(ManageResponse { ok }))
 }
 
@@ -329,10 +312,6 @@ pub(crate) async fn list_schedules_handler(
 ) -> Result<Json<ListResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
-    // Cold-db guard (the table is ensured only at scheduler startup for dbs
-    // predating the create-time side-table rollout): ensure inline so a db
-    // with no spawned tasks lists empty, not 500.
-    scheduler::ensure_table_cached(&state.pool, &body.db).await?;
-    let schedules = scheduler::list(&state.pool, &body.db).await?;
+    let schedules = scheduler::list_guarded(&state, &body.db).await?;
     Ok(Json(ListResponse { schedules }))
 }

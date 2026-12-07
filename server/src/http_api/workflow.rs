@@ -71,10 +71,7 @@ pub(crate) async fn list_workflows_handler(
 ) -> Result<Json<ListWorkflowsResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
-    // Cold-db guard (the table is ensured only at scheduler startup): ensure
-    // inline so a db with no spawned tasks lists empty, not 500.
-    workflows::ensure_table_cached(&state.pool, &body.db).await?;
-    let workflows = workflows::list(&state.pool, &body.db, body.status.as_ref(), 100).await?;
+    let workflows = workflows::list_guarded(&state, &body.db, body.status.as_ref()).await?;
     Ok(Json(ListWorkflowsResponse { workflows }))
 }
 
@@ -92,17 +89,8 @@ pub(crate) async fn cancel_workflow_handler(
     ApiJson(body): ApiJson<ManageRequest>,
 ) -> Result<Json<CancelWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    if principal.is_read_only() {
-        return Err(RtDbError::forbidden("read-only token cannot mutate"));
-    }
-    // SEC-002: only the creator may cancel a run.
-    workflows::check_owner_of(&state.pool, &body.db, &id, &principal).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
-    // Cold-db guard (the table is ensured only at scheduler startup): ensure
-    // inline so cancel on a db with no spawned tasks is a clean `false`, not
-    // a 500.
-    workflows::ensure_table_cached(&state.pool, &body.db).await?;
-    let cancelled = workflows::cancel(&state.pool, &body.db, &id).await?;
+    let cancelled = workflows::cancel_guarded(&state, &principal, &body.db, &id).await?;
     Ok(Json(CancelWorkflowResponse { cancelled }))
 }
 
@@ -129,33 +117,7 @@ pub(crate) async fn signal_workflow_handler(
     ApiJson(body): ApiJson<SignalWorkflowRequest>,
 ) -> Result<Json<SignalWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    if principal.is_read_only() {
-        return Err(RtDbError::forbidden("read-only token cannot mutate"));
-    }
-    // SEC-002: only the creator may signal a run.
-    workflows::check_owner_of(&state.pool, &body.db, &id, &principal).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
-    // A signal injects the trigger for a frozen database's next document
-    // write: reject delivery under the per-db read-only freeze so a waiting
-    // run stays parked at the signal boundary until unfreeze (retry then).
-    // In-flight runs that are NOT waiting keep advancing via the exempt
-    // system arm.
-    if crate::db::is_read_only(&state.pool, &body.db).await? {
-        return Err(RtDbError::read_only());
-    }
-    // Cold-db guard (the table is ensured only at scheduler startup): ensure
-    // inline so signal on a db with no spawned tasks is a typed 404, not a 500.
-    workflows::ensure_table_cached(&state.pool, &body.db).await?;
-    match workflows::deliver_signal(&state.pool, &body.db, &id, &body.name, body.payload).await? {
-        workflows::SignalDelivery::Delivered => {
-            Ok(Json(SignalWorkflowResponse { delivered: true }))
-        }
-        workflows::SignalDelivery::NotFound => Err(RtDbError::not_found("unknown workflow")),
-        workflows::SignalDelivery::NotWaiting => {
-            Err(RtDbError::conflict("workflow is not waiting for a signal"))
-        }
-        workflows::SignalDelivery::NameMismatch { waiting_on } => Err(RtDbError::conflict(
-            format!("workflow waiting on '{waiting_on}', got '{}'", body.name),
-        )),
-    }
+    workflows::signal_guarded(&state, &principal, &body.db, &id, &body.name, body.payload).await?;
+    Ok(Json(SignalWorkflowResponse { delivered: true }))
 }

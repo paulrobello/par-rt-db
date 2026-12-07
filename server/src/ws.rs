@@ -376,9 +376,9 @@ struct FrameCtx<'a> {
 /// carries the same admin-bypass re-justification — all funnel through
 /// [`authorize_op`] (the single authorization seam) rather than each
 /// copy-pasting the `is_admin → session_still_valid | authorize` block. The
-/// schedule family (`Schedule`, `CancelSchedule`, `PauseSchedule`,
-/// `ResumeSchedule`, `ListSchedules`) never carried the admin bypass and
-/// keeps its `authorize`-only gate. `is_admin` fails safe (false on DB
+/// schedule and workflow families never carried the admin bypass and keep
+/// their `authorize`-only gate, followed by the RPM limiter
+/// ([`authorize_rated`], ARC-303). `is_admin` fails safe (false on DB
 /// error), so a transient Postgres outage withholds the bypass, never widens
 /// it.
 async fn handle_text_frame(
@@ -467,40 +467,13 @@ async fn handle_text_frame(
             external,
         } => handle_schedule(fctx, schedule_id, when, txn, external).await,
         ClientMessage::CancelSchedule { schedule_id, id } => {
-            run_simple_schedule(
-                fctx.state,
-                fctx.principal,
-                fctx.db,
-                fctx.out_tx,
-                schedule_id,
-                &id,
-                scheduler::cancel(&fctx.state.pool, fctx.db, &id),
-            )
-            .await
+            handle_manage_schedule(fctx, schedule_id, &id, scheduler::ManageOp::Cancel).await
         }
         ClientMessage::PauseSchedule { schedule_id, id } => {
-            run_simple_schedule(
-                fctx.state,
-                fctx.principal,
-                fctx.db,
-                fctx.out_tx,
-                schedule_id,
-                &id,
-                scheduler::set_paused(&fctx.state.pool, fctx.db, &id, true),
-            )
-            .await
+            handle_manage_schedule(fctx, schedule_id, &id, scheduler::ManageOp::Pause).await
         }
         ClientMessage::ResumeSchedule { schedule_id, id } => {
-            run_simple_schedule(
-                fctx.state,
-                fctx.principal,
-                fctx.db,
-                fctx.out_tx,
-                schedule_id,
-                &id,
-                scheduler::set_paused(&fctx.state.pool, fctx.db, &id, false),
-            )
-            .await
+            handle_manage_schedule(fctx, schedule_id, &id, scheduler::ManageOp::Resume).await
         }
         ClientMessage::ListSchedules { schedule_id } => {
             handle_list_schedules(fctx, schedule_id).await
@@ -582,9 +555,10 @@ async fn authorize_op(
 }
 
 /// Per-op token/db RPM check (SEC-003). Returns `Ok(())` or the
-/// `retry_after_secs` on denial. [`handle_subscribe`] and [`handle_mutate`]
-/// gate on this after [`authorize_op`]; the schedule and presence families
-/// are not RPM-limited (matching the original per-arm behavior).
+/// `retry_after_secs` on denial. [`handle_subscribe`] gates on this after
+/// [`authorize_op`], and the schedule and workflow families gate on it through
+/// [`authorize_rated`] (ARC-303), the same per-op limiter the HTTP routes run.
+/// Presence is the one interactive family that stays exempt.
 async fn check_rate_limit(state: &AppState, principal: &Principal, db: &str) -> Result<(), u32> {
     if let RateDecision::Denied { retry_after_secs } = evaluate(state, principal, db).await {
         Err(retry_after_secs)
@@ -782,11 +756,27 @@ async fn handle_mutate(
     false
 }
 
-/// `Schedule` arm: `authorize`-only gate (the schedule family never carried
-/// the admin bypass), then ARC-006's single enqueue path — read-only
-/// rejection, the freeze gate, the FM-28 table-scope check, scheduler
-/// warm-up, `resolve_when`, and the SEC-001 enqueuer capture all live in
-/// `scheduler::enqueue`. The transport-specific reply shape
+/// Gate shared by the schedule and workflow families (ARC-303): the same
+/// `authorize` the HTTP `authed` helper runs (the family never carried the
+/// admin bypass), then the per-token/db RPM limiter every other interactive
+/// arm and every HTTP route already apply. The guard chain that follows lives
+/// in `scheduler`/`workflows`, shared with the HTTP handlers; this seam is
+/// the only transport-specific part, so the two transports cannot drift.
+async fn authorize_rated(
+    state: &AppState,
+    principal: &Principal,
+    db: &str,
+) -> Result<(), RtDbError> {
+    authorize(&state.pool, principal, db).await?;
+    check_rate_limit(state, principal, db)
+        .await
+        .map_err(RtDbError::rate_limited)
+}
+
+/// `Schedule` arm: [`authorize_rated`], then ARC-006's single enqueue path —
+/// read-only rejection, the freeze gate, the FM-28 table-scope check,
+/// scheduler warm-up, `resolve_when`, and the SEC-001 enqueuer capture all
+/// live in `scheduler::enqueue`. The transport-specific reply shape
 /// (`ScheduleOk`/`ScheduleErr`) stays here.
 async fn handle_schedule(
     fctx: &FrameCtx<'_>,
@@ -798,9 +788,8 @@ async fn handle_schedule(
     let state = fctx.state;
     let principal = fctx.principal;
     let db = fctx.db;
-    let out_tx = fctx.out_tx;
 
-    let reply = match authorize(&state.pool, principal, db).await {
+    let reply = match authorize_rated(state, principal, db).await {
         Ok(()) => {
             match scheduler::enqueue(
                 state,
@@ -819,49 +808,61 @@ async fn handle_schedule(
         }
         Err(error) => ServerMessage::ScheduleErr { schedule_id, error },
     };
-    let _ = out_tx.send(reply);
+    let _ = fctx.out_tx.send(reply);
     false
 }
 
-/// `ListSchedules` arm: `authorize`-only gate, then list the database's
-/// scheduled transactions.
+/// `ListSchedules` arm: [`authorize_rated`], then `scheduler::list_guarded`.
 async fn handle_list_schedules(fctx: &FrameCtx<'_>, schedule_id: String) -> bool {
     let state = fctx.state;
-    let principal = fctx.principal;
-    let db = fctx.db;
-    let out_tx = fctx.out_tx;
 
-    let reply = match authorize(&state.pool, principal, db).await {
-        Ok(()) => {
-            // Cold-db guard: ensure the side table inline (it is ensured only
-            // at scheduler startup / db creation) so a cold db lists empty
-            // instead of erroring. Cached: a 30s list poller would otherwise
-            // re-run the full DDL set (and its ACCESS EXCLUSIVE locks) on
-            // every op — measured prod 2026-11-20, 18.7k skip notices/15h.
-            let listed = match scheduler::ensure_table_cached(&state.pool, db).await {
-                Ok(()) => scheduler::list(&state.pool, db).await,
-                Err(error) => Err(error),
-            };
-            match listed {
-                Ok(schedules) => ServerMessage::ListSchedulesOk {
-                    schedule_id,
-                    schedules,
-                },
-                Err(error) => ServerMessage::ScheduleErr { schedule_id, error },
-            }
-        }
+    let reply = match authorize_rated(state, fctx.principal, fctx.db).await {
+        Ok(()) => match scheduler::list_guarded(state, fctx.db).await {
+            Ok(schedules) => ServerMessage::ListSchedulesOk {
+                schedule_id,
+                schedules,
+            },
+            Err(error) => ServerMessage::ScheduleErr { schedule_id, error },
+        },
         Err(error) => ServerMessage::ScheduleErr { schedule_id, error },
     };
-    let _ = out_tx.send(reply);
+    let _ = fctx.out_tx.send(reply);
     false
 }
 
-/// `StartWorkflow` arm: `authorize`-only gate (the schedule family's
-/// precedent — workflows never carried the admin bypass), then ARC-006's
-/// single start path (`workflows::start`): validation, the FM-29 table-scope
-/// check, the freeze gate, scheduler warm-up, and the SEC-001 enqueuer
-/// capture. The transport-specific reply shape and the post-insert re-read
-/// for the `WorkflowInfo` reply stay here.
+/// The three structurally-identical WS schedule arms (`CancelSchedule` /
+/// `PauseSchedule` / `ResumeSchedule`): [`authorize_rated`], then
+/// `scheduler::manage` (read-only rejection, SEC-002 creator check, cold-db
+/// ensure, transition), then a `ScheduleAck`.
+async fn handle_manage_schedule(
+    fctx: &FrameCtx<'_>,
+    schedule_id: String,
+    id: &str,
+    op: scheduler::ManageOp,
+) -> bool {
+    let state = fctx.state;
+
+    let result = match authorize_rated(state, fctx.principal, fctx.db).await {
+        Ok(()) => scheduler::manage(state, fctx.principal, fctx.db, id, op).await,
+        Err(error) => Err(error),
+    };
+    let (ok, error) = match result {
+        Ok(ok) => (ok, None),
+        Err(error) => (false, Some(error)),
+    };
+    let _ = fctx.out_tx.send(ServerMessage::ScheduleAck {
+        schedule_id,
+        ok,
+        error,
+    });
+    false
+}
+
+/// `StartWorkflow` arm: [`authorize_rated`], then ARC-006's single start path
+/// (`workflows::start`): validation, the FM-29 table-scope check, the freeze
+/// gate, scheduler warm-up, and the SEC-001 enqueuer capture. The
+/// transport-specific reply shape and the post-insert re-read for the
+/// `WorkflowInfo` reply stay here.
 async fn handle_start_workflow(
     fctx: &FrameCtx<'_>,
     workflow_id: String,
@@ -870,9 +871,8 @@ async fn handle_start_workflow(
     let state = fctx.state;
     let principal = fctx.principal;
     let db = fctx.db;
-    let out_tx = fctx.out_tx;
 
-    let reply = match authorize(&state.pool, principal, db).await {
+    let reply = match authorize_rated(state, principal, db).await {
         Ok(()) => match workflows::start(
             state,
             Some(principal),
@@ -896,40 +896,25 @@ async fn handle_start_workflow(
         },
         Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
     };
-    let _ = out_tx.send(reply);
+    let _ = fctx.out_tx.send(reply);
     false
 }
 
-/// `CancelWorkflow` arm: `authorize`-only gate, reject read-only tokens, then
-/// flip the run to `cancelled` (`run_simple_schedule`'s ack shape).
+/// `CancelWorkflow` arm: [`authorize_rated`], then `workflows::cancel_guarded`
+/// (read-only rejection, SEC-002 creator check, cold-db ensure, cancel),
+/// acked as a `WorkflowAck`.
 async fn handle_cancel_workflow(fctx: &FrameCtx<'_>, workflow_id: String, id: String) -> bool {
     let state = fctx.state;
-    let principal = fctx.principal;
-    let db = fctx.db;
-    let out_tx = fctx.out_tx;
 
-    let (ok, error) = match authorize(&state.pool, principal, db).await {
-        Ok(()) if principal.is_read_only() => (
-            false,
-            Some(RtDbError::forbidden("read-only token cannot mutate")),
-        ),
-        // SEC-002: only the creator may cancel a run.
-        Ok(()) => match workflows::check_owner_of(&state.pool, db, &id, principal).await {
-            // Cold-db guard (the table is ensured only at scheduler startup):
-            // ensure inline so cancel on a db with no spawned tasks is a clean
-            // `ok: false`, not an error.
-            Ok(()) => match workflows::ensure_table_cached(&state.pool, db).await {
-                Ok(()) => match workflows::cancel(&state.pool, db, &id).await {
-                    Ok(ok) => (ok, None),
-                    Err(error) => (false, Some(error)),
-                },
-                Err(error) => (false, Some(error)),
-            },
-            Err(error) => (false, Some(error)),
-        },
+    let result = match authorize_rated(state, fctx.principal, fctx.db).await {
+        Ok(()) => workflows::cancel_guarded(state, fctx.principal, fctx.db, &id).await,
+        Err(error) => Err(error),
+    };
+    let (ok, error) = match result {
+        Ok(ok) => (ok, None),
         Err(error) => (false, Some(error)),
     };
-    let _ = out_tx.send(ServerMessage::WorkflowAck {
+    let _ = fctx.out_tx.send(ServerMessage::WorkflowAck {
         workflow_id,
         ok,
         error,
@@ -937,8 +922,10 @@ async fn handle_cancel_workflow(fctx: &FrameCtx<'_>, workflow_id: String, id: St
     false
 }
 
-/// `SignalWorkflow` arm: `authorize`-only gate, reject read-only tokens,
-/// deliver (typed errors ride the ack's `error` envelope — spec §WS).
+/// `SignalWorkflow` arm: [`authorize_rated`], then
+/// `workflows::signal_guarded` (read-only rejection, SEC-002 creator check,
+/// freeze gate, cold-db ensure, delivery). Typed errors ride the ack's
+/// `error` envelope — spec §WS.
 async fn handle_signal_workflow(
     fctx: &FrameCtx<'_>,
     workflow_id: String,
@@ -947,56 +934,18 @@ async fn handle_signal_workflow(
     payload: Option<serde_json::Value>,
 ) -> bool {
     let state = fctx.state;
-    let principal = fctx.principal;
-    let db = fctx.db;
-    let out_tx = fctx.out_tx;
 
-    let (ok, error) = match authorize(&state.pool, principal, db).await {
-        Ok(()) if principal.is_read_only() => (
-            false,
-            Some(RtDbError::forbidden("read-only token cannot mutate")),
-        ),
-        // A signal injects the trigger for the frozen database's next
-        // document write: reject delivery under the per-db read-only freeze
-        // so a waiting run stays parked at the signal boundary until
-        // unfreeze (retry then). Runs not waiting on anything keep advancing
-        // via the exempt system arm.
-        Ok(()) => match workflows::check_owner_of(&state.pool, db, &id, principal).await {
-            Ok(()) => match crate::db::is_read_only(&state.pool, db).await {
-                Ok(true) => (false, Some(RtDbError::read_only())),
-                Err(error) => (false, Some(error)),
-                // Cold-db guard (the table is ensured only at scheduler startup):
-                // ensure inline so signal on a db with no spawned tasks is a clean
-                // typed error, not a 500.
-                Ok(false) => match workflows::ensure_table_cached(&state.pool, db).await {
-                    Ok(()) => {
-                        match workflows::deliver_signal(&state.pool, db, &id, &name, payload).await
-                        {
-                            Ok(workflows::SignalDelivery::Delivered) => (true, None),
-                            Ok(workflows::SignalDelivery::NotFound) => {
-                                (false, Some(RtDbError::not_found("unknown workflow")))
-                            }
-                            Ok(workflows::SignalDelivery::NotWaiting) => (
-                                false,
-                                Some(RtDbError::conflict("workflow is not waiting for a signal")),
-                            ),
-                            Ok(workflows::SignalDelivery::NameMismatch { waiting_on }) => (
-                                false,
-                                Some(RtDbError::conflict(format!(
-                                    "workflow waiting on '{waiting_on}', got '{name}'"
-                                ))),
-                            ),
-                            Err(error) => (false, Some(error)),
-                        }
-                    }
-                    Err(error) => (false, Some(error)),
-                },
-            },
-            Err(error) => (false, Some(error)),
-        },
+    let result = match authorize_rated(state, fctx.principal, fctx.db).await {
+        Ok(()) => {
+            workflows::signal_guarded(state, fctx.principal, fctx.db, &id, &name, payload).await
+        }
+        Err(error) => Err(error),
+    };
+    let (ok, error) = match result {
+        Ok(()) => (true, None),
         Err(error) => (false, Some(error)),
     };
-    let _ = out_tx.send(ServerMessage::WorkflowAck {
+    let _ = fctx.out_tx.send(ServerMessage::WorkflowAck {
         workflow_id,
         ok,
         error,
@@ -1004,35 +953,27 @@ async fn handle_signal_workflow(
     false
 }
 
-/// `ListWorkflows` arm: `authorize`-only gate, then list the database's runs
-/// (optional status filter, capped at 100).
+/// `ListWorkflows` arm: [`authorize_rated`], then `workflows::list_guarded`
+/// (optional status filter, capped at 100). Errors reuse the
+/// `StartWorkflowErr` frame (ARC-312 tracks a dedicated one).
 async fn handle_list_workflows(
     fctx: &FrameCtx<'_>,
     workflow_id: String,
     status: Option<WorkflowStatus>,
 ) -> bool {
     let state = fctx.state;
-    let principal = fctx.principal;
-    let db = fctx.db;
-    let out_tx = fctx.out_tx;
 
-    let reply = match authorize(&state.pool, principal, db).await {
-        // Cold-db guard (the table is ensured only at scheduler startup):
-        // ensure inline so list on a db with no spawned tasks returns an
-        // empty page, not an error.
-        Ok(()) => match workflows::ensure_table_cached(&state.pool, db).await {
-            Ok(()) => match workflows::list(&state.pool, db, status.as_ref(), 100).await {
-                Ok(workflows) => ServerMessage::ListWorkflowsOk {
-                    workflow_id,
-                    workflows,
-                },
-                Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
+    let reply = match authorize_rated(state, fctx.principal, fctx.db).await {
+        Ok(()) => match workflows::list_guarded(state, fctx.db, status.as_ref()).await {
+            Ok(workflows) => ServerMessage::ListWorkflowsOk {
+                workflow_id,
+                workflows,
             },
             Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
         },
         Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
     };
-    let _ = out_tx.send(reply);
+    let _ = fctx.out_tx.send(reply);
     false
 }
 
@@ -1107,54 +1048,6 @@ async fn handle_presence_state(
             let _ = out_tx.send(ServerMessage::PresenceErr { room, error });
         }
     }
-    false
-}
-
-/// Helper for the three structurally-identical WS schedule arms
-/// (CancelSchedule / PauseSchedule / ResumeSchedule): `authorize → call
-/// scheduler::{cancel|set_paused} → build ScheduleAck → send` (QA-005). The
-/// caller passes the un-awaited scheduler future (constructed at the call
-/// site); the helper awaits it only after `authorize` succeeds, matching the
-/// original per-arm control flow exactly. The schedule family never carried
-/// the admin bypass, so this helper preserves the existing `authorize`-only
-/// gate (no `is_admin`); SEC-004's per-op `is_admin` re-run stays in the
-/// Subscribe/Mutate arms above and is unaffected by this extraction.
-async fn run_simple_schedule<'a>(
-    state: &'a AppState,
-    principal: &'a Principal,
-    db: &'a str,
-    out_tx: &'a UnboundedSender<ServerMessage>,
-    schedule_id: String,
-    id: &'a str,
-    action: impl std::future::Future<Output = Result<bool, RtDbError>> + Send + 'a,
-) -> bool {
-    let (ok, error) = match authorize(&state.pool, principal, db).await {
-        Ok(()) if principal.is_read_only() => (
-            false,
-            Some(RtDbError::forbidden("read-only token cannot mutate")),
-        ),
-        // SEC-002: only the creator may cancel/pause/resume.
-        Ok(()) => match scheduler::check_owner_of(&state.pool, db, id, principal).await {
-            // Cold-db guard: ensure the side table inline (it is ensured only
-            // at scheduler startup / db creation) so a manage op on a cold db
-            // is a clean `ok:false` no-op instead of an error. Cached for the
-            // same DDL-churn reason as the list arm above.
-            Ok(()) => match scheduler::ensure_table_cached(&state.pool, db).await {
-                Ok(()) => match action.await {
-                    Ok(ok) => (ok, None),
-                    Err(error) => (false, Some(error)),
-                },
-                Err(error) => (false, Some(error)),
-            },
-            Err(error) => (false, Some(error)),
-        },
-        Err(error) => (false, Some(error)),
-    };
-    let _ = out_tx.send(ServerMessage::ScheduleAck {
-        schedule_id,
-        ok,
-        error,
-    });
     false
 }
 

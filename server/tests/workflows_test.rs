@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::common::{
     admin_delete, admin_get, admin_post, fresh_db, kanban_schema_json, spawn_app, test_hot,
-    test_state, test_state_with_audit, wait_until,
+    test_state, test_state_with_audit, test_state_with_rate_limits, wait_until,
 };
 use arc_swap::ArcSwap;
 use rtdb_server::AppState;
@@ -1134,6 +1134,91 @@ async fn ws_start_list_cancel_roundtrip() -> anyhow::Result<()> {
     assert_eq!(listed.len(), 1, "the rejected spec left exactly one run");
     assert_eq!(listed[0].status, WorkflowStatus::Cancelled);
 
+    Ok(())
+}
+
+// ARC-303: the schedule and workflow families are RPM-limited over WS exactly
+// as they are over HTTP (same per-token bucket via `rate_limit::evaluate`). A
+// token at per_token_rpm = 2 gets two `startWorkflow` frames through, the
+// third is `startWorkflowErr` RATE_LIMITED with a retryAfter hint, a
+// `cancelWorkflow` and a `listSchedules` frame from the same token are denied
+// too, and the connection stays open.
+#[tokio::test]
+async fn ws_workflow_and_schedule_frames_are_rate_limited() -> anyhow::Result<()> {
+    let state = test_state_with_rate_limits(2, 0).await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    workflows::ensure_table(&pool, &db).await?;
+    let addr = spawn_app(state).await;
+    let token = mint_scoped_token(addr, &db, &["projects"]).await;
+
+    let mut ws = ws_connect(addr).await;
+    let hello = ws_auth(&mut ws, &token, &db).await;
+    assert_eq!(hello["type"], serde_json::json!("authOk"));
+
+    for i in 1..=2 {
+        ws_send_json(
+            &mut ws,
+            serde_json::json!({
+                "type": "startWorkflow", "workflowId": format!("ok-{i}"),
+                "spec": gated_projects_spec_json("limited"),
+            }),
+        )
+        .await;
+        let reply = ws_recv_json(&mut ws).await;
+        assert_eq!(
+            reply["type"],
+            serde_json::json!("startWorkflowOk"),
+            "start {i} is under the per-token limit: {reply}"
+        );
+    }
+
+    ws_send_json(
+        &mut ws,
+        serde_json::json!({
+            "type": "startWorkflow", "workflowId": "over",
+            "spec": gated_projects_spec_json("limited"),
+        }),
+    )
+    .await;
+    let reply = ws_recv_json(&mut ws).await;
+    assert_eq!(reply["type"], serde_json::json!("startWorkflowErr"));
+    assert_eq!(reply["workflowId"], serde_json::json!("over"));
+    assert_eq!(reply["error"]["code"], serde_json::json!("RATE_LIMITED"));
+    let retry_after = reply["error"]["retryAfter"]
+        .as_u64()
+        .expect("retryAfter present");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "retryAfter within one fixed-window minute: got {retry_after}"
+    );
+
+    // Every other frame in both families draws on the same exhausted bucket.
+    ws_send_json(
+        &mut ws,
+        serde_json::json!({ "type": "cancelWorkflow", "workflowId": "c", "id": "nope" }),
+    )
+    .await;
+    let reply = ws_recv_json(&mut ws).await;
+    assert_eq!(reply["type"], serde_json::json!("workflowAck"));
+    assert_eq!(reply["ok"], serde_json::json!(false));
+    assert_eq!(reply["error"]["code"], serde_json::json!("RATE_LIMITED"));
+
+    ws_send_json(
+        &mut ws,
+        serde_json::json!({ "type": "listSchedules", "scheduleId": "s" }),
+    )
+    .await;
+    let reply = ws_recv_json(&mut ws).await;
+    assert_eq!(reply["type"], serde_json::json!("scheduleErr"));
+    assert_eq!(reply["error"]["code"], serde_json::json!("RATE_LIMITED"));
+
+    // The denial is a typed reply, not a close: the socket still answers.
+    ws_send_json(&mut ws, serde_json::json!({"type": "ping"})).await;
+    assert_eq!(
+        ws_recv_json(&mut ws).await["type"],
+        serde_json::json!("pong")
+    );
     Ok(())
 }
 

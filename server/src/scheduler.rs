@@ -721,6 +721,57 @@ pub async fn set_paused(
     Ok(res.rows_affected() > 0)
 }
 
+/// A schedule manage operation: the three boolean transitions both
+/// transports expose (`/api/schedule/{id}/{cancel,pause,resume}` and the WS
+/// `CancelSchedule`/`PauseSchedule`/`ResumeSchedule` frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManageOp {
+    Cancel,
+    Pause,
+    Resume,
+}
+
+/// The ONE guard chain for schedule manage ops (ARC-303), shared by HTTP and
+/// WS: read-only-principal rejection, the SEC-002 creator check
+/// ([`check_owner_of`]), the cold-db table ensure, then the transition itself.
+/// Transport gates (bearer/`authorize`, the RPM limiter) run before this at
+/// each surface; the transport owns only the reply shape. Returns `false` for
+/// a missing or ineligible row (a no-op, not an error).
+pub async fn manage(
+    state: &crate::AppState,
+    principal: &Principal,
+    db: &str,
+    id: &str,
+    op: ManageOp,
+) -> Result<bool, RtDbError> {
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
+    // SEC-002: only the creator may cancel/pause/resume.
+    check_owner_of(&state.pool, db, id, principal).await?;
+    // Cold-db guard (the table is ensured only at scheduler startup / db
+    // creation): ensure inline so a manage op on a db with no spawned tasks is
+    // a clean `false`, not an error. Cached, so a poller does not re-run the
+    // DDL on every op.
+    ensure_table_cached(&state.pool, db).await?;
+    match op {
+        ManageOp::Cancel => cancel(&state.pool, db, id).await,
+        ManageOp::Pause => set_paused(&state.pool, db, id, true).await,
+        ManageOp::Resume => set_paused(&state.pool, db, id, false).await,
+    }
+}
+
+/// The shared list guard (ARC-303): cold-db table ensure, then the db's
+/// scheduled transactions, so a db with no spawned tasks lists empty instead
+/// of erroring. Transport gates run before this at each surface.
+pub async fn list_guarded(
+    state: &crate::AppState,
+    db: &str,
+) -> Result<Vec<ScheduleInfo>, RtDbError> {
+    ensure_table_cached(&state.pool, db).await?;
+    list(&state.pool, db).await
+}
+
 /// Crash recovery: any `running` row was orphaned by a task that died mid-fire.
 /// Reset to `pending` so it re-fires (at-least-once).
 pub async fn reset_running(pool: &PgPool, db: &str) -> Result<u64, RtDbError> {
