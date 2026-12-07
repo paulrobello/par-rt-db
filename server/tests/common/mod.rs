@@ -101,6 +101,8 @@ pub async fn connect_and_bootstrap_pooled(
 }
 #[allow(dead_code)]
 pub mod cluster;
+#[allow(dead_code)]
+pub mod routes;
 #[allow(unused_imports)]
 pub use cluster::{Cluster, Replica, ReplicaId};
 use tokio::sync::mpsc::{self, UnboundedSender};

@@ -21,6 +21,90 @@ use crate::protocol::AuthedUser;
 
 use super::bearer_token;
 
+/// Who is calling a capability route. A VALID machine token (live bearer:
+/// not revoked, not expired) marks a trusted backend: it is rate-limited per
+/// token and is told a throttle (429) and an unavailable database (503) apart
+/// from `unknown`. Everyone else holds only the `{sessionId, revokeSecret}`
+/// pair, is rate-limited per client IP, and keeps the single `unknown` answer
+/// for every non-success outcome so a probe learns nothing about which
+/// sessions exist. The pair-only shape never changes with the caller's tokens.
+enum Caller {
+    Machine(String),
+    CapabilityOnly,
+}
+
+impl Caller {
+    /// Resolves the caller from the `Authorization: Bearer` header only (the
+    /// cookie path never identifies a machine). A header that is absent,
+    /// malformed, unknown, revoked or expired is `CapabilityOnly`. A lookup
+    /// failure cannot say which, so it answers the 503 class: the failure
+    /// reveals nothing about any session.
+    async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Self, RtDbError> {
+        let Some(token) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        else {
+            return Ok(Self::CapabilityOnly);
+        };
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM rtdb_auth.machine_tokens \
+             WHERE token_hash = $1 AND NOT revoked \
+             AND (expires_at IS NULL OR expires_at > $2)",
+        )
+        .bind(crate::db::sha256_hex(token))
+        .bind(now_ms())
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "oauth: capability route machine lookup failed");
+            RtDbError::overloaded()
+        })?;
+        Ok(match row {
+            Some((id,)) => Self::Machine(id),
+            None => Self::CapabilityOnly,
+        })
+    }
+
+    /// Charges this caller's per-route budget: the machine token's own bucket,
+    /// or the client-IP bucket when no valid token was presented.
+    async fn rate_check(
+        &self,
+        state: &AppState,
+        headers: &HeaderMap,
+        addr: std::net::SocketAddr,
+        route: &'static str,
+        limit_rpm: u32,
+    ) -> crate::rate_limit::RateDecision {
+        let key = match self {
+            Self::Machine(token_id) => crate::rate_limit::RateKey::TokenRoute {
+                route,
+                token_id: token_id.clone(),
+            },
+            Self::CapabilityOnly => crate::rate_limit::RateKey::Ip {
+                route,
+                ip: crate::http_api::client_ip_key(headers, addr.ip(), state.config.trusted_proxy),
+            },
+        };
+        state.limits.rate_limiter.check(key, limit_rpm).await
+    }
+
+    fn is_machine(&self) -> bool {
+        matches!(self, Self::Machine(_))
+    }
+}
+
+/// The answer to a database failure on `/auth/session/revoke`: a machine
+/// caller is told the upstream is unavailable (503 class), a capability-only
+/// caller keeps the generic 500 envelope.
+fn revoke_db_failure(caller: &Caller) -> Response {
+    if caller.is_machine() {
+        RtDbError::overloaded().into_response()
+    } else {
+        RtDbError::internal("failed to revoke session").into_response()
+    }
+}
+
 /// Body of `POST /auth/session/revoke`. `sessionId` is the non-secret
 /// identifier the one-shot poll delivered alongside the token; `revokeSecret`
 /// is the begin response's client-only secret — the same preimage whose
@@ -53,10 +137,12 @@ enum SessionRevokeResponse {
     Unknown,
 }
 
-/// Per-IP budget for `/auth/session/revoke` — same limiter, key shape, and
-/// sizing rationale as `STATE_REVOKE_PER_IP_RPM` (30/min covers legitimate
-/// retries many times over while capping a garbage-capability flood).
-const SESSION_REVOKE_PER_IP_RPM: u32 = 30;
+/// Per-caller budget for `/auth/session/revoke` — same limiter and sizing
+/// rationale as `STATE_REVOKE_PER_IP_RPM` (30/min covers legitimate retries
+/// many times over while capping a garbage-capability flood). The bucket is
+/// keyed per machine token when the caller presents a valid one, else per
+/// client IP (see [`Caller`]).
+const SESSION_REVOKE_RPM: u32 = 30;
 /// Total-body bound: same 4 KiB rationale as the state-revoke gate.
 const SESSION_REVOKE_MAX_BODY_BYTES: usize = 4096;
 /// Per-field bound (`sessionId`, `revokeSecret`): 43-char random tokens.
@@ -85,22 +171,21 @@ pub(super) async fn session_revoke(
     headers: HeaderMap,
     req: Request,
 ) -> Response {
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
-    match state
-        .limits
-        .rate_limiter
-        .check(
-            crate::rate_limit::RateKey::Ip {
-                route: "session_revoke",
-                ip: ip_key,
-            },
-            SESSION_REVOKE_PER_IP_RPM,
-        )
+    let caller = match Caller::identify(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    match caller
+        .rate_check(&state, &headers, addr, "session_revoke", SESSION_REVOKE_RPM)
         .await
     {
         crate::rate_limit::RateDecision::Allowed => {}
-        crate::rate_limit::RateDecision::Denied { .. } => {
-            return Json(SessionRevokeResponse::Unknown).into_response();
+        crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
+            return if caller.is_machine() {
+                RtDbError::rate_limited(retry_after_secs).into_response()
+            } else {
+                Json(SessionRevokeResponse::Unknown).into_response()
+            };
         }
     }
 
@@ -126,7 +211,7 @@ pub(super) async fn session_revoke(
         Ok(tx) => tx,
         Err(err) => {
             tracing::warn!(error = %err, "oauth: session revoke tx begin failed");
-            return RtDbError::internal("failed to revoke session").into_response();
+            return revoke_db_failure(&caller);
         }
     };
     // Lock the capability row first, decide in Rust (constant-time compare is
@@ -145,7 +230,7 @@ pub(super) async fn session_revoke(
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(error = %err, "oauth: session revoke query failed");
-            return RtDbError::internal("failed to revoke session").into_response();
+            return revoke_db_failure(&caller);
         }
     };
     let Some((revoked_at, stored_hash, expires_at)) = row else {
@@ -177,7 +262,7 @@ pub(super) async fn session_revoke(
             .await
         {
             tracing::warn!(error = %err, "oauth: session revoke expired-row prune failed");
-            return RtDbError::internal("failed to revoke session").into_response();
+            return revoke_db_failure(&caller);
         }
     } else if revoked_at.is_none() {
         // Live session: set the revoked marker that every session resolver
@@ -193,7 +278,7 @@ pub(super) async fn session_revoke(
                 .await
         {
             tracing::warn!(error = %err, "oauth: session revoke fence failed");
-            return RtDbError::internal("failed to revoke session").into_response();
+            return revoke_db_failure(&caller);
         }
     }
     // else: already a tombstone (revoked_at set, unexpired) — the previous
@@ -202,7 +287,7 @@ pub(super) async fn session_revoke(
         Ok(()) => Json(SessionRevokeResponse::Revoked).into_response(),
         Err(err) => {
             tracing::warn!(error = %err, "oauth: session revoke commit failed");
-            RtDbError::internal("failed to revoke session").into_response()
+            revoke_db_failure(&caller)
         }
     }
 }
@@ -230,10 +315,10 @@ enum SessionVerifyResponse {
     Unknown,
 }
 
-/// Per-IP budget for `/auth/session/verify` — same limiter, key shape, and
-/// sizing rationale as `SESSION_REVOKE_PER_IP_RPM`; a separate route key so
-/// verify traffic cannot exhaust revoke's budget or vice versa.
-const SESSION_VERIFY_PER_IP_RPM: u32 = 30;
+/// Per-caller budget for `/auth/session/verify` — same limiter, key shape, and
+/// sizing rationale as `SESSION_REVOKE_RPM`; a separate route key so verify
+/// traffic cannot exhaust revoke's budget or vice versa.
+const SESSION_VERIFY_RPM: u32 = 30;
 /// Total-body bound: same 4 KiB rationale as the revoke gate.
 const SESSION_VERIFY_MAX_BODY_BYTES: usize = 4096;
 /// Per-field bound (`sessionId`, `revokeSecret`): 43-char random tokens.
@@ -253,22 +338,21 @@ pub(super) async fn session_verify(
     headers: HeaderMap,
     req: Request,
 ) -> Response {
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
-    match state
-        .limits
-        .rate_limiter
-        .check(
-            crate::rate_limit::RateKey::Ip {
-                route: "session_verify",
-                ip: ip_key,
-            },
-            SESSION_VERIFY_PER_IP_RPM,
-        )
+    let caller = match Caller::identify(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    match caller
+        .rate_check(&state, &headers, addr, "session_verify", SESSION_VERIFY_RPM)
         .await
     {
         crate::rate_limit::RateDecision::Allowed => {}
-        crate::rate_limit::RateDecision::Denied { .. } => {
-            return Json(SessionVerifyResponse::Unknown).into_response();
+        crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
+            return if caller.is_machine() {
+                RtDbError::rate_limited(retry_after_secs).into_response()
+            } else {
+                Json(SessionVerifyResponse::Unknown).into_response()
+            };
         }
     }
 
@@ -298,7 +382,20 @@ pub(super) async fn session_verify(
     .bind(&body.session_id)
     .fetch_optional(&state.pool)
     .await;
-    let Some((revoked_at, stored_hash, expires_at)) = row.ok().flatten() else {
+    let row = match row {
+        Ok(row) => row,
+        Err(err) => {
+            tracing::warn!(error = %err, "oauth: session verify query failed");
+            // A machine caller is told the upstream is unavailable so it can
+            // retry; a capability-only caller keeps the single `unknown`.
+            return if caller.is_machine() {
+                RtDbError::overloaded().into_response()
+            } else {
+                Json(SessionVerifyResponse::Unknown).into_response()
+            };
+        }
+    };
+    let Some((revoked_at, stored_hash, expires_at)) = row else {
         return Json(SessionVerifyResponse::Unknown).into_response();
     };
 

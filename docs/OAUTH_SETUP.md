@@ -581,6 +581,22 @@ or integrate with par-rt-db:
   logout headers when no cookie was presented is a separate, deferred
   follow-up card.
 
+- **`POST /auth/session/revoke` and `POST /auth/session/verify` answers by
+  caller.** Both routes take the `{sessionId, revokeSecret}` capability pair
+  and carry a 30 requests-per-minute budget each (separate route budgets, so
+  verify traffic cannot exhaust revoke's). A caller holding only the pair is
+  keyed per client IP and gets the single `{ status: "unknown" }` for every
+  non-success outcome, including a limiter denial and (on verify) a database
+  error, so a probe learns nothing about which sessions exist. A caller that
+  also presents a valid machine token (`Authorization: Bearer <token>`, not
+  revoked, not expired) is a trusted backend: its budget is keyed per machine
+  token instead of per IP, and it gets distinguishable answers — `429
+  RATE_LIMITED` with `Retry-After` when its budget is spent, and `503
+  OVERLOADED` when the database lookup fails (revoke's pair-only database
+  failure stays the generic `500`). A bearer that does not resolve to a live
+  machine token is treated as pair-only. The token's budget on these routes is
+  separate from its per-token data-plane ceiling.
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |

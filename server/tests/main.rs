@@ -90,6 +90,7 @@ mod subs_test;
 mod tombstone_visibility_test;
 mod ttl_test;
 mod txn_test;
+mod unauthenticated_routes_test;
 mod updated_at_test;
 mod vector_test;
 mod webhook_test;

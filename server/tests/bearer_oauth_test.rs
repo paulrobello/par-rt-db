@@ -2023,3 +2023,247 @@ async fn cookie_mode_and_machine_tokens_omit_session_id() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+// --- machine-token callers on the capability routes --------------------------
+//
+// A caller presenting a VALID machine token (a trusted backend) is told a
+// throttle (429) and an unavailable database (503) apart from `unknown`, and
+// is rate-limited per token. A caller holding only the capability pair keeps
+// the single `unknown` answer and is rate-limited per client IP.
+
+/// Pins the limiter's clock mid-minute so a 30-request burst cannot straddle
+/// a minute rollover (same guard `rate_limit_test` uses).
+struct CapabilityPinnedMinute;
+
+impl CapabilityPinnedMinute {
+    fn pin() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs();
+        rtdb_server::rate_limit::pin_rate_limit_clock((now / 60) * 60 + 30);
+        CapabilityPinnedMinute
+    }
+}
+
+impl Drop for CapabilityPinnedMinute {
+    fn drop(&mut self) {
+        rtdb_server::rate_limit::unpin_rate_limit_clock();
+    }
+}
+
+/// POSTs `{sessionId, revokeSecret}` to a capability route, optionally with a
+/// machine bearer.
+async fn capability_post(
+    addr: SocketAddr,
+    route: &str,
+    bearer: Option<&str>,
+    session_id: &str,
+    revoke_secret: Option<&str>,
+) -> reqwest::Response {
+    let body = match revoke_secret {
+        Some(secret) => json!({"sessionId": session_id, "revokeSecret": secret}),
+        None => json!({"sessionId": session_id}),
+    };
+    let mut req = reqwest::Client::new().post(format!("http://{addr}{route}"));
+    if let Some(token) = bearer {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    req.json(&body).send().await.expect("send capability post")
+}
+
+async fn mint_capability_machine_token(state: &Arc<AppState>, label: &str) -> String {
+    rtdb_server::auth::tokens::mint_token(
+        &state.pool,
+        "capability-routes",
+        label,
+        None,
+        false,
+        None,
+    )
+    .await
+    .expect("mint machine token")
+    .1
+}
+
+const CAPABILITY_ROUTES: [&str; 2] = ["/auth/session/verify", "/auth/session/revoke"];
+
+// Rate-denied: a valid machine token gets 429 + Retry-After once ITS budget
+// (30/min, per token) is spent, while a pair-only caller that exhausts the
+// per-IP budget keeps the 200 `unknown` answer. The two budgets are
+// independent, and an invalid bearer is just a pair-only caller.
+#[tokio::test]
+async fn session_capability_routes_throttle_machine_caller_with_429() -> anyhow::Result<()> {
+    let _pin = CapabilityPinnedMinute::pin();
+    let mock = MockServer::start().await;
+    let (state, addr) = bearer_state(&mock).await;
+    let machine = mint_capability_machine_token(&state, "throttle").await;
+
+    for route in CAPABILITY_ROUTES {
+        for i in 0..30 {
+            let resp =
+                capability_post(addr, route, Some(&machine), "no-such-session", Some("x")).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{route} #{i}");
+            assert_eq!(resp.json::<Value>().await?, json!({"status": "unknown"}));
+        }
+        let denied =
+            capability_post(addr, route, Some(&machine), "no-such-session", Some("x")).await;
+        assert_eq!(
+            denied.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "{route}: machine caller must see the throttle"
+        );
+        assert!(denied.headers().contains_key(reqwest::header::RETRY_AFTER));
+        assert_eq!(denied.json::<Value>().await?["code"], json!("RATE_LIMITED"));
+
+        // Pair-only callers (no bearer, and a bearer that resolves to no
+        // machine) share the per-IP budget: after 30 requests they are
+        // throttled silently with the single `unknown` answer, never a 429.
+        for i in 0..31 {
+            let bearer = (i % 2 == 0).then_some("not-a-machine-token");
+            let resp = capability_post(addr, route, bearer, "no-such-session", Some("x")).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "{route} pair-only #{i}"
+            );
+            assert_eq!(
+                resp.json::<Value>().await?,
+                json!({"status": "unknown"}),
+                "{route} pair-only #{i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// A revoked machine token stops identifying a trusted caller: it falls back to
+// the pair-only answer instead of leaking the 429/503 classes.
+#[tokio::test]
+async fn session_capability_routes_revoked_machine_token_is_pair_only() -> anyhow::Result<()> {
+    let _pin = CapabilityPinnedMinute::pin();
+    let mock = MockServer::start().await;
+    let (state, addr) = bearer_state(&mock).await;
+    let (id, token) = rtdb_server::auth::tokens::mint_token(
+        &state.pool,
+        "capability-routes",
+        "revoked",
+        None,
+        false,
+        None,
+    )
+    .await?;
+    rtdb_server::auth::tokens::revoke_token(&state.pool, &id).await?;
+
+    for route in CAPABILITY_ROUTES {
+        // NUL in sessionId makes the real session query fail in Postgres.
+        let resp = capability_post(addr, route, Some(&token), "bad\u{0}id", Some("x")).await;
+        if route == "/auth/session/verify" {
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(resp.json::<Value>().await?, json!({"status": "unknown"}));
+        } else {
+            assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+    Ok(())
+}
+
+// Upstream-unavailable: a database error on the session query (a NUL byte in
+// `sessionId` is rejected by Postgres) answers a machine caller with the 503
+// `OVERLOADED` class, while a pair-only caller keeps `unknown` on verify and
+// the generic 500 envelope on revoke.
+#[tokio::test]
+async fn session_capability_routes_database_error_is_503_for_machine_caller() -> anyhow::Result<()>
+{
+    let mock = MockServer::start().await;
+    let (state, addr) = bearer_state(&mock).await;
+    let machine = mint_capability_machine_token(&state, "dberr").await;
+
+    for route in CAPABILITY_ROUTES {
+        let resp = capability_post(addr, route, Some(&machine), "bad\u{0}id", Some("x")).await;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "{route}: machine caller must see upstream-unavailable"
+        );
+        assert_eq!(resp.json::<Value>().await?["code"], json!("OVERLOADED"));
+
+        let pair_only = capability_post(addr, route, None, "bad\u{0}id", Some("x")).await;
+        if route == "/auth/session/verify" {
+            assert_eq!(pair_only.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                pair_only.json::<Value>().await?,
+                json!({"status": "unknown"})
+            );
+        } else {
+            assert_eq!(
+                pair_only.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert_eq!(pair_only.json::<Value>().await?["code"], json!("INTERNAL"));
+        }
+    }
+    Ok(())
+}
+
+// Wrong secret and live bound pair, with and without a machine token: the
+// answer bodies are identical for both caller kinds, so presenting a token
+// never reveals whether a session exists.
+#[tokio::test]
+async fn session_capability_routes_wrong_secret_and_live_pair_same_for_both_callers()
+-> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    let email = unique_email("capcaller");
+    mount_github_mocks(&mock, unique_github_id(), "paul", &email, Duration::ZERO, 1).await;
+    let (state, addr) = bearer_state(&mock).await;
+    let machine = mint_capability_machine_token(&state, "pair").await;
+    let client = no_redirect_client();
+    let (_token, session_id, secret) = bearer_login(&client, addr).await;
+
+    for bearer in [None, Some(machine.as_str())] {
+        let wrong = capability_post(
+            addr,
+            "/auth/session/verify",
+            bearer,
+            &session_id,
+            Some("wrong"),
+        )
+        .await;
+        assert_eq!(wrong.status(), reqwest::StatusCode::OK);
+        assert_eq!(wrong.json::<Value>().await?, json!({"status": "unknown"}));
+
+        let live = capability_post(
+            addr,
+            "/auth/session/verify",
+            bearer,
+            &session_id,
+            Some(&secret),
+        )
+        .await;
+        assert_eq!(live.status(), reqwest::StatusCode::OK);
+        assert_eq!(live.json::<Value>().await?, json!({"status": "bound"}));
+
+        let wrong = capability_post(
+            addr,
+            "/auth/session/revoke",
+            bearer,
+            &session_id,
+            Some("wrong"),
+        )
+        .await;
+        assert_eq!(wrong.status(), reqwest::StatusCode::OK);
+        assert_eq!(wrong.json::<Value>().await?, json!({"status": "unknown"}));
+    }
+    // Live pair on revoke, presented by the machine caller.
+    let revoked = capability_post(
+        addr,
+        "/auth/session/revoke",
+        Some(&machine),
+        &session_id,
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(revoked.status(), reqwest::StatusCode::OK);
+    assert_eq!(revoked.json::<Value>().await?, json!({"status": "revoked"}));
+    Ok(())
+}

@@ -117,7 +117,18 @@ const RATE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 pub enum RateKey {
     Token(String),
     Db(String),
-    Ip { route: &'static str, ip: String },
+    Ip {
+        route: &'static str,
+        ip: String,
+    },
+    /// A machine token's budget on one named route, separate from the shared
+    /// per-token data-plane ceiling (`Token`) so a capability route's own
+    /// limit never draws down, or is drawn down by, the token's `/api/*`
+    /// traffic. The route is a `&'static str` chosen at the call site.
+    TokenRoute {
+        route: &'static str,
+        token_id: String,
+    },
 }
 
 /// Outcome of a `RateLimiter::check`. `Denied` carries a `retry_after_secs`
@@ -425,6 +436,9 @@ fn key_type_text(key: &RateKey) -> (String, String) {
         RateKey::Token(t) => ("token".to_string(), t.clone()),
         RateKey::Db(d) => ("db".to_string(), d.clone()),
         RateKey::Ip { route, ip } => ("ip".to_string(), format!("{route}:{ip}")),
+        RateKey::TokenRoute { route, token_id } => {
+            ("token_route".to_string(), format!("{route}:{token_id}"))
+        }
     }
 }
 
