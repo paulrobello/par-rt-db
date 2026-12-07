@@ -20,7 +20,7 @@ use super::*;
 pub(in crate::committer) async fn reclaim_idle_pass(
     pool: &PgPool,
     subs: &Arc<SubscriptionManager>,
-    channels: &Arc<Mutex<HashMap<String, ChannelEntry>>>,
+    channels: &ChannelRegistry,
     threshold: std::time::Duration,
 ) -> usize {
     if threshold.is_zero() {
@@ -29,17 +29,7 @@ pub(in crate::committer) async fn reclaim_idle_pass(
     let now = std::time::Instant::now();
     // Snapshot stale candidates under the lock; release before the async per-db
     // checks so a DB query (next_due) never blocks submits.
-    let candidates: Vec<String> = {
-        let guard = channels.lock().await;
-        guard
-            .iter()
-            .filter(|(_, e)| {
-                now.checked_duration_since(e.last_activity)
-                    .is_some_and(|age| age >= threshold)
-            })
-            .map(|(db, _)| db.clone())
-            .collect()
-    };
+    let candidates = channels.idle_candidates(now, threshold).await;
     let mut reclaimed = 0;
     for db in candidates {
         // Cheap in-memory check first: a db with live subscriptions is not idle
@@ -63,27 +53,9 @@ pub(in crate::committer) async fn reclaim_idle_pass(
             Ok(None) => {}
             _ => continue,
         }
-        // Mark the entry draining + enqueue Shutdown, but do NOT remove it.
-        // `channel_for` must not hand out a dying sender (the task is exiting),
-        // so a request arriving during the drain waits for the supervisor to
-        // clear the entry on the task's exit before spawning a fresh task — that
-        // ordering is what keeps the single-writer invariant intact. The
-        // supervisor removes the entry; reclaim never does (ARC-102 step 4).
-        let retire = {
-            let mut guard = channels.lock().await;
-            match guard.get_mut(&db) {
-                Some(entry)
-                    if !entry.draining
-                        && now
-                            .checked_duration_since(entry.last_activity)
-                            .is_some_and(|age| age >= threshold) =>
-                {
-                    entry.draining = true;
-                    Some(entry.sender.clone())
-                }
-                _ => None,
-            }
-        };
+        // Mark the entry draining + enqueue Shutdown, but do NOT remove it
+        // (`ChannelRegistry::begin_idle_drain` documents why).
+        let retire = channels.begin_idle_drain(&db, now, threshold).await;
         if let Some(sender) = retire {
             let _ = sender.try_send(CommitterRequest::Shutdown);
             tracing::info!(db = %db, "committer: idle database reclaimed (ARC-102)");

@@ -36,6 +36,8 @@ use crate::txn::{OpKind, Transaction, TxnOutcome, WriteSet};
 pub(in crate::committer) mod arms;
 mod forwarding;
 mod lease;
+mod quiesce;
+mod registry;
 mod supervisor;
 mod taps;
 
@@ -64,16 +66,9 @@ use lease::{
 };
 
 pub(crate) use lease::SHADOW_CONFLICT_MARKER;
+use registry::ChannelRegistry;
 use supervisor::{reclaim_idle_pass, run_quota_warmer};
 use taps::{publish_taps, publish_taps_skip_side_writes};
-
-/// Bound on each per-db committer task's inbox.
-const CHANNEL_BUFFER: usize = 64;
-
-/// Bound on how long `channel_for` waits for a draining entry's committer
-/// task to exit (ARC-015) before giving up and surfacing an error, rather
-/// than hanging forever on a stuck drain.
-const CHANNEL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Cap on the idle-reclamation sweep's cadence (`spawn_idle_reclaimer`):
 /// `min(idle_threshold, RECLAIM_INTERVAL)`, so a db is retired within roughly
@@ -92,36 +87,6 @@ pub(crate) async fn await_reply<T>(
     reply_rx
         .await
         .unwrap_or_else(|_| Err(RtDbError::committer_dropped_reply()))
-}
-
-/// ENH-049: the ONLY way a `channels` entry leaves the map. Decrements the
-/// `rtdb_leases_owned` gauge when the removed entry held the ownership lease,
-/// so the gauge tracks the map on every removal path (drop-db, committer task
-/// exit via the supervisor, failed send) instead of drifting. When
-/// `only_if_sender` is `Some`, the removal applies only if the cached entry
-/// still holds that exact sender (the `same_channel` guard against clobbering
-/// a concurrent respawn under the same db key). Callers already hold the
-/// `channels` lock.
-fn remove_channel_entry(
-    guard: &mut HashMap<String, ChannelEntry>,
-    metrics: &Metrics,
-    db: &str,
-    only_if_sender: Option<&mpsc::Sender<CommitterRequest>>,
-) -> Option<ChannelEntry> {
-    let matches = match only_if_sender {
-        Some(sender) => guard
-            .get(db)
-            .is_some_and(|current| current.sender.same_channel(sender)),
-        None => guard.contains_key(db),
-    };
-    if !matches {
-        return None;
-    }
-    let entry = guard.remove(db);
-    if entry.as_ref().is_some_and(|e| e.lease.is_some()) {
-        metrics.lease_owned_dec();
-    }
-    entry
 }
 
 pub enum CommitterRequest {
@@ -321,49 +286,8 @@ pub struct Committers {
     /// incident); reaches the DDL arms through `CommitterCtx`. See
     /// `crate::schema_gate`.
     schema_gate: Arc<crate::schema_gate::SchemaGate>,
-    channels: Arc<Mutex<HashMap<String, ChannelEntry>>>,
+    channels: ChannelRegistry,
     quiesce_leases: Arc<Mutex<HashMap<String, sqlx::PgConnection>>>,
-}
-
-/// One entry in the per-db channel map: the committer's sender plus the last
-/// time a client request touched this database (ARC-102 step 4). `last_activity`
-/// is refreshed on every `channel_for` hit, so it reflects client demand — a db
-/// whose only activity is its pollers ticking (and finding nothing to do) reads
-/// as idle and is reclaimable. Monotonic `Instant`, not wall-clock, so the idle
-/// comparison is immune to clock jumps.
-struct ChannelEntry {
-    sender: mpsc::Sender<CommitterRequest>,
-    last_activity: std::time::Instant,
-    /// Set by the idle-reclaim sweep when it has enqueued `Shutdown` for this
-    /// db's committer. A `channel_for` caller that finds a draining entry must
-    /// NOT use its sender (the task is exiting) — it waits for the supervisor
-    /// to clear the entry on the task's exit, then spawns a fresh task. This is
-    /// what keeps the single-writer invariant intact across idle reclamation:
-    /// the new committer can start only after the old one is dead (ARC-102
-    /// step 4). `drop_db` does not need this — it deletes the db, so a
-    /// concurrent `channel_for` misses `database_exists` and never respawns.
-    draining: bool,
-    /// Notified (ARC-015) when the entry's committer task has exited and the
-    /// supervisor closure has removed it from `channels`. A `channel_for`
-    /// caller waiting on a draining entry awaits this instead of sleep-polling
-    /// the map every 2ms. See `channel_for`'s drain-wait for the
-    /// missed-wakeup-safe registration order.
-    drained: Arc<Notify>,
-    /// ENH-022 Stage 4: `Some` on the OWNING replica — the one-connection
-    /// lease pool whose backend holds the db's advisory lock; the committer
-    /// and its pollers run on it (writes and lease share one backend, so no
-    /// other replica can ever be mid-write). `None` = a SHADOW committer on a
-    /// non-owner: read arms (Subscribe's initial run) work, every write arm
-    /// rejects with CONFLICT, and a write submit attempts the ownership
-    /// upgrade first (`submit`'s needs-write path) — which is the failover
-    /// path when the owner dies and its backend releases the lock.
-    lease: Option<PgPool>,
-    /// ARC-001: flipped by the lease pool's `after_connect` hook when a
-    /// reconnected backend fails to re-acquire the advisory lock (the old
-    /// backend died and released it). `run_committer` checks it at the start
-    /// of every write turn and demotes to a shadow instead of writing
-    /// unlocked. `None` on shadows and single-instance committers.
-    lease_lost: Option<Arc<AtomicBool>>,
 }
 
 /// Config scalars the committer needs (ARC-204): `Committers::new` takes
@@ -439,6 +363,7 @@ impl Committers {
         metrics: Arc<Metrics>,
         cfg: CommitterConfig,
     ) -> Self {
+        let channels = ChannelRegistry::new(Arc::clone(&metrics));
         Self {
             pool,
             subs,
@@ -457,7 +382,7 @@ impl Committers {
             multi_instance: cfg.multi_instance,
             forwarder: cfg.forwarder,
             schema_gate: cfg.schema_gate,
-            channels: Arc::new(Mutex::new(HashMap::new())),
+            channels,
             quiesce_leases: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -491,11 +416,7 @@ impl Committers {
     /// queued work, and no new requests can reach the retiring tasks once the
     /// map entry is gone.
     pub async fn drop_db(&self, db: &str) {
-        let sender = {
-            let mut guard = self.channels.lock().await;
-            remove_channel_entry(&mut guard, &self.metrics, db, None)
-        };
-        if let Some(entry) = sender {
+        if let Some(entry) = self.channels.remove(db).await {
             let _ = entry.sender.try_send(CommitterRequest::Shutdown);
         }
     }
@@ -615,124 +536,6 @@ impl Committers {
         await_reply(reply_rx).await
     }
 
-    /// Stop admitting new client-plane writes, then place a barrier behind all
-    /// work already queued for this database. Multi-instance coordination is
-    /// deliberately refused until the quiesce generation is shared across
-    /// replicas; callers must not mistake a local barrier for global proof.
-    pub async fn barrier(&self, db: &str) -> Result<(), RtDbError> {
-        if self.multi_instance {
-            return Err(RtDbError::conflict(
-                "per-database quiesce requires coordinated replica support",
-            ));
-        }
-        let (sender, _) = self.channel_for(db, false).await?;
-        let (reply, reply_rx) = oneshot::channel();
-        self.send_and_evict(db, sender, CommitterRequest::Quiesce { reply })
-            .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("quiesce barrier dropped"))?
-    }
-
-    pub async fn quiesce(&self, db: &str) -> Result<i64, RtDbError> {
-        if self.multi_instance {
-            return Err(RtDbError::conflict(
-                "per-database quiesce requires coordinated replica support",
-            ));
-        }
-        let mut leases = self.quiesce_leases.lock().await;
-        if leases.contains_key(db) {
-            return Err(RtDbError::conflict(
-                "database is already quiesced by this instance",
-            ));
-        }
-        let generation = crate::db::quiesce_database(&self.pool, db)
-            .await?
-            .ok_or_else(|| RtDbError::not_found("database is not registered"))?;
-        if let Err(error) = self.barrier(db).await {
-            self.rollback_quiesce(db, generation).await;
-            return Err(error);
-        }
-        let lease = match crate::db::acquire_quiesce_lock(&self.pool, db).await {
-            Ok(lease) => lease,
-            Err(error) => {
-                self.rollback_quiesce(db, generation).await;
-                return Err(error);
-            }
-        };
-        leases.insert(db.to_owned(), lease);
-        Ok(generation)
-    }
-
-    /// Undo a `quiesce` that failed after it flagged the database. The caller
-    /// is already returning its own error, so a failed clear is logged rather
-    /// than propagated: it leaves the database quiesced until an operator
-    /// calls `unquiesce` with this generation.
-    async fn rollback_quiesce(&self, db: &str, generation: i64) {
-        if let Err(error) = crate::db::clear_quiesce(&self.pool, db, generation).await {
-            tracing::error!(
-                db = %db,
-                generation,
-                error = %error,
-                "quiesce rollback failed; database may remain quiesced"
-            );
-        }
-    }
-
-    pub async fn unquiesce(&self, db: &str, generation: i64) -> Result<(), RtDbError> {
-        let mut leases = self.quiesce_leases.lock().await;
-        // Validate and clear while still holding the lease that guards this
-        // database: the locally held connection when this instance owns the
-        // quiesce, otherwise a transient take of the Postgres advisory lock.
-        // The recovery path serves releases after a process restart or a
-        // cancelled quiesce — the owning Postgres session is gone, so the
-        // lock is free; `pg_try_advisory_lock` takes it only when no other
-        // owner still holds it, preserving cross-instance mutual exclusion.
-        let held_locally = leases.contains_key(db);
-        let mut lease = match leases.remove(db) {
-            Some(lease) => lease,
-            None => crate::db::try_acquire_quiesce_lock(&self.pool, db)
-                .await?
-                .ok_or_else(|| RtDbError::conflict("quiesce lease is held by another owner"))?,
-        };
-        let current: Option<(bool, i64)> = sqlx::query_as(
-            "SELECT quiesced, quiesce_generation FROM rtdb_auth.databases WHERE name = $1",
-        )
-        .bind(db)
-        .fetch_optional(&mut lease)
-        .await?;
-        let valid = current == Some((true, generation)) || current == Some((false, generation));
-        let cleared = if !valid {
-            None
-        } else if current == Some((true, generation)) {
-            Some(crate::db::clear_quiesce_on_connection(&mut lease, db, generation).await?)
-        } else {
-            Some(true)
-        };
-        match (cleared, held_locally) {
-            (Some(true), true) => crate::db::release_quiesce_lock(lease, db).await,
-            (Some(true), false) => {
-                log_quiesce_lock_release_failure(db, generation, lease).await;
-                Ok(())
-            }
-            // Validation failed or the generation moved under the clear: a
-            // local lease stays recorded for its owner; a transient recovery
-            // lease is handed straight back.
-            (Some(false), true) | (None, true) => {
-                leases.insert(db.to_owned(), lease);
-                Err(RtDbError::conflict(
-                    "quiesce generation is stale or database is not quiesced",
-                ))
-            }
-            (Some(false), false) | (None, false) => {
-                log_quiesce_lock_release_failure(db, generation, lease).await;
-                Err(RtDbError::conflict(
-                    "quiesce generation is stale or database is not quiesced",
-                ))
-            }
-        }
-    }
-
     /// Owner-side submit used by the forward listener (`forward.rs`): the
     /// same send-and-evict path as `submit`, but it NEVER forwards — this
     /// replica has already been verified to hold `db`'s lease, so
@@ -782,8 +585,7 @@ impl Committers {
         match sender.send(req).await {
             Ok(()) => Ok(()),
             Err(mpsc::error::SendError(req)) => {
-                let mut guard = self.channels.lock().await;
-                remove_channel_entry(&mut guard, &self.metrics, db, Some(sender));
+                self.channels.evict_if_same(db, sender).await;
                 Err(Box::new(req))
             }
         }
@@ -797,15 +599,7 @@ impl Committers {
     /// (`lease_lost`) no longer counts as ownership — the replica is a
     /// de-facto shadow until the entry respawns.
     pub async fn is_owner(&self, db: &str) -> bool {
-        let guard = self.channels.lock().await;
-        guard.get(db).is_some_and(|entry| {
-            !entry.draining
-                && entry.lease.is_some()
-                && !entry
-                    .lease_lost
-                    .as_ref()
-                    .is_some_and(|lost| lost.load(std::sync::atomic::Ordering::SeqCst))
-        })
+        self.channels.is_owner(db).await
     }
 
     /// Stage 4c: forward a write that landed on this SHADOW (non-owner)
@@ -982,274 +776,6 @@ impl Committers {
                     RtDbError::internal("forwarded reply had no matching arm"),
                 );
             }
-        }
-    }
-
-    /// The shared tail of `channel_for`'s two drain-wait arms (ARC-012): the
-    /// caller registers `notified` + `enable()` WHILE STILL HOLDING the
-    /// `channels` lock (the race-safety requirement — see the draining-arm
-    /// comment there), DROPS the guard, and only then calls this, which awaits
-    /// the drain-completion notify bounded by `deadline`. This helper performs
-    /// no `.await` before the guard is gone — it never touches `channels`.
-    async fn wait_drained(
-        &self,
-        notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
-        deadline: std::time::Instant,
-    ) -> Result<(), RtDbError> {
-        if std::time::Instant::now() >= deadline {
-            return Err(RtDbError::internal(
-                "committer for database is draining and did not exit in time",
-            ));
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let _ = tokio::time::timeout(remaining, notified).await;
-        Ok(())
-    }
-
-    /// Returns `db`'s committer sender, lazily spawning the task on first use.
-    /// No `.await` occurs while `channels` is locked: the cache-hit fast path
-    /// checks and releases the lock immediately; on a miss, the lock is dropped
-    /// before the `database_exists` query, then re-acquired to insert
-    /// (double-checking in case another task won the race and already spawned
-    /// one).
-    ///
-    /// ARC-102 step 4: an entry flagged `draining` (the idle-reclaim sweep has
-    /// enqueued `Shutdown`) is NEVER handed out — its task is exiting, so a
-    /// request queued on its sender would either race the shutdown or hang. A
-    /// caller that finds a draining entry waits for the supervisor to clear it
-    /// on the task's exit, then loops to pick up a concurrent respawn or spawn
-    /// one itself. This bounds the loop so a stuck drain surfaces as an error
-    /// instead of a hang, and guarantees the new committer starts only after the
-    /// old one is dead — preserving the single-writer invariant.
-    /// `upgrade` requests the ownership upgrade (ENH-022 Stage 4): if the
-    /// cached entry is a SHADOW (non-owner), retire it and loop; the spawn
-    /// path then takes the lease (or loses the race to a new owner, yielding
-    /// a fresh shadow whose write arm replies CONFLICT). Stage 4c moved the
-    /// every-write upgrade onto the forward-timeout path — `submit` forwards
-    /// a shadow's write to the owner and calls this ONLY when no owner
-    /// answered — so ownership now follows demand solely as the failover
-    /// path, which is what keeps a write from ping-ponging the lease between
-    /// replicas under a load balancer.
-    ///
-    /// Returns the sender plus whether it belongs to a SHADOW (`false` =
-    /// this replica owns `db`'s lease, or the server is single-instance).
-    async fn channel_for(
-        &self,
-        db: &str,
-        upgrade: bool,
-    ) -> Result<(mpsc::Sender<CommitterRequest>, bool), RtDbError> {
-        let deadline = std::time::Instant::now() + CHANNEL_DRAIN_DEADLINE;
-        loop {
-            // Fast path: a live (non-draining) entry. Refresh its idle clock
-            // (ARC-102 step 4) and return. A draining entry falls through to
-            // the wait; an absent entry falls through to the spawn.
-            let mut guard = self.channels.lock().await;
-            if let Some(entry) = guard.get_mut(db) {
-                if entry.draining {
-                    // ARC-015: register interest in this entry's
-                    // drain-completion `Notify` — via `notified()` +
-                    // `enable()` — while STILL holding the lock, then await
-                    // it (bounded by `deadline`) after releasing. The
-                    // supervisor closure that removes a draining entry and
-                    // calls `notify_waiters()` (see `channel_for`'s spawn
-                    // site below) also needs this same lock, so whichever
-                    // side acquires it second is guaranteed to observe the
-                    // other's effect: `enable()` can never miss a concurrent
-                    // `notify_waiters()`. `enable()` (not a bare `.await` on
-                    // `notified()`) is required here — a `Notified` future
-                    // only registers as a waiter once polled/enabled, so
-                    // constructing it is not by itself race-safe. This
-                    // replaces the old 2ms sleep-poll without reintroducing
-                    // its race.
-                    let notify = entry.drained.clone();
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    drop(guard);
-                    self.wait_drained(notified.as_mut(), deadline).await?;
-                    continue;
-                } else if upgrade && self.multi_instance && entry.lease.is_none() {
-                    // ENH-022 Stage 4/4c upgrade (takeover) path: retire
-                    // the shadow (its exit clears the entry) and loop —
-                    // the spawn path then takes the ownership lease,
-                    // which is the failover path when the previous owner
-                    // has died or never answered a forward.
-                    entry.draining = true;
-                    let sender = entry.sender.clone();
-                    let notify = entry.drained.clone();
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    drop(guard);
-                    let _ = sender.send(CommitterRequest::Shutdown).await;
-                    self.wait_drained(notified.as_mut(), deadline).await?;
-                    continue;
-                } else {
-                    entry.last_activity = std::time::Instant::now();
-                    return Ok((entry.sender.clone(), entry.lease.is_none()));
-                }
-            }
-            drop(guard);
-
-            // Miss: confirm the db exists, then spawn under the lock with a
-            // double-check (another caller may have spawned while we queried).
-            if !database_exists(&self.pool, db).await? {
-                return Err(RtDbError::not_found(format!("database '{db}' not found")));
-            }
-            let mut guard = self.channels.lock().await;
-            if let Some(entry) = guard.get_mut(db) {
-                if entry.draining {
-                    // Someone marked it draining while we checked existence.
-                    drop(guard);
-                    continue;
-                }
-                entry.last_activity = std::time::Instant::now();
-                return Ok((entry.sender.clone(), entry.lease.is_none()));
-            }
-
-            // ENH-022 Stage 4: in multi-instance mode, first writer to a db
-            // takes the ownership lease (advisory lock on a dedicated
-            // one-connection pool) and runs the committer + pollers ON it —
-            // writes and lease share one backend, so no replica can be
-            // mid-write while another owns. A replica that LOSES the acquire
-            // gets a SHADOW committer instead: read arms work, write arms
-            // reject CONFLICT, and a write submit attempts the upgrade (the
-            // failover path once the owner dies).
-            // ARC-005 (prereq for ARC-001): pollers (scheduler, mutation-log
-            // cleanup, reaper, quota warmer) run on the MAIN pool, not the
-            // lease pool. The lease pool is a single-connection pool whose
-            // backend holds the advisory lock; letting pollers share it means
-            // a poller connection that reconnects after a backend replacement
-            // can win the lock back through the after_connect hook, deadlocking
-            // the pool (max_connections=1) and leaving a lock held by a
-            // non-committer backend — permanently blocking failover. The
-            // committer and its document writes stay on the lease pool.
-            let (ctx_pool, poller_pool, lease, lease_lost, owns_writes) = if self.multi_instance {
-                match acquire_ownership_lease(&self.pool, db).await {
-                    Ok((lease_pool, lost)) => {
-                        // ENH-049: this acquire won the advisory-lock race.
-                        self.metrics.record_lease_acquired();
-                        let entry_lease = lease_pool.clone();
-                        (
-                            lease_pool,
-                            self.pool.clone(),
-                            Some(entry_lease),
-                            Some(lost),
-                            true,
-                        )
-                    }
-                    Err(err) if err.code == crate::error::ErrorCode::Conflict => {
-                        // ENH-049: the lease is held elsewhere — this replica
-                        // becomes a shadow.
-                        self.metrics.record_lease_contended();
-                        (self.pool.clone(), self.pool.clone(), None, None, false)
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                (self.pool.clone(), self.pool.clone(), None, None, true)
-            };
-            let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
-            let committer_handle = tokio::spawn(run_committer(
-                self.make_ctx(db.to_string(), ctx_pool, owns_writes, lease_lost.clone()),
-                rx,
-            ));
-            // SEC-127: supervisor — evicts the cached Sender when the committer
-            // task exits (panic or normal completion), so a dead entry is cleared
-            // immediately rather than lingering until `submit`'s send-failure path
-            // catches up on the next request. The `same_channel` guard avoids
-            // clobbering a concurrent respawn under the same db key. For a
-            // draining entry this removal is also the signal a waiting
-            // `channel_for` caller loops on (ARC-102 step 4).
-            {
-                let db_owned = db.to_string();
-                let channels = Arc::clone(&self.channels);
-                let metrics = Arc::clone(&self.metrics);
-                let supervised = tx.clone();
-                tokio::spawn(async move {
-                    let _ = committer_handle.await;
-                    let mut guard = channels.lock().await;
-                    if let Some(entry) =
-                        remove_channel_entry(&mut guard, &metrics, &db_owned, Some(&supervised))
-                    {
-                        // ARC-015: wake any `channel_for` caller parked on this
-                        // entry's drain-wait. Done under the same lock as the
-                        // removal so it races correctly against a waiter's
-                        // registration (see `channel_for`'s drain-wait comment).
-                        entry.drained.notify_waiters();
-                    }
-                });
-            }
-            if owns_writes {
-                tokio::spawn(scheduler::run_scheduler(
-                    poller_pool.clone(),
-                    db.to_string(),
-                    tx.clone(),
-                ));
-            }
-            // Per-db dedup-row expiry sweep (ARC-007): owns `mutation_log`'s
-            // periodic DELETE so `mutation_log::check` is a pure SELECT on the
-            // hot path. Exits when the committer channel closes (same lifecycle
-            // signal the scheduler task uses).
-            if owns_writes {
-                tokio::spawn(mutation_log::run_cleanup(
-                    poller_pool.clone(),
-                    db.to_string(),
-                    self.hot.clone(),
-                    tx.clone(),
-                ));
-            }
-            // Per-db TTL reaper: enqueues a fire-and-forget `RunReaper` every
-            // `ttl_sweep_interval`; the committer's `handle_reaper` performs the
-            // batch delete inside its serialized turn. Same lifecycle as the
-            // scheduler/cleanup tasks (exits on channel close or db removal).
-            if owns_writes {
-                tokio::spawn(crate::reaper::run_reaper(
-                    poller_pool.clone(),
-                    db.to_string(),
-                    tx.clone(),
-                    self.ttl_sweep_interval,
-                    self.schemas.clone(),
-                ));
-            }
-            // Per-db storage-quota cache warmer (ARC-004): periodically re-measures
-            // the db's on-disk size off the committer turn so `enforce` is a cheap
-            // stale-read. Same lifecycle as the reaper/cleanup tasks (exits on
-            // channel close or db removal); a no-op tick when no storage cap is set.
-            if owns_writes {
-                tokio::spawn(run_quota_warmer(
-                    poller_pool.clone(),
-                    db.to_string(),
-                    self.quotas.clone(),
-                    self.hot.clone(),
-                    std::time::Duration::from_secs(self.quota_cache_ttl_secs),
-                    tx.clone(),
-                ));
-            }
-            let is_shadow = lease.is_none();
-            if lease.is_some() {
-                // ENH-049: the gauge counts live channel entries that hold a
-                // lease; the matching decrement is `remove_channel_entry` —
-                // the one removal path of this map.
-                self.metrics.lease_owned_inc();
-                tracing::info!(
-                    db = %db,
-                    instance_id = %self.instance_id,
-                    "ownership lease acquired; committer is owner"
-                );
-            }
-            guard.insert(
-                db.to_string(),
-                ChannelEntry {
-                    sender: tx.clone(),
-                    last_activity: std::time::Instant::now(),
-                    draining: false,
-                    drained: Arc::new(Notify::new()),
-                    lease,
-                    lease_lost,
-                },
-            );
-            return Ok((tx, is_shadow));
         }
     }
 
@@ -1458,7 +984,7 @@ impl Committers {
     /// (ARC-102 step 4): production paths use `submit`/`channel_for`, which
     /// respawn on demand, so a `false` here is not itself an error.
     pub async fn is_spawned(&self, db: &str) -> bool {
-        self.channels.lock().await.contains_key(db)
+        self.channels.is_spawned(db).await
     }
 
     /// One idle-reclamation sweep pass (ARC-102 step 4). A no-op when
@@ -1485,7 +1011,7 @@ impl Committers {
         if self.idle_threshold.is_zero() {
             return None;
         }
-        let channels = Arc::clone(&self.channels);
+        let channels = self.channels.clone();
         let subs = Arc::clone(&self.subs);
         let pool = self.pool.clone();
         let threshold = self.idle_threshold;
@@ -1499,21 +1025,6 @@ impl Committers {
                 reclaim_idle_pass(&pool, &subs, &channels, threshold).await;
             }
         }))
-    }
-}
-
-/// Hand back a transient recovery lease taken by `unquiesce`. The caller's
-/// outcome does not depend on the release, so a failure is logged. The
-/// connection is dropped with the failed call, which ends its Postgres session
-/// and frees the advisory lock.
-async fn log_quiesce_lock_release_failure(db: &str, generation: i64, lease: sqlx::PgConnection) {
-    if let Err(error) = crate::db::release_quiesce_lock(lease, db).await {
-        tracing::error!(
-            db = %db,
-            generation,
-            error = %error,
-            "quiesce lock release failed; the lock stays held until its connection closes"
-        );
     }
 }
 
