@@ -558,9 +558,10 @@ alter observable behavior on upgrade.
   `txn::execute_txn` wrapper is gone from production builds. Integration tests
   reach the same no-side-write form through `txn::test_support::execute_txn`,
   which exists only under `cfg(test)` or the `test-support` feature. A caller
-  outside the crate that tries to run a write now fails to compile instead of
-  relying on the "never call it outside the committer" convention. No wire or
-  behavior change.
+  outside the crate that tries to run a write now fails to compile. Modules
+  inside `rtdb-server` can still reach it, so the rule there remains: only a
+  committer arm calls it. Running a single integration test now needs
+  `--all-features`. No wire or behavior change.
 - **Pinned-image deploy pipeline (2026-11-18, hardening card 01a1dad76dd9,
   deploy-pipeline approved by the owner).** CI now builds the server image on
   the runner (linux/amd64) and pushes it to the private GHCR package
@@ -672,7 +673,10 @@ alter observable behavior on upgrade.
   now run on one driver (`notify::run_pg_listener`) that polls `try_recv` with
   eager reconnect off and runs a per-listener `on_connect(reconnected)` step.
   The schema listener drops its whole cache on reconnect, and `SchemaCache`
-  gains a 300 s time-to-live as a backstop. New Prometheus counter
+  gains a 300 s time-to-live as a backstop. The schema listener also decoded
+  its payload as a `(String, String)` tuple while `publish_schema_changed`
+  sends a JSON object, so every cross-replica schema invalidation was logged
+  and dropped; it now decodes the object. New Prometheus counter
   `rtdb_notify_listener_reconnects_total{listener}`. Multi-instance only; no
   wire change.
 - **A request that meets a committer shut down by a lease loss is resubmitted

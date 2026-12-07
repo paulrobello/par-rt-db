@@ -46,10 +46,11 @@ only on change. Subscription registration rides the same queue.
 **This serialization is load-bearing**: `execute_txn`/`execute_query` run READ
 COMMITTED with no row locking — except `adjustCounter`, which takes
 `SELECT … FOR UPDATE` on its counter row so concurrent adjustments serialize on
-the row itself. The compiler enforces that only the committer runs a write:
-`execute_txn_with_side` is `pub(crate)`, and the integration tests reach the
-no-side-write form through `txn::test_support`, which exists only under
-`cfg(test)` or the `test-support` feature. Never add a second writer.
+the row itself. `execute_txn_with_side` is `pub(crate)`, so no other crate can
+run a write, and the integration tests reach the no-side-write form through
+`txn::test_support`, which exists only under `cfg(test)` or the `test-support`
+feature. That does not stop another module inside `rtdb-server`: inside the
+crate, never call it outside a committer arm. Never add a second writer.
 
 One write, end to end:
 

@@ -980,3 +980,25 @@ pub async fn run_presence_listener(
     )
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `publish_schema_changed` sends a JSON object. The listener once decoded
+    /// it as a `(String, String)` tuple, which serde_json rejects for a map, so
+    /// every cross-replica schema invalidation was logged and dropped.
+    #[test]
+    fn schema_payload_decodes_the_shape_the_publisher_sends() {
+        let sent = serde_json::json!({ "i": "replica-a", "db": "tenant1" }).to_string();
+
+        let decoded: SchemaNotifyPayload = serde_json::from_str(&sent).expect("decode object");
+        assert_eq!(decoded.i, "replica-a");
+        assert_eq!(decoded.db, "tenant1");
+
+        assert!(
+            serde_json::from_str::<(String, String)>(&sent).is_err(),
+            "the old tuple decode must keep failing, or this test no longer pins the fix"
+        );
+    }
+}

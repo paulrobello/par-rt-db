@@ -374,9 +374,9 @@ impl Default for MutatePreamble<'_> {
 /// and webhook side-writes on the SAME Postgres transaction; any step's or
 /// side-write's error aborts and rolls back everything. This is the general
 /// form — production committer arms pass the flags from `CommitterCtx` and
-/// tell `publish_taps` to skip the satisfied taps. `pub(crate)`: only the
-/// committer arms may call it, so the single-writer rule is enforced by the
-/// compiler rather than by convention. Integration tests reach the
+/// tell `publish_taps` to skip the satisfied taps. `pub(crate)` keeps other
+/// crates and the integration tests out, but not other modules in this crate:
+/// only the committer arms may call it. Tests reach the
 /// `side.audit = side.webhooks = false` form through `test_support`.
 ///
 /// ENH-048: when `preamble` is non-default, the first statement inside the
