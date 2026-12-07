@@ -32,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rtdb_server::spec_corpus_patch_semantics::render_patch_semantics_spec() {
+    match rtdb_server::spec_corpus::patch_semantics::render_patch_semantics_spec() {
         Ok(rendered) => {
             if let Some(parent) = args.out.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)

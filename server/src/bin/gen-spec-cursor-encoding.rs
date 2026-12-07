@@ -32,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rtdb_server::spec_corpus_cursor_encoding::render_cursor_encoding_spec() {
+    match rtdb_server::spec_corpus::cursor_encoding::render_cursor_encoding_spec() {
         Ok(rendered) => {
             if let Some(parent) = args.out.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)

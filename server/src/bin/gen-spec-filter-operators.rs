@@ -32,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rtdb_server::spec_corpus_filter_operators::render_filter_operators_spec() {
+    match rtdb_server::spec_corpus::filter_operators::render_filter_operators_spec() {
         Ok(rendered) => {
             if let Some(parent) = args.out.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)

@@ -26,7 +26,12 @@ use crate::value_expr::{CaseWhen, Cast, ValueExpr};
 /// `Union` all-string-literals vs empty vs mixed, `Optional` over two inner
 /// types, `Id` with and without `onDelete`). Order is the committed fixture's
 /// row order.
+pub mod counter_ops;
+pub mod cursor_encoding;
+pub mod filter_operators;
 pub mod pagination;
+pub mod patch_semantics;
+pub mod search_modes;
 pub mod validation;
 
 fn spec_field_types() -> Vec<FieldType> {

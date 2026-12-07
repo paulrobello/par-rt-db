@@ -32,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rtdb_server::spec_corpus_search_modes::render_search_modes_spec() {
+    match rtdb_server::spec_corpus::search_modes::render_search_modes_spec() {
         Ok(rendered) => {
             if let Some(parent) = args.out.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)
