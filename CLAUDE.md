@@ -19,7 +19,7 @@ Ten packages run from the root `Makefile` (swift-client's lines are Darwin-guard
 | Python client — `par-rt-db` | `python-client/` | uv |
 | Swift client — `ParRtDbClient`/`ParRtDbUI` | `swift-client/` | swift |
 | Go client | `go-client/` | go |
-| Kotlin client — `par-rt-db-clientkt` | `kotlin-client/` | gradle (JDK 17+) |
+| Kotlin client — `dev.parrtdb:par-rt-db-kotlin-client` | `kotlin-client/` | gradle (JDK 17+) |
 | Operator dashboard SPA | `dashboard/` | bun (Vite + React) |
 | `rtdb` CLI — wraps the rust client | `cli/` | cargo |
 
@@ -40,7 +40,7 @@ Full detail and reasoning: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The one
 - **Data pipeline** (`schema/` → `ddl.rs` → `txn/`/`query/`): pushed schemas compile to Postgres DDL (one typed column per indexed field + `doc` jsonb, additive-only changes); the read and write paths share index-value typing — keep them aligned.
 - **Two transports, one vocabulary** (`protocol.rs`, `ws.rs`, `http_api/`): both route mutations through `Committers::mutate` so subscriptions fire regardless of which transport wrote.
 - **Auth** (`auth/`): per-db machine tokens, OAuth sessions (see `docs/OAUTH_SETUP.md`), optional anonymous; per-row rules via `ownerField` / `collaboratorsField` / `authorize`. The WS handler re-runs `authorize` on every Subscribe and Mutate, so revocation and session expiry take effect on open connections.
-- **File storage** (`storage.rs`): HTTP-only, bypasses the committer (blobs touch no document tables); `GET /storage/{id}` is the one unauthenticated route.
+- **File storage** (`storage.rs`): HTTP-only, bypasses the committer (blobs touch no document tables); `GET /storage/{id}` is not the only unauthenticated route. The others: `GET /share/{token}` and `GET /share/{token}/signed-url` (gated on `RTDB_SHARE_GRANTS_ENABLED`, scoped to the one granted row or blob), `POST /auth/session/verify` and `POST /auth/session/revoke` (the body carries the session capability), the OAuth begin and callback routes, `/auth/anonymous`, `/auth/enroll`, `/auth/login`, `/auth/state` and `/auth/logout`, and the `/healthz`, `/privacy` and `/openapi.json` routes. Read the routers (`http_api/mod.rs`, `auth/provider/mod.rs`, `lib.rs`) before adding a route, and keep a new public route out of document-read paths.
 - **Quotas** (`quota.rs`): optional per-db caps enforced hard — no admin bypass; raise via `PATCH /admin/config`.
 - **Wire contract**: `core/src/envelope.rs` single-sources the WS envelope vocabulary (`ClientMessage`/`ServerMessage`, `PROTOCOL_VERSION`, presence/workflow payload types); `server/src/protocol.rs` and `rust-client/src/wire.rs` re-export it (`ServerMessage` is generic over each crate's error and change-op types). The five non-Rust wire modules (`ts-client/src/protocol.ts`, `python-client/src/par_rt_db/wire.py`, `swift-client/.../Wire.swift`, `go-client/wire/`, `kotlin-client/src/main/kotlin/dev/parrtdb/wire/`) hand-maintain the same vocabulary and must stay byte-identical to it (serde tags and field names — the casing is deliberately non-uniform). The SDKs are no-codegen: a schema object is both pushed to the server and the source of inferred types.
 - **Dashboard SPA**: served same-origin from `RTDB_STATIC_DIR` as the router's last fallback — it can never shadow API routes.
