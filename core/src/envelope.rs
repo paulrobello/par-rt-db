@@ -312,7 +312,15 @@ pub enum ServerMessage<E, C> {
         /// The created job's id.
         id: String,
     },
-    /// Scheduling failed.
+    /// Scheduling failed — and, per the single-error-frame design, a failed
+    /// `listSchedules` too (no `listSchedulesErr` frame exists; the list's
+    /// correlation id rides this frame).
+    ///
+    /// ARC-312: dedicated `ListSchedulesErr` and `ListWorkflowsErr` frames are
+    /// deferred to the next `PROTOCOL_VERSION` bump. A new frame changes the
+    /// wire vocabulary, so every client wire module and a wire-corpus case
+    /// must move with it, and it is not done on its own. The current frame
+    /// stays for a deprecation window when the new ones land.
     ScheduleErr {
         /// Correlation id from the request.
         schedule_id: String,
@@ -343,17 +351,18 @@ pub enum ServerMessage<E, C> {
         /// The run's initial info row.
         info: WorkflowInfo,
     },
-    /// Run rejected (spec validation, authz).
+    /// Run rejected (spec validation, authz) — and, per the single-error-frame
+    /// design, a failed `listWorkflows` too (no `listWorkflowsErr` frame
+    /// exists; the list's correlation id rides this frame). See the ARC-312
+    /// note on `ScheduleErr`.
     StartWorkflowErr {
         /// Correlation id from the request.
         workflow_id: String,
         /// Why.
         error: E,
     },
-    /// Reply to cancelWorkflow — and, per the server's single-error-frame
-    /// design, to a failed `listWorkflows` too (no `listWorkflowsErr` frame
-    /// exists; the list's correlation id rides `StartWorkflowErr`). `error`
-    /// is omitted on the wire when `ok`.
+    /// Reply to `cancelWorkflow` and `signalWorkflow`. `error` is omitted on
+    /// the wire when `ok`.
     WorkflowAck {
         /// Correlation id from the request.
         workflow_id: String,
