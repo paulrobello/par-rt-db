@@ -25,28 +25,32 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
         last: "[]".into(),
         read_set: ReadSet::Table,
         principal_ctx: principal.row_ctx(),
-        live_host_principal: Some(principal.clone()),
+        live_principal: Some(principal.clone()),
     };
     let mut entries = HashMap::from([((1, "a".into()), entry()), ((1, "b".into()), entry())]);
     let mut checks = 0;
-    let states = host_liveness(&entries, "test", |_| {
+    let states = principal_liveness(&entries, |_, _| {
         checks += 1;
         std::future::ready(Err(RtDbError::internal("temporary")))
     })
     .await;
     assert_eq!(checks, 1);
-    apply_host_liveness(&mut entries, &states);
+    apply_principal_liveness(&mut entries, &states);
     assert_eq!(
         entries.len(),
         2,
         "transient failure must retain subscriptions"
     );
-    assert!(entries.values().all(|entry| !host_may_push(entry, &states)));
-    let states = host_liveness(&entries, "test", |_| {
+    assert!(
+        entries
+            .values()
+            .all(|entry| !principal_may_push(entry, &states))
+    );
+    let states = principal_liveness(&entries, |_, _| {
         std::future::ready(Err(RtDbError::unauthorized("revoked")))
     })
     .await;
-    apply_host_liveness(&mut entries, &states);
+    apply_principal_liveness(&mut entries, &states);
     assert!(entries.is_empty());
     drop(manager);
 }
@@ -74,7 +78,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
             session_hash: Some(hash.clone()),
             ..Default::default()
         },
-        live_host_principal: None,
+        live_principal: None,
     };
     let mut entries = HashMap::from([((1, "a".into()), entry()), ((1, "b".into()), entry())]);
 
@@ -113,7 +117,7 @@ fn session_may_push_bypass_unaffected() {
         last: "[]".into(),
         read_set: ReadSet::Table,
         principal_ctx: PrincipalCtx::bypass(),
-        live_host_principal: None,
+        live_principal: None,
     };
     let states: HashMap<String, HostLive> = HashMap::new();
     assert!(session_may_push(&entry, &states));

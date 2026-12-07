@@ -48,8 +48,8 @@ use crate::txn::WriteSet;
 
 use decide::{Decision, decide};
 use liveness::{
-    apply_host_liveness, apply_session_liveness, host_liveness, host_may_push, session_liveness,
-    session_may_push,
+    apply_principal_liveness, apply_session_liveness, principal_liveness, principal_may_push,
+    session_liveness, session_may_push,
 };
 
 pub type ConnId = u64;
@@ -79,7 +79,12 @@ struct SubEntry {
     /// `Some` = re-run this subscription's query filtered to that user's rows,
     /// and (Task 6+) resolve `$email` markers against this identity.
     principal_ctx: PrincipalCtx,
-    live_host_principal: Option<crate::auth::Principal>,
+    /// The connection's live identity, bound at subscribe time (SEC-301).
+    /// Fan-out re-authorizes it once per unique credential per batch, because
+    /// a push carries data without any new client frame and so never reaches
+    /// the per-op `authorize_op` check. Never serialized: `PrincipalCtx` is
+    /// forwarded between replicas, this is not.
+    live_principal: Option<crate::auth::Principal>,
 }
 
 /// One database's subscriptions, keyed by `(connection, queryId)`.
@@ -109,7 +114,7 @@ type DbSubs = HashMap<(ConnId, String), SubEntry>;
 /// them costs nothing measurable.
 pub struct SubscriptionManager {
     subs: Mutex<HashMap<String, Arc<Mutex<DbSubs>>>>,
-    host_principals: Mutex<HashMap<ConnId, crate::auth::Principal>>,
+    conn_principals: Mutex<HashMap<ConnId, crate::auth::Principal>>,
     /// Where `fan_out` records skip/re-run effectiveness and verification
     /// outcomes. `None` = don't record (the bare `new()` used by tests that
     /// assert nothing about instrumentation).
@@ -171,7 +176,7 @@ impl SubscriptionManager {
     ) -> Arc<Self> {
         Arc::new(Self {
             subs: Mutex::new(HashMap::new()),
-            host_principals: Mutex::new(HashMap::new()),
+            conn_principals: Mutex::new(HashMap::new()),
             metrics,
             verify_skip_every,
             skip_seq: AtomicU64::new(0),
@@ -260,7 +265,7 @@ impl SubscriptionManager {
             return Ok(());
         }
         let principal = self
-            .host_principals
+            .conn_principals
             .lock()
             .await
             .get(&conn)
@@ -269,21 +274,15 @@ impl SubscriptionManager {
         crate::auth::authorize(pool, &principal, db).await
     }
 
-    pub(crate) async fn bind_host_principal(
-        &self,
-        conn: ConnId,
-        principal: &crate::auth::Principal,
-    ) {
-        if principal.row_ctx().host_capability.is_some() {
-            self.host_principals
-                .lock()
-                .await
-                .insert(conn, principal.clone());
-        }
+    pub(crate) async fn bind_principal(&self, conn: ConnId, principal: &crate::auth::Principal) {
+        self.conn_principals
+            .lock()
+            .await
+            .insert(conn, principal.clone());
     }
 
     pub async fn remove_conn(&self, db: &str, conn: ConnId) {
-        self.host_principals.lock().await.remove(&conn);
+        self.conn_principals.lock().await.remove(&conn);
         let Some(shard) = self.shard_get(db).await else {
             return;
         };
@@ -413,8 +412,12 @@ impl SubscriptionManager {
         initial: &QueryResult,
     ) -> Result<(), RtDbError> {
         authorize_table(&principal_ctx, &query.table)?;
-        let live_host_principal = self.host_principals.lock().await.get(&conn).cloned();
-        if principal_ctx.host_capability.is_some() && live_host_principal.is_none() {
+        // The WS subscribe arm binds the connection's principal before the
+        // committer registers; a host-capability subscription without one is
+        // refused. Other credential-less registrations (internal callers) keep
+        // their stored context and are not push-gated.
+        let live_principal = self.conn_principals.lock().await.get(&conn).cloned();
+        if principal_ctx.host_capability.is_some() && live_principal.is_none() {
             return Err(RtDbError::forbidden(
                 "host subscription requires live identity",
             ));
@@ -433,7 +436,7 @@ impl SubscriptionManager {
                 last,
                 read_set,
                 principal_ctx,
-                live_host_principal,
+                live_principal,
             },
         );
         Ok(())
@@ -621,11 +624,11 @@ impl SubscriptionManager {
 
         // One bounded-concurrency live lookup per credential, after queries and
         // before publication. No awaited lookups remain in the apply pass.
-        let host_states = host_liveness(&db_subs, db, |principal| async move {
-            crate::auth::authorize(pool, &principal, db).await
+        let principal_states = principal_liveness(&db_subs, |principal, admin| async move {
+            crate::auth::push_still_authorized(pool, &principal, db, admin).await
         })
         .await;
-        apply_host_liveness(&mut db_subs, &host_states);
+        apply_principal_liveness(&mut db_subs, &principal_states);
 
         // Session liveness (same bounded shape): a user session revoked by any
         // path — or expired — has its subscriptions dropped before publication,
@@ -713,7 +716,9 @@ impl SubscriptionManager {
                 }
             };
 
-            if !host_may_push(entry, &host_states) || !session_may_push(entry, &session_states) {
+            if !principal_may_push(entry, &principal_states)
+                || !session_may_push(entry, &session_states)
+            {
                 continue;
             }
             entry.last = canon;

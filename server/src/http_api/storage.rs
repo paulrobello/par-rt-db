@@ -182,10 +182,13 @@ pub(crate) async fn signed_url_handler(
     // Db-scoped principals keep the existing path (authorize + per-principal
     // rate limit); admin skips both (admin routes are un-throttled today).
     // The cross-db 404 below binds both callers equally.
-    if crate::admin::require_admin(&state, &headers).await.is_err() {
+    let principal = if crate::admin::require_admin(&state, &headers).await.is_err() {
         let principal = authed(&state, &headers, &db).await?;
         check_http_rate_limits(&state, &principal, &db).await?;
-    }
+        Some(principal)
+    } else {
+        None
+    };
     // SEC-113: resolve the owning db and reject cross-db. A caller authorized
     // for db A must not be able to mint a URL for an id that lives in db B,
     // even if they somehow know the id — the mint is the capability.
@@ -194,6 +197,15 @@ pub(crate) async fn signed_url_handler(
         .ok_or_else(|| RtDbError::not_found("unknown file"))?;
     if owner_db != db {
         return Err(RtDbError::not_found("unknown file"));
+    }
+    // SEC-303: a signed URL is a bearer capability to the bytes, so minting one
+    // needs at least the access `serve_authed_handler` demands (SEC-118). The
+    // admin key (no principal) keeps its instance-wide mint.
+    if let Some(principal) = &principal {
+        let meta = storage::get_meta(&state.pool, &db, &id)
+            .await?
+            .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+        enforce_blob_owner(principal, &meta.owner_id)?;
     }
     let ttl = q
         .get("ttlSeconds")
@@ -312,7 +324,10 @@ pub(crate) async fn serve_public_handler(
 /// rows keep strict per-row protection against other users. Admin reaches
 /// storage via the `/admin/*` routes (which bypass per-row rules through
 /// `PrincipalCtx::bypass()`), not here.
-fn enforce_blob_owner(principal: &Principal, blob_owner: &Option<String>) -> Result<(), RtDbError> {
+pub(crate) fn enforce_blob_owner(
+    principal: &Principal,
+    blob_owner: &Option<String>,
+) -> Result<(), RtDbError> {
     match (blob_owner, principal) {
         (None, _) => Ok(()),
         (Some(_), Principal::Machine { .. }) => Ok(()),

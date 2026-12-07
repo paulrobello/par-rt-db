@@ -909,8 +909,15 @@ are machine-side and out of scope. See FEATURE_MATRIX #35.
 since lazy deletion fires only when that session is used again) and
 `DELETE /admin/sessions/{token_hash}` (by single session) revoke — and because
 `authorize` re-runs on every Subscribe/Mutate, revocation takes effect on the
-**next op** over an already-open connection (no force-disconnect needed, no
-stale-auth window). The admin dashboard mirrors this at `/sessions`;
+**next op** over an already-open connection (no force-disconnect needed). A
+push carries data without any client frame, so open subscriptions are
+re-authorized on the fan-out path instead (SEC-301): every `fan_out` batch runs
+one `push_still_authorized` check per unique credential (not per subscription),
+and a revoked, expired, de-admined, de-allowlisted or anonymous-disabled
+subscriber is dropped before publication. Revocation therefore takes effect on
+open subscriptions at the next fan-out batch for that database, with no per-op
+wait. A transient Postgres failure suppresses that pass's pushes but keeps the
+subscription. The admin dashboard mirrors this at `/sessions`;
 `list_sessions`/`revoke_session`/`revoke_user_sessions`/`revoke_expired_sessions`
 mirror into all client SDKs and the `rtdb sessions list|revoke` CLI.
 

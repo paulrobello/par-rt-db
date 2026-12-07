@@ -454,3 +454,213 @@ async fn share_signed_url_serves_under_require_signed_mode() -> anyhow::Result<(
     assert_eq!(served.bytes().await?.as_ref(), &bytes[..]);
     Ok(())
 }
+
+// --- SEC-302: minting needs at least the access the grant confers ---
+
+/// A bare database with an owner-gated `notes` table and an ownerless `public`
+/// table, so per-row, table-scope and blob-owner denials are all exercisable.
+async fn owner_scoped_db(state: &Arc<AppState>, addr: SocketAddr) -> crate::common::TestDb {
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = crate::common::wrap_test_db(name);
+    let resp = admin_post(
+        addr,
+        "/admin/push-schema",
+        json!({"db": db.as_str(), "schema": {"tables": {
+            "notes": {
+                "fields": {"title": {"type": "string"}, "userId": {"type": "string"}},
+                "indexes": [{"name": "by_user", "fields": ["userId"]}],
+                "ownerField": "userId"
+            },
+            "public": {"fields": {"title": {"type": "string"}}, "indexes": []}
+        }}}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "push schema: {:?}", resp.text().await);
+    db
+}
+
+/// Mints an allowlisted user session for `db`, returning `(bearer, user_id)`.
+async fn allowlisted_user(addr: SocketAddr, state: &Arc<AppState>, db: &str) -> (String, String) {
+    let suffix = uuid::Uuid::now_v7().simple();
+    let user_id = format!("u-s302-{suffix}");
+    let email = format!("s302-{suffix}@example.com");
+    let bearer = crate::common::mint_user_session(&state.pool, &user_id, &email).await;
+    let resp = admin_post(
+        addr,
+        "/admin/allowlist",
+        json!({"db": db, "action": "add", "email": email}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    (bearer, user_id)
+}
+
+async fn insert_row(addr: SocketAddr, db: &str, bearer: &str, table: &str) -> String {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .json(&json!({"db": db, "txn": {"steps": [
+            {"op": "insert", "table": table, "doc": {"title": "t"}}
+        ]}}))
+        .send()
+        .await
+        .expect("insert");
+    assert_eq!(resp.status(), 200, "insert must succeed");
+    let body: serde_json::Value = resp.json().await.expect("body");
+    body["results"][0]["id"].as_str().expect("id").to_string()
+}
+
+async fn post_grant(
+    addr: SocketAddr,
+    db: &str,
+    bearer: &str,
+    body: serde_json::Value,
+) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/api/db/{db}/share-grants"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .json(&body)
+        .send()
+        .await
+        .expect("post grant")
+}
+
+async fn grant_count(state: &Arc<AppState>, db: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM rtdb.share_grants WHERE db = $1")
+        .bind(db)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn sec302_user_cannot_mint_grant_on_another_users_row() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = owner_scoped_db(&state, addr).await;
+    let (bearer_a, _) = allowlisted_user(addr, &state, db.as_str()).await;
+    let (bearer_b, _) = allowlisted_user(addr, &state, db.as_str()).await;
+    let row_a = insert_row(addr, db.as_str(), &bearer_a, "notes").await;
+    let row_b = insert_row(addr, db.as_str(), &bearer_b, "notes").await;
+
+    // B names A's row: a hidden row looks exactly like a missing one.
+    let resp = post_grant(
+        addr,
+        db.as_str(),
+        &bearer_b,
+        json!({"table": "notes", "id": row_a}),
+    )
+    .await;
+    assert_eq!(resp.status(), 404);
+    let hidden = resp.text().await?;
+    let missing = post_grant(
+        addr,
+        db.as_str(),
+        &bearer_b,
+        json!({"table": "notes", "id": "does-not-exist"}),
+    )
+    .await;
+    assert_eq!(missing.status(), 404);
+    assert_eq!(hidden, missing.text().await?, "hidden row == missing row");
+    assert_eq!(grant_count(&state, db.as_str()).await, 0, "no grant row");
+
+    // The owner still mints for their own row.
+    let resp = post_grant(
+        addr,
+        db.as_str(),
+        &bearer_b,
+        json!({"table": "notes", "id": row_b}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(grant_count(&state, db.as_str()).await, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec302_table_scoped_token_cannot_mint_for_another_table() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = owner_scoped_db(&state, addr).await;
+    let (bearer_a, _) = allowlisted_user(addr, &state, db.as_str()).await;
+    let note = insert_row(addr, db.as_str(), &bearer_a, "notes").await;
+
+    let resp = admin_post(
+        addr,
+        "/admin/mint-token",
+        json!({"db": db.as_str(), "name": "scoped", "tables": ["public"]}),
+    )
+    .await;
+    let body: serde_json::Value = resp.json().await?;
+    let scoped = body["token"].as_str().expect("token").to_string();
+    let public_row = insert_row(addr, db.as_str(), &scoped, "public").await;
+
+    let resp = post_grant(
+        addr,
+        db.as_str(),
+        &scoped,
+        json!({"table": "notes", "id": note}),
+    )
+    .await;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(grant_count(&state, db.as_str()).await, 0, "no grant row");
+
+    // In-scope table still mints.
+    let resp = post_grant(
+        addr,
+        db.as_str(),
+        &scoped,
+        json!({"table": "public", "id": public_row}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec302_user_cannot_mint_grant_naming_another_users_blob() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = owner_scoped_db(&state, addr).await;
+    let (bearer_a, user_a) = allowlisted_user(addr, &state, db.as_str()).await;
+    let (bearer_b, _) = allowlisted_user(addr, &state, db.as_str()).await;
+    let row_a = insert_row(addr, db.as_str(), &bearer_a, "notes").await;
+    let row_b = insert_row(addr, db.as_str(), &bearer_b, "notes").await;
+
+    let bytes = b"owned by user a".to_vec();
+    let blob_a = storage::put(
+        &state.pool,
+        db.as_str(),
+        &storage::sha256_hex_bytes(&bytes),
+        bytes.len() as i64,
+        Some("text/plain"),
+        Some(&user_a),
+        &bytes,
+    )
+    .await?;
+
+    // B has a readable row of their own but names A's blob.
+    let resp = post_grant(
+        addr,
+        db.as_str(),
+        &bearer_b,
+        json!({"table": "notes", "id": row_b, "blobId": blob_a}),
+    )
+    .await;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(grant_count(&state, db.as_str()).await, 0, "no grant row");
+
+    // The blob owner mints for their own row and blob.
+    let resp = post_grant(
+        addr,
+        db.as_str(),
+        &bearer_a,
+        json!({"table": "notes", "id": row_a, "blobId": blob_a}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}

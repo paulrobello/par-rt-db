@@ -19,7 +19,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgPool};
 
-use crate::db::{new_id, now_ms, quiesce_key, validate_db_name};
+use crate::db::{new_random_id, now_ms, quiesce_key, validate_db_name};
 use crate::ddl::{ensure_module_table, pg_schema};
 use crate::error::RtDbError;
 
@@ -211,7 +211,7 @@ pub async fn put_with_epoch(
         return Err(RtDbError::read_only());
     }
     let schema = pg_schema(db);
-    let id = new_id();
+    let id = new_random_id();
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(quiesce_key(db))
@@ -339,7 +339,7 @@ where
         return Err(RtDbError::read_only());
     }
     let schema = pg_schema(db);
-    let provisional_id = new_id();
+    let provisional_id = new_random_id();
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(quiesce_key(db))

@@ -848,6 +848,31 @@ alter observable behavior on upgrade.
 
 ### Security
 
+- **Live subscriptions are re-authorized on the push path (SEC-301).**
+  `fan_out` used to re-check only host-capability tokens and session
+  revocation, so an admin removed from `rtdb_auth.admins`, a revoked or
+  expired admin session, a revoked machine token, a de-allowlisted user and
+  an anonymous user whose database lost anonymous access all kept receiving
+  `queryUpdate` pushes until they disconnected. Every batch now runs one
+  `auth::push_still_authorized` check per unique credential and drops dead
+  subscribers before publication; a transient database error retains them.
+- **Share-grant and signed-URL mints enforce the caller's own access
+  (SEC-302, SEC-303).** `POST /api/db/{db}/share-grants` now checks the
+  token's table allowlist, reads the target row under the caller's own
+  per-row context (a hidden row answers like a missing one, 404) and enforces
+  the blob owner; `GET /api/storage/{db}/{id}/signed-url` enforces the blob
+  owner like the authed serve route. The admin key keeps its instance-wide
+  mint, and the public `/share/{token}` serve path keeps its grant-is-the-
+  authority bypass.
+- **Forwarded-reply decode errors are generic on the wire (SEC-304).** The
+  serde detail is logged, not returned.
+- **Blob ids are random v4 UUIDs (SEC-305).** The id is the sole credential on
+  `GET /storage/{id}` when signed URLs are off, and a UUIDv7 carries a
+  predictable millisecond prefix. Existing v7 ids stay valid.
+- **`rtdb backup download` writes the file owner-only (SEC-307).** Mode 0600 on
+  Unix instead of the umask default.
+- **ts-client dev dependency `ws` 8.21.1 → 8.23.0 (SEC-306)**, clearing
+  GHSA-37g9-w4hg-h9qr (via happy-dom, dev-only).
 - **`cookie` 0.18.3 and `url` 2.5.9 (`3bf06d7`).** Clears RUSTSEC-2026-0594
   (`cookie`) and RUSTSEC-2026-0592 (`url`). `cargo audit --deny warnings` and
   `make audit-deps` exit 0.
