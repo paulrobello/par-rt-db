@@ -18,6 +18,21 @@ the engine directories only, never the packages as a whole.
 | `rust-client/src/in_memory/` | 89.5% lines | **87.0** | `coverage-rust` (local-only; floor check reads the lcov llvm-cov already writes) |
 | dashboard `src/**` | (whole-package vitest) | none | report-only (unchanged) |
 
+## Where floors are enforced
+
+- **Locally** in the `make coverage-*` targets, which is the only place the
+  Rust, Kotlin and Swift floors run.
+- **In CI** only in the `coverage-weekly` job (`.github/workflows/ci.yml`),
+  which runs `make coverage-fast`: the Go, Python and TypeScript floors. The
+  job fires on pushes to `main`, the Monday schedule and manual dispatch. It
+  never runs the Rust, Kotlin or Swift legs, so those three floors are not
+  enforced by any CI job.
+- **Never in `make checkall` or `make checkall-ci`.** A change that touches the
+  Rust, Kotlin or Swift mirror engines can lower coverage below its floor with
+  every gate green, so run `make coverage-rust`, `make coverage-kotlin` or
+  `make coverage-swift` locally before merging such a change. This follows the
+  standing "CI must stay lean" decision (ENH-054, 2026-10-12).
+
 ## Ratchet policy
 
 Floors are ratchet-only: they move up after genuine test improvements and are
