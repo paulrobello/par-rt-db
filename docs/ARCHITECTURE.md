@@ -1526,3 +1526,40 @@ note, inherited from scenario d: rows are tagged with `Date.now() * 1e6`
 seeds, which exceed JS's safe-integer range, so ~2% of seeds round outside
 the delete filter's window — both paths lose the same ~115 rows, so the
 comparison is unaffected.)
+
+### Degradation watchdogs
+
+Two background monitors turn a stall into a signal an operator can alert on.
+Both only **detect**: nothing sheds load, closes connections, or restarts the
+process. Shedding stays a separate decision pending a confirmed capture window
+(see [`FLAP_CAPTURE.md`](FLAP_CAPTURE.md)).
+
+| Watchdog | Module | Rule | `/healthz` `degraded_reason` |
+| --- | --- | --- | --- |
+| Committer queue-wait | `watchdog.rs` | Samples the committer queue gauges every 10s. Six consecutive samples (60s) with queue-wait p99 at or above 5s set the flag. | `committer_queue_sustained_wait` |
+| Pool probe | `pool_watch.rs` | Once a second, a bounded acquire plus `SELECT 1` through the main pool. Three consecutive probes that wait 2s or longer, or fail, set the flag. | `pool_stalled` |
+
+The pool probe is bounded at 5s, so it holds at most one pool slot for at most
+five seconds and cannot exhaust the pool it is measuring. It also WARN-logs every
+probe slower than 1s, which leaves a trace in the container logs for a stall that
+would otherwise log nothing. Only probes of 2s or longer, or failed probes, count
+toward the flag. Each flag clears on the first sample or probe that no longer
+meets its rule.
+
+`/healthz` stays HTTP 200 and `status: "ok"` while a watchdog flag is set. Only an
+unreachable Postgres returns 503. The route doubles as the container
+healthcheck and the liveness probe, and a restart would not cure a stalled
+Postgres or a deep committer backlog, so tying the status code to a flag would
+turn a degraded-but-serving process into a restart loop. Consumers read
+`degraded_reason` (the primary reason, pool stall first because a Postgres I/O
+stall trips the pool flag before the committer backlog builds), the
+`degraded_reasons` array (every tripped reason), `pool_probe_wait_us`,
+`committer_queue_wait_p99_us` and `committer_queue_depth`. These fields are
+additive: new reasons arrive as new values, never by reshaping the body.
+
+Metrics on the `/metrics` scrape: `rtdb_committer_degraded`,
+`rtdb_committer_degraded_transitions_total`, `rtdb_pool_probe_wait_us`,
+`rtdb_pool_probe_slow_total`, `rtdb_pool_probe_failures_total`,
+`rtdb_pool_stalled` and `rtdb_pool_stalled_transitions_total`. Alert guidance and
+the Postgres checkpoint tuning that accompanies the pool watchdog are in the
+[Monitoring section of the deploy runbook](../deploy/README.md#monitoring).

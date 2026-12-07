@@ -106,7 +106,7 @@ Paths below are relative to `server/src/` (this directory's `src/`).
 | Correctness core (serialized writes + subscription fan-out) | `src/committer/` (`mod.rs` — lease + dispatch; `lease.rs`, `forwarding.rs`, `supervisor.rs`, `taps.rs`; `arms/` — one file per committer request arm: `mutate.rs`, `subscribe.rs`, `scheduled.rs`, `workflow.rs`, `reaper.rs`, `migrate.rs`, `schema.rs`, `merge.rs`), `src/subs/` (`mod.rs`, `decide.rs`, `liveness.rs`, `read_set.rs`) |
 | Cross-replica write forwarding (ENH-022 Stage 4c) | `src/forward.rs` (spools a non-owner write into the `rtdb_auth.forward_queue` table when the local replica doesn't hold the write lease; `src/db/` owns the table DDL) |
 | Scheduled / cron transactions | `src/scheduler.rs` (+ the `RunScheduled` arm in `src/committer/arms/scheduled.rs`) |
-| Durable declarative workflows (FM-29) | `src/workflows.rs` (+ the `RunWorkflowAdvance` arm in `src/committer/arms/workflow.rs`; scheduler polls both tables) |
+| Durable declarative workflows (FM-29) | `src/workflows.rs` (+ the `RunWorkflowAdvance` arm in `src/committer/arms/workflow_advance.rs`; scheduler polls both tables) |
 | TTL reaper | `src/reaper.rs` (+ the `RunReaper` arm in `src/committer/arms/reaper.rs`) |
 | Schema migration (destructive transforms) | `src/migrate/` (+ the `RunMigrate` arm in `src/committer/arms/migrate.rs`) |
 | Schema change history + restore | `src/schema_history.rs`, `src/schema_diff.rs` (+ the `RunRestoreSchema` arm in `src/committer/arms/schema.rs`) |
@@ -124,8 +124,15 @@ Paths below are relative to `server/src/` (this directory's `src/`).
 | Op feed (in-memory ring + `/admin/stream`) | `src/op_feed.rs` |
 | Snapshot export/import | `src/snapshot.rs` |
 | Metrics | `src/metrics/` |
+| Composition root | `src/state.rs` (ordered builders that assemble `AppState` from the pool, `Config` and `HotConfig`) |
+| Background bulk delete (ARC-005) | `src/bulk/` (op registry and chunk vocabulary; the `RunBulkDeleteChunk` arm in `src/committer/arms/bulk.rs`; routes in `src/http_api/bulk.rs`) |
+| Durable change-feed WebSocket push | `src/ws_feed.rs` (`feedSubscribe` reads the durable `changes` log, using the op-feed only as a wake-up) |
+| Schema-DDL admission gate | `src/schema_gate.rs` (bounds concurrent schema-DDL passes and serializes them against `pg_dump` backups) |
+| OpenAPI description | `src/openapi.rs` (hand-maintained OpenAPI 3.1 document served at `GET /openapi.json`) |
 | Hot config + dynamic CORS | `src/config/` (hot row in `src/config/hot.rs`; `Arc<ArcSwap<HotConfig>>` on `AppState`) |
 | Health | `src/health.rs` |
+| Committer write-path watchdog | `src/watchdog.rs` (samples queue-wait p99 every 10s; six high samples flip `degraded_reason: committer_queue_sustained_wait` on `/healthz`; detection only) |
+| Pool-stall watchdog | `src/pool_watch.rs` (1s bounded acquire + `SELECT 1` probe; three stall-grade probes flip `degraded_reason: pool_stalled`; detection only) |
 | Schema model + validation | `src/schema/` |
 | Computed-field expression grammar + evaluation (ENH-028) | `src/value_expr.rs` (shared by push validation, the write-path stamp in `src/txn/`, push/restore backfill, and migrate re-stamps in `src/migrate/`) |
 | Schema → Postgres DDL | `src/ddl.rs` |
