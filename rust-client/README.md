@@ -428,9 +428,10 @@ time-limited URL (returns `{url, expiresAt}`). Storage is HTTP-only.
 
 ## Errors
 
-Every failure is `RtDbError { code, message }` with `ErrorCode` matching the
+Every failure is `RtDbError { code, message, retry_after }` with `ErrorCode` matching the
 server's `SCREAMING_SNAKE_CASE` codes (`UNAUTHORIZED`, `PRECONDITION_FAILED`,
-…). `retry_on_precondition` is a bounded helper for read-modify-write loops
+…). `retry_after: Option<u32>` is set on `RATE_LIMITED` only: the seconds to wait
+before retrying. `retry_on_precondition` is a bounded helper for read-modify-write loops
 (`expect_version`/`expect_absent` + retry).
 
 ## Wire contract

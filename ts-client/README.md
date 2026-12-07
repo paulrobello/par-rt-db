@@ -25,6 +25,7 @@ inferred types.
 - [Change feed](#change-feed)
 - [Schema migration](#schema-migration)
 - [File storage](#file-storage)
+- [Errors](#errors)
 - [In-memory test client](#in-memory-test-client)
 - [API reference](#api-reference)
 - [Development](#development)
@@ -702,6 +703,38 @@ db); `getUrl` returns `${url}/storage/${id}` for the browser to fetch with no
 token; `getSignedUrl` calls `GET /api/storage/{db}/{id}/signed-url?ttlSeconds=`
 to mint an HMAC-signed, time-limited public URL. Storage is HTTP-only (no
 reactive updates).
+
+## Errors
+
+Every failure, over WebSocket, HTTP or the in-memory client, is thrown as an
+`RtDbError` with a stable `code` (the `RtDbErrorCode` union, generated from
+`wire-corpus/error-codes.json`) and a human-readable `message`. `retryAfter`
+(seconds to wait) is set on `RATE_LIMITED` only, and `status` carries the HTTP
+status when the error came from an HTTP response.
+
+```ts
+import { RtDbError } from "@par-rt-db/client";
+
+try {
+  await db.mutate(mutation().delete("items", "i1").build());
+} catch (err) {
+  if (err instanceof RtDbError && err.code === "RATE_LIMITED") {
+    await new Promise((r) => setTimeout(r, (err.retryAfter ?? 1) * 1000));
+  } else if (err instanceof RtDbError && err.code === "PRECONDITION_FAILED") {
+    // an expectVersion / expectAbsent / expectFields / expectBefore guard failed
+  } else {
+    throw err;
+  }
+}
+```
+
+Codes: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `SCHEMA_VIOLATION`,
+`PRECONDITION_FAILED`, `BAD_REQUEST`, `INTERNAL`, `RATE_LIMITED`, `CONFLICT`,
+`QUOTA_EXCEEDED`, `UNSUPPORTED_PROTOCOL`, `CURSOR_EXPIRED`, `READ_ONLY` and
+`OVERLOADED`. `retryOnPrecondition` is a bounded helper for read-modify-write
+loops and the SDK's only automatic retry. A request that exceeds
+`requestTimeoutMs` throws `RtDbDeadlineError`, a separate client-local class
+that does not extend `RtDbError`.
 
 ## In-memory test client
 

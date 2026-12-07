@@ -21,7 +21,7 @@
  * - `RATE_LIMITED` (429) — per-token or per-db rate limit hit; carries
  *   `retryAfter` (seconds).
  * - `QUOTA_EXCEEDED` (507) — ENH-011 per-database resource quota hit
- *   (tables / storage bytes / subs); carries `retryAfter` when applicable.
+ *   (tables / storage bytes / subs); carries no `retryAfter`.
  * - `UNSUPPORTED_PROTOCOL` (400) — ARC-013: the client requested a
  *   `protocolVersion` (WS `auth` frame or the `X-Rtdb-Protocol` HTTP header)
  *   newer than the server's.
