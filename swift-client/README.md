@@ -506,7 +506,7 @@ flag.
 ## Error handling
 
 Every failure is the standard `RtDbError` envelope — `{code, message}` (plus
-`retryAfter` seconds on `.rateLimited`), with all ten `ErrorCode` cases. The
+`retryAfter` seconds on `.rateLimited`), with every `ErrorCode` in `wire-corpus/error-codes.json`. The
 HTTP client decodes the envelope on any non-2xx and never leaks raw response
 bodies into thrown errors; the WS client surfaces `authErr`/`subscribeErr`/
 op-error frames the same way.
