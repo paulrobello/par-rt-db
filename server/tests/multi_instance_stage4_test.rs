@@ -225,16 +225,27 @@ async fn forward_timeout_conflicts_then_takes_over_when_lease_frees() -> anyhow:
     // A took the lease via `Cluster::two`; kill it the way process death looks
     // to Postgres — the whole state drops, so the advisory lock releases.
     cluster.kill(ReplicaId::A).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let hex = rtdb_server::db::sha256_hex(&db);
     let key = u64::from_str_radix(&hex[..16], 16).unwrap() as i64;
     let mut ghost = pool.acquire().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(key)
-        .fetch_one(&mut *ghost)
-        .await?;
-    assert!(locked, "ghost session must take the advisory lock");
+    // The ghost takes the lock only once A's lease session is gone, so poll
+    // for it instead of guessing how long Postgres takes to release it.
+    let lock_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *ghost)
+            .await?;
+        if locked {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_deadline,
+            "A's lease advisory lock was not released within 10s of kill"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
     // Forward finds no owner (nobody owns the db), times out after
     // forward_timeout_ms, the takeover hits the ghost's lock, and the write
@@ -644,11 +655,21 @@ async fn forward_concurrency_cap_rate_limits_excess_requests() -> anyhow::Result
     let pool = b.pool.clone();
     let db = cluster.db.as_str().to_string();
 
-    // Let both replicas' forward listeners finish LISTENing before the burst
-    // so the saturation this test targets isn't masked by the unrelated
+    // Both replicas' forward listeners must be LISTENing before the burst so
+    // the saturation this test targets isn't masked by the unrelated
     // listener-connecting startup window `mutate_until_landed` retries past
     // elsewhere in this file.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for id in [ReplicaId::A, ReplicaId::B] {
+        assert!(
+            rtdb_server::notify::wait_listener_ready(
+                &cluster.replica(id).instance_id,
+                rtdb_server::forward::WRITE_FORWARD_CHANNEL,
+                std::time::Duration::from_secs(10),
+            )
+            .await,
+            "replica {id:?} forward listener did not come up"
+        );
+    }
 
     // Fire more forwarded writes at once than A's single permit — B is a
     // non-owner throughout, so every one of these forwards.
@@ -721,7 +742,6 @@ async fn forward_concurrency_cap_rate_limits_excess_requests() -> anyhow::Result
 /// lost updates (monotonic `version`, one row per write).
 #[tokio::test]
 async fn lease_backend_termination_demotes_owner() -> anyhow::Result<()> {
-    use std::time::Duration;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
@@ -842,8 +862,6 @@ async fn lease_backend_termination_demotes_owner() -> anyhow::Result<()> {
         distinct, n,
         "no duplicated or lost updates — single-writer held"
     );
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
     Ok(())
 }
 
