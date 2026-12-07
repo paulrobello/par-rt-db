@@ -49,7 +49,7 @@ pub struct HealthReport {
     /// (the 2026-11-16 episode class) trips the pool flag first and the
     /// committer backlog second. The HTTP status stays bound to `postgres`
     /// so probers and the container healthcheck keep treating this route as
-    /// alive. INWARIANT (additive-only wire surface): existing consumers
+    /// alive. INVARIANT (additive-only wire surface): existing consumers
     /// parse `status`/`postgres`/`degraded_reason`; new watchdog reasons
     /// arrive as new values here plus the `degraded_reasons` list, never by
     /// reshaping the body.
