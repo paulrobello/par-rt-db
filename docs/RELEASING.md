@@ -78,6 +78,11 @@ All eight versioned manifests must agree before releasing:
    no committed lockfile, so the Kotlin manifest needs no regeneration step.
 2. Move the matching entries from `CHANGELOG.md`'s `[Unreleased]` section to a
    `## [X.Y.Z] - YYYY-MM-DD` section and update comparison links.
+   `make changelog-check` (part of `make checkall`) must pass first: every
+   user-visible commit since the previous tag carries a SHA citation or a
+   `Changelog:` trailer. The new `vX.Y.Z` tag becomes the check's base once it
+   exists, so the next cycle starts from zero; until then
+   `scripts/changelog-baseline.sha` is the base.
 3. Run `make checkall` (which includes `make publish-check`) and fix every
    failure. The publish check dry-runs crates, validates the npm tarball, and
    checks the Python distributions.

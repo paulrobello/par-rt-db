@@ -29,12 +29,27 @@ SWIFT_SKIP := @echo "Skipping swift-client (non-Darwin host)"
 SWIFT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),$(1),$(SWIFT_SKIP))
 SWIFT_CLIENT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),cd swift-client && $(1),$(SWIFT_SKIP))
 
+# Pinned Swift tool versions (the scanner-version convention: cargo-audit 0.22.2,
+# pip-audit 2.10.1, govulncheck v1.8.0 are pinned the same way). A newer
+# swiftformat reformats code the pinned one accepts (0.64.x rewrote six files
+# in e3dad42), so local and CI must run the SAME release. CI installs these
+# exact releases from the upstream release zips (.github/workflows/ci.yml,
+# `swift` job, which carries the SHA-256 of each zip); `swift-tool-versions-check`
+# fails fmt-check and lint when the installed tool differs. Bump deliberately:
+# update both values here, the versions and checksums in ci.yml, then re-run
+# `make fmt` in swift-client/ and commit any reformatting.
+#   swiftformat 0.64.8  https://github.com/nicklockwood/SwiftFormat/releases/tag/0.64.8
+#   swiftlint   0.65.1  https://github.com/realm/SwiftLint/releases/tag/0.65.1
+SWIFTFORMAT_VERSION = 0.64.8
+SWIFTLINT_VERSION = 0.65.1
+
 .PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-ci checkall-cacheddev-db-up dev-db-down dev-db-clean dev-db-clean-check \
 	pre-commit pre-commit-update ts-dist-preflight ts-client-build ts-client-install dashboard-install \
 	dashboard-test \
 	python-client-install python-client-test python-client-lint python-client-fmt \
 	python-client-typecheck python-client-checkall rust-client-check-features rtdb-cli deploy \
 	env-drift-check dockerfile-stub-check backup-persistence-check publish-check cli-docs cli-docs-check \
+	swift-tool-versions-check changelog-check changelog-check-selftest doc-path-check doc-path-check-selftest \
 	rust-client-doc ts-client-doc python-client-doc swift-client-doc docs-api server-doc \
 	host-reserve host-release host-reservation-check \
 	go-client-install go-client-fmt go-client-fmt-check go-client-lint go-client-test \
@@ -76,6 +91,11 @@ build: ts-client-build go-client-install
 	cd kotlin-client && ./gradlew --console=plain build -x test
 	$(call SWIFT_IF_DARWIN,swift build)
 
+# Fails when the installed swiftformat/swiftlint differ from the pinned
+# versions above (Darwin only, like every other swift line).
+swift-tool-versions-check:
+	$(call SWIFT_IF_DARWIN,./scripts/swift-tool-versions-check.sh $(SWIFTFORMAT_VERSION) $(SWIFTLINT_VERSION))
+
 fmt:
 	cargo fmt --all
 	cd ts-client && bun run fmt
@@ -84,7 +104,7 @@ fmt:
 	cd go-client && gofmt -w .
 	$(call SWIFT_CLIENT_IF_DARWIN,swiftformat .)
 
-fmt-check:
+fmt-check: swift-tool-versions-check
 	cargo fmt --all -- --check
 	cd ts-client && bun run fmt-check
 	cd dashboard && bun run fmt-check
@@ -96,7 +116,7 @@ fmt-check:
 # `cd X && cargo clippy` invocations. --all-features was already applied to
 # every crate individually (core/server/rust-client/cli), so this is a
 # behavior-preserving consolidation, not a new feature combination.
-lint:
+lint: swift-tool-versions-check
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cd ts-client && bun run lint
 	cd dashboard && bun run lint
@@ -578,17 +598,17 @@ swift-client-build:
 swift-client-test:
 	$(call SWIFT_IF_DARWIN,swift test)
 
-swift-client-lint:
+swift-client-lint: swift-tool-versions-check
 	$(call SWIFT_CLIENT_IF_DARWIN,swiftlint --strict)
 
-swift-client-fmt:
+swift-client-fmt: swift-tool-versions-check
 	$(call SWIFT_CLIENT_IF_DARWIN,swiftformat .)
 
 # Check-only twin of swift-client-fmt: the gate fails on unformatted Swift
 # instead of silently applying the format. Must run before the applying fmt in
 # swift-client-checkall — a check after the apply could never fail — matching
 # the root checkall, which carries fmt-check with no apply step at all.
-swift-client-fmt-check:
+swift-client-fmt-check: swift-tool-versions-check
 	$(call SWIFT_CLIENT_IF_DARWIN,swiftformat --lint .)
 
 swift-client-typecheck:
@@ -666,6 +686,31 @@ cli-docs-check:
 env-drift-check:
 	./scripts/env-drift-check.sh
 
+# ENH-056: fail when a user-visible commit (feat/fix/perf/security/deps) since
+# the last release is neither cited by short SHA in CHANGELOG.md [Unreleased]
+# nor marked `Changelog: skip` (or `Changelog: <section>` in a commit that edits
+# CHANGELOG.md). Baseline: scripts/changelog-baseline.sha until a release tag
+# contains it. LOCAL-ONLY like hostname-leak-check: it reads git history, and
+# CI's drift job runs a fixed target list on a shallow checkout, so it is not
+# wired into ci.yml.
+changelog-check:
+	./scripts/changelog-coverage-check.sh
+
+changelog-check-selftest:
+	./scripts/changelog-coverage-check.test.sh
+
+# ENH-057: fail when a living markdown doc cites a backticked source path (or
+# `path:LINE` past end of file) that does not exist. Excludes frozen history
+# (AUDIT*.md, docs/fable, docs/opus, docs/superpowers, released CHANGELOG
+# sections); deliberate examples use `<!-- doc-path: example -->` or
+# scripts/doc-path-allow.txt. Pure git + python3 stdlib, so it is CI-safe, but
+# it stays out of ci.yml's drift job until that job's target list is revisited.
+doc-path-check:
+	python3 scripts/doc-path-check.py
+
+doc-path-check-selftest:
+	./scripts/doc-path-check.test.sh
+
 # ARC-011: a `[[test]]` declared in a non-server workspace member must have a
 # stub in the Dockerfile's dependency layer, or `make deploy` fails at cargo's
 # manifest parse — a break `checkall` could not otherwise see.
@@ -709,7 +754,7 @@ hostname-leak-check:
 ts-dist-preflight:
 	./scripts/ts-dist-preflight.sh
 
-checkall: ts-dist-preflight env-drift-check dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
+checkall: ts-dist-preflight env-drift-check changelog-check changelog-check-selftest dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check doc-path-check doc-path-check-selftest gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
 	gen-spec-aggregate-terminals-check gen-spec-pagination-check gen-spec-validation-check gen-spec-cursor-encoding-check gen-spec-patch-semantics-check gen-spec-search-modes-check gen-spec-counter-ops-check gen-spec-filter-operators-check docs-api fmt-check lint typecheck test rust-client-check-features publish-check dev-db-clean-check
 	@mkdir -p target && echo "$(GATE_KEY)" > $(GATE_STAMP)
 
@@ -719,7 +764,8 @@ checkall: ts-dist-preflight env-drift-check dockerfile-stub-check backup-persist
 # cli-docs-check), lint (fmt-check, lint), typecheck, test, features
 # (rust-client-check-features), docs (docs-api), and swift (the swift-client
 # legs inside fmt-check/lint/typecheck/test) — so the CI-parity gate is
-# `checkall` itself. The weekly jobs (proptest-weekly, coverage-weekly,
+# `checkall` itself (plus local-only extras CI does not run: changelog-check,
+# doc-path-check). The weekly jobs (proptest-weekly, coverage-weekly,
 # deps-audit-weekly) are excluded by design. On a non-Darwin host the Swift
 # legs skip loudly and CI's macOS `swift` job is the only coverage.
 checkall-ci: checkall

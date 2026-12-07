@@ -305,6 +305,23 @@ Keep the subject line to one imperative sentence. Reference the FEATURE_MATRIX
 row or audit finding ID when the change implements one (`(#18)`, `(SEC-004)`,
 etc.).
 
+### CHANGELOG coverage trailer
+
+`make changelog-check` (part of `make checkall`, local-only because it reads git
+history) fails when a user-visible commit since the last release is not recorded
+in `CHANGELOG.md`. User-visible means a `feat`, `fix`, `perf`, `security` or
+`deps` subject, a `chore(deps)` subject, or any `!:` breaking marker. Each such
+commit needs one of:
+
+- a `Changelog: <section>` trailer (for example `Changelog: Added`) in a commit
+  whose diff edits `CHANGELOG.md`, the usual form because an entry cannot cite
+  the SHA of the commit that writes it;
+- its 7-character SHA cited in backticks in the `[Unreleased]` section;
+- a `Changelog: skip` trailer for an internal-only change.
+
+The baseline is `scripts/changelog-baseline.sha` until a release tag contains
+it, after which the newest `v*` tag is the base.
+
 ## Versioning
 
 All packages — `server`, `cli`, `dashboard`, and the six client SDKs
@@ -445,6 +462,7 @@ When a feature lands or changes, update in the same PR:
 - [`CHANGELOG.md`](CHANGELOG.md) — add an entry under `[Unreleased]`.
 - [`docs/DOCUMENTATION_STYLE_GUIDE.md`](docs/DOCUMENTATION_STYLE_GUIDE.md) — the canonical style guide for all par-rt-db documentation (formatting, headings, tone, code-block conventions). Follow it for any documentation change.
 - Any skill that documents par-rt-db's surface.
+- Backticked source paths in living docs. Moving, renaming or splitting a module means running `make doc-path-check`: it lists every doc that cites a path or `path:LINE` that no longer exists. Mark a deliberate nonexistent example with `<!-- doc-path: example -->` on the same line, or list it with a reason in `scripts/doc-path-allow.txt`.
 
 A stale doc that contradicts the code is a bug.
 
@@ -460,6 +478,7 @@ Before requesting review:
 - [ ] No real secrets in the diff. `pre-commit` (gitleaks) is installed and passes.
 - [ ] Commit messages follow Conventional Commits.
 - [ ] Relevant docs (`README`, `FEATURE_MATRIX`, `CHANGELOG`, package READMEs) are updated.
+- [ ] Every user-visible commit is covered by a `CHANGELOG.md` entry (`Changelog: <section>` trailer, SHA citation, or `Changelog: skip`) — `make changelog-check` guards this; a moved or split module leaves no stale source path in the docs — `make doc-path-check` guards this.
 - [ ] If the change adds or renames an env var, `.env.example`, `docker-compose.yml`'s `environment:` block (the allowlist that actually feeds the container), and the root README Configuration table are updated — `make env-drift-check` (part of `make checkall`) guards this.
 - [ ] If the change adds a route, the root README Endpoints table and `server/README.md` are updated.
 - [ ] If the change adds or modifies a query terminal, `FilterExpr` variant, or mutation-step result shape, a case covering it is added to `wire-corpus/golden-vector.json` (the cross-client parity fixture consumed by all seven golden-vector runners). The corpus is the source of truth for cross-client agreement; an uncovered terminal is a regression risk for the other six engines.

@@ -1,0 +1,5 @@
+# doc-glob<TAB>path — deliberate references to files that do not exist (reason in the comment above each entry).
+# Illustrative path in the documentation style guide's own formatting table.
+docs/DOCUMENTATION_STYLE_GUIDE.md	src/config.ts
+# Ellipsis-abbreviated path in CLAUDE.md's wire-contract list, not a literal file.
+CLAUDE.md	swift-client/.../Wire.swift
