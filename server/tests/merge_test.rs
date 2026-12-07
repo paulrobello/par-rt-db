@@ -207,17 +207,6 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
     let state = test_state().await;
     let suffix = uuid::Uuid::now_v7().simple().to_string();
 
-    // 50 leaked-row shapes: registry rows whose `db_<name>` schema does not
-    // exist. Inserted directly (never via create_database) and NOT wrapped in
-    // TestDb — they have nothing to drop, and the test cleans its own rows.
-    for i in 0..50 {
-        sqlx::query("INSERT INTO rtdb_auth.databases (name, created_at) VALUES ($1, $2)")
-            .bind(format!("stale{i}{}", &suffix[..10]))
-            .bind(db::now_ms())
-            .execute(&state.pool)
-            .await?;
-    }
-
     // One real db so the merge still does (and reports) real work amid the
     // stale rows, plus two anon/real pairs so the differential below can run
     // the baseline and the measured pass without the first merge consuming
@@ -227,28 +216,47 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
     let real = format!("real_stale_{}", &suffix[..16]);
     let anon2 = format!("anon2_stale_{}", &suffix[..15]);
     let real2 = format!("real2_stale_{}", &suffix[..15]);
-    for (id, is_anon) in [
-        (&anon, true),
-        (&real, false),
-        (&anon2, true),
-        (&real2, false),
-    ] {
-        sqlx::query(
-            "INSERT INTO rtdb_auth.users (id, login, email, anonymous, created_at) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(id)
-        .bind(if is_anon { "anonymous" } else { "github" })
-        .bind(if is_anon {
-            None
-        } else {
-            Some(format!("{id}@example.com"))
-        })
-        .bind(is_anon)
-        .bind(db::now_ms())
-        .execute(&state.pool)
-        .await?;
+    // Each attempt re-seeds both source users: merge_users DELETES the anon
+    // row it just merged (its final step), so attempt N+1's baseline would
+    // early-return on a missing source and measure nothing. real/real2 are
+    // re-seeded too — a plain INSERT after the per-attempt DELETE.
+    async fn seed_users(pool: &sqlx::PgPool, ids: &[String]) -> anyhow::Result<()> {
+        for id in ids {
+            let is_anon = id.starts_with("anon");
+            sqlx::query(
+                "INSERT INTO rtdb_auth.users (id, login, email, anonymous, created_at) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(id)
+            .bind(if is_anon { "anonymous" } else { "github" })
+            .bind(if is_anon {
+                None
+            } else {
+                Some(format!("{id}@example.com"))
+            })
+            .bind(is_anon)
+            .bind(db::now_ms())
+            .execute(pool)
+            .await?;
+        }
+        Ok(())
     }
+
+    // The regression guard is a DIFFERENTIAL, not a wall-clock: a full merge
+    // legitimately costs real work per LIVE sibling-test db (spawns, schema
+    // scans, storage swaps) and that cost swings with machine load and
+    // parallel-test population. Run the same merge twice — baseline before
+    // the stale rows exist, then with 50 of them — and bound only the DELTA.
+    // Pre-fix each stale row cost a committer spawn + failed DDL round trips
+    // (~0.2–0.3s each, and worse: its INTERNAL error aborted the whole
+    // merge); the filtered pass skips them in one bulk schemata probe.
+    //
+    // No static delta budget survives this host: measured window noise swung
+    // 1.28–2.45× baseline across the 2026-12-07 gates, and a 10s injected
+    // regression hid under a load-inflated 2× budget the same day. So the
+    // PAIR retries: transient noise fails one attempt, the stale-row
+    // regression fails all three. The stale rows go BETWEEN the two timed
+    // windows of each attempt — that difference is the only thing measured.
     state
         .realtime
         .committers
@@ -262,36 +270,66 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
             PrincipalCtx::bypass(),
         )
         .await?;
+    let mut attempts: Vec<(std::time::Duration, std::time::Duration)> = Vec::new();
+    let mut report = None;
+    for _attempt in 0..3 {
+        // Reset: clear stale rows and this test's user rows, then re-seed.
+        sqlx::query("DELETE FROM rtdb_auth.databases WHERE name LIKE $1")
+            .bind(format!("stale%{}", &suffix[..10]))
+            .execute(&state.pool)
+            .await?;
+        sqlx::query("DELETE FROM rtdb_auth.users WHERE id = ANY($1)")
+            .bind(vec![
+                anon.clone(),
+                real.clone(),
+                anon2.clone(),
+                real2.clone(),
+            ])
+            .execute(&state.pool)
+            .await?;
+        seed_users(
+            &state.pool,
+            &[anon.clone(), real.clone(), anon2.clone(), real2.clone()],
+        )
+        .await?;
 
-    // The regression guard is a DIFFERENTIAL, not a wall-clock: a full merge
-    // legitimately costs real work per LIVE sibling-test db (spawns, schema
-    // scans, storage swaps) and that cost swings with machine load and
-    // parallel-test population. Run the same merge twice — baseline before
-    // the stale rows exist, then with 50 of them — and bound only the DELTA.
-    // Pre-fix each stale row cost a committer spawn + failed DDL round trips
-    // (~0.2–0.3s each, and worse: its INTERNAL error aborted the whole
-    // merge); the filtered pass skips them in one bulk schemata probe.
-    let started = std::time::Instant::now();
-    rtdb_server::merge::merge_users(&state, &anon, &real).await?;
-    let baseline = started.elapsed();
+        let started = std::time::Instant::now();
+        rtdb_server::merge::merge_users(&state, &anon, &real).await?;
+        let baseline = started.elapsed();
 
-    let started = std::time::Instant::now();
-    let report = rtdb_server::merge::merge_users(&state, &anon2, &real2).await?;
-    let with_stale = started.elapsed();
-    // Window noise scales with the baseline (a loaded suite saturates both
-    // windows and their difference is scheduling noise, measured 2026-12-07:
-    // deltas of 1.28–2.45× baseline failing 3/3 tries while the same test
-    // passes in isolation), so the tolerance tracks the baseline with a 3s
-    // floor; the regression this guards costs 50 committer spawns (~0.2–0.3s
-    // each, 5–7× an isolated baseline), far over both bounds.
-    let tolerance = std::cmp::max(std::time::Duration::from_secs(3), baseline * 2);
-    assert!(
-        with_stale < baseline + tolerance,
-        "50 stale registry rows added {:?} over the {:?} baseline — \
-         stale rows must be skipped without committer spawns",
-        with_stale - baseline,
-        baseline
-    );
+        // 50 leaked-row shapes: registry rows whose `db_<name>` schema does
+        // not exist. Inserted directly (never via create_database) and NOT
+        // wrapped in TestDb — they have nothing to drop.
+        for i in 0..50 {
+            sqlx::query("INSERT INTO rtdb_auth.databases (name, created_at) VALUES ($1, $2)")
+                .bind(format!("stale{i}{}", &suffix[..10]))
+                .bind(db::now_ms())
+                .execute(&state.pool)
+                .await?;
+        }
+
+        let started = std::time::Instant::now();
+        let attempt_report = rtdb_server::merge::merge_users(&state, &anon2, &real2).await?;
+        let with_stale = started.elapsed();
+        attempts.push((baseline, with_stale));
+        // 1× scaling: a quiet baseline is ~2.2s, so the regression this
+        // guards (10–15s of committer spawns) is 5–7× baseline and clears
+        // the budget with margin, while a load-inflated baseline can no
+        // longer swallow it (measured: a 10s injection hid under a 2×
+        // budget at 1-min load ~14). Noise bursts retry out of the budget.
+        let tolerance = std::cmp::max(std::time::Duration::from_secs(3), baseline);
+        if with_stale < baseline + tolerance {
+            report = Some(attempt_report);
+            break;
+        }
+    }
+    let report = report.unwrap_or_else(|| {
+        panic!(
+            "50 stale registry rows must be skipped without committer spawns — \
+             differential failed on all 3 attempts (baseline, with_stale): {:?}",
+            attempts
+        )
+    });
 
     // The real db was still merged and reported. Sibling tests run in
     // parallel against the shared registry and their live dbs legitimately
