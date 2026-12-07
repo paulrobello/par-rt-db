@@ -12,7 +12,8 @@ use rtdb_server::ddl;
 use rtdb_server::error::{ErrorCode, RtDbError};
 use rtdb_server::query::{Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Transaction, TxnOutcome, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Transaction, TxnOutcome};
 use serde_json::{Value, json};
 
 use crate::common::{TestDb, test_state, test_state_with_ttl_sweep, wait_until};

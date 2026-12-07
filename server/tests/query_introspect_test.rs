@@ -15,7 +15,8 @@ use crate::common::{
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::query::{Query, collect_filter_warnings, compile_query, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 /// Unwrap a JSON object into the `Map` shape `Step::Insert.doc` takes (mirrors
 /// `query_test::doc`).

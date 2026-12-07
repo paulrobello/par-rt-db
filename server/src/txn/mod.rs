@@ -122,7 +122,7 @@ pub const MAX_AFFECTED_ROWS_PER_TXN: usize = 10_000;
 pub(crate) const MAX_CASCADE_ROWS: usize = 10_000;
 
 /// Per-statement timeout (ms) applied to every committer turn via
-/// `SET LOCAL statement_timeout` inside the [`execute_txn`] transaction. Bounds
+/// `SET LOCAL statement_timeout` inside the `execute_txn_with_side` transaction. Bounds
 /// a pathological scan that escapes the row budget (e.g. a filter over an
 /// unindexed field) so it aborts this transaction rather than stalling the
 /// single-writer for the whole database. `SET LOCAL` scopes the value to this
@@ -297,7 +297,7 @@ pub struct TxnOutcome {
 /// writes for a database being serialized through the per-db committer.
 /// Never call `execute_txn` from a non-committer production path.
 /// Worst-case number of documents `txn` could affect, capped per by-query
-/// step at `MAX_BY_QUERY_ROWS`. Used by [`execute_txn`]'s
+/// step at `MAX_BY_QUERY_ROWS`. Used by `execute_txn_with_side`'s
 /// [`MAX_AFFECTED_ROWS_PER_TXN`] budget check and the admin `max_affected_docs`
 /// guardrail (admin/docs.rs, ws.rs). SEC-104. Thin wrapper over
 /// [`par_rt_db_core::engine::worst_case_affected`] (ARC-004 follow-up) — see
@@ -374,9 +374,10 @@ impl Default for MutatePreamble<'_> {
 /// and webhook side-writes on the SAME Postgres transaction; any step's or
 /// side-write's error aborts and rolls back everything. This is the general
 /// form — production committer arms pass the flags from `CommitterCtx` and
-/// tell `publish_taps` to skip the satisfied taps; `execute_txn` is the
-/// `side.audit = side.webhooks = false` wrapper the tests and non-tap callers
-/// use. See [`execute_txn`] for the step semantics.
+/// tell `publish_taps` to skip the satisfied taps. `pub(crate)`: only the
+/// committer arms may call it, so the single-writer rule is enforced by the
+/// compiler rather than by convention. Integration tests reach the
+/// `side.audit = side.webhooks = false` form through `test_support`.
 ///
 /// ENH-048: when `preamble` is non-default, the first statement inside the
 /// transaction also sets the statement timeout via `set_config`, reads the
@@ -389,7 +390,7 @@ impl Default for MutatePreamble<'_> {
 // ENH-048: eight params — the preamble rides alongside `idem`; each is
 // independently needed (same `#[allow]` shape as `publish_taps_skip_side_writes`).
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_txn_with_side(
+pub(crate) async fn execute_txn_with_side(
     pool: &PgPool,
     db: &str,
     schema: &SchemaDef,
@@ -539,34 +540,47 @@ async fn write_txn_tail(
     Ok(())
 }
 
-/// No-side-write form of [`execute_txn_with_side`]: the audit/webhook taps
-/// stay post-commit at the caller. Used by the non-tap callers (tests, the
-/// snapshot import) that publish nothing.
-pub async fn execute_txn(
-    pool: &PgPool,
-    db: &str,
-    schema: &SchemaDef,
-    txn: &Transaction,
-    ctx: &PrincipalCtx,
-    idem: Option<(&str, i64)>,
-) -> Result<TxnOutcome, RtDbError> {
-    execute_txn_with_side(
-        pool,
-        db,
-        schema,
-        txn,
-        ctx,
-        idem,
-        TxnSideWrites {
-            source: "",
-            audit: false,
-            webhooks: false,
-        },
-        // ENH-048: the non-tap callers (tests, snapshot import) run no preamble
-        // checks — the timeout still applies via the plain set_config branch.
-        MutatePreamble::default(),
-    )
-    .await
+/// Test-only entry to the write path. `execute_txn_with_side` is `pub(crate)`
+/// because only the per-db committer may run a write; integration tests need
+/// to seed data without a committer, so they go through this module, which
+/// exists only under `cfg(test)` or the `test-support` feature and is never
+/// part of a production build.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use sqlx::PgPool;
+
+    use super::{MutatePreamble, Transaction, TxnOutcome, TxnSideWrites, execute_txn_with_side};
+    use crate::auth::PrincipalCtx;
+    use crate::error::RtDbError;
+    use crate::schema::SchemaDef;
+
+    /// No-side-write form of `execute_txn_with_side`: the audit/webhook taps
+    /// stay post-commit at the caller, and no preamble checks run (the timeout
+    /// still applies via the plain `set_config` branch).
+    pub async fn execute_txn(
+        pool: &PgPool,
+        db: &str,
+        schema: &SchemaDef,
+        txn: &Transaction,
+        ctx: &PrincipalCtx,
+        idem: Option<(&str, i64)>,
+    ) -> Result<TxnOutcome, RtDbError> {
+        execute_txn_with_side(
+            pool,
+            db,
+            schema,
+            txn,
+            ctx,
+            idem,
+            TxnSideWrites {
+                source: "",
+                audit: false,
+                webhooks: false,
+            },
+            MutatePreamble::default(),
+        )
+        .await
+    }
 }
 
 mod admission;

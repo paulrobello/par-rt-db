@@ -21,7 +21,8 @@ use rtdb_server::quota;
 use rtdb_server::scheduler;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::SubscriptionManager;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 use sqlx::PgPool;
 
 /// Below `now − SWEEP_MS` for centuries (epoch-ms today is ~1.8e12; the

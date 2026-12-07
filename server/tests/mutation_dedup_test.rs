@@ -316,7 +316,7 @@ async fn pre_existing_key_row_replays_instead_of_double_applying() -> anyhow::Re
     )
     .await?;
 
-    let err = rtdb_server::txn::execute_txn(
+    let err = rtdb_server::txn::test_support::execute_txn(
         &state.pool,
         &db,
         &schema,

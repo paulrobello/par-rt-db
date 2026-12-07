@@ -14,7 +14,8 @@ use rtdb_server::query::{
     canonical, execute_query,
 };
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 use sqlx::PgPool;
 
 fn kanban_schema() -> SchemaDef {

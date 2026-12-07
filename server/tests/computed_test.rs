@@ -16,7 +16,8 @@ use rtdb_server::error::ErrorCode;
 use rtdb_server::migrate::{Directive, MigrationEffects, apply_migration, plan_migration};
 use rtdb_server::query::{FilterExpr, Order, Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, TxnOutcome, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction, TxnOutcome};
 use sqlx::PgPool;
 
 fn computed_schema_json() -> serde_json::Value {

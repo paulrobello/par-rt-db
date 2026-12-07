@@ -187,7 +187,8 @@ async fn flipping_where_on_existing_index_is_destructive() {
 
 // ---- nested optional-object widening: array<object> element shapes ----
 
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 /// One table `artifacts` whose `versions` field is `array<object>` with a
 /// required `tag` string; `size` is present and optional only after the

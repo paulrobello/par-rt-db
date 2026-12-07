@@ -8,7 +8,8 @@ use rtdb_server::ddl;
 use rtdb_server::error::ErrorCode;
 use rtdb_server::query::{Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 use sqlx::PgPool;
 
 /// A `notes` table with a btree index (`by_title`) and a full-text search index

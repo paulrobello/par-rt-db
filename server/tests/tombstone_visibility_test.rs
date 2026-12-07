@@ -13,7 +13,8 @@ use rtdb_server::db::create_database;
 use rtdb_server::ddl::push_schema;
 use rtdb_server::query::{Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, TxnOutcome, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction, TxnOutcome};
 use serde_json::{Value, json};
 
 use crate::common::{TestDb, test_state, wrap_test_db};

@@ -27,7 +27,8 @@ use rtdb_server::db;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::snapshot;
 use rtdb_server::snapshot::MAX_SNAPSHOT_LINE_BYTES;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 fn kanban_schema() -> SchemaDef {
     serde_json::from_value(crate::common::kanban_schema_json()).expect("parse kanban schema")

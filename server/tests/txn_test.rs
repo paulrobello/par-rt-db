@@ -9,9 +9,8 @@ use rtdb_server::ddl;
 use rtdb_server::error::ErrorCode;
 use rtdb_server::query::{FilterExpr, Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{
-    MAX_AFFECTED_ROWS_PER_TXN, MAX_BY_QUERY_STEPS_PER_TXN, Step, Transaction, execute_txn,
-};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{MAX_AFFECTED_ROWS_PER_TXN, MAX_BY_QUERY_STEPS_PER_TXN, Step, Transaction};
 use sqlx::PgPool;
 
 fn kanban_schema() -> SchemaDef {

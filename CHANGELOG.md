@@ -553,6 +553,14 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **The write path is compile-fenced to the committer (ARC-302).**
+  `txn::execute_txn_with_side` is now `pub(crate)` and the public
+  `txn::execute_txn` wrapper is gone from production builds. Integration tests
+  reach the same no-side-write form through `txn::test_support::execute_txn`,
+  which exists only under `cfg(test)` or the `test-support` feature. A caller
+  outside the crate that tries to run a write now fails to compile instead of
+  relying on the "never call it outside the committer" convention. No wire or
+  behavior change.
 - **Pinned-image deploy pipeline (2026-11-18, hardening card 01a1dad76dd9,
   deploy-pipeline approved by the owner).** CI now builds the server image on
   the runner (linux/amd64) and pushes it to the private GHCR package

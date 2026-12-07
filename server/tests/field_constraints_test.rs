@@ -15,7 +15,8 @@ use rtdb_server::ddl::push_schema;
 use rtdb_server::error::ErrorCode;
 use rtdb_server::migrate::{Directive, apply_migration, plan_migration};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 fn constraints_schema_json(constraints: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"tables":{"tasks":{

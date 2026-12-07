@@ -28,7 +28,8 @@ use rtdb_server::quota;
 use rtdb_server::scheduler;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::SubscriptionManager;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 fn kanban_schema() -> SchemaDef {
     serde_json::from_value(kanban_schema_json()).expect("parse kanban schema")

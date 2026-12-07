@@ -8,7 +8,8 @@ use rtdb_server::db::{bootstrap, create_database, now_ms};
 use rtdb_server::ddl::{pg_schema, pg_table, push_schema};
 use rtdb_server::error::{ErrorCode, RtDbError};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, TxnOutcome, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction, TxnOutcome};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres};
 

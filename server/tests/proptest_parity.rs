@@ -74,7 +74,8 @@ use rtdb_server::db;
 use rtdb_server::ddl;
 use rtdb_server::query::{Query as ServerQuery, execute_query};
 use rtdb_server::schema::SchemaDef as ServerSchemaDef;
-use rtdb_server::txn::{Transaction as ServerTransaction, execute_txn};
+use rtdb_server::txn::Transaction as ServerTransaction;
+use rtdb_server::txn::test_support::execute_txn;
 use serde_json::{Map, Value};
 
 /// Default case count when `PROPTEST_CASES` is unset (the env var wins — the

@@ -10,7 +10,8 @@ use rtdb_server::query::{
     AggregateOp, AggregateSpec, GroupBy, HavingCmp, Query, QueryResult, execute_query,
 };
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 

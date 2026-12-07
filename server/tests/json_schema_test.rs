@@ -7,7 +7,8 @@ use rtdb_server::db;
 use rtdb_server::ddl;
 use rtdb_server::query::{Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Transaction, execute_txn};
+use rtdb_server::txn::Transaction;
+use rtdb_server::txn::test_support::execute_txn;
 use serde_json::{Value, json};
 
 use crate::common::{admin_get, spawn_app, test_state};

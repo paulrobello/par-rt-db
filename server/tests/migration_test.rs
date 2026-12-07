@@ -18,7 +18,8 @@ use rtdb_server::protocol::ServerMessage;
 use rtdb_server::query::Query;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::next_conn_id;
-use rtdb_server::txn::{OpKind, Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{OpKind, Step, Transaction};
 
 /// Owns the freshly-created db and the schema that was pushed to it. Each test
 /// builds one via `setup_db_with_schema` and drops it at the end.

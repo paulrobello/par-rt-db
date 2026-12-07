@@ -10,7 +10,8 @@ use rtdb_server::db;
 use rtdb_server::ddl;
 use rtdb_server::query::{Query, QueryResult, execute_query};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 /// Default duration used by the fixture schema: 1 day in ms.
 const DEFAULT_DURATION_MS: i64 = 86_400_000;

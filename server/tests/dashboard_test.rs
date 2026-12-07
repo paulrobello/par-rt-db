@@ -1152,7 +1152,7 @@ async fn seed_owned_note(
     let mut doc = serde_json::Map::new();
     doc.insert("title".into(), title.into());
     doc.insert("userId".into(), uid.into());
-    rtdb_server::txn::execute_txn(
+    rtdb_server::txn::test_support::execute_txn(
         pool,
         db,
         schema,

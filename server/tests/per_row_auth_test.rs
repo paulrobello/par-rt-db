@@ -9,7 +9,8 @@ use rtdb_server::schema::{
     DistanceMetric, FieldType, IndexDef, SchemaDef, TableDef, VectorIndexSpec,
 };
 use rtdb_server::subs::next_conn_id;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::BTreeMap;

@@ -30,7 +30,7 @@ use crate::txn::{
 // re-exported so every `crate::txn::` path (and the integration tests'
 // `rtdb_server::txn::` paths) keep resolving unchanged.
 /// Shared, borrow-only context for the `step_*` per-step handlers in
-/// [`execute_txn`]. Bundles the per-transaction borrows every step variant
+/// `execute_txn_with_side`. Bundles the per-transaction borrows every step variant
 /// reads (the sqlx transaction, the resolved schema name, the schema catalog,
 /// the caller's principal, the derived owner id, the accumulating write set,
 /// and the result sink) so each `step_*` signature stays flat instead of

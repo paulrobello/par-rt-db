@@ -7,7 +7,8 @@ use crate::common::{
 use rtdb_server::AppState;
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 fn fresh_name() -> String {
     format!("t{}", uuid::Uuid::now_v7().simple())
@@ -942,7 +943,7 @@ async fn import_into_non_empty_db_is_conflict() -> anyhow::Result<()> {
 
     // Seed one row via the committer path.
     let schema = state.schemas.get(&state.pool, &target_db).await?;
-    rtdb_server::txn::execute_txn(
+    rtdb_server::txn::test_support::execute_txn(
         &state.pool,
         &target_db,
         &schema,

@@ -109,7 +109,7 @@ async fn seed_note(pool: &sqlx::PgPool, db: &str, title: &str, uid: &str) -> Str
                 .clone(),
         }],
     };
-    let outcome = rtdb_server::txn::execute_txn(
+    let outcome = rtdb_server::txn::test_support::execute_txn(
         pool,
         db,
         &schema,

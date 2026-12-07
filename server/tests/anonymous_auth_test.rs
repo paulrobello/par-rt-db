@@ -7,7 +7,8 @@ use rtdb_server::auth::{Principal, PrincipalCtx, authorize, resolve_bearer};
 use rtdb_server::ddl::push_schema;
 use rtdb_server::query::{Query, QueryResult, execute_query};
 use rtdb_server::schema::{FieldType, IndexDef, SchemaDef, TableDef};
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 use serde_json::json;
 
 /// A schema with one owner-gated `notes` table (`ownerField: "userId"`) so the

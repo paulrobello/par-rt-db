@@ -10,7 +10,8 @@ use crate::common::{test_state, wrap_test_db};
 use rtdb_server::ddl::push_schema;
 use rtdb_server::dsl::FilterExpr;
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, TxnOutcome, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction, TxnOutcome};
 use sqlx::PgPool;
 
 /// Epoch-ms floor: any real stamp is far past this, so a stamped value is

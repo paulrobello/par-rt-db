@@ -12,7 +12,8 @@ use rtdb_server::change_log;
 use rtdb_server::error::ErrorCode;
 use rtdb_server::protocol::{ClientMessage, ServerMessage};
 use rtdb_server::schema::SchemaDef;
-use rtdb_server::txn::{Step, Transaction, execute_txn};
+use rtdb_server::txn::test_support::execute_txn;
+use rtdb_server::txn::{Step, Transaction};
 
 const WAIT: Duration = Duration::from_secs(10);
 
