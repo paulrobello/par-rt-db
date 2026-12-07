@@ -711,7 +711,7 @@ behind a proxy or runs as more than one replica.
 | `RTDB_MULTI_INSTANCE` | `false` | Master switch for cross-replica coordination — see [Multi-instance](#multi-instance). |
 | `RTDB_INSTANCE_ID` | auto-generated | Stable replica id. Set it when you want log lines and notify payloads to name a replica you recognize. |
 | `RTDB_FORWARD_TIMEOUT_MS` | `5000` | How long a non-owner waits for the lease owner's reply before attempting takeover. Clamped to a 100 ms floor. |
-| `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. |
+| `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. Under `RTDB_MULTI_INSTANCE`, ownership leases and listeners add to this; see [Connection budget](#connection-budget). |
 | `RTDB_ADMIN_EMAILS` | empty | Comma-separated emails seeded into `rtdb_auth.admins` at startup, so an OAuth login can reach the dashboard before any admin exists. |
 | `RTDB_BACKUP_ENABLED` | `false` | Enables scheduled `pg_dump` backups. Paired with `RTDB_BACKUP_CRON` (default daily at 03:00 UTC), `RTDB_BACKUP_DIR`, and `RTDB_BACKUP_RETENTION` (default `7` dumps kept). Defaults and semantics live in `server/src/config/`. |
 | `RTDB_SHUTDOWN_DRAIN_MS` | `30000` | Upper bound in milliseconds on the graceful-shutdown drain; `0` waits forever (the behavior before this knob existed). See [Graceful shutdown](#graceful-shutdown). |
@@ -1975,6 +1975,35 @@ share `rtdb_auth.rate_counters`, giving one ceiling per route/token/db/ip
 across the fleet rather than one per process. Every channel carries its origin
 `instance_id` and skips its own echo, because Postgres delivers a session's own
 notifications back to it.
+
+### Connection budget
+
+Each replica consumes Postgres connections from three places, and
+`max_connections` on the server has to cover all of them for every replica:
+
+| Source | Connections per replica |
+| --- | --- |
+| The shared pool | up to `RTDB_POOL_MAX_CONNECTIONS` (default 75) |
+| Ownership leases | one per database this replica currently owns, on its own dedicated one-connection pool outside the shared pool |
+| Cross-replica listeners | six long-lived `LISTEN` connections (op feed, write sets, schema, config, presence, forward), each taken from the shared pool and held for the process lifetime, so they count against `RTDB_POOL_MAX_CONNECTIONS` rather than adding to it |
+
+A replica therefore needs at most
+`RTDB_POOL_MAX_CONNECTIONS + (databases it owns)`. The six listeners leave
+`RTDB_POOL_MAX_CONNECTIONS - 6` pool connections for request work, so do not
+size the pool below roughly 10 under multi-instance. Set Postgres
+`max_connections` to at least `replicas × (RTDB_POOL_MAX_CONNECTIONS + databases
+owned per replica)`, plus headroom for `psql`, backups, and the dev tooling that
+shares the instance. During a failover one replica briefly owns more databases
+than steady state, so size the owned-databases term for the worst case, not the
+average.
+
+A lease is held for as long as its database's committer exists. With
+`RTDB_DB_IDLE_RECLAIM_SECS` set, the idle sweep retires an idle database's
+committer, and the lease connection should close with it (inferred from the
+lease pool being dropped when the committer task exits, see
+`committer/lease.rs`, and not covered by a test). Without it, which is the
+default, a replica keeps every lease it has taken until the process exits, so
+the owned-databases term only grows.
 
 Design and as-built notes:
 [`docs/superpowers/specs/2026-08-22-multi-instance-stage4-design.md`](docs/superpowers/specs/2026-08-22-multi-instance-stage4-design.md).

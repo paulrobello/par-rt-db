@@ -30,6 +30,12 @@ pub(in crate::committer) fn db_ownership_key(db: &str) -> i64 {
 /// lives; eviction/drop-db drops it, closing the session and releasing the
 /// lease. Returns `CONFLICT` when another replica holds the lease.
 ///
+/// Connection cost (ARC-309): the pool is separate from the shared pool, so
+/// each owned database adds exactly one Postgres connection to the replica,
+/// on top of `RTDB_POOL_MAX_CONNECTIONS`, for as long as the committer
+/// exists. A fleet needs Postgres `max_connections >= replicas * (pool max +
+/// databases owned per replica)`; see README "Connection budget".
+///
 /// ARC-001: a Postgres session advisory lock does not survive a backend
 /// replacement. If the lease backend dies (idle restart, OOM, operator
 /// `pg_terminate_backend`) and the pool reopens a connection, the dead backend

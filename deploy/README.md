@@ -313,6 +313,25 @@ distinct value per replica (e.g. `rtdb-a`, `rtdb-b`): NOTIFY self-dedupe works
 with an auto-generated id, but a stable id makes logs and diagnostics easier to
 correlate across replicas.
 
+## Multi-instance connection budget
+
+With `RTDB_MULTI_INSTANCE=true`, size Postgres `max_connections` for the whole
+fleet before adding a replica. Each replica uses up to
+`RTDB_POOL_MAX_CONNECTIONS` (default 75) in its shared pool, plus one extra
+connection per database it currently owns (each ownership lease runs on its own
+one-connection pool outside the shared one). The six cross-replica `LISTEN`
+connections come out of the shared pool, so they reduce the pool's request
+capacity instead of adding to the total.
+
+Set `max_connections` to at least
+`replicas × (RTDB_POOL_MAX_CONNECTIONS + databases owned per replica)`, plus
+headroom for backups and operator sessions, and size the owned-databases term
+for a failover, when one replica briefly owns more than its share. A pool below
+roughly 10 leaves almost nothing for requests once the listeners hold their six.
+Leases are held until the database's committer exits, so an instance without
+`RTDB_DB_IDLE_RECLAIM_SECS` keeps every lease it ever took until restart. The
+README's [Connection budget](../README.md#connection-budget) has the breakdown.
+
 ## Capacity planning: the per-database write budget
 
 The hard scalability boundary is **per database, not per server**: every write
