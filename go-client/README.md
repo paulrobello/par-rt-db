@@ -44,7 +44,7 @@ way).
 
 No release tag exists yet, so consume it as a local replace directive:
 
-```
+```bash
 go mod edit -replace github.com/paulrobello/par-rt-db/go-client=../par-rt-db/go-client
 go get github.com/paulrobello/par-rt-db/go-client
 ```
