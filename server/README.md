@@ -71,7 +71,7 @@ is a historical record of the original design.
   never survives (dropped before validation), a `null` result leaves the key
   absent, `Now()` is epoch-ms, and a runtime evaluation error fails the whole
   write atomically (`BAD_REQUEST` naming the field). Push-time validation in
-  `schema.rs::validate_computed` (declared non-stamped keys; declared,
+  `schema/computed.rs::validate_computed` (declared non-stamped keys; declared,
   non-computed references; no `$user`/`$email` markers in `Case` `when` filters;
   static result kind acceptable to the field type; no computed field referenced
   by the table's `authorize` predicate). Push/restore backfill re-derives
@@ -303,7 +303,7 @@ variants** — the surface is HTTP only:
 - `DELETE /api/storage/{db}/{id}` — bearer → `{ ok: true }` (idempotent; revokes the public URL).
 - `GET /api/storage/{db}/{id}/metadata` — bearer → `{ id, sha256, size, contentType?, creationTime }`.
 
-Both serve routes honor HTTP `Range` requests (`serve_bytes` in `http_api.rs`):
+Both serve routes honor HTTP `Range` requests (`serve_bytes` in `http_api/storage.rs`):
 `Range: bytes=...` → `206 Partial Content` with `Content-Range`/`Content-Length`
 plus `Accept-Ranges: bytes`; an out-of-bounds range → `416 Range Not Satisfiable`
 (`Content-Range: bytes */<total>`); no/ignored range → `200` full body as before.

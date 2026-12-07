@@ -151,7 +151,7 @@ payload = txn.model_dump(by_alias=True, exclude_none=True)
 # => {"steps": [{"op": "insert", "table": "items", "doc": {...}}, ...]}
 ```
 
-The builder caps at 1024 steps (matching `server/src/txn.rs::MAX_STEPS`) and
+The builder caps at 1024 steps (matching `server/src/txn/mod.rs::MAX_STEPS`) and
 raises `RtDbError` (`BAD_REQUEST`) eagerly so an over-cap transaction never
 reaches the wire.
 Add `expect_version` / `expect_absent` preconditions for optimistic-concurrency

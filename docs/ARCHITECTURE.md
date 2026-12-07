@@ -56,7 +56,7 @@ One write, end to end:
 
 ```mermaid
 sequenceDiagram
-    participant T as Transport (ws.rs / http_api.rs)
+    participant T as Transport (ws.rs / http_api/)
     participant C as Committer task (per-db)
     participant PG as Postgres
     participant S as Subscribers
@@ -118,7 +118,7 @@ and the `dbReadOnly` semantics-corpus cases (all seven runners).
 graph TD
     subgraph transports["Two transports, one vocabulary"]
         WS["/sync WebSocket — ws.rs"]
-        HTTP["One-shot HTTP — http_api.rs"]
+        HTTP["One-shot HTTP — http_api/"]
     end
 
     CO["Committer task (per-db, single writer)<br />committer/ + subs/"]
@@ -347,7 +347,7 @@ runs only in `handle_reaper` inside the committer turn.
 
 ## Data pipeline
 
-`schema/` → `ddl.rs` → `txn.rs`/`query/`. A pushed schema compiles to
+`schema/` → `ddl.rs` → `txn/`/`query/`. A pushed schema compiles to
 Postgres DDL — one typed column per indexed field, documents stored as `doc`
 jsonb with system fields merged in at read time, schema changes additive-only.
 
@@ -513,8 +513,8 @@ query parameters and gating env vars.
 
 ## Transports and rate limiting
 
-`protocol.rs`, `ws.rs`, `http_api.rs`. `ws.rs` is the reactive WebSocket
-handler, `http_api.rs` is one-shot query/mutate. **Both route mutations
+`protocol.rs`, `ws.rs`, `http_api/`. `ws.rs` is the reactive WebSocket
+handler, `http_api/` is one-shot query/mutate. **Both route mutations
 through `Committers::mutate`** so subscriptions fire regardless of which
 transport wrote.
 
@@ -740,7 +740,7 @@ Two details shape what the receiving replica can do with the payload:
 | `rtdb_write_sets` | Subscription invalidation | `notify.rs` |
 | `rtdb_write_fwd` / `rtdb_write_replies` | Forward request and reply row ids | `forward.rs` |
 | `rtdb_auth.rate_counters` | One rate-limit ceiling per route/token/db/ip across the fleet, rather than one per process | `rate_limit.rs` |
-| `rtdb_auth.forward_queue` | Forward request and reply bodies | `forward.rs`, `db.rs` |
+| `rtdb_auth.forward_queue` | Forward request and reply bodies | `forward.rs`, `db/bootstrap.rs` |
 
 Sessions and OAuth state need no channel — they already live in `rtdb_auth`.
 
@@ -960,7 +960,7 @@ double-application of in-flight legacy retries within the configured TTL
 
 ## File storage
 
-HTTP-only and bypasses the committer (`storage.rs`, `http_api.rs`): per-db
+HTTP-only and bypasses the committer (`storage.rs`, `http_api/storage.rs`): per-db
 `bytea` blobs in a `storage` side table — streamed uploads (ENH-021) land as
 1 MiB chunks in a companion `storage_chunks` table with the `storage` row's
 `bytes` left NULL; legacy blobs keep inline bytes, and reads probe chunks
@@ -987,7 +987,7 @@ subscriptions.
   derived from `admin_key`) and enforces expiry (403 on failure); absent,
   behavior is unchanged. A bearer-authorized
   `GET /api/storage/{db}/{id}/signed-url` mints them.
-- **HTTP `Range` requests** (ENH-016, `serve_bytes` in `http_api.rs`):
+- **HTTP `Range` requests** (ENH-016, `serve_bytes` in `http_api/storage.rs`):
   `Range: bytes=...` → `206 Partial Content` with `Content-Range`/
   `Content-Length` + `Accept-Ranges: bytes`; out-of-bounds → `416 Range Not
   Satisfiable`; no/ignored range → `200` full body. Single-range only
@@ -1044,7 +1044,7 @@ mirrored across all six clients (`HotConfig`/`HotConfigPatch` +
 
 ## Realtime presence
 
-`presence.rs`. Presence is deliberately the one live subsystem that does **not**
+`presence/`. Presence is deliberately the one live subsystem that does **not**
 go through the committer: it is transient, in-memory, and connection-bound.
 Nothing is persisted, so nothing needs serializing against document writes.
 
@@ -1147,7 +1147,7 @@ the stamping-layer rules, and every client engine's `stampComputed` port
 asserts itself against every row. Family 3,
 `wire-corpus/spec/aggregate-terminals.json`, applies it to the aggregate terminal's
 reduction: the server's aggregate SQL hands the reduction to Postgres, so the
-table is generated from a reference reduction in `server/src/spec_corpus.rs`
+table is generated from a reference reduction in `server/src/spec_corpus/mod.rs`
 that encodes the wire-visible rules that SQL relies on (null skipping, count
 over rows, int64 decimal-string sums, f64 averages, group keys ascending with
 NULL last), whose equivalence to the Postgres-backed execution is pinned by

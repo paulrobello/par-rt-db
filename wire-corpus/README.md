@@ -473,7 +473,7 @@ Each fixture is a `{"$comment", "rows"}` document whose rows are computed by
 calling the server function the table pins (today:
 `schema::indexed_column_type` for the column-type family and
 `txn::stamp_computed` + `value_expr::eval_value_expr` for the computed-field
-stamping family, both via `server/src/spec_corpus.rs`), so the committed
+stamping family, both via `server/src/spec_corpus/`), so the committed
 fixture can never disagree with the code that owns the semantics.
 
 - [`spec/index-column-types.json`](spec/index-column-types.json) — the
@@ -625,7 +625,7 @@ the affected fixture —
 the same change**, updating whichever client ports moved with it. A client port
 that drifts from a committed table fails that client's spec-corpus runner; a
 variant or grammar node added without a representative row fails the
-generator's exhaustive match (a compile error in `server/src/spec_corpus.rs`,
+generator's exhaustive match (a compile error in `server/src/spec_corpus/mod.rs`,
 `server/src/spec_corpus/pagination.rs`, or
 `server/src/spec_corpus/validation.rs`'s rule-family list; the validation
 matrix's rows live in `server/src/spec_corpus/spec_corpus_validation_rows.json` and the
@@ -636,7 +636,7 @@ server's own `SchemaDef::validate` computes every row's outcome).
 `make gen-spec-aggregate-terminals-check`,
 `make gen-spec-pagination-check`, and
 `make gen-spec-validation-check` (`checkall` legs) diff each committed
-fixture against a fresh generation; the server's `spec_corpus.rs` and
+fixture against a fresh generation; the server's `spec_corpus/mod.rs` and
 `spec_corpus/pagination.rs` tests pin the same property in-crate. Each of the
 seven runners — server, ts-client
 (`tests/spec-corpus.test.ts`), rust-client

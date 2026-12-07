@@ -401,7 +401,7 @@ matching row counts. To migrate any other existing `en_US.utf8` volume to `C`:
 
 **`C` is load-bearing beyond the version warning.** Subscription invalidation
 compares text range bounds and sort boundaries byte-wise in Rust
-(`server/src/subs.rs::cmp_binds`), which matches Postgres only under a `C`
+(`server/src/subs/read_set.rs::cmp_binds`), which matches Postgres only under a `C`
 collation. On a linguistic collation (`en_US.utf8`) Postgres would order some
 text differently, and a text bound could judge an inside-the-window document to
 be outside — a dropped realtime update. Equality is byte-wise under any
