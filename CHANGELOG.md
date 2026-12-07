@@ -799,6 +799,23 @@ alter observable behavior on upgrade.
   `queryUpdate` pushes until they disconnected. Every batch now runs one
   `auth::push_still_authorized` check per unique credential and drops dead
   subscribers before publication; a transient database error retains them.
+- **Share-grant and signed-URL mints enforce the caller's own access
+  (SEC-302, SEC-303).** `POST /api/db/{db}/share-grants` now checks the
+  token's table allowlist, reads the target row under the caller's own
+  per-row context (a hidden row answers like a missing one, 404) and enforces
+  the blob owner; `GET /api/storage/{db}/{id}/signed-url` enforces the blob
+  owner like the authed serve route. The admin key keeps its instance-wide
+  mint, and the public `/share/{token}` serve path keeps its grant-is-the-
+  authority bypass.
+- **Forwarded-reply decode errors are generic on the wire (SEC-304).** The
+  serde detail is logged, not returned.
+- **Blob ids are random v4 UUIDs (SEC-305).** The id is the sole credential on
+  `GET /storage/{id}` when signed URLs are off, and a UUIDv7 carries a
+  predictable millisecond prefix. Existing v7 ids stay valid.
+- **`rtdb backup download` writes the file owner-only (SEC-307).** Mode 0600 on
+  Unix instead of the umask default.
+- **ts-client dev dependency `ws` 8.21.1 → 8.23.0 (SEC-306)**, clearing
+  GHSA-37g9-w4hg-h9qr (via happy-dom, dev-only).
 - **All three cargo-audit vulnerability ignores cleared (SEC-001).**
   jsonwebtoken 11 → 12 moves the tree to p256 0.14 / elliptic-curve 0.14
   (crypto-bigint 0.7.11) and rsa 0.10, clearing RUSTSEC-2026-0387
