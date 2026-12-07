@@ -604,3 +604,102 @@ async fn admin_key_can_mint_signed_url() -> anyhow::Result<()> {
     assert_eq!(served.bytes().await?.as_ref(), &bytes[..]);
     Ok(())
 }
+
+// --- SEC-303: the signed-URL mint enforces the blob owner ---
+
+/// An allowlisted user session for `db`, returning `(bearer, user_id)`.
+async fn allowlisted_user(addr: SocketAddr, pool: &sqlx::PgPool, db: &str) -> (String, String) {
+    let suffix = uuid::Uuid::now_v7().simple();
+    let user_id = format!("u-s303-{suffix}");
+    let email = format!("s303-{suffix}@example.com");
+    let bearer = crate::common::mint_user_session(pool, &user_id, &email).await;
+    let resp = admin_post(
+        addr,
+        "/admin/allowlist",
+        json!({"db": db, "action": "add", "email": email}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    (bearer, user_id)
+}
+
+async fn mint_as(addr: SocketAddr, db: &str, id: &str, bearer: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("http://{addr}/api/storage/{db}/{id}/signed-url"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .send()
+        .await
+        .expect("mint request")
+}
+
+#[tokio::test]
+async fn sec303_non_owner_cannot_mint_signed_url_for_a_users_blob() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let (bearer_a, user_a) = allowlisted_user(addr, &state.pool, db.as_str()).await;
+    let (bearer_b, _) = allowlisted_user(addr, &state.pool, db.as_str()).await;
+
+    let bytes = b"owned by user a".to_vec();
+    let id = storage::put(
+        &state.pool,
+        db.as_str(),
+        &storage::sha256_hex_bytes(&bytes),
+        bytes.len() as i64,
+        Some("text/plain"),
+        Some(&user_a),
+        &bytes,
+    )
+    .await?;
+
+    // B is authorized for the db but is not the blob owner: 403, no URL.
+    let resp = mint_as(addr, db.as_str(), &id, &bearer_b).await;
+    assert_eq!(resp.status(), 403);
+    let body = resp.text().await?;
+    assert!(!body.contains("sig="), "no signed URL on denial: {body}");
+
+    // The owner still mints, and the URL serves the bytes.
+    let resp = mint_as(addr, db.as_str(), &id, &bearer_a).await;
+    assert_eq!(resp.status(), 200);
+    let minted: serde_json::Value = resp.json().await?;
+    let url = minted["url"].as_str().expect("url");
+    let path = &url[url.find("/storage/").expect("path")..];
+    let served = reqwest::get(format!("http://{addr}{path}")).await?;
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.bytes().await?.as_ref(), &bytes[..]);
+
+    // The admin key still mints for any blob.
+    let resp = mint_as(addr, db.as_str(), &id, "test-admin-key").await;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec303_machine_owned_and_unowned_blobs_stay_mintable_db_wide() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let (bearer, _) = allowlisted_user(addr, &state.pool, db.as_str()).await;
+
+    // `machine:`-prefixed and unowned blobs are db-open, per
+    // `enforce_blob_owner`'s documented read semantics.
+    for (tag, owner) in [
+        (&b"machine"[..], Some("machine:tok")),
+        (&b"unowned"[..], None),
+    ] {
+        let bytes = [b"db-open ", tag].concat();
+        let id = storage::put(
+            &state.pool,
+            db.as_str(),
+            &storage::sha256_hex_bytes(&bytes),
+            bytes.len() as i64,
+            Some("text/plain"),
+            owner,
+            &bytes,
+        )
+        .await?;
+        let resp = mint_as(addr, db.as_str(), &id, &bearer).await;
+        assert_eq!(resp.status(), 200, "owner {owner:?} must stay mintable");
+    }
+    Ok(())
+}
