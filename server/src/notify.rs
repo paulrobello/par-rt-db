@@ -877,7 +877,7 @@ impl ListenerHandler for OpFeedHandler {
 /// committer interaction — the single-writer invariant is intact.
 ///
 /// Resilient: a connect/listen error is logged at `error!` and retried with a
-/// 2s backoff, and a lost connection reconnects through [`run_pg_listener`]. The
+/// 2s backoff, and a lost connection reconnects through `run_pg_listener`. The
 /// feed is best-effort, so events published during a gap are not replayed.
 pub async fn run_listener(
     pool: PgPool,

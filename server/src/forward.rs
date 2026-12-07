@@ -677,7 +677,7 @@ fn serialize_result<T: serde::Serialize>(value: T) -> Result<serde_json::Value, 
 /// - `rtdb_write_replies` replies: resolve the local pending oneshot when
 ///   this replica is the target.
 ///
-/// Runs on the shared [`crate::notify::run_pg_listener`] loop like every other
+/// Runs on the shared `notify::run_pg_listener` loop like every other
 /// cross-replica listener: connect/listen errors log and retry on a 2s backoff,
 /// a lost connection reconnects and is counted, and a malformed payload
 /// (version skew between replicas) is skipped, never fatal. Nothing converges on
