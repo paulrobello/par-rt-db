@@ -181,7 +181,7 @@ struct MigrateTests {
 
     /// deny_unknown_fields parity: an unknown key on a matched variant is a
     /// decode error (the same shape contract as the mutation `Step`).
-    @Test func directiveRejectsUnknownVariantField() throws {
+    @Test func directiveRejectsUnknownVariantField() {
         #expect(throws: DecodingError.self) {
             _ = try JSONDecoder().decode(
                 Directive.self,

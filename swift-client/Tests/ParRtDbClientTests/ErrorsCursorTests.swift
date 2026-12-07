@@ -114,7 +114,7 @@ struct ErrorsCursorTests {
         #expect(await attempts.count == 3)
     }
 
-    @Test func retryDoesNotRetryOtherErrors() async throws {
+    @Test func retryDoesNotRetryOtherErrors() async {
         let attempts = AttemptCounter()
         let body: () async throws -> Int = {
             _ = await attempts.record()
@@ -126,7 +126,7 @@ struct ErrorsCursorTests {
         #expect(await attempts.count == 1)
     }
 
-    @Test func retryExhaustsAndRethrowsLastConflict() async throws {
+    @Test func retryExhaustsAndRethrowsLastConflict() async {
         let attempts = AttemptCounter()
         let body: () async throws -> Int = {
             let attempt = await attempts.record()

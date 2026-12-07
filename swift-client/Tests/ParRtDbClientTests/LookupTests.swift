@@ -118,7 +118,7 @@ struct LookupWireTests {
         #expect(noCapJson.objectValue?["lookups"]?.arrayValue?.first?.objectValue?["cap"] == nil)
     }
 
-    @Test func lookupSpecRejectsUnknownFields() throws {
+    @Test func lookupSpecRejectsUnknownFields() {
         let json = """
         {"table":"posts","lookups":[{"field":"authorId","table":"users","as":"author","extra":1}]}
         """

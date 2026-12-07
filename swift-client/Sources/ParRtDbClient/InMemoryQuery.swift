@@ -388,8 +388,7 @@ func validateLookups(
         if declared != lk.table {
             throw RtDbError(
                 code: .badRequest,
-                message:
-                "lookup field '\(lk.field)' declares Id table '\(declared)' "
+                message: "lookup field '\(lk.field)' declares Id table '\(declared)' "
                     + "but the lookup names '\(lk.table)'"
             )
         }

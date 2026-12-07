@@ -52,7 +52,7 @@ struct HostCapabilityTests {
         }
     }
 
-    @Test func malformedHostThrows() throws {
+    @Test func malformedHostThrows() {
         // The Unicode cases pass grapheme-cluster (Character) comparisons but
         // must be rejected like the server rejects them: per-scalar ASCII
         // membership. See final-review F2.

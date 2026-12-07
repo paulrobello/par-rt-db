@@ -231,17 +231,17 @@ struct RankedPaginateEngineTests {
         // Two values where the ranked sort has three columns.
         #expect(throws: RtDbError.self) {
             _ = try engine.query(
-                self.searchQuery(cursor: encodeCursor([.int(1), .string("x")]), numItems: 1)
+                searchQuery(cursor: encodeCursor([.int(1), .string("x")]), numItems: 1)
             )
         }
         // Right arity, wrong type in the ranking-key slot.
         #expect(throws: RtDbError.self) {
-            _ = try engine.query(self.searchQuery(
+            _ = try engine.query(searchQuery(
                 cursor: encodeCursor([.string("nope"), .int(1), .string("x")]), numItems: 1
             ))
         }
         #expect(throws: RtDbError.self) {
-            _ = try engine.query(self.searchQuery(cursor: "not-base64!!", numItems: 1))
+            _ = try engine.query(searchQuery(cursor: "not-base64!!", numItems: 1))
         }
     }
 
