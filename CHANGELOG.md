@@ -127,6 +127,33 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **Two new local checkall gates and pinned swift scanners (`4eb8afc`,
+  ENH-056/ENH-057).** `changelog-check` fails when a user-visible commit
+  since the recorded baseline lacks a `[Unreleased]` SHA citation or a
+  `Changelog:` trailer, and `doc-path-check` fails when a living doc cites a
+  source path that no longer resolves; both ship selftests. SwiftFormat
+  0.64.8 and SwiftLint 0.65.1 are installed on CI from checksum-verified
+  release zips instead of floating brew, with `make swift-tool-versions-check`
+  keeping the local toolchain honest.
+- **Per-listener health on `/healthz` and Prometheus (ENH-058, `fc10430`).**
+  Under
+  `RTDB_MULTI_INSTANCE=true` the shared LISTEN driver (`notify::run_pg_listener`)
+  now records each cross-replica listener's connected state, last change and
+  reconnect count. `/metrics` gains `rtdb_listener_connected{listener}` (0 or 1)
+  and `rtdb_listener_reconnects_total{listener}`, and `/healthz` gains an
+  optional `listeners` map (`connected`, `since_ms`, `reconnects` per listener)
+  that is omitted entirely in single-instance mode, so that body is unchanged.
+  A listener disconnected longer than the new `RTDB_LISTENER_DOWN_DEGRADED_MS`
+  (default 30000) adds `listener_disconnected` to `degraded_reasons`; the HTTP
+  status stays 200. `rtdb_notify_write_set_reconnects_total` keeps rendering as a
+  deprecated alias for one release. Additive wire change, no client change.
+- **Unauthenticated-route allowlist test (ENH-059, `970be46`).**
+  `server/tests/unauthenticated_routes_test.rs`
+  probes every documented route-method pair with no credentials and pins the
+  routes that answer with anything but 401/403 to an explicit `PUBLIC_ROUTES`
+  allowlist, each entry carrying a reason; a new accidentally public route, or
+  a regressed handler, fails the gate. `CLAUDE.md` points at the list instead
+  of naming a single unauthenticated route.
 - **`schemaRead` machine-token grant (`3bf06d7`).** An additive, opt-in grant
   on `POST /admin/mint-token` (`schemaRead: true`) that lets a machine token
   for one database read that database's schema through the four admin introspection GET routes
@@ -602,6 +629,17 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **Session verify and revoke tell machine-token callers throttled and
+  unavailable apart from not-bound (`970be46`).** `POST /auth/session/verify` and
+  `POST /auth/session/revoke` now answer a caller that presents a valid
+  machine token (`Authorization: Bearer`) `429 RATE_LIMITED` with
+  `Retry-After` when its budget is spent and `503 OVERLOADED` when the
+  database is unavailable. A caller holding only the `{sessionId,
+  revokeSecret}` pair keeps the single `unknown` answer for every
+  non-success outcome, so no session existence leaks. The 30-per-minute
+  budget is keyed per machine token for token callers and per client IP for
+  everyone else, on a route budget separate from the token's data-plane
+  ceiling.
 - **`croner` 4 → 5.0.1 (`d207a6b`).** The scheduler's cron parser moved a
   major version with the parser configuration unchanged (five fields, sloppy
   ranges). Checked against both versions with the scheduler's exact parser
@@ -723,7 +761,7 @@ alter observable behavior on upgrade.
 ### Fixed
 
 - **Every cross-replica LISTEN loop now recovers from a silent reconnect
-  (ARC-301).** sqlx 0.9's `PgListener::recv` reconnects on its own without
+  (ARC-301, `1f291dc`).** sqlx 0.9's `PgListener::recv` reconnects on its own without
   reporting the loss, so the schema, op-feed, presence and forward listeners
   never noticed a dropped connection: a schema push published during the gap
   left a replica serving a stale schema until the next push. All six listeners
@@ -734,10 +772,11 @@ alter observable behavior on upgrade.
   its payload as a `(String, String)` tuple while `publish_schema_changed`
   sends a JSON object, so every cross-replica schema invalidation was logged
   and dropped; it now decodes the object. New Prometheus counter
-  `rtdb_notify_listener_reconnects_total{listener}`. Multi-instance only; no
-  wire change.
+  `rtdb_listener_reconnects_total{listener}` (introduced under the name
+  `rtdb_notify_listener_reconnects_total` and renamed by ENH-058 before any
+  release). Multi-instance only; no wire change.
 - **A request that meets a committer shut down by a lease loss is resubmitted
-  instead of failing `INTERNAL` (card `01a247c1`).** A caller whose send met a
+  instead of failing `INTERNAL` (card `01a247c1`, `c870e77`).** A caller whose send met a
   closed committer channel got `INTERNAL: committer task is no longer running`
   even though the request never entered the queue. `Committers::submit` now
   evicts the stale entry and resubmits once, and only a second closed receiver
@@ -746,6 +785,28 @@ alter observable behavior on upgrade.
   empty-check is answered CONFLICT rather than dropped with the task. A reply
   dropped by a task that panicked stays `INTERNAL` (`committer_dropped_reply()`),
   an unknown outcome that is never retried. Multi-instance only; no wire change.
+- **Write-set invalidations are re-fanned instead of dropped (`b9d6529`,
+  QA-102).** A failed spool insert on the publisher, a missing spool row on
+  the receiver, and a failed schema fetch each silently dropped a
+  cross-replica invalidation, leaving peer subscriptions stale until the
+  next write touched their tables. The publisher now publishes a compact
+  db-wide payload when the spool broadcast fails; an unavailable spool row
+  or an `all=true` payload re-fans every subscription of that database, and
+  a failed schema fetch retries once before re-fanning the db.
+- **Committer quiesce failures are logged (`f77b636`, QA-103).** A failed
+  barrier, lock acquisition, or recovery-lease release cleared the quiesce
+  flag with `let _ =`, leaving a database quiesced with no trace of why.
+  Both paths now log at error level with the database and generation;
+  caller-visible behavior is unchanged.
+- **Kotlin and swift clients log best-effort WebSocket sends (`b3464c9`,
+  QA-105).** Both swallowed every fire-and-forget send failure (heartbeat,
+  acks, unsubscribe, presence relay, replay), leaving a dying session
+  without a trace. One `sendBestEffort` helper per client now logs at debug
+  level, mirroring the go client's `sendFrameBestEffort`.
+- **The last dashboard `useExhaustiveDependencies` ignore is gone
+  (`eb07671`, QA-111).** DocumentHistoryPanel's mount-only effect suppressed
+  the hook lint over an unmemoized `load()`; the load is now memoized on its
+  real inputs, so the effect also reloads when they change.
 - **Multi-instance LISTEN reconnect recovery now runs (cards `01a247295`,
   `01a246eda`).** Under sqlx 0.9 `PgListener::recv` reconnects on its own
   after a lost connection without reporting it, so two recovery paths written
@@ -848,7 +909,8 @@ alter observable behavior on upgrade.
 
 ### Security
 
-- **Live subscriptions are re-authorized on the push path (SEC-301).**
+- **Live subscriptions are re-authorized on the push path (SEC-301,
+  `2d2a2a1`).**
   `fan_out` used to re-check only host-capability tokens and session
   revocation, so an admin removed from `rtdb_auth.admins`, a revoked or
   expired admin session, a revoked machine token, a de-allowlisted user and
@@ -857,25 +919,33 @@ alter observable behavior on upgrade.
   `auth::push_still_authorized` check per unique credential and drops dead
   subscribers before publication; a transient database error retains them.
 - **Share-grant and signed-URL mints enforce the caller's own access
-  (SEC-302, SEC-303).** `POST /api/db/{db}/share-grants` now checks the
+  (SEC-302, SEC-303, `9270881`, `abd5854`).** `POST /api/db/{db}/share-grants` now checks the
   token's table allowlist, reads the target row under the caller's own
   per-row context (a hidden row answers like a missing one, 404) and enforces
   the blob owner; `GET /api/storage/{db}/{id}/signed-url` enforces the blob
   owner like the authed serve route. The admin key keeps its instance-wide
   mint, and the public `/share/{token}` serve path keeps its grant-is-the-
   authority bypass.
-- **Forwarded-reply decode errors are generic on the wire (SEC-304).** The
-  serde detail is logged, not returned.
-- **Blob ids are random v4 UUIDs (SEC-305).** The id is the sole credential on
+- **Forwarded-reply decode errors are generic on the wire (SEC-304,
+  `437bc81`).** The serde detail is logged, not returned.
+- **Blob ids are random v4 UUIDs (SEC-305, `2dfdee4`).** The id is the sole credential on
   `GET /storage/{id}` when signed URLs are off, and a UUIDv7 carries a
   predictable millisecond prefix. Existing v7 ids stay valid.
-- **`rtdb backup download` writes the file owner-only (SEC-307).** Mode 0600 on
-  Unix instead of the umask default.
-- **ts-client dev dependency `ws` 8.21.1 → 8.23.0 (SEC-306)**, clearing
+- **`rtdb backup download` writes the file owner-only (SEC-307, `06f81da`).**
+  Mode 0600 on Unix instead of the umask default.
+- **ts-client dev dependency `ws` 8.21.1 → 8.23.0 (SEC-306, `8e92540`)**,
+  clearing
   GHSA-37g9-w4hg-h9qr (via happy-dom, dev-only).
 - **`cookie` 0.18.3 and `url` 2.5.9 (`3bf06d7`).** Clears RUSTSEC-2026-0594
   (`cookie`) and RUSTSEC-2026-0592 (`url`). `cargo audit --deny warnings` and
   `make audit-deps` exit 0.
+- **`serde_json` 1.0.157 (`0751687`).** Clears RUSTSEC-2026-0650 (parsing
+  `Value` from untrusted input can overflow the stack with the `raw_value`
+  feature active, as it is here via sqlx feature unification; the server has
+  zero untrusted-JSON-into-`Value` parse sites, so the aborting path had no
+  server surface) and RUSTSEC-2026-0649 (deserializing `RawValue` from a map
+  skips JSON validation; not reachable — zero `RawValue` call sites).
+  `make audit-deps` exits 0 across all five ecosystems.
 - **All three cargo-audit vulnerability ignores cleared (SEC-001).**
   jsonwebtoken 11 → 12 moves the tree to p256 0.14 / elliptic-curve 0.14
   (crypto-bigint 0.7.11) and rsa 0.10, clearing RUSTSEC-2026-0387

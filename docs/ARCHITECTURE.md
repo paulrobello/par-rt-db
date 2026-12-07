@@ -1422,8 +1422,9 @@ write-set listener re-fans-out its subscriptions, the config listener reloads
 the hot row, the schema listener drops the whole `SchemaCache` (which also
 carries a 300 s TTL as a backstop), and the op-feed, presence and forward
 listeners only log, because their loss is bounded elsewhere or best-effort.
-`rtdb_notify_listener_reconnects_total{listener}` counts reconnects per
-listener. The `CorsLayer` is built once but its
+`rtdb_listener_reconnects_total{listener}` counts reconnects per listener and
+`rtdb_listener_connected{listener}` reports whether each holds a live connection
+(see Degradation watchdogs). The `CorsLayer` is built once but its
 origin check is an `AllowOrigin::predicate` that re-reads live
 `allowed_origins` per request. `GET /admin/config` is structurally redacted —
 `admin_key`, OAuth secrets, and `database_url` are configured-bools, never
@@ -1540,8 +1541,9 @@ comparison is unaffected.)
 
 ### Degradation watchdogs
 
-Two background monitors turn a stall into a signal an operator can alert on.
-Both only **detect**: nothing sheds load, closes connections, or restarts the
+Two background monitors, plus a listener-health rule evaluated on each `/healthz`
+request, turn a stall into a signal an operator can alert on.
+All only **detect**: nothing sheds load, closes connections, or restarts the
 process. Shedding stays a separate decision pending a confirmed capture window
 (see [`FLAP_CAPTURE.md`](FLAP_CAPTURE.md)).
 
@@ -1549,6 +1551,7 @@ process. Shedding stays a separate decision pending a confirmed capture window
 | --- | --- | --- | --- |
 | Committer queue-wait | `watchdog.rs` | Samples the committer queue gauges every 10s. Six consecutive samples (60s) with queue-wait p99 at or above 5s set the flag. | `committer_queue_sustained_wait` |
 | Pool probe | `pool_watch.rs` | Once a second, a bounded acquire plus `SELECT 1` through the main pool. Three consecutive probes that wait 2s or longer, or fail, set the flag. | `pool_stalled` |
+| Listener health (multi-instance only) | `health.rs`, state kept by `notify::run_pg_listener` | The shared LISTEN driver records each loop's connected flag and the time of its last change. A loop disconnected for longer than `RTDB_LISTENER_DOWN_DEGRADED_MS` (default 30000) trips the rule on the next `/healthz` request. | `listener_disconnected` |
 
 The pool probe is bounded at 5s, so it holds at most one pool slot for at most
 five seconds and cannot exhaust the pool it is measuring. It also WARN-logs every
@@ -1567,6 +1570,18 @@ stall trips the pool flag before the committer backlog builds), the
 `degraded_reasons` array (every tripped reason), `pool_probe_wait_us`,
 `committer_queue_wait_p99_us` and `committer_queue_depth`. These fields are
 additive: new reasons arrive as new values, never by reshaping the body.
+
+Under `RTDB_MULTI_INSTANCE=true`, `/healthz` also carries a `listeners` map keyed by
+loop (`write_set`, `config`, `schema`, `op_feed`, `presence`, `forward`) with
+`connected`, `since_ms` (unix milliseconds of the last change) and `reconnects`. A
+loop appears once its task starts and counts as disconnected until its first
+successful `LISTEN`, so a listener that never connects trips the rule too. A
+single-instance deploy runs no listener, so the field is omitted and the body is
+unchanged. Unlike the two monitors, this rule has no background task and no
+flag: it reads the driver's state on demand, so it clears the moment the loop
+reconnects. The scrape carries `rtdb_listener_connected{listener}` and
+`rtdb_listener_reconnects_total{listener}`; `rtdb_notify_write_set_reconnects_total`
+remains for one release as a deprecated alias of the write-set series.
 
 Metrics on the `/metrics` scrape: `rtdb_committer_degraded`,
 `rtdb_committer_degraded_transitions_total`, `rtdb_pool_probe_wait_us`,
