@@ -64,6 +64,9 @@ pub struct RtDbError {
     pub retry_after_secs: Option<u32>,
 }
 
+const COMMITTER_GONE_MESSAGE: &str = "committer task is no longer running";
+const COMMITTER_DROPPED_REPLY_MESSAGE: &str = "committer task dropped the reply";
+
 impl RtDbError {
     pub fn new(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self {
@@ -99,6 +102,30 @@ impl RtDbError {
 
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, msg)
+    }
+
+    /// The committer task for a database was gone when a request reached it:
+    /// the send met a closed channel, so the request provably never entered
+    /// the queue and did not execute. Safe to retry.
+    pub fn committer_gone() -> Self {
+        Self::internal(COMMITTER_GONE_MESSAGE)
+    }
+
+    /// A committer task accepted a request and then dropped its reply
+    /// channel. The task panicked or was torn down mid-request, so whether
+    /// the request executed is unknown. NOT safe to retry blindly.
+    pub fn committer_dropped_reply() -> Self {
+        Self::internal(COMMITTER_DROPPED_REPLY_MESSAGE)
+    }
+
+    /// True for the error [`Self::committer_gone`] builds.
+    pub fn is_committer_gone(&self) -> bool {
+        self.code == ErrorCode::Internal && self.message == COMMITTER_GONE_MESSAGE
+    }
+
+    /// True for the error [`Self::committer_dropped_reply`] builds.
+    pub fn is_committer_dropped_reply(&self) -> bool {
+        self.code == ErrorCode::Internal && self.message == COMMITTER_DROPPED_REPLY_MESSAGE
     }
 
     /// Rate-limit denial. `retry_after_secs` is surfaced to the client via the

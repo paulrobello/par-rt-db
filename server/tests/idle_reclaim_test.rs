@@ -208,3 +208,46 @@ async fn pending_scheduled_job_protects_db() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// A caller whose committer sender outlived its task (the task exited after
+/// the sender was taken, the multi-instance lease-loss window) no longer sees
+/// `Internal: committer task is no longer running`: the send meets the closed
+/// receiver, the entry is evicted, and the write lands through the respawned
+/// committer.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_write_through_a_stale_sender_lands_via_the_respawned_committer() -> anyhow::Result<()> {
+    let state = test_state_with_idle_reclaim(0).await;
+    let db = fresh_db(&state).await;
+
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, insert_work_item(), PrincipalCtx::bypass())
+        .await?;
+
+    state
+        .realtime
+        .committers
+        .mutate_through_stale_sender(&db, insert_work_item(), PrincipalCtx::bypass())
+        .await?;
+    assert!(
+        state.realtime.committers.is_spawned(&db).await,
+        "the resubmit respawned the committer"
+    );
+
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, insert_work_item(), PrincipalCtx::bypass())
+        .await?;
+    let schema = rtdb_server::ddl::pg_schema(db.as_str());
+    let table = rtdb_server::ddl::pg_table("workItems");
+    let landed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM \"{schema}\".\"{table}\""
+    )))
+    .fetch_one(&state.pool)
+    .await?;
+    assert_eq!(landed, 3, "all three writes landed exactly once");
+    Ok(())
+}

@@ -589,18 +589,12 @@ pub fn insert_item(title: &str) -> Transaction {
 
 /// Whether `mutate_until_landed` retries `err`. CONFLICT is the documented
 /// multi-instance retry: the write met a replica that is not the lease owner.
-/// The two internal errors are the same takeover seen by a caller that
-/// reached a committer task as it shut down after losing the lease. The
-/// request was never executed (its channel was closed, or its reply was
-/// dropped with the task) and the entry is evicted, so the next attempt meets
-/// a fresh task. Nothing else is retried.
+/// `committer_gone` is the same takeover seen by a caller whose send met a
+/// closed channel: the request never entered the queue, so it did not execute.
+/// A dropped reply is NOT retried: the task accepted the request and then died
+/// (a panic), so whether it executed is unknown. Nothing else is retried.
 fn landing_is_retryable(err: &RtDbError) -> bool {
-    err.code == ErrorCode::Conflict
-        || (err.code == ErrorCode::Internal
-            && matches!(
-                err.message.as_str(),
-                "committer task is no longer running" | "committer task dropped the reply"
-            ))
+    err.code == ErrorCode::Conflict || err.is_committer_gone()
 }
 
 /// Runs `attempt` until it lands, retrying while it fails with an error
@@ -646,20 +640,16 @@ mod landing_retry_tests {
     use super::*;
 
     #[test]
-    fn landing_retries_conflict_and_the_two_shutdown_transients() {
+    fn landing_retries_conflict_and_a_gone_committer() {
         assert!(landing_is_retryable(&RtDbError::conflict(
             "lease held elsewhere"
         )));
-        assert!(landing_is_retryable(&RtDbError::internal(
-            "committer task is no longer running"
-        )));
-        assert!(landing_is_retryable(&RtDbError::internal(
-            "committer task dropped the reply"
-        )));
+        assert!(landing_is_retryable(&RtDbError::committer_gone()));
     }
 
     #[test]
     fn landing_retries_nothing_else() {
+        assert!(!landing_is_retryable(&RtDbError::committer_dropped_reply()));
         assert!(!landing_is_retryable(&RtDbError::internal(
             "internal error"
         )));
@@ -681,7 +671,7 @@ mod landing_retry_tests {
         let landed = land_with_retry(|| {
             attempts += 1;
             let result = match attempts {
-                1 | 2 => Err(RtDbError::internal("committer task is no longer running")),
+                1 | 2 => Err(RtDbError::committer_gone()),
                 3 => Err(RtDbError::conflict("lease held elsewhere")),
                 _ => Ok(outcome()),
             };

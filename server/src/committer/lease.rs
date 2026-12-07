@@ -234,6 +234,19 @@ pub(in crate::committer) fn request_needs_write(req: &CommitterRequest) -> bool 
     )
 }
 
+/// Closes `rx` and collects everything that was sent before the close. A send
+/// that loses the race with the close fails and returns its message to the
+/// sender; a send that already holds a permit is waited out by `recv`, so no
+/// accepted message is ever left behind to be dropped with the task.
+async fn close_and_drain<T>(rx: &mut mpsc::Receiver<T>) -> Vec<T> {
+    rx.close();
+    let mut drained = Vec::new();
+    while let Some(item) = rx.recv().await {
+        drained.push(item);
+    }
+    drained
+}
+
 /// What [`verify_write_lease_and_demote`] decided about the current turn.
 pub(in crate::committer) enum LeaseVerification {
     /// The lease holds (or the turn needs no lease) — `req` comes back for
@@ -308,7 +321,12 @@ pub(in crate::committer) async fn verify_write_lease_and_demote(
     // CONFLICT, otherwise those oneshot reply channels would be dropped
     // silently when this task exits (surfacing as a generic "task dropped the
     // reply" error instead of the honest lease-conflict retry signal).
-    while let Ok(queued) = rx.try_recv() {
+    // Close first: a send arriving after the close fails and hands the request
+    // back to its caller (`send_or_evict`), which resubmits it; a send that
+    // beat the close is already queued or holds a permit that `recv` waits
+    // out. `try_recv` would report such an in-flight send as empty and drop
+    // its reply with the task.
+    for queued in close_and_drain(rx).await {
         reply_ownership_conflict(ctx, queued).await;
     }
     // Self-shutdown: the supervisor clears the channel entry on task exit, so
@@ -319,11 +337,33 @@ pub(in crate::committer) async fn verify_write_lease_and_demote(
 
 #[cfg(test)]
 mod tests {
-    use super::db_ownership_key;
+    use super::{close_and_drain, db_ownership_key};
+    use tokio::sync::mpsc;
 
     #[test]
     fn quiesce_and_ownership_keys_use_distinct_namespaces() {
         let db = "tadvisory_namespace_probe";
         assert_ne!(db_ownership_key(db), crate::db::quiesce_key(db));
+    }
+
+    #[tokio::test]
+    async fn drain_answers_a_send_that_held_a_permit_across_the_close() {
+        let (tx, mut rx) = mpsc::channel::<u32>(4);
+        tx.send(1).await.unwrap();
+        // W2: accepted into the channel (permit taken) before the receiver
+        // closes, completed after the drain started.
+        let permit = tx.reserve().await.unwrap();
+        let drain = tokio::spawn(async move { close_and_drain(&mut rx).await });
+        tokio::task::yield_now().await;
+        permit.send(2);
+        assert_eq!(drain.await.unwrap(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_send_after_the_close_is_handed_back_to_its_caller() {
+        let (tx, mut rx) = mpsc::channel::<u32>(4);
+        assert!(close_and_drain(&mut rx).await.is_empty());
+        let err = tx.send(3).await.unwrap_err();
+        assert_eq!(err.0, 3);
     }
 }

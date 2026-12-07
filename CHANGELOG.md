@@ -656,6 +656,16 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **A request that meets a committer shut down by a lease loss is resubmitted
+  instead of failing `INTERNAL` (card `01a247c1`).** A caller whose send met a
+  closed committer channel got `INTERNAL: committer task is no longer running`
+  even though the request never entered the queue. `Committers::submit` now
+  evicts the stale entry and resubmits once, and only a second closed receiver
+  surfaces the error (`RtDbError::committer_gone()`). The lease-loss drain
+  closes the receiver before collecting, so a request accepted after the old
+  empty-check is answered CONFLICT rather than dropped with the task. A reply
+  dropped by a task that panicked stays `INTERNAL` (`committer_dropped_reply()`),
+  an unknown outcome that is never retried. Multi-instance only; no wire change.
 - **Multi-instance LISTEN reconnect recovery now runs (cards `01a247295`,
   `01a246eda`).** Under sqlx 0.9 `PgListener::recv` reconnects on its own
   after a lost connection without reporting it, so two recovery paths written

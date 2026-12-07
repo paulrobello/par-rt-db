@@ -81,6 +81,19 @@ const CHANNEL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_se
 /// configured thresholds.
 const RECLAIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Awaits a committer request's reply. A reply channel dropped without an
+/// answer means the task panicked or was torn down while holding the request,
+/// so whether it executed is unknown: it stays `Internal` and callers must not
+/// retry it. A request the task provably never accepted comes back as
+/// `RtDbError::committer_gone` from the send path instead.
+pub(crate) async fn await_reply<T>(
+    reply_rx: oneshot::Receiver<Result<T, RtDbError>>,
+) -> Result<T, RtDbError> {
+    reply_rx
+        .await
+        .unwrap_or_else(|_| Err(RtDbError::committer_dropped_reply()))
+}
+
 /// ENH-049: the ONLY way a `channels` entry leaves the map. Decrements the
 /// `rtdb_leases_owned` gauge when the removed entry held the ownership lease,
 /// so the gauge tracks the map on every removal path (drop-db, committer task
@@ -536,16 +549,70 @@ impl Committers {
     /// NOTIFY (`forward_or_takeover`) instead of replying CONFLICT; only the
     /// owner executes, and its outcome travels back to this replica's caller.
     /// Read arms and single-instance submits are unchanged.
+    ///
+    /// A send that meets a closed receiver (the task exited after the caller
+    /// took the sender) evicts the stale entry and resubmits ONCE: the request
+    /// never entered the queue, so it cannot have executed, and the second
+    /// attempt respawns the entry or routes through the shadow path.
     pub async fn submit(&self, db: &str, req: CommitterRequest) -> Result<(), RtDbError> {
-        if self.multi_instance && request_needs_write(&req) {
-            let (sender, is_shadow) = self.channel_for(db, false).await?;
-            if is_shadow {
+        self.deliver(db, None, req).await
+    }
+
+    /// `submit` with an optionally pre-resolved first sender (`first`), so a
+    /// test can model a caller whose cloned sender outlived its task.
+    async fn deliver(
+        &self,
+        db: &str,
+        mut first: Option<(mpsc::Sender<CommitterRequest>, bool)>,
+        mut req: CommitterRequest,
+    ) -> Result<(), RtDbError> {
+        for _ in 0..2 {
+            let (sender, is_shadow) = match first.take() {
+                Some(resolved) => resolved,
+                None => self.channel_for(db, false).await?,
+            };
+            if self.multi_instance && is_shadow && request_needs_write(&req) {
                 return self.forward_or_takeover(db, req).await;
             }
-            return self.send_and_evict(db, sender, req).await;
+            match self.send_or_evict(db, &sender, req).await {
+                Ok(()) => return Ok(()),
+                Err(returned) => req = *returned,
+            }
         }
-        let (sender, _) = self.channel_for(db, false).await?;
-        self.send_and_evict(db, sender, req).await
+        Err(RtDbError::committer_gone())
+    }
+
+    /// Test seam for the "task exited after the caller took its sender"
+    /// window: retires `db`'s committer, then submits through the sender
+    /// taken before the exit.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn mutate_through_stale_sender(
+        &self,
+        db: &str,
+        txn: Transaction,
+        principal_ctx: PrincipalCtx,
+    ) -> Result<TxnOutcome, RtDbError> {
+        let (sender, is_shadow) = self.channel_for(db, false).await?;
+        sender
+            .send(CommitterRequest::Shutdown)
+            .await
+            .map_err(|_| RtDbError::committer_gone())?;
+        sender.closed().await;
+        let (reply, reply_rx) = oneshot::channel();
+        self.deliver(
+            db,
+            Some((sender, is_shadow)),
+            CommitterRequest::Mutate {
+                idempotency_key: None,
+                txn,
+                principal_ctx,
+                admission_epoch: None,
+                enqueued_at: std::time::Instant::now(),
+                reply,
+            },
+        )
+        .await?;
+        await_reply(reply_rx).await
     }
 
     /// Stop admitting new client-plane writes, then place a barrier behind all
@@ -664,30 +731,47 @@ impl Committers {
         self.send_and_evict(db, sender, req).await
     }
 
-    /// Send into `db`'s committer channel, evicting the stale entry if the
-    /// task is gone (e.g. it panicked) so the next request respawns a fresh
-    /// task. The eviction only removes the entry if it still holds the same
-    /// sender that just failed (`same_channel`) — otherwise a concurrent
-    /// caller already respawned under this db key and evicting would drop the
-    /// live replacement instead of the dead one.
+    /// Send into `db`'s committer channel. A send that meets a closed
+    /// receiver evicts the stale entry and resends ONCE through a fresh
+    /// `channel_for` (the request never entered the queue, so it cannot have
+    /// executed); a second closed receiver surfaces `committer_gone`.
     async fn send_and_evict(
         &self,
         db: &str,
         sender: mpsc::Sender<CommitterRequest>,
-        req: CommitterRequest,
+        mut req: CommitterRequest,
     ) -> Result<(), RtDbError> {
-        if sender.send(req).await.is_err() {
-            let mut guard = self.channels.lock().await;
-            remove_channel_entry(&mut guard, &self.metrics, db, Some(&sender));
-            // `req` was moved into the failed send and dropped with the
-            // closed receiver; the caller's oneshot reply is gone with it.
-            // Nothing further to answer here — the caller's `reply_rx.await`
-            // resolves with the dropped-channel error, which `mutate` maps
-            // to Internal. Callers that hit this path retry (the entry has
-            // just been evicted, so the next attempt respawns cleanly).
-            return Err(RtDbError::internal("committer task is no longer running"));
+        match self.send_or_evict(db, &sender, req).await {
+            Ok(()) => return Ok(()),
+            Err(returned) => req = *returned,
         }
-        Ok(())
+        let (sender, _) = self.channel_for(db, false).await?;
+        self.send_or_evict(db, &sender, req)
+            .await
+            .map_err(|_| RtDbError::committer_gone())
+    }
+
+    /// One send attempt. On a closed receiver (the task exited, e.g. it
+    /// panicked or demoted after a lease loss) the stale entry is evicted so
+    /// the next request respawns a fresh task, and the undelivered request
+    /// comes back to the caller. The eviction only removes the entry if it
+    /// still holds the sender that just failed (`same_channel`), otherwise a
+    /// concurrent caller already respawned under this db key and evicting
+    /// would drop the live replacement.
+    async fn send_or_evict(
+        &self,
+        db: &str,
+        sender: &mpsc::Sender<CommitterRequest>,
+        req: CommitterRequest,
+    ) -> Result<(), Box<CommitterRequest>> {
+        match sender.send(req).await {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendError(req)) => {
+                let mut guard = self.channels.lock().await;
+                remove_channel_entry(&mut guard, &self.metrics, db, Some(sender));
+                Err(Box::new(req))
+            }
+        }
     }
 
     /// True when THIS replica holds `db`'s ownership lease (a live, non-
@@ -1210,9 +1294,7 @@ impl Committers {
             },
         )
         .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Purges the rows a predicate selects on an insertOnly table and waits
@@ -1244,9 +1326,7 @@ impl Committers {
             },
         )
         .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Applies `request`'s directives on `db` and waits for the commit-then-
@@ -1264,9 +1344,7 @@ impl Committers {
         let (reply, reply_rx) = oneshot::channel();
         self.submit(db, CommitterRequest::RunMigrate { request, reply })
             .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Restores `db`'s schema shape to the captured `schema_history` snapshot
@@ -1288,9 +1366,7 @@ impl Committers {
             },
         )
         .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Applies a schema push on `db` and waits for the commit-then-fan-out
@@ -1307,9 +1383,7 @@ impl Committers {
         let (reply, reply_rx) = oneshot::channel();
         self.submit(db, CommitterRequest::RunPushSchema { schema, reply })
             .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Runs the FM-27 anon→real merge for one database inside its serialized
@@ -1332,9 +1406,7 @@ impl Committers {
             },
         )
         .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Runs `query` on `db`, sends the initial result on `tx`, and registers
@@ -1363,9 +1435,7 @@ impl Committers {
             },
         )
         .await?;
-        reply_rx
-            .await
-            .map_err(|_| RtDbError::internal("committer task dropped the reply"))?
+        await_reply(reply_rx).await
     }
 
     /// Returns true when `db`'s committer task is currently spawned (it has a
@@ -1770,5 +1840,32 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_reply_dropped_by_a_panicked_task_is_an_unknown_outcome() {
+        let (reply, reply_rx) = oneshot::channel::<Result<(), RtDbError>>();
+        let task = tokio::spawn(async move {
+            let _held = reply;
+            panic!("committer arm panicked mid-request");
+        });
+        assert!(task.await.is_err());
+        let err = await_reply(reply_rx).await.expect_err("reply was dropped");
+        assert_eq!(err.code, crate::error::ErrorCode::Internal);
+        assert!(err.is_committer_dropped_reply());
+        assert!(!err.is_committer_gone());
+    }
+
+    #[tokio::test]
+    async fn an_answered_reply_passes_through() {
+        let (reply, reply_rx) = oneshot::channel::<Result<u8, RtDbError>>();
+        let _ = reply.send(Err(RtDbError::conflict("lease held elsewhere")));
+        let err = await_reply(reply_rx).await.expect_err("conflict");
+        assert_eq!(err.code, crate::error::ErrorCode::Conflict);
     }
 }

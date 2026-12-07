@@ -613,6 +613,30 @@ sound:
   through the `after_connect` hook would otherwise permanently block
   failover.
 
+#### Shutdown after a lease loss
+
+When the per-turn lease check fails, `verify_write_lease_and_demote`
+(`committer/lease.rs`) flips `lease_lost`, replies CONFLICT to the failing
+write, closes the receiver, and answers every request already queued behind it
+with CONFLICT. The task then exits and the supervisor clears the channel entry,
+so the next request respawns the committer as owner or shadow. Three windows
+meet that exit, and each has one answer:
+
+- **Sender outlived the task.** A caller cloned the sender from the entry, the
+  task exited, and the send meets a closed receiver. The request never entered
+  the queue, so it cannot have executed. `Committers::submit` evicts the stale
+  entry and resubmits once through a fresh `channel_for`. Only a second closed
+  receiver surfaces `RtDbError::committer_gone()` (`Internal`, safe to retry).
+- **Accepted during the drain.** The drain closes the receiver before it
+  collects, so a send that lost the race fails (and is resubmitted as above)
+  and a send that already held a permit is queued and answered CONFLICT. No
+  accepted request is dropped with the task.
+- **Task panic.** A panic while handling a request drops its reply channel.
+  The caller sees `RtDbError::committer_dropped_reply()` (`Internal`). The
+  outcome is unknown, so it is never retried or relabelled CONFLICT. Callers
+  match both cases through `is_committer_gone` / `is_committer_dropped_reply`,
+  not the message text.
+
 ### Forwarding a write to the owner
 
 `committer/forwarding.rs` (origin side) and `forward.rs` (transport). A write

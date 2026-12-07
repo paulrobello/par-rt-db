@@ -78,9 +78,7 @@ pub(crate) async fn bulk_delete_handler(
             },
         )
         .await?;
-    let started = reply_rx
-        .await
-        .map_err(|_| RtDbError::internal("committer task dropped the reply"))??;
+    let started = crate::committer::await_reply(reply_rx).await?;
     if started.matched_over_cap {
         return Err(RtDbError::bad_request(format!(
             "filter matches more than {MAX_BULK_DELETE_IDS} documents; narrow the filter"
