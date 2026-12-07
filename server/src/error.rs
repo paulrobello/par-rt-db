@@ -4,22 +4,46 @@
 //! stringify a sqlx/serde error into the body (log it via `tracing`). The codes
 //! and statuses here are the contract the six client SDKs mirror.
 
+#![warn(missing_docs)]
+
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+/// The closed set of wire error codes. Serializes as `SCREAMING_SNAKE_CASE`
+/// (`NotFound` is `NOT_FOUND`), and each variant maps to one HTTP status in
+/// [`RtDbError::status`]. `wire-corpus/error-codes.json` pins the code and
+/// status pairs, and every client SDK mirrors the set, so adding or changing a
+/// variant means updating that fixture and all six clients in the same change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
+    /// Missing, invalid, expired or revoked credential (HTTP 401).
     Unauthorized,
+    /// Authenticated, but the principal may not perform the operation, such as
+    /// a per-row `ownerField`, `collaboratorsField` or `authorize` denial
+    /// (HTTP 403).
     Forbidden,
+    /// The database, table, row, blob or route does not exist, or is not
+    /// visible to the caller (HTTP 404).
     NotFound,
+    /// A pushed schema or a written document violates the schema (HTTP 422).
     SchemaViolation,
+    /// An `expectVersion`, `expectAbsent`, `expectFields` or `expectBefore`
+    /// guard failed, so the transaction rolled back (HTTP 409).
     PreconditionFailed,
+    /// Malformed request, DSL, cursor or parameter (HTTP 400).
     BadRequest,
+    /// Server-side failure with a generic client-facing message. The cause is
+    /// logged, never put in the body (HTTP 500).
     Internal,
+    /// A per-token, per-database or per-IP rate limit was hit. The only code
+    /// that carries `retryAfter` (HTTP 429).
     RateLimited,
+    /// A `unique` index violation or another state conflict (HTTP 409).
     Conflict,
+    /// A per-database quota (tables, storage bytes or subscriptions) was
+    /// exceeded. Carries no `retryAfter` (HTTP 507).
     QuotaExceeded,
     /// ARC-013: a client requested a `protocolVersion` (WS `Auth` frame or
     /// the HTTP one-shot API's `X-Rtdb-Protocol` header) greater than this
@@ -54,8 +78,13 @@ pub enum ErrorCode {
 #[derive(Debug, thiserror::Error, Clone, serde::Serialize, serde::Deserialize)]
 #[error("{code:?}: {message}")]
 pub struct RtDbError {
+    /// The wire error code; fixes the HTTP status via [`RtDbError::status`].
     pub code: ErrorCode,
+    /// Human-readable explanation. Generic for `INTERNAL`, never a stringified
+    /// driver error.
     pub message: String,
+    /// Seconds the client should wait before retrying. Set only for
+    /// `RATE_LIMITED`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -68,6 +97,7 @@ const COMMITTER_GONE_MESSAGE: &str = "committer task is no longer running";
 const COMMITTER_DROPPED_REPLY_MESSAGE: &str = "committer task dropped the reply";
 
 impl RtDbError {
+    /// Builds an error with `code` and `msg` and no `retryAfter`.
     pub fn new(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self {
             code,
@@ -76,30 +106,40 @@ impl RtDbError {
         }
     }
 
+    /// Malformed request, DSL, cursor or parameter (HTTP 400).
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::BadRequest, msg)
     }
 
+    /// A pushed schema or written document violates the schema (HTTP 422).
     pub fn schema(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::SchemaViolation, msg)
     }
 
+    /// Missing, invalid, expired or revoked credential (HTTP 401).
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Unauthorized, msg)
     }
 
+    /// Authenticated but not permitted to perform the operation (HTTP 403).
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Forbidden, msg)
     }
 
+    /// The database, table, row, blob or route does not exist or is not
+    /// visible to the caller (HTTP 404).
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotFound, msg)
     }
 
+    /// A transaction guard (`expectVersion`, `expectAbsent`, `expectFields`,
+    /// `expectBefore`) failed (HTTP 409).
     pub fn precondition(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::PreconditionFailed, msg)
     }
 
+    /// Server-side failure (HTTP 500). Keep `msg` generic: log the cause with
+    /// `tracing` instead of putting it in the body.
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, msg)
     }
@@ -182,6 +222,7 @@ impl RtDbError {
         )
     }
 
+    /// The HTTP status for this error's code.
     pub fn status(&self) -> StatusCode {
         match self.code {
             ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,

@@ -284,6 +284,16 @@ fn ranked_page_size(q: &Query) -> Option<u32> {
     q.paginate.as_ref().map(|p| p.num_items.min(MAX_TAKE))
 }
 
+/// Compiles and runs `q` against `db` for the principal in `ctx`, returning the
+/// result shaped by the query's terminal (`collect`, `get`, `paginate`,
+/// aggregate, search and so on). Compilation enforces per-row authorization and
+/// the take cap before any SQL runs, and `include_deleted` opts a soft-delete
+/// table's tombstoned rows back in. Never writes.
+///
+/// # Errors
+///
+/// Returns the `RtDbError` produced by `compile_query` for an invalid query or
+/// a denied table, and `INTERNAL` or `OVERLOADED` for a database failure.
 pub async fn execute_query(
     pool: &PgPool,
     db: &str,

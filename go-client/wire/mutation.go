@@ -1,7 +1,7 @@
 // go-client/wire/mutation.go
 package wire
 
-// Mirrors core/src/mutation.rs — Transaction, Step (17 variants),
+// Mirrors core/src/mutation.rs — Transaction, Step (one type per DSL op),
 // ScheduleWhen, and the untagged StepResult decode shape. Tag key "op"
 // for Step (camelCase), "type" for ScheduleWhen. Strict decode; variants
 // marshal through methodless aliases (see filter.go).

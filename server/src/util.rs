@@ -3,6 +3,8 @@
 //! (`random_token`), and the per-database schema cache ([`SchemaCache`]).
 //! Historical call sites reach these through `crate::db`'s re-exports.
 
+#![warn(missing_docs)]
+
 use std::sync::Arc;
 
 use rand::Rng;
@@ -15,6 +17,8 @@ use crate::db::load_schema;
 use crate::error::RtDbError;
 use crate::schema::SchemaDef;
 
+/// Current wall-clock time as milliseconds since the Unix epoch. Returns 0 if
+/// the system clock is set before the epoch.
 pub fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -23,10 +27,13 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Mints a document or row id: a UUIDv7 in 32-char lowercase simple form, so
+/// ids sort roughly by creation time.
 pub fn new_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
 
+/// Lowercase hex SHA-256 digest of the UTF-8 bytes of `s`.
 pub fn sha256_hex(s: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(s.as_bytes());
@@ -89,6 +96,12 @@ impl SchemaCache {
         }
     }
 
+    /// Returns the cached schema for `db`, loading it from Postgres on a miss.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` when no schema has been pushed for `db`, or the error from
+    /// the Postgres load.
     pub async fn get(&self, pool: &PgPool, db: &str) -> Result<Arc<SchemaDef>, RtDbError> {
         if let Some(schema) = self.cache.get(db).await {
             return Ok(schema);
@@ -102,6 +115,7 @@ impl SchemaCache {
         Ok(schema)
     }
 
+    /// Stores `schema` as the cached schema for `db`, replacing any entry.
     pub async fn put(&self, db: &str, schema: SchemaDef) {
         self.cache.insert(db.to_string(), Arc::new(schema)).await;
     }

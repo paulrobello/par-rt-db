@@ -50,6 +50,11 @@ pub enum LogFormat {
     Json,
 }
 
+/// Process configuration read from `RTDB_*` environment variables at boot
+/// ([`Config::from_env`]). Each field's trailing comment names its variable and
+/// default. Settings that can change without a restart live on [`HotConfig`]
+/// instead, seeded from the same environment and then owned by the
+/// `rtdb_config` row.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,            // RTDB_PORT, default 8300
