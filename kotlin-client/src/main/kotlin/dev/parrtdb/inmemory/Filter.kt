@@ -261,13 +261,12 @@ private fun isInt64Field(ty: FieldType?): Boolean =
     ty != null && (ty.kind == "int64" || (ty.kind == "optional" && ty.inner?.kind == "int64"))
 
 /** Postgres `doc->>'field'`: the JSON text of the value (integer-valued numbers render without a decimal point). */
-private fun docToText(v: JsonElement): String =
-    when {
-        strOf(v) != null -> strOf(v)!!
-        numOf(v) != null -> jsonNumberText(v)
-        boolOf(v) != null -> if (boolOf(v)!!) "true" else "false"
-        else -> compactJson(v)
-    }
+private fun docToText(v: JsonElement): String {
+    strOf(v)?.let { return it }
+    if (numOf(v) != null) return jsonNumberText(v)
+    boolOf(v)?.let { return if (it) "true" else "false" }
+    return compactJson(v)
+}
 
 /** Postgres `(doc->>'field')::float8`: a finite number, or a parsed numeric string. */
 private fun docToNumber(v: JsonElement): Double? {
