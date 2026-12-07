@@ -616,35 +616,68 @@ pub async fn seed_admin_emails(pool: &PgPool, emails: &[String]) -> Result<(), R
 /// but the error is logged so a Postgres outage locking out admins is observable
 /// and not silently misdiagnosed as "user is not an admin".
 pub async fn is_admin(pool: &PgPool, principal: &Principal) -> bool {
-    let Principal::User {
-        email, github_id, ..
-    } = principal
-    else {
-        return false;
-    };
-    // An anonymous user (no email) is never a dashboard admin.
-    let Some(email) = email else {
-        return false;
-    };
-    let email = email.to_lowercase();
-    match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM rtdb_auth.admins WHERE email = $1 OR github_id = $2)",
-    )
-    .bind(&email)
-    .bind(*github_id)
-    .fetch_one(pool)
-    .await
-    {
-        Ok(exists) => exists,
+    match try_is_admin(pool, principal).await {
+        Ok(admin) => admin,
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                admin_email = %email,
                 "is_admin lookup failed; denying as not-admin (safe default)"
             );
             false
         }
     }
+}
+
+/// [`is_admin`] with the database error surfaced, for callers that must tell
+/// "not an admin" apart from "could not check" (the SEC-301 push-path gate
+/// retains subscribers across a Postgres blip rather than severing them).
+async fn try_is_admin(pool: &PgPool, principal: &Principal) -> Result<bool, sqlx::Error> {
+    let Principal::User {
+        email, github_id, ..
+    } = principal
+    else {
+        return Ok(false);
+    };
+    // An anonymous user (no email) is never a dashboard admin.
+    let Some(email) = email else {
+        return Ok(false);
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM rtdb_auth.admins WHERE email = $1 OR github_id = $2)",
+    )
+    .bind(email.to_lowercase())
+    .bind(*github_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// SEC-301 push-path liveness: whether a stored subscription's credential may
+/// still receive pushes. Mirrors `ws::authorize_op` so a de-admined, revoked,
+/// expired or de-allowlisted subscriber stops receiving pushes at the next
+/// fan-out batch. `admin` is whether the subscription was admitted through the
+/// admin bypass: that bypass is re-justified against the live
+/// `rtdb_auth.admins` list, otherwise the per-database `authorize` runs. A
+/// database error surfaces as a non-auth error so the caller treats it as
+/// transient, never as a revocation.
+pub async fn push_still_authorized(
+    pool: &PgPool,
+    principal: &Principal,
+    db: &str,
+    admin: bool,
+) -> Result<(), RtDbError> {
+    if !admin {
+        return authorize(pool, principal, db).await;
+    }
+    if !try_is_admin(pool, principal).await? {
+        return Err(RtDbError::forbidden("admin access revoked"));
+    }
+    session_still_valid(pool, principal).await?;
+    if let Principal::User { expires_at, .. } = principal
+        && *expires_at < now_ms()
+    {
+        return Err(RtDbError::unauthorized("session expired"));
+    }
+    Ok(())
 }
 
 /// Wire-facing identity for a resolved principal (see `protocol::AuthedUser`).

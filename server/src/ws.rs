@@ -634,7 +634,7 @@ async fn handle_subscribe(
             state
                 .realtime
                 .subs
-                .bind_host_principal(fctx.conn_id, principal)
+                .bind_principal(fctx.conn_id, principal)
                 .await;
             if let Err(retry_after_secs) = check_rate_limit(state, principal, db).await {
                 let _ = out_tx.send(ServerMessage::SubscribeErr {

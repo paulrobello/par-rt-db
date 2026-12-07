@@ -791,6 +791,14 @@ alter observable behavior on upgrade.
 
 ### Security
 
+- **Live subscriptions are re-authorized on the push path (SEC-301).**
+  `fan_out` used to re-check only host-capability tokens and session
+  revocation, so an admin removed from `rtdb_auth.admins`, a revoked or
+  expired admin session, a revoked machine token, a de-allowlisted user and
+  an anonymous user whose database lost anonymous access all kept receiving
+  `queryUpdate` pushes until they disconnected. Every batch now runs one
+  `auth::push_still_authorized` check per unique credential and drops dead
+  subscribers before publication; a transient database error retains them.
 - **All three cargo-audit vulnerability ignores cleared (SEC-001).**
   jsonwebtoken 11 → 12 moves the tree to p256 0.14 / elliptic-curve 0.14
   (crypto-bigint 0.7.11) and rsa 0.10, clearing RUSTSEC-2026-0387

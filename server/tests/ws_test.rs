@@ -1659,3 +1659,279 @@ async fn subscribe_aggregate_pushes_on_change_over_sync() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+// --- SEC-301: push-path re-authorization -----------------------------------
+//
+// A push carries data without any new client frame, so the per-op
+// `authorize_op` checks can never close a revoked subscriber's stream. Each
+// test subscribes, proves the stream is live with a control write, drops the
+// subscriber's access, then writes again through a second (unrestricted
+// machine-token) connection and asserts no `queryUpdate` reaches the
+// subscriber.
+
+/// Subscribes `ws` to `workItems`, consuming the initial result.
+async fn subscribe_work_items(ws: &mut WsStream) {
+    send_json(
+        ws,
+        json!({"type": "subscribe", "queryId": "q1", "query": {"table": "workItems"}}),
+    )
+    .await;
+    assert_eq!(recv_json(ws).await["type"], json!("queryUpdate"));
+}
+
+/// A second connection that writes one row and waits for its `mutateOk`.
+async fn write_via_second_client(addr: SocketAddr, token: &str, db: &str, mut_id: &str) {
+    let mut writer = ws_connect(addr).await;
+    assert_eq!(auth(&mut writer, token, db).await["type"], json!("authOk"));
+    send_json(
+        &mut writer,
+        json!({"type": "mutate", "mutId": mut_id, "txn": insert_work_item_txn()}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut writer).await["type"], json!("mutateOk"));
+}
+
+/// A control write that must push, then (after `revoke` ran) a write that must not.
+async fn assert_push_stops_after<F, Fut>(
+    addr: SocketAddr,
+    writer_token: &str,
+    db: &str,
+    sub_ws: &mut WsStream,
+    revoke: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    write_via_second_client(addr, writer_token, db, "control").await;
+    let live = tokio::time::timeout(Duration::from_secs(5), recv_json(sub_ws))
+        .await
+        .expect("control write must push while access is intact");
+    assert_eq!(live["type"], json!("queryUpdate"));
+
+    revoke().await;
+
+    write_via_second_client(addr, writer_token, db, "after-revoke").await;
+    let drained = tokio::time::timeout(Duration::from_millis(700), sub_ws.next()).await;
+    assert!(
+        drained.is_err() || matches!(drained, Ok(None) | Ok(Some(Ok(Message::Close(_))))),
+        "revoked subscriber must receive no push, got {drained:?}"
+    );
+}
+
+async fn insert_admin(state: &std::sync::Arc<rtdb_server::AppState>, email: &str) {
+    sqlx::query("INSERT INTO rtdb_auth.admins (email, github_id, added_at) VALUES ($1, NULL, $2)")
+        .bind(email)
+        .bind(rtdb_server::db::now_ms())
+        .execute(&state.pool)
+        .await
+        .expect("insert admin");
+}
+
+#[tokio::test]
+async fn sec301_de_admined_subscriber_stops_receiving_pushes() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let writer_token = mint_token(addr, db.as_str()).await;
+    let suffix = uuid::Uuid::now_v7().simple();
+    let email = format!("sec301-adm-{suffix}@example.com");
+    let token = mint_user_session(&state.pool, &format!("u-s301a-{suffix}"), &email).await;
+    insert_admin(&state, &email).await;
+
+    let mut ws = ws_connect(addr).await;
+    assert_eq!(
+        auth(&mut ws, &token, db.as_str()).await["type"],
+        json!("authOk")
+    );
+    subscribe_work_items(&mut ws).await;
+
+    assert_push_stops_after(addr, &writer_token, db.as_str(), &mut ws, || async {
+        sqlx::query("DELETE FROM rtdb_auth.admins WHERE email = $1")
+            .bind(&email)
+            .execute(&state.pool)
+            .await
+            .expect("remove admin");
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec301_revoked_admin_session_subscriber_stops_receiving_pushes() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let writer_token = mint_token(addr, db.as_str()).await;
+    let suffix = uuid::Uuid::now_v7().simple();
+    let email = format!("sec301-rev-{suffix}@example.com");
+    let token = mint_user_session(&state.pool, &format!("u-s301r-{suffix}"), &email).await;
+    insert_admin(&state, &email).await;
+
+    let mut ws = ws_connect(addr).await;
+    assert_eq!(
+        auth(&mut ws, &token, db.as_str()).await["type"],
+        json!("authOk")
+    );
+    subscribe_work_items(&mut ws).await;
+
+    let hash = rtdb_server::db::sha256_hex(&token);
+    assert_push_stops_after(addr, &writer_token, db.as_str(), &mut ws, || async {
+        sqlx::query("DELETE FROM rtdb_auth.sessions WHERE token_hash = $1")
+            .bind(&hash)
+            .execute(&state.pool)
+            .await
+            .expect("revoke session");
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec301_expired_admin_session_subscriber_stops_receiving_pushes() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let writer_token = mint_token(addr, db.as_str()).await;
+    let suffix = uuid::Uuid::now_v7().simple();
+    let email = format!("sec301-exp-{suffix}@example.com");
+    let token = mint_user_session(&state.pool, &format!("u-s301e-{suffix}"), &email).await;
+    insert_admin(&state, &email).await;
+    // The expiry check compares the `expires_at` cached on the principal at
+    // auth time, so the TTL must elapse in real time (see the SEC-201 test).
+    let hash = rtdb_server::db::sha256_hex(&token);
+    sqlx::query("UPDATE rtdb_auth.sessions SET expires_at = $1 WHERE token_hash = $2")
+        .bind(rtdb_server::db::now_ms() + 4_000)
+        .bind(&hash)
+        .execute(&state.pool)
+        .await?;
+
+    let mut ws = ws_connect(addr).await;
+    assert_eq!(
+        auth(&mut ws, &token, db.as_str()).await["type"],
+        json!("authOk")
+    );
+    subscribe_work_items(&mut ws).await;
+
+    assert_push_stops_after(addr, &writer_token, db.as_str(), &mut ws, || async {
+        tokio::time::sleep(Duration::from_millis(4_200)).await;
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec301_revoked_machine_token_subscriber_stops_receiving_pushes() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let writer_token = mint_token(addr, db.as_str()).await;
+
+    let resp = admin_post(
+        addr,
+        "/admin/mint-token",
+        json!({"db": db.as_str(), "name": "sec301-sub"}),
+    )
+    .await;
+    let body: Value = resp.json().await?;
+    let token_id = body["tokenId"].as_str().expect("tokenId").to_string();
+    let sub_token = body["token"].as_str().expect("token").to_string();
+
+    let mut ws = ws_connect(addr).await;
+    assert_eq!(
+        auth(&mut ws, &sub_token, db.as_str()).await["type"],
+        json!("authOk")
+    );
+    subscribe_work_items(&mut ws).await;
+
+    assert_push_stops_after(addr, &writer_token, db.as_str(), &mut ws, || async {
+        let resp = admin_post(addr, "/admin/revoke-token", json!({"tokenId": token_id})).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec301_de_allowlisted_user_stops_receiving_pushes() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let writer_token = mint_token(addr, db.as_str()).await;
+    let suffix = uuid::Uuid::now_v7().simple();
+    let email = format!("sec301-al-{suffix}@example.com");
+    let token = mint_user_session(&state.pool, &format!("u-s301l-{suffix}"), &email).await;
+    let add = admin_post(
+        addr,
+        "/admin/allowlist",
+        json!({"db": db.as_str(), "action": "add", "email": email}),
+    )
+    .await;
+    assert_eq!(add.status(), reqwest::StatusCode::OK);
+
+    let mut ws = ws_connect(addr).await;
+    assert_eq!(
+        auth(&mut ws, &token, db.as_str()).await["type"],
+        json!("authOk")
+    );
+    subscribe_work_items(&mut ws).await;
+
+    assert_push_stops_after(addr, &writer_token, db.as_str(), &mut ws, || async {
+        let rm = admin_post(
+            addr,
+            "/admin/allowlist",
+            json!({"db": db.as_str(), "action": "remove", "email": email}),
+        )
+        .await;
+        assert_eq!(rm.status(), reqwest::StatusCode::OK);
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec301_anonymous_access_disabled_subscriber_stops_receiving_pushes() -> anyhow::Result<()>
+{
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let writer_token = mint_token(addr, db.as_str()).await;
+    let suffix = uuid::Uuid::now_v7().simple();
+    let user_id = format!("u-s301n-{suffix}");
+    let token = mint_user_session(
+        &state.pool,
+        &user_id,
+        &format!("sec301-an-{suffix}@example.com"),
+    )
+    .await;
+    // Turn the minted session into an anonymous principal, opted in for `db`.
+    sqlx::query("UPDATE rtdb_auth.users SET anonymous = TRUE, email = NULL WHERE id = $1")
+        .bind(&user_id)
+        .execute(&state.pool)
+        .await?;
+    let set_anon = |enabled: bool| {
+        let pool = state.pool.clone();
+        let name = db.as_str().to_string();
+        async move {
+            sqlx::query("UPDATE rtdb_auth.databases SET anonymous_enabled = $1 WHERE name = $2")
+                .bind(enabled)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .expect("toggle anonymous access");
+        }
+    };
+    set_anon(true).await;
+
+    let mut ws = ws_connect(addr).await;
+    assert_eq!(
+        auth(&mut ws, &token, db.as_str()).await["type"],
+        json!("authOk")
+    );
+    subscribe_work_items(&mut ws).await;
+
+    assert_push_stops_after(addr, &writer_token, db.as_str(), &mut ws, || {
+        set_anon(false)
+    })
+    .await;
+    Ok(())
+}
