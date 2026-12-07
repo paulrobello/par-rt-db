@@ -567,10 +567,16 @@ spawned.
 
 `committer/lease.rs`. `db_ownership_key(db)` derives a stable `i64` from the
 first eight bytes of the database name's SHA-256. `acquire_ownership_lease`
-opens a dedicated pool with `max_connections(1)`, `min_connections(1)`, and no
-idle or lifetime timeout, then runs `pg_try_advisory_lock(key)` on it. The
-caller runs that database's committer **and all of its pollers** on this pool,
-so the lease and every write share one Postgres backend.
+opens a dedicated pool with `max_connections(1)`, `min_connections(0)`, and no
+idle or lifetime timeout, then runs `pg_try_advisory_lock(key)` on it. The pool
+keeps no minimum connection on purpose: a background maintenance task would race
+to re-take the advisory lock on a fresh backend after the lease backend died,
+silently re-owning the lease outside the committer's control, so the lease
+connection is opened only by the committer's own acquire (`lease.rs`). The
+caller runs that database's committer and its document writes on this pool, so
+the lease and every write share one Postgres backend. The pollers (scheduler,
+mutation-log cleanup, reaper, quota warmer) run on the main pool instead (see
+the split read pool below and `committer/mod.rs`).
 
 That single-backend coupling is what makes the guarantee structural rather than
 procedural:
@@ -1376,8 +1382,9 @@ the DB role (new — the server previously only ran `CREATE SCHEMA`/
 
 ## Hot config and dynamic CORS
 
-`config/` (hot config in `config/hot.rs`), `lib.rs`. Eight settings — `allowed_origins`, `session_ttl_days`,
-`max_file_size`, `idempotency_ttl_ms`, `change_log_max_rows`, plus the three ENH-011 quota caps
+`config/` (hot config defined in `config/hot.rs`, constructed into `AppState` by `state.rs`). Ten settings — `allowed_origins`, `session_ttl_days`,
+`max_file_size`, `idempotency_ttl_ms`, `change_log_max_rows`, the two HTTP rate-limit ceilings
+(`per_token_rpm`/`per_db_rpm`), plus the three ENH-011 quota caps
 (`maxTablesPerDb`/`maxStorageBytesPerDb`/`maxSubsPerDb`) — are
 runtime-mutable, held on `AppState` as `Arc<ArcSwap<HotConfig>>` and
 persisted in a single-row
