@@ -368,3 +368,119 @@ async fn schema_cache_converges_after_a_missed_invalidation() -> anyhow::Result<
     }
     Ok(())
 }
+
+/// Subscribes `query_id` on `items` through replica B and swallows the initial
+/// empty result, so the next `QueryUpdate` is a real change.
+async fn subscribe_peer_to_items(
+    cluster: &Cluster,
+    query_id: &str,
+) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<rtdb_server::protocol::ServerMessage>> {
+    let b = cluster.replica(ReplicaId::B);
+    assert!(
+        rtdb_server::notify::wait_listener_ready(
+            &b.instance_id,
+            rtdb_server::notify::WRITE_SET_CHANNEL,
+            RECOVER_WAIT,
+        )
+        .await,
+        "replica B's write-set listener did not come up"
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let query: rtdb_server::query::Query = serde_json::from_value(json!({ "table": "items" }))?;
+    b.state
+        .realtime
+        .committers
+        .subscribe(
+            cluster.db.as_str(),
+            rtdb_server::subs::next_conn_id(),
+            query_id.to_string(),
+            query,
+            tx,
+            rtdb_server::auth::PrincipalCtx::bypass(),
+        )
+        .await?;
+    let initial =
+        crate::multi_instance_stage4_test::await_query_update(&mut rx, query_id, RECOVER_WAIT)
+            .await
+            .expect("initial query update");
+    assert_eq!(
+        initial.as_array().map(Vec::len),
+        Some(0),
+        "table starts empty"
+    );
+    Ok(rx)
+}
+
+/// Inserts a row behind the committer's back, so no write set describes it and
+/// only a converging re-run of B's subscription can surface it.
+async fn insert_row_without_write_set(pool: &PgPool, db: &str) -> anyhow::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"db_{db}\".\"t_items\" (id, doc, created_at, version, f_title) \
+         VALUES ('qa102', '{{\"title\":\"qa102\"}}'::jsonb, 1, 1, 'qa102')"
+    )))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn notify_write_set_channel(pool: &PgPool, payload: &str) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(rtdb_server::notify::WRITE_SET_CHANNEL)
+        .bind(payload)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn assert_peer_converges(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rtdb_server::protocol::ServerMessage>,
+    query_id: &str,
+) {
+    let pushed = crate::multi_instance_stage4_test::await_query_update(rx, query_id, RECOVER_WAIT)
+        .await
+        .expect("replica B's subscription re-ran after the lossy invalidation");
+    assert_eq!(
+        pushed.as_array().map(Vec::len),
+        Some(1),
+        "B sees the new row"
+    );
+}
+
+/// QA-102: a spooled write set that is gone by the time the receiver loads it
+/// names no database, so the receiver must converge every live subscription
+/// instead of dropping the invalidation.
+#[tokio::test]
+async fn write_set_notification_with_a_lost_spool_row_refans_every_subscription()
+-> anyhow::Result<()> {
+    let cluster = Cluster::two(crate::multi_instance_stage4_test::items_schema(false)).await;
+    let mut rx = subscribe_peer_to_items(&cluster, "q-lost-spool").await?;
+    let pool = cluster.replica(ReplicaId::A).state.pool.clone();
+
+    insert_row_without_write_set(&pool, cluster.db.as_str()).await?;
+    notify_write_set_channel(&pool, &uuid::Uuid::now_v7().to_string()).await?;
+
+    assert_peer_converges(&mut rx, "q-lost-spool").await;
+    Ok(())
+}
+
+/// QA-102: the publisher's fallback when it cannot spool an oversized write
+/// set is a compact `all: true` payload, which re-runs that database's
+/// subscriptions on the receiver.
+#[tokio::test]
+async fn db_only_write_set_invalidation_refans_the_database() -> anyhow::Result<()> {
+    let cluster = Cluster::two(crate::multi_instance_stage4_test::items_schema(false)).await;
+    let mut rx = subscribe_peer_to_items(&cluster, "q-db-only").await?;
+    let pool = cluster.replica(ReplicaId::A).state.pool.clone();
+
+    insert_row_without_write_set(&pool, cluster.db.as_str()).await?;
+    let payload = json!({
+        "instanceId": "some-other-replica",
+        "db": cluster.db.as_str(),
+        "writeSet": { "tables": [], "docs": [], "ops": [] },
+        "all": true,
+    });
+    notify_write_set_channel(&pool, &payload.to_string()).await?;
+
+    assert_peer_converges(&mut rx, "q-db-only").await;
+    Ok(())
+}

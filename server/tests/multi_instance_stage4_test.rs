@@ -101,7 +101,7 @@ async fn rate_budget_is_shared_across_replicas() -> anyhow::Result<()> {
 /// The items schema the ownership tests push. `owner_field` is set (and the
 /// `owner` field declared — ownerField must name a declared field) so the
 /// forwarded-principal test can assert identity stamping on the owner.
-fn items_schema(with_owner_field: bool) -> rtdb_server::schema::SchemaDef {
+pub fn items_schema(with_owner_field: bool) -> rtdb_server::schema::SchemaDef {
     let (fields, owner_field) = if with_owner_field {
         (
             serde_json::json!({ "title": { "type": "string" }, "owner": { "type": "string" } }),
@@ -416,7 +416,7 @@ async fn forwarded_push_schema_reply_larger_than_notify_cap() -> anyhow::Result<
 }
 
 /// Drain `rx` until a `QueryUpdate` for `query_id` arrives or `within` elapses.
-async fn await_query_update(
+pub async fn await_query_update(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<rtdb_server::protocol::ServerMessage>,
     query_id: &str,
     within: std::time::Duration,

@@ -174,6 +174,13 @@ pub struct WriteSetNotifyPayload {
     pub instance_id: String,
     pub db: String,
     pub write_set: WriteSet,
+    /// Set when the publisher could not spool a write set too large to travel
+    /// inline: `write_set` is then empty and the receiver re-runs every
+    /// subscription on `db` instead (QA-102). Absent on the wire otherwise, and
+    /// a replica that predates the field decodes the payload and its empty
+    /// write set invalidates nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
 
 /// One NOTIFY payload per `DocOp`. `camelCase` on the wire for consistency with
@@ -348,6 +355,7 @@ pub async fn publish_write_set(pool: &PgPool, instance_id: &str, db: &str, write
         instance_id: instance_id.to_string(),
         db: db.to_string(),
         write_set: write_set.clone(),
+        all: false,
     };
     let json = match serde_json::to_string(&payload) {
         Ok(s) => s,
@@ -361,7 +369,28 @@ pub async fn publish_write_set(pool: &PgPool, instance_id: &str, db: &str, write
     } else {
         match crate::forward::spool_broadcast(pool, "writeset", &json).await {
             Ok(id) => id.to_string(),
-            Err(_) => return,
+            Err(e) => {
+                // Dropping the invalidation would leave peer subscriptions
+                // stale until the next write touches their tables, so ask
+                // them to re-run the whole db instead.
+                tracing::warn!(
+                    db = %db,
+                    error = %e,
+                    "notify: write-set spool failed; publishing db-only invalidation"
+                );
+                let db_only = WriteSetNotifyPayload {
+                    write_set: WriteSet::default(),
+                    all: true,
+                    ..payload
+                };
+                match serde_json::to_string(&db_only) {
+                    Ok(json) => json,
+                    Err(e) => {
+                        tracing::warn!(db = %db, error = %e, "notify: db-only invalidation failed to serialize; skipping");
+                        return;
+                    }
+                }
+            }
         }
     };
     if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
@@ -710,6 +739,10 @@ pub async fn run_write_set_listener(
     .await;
 }
 
+/// Pause before the single retry of a failed schema fetch while applying a
+/// write-set invalidation.
+const SCHEMA_FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 struct WriteSetHandler {
     pool: PgPool,
     subs: Arc<crate::subs::SubscriptionManager>,
@@ -744,7 +777,17 @@ impl ListenerHandler for WriteSetHandler {
             };
             match crate::forward::spool_load_broadcast(&self.pool, id, "writeset").await {
                 Some(body) => body,
-                None => return,
+                None => {
+                    // The row is gone or unreadable, so the db it named is
+                    // unknown: converge every live subscription rather than
+                    // drop the invalidation.
+                    tracing::warn!(
+                        spool_id = %id,
+                        "write-set listener: spooled write set unavailable; re-running every subscription"
+                    );
+                    refan_all_dbs(&self.pool, &self.subs, &self.schemas).await;
+                    return;
+                }
             }
         };
         let payload = match serde_json::from_str::<WriteSetNotifyPayload>(&json) {
@@ -766,20 +809,33 @@ impl ListenerHandler for WriteSetHandler {
         if !self.subs.has_db(&payload.db).await {
             return;
         }
-        let schema = match self.schemas.get(&self.pool, &payload.db).await {
-            Ok(schema) => schema,
-            Err(e) => {
-                tracing::warn!(
-                    db = %payload.db,
-                    error = %e,
-                    "write-set listener: schema fetch failed; skipping invalidation"
-                );
-                return;
+        let (schema, schema_recovered) = match self.schemas.get(&self.pool, &payload.db).await {
+            Ok(schema) => (schema, false),
+            Err(first) => {
+                tokio::time::sleep(SCHEMA_FETCH_RETRY_DELAY).await;
+                match self.schemas.get(&self.pool, &payload.db).await {
+                    Ok(schema) => (schema, true),
+                    Err(e) => {
+                        tracing::warn!(
+                            db = %payload.db,
+                            first_error = %first,
+                            error = %e,
+                            "write-set listener: schema fetch failed twice; skipping invalidation"
+                        );
+                        return;
+                    }
+                }
             }
         };
-        self.subs
-            .fan_out(&self.pool, &payload.db, &schema, &payload.write_set)
-            .await;
+        // A recovered fetch means the first failure may have hidden a schema
+        // change, so converge the db instead of trusting the write set.
+        if payload.all || schema_recovered {
+            self.subs.refan(&self.pool, &payload.db, &schema).await;
+        } else {
+            self.subs
+                .fan_out(&self.pool, &payload.db, &schema, &payload.write_set)
+                .await;
+        }
     }
 }
 
