@@ -102,6 +102,7 @@ async fn side_table_request_guards_skip_warm_ddl_and_preserve_self_healing() -> 
     db::create_database(&state.pool, &db).await?;
     let schema = pg_schema(&db);
     for (guard, table) in [
+        (SideTableGuard::Scheduler, "scheduled_txns"),
         (SideTableGuard::Workflows, "workflows"),
         (SideTableGuard::Storage, "storage"),
         (SideTableGuard::ChangeLog, "changes"),
@@ -120,6 +121,9 @@ async fn side_table_request_guards_skip_warm_ddl_and_preserve_self_healing() -> 
             .await?;
         assert!(absent, "warm {guard:?} guard must not run DDL");
         match guard {
+            SideTableGuard::Scheduler => {
+                rtdb_server::scheduler::ensure_table(&state.pool, &db).await?
+            }
             SideTableGuard::Workflows => {
                 rtdb_server::workflows::ensure_table(&state.pool, &db).await?
             }

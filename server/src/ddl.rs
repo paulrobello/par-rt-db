@@ -61,6 +61,7 @@ pub(crate) async fn ensure_module_table(
 /// Independent request-path initialization sets. Startup ensures bypass this memo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SideTableGuard {
+    Scheduler,
     Workflows,
     Storage,
     ChangeLog,
@@ -93,6 +94,7 @@ pub async fn ensure_side_table(
 ) -> Result<(), RtDbError> {
     ensure_side_table_with(guard, pool, db, async {
         match guard {
+            SideTableGuard::Scheduler => crate::scheduler::ensure_table(pool, db).await,
             SideTableGuard::Workflows => crate::workflows::ensure_table(pool, db).await,
             SideTableGuard::Storage => crate::storage::ensure_table(pool, db).await,
             SideTableGuard::ChangeLog => crate::change_log::ensure_table(pool, db).await,
