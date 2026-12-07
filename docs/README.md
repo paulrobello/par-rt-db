@@ -14,6 +14,9 @@ contribution.
 - [`atomic-counter.md`](atomic-counter.md) — the `adjustCounter` transaction step: atomic bounded counter updates inside the same transaction as related document writes.
 - [`transaction-deadlines.md`](transaction-deadlines.md) — the `expectBefore` transaction step: reject a transaction whose authoritative commit-time clock has reached an absolute epoch-millisecond deadline.
 - [`transaction-field-guards.md`](transaction-field-guards.md) — the read-only `expectFields` transaction step: require selected values on one live row to match exactly without writing it.
+- [`FLAP_CAPTURE.md`](FLAP_CAPTURE.md) — the procedure for capturing and reading one episode of the recurring database-stall flap on the prod host, and the log fingerprints the degradation watchdogs leave behind.
+- [`coverage-floors.md`](coverage-floors.md) — the coverage floors on the client-mirror in-memory engine directories, how they were measured, and where each is enforced.
+- [`fable/`](fable/) and [`opus/`](opus/) — audit-era implementation plans (`ARC-*`, `ENH-*`). They are historical once their cards close: the code, `FEATURE_MATRIX.md` and `ARCHITECTURE.md` are the current record.
 
 ## Generated API references
 

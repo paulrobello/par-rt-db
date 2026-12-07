@@ -171,6 +171,11 @@ timing budget cannot hold under instrumentation. Run a single leg with
 `make coverage-rust`, `coverage-ts`, `coverage-dashboard`, `coverage-python`,
 or `coverage-go`.
 
+The client-mirror in-memory engine directories also carry enforced coverage
+floors, which are separate from this report-only measurement. See
+[`docs/coverage-floors.md`](docs/coverage-floors.md) for the floors and where each
+is enforced.
+
 ## Benchmarks
 
 ENH-033 adds a two-layer benchmark harness, deliberately excluded from
