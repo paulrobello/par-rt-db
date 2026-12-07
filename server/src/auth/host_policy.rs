@@ -188,7 +188,7 @@ pub fn insert(ctx: &PrincipalCtx, table: &str, doc: &Map<String, Value>) -> Resu
 /// `ack_note` (same unbounded-string class, capped here rather than leaning
 /// on downstream document-size quotas). Values are opaque to the server, so
 /// the cap only needs to comfortably exceed any real id or note format.
-const MAX_CLAIM_ID_LEN: usize = 128;
+const MAX_STAMP_LEN: usize = 128;
 
 pub fn patch(
     ctx: &PrincipalCtx,
@@ -202,68 +202,86 @@ pub fn patch(
     };
     let allowed = match table {
         "agents" => own_agent(previous, host) && own_agent(&Value::Object(candidate.clone()), host),
-        "messages" => {
-            routing(previous).is_some()
-                && fields
-                    .iter()
-                    .all(|(key, value)| candidate.get(key) == Some(value))
-                && previous.as_object().is_some_and(|old| {
-                    // An unset optional field is an absent key, so a delivered
-                    // claim stamping `claim_id` onto a doc stored without it
-                    // grows the candidate by exactly that one key.
-                    candidate.len()
-                        == old.len()
-                            + usize::from(
-                                candidate.contains_key("claim_id") && !old.contains_key("claim_id"),
-                            )
-                        && old.iter().all(|(key, value)| {
-                            fields.contains_key(key) || candidate.get(key) == Some(value)
-                        })
-                })
-                && text(previous, "host") == Some(host)
-                && match fields.get("state").and_then(Value::as_str) {
-                    Some("delivered") => {
-                        text(previous, "state") == Some("queued")
-                            && positive(fields.get("delivered_ms"))
-                            && match fields.len() {
-                                2 => true,
-                                3 => fields.get("claim_id").is_some_and(|v| {
-                                    v.as_str().is_some_and(|id| id.len() <= MAX_CLAIM_ID_LEN)
-                                }),
-                                _ => false,
-                            }
-                    }
-                    Some("acked") => {
-                        matches!(text(previous, "state"), Some("queued" | "delivered"))
-                            && fields.len() == 3
-                            && positive(fields.get("acked_ms"))
-                            && fields.get("ack_note").is_some_and(|v| {
-                                v.as_str()
-                                    .is_some_and(|note| note.len() <= MAX_CLAIM_ID_LEN)
-                            })
-                    }
-                    Some("expired") => {
-                        // Terminal non-delivery for a row nobody has claimed
-                        // (par-mesh's gone-session sweep). Exact one-field
-                        // shape, and no transition starts from `expired`.
-                        text(previous, "state") == Some("queued") && fields.len() == 1
-                    }
-                    Some("queued") => {
-                        // Redelivery revert: a channel push failure un-claims a
-                        // row it delivered on this host so the drain surfaces
-                        // can re-deliver it. Exact reset shape only — a caller
-                        // can requeue a delivered row, never an acked one, and
-                        // cannot smuggle any other field into the transition.
-                        text(previous, "state") == Some("delivered")
-                            && fields.len() == 2
-                            && fields.get("delivered_ms").and_then(Value::as_f64) == Some(0.0)
-                    }
-                    _ => false,
-                }
-        }
+        "messages" => message_patch_allowed(host, previous, candidate, fields),
         _ => false,
     };
     if allowed { Ok(()) } else { Err(denied()) }
+}
+
+/// Invariants every message patch must hold regardless of the target state:
+/// the stored row routes, this host is its recipient, the candidate carries
+/// every patched field, and the patch changed nothing else. Only then does the
+/// per-state rule decide which transition is admitted.
+fn message_patch_allowed(
+    host: &str,
+    previous: &Value,
+    candidate: &Map<String, Value>,
+    fields: &Map<String, Value>,
+) -> bool {
+    routing(previous).is_some()
+        && fields
+            .iter()
+            .all(|(key, value)| candidate.get(key) == Some(value))
+        && previous.as_object().is_some_and(|old| {
+            // An unset optional field is an absent key, so a delivered
+            // claim stamping `claim_id` onto a doc stored without it
+            // grows the candidate by exactly that one key.
+            candidate.len()
+                == old.len()
+                    + usize::from(
+                        candidate.contains_key("claim_id") && !old.contains_key("claim_id"),
+                    )
+                && old.iter().all(|(key, value)| {
+                    fields.contains_key(key) || candidate.get(key) == Some(value)
+                })
+        })
+        && text(previous, "host") == Some(host)
+        && match fields.get("state").and_then(Value::as_str) {
+            Some("delivered") => allow_delivered(previous, fields),
+            Some("acked") => allow_acked(previous, fields),
+            Some("expired") => allow_expired(previous, fields),
+            Some("queued") => allow_queued(previous, fields),
+            _ => false,
+        }
+}
+
+/// `queued -> delivered`, optionally stamping a bounded string `claim_id`.
+fn allow_delivered(previous: &Value, fields: &Map<String, Value>) -> bool {
+    text(previous, "state") == Some("queued")
+        && positive(fields.get("delivered_ms"))
+        && match fields.len() {
+            2 => true,
+            3 => fields
+                .get("claim_id")
+                .is_some_and(|v| v.as_str().is_some_and(|id| id.len() <= MAX_STAMP_LEN)),
+            _ => false,
+        }
+}
+
+/// `queued | delivered -> acked`, stamping a bounded string `ack_note`.
+fn allow_acked(previous: &Value, fields: &Map<String, Value>) -> bool {
+    matches!(text(previous, "state"), Some("queued" | "delivered"))
+        && fields.len() == 3
+        && positive(fields.get("acked_ms"))
+        && fields
+            .get("ack_note")
+            .is_some_and(|v| v.as_str().is_some_and(|note| note.len() <= MAX_STAMP_LEN))
+}
+
+/// Terminal non-delivery for a row nobody has claimed (par-mesh's gone-session
+/// sweep). Exact one-field shape, and no transition starts from `expired`.
+fn allow_expired(previous: &Value, fields: &Map<String, Value>) -> bool {
+    text(previous, "state") == Some("queued") && fields.len() == 1
+}
+
+/// Redelivery revert: a channel push failure un-claims a row it delivered on
+/// this host so the drain surfaces can re-deliver it. Exact reset shape only —
+/// a caller can requeue a delivered row, never an acked one, and cannot smuggle
+/// any other field into the transition.
+fn allow_queued(previous: &Value, fields: &Map<String, Value>) -> bool {
+    text(previous, "state") == Some("delivered")
+        && fields.len() == 2
+        && fields.get("delivered_ms").and_then(Value::as_f64) == Some(0.0)
 }
 
 fn positive(value: Option<&Value>) -> bool {
@@ -407,7 +425,7 @@ mod tests {
         );
         // SEC-004: the stamp is length-capped at the policy layer — at the
         // cap passes, one past it fails closed like a non-string value.
-        let at_cap = "x".repeat(MAX_CLAIM_ID_LEN);
+        let at_cap = "x".repeat(MAX_STAMP_LEN);
         assert!(
             try_message_patch(
                 &queued_message(""),
@@ -415,7 +433,7 @@ mod tests {
             )
             .is_ok()
         );
-        let over_cap = "x".repeat(MAX_CLAIM_ID_LEN + 1);
+        let over_cap = "x".repeat(MAX_STAMP_LEN + 1);
         assert!(
             try_message_patch(
                 &queued_message(""),
@@ -432,7 +450,7 @@ mod tests {
         let mut delivered = queued_message("");
         delivered["state"] = json!("delivered");
         delivered["delivered_ms"] = json!(2);
-        let at_cap = "y".repeat(MAX_CLAIM_ID_LEN);
+        let at_cap = "y".repeat(MAX_STAMP_LEN);
         assert!(
             try_message_patch(
                 &delivered,
@@ -440,7 +458,7 @@ mod tests {
             )
             .is_ok()
         );
-        let over_cap = "y".repeat(MAX_CLAIM_ID_LEN + 1);
+        let over_cap = "y".repeat(MAX_STAMP_LEN + 1);
         assert!(
             try_message_patch(
                 &delivered,
