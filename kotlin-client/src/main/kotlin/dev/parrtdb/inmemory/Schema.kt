@@ -16,8 +16,10 @@ fun FieldType.equalTo(other: FieldType): Boolean {
     if (kind != other.kind || table != other.table || dimensions != other.dimensions) return false
     if (onDelete != other.onDelete) return false
     if (!strictValueEq(value, other.value)) return false
-    if ((inner == null) != (other.inner == null)) return false
-    if (inner != null && !inner.equalTo(other.inner!!)) return false
+    val innerType = inner
+    val otherInnerType = other.inner
+    if ((innerType == null) != (otherInnerType == null)) return false
+    if (innerType != null && otherInnerType != null && !innerType.equalTo(otherInnerType)) return false
     if (variants.size != other.variants.size) return false
     for (i in variants.indices) if (!variants[i].equalTo(other.variants[i])) return false
     if (fields.size != other.fields.size) return false

@@ -213,7 +213,7 @@ extension RtDbClient {
                 // Best-effort: a failed send means the session is dying — the
                 // entry stays registered and the next session's replay covers
                 // it (the rust driver replays from `subs`, same as here).
-                try? await transport.send(try Self.frame(.subscribe(queryId: queryId, query: query)))
+                await sendBestEffort("subscribe", .subscribe(queryId: queryId, query: query), on: transport)
             }
         }
         // Watch-channel parity: a late joiner's `current` (and stream) start
@@ -251,7 +251,7 @@ extension RtDbClient {
         subscriptionOrder.removeAll { $0 == key }
         if let transport = currentTransport, state == .connected {
             // Best-effort — the server drops the shape with the socket anyway.
-            try? await transport.send(try Self.frame(.unsubscribe(queryId: entry.queryId)))
+            await sendBestEffort("unsubscribe", .unsubscribe(queryId: entry.queryId), on: transport)
         }
     }
 

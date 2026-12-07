@@ -650,18 +650,33 @@ impl Committers {
             .await?
             .ok_or_else(|| RtDbError::not_found("database is not registered"))?;
         if let Err(error) = self.barrier(db).await {
-            let _ = crate::db::clear_quiesce(&self.pool, db, generation).await;
+            self.rollback_quiesce(db, generation).await;
             return Err(error);
         }
         let lease = match crate::db::acquire_quiesce_lock(&self.pool, db).await {
             Ok(lease) => lease,
             Err(error) => {
-                let _ = crate::db::clear_quiesce(&self.pool, db, generation).await;
+                self.rollback_quiesce(db, generation).await;
                 return Err(error);
             }
         };
         leases.insert(db.to_owned(), lease);
         Ok(generation)
+    }
+
+    /// Undo a `quiesce` that failed after it flagged the database. The caller
+    /// is already returning its own error, so a failed clear is logged rather
+    /// than propagated: it leaves the database quiesced until an operator
+    /// calls `unquiesce` with this generation.
+    async fn rollback_quiesce(&self, db: &str, generation: i64) {
+        if let Err(error) = crate::db::clear_quiesce(&self.pool, db, generation).await {
+            tracing::error!(
+                db = %db,
+                generation,
+                error = %error,
+                "quiesce rollback failed; database may remain quiesced"
+            );
+        }
     }
 
     pub async fn unquiesce(&self, db: &str, generation: i64) -> Result<(), RtDbError> {
@@ -697,7 +712,7 @@ impl Committers {
         match (cleared, held_locally) {
             (Some(true), true) => crate::db::release_quiesce_lock(lease, db).await,
             (Some(true), false) => {
-                let _ = crate::db::release_quiesce_lock(lease, db).await;
+                log_quiesce_lock_release_failure(db, generation, lease).await;
                 Ok(())
             }
             // Validation failed or the generation moved under the clear: a
@@ -710,7 +725,7 @@ impl Committers {
                 ))
             }
             (Some(false), false) | (None, false) => {
-                let _ = crate::db::release_quiesce_lock(lease, db).await;
+                log_quiesce_lock_release_failure(db, generation, lease).await;
                 Err(RtDbError::conflict(
                     "quiesce generation is stale or database is not quiesced",
                 ))
@@ -1484,6 +1499,21 @@ impl Committers {
                 reclaim_idle_pass(&pool, &subs, &channels, threshold).await;
             }
         }))
+    }
+}
+
+/// Hand back a transient recovery lease taken by `unquiesce`. The caller's
+/// outcome does not depend on the release, so a failure is logged. The
+/// connection is dropped with the failed call, which ends its Postgres session
+/// and frees the advisory lock.
+async fn log_quiesce_lock_release_failure(db: &str, generation: i64, lease: sqlx::PgConnection) {
+    if let Err(error) = crate::db::release_quiesce_lock(lease, db).await {
+        tracing::error!(
+            db = %db,
+            generation,
+            error = %error,
+            "quiesce lock release failed; the lock stays held until its connection closes"
+        );
     }
 }
 

@@ -681,6 +681,8 @@ func jsonNumberI64(n wire.Number) (int64, error) {
 
 // jsonNumberF64 reads a wire.Number as a float64 (any spelling).
 func jsonNumberF64(n wire.Number) float64 {
+	// The literal was validated by the JSON decoder, so the only possible
+	// error is ErrRange, for which ParseFloat returns ±Inf.
 	f, _ := strconv.ParseFloat(string(n), 64)
 	return f
 }

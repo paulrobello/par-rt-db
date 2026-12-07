@@ -47,6 +47,9 @@ func fieldNumber(value wire.Number) (*big.Int, float64) {
 	if integer, err := strconv.ParseUint(text, 10, 64); err == nil {
 		return new(big.Int).SetUint64(integer), float64(integer)
 	}
+	// A wire.Number is a literal the JSON decoder already accepted, so the only
+	// possible ParseFloat error is ErrRange, which still returns ±Inf; the
+	// IsInf guard below handles that case.
 	number, _ := strconv.ParseFloat(text, 64)
 	if !math.IsInf(number, 0) && !math.IsNaN(number) && math.Trunc(number) == number && math.Abs(number) < math.Exp2(127) {
 		integer, _ := new(big.Float).SetFloat64(number).Int(nil)

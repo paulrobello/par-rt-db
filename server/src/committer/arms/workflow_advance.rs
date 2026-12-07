@@ -4,6 +4,31 @@ use crate::committer::*;
 
 use super::workflow::failed_outcome;
 
+/// What the advance loop does after a step handler returns.
+enum Flow {
+    /// The run is still `running` and the next step is due now.
+    Continue,
+    /// The run was parked, released to `pending`, finished, or failed.
+    Return,
+}
+
+/// The per-advance state a txn step needs that is not part of the row: the
+/// resolved schema, the fire-time principal, the admission epoch, and the
+/// pending storage-quota rejection (consumed by the first txn attempt).
+struct TxnRun<'a> {
+    schema: &'a crate::schema::SchemaDef,
+    fire_ctx: &'a PrincipalCtx,
+    admission_epoch: i64,
+    quota_err: Option<RtDbError>,
+}
+
+/// `now + delay_ms` as a gate timestamp. A serde-accepted `u64` above
+/// `i64::MAX` would wrap negative on the cast and make the gate instantly
+/// due, so the delay is clamped first and the sum saturates.
+fn next_gate(now: i64, delay_ms: u64) -> i64 {
+    now.saturating_add(delay_ms.min(i64::MAX as u64) as i64)
+}
+
 /// Advance a claimed workflow run (FM-29). Executes the current step's txn
 /// as the system (bypass) principal — same fire path as `handle_scheduled` —
 /// publishes through the tap sites with `source = "workflow"`, and loops
@@ -70,6 +95,12 @@ pub(in crate::committer) async fn handle_workflow_advance(
     {
         quota_err = Some(e);
     }
+    let mut run = TxnRun {
+        schema: &schema,
+        fire_ctx: &fire_ctx,
+        admission_epoch,
+        quota_err,
+    };
     loop {
         // Cancel/terminal check at each step boundary (spec §Semantics): a
         // row cancelled or deleted out from under a running advance stops it.
@@ -88,244 +119,292 @@ pub(in crate::committer) async fn handle_workflow_advance(
             return Ok(());
         };
         let retry = step.retry.unwrap_or_default();
-        if let Some(sig) = &step.await_signal {
-            // awaitSignal: side-table only — no document writes, no taps
-            // (spec §Server design). The wake discriminator is the claimed
-            // row itself: `signal_payload` set = delivered, else
-            // `waited_since` NULL = first arrival, set = gate expired.
+        // Owned, so the handlers can mutate `row` while using it.
+        let await_signal = step.await_signal.clone();
+        let flow = match await_signal {
+            Some(sig) => advance_signal_step(ctx, &mut row, &sig, retry).await?,
+            None => advance_txn_step(ctx, &mut row, retry, &mut run).await?,
+        };
+        if let Flow::Return = flow {
+            return Ok(());
+        }
+    }
+}
+
+/// The outcome record for the current step succeeding, carrying the delivered
+/// signal payload on an awaitSignal step.
+fn success_record(
+    row: &crate::workflows::WorkflowRow,
+    now: i64,
+    signal: Option<serde_json::Value>,
+) -> crate::protocol::StepOutcome {
+    crate::protocol::StepOutcome {
+        step_index: row.current_step,
+        status: crate::protocol::OutcomeStatus::Success,
+        attempts: row.attempts + 1,
+        at: now,
+        error: None,
+        signal,
+    }
+}
+
+/// The outcome record for the current step exhausting its attempts.
+fn failure_record(
+    row: &crate::workflows::WorkflowRow,
+    now: i64,
+    error: String,
+) -> crate::protocol::StepOutcome {
+    crate::protocol::StepOutcome {
+        step_index: row.current_step,
+        status: crate::protocol::OutcomeStatus::Failed,
+        attempts: row.attempts,
+        at: now,
+        error: Some(error),
+        signal: None,
+    }
+}
+
+/// After a step's success was recorded and `row` moved to the next step:
+/// release the run to `pending` when that step is gated into the future,
+/// otherwise keep looping in this turn.
+async fn release_or_continue(
+    ctx: &CommitterCtx,
+    row: &crate::workflows::WorkflowRow,
+    now: i64,
+) -> Result<Flow, RtDbError> {
+    let next = &row.spec.steps[row.current_step as usize];
+    let gate = next_gate(now, next.sleep_before_ms.unwrap_or(0));
+    if gate > now_ms() {
+        crate::workflows::set_pending(&ctx.pool, &ctx.db, &row.id, gate).await?;
+        return Ok(Flow::Return);
+    }
+    Ok(Flow::Continue)
+}
+
+/// One awaitSignal step: side-table only — no document writes, no taps
+/// (spec §Server design). The wake discriminator is the claimed row itself:
+/// `signal_payload` set = delivered, else `waited_since` NULL = first arrival,
+/// set = gate expired.
+async fn advance_signal_step(
+    ctx: &CommitterCtx,
+    row: &mut crate::workflows::WorkflowRow,
+    sig: &crate::protocol::AwaitSignalSpec,
+    retry: crate::protocol::StepRetry,
+) -> Result<Flow, RtDbError> {
+    let now = now_ms();
+    if let Some(payload) = row.signal_payload.take() {
+        ctx.metrics
+            .record_workflow_step(crate::metrics::WorkflowStepOutcome::Success);
+        let finished = row.current_step as usize + 1 >= row.spec.steps.len();
+        let record = success_record(row, now, Some(payload));
+        if finished {
+            crate::workflows::finalize_success(&ctx.pool, &ctx.db, &row.id, &record).await?;
+            return Ok(Flow::Return);
+        }
+        crate::workflows::record_signal_success(
+            &ctx.pool,
+            &ctx.db,
+            &row.id,
+            row.current_step + 1,
+            &record,
+        )
+        .await?;
+        row.current_step += 1;
+        row.attempts = 0;
+        row.waited_since = None;
+        row.wait_name = None;
+        return release_or_continue(ctx, row, now).await;
+    }
+    // An omitted timeoutMs is never due — cancel is the only escape.
+    let timeout_gate = match sig.timeout_ms {
+        Some(ms) => next_gate(now, ms),
+        None => i64::MAX,
+    };
+    if row.waited_since.is_none() {
+        // First arrival (or crash-recovered boundary): park.
+        crate::workflows::park_waiting(
+            &ctx.pool,
+            &ctx.db,
+            &row.id,
+            row.attempts,
+            &sig.name,
+            timeout_gate,
+        )
+        .await?;
+        return Ok(Flow::Return);
+    }
+    // The row parked and its gate expired: a timed-out attempt. A
+    // retry waits the FULL timeoutMs again — never backoff.
+    row.attempts += 1;
+    if row.attempts < retry.max_attempts {
+        crate::workflows::park_waiting(
+            &ctx.pool,
+            &ctx.db,
+            &row.id,
+            row.attempts,
+            &sig.name,
+            timeout_gate,
+        )
+        .await?;
+        ctx.metrics
+            .record_workflow_step(crate::metrics::WorkflowStepOutcome::Retry);
+        return Ok(Flow::Return);
+    }
+    let error = format!("awaitSignal '{}' timed out", sig.name);
+    let record = failure_record(row, now, error.clone());
+    crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &record, &error).await?;
+    ctx.metrics
+        .record_workflow_step(crate::metrics::WorkflowStepOutcome::Fail);
+    Ok(Flow::Return)
+}
+
+/// One txn step: execute it, publish the taps, and either advance, retry with
+/// backoff, or fail the run. The `execute_txn_with_side` call stays in this
+/// arm, which keeps every workflow write inside the committer's turn.
+async fn advance_txn_step(
+    ctx: &CommitterCtx,
+    row: &mut crate::workflows::WorkflowRow,
+    retry: crate::protocol::StepRetry,
+    run: &mut TxnRun<'_>,
+) -> Result<Flow, RtDbError> {
+    // ENH-047: the audit and webhook side-writes run INSIDE the write's
+    // transaction (the outbox guarantee), so this arm's tap skips them.
+    let side = crate::txn::TxnSideWrites {
+        source: "workflow",
+        audit: ctx.audit_log_enabled,
+        webhooks: ctx.webhooks_enabled,
+    };
+    // Every step carries exactly one of txn/awaitSignal (submit-time
+    // `validate_spec`); the caller handled the latter. A txn-less step here
+    // is a corrupt row — mark failed rather than panic the committer task,
+    // mirroring the out-of-range guard in the caller.
+    let Some(txn) = row
+        .spec
+        .steps
+        .get(row.current_step as usize)
+        .and_then(|step| step.txn.as_ref())
+    else {
+        let outcome = failed_outcome(row, "step has neither txn nor awaitSignal");
+        crate::workflows::mark_failed(
+            &ctx.pool,
+            &ctx.db,
+            &row.id,
+            &outcome,
+            "workflow step missing txn",
+        )
+        .await?;
+        return Ok(Flow::Return);
+    };
+    let exec = match run.quota_err.take() {
+        Some(e) => Err(e),
+        None => {
+            crate::txn::execute_txn_with_side(
+                &ctx.pool,
+                &ctx.db,
+                run.schema,
+                txn,
+                run.fire_ctx,
+                None,
+                side,
+                // ENH-048: system arm — no idem key, exempt from the freeze gate.
+                crate::txn::MutatePreamble {
+                    admission_epoch: Some(run.admission_epoch),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+    match exec {
+        Ok(outcome) => {
+            // Four-tap publication (fan_out → op-feed → [audit+webhook
+            // already done in-transaction] → quota-refresh). System-started
+            // runs advance as the system principal (`owner = None`); a
+            // user-started run (SEC-001) publishes with the enqueuer's user
+            // id so the op-feed attributes the writes correctly.
+            // `source = "workflow"` distinguishes them from
+            // scheduled/ttl/migrate in delivered payloads.
+            publish_taps_skip_side_writes(
+                ctx,
+                run.schema,
+                &outcome.write_set,
+                run.fire_ctx.user_id.as_deref(),
+                "workflow",
+                true,
+                true,
+                side,
+            )
+            .await;
+            ctx.metrics
+                .record_workflow_step(crate::metrics::WorkflowStepOutcome::Success);
             let now = now_ms();
-            if let Some(payload) = row.signal_payload.take() {
-                ctx.metrics
-                    .record_workflow_step(crate::metrics::WorkflowStepOutcome::Success);
-                let finished = row.current_step as usize + 1 >= row.spec.steps.len();
-                let record = crate::protocol::StepOutcome {
-                    step_index: row.current_step,
-                    status: crate::protocol::OutcomeStatus::Success,
-                    attempts: row.attempts + 1,
-                    at: now,
-                    error: None,
-                    signal: Some(payload),
-                };
-                if finished {
-                    crate::workflows::finalize_success(&ctx.pool, &ctx.db, &row.id, &record)
-                        .await?;
-                    return Ok(());
-                }
-                crate::workflows::record_signal_success(
-                    &ctx.pool,
-                    &ctx.db,
-                    &row.id,
-                    row.current_step + 1,
-                    &record,
-                )
-                .await?;
-                row.current_step += 1;
-                row.attempts = 0;
-                row.waited_since = None;
-                row.wait_name = None;
-                // Same next-gate logic as the txn path:
-                let next = &row.spec.steps[row.current_step as usize];
-                // Clamp before the u64→i64 cast: a serde-accepted u64 above
-                // i64::MAX would wrap negative ⇒ an instantly-due gate.
-                let sleep_ms = next.sleep_before_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
-                let gate = now.saturating_add(sleep_ms);
-                if gate > now_ms() {
-                    crate::workflows::set_pending(&ctx.pool, &ctx.db, &row.id, gate).await?;
-                    return Ok(());
-                }
-                continue;
+            let finished = row.current_step as usize + 1 >= row.spec.steps.len();
+            let record = success_record(row, now, None);
+            if finished {
+                crate::workflows::finalize_success(&ctx.pool, &ctx.db, &row.id, &record).await?;
+                return Ok(Flow::Return);
             }
-            // Timeout gate, clamped like the sleep gate (u64→i64 wrap
-            // hazard); an omitted timeoutMs is never due — cancel is the
-            // only escape.
-            let timeout_gate = match sig.timeout_ms {
-                Some(ms) => now.saturating_add(ms.min(i64::MAX as u64) as i64),
-                None => i64::MAX,
-            };
-            if row.waited_since.is_none() {
-                // First arrival (or crash-recovered boundary): park.
-                crate::workflows::park_waiting(
-                    &ctx.pool,
-                    &ctx.db,
-                    &row.id,
-                    row.attempts,
-                    &sig.name,
-                    timeout_gate,
-                )
-                .await?;
-                return Ok(());
-            }
-            // The row parked and its gate expired: a timed-out attempt. A
-            // retry waits the FULL timeoutMs again — never backoff.
+            // Write the boundary while staying `running` (the scheduler
+            // only claims `pending` rows), then compute the next gate:
+            // due now → keep looping; future → release to `pending`.
+            crate::workflows::record_step_success(
+                &ctx.pool,
+                &ctx.db,
+                &row.id,
+                row.current_step + 1,
+                &record,
+            )
+            .await?;
+            row.current_step += 1;
+            row.attempts = 0;
+            release_or_continue(ctx, row, now).await
+        }
+        Err(err) => {
+            let now = now_ms();
             row.attempts += 1;
             if row.attempts < retry.max_attempts {
-                crate::workflows::park_waiting(
+                let backoff = crate::workflows::backoff_ms(&retry, row.attempts);
+                crate::workflows::schedule_retry(
                     &ctx.pool,
                     &ctx.db,
                     &row.id,
                     row.attempts,
-                    &sig.name,
-                    timeout_gate,
+                    next_gate(now, backoff),
                 )
                 .await?;
                 ctx.metrics
                     .record_workflow_step(crate::metrics::WorkflowStepOutcome::Retry);
-                return Ok(());
+                return Ok(Flow::Return);
             }
-            let error = format!("awaitSignal '{}' timed out", sig.name);
-            let record = crate::protocol::StepOutcome {
-                step_index: row.current_step,
-                status: crate::protocol::OutcomeStatus::Failed,
-                attempts: row.attempts,
-                at: now,
-                error: Some(error.clone()),
-                signal: None,
-            };
-            crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &record, &error).await?;
+            let record = failure_record(row, now, err.message.clone());
+            crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &record, &err.message)
+                .await?;
             ctx.metrics
                 .record_workflow_step(crate::metrics::WorkflowStepOutcome::Fail);
-            return Ok(());
+            Ok(Flow::Return)
         }
-        // Every step carries exactly one of txn/awaitSignal (submit-time
-        // `validate_spec`); the branch above handled the latter. A txn-less
-        // step here is a corrupt row — mark failed rather than panic the
-        // committer task, mirroring the out-of-range guard above.
-        let txn = match step.txn.as_ref() {
-            Some(txn) => txn,
-            None => {
-                let outcome = failed_outcome(&row, "step has neither txn nor awaitSignal");
-                crate::workflows::mark_failed(
-                    &ctx.pool,
-                    &ctx.db,
-                    &row.id,
-                    &outcome,
-                    "workflow step missing txn",
-                )
-                .await?;
-                return Ok(());
-            }
-        };
-        // ENH-047: the audit and webhook side-writes run INSIDE the write's
-        // transaction (the outbox guarantee), so this arm's tap skips them.
-        let side = crate::txn::TxnSideWrites {
-            source: "workflow",
-            audit: ctx.audit_log_enabled,
-            webhooks: ctx.webhooks_enabled,
-        };
-        let exec = match quota_err.take() {
-            Some(e) => Err(e),
-            None => {
-                crate::txn::execute_txn_with_side(
-                    &ctx.pool,
-                    &ctx.db,
-                    &schema,
-                    txn,
-                    &fire_ctx,
-                    None,
-                    side,
-                    // ENH-048: system arm — no idem key, exempt from the freeze gate.
-                    crate::txn::MutatePreamble {
-                        admission_epoch: Some(admission_epoch),
-                        ..Default::default()
-                    },
-                )
-                .await
-            }
-        };
-        match exec {
-            Ok(outcome) => {
-                // Four-tap publication (fan_out → op-feed → [audit+webhook
-                // already done in-transaction] → quota-refresh). System-started
-                // runs advance as the system principal (`owner = None`); a
-                // user-started run (SEC-001) publishes with the enqueuer's user
-                // id so the op-feed attributes the writes correctly.
-                // `source = "workflow"` distinguishes them from
-                // scheduled/ttl/migrate in delivered payloads.
-                publish_taps_skip_side_writes(
-                    ctx,
-                    &schema,
-                    &outcome.write_set,
-                    fire_ctx.user_id.as_deref(),
-                    "workflow",
-                    true,
-                    true,
-                    side,
-                )
-                .await;
-                ctx.metrics
-                    .record_workflow_step(crate::metrics::WorkflowStepOutcome::Success);
-                let now = now_ms();
-                let finished = row.current_step as usize + 1 >= row.spec.steps.len();
-                let record = crate::protocol::StepOutcome {
-                    step_index: row.current_step,
-                    status: crate::protocol::OutcomeStatus::Success,
-                    attempts: row.attempts + 1,
-                    at: now,
-                    error: None,
-                    signal: None,
-                };
-                if finished {
-                    crate::workflows::finalize_success(&ctx.pool, &ctx.db, &row.id, &record)
-                        .await?;
-                    return Ok(());
-                }
-                // Write the boundary while staying `running` (the scheduler
-                // only claims `pending` rows), then compute the next gate:
-                // due now → keep looping; future → release to `pending`.
-                crate::workflows::record_step_success(
-                    &ctx.pool,
-                    &ctx.db,
-                    &row.id,
-                    row.current_step + 1,
-                    &record,
-                )
-                .await?;
-                row.current_step += 1;
-                row.attempts = 0;
-                let next = &row.spec.steps[row.current_step as usize];
-                // Clamp before the u64→i64 cast: a serde-accepted u64 above
-                // i64::MAX would wrap negative ⇒ an instantly-due gate.
-                let sleep_ms = next.sleep_before_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
-                let gate = now.saturating_add(sleep_ms);
-                if gate > now_ms() {
-                    crate::workflows::set_pending(&ctx.pool, &ctx.db, &row.id, gate).await?;
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                let now = now_ms();
-                row.attempts += 1;
-                if row.attempts < retry.max_attempts {
-                    // Clamp before the u64→i64 cast (same wrap hazard as the
-                    // sleep gate above).
-                    let backoff = crate::workflows::backoff_ms(&retry, row.attempts)
-                        .min(i64::MAX as u64) as i64;
-                    crate::workflows::schedule_retry(
-                        &ctx.pool,
-                        &ctx.db,
-                        &row.id,
-                        row.attempts,
-                        now.saturating_add(backoff),
-                    )
-                    .await?;
-                    ctx.metrics
-                        .record_workflow_step(crate::metrics::WorkflowStepOutcome::Retry);
-                    return Ok(());
-                }
-                let record = crate::protocol::StepOutcome {
-                    step_index: row.current_step,
-                    status: crate::protocol::OutcomeStatus::Failed,
-                    attempts: row.attempts,
-                    at: now,
-                    error: Some(err.message.clone()),
-                    signal: None,
-                };
-                crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &record, &err.message)
-                    .await?;
-                ctx.metrics
-                    .record_workflow_step(crate::metrics::WorkflowStepOutcome::Fail);
-                return Ok(());
-            }
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_gate;
+
+    #[test]
+    fn next_gate_adds_the_delay() {
+        assert_eq!(next_gate(1_000, 0), 1_000);
+        assert_eq!(next_gate(1_000, 250), 1_250);
+    }
+
+    #[test]
+    fn next_gate_clamps_a_delay_above_i64_max_instead_of_wrapping_negative() {
+        assert_eq!(next_gate(1_000, u64::MAX), i64::MAX);
+        assert_eq!(next_gate(0, i64::MAX as u64 + 1), i64::MAX);
+    }
+
+    #[test]
+    fn next_gate_saturates_at_i64_max() {
+        assert_eq!(next_gate(i64::MAX, 5), i64::MAX);
+        assert_eq!(next_gate(i64::MAX - 1, 5), i64::MAX);
     }
 }

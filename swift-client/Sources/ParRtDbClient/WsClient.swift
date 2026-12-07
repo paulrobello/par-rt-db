@@ -773,7 +773,7 @@ public actor RtDbClient {
                 await transport.close(code: 1000)
                 return .reconnect
             }
-            try? await transport.send(Self.frame(ClientMessage.ping))
+            await sendBestEffort("ping", ClientMessage.ping, on: transport)
         }
     }
 
