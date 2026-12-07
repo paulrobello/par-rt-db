@@ -11,7 +11,7 @@
 //! at-least-once to the registered URL with exponential backoff (capped) and a
 //! hard attempt ceiling.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -135,99 +135,102 @@ fn truncate_error(s: &str) -> String {
 /// so it is unit-testable.
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => {
-            let oct = v.octets();
-            // 0.0.0.0/8 — "this network" / unspecified source.
-            oct[0] == 0
-            // 10.0.0.0/8 — RFC1918 private.
-            || oct[0] == 10
-            // 172.16.0.0/12 — RFC1918 private.
-            || (oct[0] == 172 && (oct[1] & 0xf0) == 16)
-            // 192.168.0.0/16 — RFC1918 private.
-            || (oct[0] == 192 && oct[1] == 168)
-            // 127.0.0.0/8 — loopback.
-            || oct[0] == 127
-            // 169.254.0.0/16 — link-local, which includes the cloud-metadata
-            // IP 169.254.169.254 (AWS/Azure/GCP).
-            || (oct[0] == 169 && oct[1] == 254)
-            // 100.64.0.0/10 — CGNAT shared address space (RFC6598). Not
-            // globally routable; blocks reach into carrier/VPN inner nets.
-            || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
-            // 198.18.0.0/15 — RFC2544 benchmarking; used by some VPNs and
-            // sandboxes as an internal range.
-            || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
-            // 224.0.0.0/4 — multicast.
-            || (oct[0] & 0xf0) == 224
-            // 255.255.255.255 — broadcast.
-            || (oct[0] == 255 && oct[1] == 255 && oct[2] == 255 && oct[3] == 255)
-        }
-        IpAddr::V6(v) => {
-            // ::ffff:a.b.c.d — IPv4-mapped. The `url` crate parses
-            // `[::ffff:169.254.169.254]` as an Ipv6 host, so without this the
-            // V4 table below would never be consulted for it.
-            if let Some(v4) = v.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            let seg = v.segments();
-            // 64:ff9b:1::/48 — local-use NAT64 (RFC8215): always an internal
-            // translation target. Blocked before the /96 extraction below.
-            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 0x0001 {
-                return true;
-            }
-            // 64:ff9b::/96 — stateless NAT64. The last 32 bits carry the
-            // literal IPv4 the translator maps to — extract and re-check it
-            // against the V4 table so `64:ff9b::a9fe:a9fe`
-            // (169.254.169.254) cannot smuggle the metadata IP past the
-            // denylist.
-            if seg[0] == 0x64
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-            {
-                let v4 = std::net::Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    (seg[6] & 0xff) as u8,
-                    (seg[7] >> 8) as u8,
-                    (seg[7] & 0xff) as u8,
-                );
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            // 2002::/16 — 6to4. Segments 1-2 carry the embedded IPv4;
-            // re-check it the same way.
-            if seg[0] == 0x2002 {
-                let v4 = std::net::Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    (seg[1] & 0xff) as u8,
-                    (seg[2] >> 8) as u8,
-                    (seg[2] & 0xff) as u8,
-                );
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            let blocked =
-                // ::1 — loopback.
-                v.is_loopback()
-                // :: — unspecified.
-                || v.is_unspecified()
-                // fe80::/10 — link-local.
-                || v.is_unicast_link_local()
-                // ff00::/8 — multicast.
-                || v.is_multicast()
-                // fc00::/7 — unique-local (RFC4193), the IPv6 RFC1918 analog.
-                || (v.octets()[0] & 0xfe) == 0xfc;
-            if blocked {
-                return true;
-            }
-            // ::a.b.c.d — deprecated IPv4-compatible form, still routable on
-            // some stacks. Must stay after the checks above: `to_ipv4` also
-            // matches `::1`/`::`, which map to V4 addresses the table allows.
-            if let Some(v4) = v.to_ipv4() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            false
-        }
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => is_blocked_v6(v6),
     }
+}
+
+/// IPv4 SSRF denylist as `(network, prefix length)` rows. A
+/// candidate is blocked when it falls inside any row ([`in_v4_net`]).
+const BLOCKED_V4_NETS: &[(Ipv4Addr, u8)] = &[
+    // "this network" / unspecified source.
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    // RFC1918 private.
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    // Loopback.
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    // Link-local, which includes the cloud-metadata IP 169.254.169.254
+    // (AWS/Azure/GCP).
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    // CGNAT shared address space (RFC6598). Not globally routable; blocks
+    // reach into carrier/VPN inner nets.
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    // RFC2544 benchmarking; used by some VPNs and sandboxes as an internal
+    // range.
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    // Multicast.
+    (Ipv4Addr::new(224, 0, 0, 0), 4),
+    // Broadcast.
+    (Ipv4Addr::new(255, 255, 255, 255), 32),
+];
+
+/// True when `ip` lies inside `network/prefix`.
+fn in_v4_net(ip: Ipv4Addr, network: Ipv4Addr, prefix: u8) -> bool {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    u32::from(ip) & mask == u32::from(network) & mask
+}
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    BLOCKED_V4_NETS
+        .iter()
+        .any(|&(network, prefix)| in_v4_net(ip, network, prefix))
+}
+
+/// The IPv4 address carried in two consecutive 16-bit IPv6 segments.
+fn v4_from_segments(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new(
+        (hi >> 8) as u8,
+        (hi & 0xff) as u8,
+        (lo >> 8) as u8,
+        (lo & 0xff) as u8,
+    )
+}
+
+fn is_blocked_v6(v: Ipv6Addr) -> bool {
+    // ::ffff:a.b.c.d — IPv4-mapped. The `url` crate parses
+    // `[::ffff:169.254.169.254]` as an Ipv6 host, so without this the V4
+    // table would never be consulted for it.
+    if let Some(v4) = v.to_ipv4_mapped() {
+        return is_blocked_v4(v4);
+    }
+    let seg = v.segments();
+    // 64:ff9b:1::/48 — local-use NAT64 (RFC8215): always an internal
+    // translation target. Blocked before the /96 extraction below.
+    if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return true;
+    }
+    // 64:ff9b::/96 — stateless NAT64. The last 32 bits carry the literal IPv4
+    // the translator maps to — extract and re-check it against the V4 table so
+    // `64:ff9b::a9fe:a9fe` (169.254.169.254) cannot smuggle the metadata IP
+    // past the denylist.
+    if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return is_blocked_v4(v4_from_segments(seg[6], seg[7]));
+    }
+    // 2002::/16 — 6to4. Segments 1-2 carry the embedded IPv4; re-check it the
+    // same way.
+    if seg[0] == 0x2002 {
+        return is_blocked_v4(v4_from_segments(seg[1], seg[2]));
+    }
+    let blocked =
+        // ::1 — loopback.
+        v.is_loopback()
+        // :: — unspecified.
+        || v.is_unspecified()
+        // fe80::/10 — link-local.
+        || v.is_unicast_link_local()
+        // ff00::/8 — multicast.
+        || v.is_multicast()
+        // fc00::/7 — unique-local (RFC4193), the IPv6 RFC1918 analog.
+        || (v.octets()[0] & 0xfe) == 0xfc;
+    if blocked {
+        return true;
+    }
+    // ::a.b.c.d — deprecated IPv4-compatible form, still routable on some
+    // stacks. Must stay after the checks above: `to_ipv4` also matches
+    // `::1`/`::`, which map to V4 addresses the table allows.
+    v.to_ipv4().is_some_and(is_blocked_v4)
 }
 
 /// Generates a fresh 256-bit webhook signing secret as 64 hex chars. Backed by

@@ -17,7 +17,7 @@ use crate::dsl::{
 };
 use crate::error::RtDbError;
 use crate::pagination::{decode_cursor, encode_cursor};
-use crate::schema::TableDef;
+use crate::schema::{IndexDef, TableDef};
 
 /// Hard cap on `vectorSearch` `limit`.
 /// SEC-007: hard ceiling on the raw `search.query` text. Rejected before
@@ -187,12 +187,105 @@ pub(crate) fn compile_search(
     take: Option<u32>,
     paginate: Option<&Paginate>,
 ) -> Result<CompiledQuery, RtDbError> {
-    let db = sctx.db;
     let table_def = sctx.table_def;
-    let table_name = sctx.table_name;
-    let owner_field = sctx.owner_field;
-    let collaborators_field = sctx.collaborators_field;
-    let ctx = sctx.ctx;
+    let index_def = validate_search(table_def, search)?;
+    let mode = search.mode.unwrap_or_default();
+    let sv_col = pg_search_col(&index_def.name);
+    let tsq = websearch_tsquery_sql(index_def.language.as_deref(), 1);
+    let snippet_col = if search.snippet.unwrap_or(false) {
+        snippet_column(index_def, &tsq)
+    } else {
+        String::new()
+    };
+
+    // `$1` is the search query text in both modes (the tsquery in `tsquery`
+    // mode, the similarity argument in `trgm` mode). The optional client
+    // `filter` compiles next, then the per-row owner/collaborator and
+    // `authorize` predicates, then `LIMIT` — the same compose order
+    // `compile_scan_where` uses for reads. One shared accumulator keeps
+    // `compile_filter_node`'s `start_pos + binds.len()` placeholders correctly
+    // numbered. Schema-validated identifiers are interpolated; every value is
+    // `$n`-bound. With no filter and an owner-only table this emits the
+    // single-predicate form byte-identical to the pre-filter SQL.
+    // Trgm binds `$1` text, `$2` ILIKE pattern, then (optionally) `$3` the
+    // similarity floor.
+    let start = match mode {
+        SearchMode::Tsquery => 2usize,
+        SearchMode::Trgm => 3 + usize::from(search.min_similarity.is_some()),
+    };
+    let mut binds: Vec<EqBind> = Vec::new();
+    let extra = compile_search_tail(sctx, search, start, &mut binds)?;
+    let (match_clause, rank_expr) = match_and_rank(index_def, search, mode, &sv_col, &tsq);
+
+    // ENH-030: with `paginate`, the keyset predicate binds after every
+    // filter/auth bind and before the LIMIT, the LIMIT becomes the page size
+    // plus one probe row, and the ranking key is selected as an extra column so
+    // the executor can mint the next cursor from the page's last row. Without
+    // it, SQL and bind order stay byte-identical to the pre-ENH-030 form.
+    let cursor_start = start + binds.len();
+    let (cursor_predicate, cursor_binds) = match paginate {
+        Some(p) => ranked_cursor_clause(p, &rank_expr, "DESC", cursor_start)?,
+        None => (String::new(), Vec::new()),
+    };
+    let cursor_clause = if cursor_predicate.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {cursor_predicate}")
+    };
+    let rank_col = if paginate.is_some() {
+        // `ts_rank` is `real`; the cast makes the minted cursor value a lossless
+        // float8 promotion of exactly what the ORDER BY compared, so the resume
+        // boundary is exact rather than approximate.
+        format!(", {rank_expr}::float8")
+    } else {
+        String::new()
+    };
+    let limit_ph = cursor_start + cursor_binds.len();
+    let limit_value = match paginate {
+        // One extra row so a next page is detectable without a second
+        // round-trip; the executor discards it after the has-next check.
+        Some(p) => i64::from(p.num_items.min(MAX_TAKE)) + 1,
+        None => i64::from(take.unwrap_or(MAX_TAKE)),
+    };
+    let pg_schema_name = pg_schema(sctx.db);
+    let table_ident = pg_table(sctx.table_name);
+    let sql = format!(
+        "SELECT \"id\", \"doc\", \"created_at\", \"version\"{snippet_col}{rank_col} FROM \"{pg_schema_name}\".\"{table_ident}\" \
+         WHERE {match_clause}{extra}{cursor_clause} \
+         ORDER BY {rank_expr} DESC, \"created_at\" DESC, \"id\" DESC \
+         LIMIT ${limit_ph}"
+    );
+    // The leading bind(s) are the search text (and, in trgm mode, its
+    // `%…%` ILIKE pattern); then the filter/auth binds, then the cursor's
+    // keyset values, and the trailing bind is the LIMIT. All are folded into
+    // the same Vec<EqBind> the executor drains in order.
+    let mut all = Vec::with_capacity(start - 1 + binds.len() + cursor_binds.len() + 1);
+    all.push(EqBind::Text(search.query.clone()));
+    if mode == SearchMode::Trgm {
+        all.push(EqBind::Text(format!("%{}%", search.query)));
+        if let Some(min) = search.min_similarity {
+            all.push(EqBind::Num(min));
+        }
+    }
+    all.extend(binds);
+    all.extend(cursor_binds);
+    all.push(EqBind::I64(limit_value));
+    Ok(CompiledQuery {
+        sql,
+        binds: all,
+        terminal: "search",
+    })
+}
+
+/// Request-shape validation for a `search` terminal, run before any SQL is
+/// built. Returns the matching search index. Rejection order is part of the
+/// wire contract (first failing check wins): empty text, oversized text,
+/// unknown index, `trgm` without a trigram index, mode-mismatched ranking
+/// options, `snippet` with `trgm`.
+fn validate_search<'a>(
+    table_def: &'a TableDef,
+    search: &SearchQuery,
+) -> Result<&'a IndexDef, RtDbError> {
     if search.query.trim().is_empty() {
         return Err(RtDbError::bad_request(
             "search query text must not be empty",
@@ -205,7 +298,6 @@ pub(crate) fn compile_search(
             "search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"
         )));
     }
-    let owner = ctx.user_id.as_deref();
     let index_def = table_def
         .indexes
         .iter()
@@ -213,11 +305,6 @@ pub(crate) fn compile_search(
         .ok_or_else(|| {
             RtDbError::bad_request(format!("search index '{}' not found", search.index))
         })?;
-    let sv_col = pg_search_col(&index_def.name);
-    let tsq = websearch_tsquery_sql(index_def.language.as_deref(), 1);
-    let limit = take.unwrap_or(MAX_TAKE);
-    let pg_schema_name = pg_schema(db);
-    let table_ident = pg_table(table_name);
     let mode = search.mode.unwrap_or_default();
     // FM-30: `trgm` mode requires the index to have declared (or been
     // grandfathered) `trgm: true` at push time — the trigram GIN backing
@@ -231,9 +318,6 @@ pub(crate) fn compile_search(
             search.index
         )));
     }
-    // `snippet` needs a tsquery tree to highlight; trgm mode matches raw
-    // substrings, so the combination is rejected rather than silently
-    // ignored.
     // Ranking options are mode-specific; a mismatched combination is rejected
     // rather than silently ignored.
     if search.rank_mode.is_some() && mode == SearchMode::Trgm {
@@ -253,51 +337,50 @@ pub(crate) fn compile_search(
             ));
         }
     }
-    let snippet = search.snippet.unwrap_or(false);
-    if snippet && mode == SearchMode::Trgm {
+    // `snippet` needs a tsquery tree to highlight; trgm mode matches raw
+    // substrings, so the combination is rejected rather than silently
+    // ignored.
+    if search.snippet.unwrap_or(false) && mode == SearchMode::Trgm {
         return Err(RtDbError::bad_request(
             "snippet is only supported in tsquery mode",
         ));
     }
-    // The headline renders from the same `websearch_to_tsquery($1)` the WHERE
-    // matched, so a snippet highlights exactly why the doc is a hit — phrases
-    // included. Source text is the index's fields in declared order
-    // (`concat_ws` skips NULL columns; a doc that matched the tsvector
-    // necessarily carries text in at least one of them). Options are the
-    // `SNIPPET_HEADLINE_OPTS` server constant, never client-supplied.
-    let snippet_col = if snippet {
-        let src = index_def
-            .fields
-            .iter()
-            .map(|field_name| format!("\"{}\"", pg_col(field_name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let cfg = match index_def.language.as_deref() {
-            Some(lang) => format!("'{lang}'::regconfig, "),
-            None => String::new(),
-        };
-        format!(", ts_headline({cfg}concat_ws(' ', {src}), {tsq}, '{SNIPPET_HEADLINE_OPTS}')")
-    } else {
-        String::new()
-    };
+    Ok(index_def)
+}
 
-    // `$1` is the search query text in both modes (the tsquery in `tsquery`
-    // mode, the similarity argument in `trgm` mode). The optional client
-    // `filter` compiles next, then the per-row owner/collaborator and
-    // `authorize` predicates, then `LIMIT` — the same compose order
-    // `compile_scan_where` uses for reads. One shared accumulator keeps
-    // `compile_filter_node`'s `start_pos + binds.len()` placeholders correctly
-    // numbered. Schema-validated identifiers are interpolated; every value is
-    // `$n`-bound. With no filter and an owner-only table this emits the
-    // single-predicate form byte-identical to the pre-filter SQL.
-    let mut binds: Vec<EqBind> = Vec::new();
-    let mut extra = String::new();
-    // Trgm binds `$1` text, `$2` ILIKE pattern, then (optionally) `$3` the
-    // similarity floor.
-    let start = match mode {
-        SearchMode::Tsquery => 2usize,
-        SearchMode::Trgm => 3 + usize::from(search.min_similarity.is_some()),
+/// The trailing `ts_headline` select column for `snippet: true`. The headline
+/// renders from the same `websearch_to_tsquery($1)` the WHERE matched, so a
+/// snippet highlights exactly why the doc is a hit — phrases included. Source
+/// text is the index's fields in declared order (`concat_ws` skips NULL
+/// columns; a doc that matched the tsvector necessarily carries text in at
+/// least one of them). Options are the `SNIPPET_HEADLINE_OPTS` server
+/// constant, never client-supplied.
+fn snippet_column(index_def: &IndexDef, tsq: &str) -> String {
+    let src = index_def
+        .fields
+        .iter()
+        .map(|field_name| format!("\"{}\"", pg_col(field_name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cfg = match index_def.language.as_deref() {
+        Some(lang) => format!("'{lang}'::regconfig, "),
+        None => String::new(),
     };
+    format!(", ts_headline({cfg}concat_ws(' ', {src}), {tsq}, '{SNIPPET_HEADLINE_OPTS}')")
+}
+
+/// The optional client `filter`, then the per-row owner/collaborator,
+/// `authorize` and host-visibility predicates, as one ` AND …` suffix. Their
+/// binds are appended to `binds` in that order, numbered from `start`.
+fn compile_search_tail(
+    sctx: &CompileSearchCtx<'_>,
+    search: &SearchQuery,
+    start: usize,
+    binds: &mut Vec<EqBind>,
+) -> Result<String, RtDbError> {
+    let table_def = sctx.table_def;
+    let ctx = sctx.ctx;
+    let mut extra = String::new();
     if let Some(filter) = &search.filter {
         let (fragment, filter_binds) = compile_filter(filter, table_def, start, false)?;
         binds.extend(filter_binds);
@@ -305,47 +388,58 @@ pub(crate) fn compile_search(
         extra.push_str(&fragment);
         extra.push(')');
     }
-    let enforced_uid = row_auth_enforced_uid(owner_field, collaborators_field, owner);
+    let owner = ctx.user_id.as_deref();
+    let enforced_uid = row_auth_enforced_uid(sctx.owner_field, sctx.collaborators_field, owner);
     if let Some(uid) = enforced_uid {
         let ph = start + binds.len();
         extra.push_str(" AND ");
         extra.push_str(&row_auth_predicate_body(
-            owner_field,
-            collaborators_field,
+            sctx.owner_field,
+            sctx.collaborators_field,
             ph,
         ));
         binds.push(EqBind::Text(uid.to_string()));
     }
-    if let Some(frag) = authorize_predicate_body(table_def, ctx, start, &mut binds)? {
+    if let Some(frag) = authorize_predicate_body(table_def, ctx, start, binds)? {
         extra.push_str(" AND ");
         extra.push_str(&frag);
     }
     if let Some(frag) =
-        crate::auth::host_policy::sql_visibility(sctx.table_name, ctx, start, &mut binds)?
+        crate::auth::host_policy::sql_visibility(sctx.table_name, ctx, start, binds)?
     {
         extra.push_str(" AND ");
         extra.push_str(&frag);
     }
     // FM-33: hide soft-deleted rows from ranked search unless the admin
-    // `includeDeleted` pass-through is set. Bindless literal — `limit_ph`
-    // below is unaffected.
+    // `includeDeleted` pass-through is set. Bindless literal — the LIMIT
+    // placeholder is unaffected.
     if table_def.soft_delete && !sctx.include_deleted {
         extra.push_str(" AND \"deleted_at\" IS NULL");
     }
-    // The match predicate and the ranking expression, derived ONCE per mode and
-    // reused by the WHERE, the ORDER BY, the paginated SELECT's extra ranking
-    // column, and the keyset resume predicate. Deriving them together is what
-    // keeps `trgm` mode's keyset paging on `GREATEST(similarity(...))` rather
-    // than silently on `ts_rank` — a mismatch there would page by the wrong
-    // key with no compile error.
-    //
-    // Trgm (FM-30): substring match over the index's text `f_` columns. `$1`
-    // (raw query text) feeds `similarity`; `$2` is the server-built
-    // `'%' || query || '%'` ILIKE pattern, bound — never interpolated. A result
-    // row ILIKE-matched some field, so at least one `similarity` argument is
-    // non-NULL and GREATEST is well-defined. The `created_at`/`id` tiebreaks
-    // keep ordering deterministic like the tsquery arm.
-    let (match_clause, rank_expr) = match mode {
+    Ok(extra)
+}
+
+/// The match predicate and the ranking expression, derived ONCE per mode and
+/// reused by the WHERE, the ORDER BY, the paginated SELECT's extra ranking
+/// column, and the keyset resume predicate. Deriving them together is what
+/// keeps `trgm` mode's keyset paging on `GREATEST(similarity(...))` rather
+/// than silently on `ts_rank` — a mismatch there would page by the wrong key
+/// with no compile error.
+///
+/// Trgm (FM-30): substring match over the index's text `f_` columns. `$1`
+/// (raw query text) feeds `similarity`; `$2` is the server-built
+/// `'%' || query || '%'` ILIKE pattern, bound — never interpolated. A result
+/// row ILIKE-matched some field, so at least one `similarity` argument is
+/// non-NULL and GREATEST is well-defined. The `created_at`/`id` tiebreaks keep
+/// ordering deterministic like the tsquery arm.
+fn match_and_rank(
+    index_def: &IndexDef,
+    search: &SearchQuery,
+    mode: SearchMode,
+    sv_col: &str,
+    tsq: &str,
+) -> (String, String) {
+    match mode {
         SearchMode::Tsquery => {
             let rank_fn = match search.rank_mode {
                 Some(SearchRankMode::TsRankCd) => "ts_rank_cd",
@@ -377,64 +471,7 @@ pub(crate) fn compile_search(
             };
             (matched, rank)
         }
-    };
-
-    // ENH-030: with `paginate`, the keyset predicate binds after every
-    // filter/auth bind and before the LIMIT, the LIMIT becomes the page size
-    // plus one probe row, and the ranking key is selected as an extra column so
-    // the executor can mint the next cursor from the page's last row. Without
-    // it, SQL and bind order stay byte-identical to the pre-ENH-030 form.
-    let cursor_start = start + binds.len();
-    let (cursor_predicate, cursor_binds) = match paginate {
-        Some(p) => ranked_cursor_clause(p, &rank_expr, "DESC", cursor_start)?,
-        None => (String::new(), Vec::new()),
-    };
-    let cursor_clause = if cursor_predicate.is_empty() {
-        String::new()
-    } else {
-        format!(" AND {cursor_predicate}")
-    };
-    let rank_col = if paginate.is_some() {
-        // `ts_rank` is `real`; the cast makes the minted cursor value a lossless
-        // float8 promotion of exactly what the ORDER BY compared, so the resume
-        // boundary is exact rather than approximate.
-        format!(", {rank_expr}::float8")
-    } else {
-        String::new()
-    };
-    let limit_ph = cursor_start + cursor_binds.len();
-    let limit_value = match paginate {
-        // One extra row so a next page is detectable without a second
-        // round-trip; the executor discards it after the has-next check.
-        Some(p) => i64::from(p.num_items.min(MAX_TAKE)) + 1,
-        None => i64::from(limit),
-    };
-    let sql = format!(
-        "SELECT \"id\", \"doc\", \"created_at\", \"version\"{snippet_col}{rank_col} FROM \"{pg_schema_name}\".\"{table_ident}\" \
-         WHERE {match_clause}{extra}{cursor_clause} \
-         ORDER BY {rank_expr} DESC, \"created_at\" DESC, \"id\" DESC \
-         LIMIT ${limit_ph}"
-    );
-    // The leading bind(s) are the search text (and, in trgm mode, its
-    // `%…%` ILIKE pattern); then the filter/auth binds, then the cursor's
-    // keyset values, and the trailing bind is the LIMIT. All are folded into
-    // the same Vec<EqBind> the executor drains in order.
-    let mut all = Vec::with_capacity(start - 1 + binds.len() + cursor_binds.len() + 1);
-    all.push(EqBind::Text(search.query.clone()));
-    if mode == SearchMode::Trgm {
-        all.push(EqBind::Text(format!("%{}%", search.query)));
-        if let Some(min) = search.min_similarity {
-            all.push(EqBind::Num(min));
-        }
     }
-    all.extend(binds);
-    all.extend(cursor_binds);
-    all.push(EqBind::I64(limit_value));
-    Ok(CompiledQuery {
-        sql,
-        binds: all,
-        terminal: "search",
-    })
 }
 
 /// Execute tail for the `search` terminal. Two row shapes, selected by the
