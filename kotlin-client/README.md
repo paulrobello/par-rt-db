@@ -26,6 +26,7 @@ floor is 26 because the cursor codec uses `java.util.Base64`. OkHttp is a
 - [Examples](#examples)
 - [Build](#build)
 - [Tests](#tests)
+- [API reference](#api-reference)
 
 ```kotlin
 val transport = OkHttpTransport(okHttpClient) // your configured OkHttpClient
@@ -225,3 +226,9 @@ the same fixtures the server and the five other clients run — plus HTTP/WS
 client tests against a JDK `HttpServer` and a hand-rolled RFC 6455 fake
 server, and negative controls proving the corpus runner fails on wrong
 expectations. No live server or database is needed.
+
+## API reference
+
+There is no generated reference site yet. The public API is documented with KDoc
+in source under `src/main/kotlin/dev/parrtdb/`, and the examples above are the
+recommended starting point.

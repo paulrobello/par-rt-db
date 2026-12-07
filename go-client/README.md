@@ -24,6 +24,7 @@ way).
 - [Row-field guards](#row-field-guards)
 - [Transaction deadlines](#transaction-deadlines)
 - [Wire contract](#wire-contract)
+- [API reference](#api-reference)
 - [Develop](#develop)
 
 ## Packages
@@ -177,6 +178,12 @@ stay byte-identical with the server (and the other clients' wire files).
 The [`wire-corpus/`](../wire-corpus/README.md) fixtures pin the envelope
 shapes, the error codes, the golden query vectors, and every semantics case —
 all executed by this repo's `make test` via the Go runners.
+
+## API reference
+
+There is no published reference site yet. Until a module version is tagged and
+indexed on pkg.go.dev, read the generated docs locally with `go doc ./...` from
+`go-client/` (or `go doc ./httpclient`, `go doc ./wire` for one package).
 
 ## Develop
 
