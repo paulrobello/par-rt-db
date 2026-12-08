@@ -1047,6 +1047,23 @@ a shared instance.
   since it is per-HTTP-request, not the serialized committer. `delete-db`
   evicts the entry.
 
+The counter is **disk truth, not logical bytes**: `pg_total_relation_size`
+counts heap rows, every index, TOAST, and page bloat for the user tables, so
+it runs above the logical sum of blob `size` columns (the
+`GET /api/storage/{db}` listing) — on a long-lived db the two can differ by
+tens of MB (measured 2026-12-08 on prod `artifacts`: counter 2,147,459,072
+vs listing 2,065,974,247 across 145 blobs; the same measurement on a fresh
+dev db put a 5 MiB blob's disk footprint ~5.5% over its logical size, so
+TOAST compression on compressible blobs pulls the other way). Deleting a
+blob frees logical bytes immediately, but how fast the **counter** follows
+depends on the table: on a small db the dead tail truncates and the counter
+dropped within one cache-TTL window of the delete (measured: 5,570,560 ->
+172,032 inside 70s); on a large interleaved table autovacuum reuses dead
+pages in place without shrinking the files, so reclamation there is slow
+(`VACUUM FULL`-class rewrite territory). Size the cap for steady-state
+disk, not the post-prune logical sum, and do not expect a prune on a big
+long-lived db to move the counter promptly.
+
 **No admin bypass** — `PrincipalCtx` cannot distinguish admin from a machine
 token at the committer (both arrive as `PrincipalCtx::bypass()`,
 `user_id == None`), so quotas apply uniformly to every principal; raise the
