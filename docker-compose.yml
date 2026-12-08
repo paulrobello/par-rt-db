@@ -4,7 +4,12 @@
 # routes rtdb.example.com -> localhost:8300.
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    # Pinned by digest 2026-12-08: upstream refreshed the floating pg17 tag
+    # mid-day (digest 5b07d56d..., pushed 10:10Z) and the new build's vector
+    # search dropped the vector-only candidate in vector_test's RRF union —
+    # CI red at identical code. Pin holds CI on the verified build; bump the
+    # pin deliberately when the new build is evaluated against vector_test.
+    image: pgvector/pgvector:pg17@sha256:d2ef61f42ef767baa5a1475393303cc235bcd92febd9d7014eddb48b41f3bad0
     restart: unless-stopped
     # Checkpoint/I-O smoothing, sized from the 2026-11-16 episode evidence on
     # this host (card 01a1dad76dd9): episodic host I/O degradation stalls
