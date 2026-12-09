@@ -857,8 +857,16 @@ async fn revoke_unknown_state_returns_unknown() -> anyhow::Result<()> {
         .execute(&state.pool)
         .await
         .expect("expire row");
-    let swept = rtdb_server::auth::provider::sweep_oauth_states(&state.pool).await?;
-    assert_eq!(swept, 1);
+    rtdb_server::auth::provider::sweep_oauth_states(&state.pool).await?;
+    // The sweep is global over the shared dev Postgres and other tests sweep
+    // it too, so its count can be 0 or 4: assert only this test's own row.
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1::BIGINT FROM rtdb_auth.oauth_states WHERE state = $1")
+            .bind(&state_token)
+            .fetch_optional(&state.pool)
+            .await
+            .expect("oauth state lookup");
+    assert!(row.is_none(), "the expired oauth state is swept");
     let resp = revoke_state(addr, &state_token, Some(&bearer_secret)).await;
     let body: Value = resp.json().await?;
     assert_eq!(body["status"], json!("unknown"));

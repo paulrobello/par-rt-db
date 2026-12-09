@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use crate::common::{TestDb, ensure_cleanup_worker, kanban_schema_json, test_state};
+use crate::common::{TestDb, ensure_cleanup_worker, fresh_db, kanban_schema_json, test_state};
 use rtdb_server::db;
 
 /// Regression: `CREATE EXTENSION IF NOT EXISTS` is check-then-insert — two
@@ -110,4 +110,61 @@ async fn testdb_drop_cleans_up_via_worker() {
 
     // Keep `state` alive for the duration of the polling above.
     drop(state);
+}
+
+/// Child half of `testdb_dropped_at_process_exit_is_removed`: creates one
+/// database through `fresh_db`, publishes its name to the file named in
+/// `RTDB_TEST_CLEANUP_CHILD_OUT`, and returns at once, the way every nextest
+/// test does. `#[ignore]`d because on its own it asserts nothing; the parent
+/// runs it by name.
+#[tokio::test]
+#[ignore = "child half of testdb_dropped_at_process_exit_is_removed"]
+async fn testdb_process_exit_child() {
+    // Only the parent test sets this; a bare `--ignored` run has nothing to do.
+    let Ok(out) = std::env::var("RTDB_TEST_CLEANUP_CHILD_OUT") else {
+        return;
+    };
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    std::fs::write(&out, db.as_str()).expect("publish the database name");
+    drop(db);
+}
+
+/// libtest's full name of `testdb_process_exit_child` in this binary. It is
+/// spelled out because `module_path!()` expands to `main::db_cleanup_test`
+/// here, with the crate name libtest's test names omit.
+const CHILD_TEST: &str = "db_cleanup_test::testdb_process_exit_child";
+
+/// Under nextest each test runs in its own process, which exits as soon as the
+/// test returns, so the cleanup `TestDb::drop` queues has to be waited for
+/// before that exit: a worker left running on its own is cut off at process
+/// exit and the database leaks. Runs the child half in a fresh process, waits
+/// for that process to end, and asserts its database is already gone.
+#[tokio::test]
+async fn testdb_dropped_at_process_exit_is_removed() {
+    let state = test_state().await;
+    let out = std::env::temp_dir().join(format!(
+        "rtdb-testdb-child-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+        .env("RTDB_TEST_CLEANUP_CHILD_OUT", &out)
+        .output()
+        .expect("spawn the child test process");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "the child test did not run: {stdout}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let name = std::fs::read_to_string(&out).expect("child published its database name");
+    let _ = std::fs::remove_file(&out);
+    let name = name.trim();
+    assert!(
+        !db::database_exists(&state.pool, name)
+            .await
+            .expect("exists check"),
+        "the child process exited before its TestDb cleanup ran: {name} still exists"
+    );
 }

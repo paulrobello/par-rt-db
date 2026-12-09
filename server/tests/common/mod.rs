@@ -2,7 +2,8 @@ use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use rtdb_server::config::HotConfig;
 use rtdb_server::schema::SchemaDef;
@@ -640,15 +641,56 @@ pub async fn fresh_db(state: &Arc<AppState>) -> TestDb {
     TestDb(name)
 }
 
-/// Channel handle minted once per process by `ensure_cleanup_worker`; `TestDb`'s
-/// `Drop` sends the database name here. Held in a `OnceLock` so the worker is
-/// lazily, idempotently spawned on first use.
-static CLEANUP_TX: OnceLock<UnboundedSender<String>> = OnceLock::new();
+/// A queued teardown: the database name plus the counter of the thread that
+/// dropped the `TestDb`, which the worker decrements once the drop finished.
+type DropJob = (String, Arc<AtomicUsize>);
 
-/// A par-rt-db database created for a test. `Drop` schedules best-effort
-/// teardown (DROP SCHEMA + registry deletes via `db::drop_database`) on a
-/// dedicated worker thread that owns its own runtime + pool — independent of
-/// the test's current-thread runtime, so cleanup runs after the test returns.
+/// Queue handle minted once per process by `ensure_cleanup_worker`; `TestDb`'s
+/// `Drop` sends its job here. The worker lives for the whole process, so a
+/// thread that exits never stops another thread's drops from being cleaned up
+/// (plain `cargo test` runs many test threads in one process).
+static CLEANUP_TX: OnceLock<UnboundedSender<DropJob>> = OnceLock::new();
+
+/// How long a thread waits at exit for its own queued drops. A database that
+/// stopped answering must not hang the test process; what is left stays leaked
+/// for `make dev-db-clean`.
+const CLEANUP_DRAIN_WAIT: Duration = Duration::from_secs(30);
+
+thread_local! {
+    /// Drops this thread queued and the worker has not finished yet. The
+    /// destructor waits for it to reach zero when the thread exits, which
+    /// under nextest (one process per test) is just before the process ends.
+    /// The wait belongs there, not in `TestDb::drop`: blocking inside the
+    /// drop would freeze the test's runtime while its server tasks still hold
+    /// locks on the database, and the worker's drop takes the instance-wide
+    /// bootstrap lock, so one stuck drop would stall every other test's
+    /// database creation.
+    static PENDING_DROPS: PendingDrops = PendingDrops(Arc::new(AtomicUsize::new(0)));
+}
+
+struct PendingDrops(Arc<AtomicUsize>);
+
+impl Drop for PendingDrops {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + CLEANUP_DRAIN_WAIT;
+        while self.0.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = self.0.load(Ordering::Acquire);
+        if left > 0 {
+            eprintln!(
+                "test-db cleanup: {left} drop(s) unfinished after {CLEANUP_DRAIN_WAIT:?}; they stay leaked for make dev-db-clean"
+            );
+        }
+    }
+}
+
+/// A par-rt-db database created for a test. `Drop` queues teardown (DROP
+/// SCHEMA + registry deletes via `db::drop_database`) on a dedicated worker
+/// thread that owns its own runtime + pool, independent of the test's
+/// current-thread runtime. The queueing thread waits for its own drops when it
+/// exits (`PENDING_DROPS`), so the teardown finishes even though nextest ends
+/// the test's process as soon as the test returns.
 /// Behaves like a string via `Deref`/`AsRef`/`Display`.
 #[derive(Debug)]
 pub struct TestDb(pub String);
@@ -701,13 +743,24 @@ impl From<TestDb> for String {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        if let Some(tx) = CLEANUP_TX.get() {
-            let name = std::mem::take(&mut self.0);
-            // Skip when the name was already extracted (e.g. via `String::from`):
-            // sending "" would queue a pointless `drop_database("")` that logs an error.
-            if !name.is_empty() {
-                let _ = tx.send(name);
-            }
+        let name = std::mem::take(&mut self.0);
+        // Skip when the name was already extracted (e.g. via `String::from`):
+        // sending "" would queue a pointless `drop_database("")` that logs an error.
+        if name.is_empty() {
+            return;
+        }
+        let Some(tx) = CLEANUP_TX.get() else {
+            eprintln!("test-db cleanup: no worker running, {name} stays leaked");
+            return;
+        };
+        // `try_with` fails only while this thread's locals are being torn
+        // down; that drop is then queued without a wait.
+        let pending = PENDING_DROPS
+            .try_with(|p| Arc::clone(&p.0))
+            .unwrap_or_else(|_| Arc::new(AtomicUsize::new(0)));
+        pending.fetch_add(1, Ordering::AcqRel);
+        if tx.send((name, Arc::clone(&pending))).is_err() {
+            pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -727,10 +780,11 @@ pub fn wrap_test_db(name: String) -> TestDb {
 /// its own runtime + pool built from `database_url`. Idempotent: the second and
 /// later calls are no-ops. The worker owns its own `tokio::runtime::Runtime`
 /// and `PgPool` so it survives the test's current-thread runtime shutting down
-/// at return — cleanup proceeds after the test.
+/// at return; each queueing thread then waits for its own drops at exit
+/// (`PENDING_DROPS`).
 pub fn ensure_cleanup_worker(database_url: &str) {
     CLEANUP_TX.get_or_init(|| {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<DropJob>();
         let url = database_url.to_string();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Runtime::new() {
@@ -752,12 +806,13 @@ pub fn ensure_cleanup_worker(database_url: &str) {
                         return;
                     }
                 };
-                while let Some(name) = rx.recv().await {
+                while let Some((name, pending)) = rx.recv().await {
                     let pool = pool.clone();
                     tokio::spawn(async move {
                         if let Err(e) = db::drop_database(&pool, &name).await {
                             eprintln!("test-db cleanup: drop {name} failed: {e}");
                         }
+                        pending.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
             });
