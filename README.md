@@ -1867,7 +1867,7 @@ else.
 | --- | --- |
 | `make ts-client-build` | Builds `ts-client/dist` (gitignored). Required on a fresh or stale checkout before `typecheck`/`build`; both pull it first. |
 | `make dev-db-up` / `dev-db-down` | Start/stop the dev Postgres on `127.0.0.1:55434` via `docker-compose.dev.yml`, waiting for health. `make test` depends on `dev-db-up`. |
-| `make dev-db-clean` | Drops leaked test artifacts from the dev `rtdb` DB — per-test databases (`db_t<uuid-v7>`; `TestDb` teardown queues cleanup and each test thread waits for it at exit, so a full run leaves only the databases a few tests create without wrapping them in `TestDb`, about 30 per run, plus anything a killed run left behind) and the semantics-corpus runner's per-case databases (`sc_<case>_<hex>`). Each `DROP` runs in psql autocommit so a large sweep does not accumulate catalog locks. Scoped to those patterns; it never touches `rtdb`, `rtdb_auth`, or real databases. |
+| `make dev-db-clean` | Drops leaked test artifacts from the dev `rtdb` DB — per-test databases (`db_t<uuid-v7>`; `TestDb` teardown queues cleanup and each test thread waits for it at exit, so a full run leaves none behind, apart from anything a killed run left) and the semantics-corpus runner's per-case databases (`sc_<case>_<hex>`). Each `DROP` runs in psql autocommit so a large sweep does not accumulate catalog locks. Scoped to those patterns; it never touches `rtdb`, `rtdb_auth`, or real databases. |
 | `make cli-docs` | Regenerates the CLI reference in `cli/README.md` in place. |
 | `make rtdb-cli` | Builds the `rtdb` CLI release binary (`cli/`, wraps `par-rt-db-client`). |
 | `make dashboard-test` | Runs the dashboard's Vitest + React Testing Library suite standalone. |
