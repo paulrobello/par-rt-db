@@ -8,19 +8,10 @@ use rtdb_server::db::{now_ms, sha256_hex};
 use serde_json::json;
 use std::net::SocketAddr;
 
-async fn mesh_fixture() -> (
-    std::sync::Arc<rtdb_server::AppState>,
-    SocketAddr,
-    crate::common::TestDb,
-    String,
-    String,
-) {
-    let state = test_state().await;
-    let name = format!("t{}", uuid::Uuid::now_v7().simple());
-    rtdb_server::db::create_database(&state.pool, &name)
-        .await
-        .expect("create mesh db");
-    let db = crate::common::wrap_test_db(name);
+/// The `agents`/`messages` contract tables the mesh tests push. A test that
+/// needs a table outside the contract adds it to the returned value before
+/// pushing, because a push names every table the database keeps.
+fn mesh_schema() -> serde_json::Value {
     let mut agents = serde_json::Map::new();
     for field in [
         "addr",
@@ -61,10 +52,26 @@ async fn mesh_fixture() -> (
         "claim_id".into(),
         json!({"type":"optional","inner":{"type":"string"}}),
     );
-    let schema = serde_json::from_value(json!({"tables":{
+    json!({"tables":{
         "agents":{"fields":agents,"indexes":[{"name":"by_addr","fields":["addr"]}]},
         "messages":{"fields":messages,"indexes":[{"name":"by_msgid","fields":["msgid"]},{"name":"by_ts","fields":["ts_ms"]},{"name":"search_body","fields":["body"],"search":true}]}
-    }})).expect("mesh schema");
+    }})
+}
+
+async fn mesh_fixture() -> (
+    std::sync::Arc<rtdb_server::AppState>,
+    SocketAddr,
+    crate::common::TestDb,
+    String,
+    String,
+) {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name)
+        .await
+        .expect("create mesh db");
+    let db = crate::common::wrap_test_db(name);
+    let schema = serde_json::from_value(mesh_schema()).expect("mesh schema");
     rtdb_server::ddl::push_schema(&state.pool, &db, schema)
         .await
         .expect("push mesh schema");
@@ -664,6 +671,79 @@ async fn mesh_ws_presence_denied() {
     .unwrap();
     let reply = ws.next().await.unwrap().unwrap();
     assert!(reply.to_text().unwrap().contains("FORBIDDEN"), "{reply}");
+}
+
+/// Every `parMeshV1` refusal names the capability and the surface it limits,
+/// so a client that presented the wrong credential (an ambient `RTDB_TOKEN`
+/// another tool's dotenv put in its environment) reads a configuration fault,
+/// not a transient one.
+#[tokio::test]
+async fn mesh_refusals_name_the_capability_and_the_permitted_surface() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let (state, addr, db, local, _remote) = mesh_fixture().await;
+    let lead = "operation is not permitted by host capability parMeshV1 (host \"testhost\"): ";
+    let documents = "this token may only read and write the agents and messages tables";
+
+    // A table outside the contract, read over the document route a one-shot CLI uses.
+    let mut schema = mesh_schema();
+    schema["tables"]["t_items"] = json!({"fields":{"title":{"type":"string"}}});
+    let schema = serde_json::from_value(schema).expect("schema with extra table");
+    rtdb_server::ddl::push_schema(&state.pool, &db, schema)
+        .await
+        .expect("push extra table");
+    let query = json!({"db":db,"query":{"table":"t_items","count":true}});
+    let response = mesh_post(addr, &local, "/api/query", query.clone()).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap()["message"],
+        format!("{lead}{documents}")
+    );
+    // The same read with an unrestricted token succeeds: the refusal is the credential's.
+    let (_, legacy) = mint_token(&state.pool, &db, "legacy", None, false, None)
+        .await
+        .expect("mint legacy token");
+    let response = mesh_post(addr, &legacy, "/api/query", query).await;
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+
+    let response = mesh_post(addr, &local, "/api/schedules", json!({"db":db})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap()["message"],
+        format!("{lead}{documents}")
+    );
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/sync"))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"auth","db":db,"token":local})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.next().await.unwrap().unwrap();
+    ws.send(Message::Text(
+        json!({"type":"presence","room":"mesh","state":{}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(reply["error"]["code"], "FORBIDDEN", "{reply}");
+    assert_eq!(
+        reply["error"]["message"],
+        format!(
+            "{lead}this connection may only send subscribe, mutate, unsubscribe and ping frames"
+        )
+    );
 }
 
 #[tokio::test]

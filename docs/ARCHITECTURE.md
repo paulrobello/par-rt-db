@@ -954,6 +954,13 @@ so a denial rolls back all earlier steps. A `parMeshV1` token reaches only the
 `agents`/`messages` contract (missing or incompatible schema fields fail
 closed); every non-document surface — schedules, workflows (nested and
 standalone), presence, storage, change feeds — is denied at the surface gate.
+Each refusal is built by `host_policy::denied`, which names the capability type
+and host and then the surface that credential may use; the WebSocket frame
+guard in `ws.rs` shares it instead of a private literal. A client that
+presented the wrong credential (an ambient `RTDB_TOKEN` from another tool's
+dotenv) therefore reads a configuration fault, not a transient one. The
+`FORBIDDEN` code and the leading clause
+`operation is not permitted by host capability` are unchanged.
 
 Live revocation reuses the existing machine-token revocation/expiry gate on
 every REST and WS operation; for subscriptions, a restricted credential's

@@ -72,38 +72,48 @@ pub fn host_visible(doc: &Value, capability: Option<&HostCapability>, table: &st
     }
 }
 
-fn denied() -> RtDbError {
-    RtDbError::forbidden("operation is not permitted by host capability")
+/// A `parMeshV1` refusal. The leading clause is stable so a client matching on
+/// it keeps working; what follows names the host and the surface this
+/// credential may use, so a wrong credential reads as a configuration fault.
+pub fn denied(capability: &HostCapability, permitted: &str) -> RtDbError {
+    let HostCapability::ParMeshV1 { host } = capability;
+    RtDbError::forbidden(format!(
+        "operation is not permitted by host capability parMeshV1 (host \"{host}\"): {permitted}"
+    ))
 }
 
+const DOCUMENTS: &str = "this token may only read and write the agents and messages tables";
+
 pub fn document_table(ctx: &PrincipalCtx, table: &str) -> Result<(), RtDbError> {
-    if let Some(HostCapability::ParMeshV1 { host }) = &ctx.host_capability
+    if let Some(capability @ HostCapability::ParMeshV1 { host }) = &ctx.host_capability
         && (!component(host) || !matches!(table, "agents" | "messages"))
     {
-        return Err(denied());
+        return Err(denied(capability, DOCUMENTS));
     }
     Ok(())
 }
 
 pub fn non_document(ctx: &PrincipalCtx) -> Result<(), RtDbError> {
-    if ctx.host_capability.is_some() {
-        Err(denied())
-    } else {
-        Ok(())
+    match &ctx.host_capability {
+        Some(capability) => Err(denied(capability, DOCUMENTS)),
+        None => Ok(()),
     }
 }
 
 pub fn operation(ctx: &PrincipalCtx, step: &Step) -> Result<(), RtDbError> {
-    if ctx.host_capability.is_none() {
+    let Some(capability) = &ctx.host_capability else {
         return Ok(());
-    }
+    };
     match step {
         Step::Insert { table, .. }
         | Step::Patch { table, .. }
         | Step::ExpectVersion { table, .. }
         | Step::ExpectFields { table, .. }
         | Step::ExpectAbsent { table, .. } => document_table(ctx, table),
-        _ => Err(denied()),
+        _ => Err(denied(
+            capability,
+            "this token may only insert and patch the agents and messages tables",
+        )),
     }
 }
 
@@ -133,9 +143,9 @@ const MESSAGE_STRINGS: &[&str] = &[
 ];
 
 pub fn schema_contract(ctx: &PrincipalCtx, table: &str, def: &TableDef) -> Result<(), RtDbError> {
-    if ctx.host_capability.is_none() {
+    let Some(capability) = &ctx.host_capability else {
         return Ok(());
-    }
+    };
     document_table(ctx, table)?;
     let (strings, numbers): (&[&str], &[&str]) = if table == "agents" {
         (AGENT_STRINGS, &["last_seen_ms", "expires_ms"])
@@ -149,7 +159,10 @@ pub fn schema_contract(ctx: &PrincipalCtx, table: &str, def: &TableDef) -> Resul
             .iter()
             .any(|f| !matches!(def.fields.get(*f), Some(FieldType::Number)))
     {
-        return Err(denied());
+        return Err(denied(
+            capability,
+            "the agents and messages tables must keep the par-mesh field types",
+        ));
     }
     Ok(())
 }
@@ -164,7 +177,7 @@ fn own_agent(doc: &Value, host: &str) -> bool {
 }
 
 pub fn insert(ctx: &PrincipalCtx, table: &str, doc: &Map<String, Value>) -> Result<(), RtDbError> {
-    let Some(HostCapability::ParMeshV1 { host }) = &ctx.host_capability else {
+    let Some(capability @ HostCapability::ParMeshV1 { host }) = &ctx.host_capability else {
         return Ok(());
     };
     let doc = Value::Object(doc.clone());
@@ -180,7 +193,14 @@ pub fn insert(ctx: &PrincipalCtx, table: &str, doc: &Map<String, Value>) -> Resu
         }
         _ => false,
     };
-    if allowed { Ok(()) } else { Err(denied()) }
+    if allowed {
+        Ok(())
+    } else {
+        Err(denied(
+            capability,
+            "this token may only insert agent records for its own host and the queued messages it sends",
+        ))
+    }
 }
 
 /// Length cap for the caller-supplied string stamps the policy admits — the
@@ -197,7 +217,7 @@ pub fn patch(
     candidate: &Map<String, Value>,
     fields: &Map<String, Value>,
 ) -> Result<(), RtDbError> {
-    let Some(HostCapability::ParMeshV1 { host }) = &ctx.host_capability else {
+    let Some(capability @ HostCapability::ParMeshV1 { host }) = &ctx.host_capability else {
         return Ok(());
     };
     let allowed = match table {
@@ -205,7 +225,14 @@ pub fn patch(
         "messages" => message_patch_allowed(host, previous, candidate, fields),
         _ => false,
     };
-    if allowed { Ok(()) } else { Err(denied()) }
+    if allowed {
+        Ok(())
+    } else {
+        Err(denied(
+            capability,
+            "this token may only patch agent records that belong to its own host and the delivery state of messages addressed to it",
+        ))
+    }
 }
 
 /// Invariants every message patch must hold regardless of the target state:
@@ -643,5 +670,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The refusal is all a client that presented the wrong credential sees
+    /// (an ambient `RTDB_TOKEN` from another tool's dotenv), so it must name
+    /// the capability and the surface this one is limited to.
+    #[test]
+    fn refusals_name_the_capability_and_the_surface_it_limits() {
+        let ctx = message_ctx();
+        let lead = "operation is not permitted by host capability parMeshV1 (host \"receiver\"): ";
+        let documents = "this token may only read and write the agents and messages tables";
+        for (result, permitted) in [
+            (document_table(&ctx, "t_items"), documents),
+            (non_document(&ctx), documents),
+            (
+                operation(
+                    &ctx,
+                    &Step::Replace {
+                        table: "messages".into(),
+                        id: "m1".into(),
+                        doc: Map::new(),
+                    },
+                ),
+                "this token may only insert and patch the agents and messages tables",
+            ),
+            (
+                insert(
+                    &ctx,
+                    "agents",
+                    json!({"addr":"worker@sender:mesh"}).as_object().unwrap(),
+                ),
+                "this token may only insert agent records for its own host and the queued messages it sends",
+            ),
+            (
+                try_message_patch(
+                    &queued_message(""),
+                    json!({"state":"delivered","delivered_ms":0}),
+                ),
+                "this token may only patch agent records that belong to its own host and the delivery state of messages addressed to it",
+            ),
+        ] {
+            let message = result.unwrap_err().message;
+            assert!(message.starts_with(lead), "{message}");
+            assert!(message.ends_with(permitted), "{message}");
+        }
     }
 }

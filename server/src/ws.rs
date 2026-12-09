@@ -405,7 +405,7 @@ async fn handle_text_frame(
         }
     };
 
-    if fctx.principal.row_ctx().host_capability.is_some()
+    if let Some(capability) = &fctx.principal.row_ctx().host_capability
         && !matches!(
             &client_msg,
             ClientMessage::Subscribe { .. }
@@ -416,7 +416,10 @@ async fn handle_text_frame(
     {
         fail_and_close(
             socket,
-            RtDbError::forbidden("operation is not permitted by host capability"),
+            crate::auth::host_policy::denied(
+                capability,
+                "this connection may only send subscribe, mutate, unsubscribe and ping frames",
+            ),
         )
         .await;
         return true;

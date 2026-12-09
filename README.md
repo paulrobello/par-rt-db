@@ -661,6 +661,14 @@ schema lacks the expected fields:
   restricted subscription whose token is revoked or expired stops receiving data, not just
   losing the ability to issue new requests.
 
+**Refusals name the credential.** Every `parMeshV1` refusal is a `FORBIDDEN` whose message
+reads `operation is not permitted by host capability parMeshV1 (host "<host>"): <what this
+token may do>` — the surface that credential is limited to, for example `this token may only
+read and write the agents and messages tables` or, on the WebSocket, the four frame types a
+host token may send. A client that presented the wrong credential — an `RTDB_TOKEN` that
+another tool's dotenv placed in its environment — therefore reads a configuration fault, not
+a transient one. The leading clause is stable: match on it, never on the full text.
+
 **Wildcard grammar (contractual under `parMeshV1`).** In `to_addr`, `*` is valid only in the
 name position (`*@host:<project>`). A wildcard project (`*@host:*`) is rejected by design:
 routing requires `to_addr` to carry the same concrete project as the message's `target`, and
