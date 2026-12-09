@@ -1064,6 +1064,14 @@ pages in place without shrinking the files, so reclamation there is slow
 disk, not the post-prune logical sum, and do not expect a prune on a big
 long-lived db to move the counter promptly.
 
+The dev/test Postgres image (`pgvector/pgvector:pg17` in
+`docker-compose.yml`) is pinned **by digest**, deliberately: upstream
+refreshed the floating tag on 2026-12-08 to a pgvector 1.0.0/Postgres
+Trixie build whose vector and plan semantics differ (hybrid union lost
+zero-vector rows; a scalar-query parity counterexample diverged), so the
+digest holds every environment on the verified 0.8.5 build until the
+1.0.0 migration is evaluated and landed on purpose.
+
 **No admin bypass** — `PrincipalCtx` cannot distinguish admin from a machine
 token at the committer (both arrive as `PrincipalCtx::bypass()`,
 `user_id == None`), so quotas apply uniformly to every principal; raise the
