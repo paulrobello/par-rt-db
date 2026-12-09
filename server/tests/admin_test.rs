@@ -10,8 +10,8 @@ use rtdb_server::db;
 use rtdb_server::txn::test_support::execute_txn;
 use rtdb_server::txn::{Step, Transaction};
 
-fn fresh_name() -> String {
-    format!("t{}", uuid::Uuid::now_v7().simple())
+fn fresh_name() -> crate::common::TestDb {
+    crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()))
 }
 
 // (a) create-db + push-schema via HTTP succeed; columns and index show up as expected.
@@ -126,7 +126,7 @@ async fn delete_db_drops_schema_and_registry_row_and_cascades_document_tables() 
     // Registry row gone.
     let (in_registry,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM rtdb_auth.databases WHERE name = $1")
-            .bind(&name)
+            .bind(name.as_str())
             .fetch_one(&pool)
             .await?;
     assert_eq!(in_registry, 0, "registry row should be gone");
@@ -134,7 +134,7 @@ async fn delete_db_drops_schema_and_registry_row_and_cascades_document_tables() 
     // Token row for this db purged.
     let (tokens_for_db,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM rtdb_auth.machine_tokens WHERE db_name = $1")
-            .bind(&name)
+            .bind(name.as_str())
             .fetch_one(&pool)
             .await?;
     assert_eq!(tokens_for_db, 0, "tokens for db should be purged");
@@ -148,7 +148,7 @@ async fn delete_db_drops_schema_and_registry_row_and_cascades_document_tables() 
     // Allowlist row for this db purged.
     let (allowlist_for_db,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM rtdb_auth.allowlist WHERE db_name = $1")
-            .bind(&name)
+            .bind(name.as_str())
             .fetch_one(&pool)
             .await?;
     assert_eq!(

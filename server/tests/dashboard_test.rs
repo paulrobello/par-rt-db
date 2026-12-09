@@ -287,7 +287,7 @@ async fn machine_token_is_not_admin() -> anyhow::Result<()> {
     let addr = crate::common::spawn_app(state).await;
 
     // Create a db + mint a machine token through the admin API.
-    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    let name = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     crate::common::admin_post(addr, "/admin/create-db", serde_json::json!({"name": name})).await;
     let resp: serde_json::Value = crate::common::admin_post(
         addr,

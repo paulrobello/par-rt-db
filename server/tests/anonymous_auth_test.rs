@@ -152,13 +152,13 @@ async fn anonymous_mints_session_and_authorizes() -> anyhow::Result<()> {
     assert!(!anon_uid.is_empty());
 
     // SEC-103: create db A and opt it in, then authorize succeeds.
-    let db_a = format!("t{}", uuid::Uuid::now_v7().simple());
+    let db_a = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     rtdb_server::db::create_database(&state.pool, &db_a).await?;
     opt_in_anonymous(&state.pool, &db_a).await;
     authorize(&state.pool, &principal, &db_a).await?;
 
     // SEC-103: create db B but do NOT opt it in → authorize rejects (Forbidden).
-    let db_b = format!("t{}", uuid::Uuid::now_v7().simple());
+    let db_b = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     rtdb_server::db::create_database(&state.pool, &db_b).await?;
     let err = authorize(&state.pool, &principal, &db_b)
         .await
@@ -189,11 +189,11 @@ async fn sec103_anon_authorized_for_a_rejected_for_b() -> anyhow::Result<()> {
     let token = mint_anon(addr).await;
     let principal = resolve_bearer(&state.pool, &token).await?;
 
-    let db_a = format!("t{}", uuid::Uuid::now_v7().simple());
+    let db_a = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     rtdb_server::db::create_database(&state.pool, &db_a).await?;
     opt_in_anonymous(&state.pool, &db_a).await;
 
-    let db_b = format!("t{}", uuid::Uuid::now_v7().simple());
+    let db_b = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     rtdb_server::db::create_database(&state.pool, &db_b).await?;
 
     // Authorized for A (opted in).

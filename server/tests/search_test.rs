@@ -1083,7 +1083,7 @@ fn search_schema_no_trgm_json() -> serde_json::Value {
 async fn trgm_not_declared_creates_no_gin_index() {
     let state = test_state().await;
     let pool = &state.pool;
-    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    let name = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     db::create_database(pool, &name).await.expect("create db");
     let schema: SchemaDef =
         serde_json::from_value(search_schema_no_trgm_json()).expect("parse schema");
@@ -1106,7 +1106,7 @@ async fn trgm_not_declared_creates_no_gin_index() {
 async fn trgm_mode_rejected_when_not_declared() {
     let state = test_state().await;
     let pool = &state.pool;
-    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    let name = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     db::create_database(pool, &name).await.expect("create db");
     let schema: SchemaDef =
         serde_json::from_value(search_schema_no_trgm_json()).expect("parse schema");
@@ -1137,7 +1137,7 @@ async fn trgm_mode_rejected_when_not_declared() {
 async fn trgm_grandfathered_for_preexisting_search_index_on_repush() {
     let state = test_state().await;
     let pool = &state.pool;
-    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    let name = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     db::create_database(pool, &name).await.expect("create db");
 
     // First push: a search index declared with no `trgm` key at all —

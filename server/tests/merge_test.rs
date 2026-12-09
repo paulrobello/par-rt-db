@@ -46,12 +46,15 @@ fn owned_schema(unique_owner_title: bool) -> SchemaDef {
     .expect("parse owned schema")
 }
 
-async fn owned_db(state: &Arc<AppState>, unique_owner_title: bool) -> anyhow::Result<String> {
+async fn owned_db(
+    state: &Arc<AppState>,
+    unique_owner_title: bool,
+) -> anyhow::Result<crate::common::TestDb> {
     let name = format!("t{}", uuid::Uuid::now_v7().simple());
     db::create_database(&state.pool, &name).await?;
     let db = wrap_test_db(name);
     push_schema(&state.pool, &db, owned_schema(unique_owner_title)).await?;
-    Ok(String::from(db))
+    Ok(db)
 }
 
 fn insert_doc(table: &str, doc: Value) -> Transaction {
@@ -335,7 +338,7 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
     // parallel against the shared registry and their live dbs legitimately
     // appear (as zero-restamp entries) — but no STALE name may: nothing is
     // restamped in a schema-less db.
-    assert!(report.dbs.contains_key(&db));
+    assert!(report.dbs.contains_key(db.as_str()));
     assert!(
         report.dbs.keys().all(|name| !name.starts_with("stale")),
         "a schema-less db leaked into the merge report: {:?}",
@@ -360,7 +363,7 @@ async fn merge_users_restamps_computed_fields_over_principal_fields() -> anyhow:
     let state = test_state().await;
     let name = format!("t{}", uuid::Uuid::now_v7().simple());
     db::create_database(&state.pool, &name).await?;
-    let db = String::from(wrap_test_db(name));
+    let db = wrap_test_db(name);
     push_schema(&state.pool, &db, computed_owner_schema()).await?;
 
     let anon = "user_anon_1";
@@ -948,7 +951,10 @@ async fn merge_users_orchestrates_sessions_storage_and_guarded_delete() -> anyho
 
     let report = rtdb_server::merge::merge_users(&state, &anon_id, &real_id).await?;
     assert_eq!(
-        report.dbs.get(&db).and_then(|r| r.tables.get("docs")),
+        report
+            .dbs
+            .get(db.as_str())
+            .and_then(|r| r.tables.get("docs")),
         Some(&1)
     );
     assert_eq!(report.storage_repointed, 1);
@@ -1137,7 +1143,7 @@ async fn admin_merge_users_endpoint_requires_confirm_and_runs_merge() -> anyhow:
         .await?;
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await?;
-    assert_eq!(body["dbs"][&db]["tables"]["docs"], json!(1));
+    assert_eq!(body["dbs"][db.as_str()]["tables"]["docs"], json!(1));
     assert_eq!(body["anonDeleted"], json!(true));
 
     // Metric visible on the Prometheus scrape (SEC-205: the text branch is
@@ -1229,7 +1235,10 @@ async fn merge_users_treats_missing_storage_table_as_zero_rows() -> anyhow::Resu
 
     let report = rtdb_server::merge::merge_users(&state, &anon_id, &real_id).await?;
     assert_eq!(
-        report.dbs.get(&db).and_then(|r| r.tables.get("docs")),
+        report
+            .dbs
+            .get(db.as_str())
+            .and_then(|r| r.tables.get("docs")),
         Some(&1)
     );
     assert_eq!(report.storage_repointed, 0);

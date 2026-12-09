@@ -62,7 +62,7 @@ async fn cold_guard_ensure_memoizes_per_process() -> anyhow::Result<()> {
 
     let state = crate::common::test_state().await;
     let pool = state.pool.clone();
-    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    let db = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
     db::create_database(&pool, &db).await?;
 
     scheduler::ensure_table_cached(&pool, &db).await?;

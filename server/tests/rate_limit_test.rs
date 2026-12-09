@@ -388,8 +388,8 @@ async fn exempt_db_skips_both_buckets() -> anyhow::Result<()> {
     // The exemption must name the db before the state exists, so the name is
     // reserved up front and the db is created below — mirroring `fresh_db`'s
     // create + kanban fixture push.
-    let name = format!("t{}", uuid::Uuid::now_v7().simple());
-    let state = test_state_with_rate_limit_exemptions(1, 1, vec![name.clone()]).await;
+    let name = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    let state = test_state_with_rate_limit_exemptions(1, 1, vec![name.to_string()]).await;
     let addr = spawn_app(state.clone()).await;
 
     db::create_database(&state.pool, &name).await?;

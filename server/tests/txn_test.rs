@@ -1950,7 +1950,7 @@ async fn ops_on_schema_less_registered_db_are_not_found() -> anyhow::Result<()> 
     let state = test_state().await;
     let name = format!("t{}", uuid::Uuid::now_v7().simple());
     db::create_database(&state.pool, &name).await?;
-    let db = String::from(crate::common::wrap_test_db(name));
+    let db = crate::common::wrap_test_db(name);
     // Torn state: keep the registry row, drop the backing schema (what an
     // aborted run or a manual DROP SCHEMA leaves behind).
     sqlx::query(sqlx::AssertSqlSafe(format!(
