@@ -763,6 +763,19 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **hybridSearch no longer drops zero-vector docs on pgvector 1.0.0
+  (`fdcedcf`).** The fusion CTE is now materialized: when inlined, the planner
+  satisfied the distance ordering from the HNSW index scan, and that index does
+  not contain zero-norm vectors for cosine (documented pgvector behavior,
+  exposed by 1.0.0's default iterative scans) — a doc whose embedding is all
+  zeros silently vanished from the union. Hybrid union semantics are
+  table-truth now; `vectorSearch` keeps its ANN top-K behavior on every
+  pgvector version.
+- **CI provably reproduces the pgvector build (`7020cc3`).** The dev/test
+  Postgres image is pinned by digest after the upstream `pgvector/pgvector:pg17`
+  tag refresh (2026-12-08) changed vector-search semantics under identical
+  server code and red CI; the pinned digest is the verified 0.8.5 build until
+  the 1.0.0 migration is evaluated.
 - **Every cross-replica LISTEN loop now recovers from a silent reconnect
   (ARC-301, `1f291dc`).** sqlx 0.9's `PgListener::recv` reconnects on its own without
   reporting the loss, so the schema, op-feed, presence and forward listeners
