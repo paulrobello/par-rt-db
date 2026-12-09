@@ -763,6 +763,18 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **`parMeshV1` refusals name the capability and the permitted surface
+  (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare
+  `operation is not permitted by host capability`, which reads like a transient
+  fault: a CLI that had picked up a par-mesh host token from another tool's
+  dotenv retried or blamed the server instead of fixing its credential. The
+  message now continues `parMeshV1 (host "<host>"): …` with what that token may
+  do — read and write the `agents` and `messages` tables, insert and patch only,
+  the insert and patch rules it must keep, the par-mesh field types, or the four
+  WebSocket frames a host token may send. `FORBIDDEN` and the leading clause are
+  unchanged, so a client matching on either keeps working. No wire vocabulary
+  change; the WS frame guard in `ws.rs` now builds its refusal through
+  `host_policy::denied`.
 - **hybridSearch no longer drops zero-vector docs on pgvector 1.0.0
   (`fdcedcf`).** The fusion CTE is now materialized: when inlined, the planner
   satisfied the distance ordering from the HNSW index scan, and that index does
