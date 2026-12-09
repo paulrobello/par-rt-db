@@ -927,8 +927,17 @@ pub(crate) fn compile_hybrid_search(
     let dist_op = vec_spec.metric.distance_op();
     // The `matched` + `ranked` prefix is identical in both forms; only what
     // consumes `ranked` differs.
+    //
+    // `matched` is MATERIALIZED on purpose: when the CTE is inlined, the
+    // planner can satisfy the window's dist ordering straight from the HNSW
+    // index scan (iterative scans are default-on since pgvector 1.0.0), and
+    // that index does not contain zero-norm vectors for cosine (documented
+    // pgvector behavior) — so a zero-vector doc silently vanishes from the
+    // union. The fence forces `matched` to be computed from the table, where
+    // every row the OR admits is present. Repro'd on pgvector 1.0.0: inlined
+    // = 2/3 candidates, materialized = 3/3; unchanged on 0.8.5.
     let ranked_ctes = format!(
-        "WITH matched AS ( \
+        "WITH matched AS MATERIALIZED ( \
            SELECT \"id\", \"doc\", \"created_at\", \"version\", \
                   ts_rank(\"{sv_col}\", {tsq}) AS trank, \
                   (\"{v_col}\" {dist_op} ${qvec_ph}::vector) AS dist \
