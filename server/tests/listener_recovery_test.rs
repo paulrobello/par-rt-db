@@ -37,7 +37,7 @@ async fn standalone_observer(app: &str) -> crate::common::cluster::Replica {
     standalone_replica(
         &named_pool(app),
         ReplicaOpts {
-            label: "rec-c".into(),
+            label: format!("rec-c-{app}"),
             ..ReplicaOpts::default()
         },
     )
