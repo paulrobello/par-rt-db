@@ -1613,8 +1613,16 @@ async fn session_tombstone_sweep_prunes_only_expired() -> anyhow::Result<()> {
         .await
         .expect("age tombstone");
 
-    let pruned = rtdb_server::auth::session::sweep_revoked_tombstones(&state.pool).await?;
-    assert_eq!(pruned, 1, "exactly the expired tombstone is pruned");
+    rtdb_server::auth::session::sweep_revoked_tombstones(&state.pool).await?;
+    // The sweep is global over the shared dev Postgres, so its row count
+    // includes other tests' tombstones: assert only this test's own rows.
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1::BIGINT FROM rtdb_auth.sessions WHERE session_id = $1")
+            .bind(&session_id_a)
+            .fetch_optional(&state.pool)
+            .await
+            .expect("aged tombstone lookup");
+    assert!(row.is_none(), "the expired tombstone is pruned");
     assert_eq!(live_session_count_for_email(&state, &email).await, 1);
     Ok(())
 }
@@ -1789,8 +1797,15 @@ async fn logout_prunes_expired_capability_tombstone() -> anyhow::Result<()> {
         .execute(&state.pool)
         .await
         .expect("age logout tombstone");
-    let pruned = rtdb_server::auth::session::sweep_revoked_tombstones(&state.pool).await?;
-    assert_eq!(pruned, 1, "the expired logout tombstone is pruned");
+    rtdb_server::auth::session::sweep_revoked_tombstones(&state.pool).await?;
+    // Global sweep over the shared dev Postgres: assert only this session's row.
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1::BIGINT FROM rtdb_auth.sessions WHERE session_id = $1")
+            .bind(&session_id)
+            .fetch_optional(&state.pool)
+            .await
+            .expect("tombstone row lookup");
+    assert!(row.is_none(), "the expired logout tombstone is pruned");
 
     // Evidentiary window closed: the retry can no longer confirm.
     let retry = revoke_session(addr, &session_id, Some(&secret)).await;
