@@ -221,8 +221,20 @@ func validateJSONBComparisonValue(field string, ty *FieldType, value wire.JSONVa
 	switch inner.Kind {
 	case "string", "id", "bytes":
 		_, ok = value.(wire.String)
-	case "number", "int64":
+	case "number":
 		ok = isJSONNumber(value)
+	case "int64":
+		// RT-002: exact int64 - a parseable decimal string or an integral
+		// JSON number, no f64 rounding, same kinds as the indexed path (the
+		// server binds exact ::int8/i64; the old ::float8 cast rounded past
+		// 2^53). Non-numeric strings and fractions stay rejected.
+		if s, isStr := value.(wire.String); isStr {
+			_, ok = parseI64(string(s))
+		} else if n, isNum := value.(wire.Number); isNum {
+			_, ok = parseI64(jsonNumberText(n))
+		} else {
+			ok = false
+		}
 	case "boolean":
 		_, ok = value.(wire.Bool)
 	default:
@@ -336,8 +348,14 @@ func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (
 			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be a number")
 		}
 	case PgInt64:
-		if !isInt64String(value) {
-			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be an int64 string")
+		// RT-002: an integral JSON number is accepted alongside the canonical
+		// decimal string (mirrors the server's eq_bind_for).
+		integralNumber := false
+		if n, isNum := value.(wire.Number); isNum {
+			_, integralNumber = parseI64(jsonNumberText(n))
+		}
+		if !isInt64String(value) && !integralNumber {
+			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be an int64 string or integer number")
 		}
 	case PgBoolean:
 		if _, ok := value.(wire.Bool); !ok {
@@ -480,20 +498,43 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	if _, isNull := dv.(wire.Null); isNull {
 		return false
 	}
-	if s, isStr := filterValue.(wire.String); isStr && isInt64Field2(fields[field]) {
-		docStr, ok := dv.(wire.String)
-		if !ok {
+	if isInt64Field2(fields[field]) {
+		// RT-002: the server binds int64 filter comparisons (decimal string
+		// OR integral number) as exact int8/i64 on both paths. Parse both
+		// sides exactly as i64; an unparseable value never matches.
+		var docI64 int64
+		switch t := dv.(type) {
+		case wire.String:
+			v, ok := parseI64(string(t))
+			if !ok {
+				return false
+			}
+			docI64 = v
+		case wire.Number:
+			v, ok := parseI64(jsonNumberText(t))
+			if !ok {
+				return false
+			}
+			docI64 = v
+		default:
 			return false
 		}
-		lhs, ok := parseI64(string(docStr))
-		if !ok {
+		switch fv := filterValue.(type) {
+		case wire.String:
+			rhs, ok := parseI64(string(fv))
+			if !ok {
+				return false
+			}
+			return compareI64(op, docI64, rhs)
+		case wire.Number:
+			rhs, ok := parseI64(jsonNumberText(fv))
+			if !ok {
+				return false
+			}
+			return compareI64(op, docI64, rhs)
+		default:
 			return false
 		}
-		rhs, ok := parseI64(string(s))
-		if !ok {
-			return false
-		}
-		return compareI64(op, lhs, rhs)
 	}
 	switch fv := filterValue.(type) {
 	case wire.String:
