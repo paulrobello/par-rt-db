@@ -1563,7 +1563,24 @@ private func validateCursorValues(
         // Null sorts (nulls-last) and is legitimate for an optional index
         // field; only type-check present values.
         if value != .null {
-            _ = try coerceIndexValue(tableDef, sortKeys[index], value)
+            // Cursor components stay in the server's minted (stored) wire
+            // form: an int64 field's cursor value is a decimal STRING - the
+            // server's cursor decode rejects JSON numbers there even though
+            // its eq/filter paths now accept them (RT-002 loosened eq, not
+            // cursors).
+            let fieldTy = tableDef.fields[sortKeys[index]]
+            let inner: FieldType = if case let .optional(wrapped) = fieldTy {
+                wrapped
+            } else {
+                fieldTy ?? .any
+            }
+            if inner == .int64 {
+                guard isInt64String(value) else {
+                    throw RtDbError(code: .badRequest, message: "cursor value must be an int64 string")
+                }
+            } else {
+                _ = try coerceIndexValue(tableDef, sortKeys[index], value)
+            }
         }
     }
     guard isJSONNumber(cursorValues[cursorValues.count - 2]) else {

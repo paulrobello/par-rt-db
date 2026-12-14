@@ -224,9 +224,10 @@ public func coerceIndexValue(
         return value
     case .int64:
         // Canonical decimal string, validated exactly as on insert
-        // (`isInt64String` mirrors the server's `i64::from_str`).
-        guard isInt64String(value) else {
-            throw RtDbError(code: .badRequest, message: "eq value must be an int64 string")
+        // (`isInt64String` mirrors the server's `i64::from_str`). RT-002: an
+        // integral JSON number is accepted too, mirroring `eq_bind_for`.
+        guard isInt64String(value) || isIntegralJSONNumber(value) else {
+            throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
         }
         return value
     case .boolean:
@@ -404,10 +405,12 @@ private func checkLeafValue(_ field: String, _ value: JSONValue, _ table: TableD
 
 /// Mirrors server `validate_jsonb_comparison_value` (SEC-126): passes when
 /// `value`'s JSON kind can be ordered against a declared-but-not-indexed field
-/// of type `ty`; the `optional` wrapper is unwrapped first. The deliberate
-/// asymmetry with the indexed path holds: a non-indexed int64 field takes a
-/// JSON NUMBER (the jsonb float8 comparison) and rejects the decimal string
-/// the typed bigint column binds.
+/// of type `ty`; the `optional` wrapper is unwrapped first. RT-002 closed the
+/// old asymmetry: an int64 field takes the exact decimal-string wire form OR
+/// an integral JSON number on both paths (the server binds exact
+/// `::int8`/i64 — the old float8 cast rounded past 2^53). A non-numeric
+/// string or fractional number stays rejected (the server rejects them at
+/// bind time).
 private func validateJsonbComparisonValue(
     _ field: String, _ ty: FieldType, _ value: JSONValue
 ) throws {
@@ -416,15 +419,27 @@ private func validateJsonbComparisonValue(
     } else {
         ty
     }
-    let ok: Bool = switch inner {
+    if !jsonbKindMatches(inner, value) {
+        throw RtDbError(
+            code: .badRequest,
+            message: "filter on field '\(field)' value kind does not match declared field type"
+        )
+    }
+}
+
+/// The SEC-126 scalar-kind check behind `validateJsonbComparisonValue`.
+private func jsonbKindMatches(_ inner: FieldType, _ value: JSONValue) -> Bool {
+    switch inner {
     case .string, .id, .bytes:
         if case .string = value {
             true
         } else {
             false
         }
-    case .number, .int64:
+    case .number:
         isJSONNumber(value)
+    case .int64:
+        isInt64String(value) || isIntegralJSONNumber(value)
     case .boolean:
         if case .bool = value {
             true
@@ -438,12 +453,6 @@ private func validateJsonbComparisonValue(
         case .string, .bool, .int, .double: true
         default: false
         }
-    }
-    if !ok {
-        throw RtDbError(
-            code: .badRequest,
-            message: "filter on field '\(field)' value kind does not match declared field type"
-        )
     }
 }
 
@@ -540,6 +549,33 @@ private func i64DocValue(_ docVal: JSONValue) -> Int64? {
     }
 }
 
+/// The exact i64 reading of a filter value: a parseable decimal string, a
+/// JSON integer, or an integral JSON double (nil on fractional/overflow —
+/// the server rejects those at bind time).
+private func i64FilterValue(_ value: JSONValue) -> Int64? {
+    switch value {
+    case let .string(string):
+        return parseI64(string)
+    case let .int(int):
+        return int
+    case let .double(double):
+        let rounded = double.rounded()
+        return rounded == double ? Int64(exactly: rounded) : nil
+    default:
+        return nil
+    }
+}
+
+/// Whether a JSON value is an integral number (a JSON integer or a
+/// whole-valued double).
+private func isIntegralJSONNumber(_ value: JSONValue) -> Bool {
+    switch value {
+    case .int: true
+    case let .double(double): double == double.rounded()
+    default: false
+    }
+}
+
 /// The six leaf comparison operators (validate.ts `FilterLeafOp`).
 enum FilterLeafOp {
     case eq, neq, gt, gte, lt, lte
@@ -555,12 +591,13 @@ private func compareLeaf(
     guard let docVal = doc[field], docVal != .null else {
         return false
     }
-    if case let .string(stringValue) = filterValue, isInt64Field(fields[field]) {
-        // The server binds a string filter value on an int64 field as a typed
-        // bigint, so any legal comparison is numeric. Parse both sides exactly
-        // as i64; an unparseable value never matches.
-        guard case let .string(docString) = docVal, let lhs = parseI64(docString), let rhs = parseI64(stringValue)
-        else { return false }
+    if isInt64Field(fields[field]) {
+        // RT-002: the server binds int64 filter comparisons (decimal string
+        // OR integral number) as exact int8/i64 on both paths. Parse both
+        // sides exactly as i64; an unparseable value never matches.
+        guard let lhs = i64DocValue(docVal), let rhs = i64FilterValue(filterValue) else {
+            return false
+        }
         return compareValues(op, lhs, rhs)
     }
     if case let .string(stringValue) = filterValue {
