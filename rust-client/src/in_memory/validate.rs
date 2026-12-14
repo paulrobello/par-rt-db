@@ -846,11 +846,12 @@ fn check_leaf_kind(field: &str, value: &Value, table: &TableDef) -> Result<(), R
 /// Returns `Ok(())` when `value`'s JSON kind can be compared against a
 /// declared-but-not-indexed field of type `ty`, else `Err(BadRequest)` — a
 /// port of server `query::validate_jsonb_comparison_value`. The `Optional`
-/// wrapper is unwrapped. Note the asymmetry with the indexed path: a
-/// non-indexed int64 filter takes JSON numbers and rejects the decimal-string
-/// wire form (the server casts `(doc->>'f')::float8`, never a typed `bigint`
-/// bind, on this path). Complex/unknown field types (Any, Literal, Union,
-/// Array, Object, …) accept any scalar so existing callers are not widened.
+/// wrapper is unwrapped. RT-002: int64 accepts the exact decimal-string wire
+/// form OR an integral JSON number on this path, matching the indexed path —
+/// the server casts `(doc->>'f')::int8` and an f64 cast would round past
+/// 2^53. A fractional/exponent number is a kind mismatch on both paths.
+/// Complex/unknown field types (Any, Literal, Union, Array, Object, …)
+/// accept any scalar so existing callers are not widened.
 fn validate_jsonb_comparison_value(
     field: &str,
     ty: &FieldType,
@@ -862,7 +863,14 @@ fn validate_jsonb_comparison_value(
     };
     let ok = match inner {
         FieldType::String | FieldType::Id { .. } | FieldType::Bytes => value.is_string(),
-        FieldType::Number | FieldType::Int64 => value.is_number(),
+        FieldType::Number => value.is_number(),
+        // RT-002: exact int64 — a PARSEABLE decimal string or an integral
+        // number, no f64 rounding, same kinds as the indexed path. A
+        // non-numeric string is rejected at bind time on the server
+        // (`::int8` cast input), so the port rejects it here too.
+        FieldType::Int64 => {
+            value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some() || value.is_i64()
+        }
         FieldType::Boolean => value.is_boolean(),
         // Any / Literal / Union / Array / Object / Record / Vector / Null:
         // no reliable static check; accept any scalar (existing behavior).
@@ -995,22 +1003,28 @@ fn compare_leaf(
         Some(v) if !v.is_null() => v,
         _ => return false,
     };
-    if let Value::String(s) = filter_value
-        && is_int64_field(fields.get(field))
+    if is_int64_field(fields.get(field))
+        && (matches!(filter_value, Value::String(_)) || filter_value.as_i64().is_some())
     {
-        // The server binds a string filter value on an int64 field as
-        // `EqBind::I64` against the typed `bigint` column (indexed fields);
-        // `validate_filter` (SEC-126) rejects the string form on the
-        // non-indexed jsonb path, so a validated string here is the typed
-        // bind. Parse both sides exactly as i64 (i64::MAX is not
+        // RT-002: the server binds int64 filter comparisons (string OR
+        // integral number) as exact `int8`/i64 on both the typed column and
+        // the jsonb path. Parse both sides exactly as i64 (i64::MAX is not
         // f64-exact); an unparseable value never matches.
-        let Some(lhs) = doc_val.as_str().and_then(|s| s.parse::<i64>().ok()) else {
+        let lhs = doc_val
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| doc_val.as_i64());
+        let Some(lhs) = lhs else {
             return false;
         };
-        return match s.parse::<i64>() {
-            Ok(rhs) => compare_values(op, &lhs, &rhs),
-            Err(_) => false,
+        let rhs = match filter_value {
+            Value::String(s) => s.parse::<i64>().ok(),
+            other => other.as_i64(),
         };
+        let Some(rhs) = rhs else {
+            return false;
+        };
+        return compare_values(op, &lhs, &rhs);
     }
     match filter_value {
         Value::String(s) => {

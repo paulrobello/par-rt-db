@@ -515,35 +515,21 @@ fn validate_filter_rejects_wrong_kind_values_inside_in() {
 }
 
 #[test]
-fn validate_filter_rejects_a_decimal_string_on_a_non_indexed_int64_field() {
-    // The SEC-126 asymmetry: the decimal-string wire form is only legal on
-    // the INDEXED (typed bigint) path; a non-indexed int64 filter takes JSON
-    // numbers and rejects it.
+fn validate_filter_accepts_the_same_int64_kinds_on_both_paths() {
+    // RT-002 closed the SEC-126 asymmetry: the exact decimal-string wire form
+    // and integral JSON numbers are legal on BOTH paths; the server binds
+    // both to exact int8/i64, so the port mirrors that. Non-numeric strings
+    // and fractional numbers stay rejected (the server rejects them at bind
+    // time).
     let table = sec126_table();
-    let err = validate_filter(
+    validate_filter(
         &FilterExpr::Gt {
             field: "count".into(),
             value: json!("9"),
         },
         &table,
     )
-    .unwrap_err();
-    assert_eq!(err.code, ErrorCode::BadRequest);
-    assert!(
-        err.message
-            .contains("value kind does not match declared field type"),
-        "got: {err}"
-    );
-    // The indexed twin accepts the same string (ENH-027 behavior, kept).
-    validate_filter(
-        &FilterExpr::Gt {
-            field: "big".into(),
-            value: json!("9"),
-        },
-        &table,
-    )
-    .expect("indexed int64 takes the decimal-string wire form");
-    // A JSON number is the legal non-indexed int64 form.
+    .expect("non-indexed int64 takes the decimal-string wire form");
     validate_filter(
         &FilterExpr::Gt {
             field: "count".into(),
@@ -551,7 +537,37 @@ fn validate_filter_rejects_a_decimal_string_on_a_non_indexed_int64_field() {
         },
         &table,
     )
-    .expect("non-indexed int64 takes JSON numbers");
+    .expect("non-indexed int64 takes integral JSON numbers");
+    validate_filter(
+        &FilterExpr::Gt {
+            field: "big".into(),
+            value: json!("9"),
+        },
+        &table,
+    )
+    .expect("indexed int64 keeps the decimal-string wire form");
+    let err = validate_filter(
+        &FilterExpr::Gt {
+            field: "count".into(),
+            value: json!("abc"),
+        },
+        &table,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::BadRequest,
+        "non-numeric string rejected"
+    );
+    let err = validate_filter(
+        &FilterExpr::Gt {
+            field: "count".into(),
+            value: json!(1.5),
+        },
+        &table,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest, "fraction rejected");
 }
 
 // ---- query: filter end-to-end ----------------------------------
@@ -994,9 +1010,11 @@ async fn query_filter_int64_string_form_is_indexed_only_and_orders_numerically()
         .collect();
     names.sort();
     assert_eq!(names, vec!["big".to_string(), "fifteen".to_string()]);
-    // Non-indexed int64 + decimal string: rejected (the asymmetry).
-    let err = c
-        .run_query(
+    // RT-002 closed the asymmetry: non-indexed int64 + decimal string now
+    // orders numerically exactly like the indexed twin (both bind exact
+    // i64).
+    let docs = c
+        .run::<Vec<Value>>(
             &TableQuery::new("tasks")
                 .filter(FilterExpr::Gt {
                     field: "count".into(),
@@ -1004,9 +1022,14 @@ async fn query_filter_int64_string_form_is_indexed_only_and_orders_numerically()
                 })
                 .collect(),
         )
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::BadRequest);
-    // Non-indexed int64 + JSON number: the legal jsonb form.
+        .expect("non-indexed int64 string filter orders numerically");
+    let mut names: Vec<String> = docs
+        .iter()
+        .map(|d| d["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["big".to_string(), "fifteen".to_string()]);
+    // Non-indexed int64 + JSON number: the same numeric ordering.
     let docs = c
         .run::<Vec<Value>>(
             &TableQuery::new("tasks")

@@ -151,7 +151,30 @@ pub(super) fn validate_cursor_values(
         match col {
             SortCol::Index(field) => {
                 if !value.is_null() {
-                    coerce_index_value(table_def, field, value)?;
+                    // Cursor values stay in the server's minted (stored) wire
+                    // form: an int64 field's cursor component is a decimal
+                    // STRING — the server's cursor decode rejects JSON
+                    // numbers there even though its eq/filter paths now
+                    // accept them (RT-002 loosened eq, not cursors), so this
+                    // check is deliberately stricter than `coerce_index_value`.
+                    let field_ty = table_def.fields.get(field);
+                    let is_int64 = match field_ty {
+                        Some(crate::schema::FieldType::Int64) => true,
+                        Some(crate::schema::FieldType::Optional { inner }) => {
+                            matches!(**inner, crate::schema::FieldType::Int64)
+                        }
+                        _ => false,
+                    };
+                    if is_int64 {
+                        if value.as_str().and_then(|s| s.parse::<i64>().ok()).is_none() {
+                            return Err(RtDbError::new(
+                                ErrorCode::BadRequest,
+                                "cursor value must be an int64 string",
+                            ));
+                        }
+                    } else {
+                        coerce_index_value(table_def, field, value)?;
+                    }
                 }
             }
             SortCol::CreatedAt => {

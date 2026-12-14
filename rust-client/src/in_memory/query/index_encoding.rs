@@ -156,14 +156,15 @@ pub fn coerce_index_value(
             // Int64 fields are stored as decimal strings; eq stays structural
             // equality on the string, so the value is returned unchanged. We
             // only validate that it parses as `i64` (mirrors `is_int64_string`).
-            match value.as_str().and_then(|s| s.parse::<i64>().ok()) {
-                Some(_) => {}
-                None => {
-                    return Err(RtDbError::new(
-                        ErrorCode::BadRequest,
-                        "eq value must be an int64 string",
-                    ));
-                }
+            // RT-002: an integral JSON number is accepted too, matching the
+            // server's `eq_bind_for` and the unindexed jsonb path.
+            let ok = value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some()
+                || value.as_i64().is_some();
+            if !ok {
+                return Err(RtDbError::new(
+                    ErrorCode::BadRequest,
+                    "eq value must be an int64 string or integer number",
+                ));
             }
         }
     }
