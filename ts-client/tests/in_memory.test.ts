@@ -1884,21 +1884,25 @@ describe("validateFilter: SEC-126 kind-mismatch rejection", () => {
     expect(() => validateFilter({ op: "in", field: "title", values: ["a", 5] }, table)).toThrow(
       /eq value must be a string/,
     );
+    // RT-002: an int64 decimal string is a legal kind, so mixed kinds are
+    // what the server's same-type rule rejects here.
     expect(() => validateFilter({ op: "in", field: "bigJsonb", values: [1, "2"] }, table)).toThrow(
-      /value kind does not match/,
+      /in filter values must all be the same type/,
     );
   });
 
-  it("int64 asymmetry: decimal string binds indexed, JSON number binds non-indexed", () => {
-    // Indexed int64 takes the typed bigint wire form (decimal string)…
+  it("int64 kinds are consistent across indexed and non-indexed paths (RT-002)", () => {
+    // Both paths take the exact decimal-string wire form…
     expect(() => validateFilter({ op: "gt", field: "big", value: "15" }, table)).not.toThrow();
-    expect(() => validateFilter({ op: "eq", field: "big", value: 15 }, table)).toThrow(
-      /eq value must be an int64 string/,
-    );
-    // …while the non-indexed jsonb path takes a JSON number and rejects the
-    // decimal string — the server's actual (asymmetric) behavior.
+    expect(() => validateFilter({ op: "gt", field: "bigJsonb", value: "15" }, table)).not.toThrow();
+    // …and both take integral JSON numbers.
+    expect(() => validateFilter({ op: "eq", field: "big", value: 15 }, table)).not.toThrow();
     expect(() => validateFilter({ op: "gt", field: "bigJsonb", value: 15 }, table)).not.toThrow();
-    expect(() => validateFilter({ op: "gt", field: "bigJsonb", value: "15" }, table)).toThrow(
+    // Fractional numbers stay rejected on both paths.
+    expect(() => validateFilter({ op: "eq", field: "big", value: 1.5 }, table)).toThrow(
+      /eq value must be an int64 string or integer number/,
+    );
+    expect(() => validateFilter({ op: "gt", field: "bigJsonb", value: 1.5 }, table)).toThrow(
       /value kind does not match/,
     );
   });
