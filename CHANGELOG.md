@@ -790,7 +790,12 @@ alter observable behavior on upgrade.
   publishes its running total into a shared per-db in-flight counter and the
   per-chunk check reads `baseline + shared total`: over-cap uploads abort
   mid-stream and commit nothing, and the reservation is released on both the
-  commit and the abort path.
+  commit and the abort path. Three follow-throughs closed the residual gaps
+  (`04a7022`, `aeba995`, `ef0933c`): the post-upload cache refresh is
+  awaited under the new per-db upload lock whose post-acquisition baseline
+  (plus the lock itself) replaced the racy counter, and the quota basis
+  counts blob bytes LOGICALLY (`SUM(size)` — the listing's basis) instead of
+  on-disk, which TOAST compression undercounted ~3x.
 - **Forwarding-header trust can be scoped to proxy CIDRs (adversarial round 1
   RT-006, SEC-201 follow-through).** With the shipped `RTDB_TRUSTED_PROXY=true`
   default on a directly reachable port, spoofed `CF-Connecting-IP` /
