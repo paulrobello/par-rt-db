@@ -548,3 +548,161 @@ async fn presence_manager_is_wired_and_disabled_by_default() {
         .unwrap_err();
     assert_eq!(err.code, rtdb_server::error::ErrorCode::Forbidden);
 }
+
+// =====================================================================
+// RT-008 regression (adversarial round 1, high): a machine token revoked
+// after the handshake kept a fully live presence session — `presenceState`
+// published without any per-op authorize re-check, and `flush_once` fanned
+// deltas out to every session with no credential-liveness check, so the
+// revoked connection kept receiving other members' states and its own
+// publishes kept reaching the room. `presenceState`/`leavePresence` now
+// re-run `authorize_op`, and the ping-cycle liveness sweep closes a
+// revoked connection (4401), which `remove_conn` turns into presence
+// eviction for every watcher.
+// =====================================================================
+#[tokio::test]
+async fn revoked_connection_is_refused_and_evicted_from_presence() -> anyhow::Result<()> {
+    let state = test_state_with_presence().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+
+    // Two machine tokens; keep the victim's tokenId for revocation.
+    // Capture a plain String, NOT a TestDb clone: every TestDb drop queues
+    // the database for deletion, so a clone dropped at closure end would
+    // delete the db out from under the running test (its tokens go with it).
+    let db_name = db.as_str().to_string();
+    let mint = |name: &'static str| {
+        let db = db_name.clone();
+        async move {
+            let resp =
+                admin_post(addr, "/admin/mint-token", json!({ "db": db, "name": name })).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let body: Value = resp.json().await.expect("mint json");
+            (
+                body["token"].as_str().expect("token").to_string(),
+                body["tokenId"].as_str().expect("tokenId").to_string(),
+            )
+        }
+    };
+    let (token_v, token_id_v) = mint("victim").await;
+    let (token_w, _token_id_w) = mint("watcher").await;
+
+    let mut victim = ws_connect(addr).await;
+    auth(&mut victim, &token_v, &db).await;
+    send_json(
+        &mut victim,
+        json!({"type": "presence", "room": "doc:1", "state": {"who": "v"}}),
+    )
+    .await;
+    state.realtime.presence.flush_once().await;
+    let probe = tokio::time::timeout(Duration::from_secs(2), victim.next()).await;
+    let first = match probe {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            let v: Value = serde_json::from_str(&text).expect("frame json");
+            v
+        }
+        other => panic!("unexpected victim frame after join: {other:?}"),
+    };
+    assert_eq!(
+        first["type"],
+        json!("presenceSnapshot"),
+        "victim's join must produce its snapshot, got {first}"
+    );
+    assert_eq!(first["members"].as_array().map(|a| a.len()), Some(1));
+
+    let mut watcher = ws_connect(addr).await;
+    auth(&mut watcher, &token_w, &db).await;
+    send_json(
+        &mut watcher,
+        json!({"type": "presence", "room": "doc:1", "state": {"who": "w"}}),
+    )
+    .await;
+    state.realtime.presence.flush_once().await;
+    drain_until_snapshot(&mut watcher, "doc:1", |n| n == 2).await;
+    // The victim (already caught up) gets a delta for the watcher's join.
+    let delta = drain_until_delta(&mut victim, "doc:1", |d| {
+        d["joined"].as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    assert_eq!(delta["joined"].as_array().map(|a| a.len()), Some(1));
+
+    // Revoke the victim's token.
+    let resp = admin_post(
+        addr,
+        "/admin/revoke-token",
+        json!({ "tokenId": token_id_v }),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "revoke");
+
+    // The victim's next presenceState publish must be refused (per-op
+    // authorize re-check), while the connection is still open.
+    send_json(
+        &mut victim,
+        json!({"type": "presenceState", "room": "doc:1", "state": {"who": "v2"}}),
+    )
+    .await;
+    let reply = recv_json(&mut victim).await;
+    assert_eq!(
+        reply["type"],
+        json!("presenceErr"),
+        "revoked token's presenceState must be refused, got {reply}"
+    );
+
+    // The watcher's state change may still reach the victim during the
+    // documented liveness-sweep window (SWEEP_INTERVAL_MS = 5 s: the Session
+    // deliberately carries no credential, so the manager cannot re-validate
+    // per push) — but the sweep must close the victim's socket with the auth
+    // close code within that window, which evicts it from every room.
+    send_json(
+        &mut watcher,
+        json!({"type": "presenceState", "room": "doc:1", "state": {"who": "w2"}}),
+    )
+    .await;
+    state.realtime.presence.flush_once().await;
+    let deadline = Duration::from_secs(15); // sweep (5 s) + flush cadence margin
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        assert!(remaining > Duration::ZERO, "victim was never evicted");
+        match tokio::time::timeout(remaining, victim.next()).await {
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                let code: u16 = frame.map(|f| u16::from(f.code)).unwrap_or(0);
+                assert_eq!(code, 4401, "expected the auth close code, got {code}");
+                break;
+            }
+            Ok(Some(Ok(_))) => continue, // in-window fan-out before the sweep
+            Ok(Some(Err(_))) | Ok(None) => break, // stream torn down without a close frame
+            Err(_) => panic!("timed out waiting for the victim's eviction close"),
+        }
+    }
+
+    // And the watcher must see the victim leave the room (remove_conn →
+    // eviction flush), within the normal flush cadence.
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = recv_json(&mut watcher).await;
+            if msg["type"] == "presenceDelta" && msg["room"] == json!("doc:1") {
+                let left: Vec<&Value> = msg["left"]
+                    .as_array()
+                    .map(|a| a.iter().collect())
+                    .unwrap_or_default();
+                if !left.is_empty() {
+                    return true;
+                }
+                if msg["members"].as_array().is_some_and(|a| a.len() <= 1) {
+                    return true;
+                }
+            }
+            if msg["type"] == "presenceSnapshot" && msg["room"] == json!("doc:1") {
+                let n = msg["members"].as_array().map(|a| a.len()).unwrap_or(99);
+                if n <= 1 {
+                    return true;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "watcher never saw the victim evicted");
+    Ok(())
+}

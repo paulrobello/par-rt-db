@@ -8,8 +8,7 @@
 //! credential (the wire `AuthedUser` strips it), so the manager cannot
 //! re-validate on its own. This registry closes that window: the WS handler
 //! registers a check closure per connection at auth time, and the presence
-//! flush task sweeps the registry on a slow cadence (every
-//! [`SWEEP_INTERVAL_MS`]) — a connection whose `authorize_op` now fails has
+//! flush task sweeps the registry on a slow fixed cadence — a connection whose `authorize_op` now fails has
 //! its outbound close flag set (the writer loop tears it down and the normal
 //! exit path evicts its subscriptions and presence sessions) and is removed
 //! here so later sweeps skip it.
