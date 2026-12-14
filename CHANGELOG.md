@@ -763,6 +763,17 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **Multi-instance presence no longer throttles broadcasts to the gossip beat
+  (adversarial round 1 RT-004).** The presence flush task awaited the 50 ms
+  flush tick and THEN the 5 s cross-replica beat tick sequentially in one
+  loop, so with `RTDB_MULTI_INSTANCE=true` the flush cadence only ran once
+  per beat: joins, presenceState changes and leaves stalled or coalesced for
+  seconds on the same replica and cross-replica (single-instance was
+  unaffected). The flush ticker and the beat ticker now drive independently
+  through `select!`; the beat still resyncs peers every
+  `RTDB_PRESENCE_BEAT_INTERVAL_MS`. The cooperative `broadcast interval 0`
+  mode now runs `expire_peers` too (it never did).
+
 - **Paginate over an optional indexed field pages every row in both
   directions (adversarial round 1 RT-003).** The ASC keyset resume predicate
   compared `col > $v`, which never matches a stored NULL, so the whole NULL

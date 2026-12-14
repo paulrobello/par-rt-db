@@ -634,3 +634,72 @@ async fn expire_once_with_nothing_expired_is_idle() {
         .unwrap();
     assert!(!m.expire_once().await);
 }
+
+// RT-004 regression (adversarial round 1, high): in multi-instance mode the
+// flush task awaited the beat ticker (default 5 s) AFTER the flush tick in
+// every loop iteration, so the 50 ms flush cadence only ran once per beat —
+// joins, state changes and leaves stalled or coalesced for seconds. The two
+// tickers now drive independently (select!), so each state change lands
+// within the flush cadence even when the beat is far away.
+#[tokio::test]
+async fn multi_instance_flush_task_delivers_each_state_change_without_beat_starvation() {
+    let mut c = cfg();
+    c.broadcast_interval_ms = 50;
+    c.beat_interval_ms = 5000;
+    let mgr = PresenceManager::new(None, c, true, "mi-flush-test".to_string(), None);
+    let _task = mgr.run_flush_task();
+
+    let (ta, mut ra) = tx();
+    let (tb, _rb) = tx();
+    mgr.join("db", 1, "room", None, user("a@b.example"), ta, Some(3))
+        .await
+        .unwrap();
+    mgr.join("db", 2, "room", None, user("b@b.example"), tb, Some(3))
+        .await
+        .unwrap();
+
+    // A drains its own join snapshot first (the initial flush).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ra.recv())
+            .await
+            .expect("join snapshot arrives")
+            .expect("channel open")
+            .msg;
+        if matches!(msg, crate::protocol::ServerMessage::PresenceSnapshot { .. }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no join snapshot");
+    }
+
+    // B changes its state five times, 300 ms apart; each change must reach A
+    // within the flush cadence (well under the 5 s beat).
+    let mut got = Vec::new();
+    for v in 1..=5u32 {
+        mgr.update_state("db", 2, "room", serde_json::json!({ "v": v }), None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let msg = tokio::time::timeout(std::time::Duration::from_millis(400), ra.recv())
+            .await
+            .expect("each state change delivered within ~flush cadence")
+            .expect("channel open")
+            .msg;
+        match msg {
+            crate::protocol::ServerMessage::PresenceDelta { state_changed, .. } => {
+                for m in state_changed {
+                    got.push((m.user.email.clone(), m.state.get("v").cloned()));
+                }
+            }
+            other => panic!("expected PresenceDelta, got {other:?}"),
+        }
+    }
+    // Every version 1..=5 arrived (pre-fix, the beat-stalled loop coalesced
+    // most of them).
+    let versions: Vec<Option<u32>> = got
+        .iter()
+        .filter(|(email, _)| email.as_deref() == Some("b@b.example"))
+        .map(|(_, v)| v.as_ref().and_then(|x| x.as_u64()).map(|x| x as u32))
+        .collect();
+    assert_eq!(versions, vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
+}

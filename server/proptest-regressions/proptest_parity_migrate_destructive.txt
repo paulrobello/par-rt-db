@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 422e2eea01c0696bc7bd877098d8d074efeae9c58e39c47ee00f2790d8ffcc0d # shrinks to Object {"tables": Object {"docs": Object {"authorize": Object {"field": String("owner"), "op": String("eq"), "value": Object {"$user": Bool(true)}}, "autoIncrementField": String("ticket"), "collaboratorsField": String("editors"), "computed": Object {"label": Object {"op": String("concat"), "parts": Array [Object {"op": String("literal"), "value": String("n:")}, Object {"field": String("nick"), "op": String("field")}]}}, "defaults": Object {}, "fields": Object {"editors": Object {"element": Object {"type": String("string")}, "type": String("array")}, "expires": Object {"type": String("number")}, "label": Object {"type": String("string")}, "nick": Object {"type": String("string")}, "owner": Object {"type": String("string")}, "spare": Object {"type": String("number")}, "ticket": Object {"type": String("int64")}}, "indexes": Array [Object {"fields": Array [String("nick")], "name": String("by_nick")}, Object {"fields": Array [String("ticket")], "name": String("by_ticket")}, Object {"fields": Array [String("expires")], "name": String("by_expires")}], "ownerField": String("owner"), "softDelete": Bool(true), "ttl": Object {"field": String("expires")}}}}

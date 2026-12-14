@@ -949,35 +949,75 @@ impl PresenceManager {
             } else {
                 None
             };
+            // RT-004: the flush cadence and the ENH-022 liveness beat used to
+            // run sequentially in one loop — every iteration awaited the 50 ms
+            // flush tick and THEN the beat tick, so with RTDB_MULTI_INSTANCE
+            // the flush work only ran once per beat interval (default 5 s):
+            // joins, state changes and leaves coalesced or stalled for
+            // seconds on the same replica and cross-replica. The two tickers
+            // now drive independently through select!, so the flush cadence
+            // is beat-independent and the beat still fires every
+            // beat_interval_ms.
+            let has_ticker = ticker.is_some();
+            let mut beat_started = false;
             loop {
-                if let Some(t) = ticker.as_mut() {
-                    t.tick().await;
-                    if multi_instance {
-                        this.expire_peers().await;
+                let flush = async {
+                    match ticker.as_mut() {
+                        Some(t) => {
+                            t.tick().await;
+                        }
+                        None => {
+                            // interval == 0: cooperative poll — busy when
+                            // there is work, 1ms sleep when idle. Completes
+                            // every cycle so the select keeps arming the beat.
+                            let expired = this.expire_once().await;
+                            if multi_instance {
+                                this.expire_peers().await;
+                            }
+                            let flushed = this.flush_once().await;
+                            if flushed || expired {
+                                tokio::task::yield_now().await;
+                            } else {
+                                tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                            }
+                        }
                     }
-                    let _ = this.expire_once().await;
-                    let _ = this.flush_once().await;
-                } else {
-                    // interval == 0: cooperative when busy, 1ms sleep when idle
-                    let expired = this.expire_once().await;
-                    if this.flush_once().await || expired {
-                        tokio::task::yield_now().await;
-                    } else {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                };
+                let beat = async {
+                    match beat_ticker.as_mut() {
+                        Some(bt) => {
+                            bt.tick().await;
+                        }
+                        // Single-instance: no beat. pending() keeps the arm
+                        // permanently unready without a second task.
+                        None => std::future::pending::<()>().await,
                     }
-                }
-                // ENH-022 Stage 3 liveness beat. Republish every populated
-                // room's local snapshot so a peer that missed incremental
-                // NOTIFYs resyncs on the next beat. Bounded: snapshot each
-                // shard under its lock, release, then publish (never hold a
-                // shard lock across the pg_notify round-trip).
-                if let Some(bt) = beat_ticker.as_mut() {
-                    if bt.tick().await.elapsed().is_zero() {
-                        // First tick fires immediately on construction; skip
-                        // it so we don't beat before any local state exists.
-                        continue;
+                };
+                tokio::select! {
+                    _ = flush => {
+                        if has_ticker {
+                            if multi_instance {
+                                this.expire_peers().await;
+                            }
+                            let _ = this.expire_once().await;
+                            let _ = this.flush_once().await;
+                        }
                     }
-                    this.beat_all_rooms().await;
+                    _ = beat => {
+                        // ENH-022 Stage 3 liveness beat. Republish every
+                        // populated room's local snapshot so a peer that
+                        // missed incremental NOTIFYs resyncs on the next beat.
+                        // Bounded: snapshot each shard under its lock, release,
+                        // then publish (never hold a shard lock across the
+                        // pg_notify round-trip). The interval's first tick
+                        // fires immediately on construction; skip it so we
+                        // don't beat before any local state exists.
+                        if beat_started {
+                            this.beat_all_rooms().await;
+                        } else {
+                            beat_started = true;
+                        }
+                    }
                 }
             }
         })
