@@ -338,12 +338,11 @@ fn table_strategy() -> BoxedStrategy<TableCase> {
 // ============ Query generation ============
 
 /// A filter/query bind value for a field of kind `k`, in the WIRE form the
-/// server accepts for that position: eq/range binds and filter values on
-/// indexed fields go through `eq_bind_for` (int64 binds are decimal STRINGS),
-/// while filter values on non-indexed declared fields go through the jsonb
-/// path (int64 compares as a JSON NUMBER — see the server's
-/// `validate_jsonb_comparison_value`). `contains` values on `array<string>`
-/// are strings — the one kind where the SQL and in-memory evaluators agree.
+/// server accepts for that position. RT-002 closed the old jsonb/indexed
+/// asymmetry: int64 binds are decimal STRINGS on BOTH paths (exact `::int8` /
+/// i64), so the generator emits the same string form either way. `contains`
+/// values on `array<string>` are strings — the one kind where the SQL and
+/// in-memory evaluators agree.
 fn wire_value(k: Kind, indexed: bool) -> BoxedStrategy<Value> {
     let Some(s) = k.scalar_inner() else {
         return string_value().prop_map(Value::String).boxed();
@@ -353,13 +352,13 @@ fn wire_value(k: Kind, indexed: bool) -> BoxedStrategy<Value> {
         Scalar::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
         Scalar::Num => num_value().prop_map(number_value).boxed(),
         Scalar::I64 => {
-            if indexed {
-                i64_value()
-                    .prop_map(|i| Value::String(i.to_string()))
-                    .boxed()
-            } else {
-                i64_value().prop_map(|i| number_value(i as f64)).boxed()
-            }
+            // Decimal string on both paths (RT-002 parity): `i as f64` would
+            // silently round i64::MAX, and the exact string is what the
+            // server accepts everywhere now.
+            let _ = indexed;
+            i64_value()
+                .prop_map(|i| Value::String(i.to_string()))
+                .boxed()
         }
     }
 }

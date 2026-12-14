@@ -231,7 +231,11 @@ func validateJSONBComparisonValue(field string, ty *FieldType, value wire.JSONVa
 		if s, isStr := value.(wire.String); isStr {
 			_, ok = parseI64(string(s))
 		} else if n, isNum := value.(wire.Number); isNum {
-			_, ok = parseI64(jsonNumberText(n))
+			if _, parsed := parseI64(jsonNumberText(n)); parsed {
+				ok = true
+			} else if f, ferr := strconv.ParseFloat(jsonNumberText(n), 64); ferr == nil {
+				ok = integralF64(f)
+			}
 		} else {
 			ok = false
 		}
@@ -352,7 +356,11 @@ func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (
 		// decimal string (mirrors the server's eq_bind_for).
 		integralNumber := false
 		if n, isNum := value.(wire.Number); isNum {
-			_, integralNumber = parseI64(jsonNumberText(n))
+			if _, parsed := parseI64(jsonNumberText(n)); parsed {
+				integralNumber = true
+			} else if f, ferr := strconv.ParseFloat(jsonNumberText(n), 64); ferr == nil {
+				integralNumber = integralF64(f)
+			}
 		}
 		if !isInt64String(value) && !integralNumber {
 			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be an int64 string or integer number")
@@ -513,7 +521,11 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 		case wire.Number:
 			v, ok := parseI64(jsonNumberText(t))
 			if !ok {
-				return false
+				f, ferr := strconv.ParseFloat(jsonNumberText(t), 64)
+				if ferr != nil || !integralF64(f) {
+					return false
+				}
+				v = int64(f)
 			}
 			docI64 = v
 		default:
@@ -529,7 +541,11 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 		case wire.Number:
 			rhs, ok := parseI64(jsonNumberText(fv))
 			if !ok {
-				return false
+				f, ferr := strconv.ParseFloat(jsonNumberText(fv), 64)
+				if ferr != nil || !integralF64(f) {
+					return false
+				}
+				rhs = int64(f)
 			}
 			return compareI64(op, docI64, rhs)
 		default:
@@ -709,4 +725,11 @@ func walkFilterExprFieldNames(expr wire.FilterExpr, visit func(string)) {
 			visit(field)
 		}
 	}
+}
+
+// integralF64 reports whether f is a whole number within the f64-exact
+// integer range (|f| <= 2^53); beyond that an integral float names no
+// distinct integer, so it stays a kind error (RT-002).
+func integralF64(f float64) bool {
+	return f == math.Trunc(f) && math.Abs(f) <= 9007199254740992
 }

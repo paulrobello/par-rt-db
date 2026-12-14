@@ -275,6 +275,20 @@ pub(crate) fn eq_binds(
 
 /// Shared with `query.rs`, which reuses this to type range-bound (`gt`/`gte`/`lt`/`lte`)
 /// values the same way `eq` values are typed here.
+/// The exact i64 reading of an INTEGRAL JSON number: `0.0`, `2.0` etc.
+/// (serde parses them as f64, so `as_i64` misses them). Integral f64s are
+/// exact only through 2^53 — a larger integral float (e.g. `i64::MAX as f64`)
+/// names no distinct integer, so it is a kind error rather than a rounded
+/// bind. RT-002: this is what makes `eq 0.0` keep matching int64 `0` on both
+/// paths.
+pub(crate) fn integral_f64_to_i64(value: &serde_json::Value) -> Option<i64> {
+    let f = value.as_f64()?;
+    if f.fract() != 0.0 || f.abs() > 9_007_199_254_740_992.0 {
+        return None;
+    }
+    Some(f as i64)
+}
+
 pub(crate) fn eq_bind_for(ty: &FieldType, value: &serde_json::Value) -> Result<EqBind, RtDbError> {
     let (pg_type, _nullable) = indexed_column_type(ty)?;
     match pg_type {
@@ -290,6 +304,7 @@ pub(crate) fn eq_bind_for(ty: &FieldType, value: &serde_json::Value) -> Result<E
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
             .or_else(|| value.as_i64())
+            .or_else(|| integral_f64_to_i64(value))
             .map(EqBind::I64)
             .ok_or_else(|| {
                 RtDbError::bad_request("eq value must be an int64 string or integer number")

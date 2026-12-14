@@ -473,10 +473,13 @@ fn validate_jsonb_comparison_value(
         FieldType::Number => value.is_number(),
         // Int64: the documented wire convention carries int64 as an exact
         // decimal string; an integral JSON number is also accepted so the
-        // jsonb path matches the indexed path's kinds. A fractional or
-        // exponent-form number is a kind mismatch — accepting it would
-        // silently round past 2^53.
-        FieldType::Int64 => value.is_string() || value.is_i64(),
+        // jsonb path matches the indexed path's kinds (`0.0` is integral —
+        // serde parses it as f64, hence the integral-f64 arm). A fractional
+        // number or a non-numeric string is a kind mismatch — accepting it
+        // would silently round past 2^53.
+        FieldType::Int64 => {
+            value.is_string() || value.is_i64() || crate::dsl::integral_f64_to_i64(value).is_some()
+        }
         FieldType::Boolean => value.is_boolean(),
         // Any / Literal / Union / Array / Object / Record / Vector / Null:
         // no reliable static check; accept any scalar (existing behavior).
@@ -514,7 +517,9 @@ fn jsonb_lhs_and_bind(
     if matches!(ty, FieldType::Int64) {
         let v = match value {
             serde_json::Value::String(s) => s.parse::<i64>().ok(),
-            serde_json::Value::Number(n) => n.as_i64(),
+            serde_json::Value::Number(_) => value
+                .as_i64()
+                .or_else(|| crate::dsl::integral_f64_to_i64(value)),
             _ => None,
         }
         .ok_or_else(|| {

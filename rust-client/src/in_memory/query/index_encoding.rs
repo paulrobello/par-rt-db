@@ -159,7 +159,10 @@ pub fn coerce_index_value(
             // RT-002: an integral JSON number is accepted too, matching the
             // server's `eq_bind_for` and the unindexed jsonb path.
             let ok = value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some()
-                || value.as_i64().is_some();
+                || value.as_i64().is_some()
+                || value
+                    .as_f64()
+                    .is_some_and(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0);
             if !ok {
                 return Err(RtDbError::new(
                     ErrorCode::BadRequest,

@@ -865,11 +865,16 @@ fn validate_jsonb_comparison_value(
         FieldType::String | FieldType::Id { .. } | FieldType::Bytes => value.is_string(),
         FieldType::Number => value.is_number(),
         // RT-002: exact int64 — a PARSEABLE decimal string or an integral
-        // number, no f64 rounding, same kinds as the indexed path. A
-        // non-numeric string is rejected at bind time on the server
-        // (`::int8` cast input), so the port rejects it here too.
+        // number (`0.0` counts: serde parses it as f64), no f64 rounding,
+        // same kinds as the indexed path. A non-numeric string is rejected at
+        // bind time on the server (`::int8` cast input), so the port rejects
+        // it here too.
         FieldType::Int64 => {
-            value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some() || value.is_i64()
+            value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some() || value.is_i64() || {
+                let f = value.as_f64();
+                f.map(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
+                    .unwrap_or(false)
+            }
         }
         FieldType::Boolean => value.is_boolean(),
         // Any / Literal / Union / Array / Object / Record / Vector / Null:
@@ -1013,13 +1018,24 @@ fn compare_leaf(
         let lhs = doc_val
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
-            .or_else(|| doc_val.as_i64());
+            .or_else(|| doc_val.as_i64())
+            .or_else(|| {
+                doc_val
+                    .as_f64()
+                    .filter(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
+                    .map(|f| f as i64)
+            });
         let Some(lhs) = lhs else {
             return false;
         };
         let rhs = match filter_value {
             Value::String(s) => s.parse::<i64>().ok(),
-            other => other.as_i64(),
+            other => other.as_i64().or_else(|| {
+                other
+                    .as_f64()
+                    .filter(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
+                    .map(|f| f as i64)
+            }),
         };
         let Some(rhs) = rhs else {
             return false;
