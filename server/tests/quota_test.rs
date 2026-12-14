@@ -514,3 +514,60 @@ async fn sequential_uploads_are_bounded_by_the_refreshed_baseline() -> anyhow::R
     );
     Ok(())
 }
+
+// RT-005 cross-upload sharing: two concurrent 600 KB uploads against a
+// 1 MiB cap — combined in-flight bytes (1.2 MB) exceed the cap, and in the
+// serialized ordering the second upload's refreshed baseline (600 KB) plus
+// its own 600 KB also exceeds it. Either way at most ONE may complete.
+#[tokio::test]
+async fn concurrent_under_cap_uploads_trip_the_shared_counter() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+        .with_test_writer()
+        .try_init();
+    let state = crate::common::test_state().await;
+    let db = crate::common::fresh_db(&state).await;
+    let addr = crate::common::spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: 1024 * 1024,
+        ..crate::common::test_hot()
+    }));
+    let client = reqwest::Client::new();
+    let db_name = db.as_str().to_string();
+    let make_body = |i: u8| {
+        let seed = uuid::Uuid::new_v4();
+        let mut body = vec![0u8; 600 * 1024];
+        for (j, byte) in body.iter_mut().enumerate() {
+            *byte = i
+                .wrapping_mul(37)
+                .wrapping_add((j / 64) as u8)
+                .wrapping_add(seed.as_bytes()[j % 16]);
+        }
+        body
+    };
+    let upload = |i: u8| {
+        let client = client.clone();
+        let token = token.clone();
+        let db = db_name.clone();
+        async move {
+            client
+                .post(format!("http://{addr}/api/storage/{db}"))
+                .bearer_auth(&token)
+                .header("content-type", "application/octet-stream")
+                .body(make_body(i))
+                .send()
+                .await
+                .expect("upload completes")
+                .status()
+        }
+    };
+    let (s0, s1) = tokio::join!(upload(1), upload(2));
+    eprintln!("DEBUG statuses: {s0} {s1}");
+    let accepted = [s0, s1].iter().filter(|s| **s == StatusCode::OK).count();
+    assert!(
+        accepted <= 1,
+        "two 600 KB uploads cannot both fit a 1 MiB cap, got {accepted} accepted"
+    );
+    Ok(())
+}

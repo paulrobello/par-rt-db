@@ -80,13 +80,21 @@ pub(crate) async fn upload_handler(
     // size check (against `limit`) is enforced inside `put_stream` on every
     // chunk arrival.
     // ENH-011 / ENH-021: per-db storage cap, enforced incrementally during the
-    // streaming upload. Sample the cached `used` once at the start (TTL-bounded,
-    // measure-on-miss — the per-db warmer keeps it fresh between uploads); the
-    // per-chunk check is then a pure in-memory `used + running > cap` so the hot
-    // path does no DB work per chunk. A concurrent upload can race this sample,
-    // but the post-upload cache refresh + the next request's check bound the
-    // overshoot. Aborting mid-stream commits nothing (the txn rolls back).
+    // streaming upload. RT-005: quota-tracked uploads serialize on the per-db
+    // lock FIRST, then sample the baseline — a baseline sampled before the
+    // lock predates the previous quota-tracked upload's commit, and two
+    // overlapping uploads would each check against the same pre-commit used
+    // value (20 parallel uploads stored 7.6x the cap that way). Under the
+    // lock the per-chunk check is a pure in-memory `used + running > cap`
+    // (no DB work per chunk), and the awaited post-upload refresh inside the
+    // lock makes the next upload's baseline exact. Aborting mid-stream
+    // commits nothing (the txn rolls back).
     let storage_cap = state.runtime.hot.load().max_storage_bytes_per_db;
+    let upload_guard = if storage_cap > 0 {
+        Some(state.limits.quotas.upload_lock(&db).lock_owned().await)
+    } else {
+        None
+    };
     let baseline_used = if storage_cap > 0 {
         state
             .limits
@@ -98,39 +106,20 @@ pub(crate) async fn upload_handler(
     };
     let quota_db = db.clone();
     let quota_metrics = state.runtime.metrics.clone();
-    // RT-005: the closure publishes this upload's running total into the
-    // SHARED per-db in-flight counter, then checks `baseline + shared total`
-    // — concurrent uploads see each other's bytes instead of each racing the
-    // same stale baseline sample (which let 20 parallel uploads store 7.6x
-    // the cap). A rejected chunk restores the reservation state so the final
-    // release below subtracts exactly what is held.
-    let self_seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let seen = self_seen.clone();
-    let shared_quotas = state.limits.quotas.clone();
-    let inflight_db = db.clone();
     let quota_check = move |running: u64| {
         let db = quota_db.clone();
         let metrics = quota_metrics.clone();
-        let seen = seen.clone();
-        let quotas = shared_quotas.clone();
-        let inflight_db = inflight_db.clone();
         async move {
             if storage_cap == 0 {
                 return Ok(());
             }
-            let prev = seen.load(std::sync::atomic::Ordering::Relaxed);
-            let delta = running.saturating_sub(prev);
-            let inflight_total = quotas.add_storage_inflight(&inflight_db, delta);
-            if baseline_used + inflight_total > storage_cap {
-                quotas.sub_storage_inflight(&inflight_db, delta);
-                seen.store(prev, std::sync::atomic::Ordering::Relaxed);
+            if baseline_used + running > storage_cap {
                 metrics.record_quota_rejection(&db, crate::metrics::QuotaKind::Storage);
                 return Err(RtDbError::quota_exceeded(format!(
                     "upload would exceed storage quota for db '{db}' ({baseline_used} used, \
                      +{running} in flight, limit {storage_cap})"
                 )));
             }
-            seen.store(running, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     };
@@ -146,27 +135,20 @@ pub(crate) async fn upload_handler(
         Some(admission_epoch.0),
     )
     .await;
-    // RT-005: release this upload's reservation on BOTH paths (the `?` below
-    // must not skip it). Committed bytes become visible to the next check
-    // through the post-upload cache refresh.
-    let final_running = self_seen.load(std::sync::atomic::Ordering::Relaxed);
-    if final_running > 0 {
-        state.limits.quotas.sub_storage_inflight(&db, final_running);
-    }
     let result = result?;
     // ENH-011: post-upload refresh of the storage cache so the next check
-    // sees fresh bytes. RT-005: awaited, not fire-and-forget — a serialized
-    // upload sequence shares the baseline through this refresh (the shared
-    // in-flight counter above only covers true concurrency), and without it
-    // a baseline lag let an upload stream admit up to N x cap back-to-back.
-    // One indexed size query per upload; a failure just leaves the entry
-    // stale (TTL-bounded self-heal).
+    // sees fresh bytes. RT-005: awaited while still holding the per-db
+    // upload lock, so the next quota-tracked upload's baseline (sampled
+    // after acquiring the lock) always includes this upload's committed
+    // bytes. One indexed size query per upload; a failure just leaves the
+    // entry stale (TTL-bounded self-heal).
     {
         let quotas = state.limits.quotas.clone();
         let pool = state.pool.clone();
         let db = db.clone();
         let _ = quotas.refresh(&pool, &db).await;
     }
+    drop(upload_guard);
     state.runtime.metrics.record_upload();
     Ok(Json(UploadResponse {
         id: result.id,
