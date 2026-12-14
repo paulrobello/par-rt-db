@@ -584,7 +584,7 @@ async fn handle_text_frame(
             true
         }
         ClientMessage::Subscribe { query_id, query } => {
-            handle_subscribe(fctx, query_id, query).await
+            handle_subscribe(socket, fctx, query_id, query).await
         }
         ClientMessage::Unsubscribe { query_id } => {
             fctx.state
@@ -598,7 +598,7 @@ async fn handle_text_frame(
             mut_id,
             idempotency_key,
             txn,
-        } => handle_mutate(fctx, mut_id, idempotency_key, txn).await,
+        } => handle_mutate(socket, fctx, mut_id, idempotency_key, txn).await,
         ClientMessage::Ping => {
             let _ = fctx.out_tx.send(ServerMessage::Pong);
             false
@@ -654,12 +654,12 @@ async fn handle_text_frame(
         ClientMessage::Presence {
             room,
             state: presence_state,
-        } => handle_presence(fctx, room, presence_state).await,
+        } => handle_presence(socket, fctx, room, presence_state).await,
         ClientMessage::PresenceState {
             room,
             state: presence_state,
             ttl_ms,
-        } => handle_presence_state(fctx, room, presence_state, ttl_ms).await,
+        } => handle_presence_state(socket, fctx, room, presence_state, ttl_ms).await,
         ClientMessage::LeavePresence { room } => {
             // RT-008: gate the leave like every other presence op (it mutates
             // room membership — an unauthorized leave could evict or probe
@@ -719,6 +719,30 @@ async fn authorize_op(
     }
 }
 
+/// RT-008: per-op authorize with the revoked-credential closure policy. An
+/// UNAUTHORIZED verdict (revoked/expired token or session) means the client's
+/// credentials died since the handshake — the connection is closed with the
+/// auth close code (`fail_and_close`) and the arm reports `Closed` so the
+/// loop tears the socket down; a live fan-out session must not survive a
+/// revocation for longer than the offending op. Other denials (`Forbidden`
+/// for a db the token never had, etc.) answer in place without closing.
+enum AuthzOutcome {
+    Ok(PrincipalCtx, bool),
+    Reply(RtDbError),
+    Closed,
+}
+
+async fn authorize_or_close(socket: &mut WebSocket, fctx: &FrameCtx<'_>) -> AuthzOutcome {
+    match authorize_op(&fctx.state.pool, fctx.principal, fctx.db).await {
+        Ok((ctx, admin)) => AuthzOutcome::Ok(ctx, admin),
+        Err(error) if error.code == ErrorCode::Unauthorized => {
+            fail_and_close(socket, error).await;
+            AuthzOutcome::Closed
+        }
+        Err(error) => AuthzOutcome::Reply(error),
+    }
+}
+
 /// Per-op token/db RPM check (SEC-003). Returns `Ok(())` or the
 /// `retry_after_secs` on denial. [`handle_subscribe`] gates on this after
 /// [`authorize_op`], and the schedule and workflow families gate on it through
@@ -758,56 +782,62 @@ async fn check_rate_limit_mutate(
 /// `execute_query` → send initial result → register); subsequent
 /// push-on-change re-runs are `fan_out` work and not included.
 async fn handle_subscribe(
+    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     query_id: String,
     query: Box<crate::query::Query>,
 ) -> bool {
     let state = fctx.state;
     let principal = fctx.principal;
-    let db = fctx.db;
     let conn_id = fctx.conn_id;
     let out_tx = fctx.out_tx;
 
-    match authorize_op(&state.pool, principal, db).await {
-        Ok((principal_ctx, _)) => {
-            state
-                .realtime
-                .subs
-                .bind_principal(fctx.conn_id, principal)
-                .await;
-            if let Err(retry_after_secs) = check_rate_limit(state, principal, db).await {
-                let _ = out_tx.send(ServerMessage::SubscribeErr {
-                    query_id,
-                    error: RtDbError::rate_limited(retry_after_secs),
-                });
-                return false;
-            }
-            let t = Instant::now();
-            let sub_result = state
-                .realtime
-                .committers
-                .subscribe(
-                    db,
-                    conn_id,
-                    query_id.clone(),
-                    *query,
-                    out_tx.clone(),
-                    principal_ctx,
-                )
-                .await;
-            let elapsed_us = t.elapsed().as_micros() as u64;
-            match sub_result {
-                Ok(()) => {
-                    state.runtime.metrics.record_subscribe_duration(elapsed_us);
-                    state.runtime.metrics.record_query();
-                }
-                Err(error) => {
-                    let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
-                }
-            }
-        }
-        Err(error) => {
+    // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
+    // connection instead of leaving a fan-out session alive on it.
+    let db = fctx.db;
+    let (principal_ctx, _admin) = match authorize_or_close(socket, fctx).await {
+        AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
+        AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
+            return false;
+        }
+        AuthzOutcome::Closed => return true,
+    };
+    {
+        state
+            .realtime
+            .subs
+            .bind_principal(fctx.conn_id, principal)
+            .await;
+        if let Err(retry_after_secs) = check_rate_limit(state, principal, db).await {
+            let _ = out_tx.send(ServerMessage::SubscribeErr {
+                query_id,
+                error: RtDbError::rate_limited(retry_after_secs),
+            });
+            return false;
+        }
+        let t = Instant::now();
+        let sub_result = state
+            .realtime
+            .committers
+            .subscribe(
+                db,
+                conn_id,
+                query_id.clone(),
+                *query,
+                out_tx.clone(),
+                principal_ctx,
+            )
+            .await;
+        let elapsed_us = t.elapsed().as_micros() as u64;
+        match sub_result {
+            Ok(()) => {
+                state.runtime.metrics.record_subscribe_duration(elapsed_us);
+                state.runtime.metrics.record_query();
+            }
+            Err(error) => {
+                let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
+            }
         }
     }
     false
@@ -850,6 +880,7 @@ async fn handle_feed_subscribe(
 /// the bound is worst-case affected documents, not raw step count (a
 /// by-query step can touch many rows; SEC-104).
 async fn handle_mutate(
+    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     mut_id: String,
     idempotency_key: Option<String>,
@@ -867,8 +898,18 @@ async fn handle_mutate(
         }
     };
 
-    match authorize_op(&state.pool, principal, db).await {
-        Ok((principal_ctx, admin)) => {
+    // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
+    // connection instead of leaving a fan-out session alive on it.
+    let (principal_ctx, admin) = match authorize_or_close(socket, fctx).await {
+        AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
+        AuthzOutcome::Reply(error) => {
+            let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
+            return false;
+        }
+        AuthzOutcome::Closed => return true,
+    };
+    if true {
+        {
             if principal.is_read_only() {
                 let _ = out_tx.send(ServerMessage::MutateErr {
                     mut_id,
@@ -913,9 +954,6 @@ async fn handle_mutate(
                     let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
                 }
             }
-        }
-        Err(error) => {
-            let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
         }
     }
     false
@@ -1151,20 +1189,20 @@ async fn handle_list_workflows(
 /// session (admins must hold a live session — revocation applies to every
 /// interactive principal).
 async fn handle_presence(
+    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     room: String,
     presence_state: Option<serde_json::Value>,
 ) -> bool {
     let state = fctx.state;
-    let principal = fctx.principal;
-    let db = fctx.db;
     let conn_id = fctx.conn_id;
     let out_tx = fctx.out_tx;
 
-    if let Err(error) = authorize_op(&state.pool, principal, db).await {
-        let _ = out_tx.send(ServerMessage::PresenceErr { room, error });
-        return false;
+    if let AuthzOutcome::Closed = authorize_or_close(socket, fctx).await {
+        return true;
     }
+    let principal = fctx.principal;
+    let db = fctx.db;
     let user = authed_user(principal);
     match state
         .realtime
@@ -1192,6 +1230,7 @@ async fn handle_presence(
 /// NOT re-run `authorize` — membership implies prior auth, and keeping
 /// cursor updates off Postgres is a stated design rule (ENH-015).
 async fn handle_presence_state(
+    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     room: String,
     presence_state: serde_json::Value,
@@ -1203,14 +1242,12 @@ async fn handle_presence_state(
     let out_tx = fctx.out_tx;
 
     // RT-008: `presenceState` must re-check authorization like every other
-    // per-op family (SEC-004) — `handle_presence` (join) does, and without
-    // this gate a machine token revoked after the handshake kept publishing
-    // presence states on its open connection. Refusal mirrors the subscribe
-    // arm: `PresenceErr`, the socket stays open (the ping-cycle liveness
-    // sweep below closes revoked connections).
-    if let Err(error) = authorize_op(&state.pool, fctx.principal, db).await {
-        let _ = out_tx.send(ServerMessage::PresenceErr { room, error });
-        return false;
+    // per-op family (SEC-004) — and on UNAUTHORIZED (revoked/expired
+    // credentials) the connection closes right here: a revoked client must
+    // not keep a live fan-out session on an open socket. Other denials
+    // answer with `PresenceErr` in place.
+    if let AuthzOutcome::Closed = authorize_or_close(socket, fctx).await {
+        return true;
     }
 
     match state

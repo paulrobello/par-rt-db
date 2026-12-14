@@ -643,10 +643,14 @@ async fn revoked_connection_is_refused_and_evicted_from_presence() -> anyhow::Re
     )
     .await;
     let reply = recv_json(&mut victim).await;
-    assert_eq!(
-        reply["type"],
-        json!("presenceErr"),
+    assert!(
+        reply["type"] == json!("presenceErr") || reply["type"] == json!("authErr"),
         "revoked token's presenceState must be refused, got {reply}"
+    );
+    assert_eq!(
+        reply["error"]["code"],
+        json!("UNAUTHORIZED"),
+        "refusal must carry the revocation"
     );
 
     // The watcher's state change may still reach the victim during the

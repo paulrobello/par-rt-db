@@ -539,22 +539,18 @@ async fn revoked_machine_token_denies_mutate_but_keeps_connection_usable() -> an
     let resp = admin_post(addr, "/admin/revoke-token", json!({"tokenId": token_id})).await;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-    // Same open connection, revoked token: mutate is denied but the
-    // connection is not closed.
+    // RT-008 closure policy: same open connection, revoked token — the
+    // mutate is refused via the closing `authErr` and the socket closes
+    // (4401); a revoked credential must not keep a live fan-out session.
     send_json(
         &mut ws,
         json!({"type": "mutate", "mutId": "m2", "txn": insert_work_item_txn()}),
     )
     .await;
     let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["type"], json!("mutateErr"));
-    assert_eq!(msg["mutId"], json!("m2"));
+    assert_eq!(msg["type"], json!("authErr"));
     assert_eq!(msg["error"]["code"], json!("UNAUTHORIZED"));
-
-    // Connection stays usable: a ping on the same socket still gets a pong.
-    send_json(&mut ws, json!({"type": "ping"})).await;
-    let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["type"], json!("pong"));
+    expect_close_with_code(&mut ws, 4401).await;
     Ok(())
 }
 
@@ -1016,7 +1012,8 @@ async fn read_only_token_ws_cannot_manage_schedule() -> anyhow::Result<()> {
 }
 
 // Live session revocation: a session deleted mid-connection is rejected on the
-// NEXT mutate over the SAME open socket (UNAUTHORIZED, not a close), and the
+// NEXT mutate over the SAME open socket (UNAUTHORIZED, and per the RT-008
+// closure policy the socket closes), and the
 // connection stays usable (a following ping still pongs). Revoke is done by the
 // same row DELETE the admin endpoint performs — proving the per-op check.
 #[tokio::test]
@@ -1079,14 +1076,13 @@ async fn revoked_session_is_rejected_on_next_ws_op_over_open_connection() -> any
         json!({"type": "mutate", "mutId": "m2", "txn": insert_work_item_txn()}),
     )
     .await;
+    // RT-008 closure policy: the refusal arrives as the closing `authErr`,
+    // followed by the 4401 close frame — a revoked credential must not keep
+    // a live fan-out session on an open socket.
     let err_msg = recv_json(&mut ws).await;
-    assert_eq!(err_msg["type"], json!("mutateErr"));
-    assert_eq!(err_msg["mutId"], json!("m2"));
+    assert_eq!(err_msg["type"], json!("authErr"));
     assert_eq!(err_msg["error"]["code"], json!("UNAUTHORIZED"));
-
-    // connection stays open (revocation errors the op, does not close)
-    send_json(&mut ws, json!({"type": "ping"})).await;
-    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
+    expect_close_with_code(&mut ws, 4401).await;
 
     Ok(())
 }
@@ -1170,14 +1166,13 @@ async fn capability_revoked_session_is_rejected_on_next_ws_op() -> anyhow::Resul
         json!({"type": "mutate", "mutId": "m2", "txn": insert_work_item_txn()}),
     )
     .await;
+    // RT-008 closure policy: the refusal arrives as the closing `authErr`,
+    // followed by the 4401 close frame — a revoked credential must not keep
+    // a live fan-out session on an open socket.
     let err_msg = recv_json(&mut ws).await;
-    assert_eq!(err_msg["type"], json!("mutateErr"));
-    assert_eq!(err_msg["mutId"], json!("m2"));
+    assert_eq!(err_msg["type"], json!("authErr"));
     assert_eq!(err_msg["error"]["code"], json!("UNAUTHORIZED"));
-
-    // connection stays open (revocation errors the op, does not close)
-    send_json(&mut ws, json!({"type": "ping"})).await;
-    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
+    expect_close_with_code(&mut ws, 4401).await;
 
     Ok(())
 }
@@ -1185,7 +1180,8 @@ async fn capability_revoked_session_is_rejected_on_next_ws_op() -> anyhow::Resul
 // An admin OAuth session bypasses per-db `authorize` (the WS Subscribe/Mutate
 // arms take the `if admin` branch), so the per-op session-liveness check must
 // run on the admin branch too: revoking an admin's session rejects the next
-// mutate over the SAME open connection (UNAUTHORIZED, not a close).
+// mutate over the SAME open connection (UNAUTHORIZED, and the RT-008
+// closure policy closes the socket).
 #[tokio::test]
 async fn revoked_admin_session_is_rejected_on_next_ws_op() -> anyhow::Result<()> {
     let state = test_state().await;
@@ -1252,14 +1248,13 @@ async fn revoked_admin_session_is_rejected_on_next_ws_op() -> anyhow::Result<()>
         json!({"type": "mutate", "mutId": "m2", "txn": insert_work_item_txn()}),
     )
     .await;
+    // RT-008 closure policy: the refusal arrives as the closing `authErr`,
+    // followed by the 4401 close frame — a revoked credential must not keep
+    // a live fan-out session on an open socket.
     let err_msg = recv_json(&mut ws).await;
-    assert_eq!(err_msg["type"], json!("mutateErr"));
-    assert_eq!(err_msg["mutId"], json!("m2"));
+    assert_eq!(err_msg["type"], json!("authErr"));
     assert_eq!(err_msg["error"]["code"], json!("UNAUTHORIZED"));
-
-    // connection stays open (revocation errors the op, does not close)
-    send_json(&mut ws, json!({"type": "ping"})).await;
-    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
+    expect_close_with_code(&mut ws, 4401).await;
 
     Ok(())
 }
@@ -1268,7 +1263,8 @@ async fn revoked_admin_session_is_rejected_on_next_ws_op() -> anyhow::Result<()>
 // branch must compare the cached `expires_at` itself — an admin session that
 // EXPIRES mid-connection (the row still exists, `revoked_at` untouched) loses
 // `admin_bypass()` on the NEXT op over the SAME open connection
-// (UNAUTHORIZED, not a close). Mirrors the revocation sibling above.
+// (UNAUTHORIZED, and the RT-008 closure policy closes the socket). Mirrors
+// the revocation sibling above.
 #[tokio::test]
 async fn expired_admin_session_is_rejected_on_next_ws_op() -> anyhow::Result<()> {
     let state = test_state().await;
@@ -1335,14 +1331,13 @@ async fn expired_admin_session_is_rejected_on_next_ws_op() -> anyhow::Result<()>
         json!({"type": "mutate", "mutId": "m2", "txn": insert_work_item_txn()}),
     )
     .await;
+    // RT-008 closure policy: the refusal arrives as the closing `authErr`,
+    // followed by the 4401 close frame (an expired credential must not keep
+    // a live fan-out session on an open socket).
     let err_msg = recv_json(&mut ws).await;
-    assert_eq!(err_msg["type"], json!("mutateErr"));
-    assert_eq!(err_msg["mutId"], json!("m2"));
+    assert_eq!(err_msg["type"], json!("authErr"));
     assert_eq!(err_msg["error"]["code"], json!("UNAUTHORIZED"));
-
-    // connection stays open (expiry errors the op, does not close)
-    send_json(&mut ws, json!({"type": "ping"})).await;
-    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
+    expect_close_with_code(&mut ws, 4401).await;
 
     Ok(())
 }
