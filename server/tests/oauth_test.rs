@@ -573,33 +573,40 @@ async fn session_expiry_mid_connection_denies_operations_but_keeps_connection_us
     ))
     .await;
 
-    // The next subscribe on the same open connection is rejected.
+    // RT-008 closure policy: the next subscribe on the same open connection
+    // is refused via the closing `authErr` and the socket closes (4401) — an
+    // expired session must not keep a live fan-out session open.
     ws_send_json(
         &mut ws,
         json!({"type": "subscribe", "queryId": "q2", "query": {"table": "workItems"}}),
     )
     .await;
-    let sub_err = ws_recv_json(&mut ws).await;
-    assert_eq!(sub_err["type"], json!("subscribeErr"));
-    assert_eq!(sub_err["queryId"], json!("q2"));
-    assert_eq!(sub_err["error"]["code"], json!("UNAUTHORIZED"));
-
-    // And so is the next mutate.
-    ws_send_json(
-        &mut ws,
-        json!({"type": "mutate", "mutId": "m2", "txn": insert_work_item_txn()}),
-    )
-    .await;
-    let mut_err = ws_recv_json(&mut ws).await;
-    assert_eq!(mut_err["type"], json!("mutateErr"));
-    assert_eq!(mut_err["mutId"], json!("m2"));
-    assert_eq!(mut_err["error"]["code"], json!("UNAUTHORIZED"));
-
-    // Connection stays open (not closed by the expiry failure): a subsequent
-    // ping still round-trips.
-    ws_send_json(&mut ws, json!({"type": "ping"})).await;
-    let pong = ws_recv_json(&mut ws).await;
-    assert_eq!(pong["type"], json!("pong"));
+    // The refusal arrives as the closing `authErr`, then the 4401 close.
+    // A tungstenite client may surface the text and the close together, so
+    // read raw frames until the close and assert on what arrived.
+    let mut refusal: Option<Value> = None;
+    let mut close_code: Option<u16> = None;
+    loop {
+        match ws.next().await {
+            Some(Ok(WsMessage::Text(text))) => {
+                refusal = Some(serde_json::from_str(&text).expect("frame json"));
+            }
+            Some(Ok(WsMessage::Close(f))) => {
+                close_code = Some(f.map(|fr| u16::from(fr.code)).unwrap_or(0));
+                break;
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => break, // torn down without a close frame
+        }
+    }
+    let refusal = refusal.expect("expired session's subscribe must be refused");
+    assert_eq!(refusal["type"], json!("authErr"));
+    assert_eq!(refusal["error"]["code"], json!("UNAUTHORIZED"));
+    assert_eq!(
+        close_code,
+        Some(4401),
+        "expected the auth close code, got {close_code:?}"
+    );
 
     Ok(())
 }
