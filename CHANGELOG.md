@@ -763,6 +763,26 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **WS slow readers are dropped by enqueue-time outbound caps, not OOM-killed
+  (`c3d7b64`, adversarial round 1 RT-001).** A `/sync` client that stopped
+  reading while full-table subscriptions re-ran grew an unbounded outbound
+  queue (multi-GB of snapshots) and the kernel killed the whole server,
+  taking every tenant's connections down. The outbound queue is now a bounded
+  channel whose send enforces 1024 frames / 16 MB of queued payload at
+  enqueue time — subscription fan-out, presence flushes, change feeds and
+  replies all count — and a connection that trips either cap is disconnected
+  while every other client keeps working. README documents the slow-client
+  policy; `docs/ARCHITECTURE.md` carries the reasoning.
+- **Int64 filters compare exactly on the jsonb path (adversarial round 1
+  RT-002).** Unindexed int64 comparisons compiled to `::float8`, so past
+  2^53 `eq 9007199254740993` matched — and `deleteByQuery` destroyed — the
+  row holding `9007199254740992`, while the exact int64 decimal-string form
+  (the documented wire convention) was rejected on that path and required on
+  the indexed path. Both paths now compile int64 comparisons to exact
+  `int8`/i64 binds and accept the same value kinds (int64 string or integral
+  number); a fractional/exponent number is a kind mismatch on both. Pinned
+  by `wire-corpus/semantics/int64-filter-exactness.json`.
+
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare
   `operation is not permitted by host capability`, which reads like a transient

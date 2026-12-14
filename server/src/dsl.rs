@@ -289,8 +289,11 @@ pub(crate) fn eq_bind_for(ty: &FieldType, value: &serde_json::Value) -> Result<E
         "bigint" => value
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| value.as_i64())
             .map(EqBind::I64)
-            .ok_or_else(|| RtDbError::bad_request("eq value must be an int64 string")),
+            .ok_or_else(|| {
+                RtDbError::bad_request("eq value must be an int64 string or integer number")
+            }),
         "boolean" => value
             .as_bool()
             .map(EqBind::Bool)

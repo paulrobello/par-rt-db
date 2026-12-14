@@ -1,0 +1,27 @@
+{
+  "name": "int64-filter-exactness",
+  "$comment": "RT-002 (adversarial round 1): int64 filters compare exactly on the jsonb (unindexed) path too. The old `::float8` cast rounded past 2^53, so `eq 9007199254740993` matched the row holding 9007199254740992 (and deleteByQuery destroyed it), and the exact decimal-string form was rejected on that path while the indexed path required it. The exact decimal string is the documented wire convention; the unindexed path must return only the exact match. The indexed twin `ii` is seeded alongside so runners pin both paths in one case.",
+  "schema": {
+    "tables": {
+      "nodes": {
+        "fields": {
+          "name": { "type": "string" },
+          "i": { "type": "int64" },
+          "ii": { "type": "int64" }
+        },
+        "indexes": [{ "name": "by_ii", "fields": ["ii"] }]
+      }
+    }
+  },
+  "seed": [
+    { "name": "keep", "i": "9007199254740992", "ii": "9007199254740992" },
+    { "name": "target", "i": "9007199254740993", "ii": "9007199254740993" }
+  ],
+  "op": {
+    "query": {
+      "table": "nodes",
+      "filter": { "op": "eq", "field": "i", "value": "9007199254740993" }
+    }
+  },
+  "expect": [{ "name": "target", "i": "9007199254740993", "ii": "9007199254740993" }]
+}

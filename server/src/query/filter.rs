@@ -362,7 +362,10 @@ fn older_than_lhs_and_bind(
         FieldType::Int64 if is_indexed => {
             Ok((format!("\"{}\"", pg_col(field)), EqBind::I64(cutoff)))
         }
-        FieldType::Int64 | FieldType::Number => {
+        // RT-002: exact on the jsonb path too — `(doc->>'f')::float8` rounds
+        // past 2^53 the same way the eq path did.
+        FieldType::Int64 => Ok((format!("(doc->>'{field}')::int8"), EqBind::I64(cutoff))),
+        FieldType::Number => {
             let cutoff_f = cutoff as f64;
             Ok((
                 if is_indexed {
@@ -437,7 +440,16 @@ fn field_lhs_and_bind(
         // stored value — for a subscription re-running on every write, that
         // is a fan_out re-run that fails forever and silently never pushes.
         validate_jsonb_comparison_value(field, field_type, value)?;
-        jsonb_lhs_and_bind(field, value)
+        jsonb_lhs_and_bind(field, value, inner_of(field_type))
+    }
+}
+
+/// Unwraps `Optional` without re-borrowing games: the declared inner type the
+/// comparison paths key on.
+fn inner_of(ty: &FieldType) -> &FieldType {
+    match ty {
+        FieldType::Optional { inner } => inner.as_ref(),
+        _ => ty,
     }
 }
 
@@ -458,7 +470,13 @@ fn validate_jsonb_comparison_value(
     };
     let ok = match inner {
         FieldType::String | FieldType::Id { .. } | FieldType::Bytes => value.is_string(),
-        FieldType::Number | FieldType::Int64 => value.is_number(),
+        FieldType::Number => value.is_number(),
+        // Int64: the documented wire convention carries int64 as an exact
+        // decimal string; an integral JSON number is also accepted so the
+        // jsonb path matches the indexed path's kinds. A fractional or
+        // exponent-form number is a kind mismatch — accepting it would
+        // silently round past 2^53.
+        FieldType::Int64 => value.is_string() || value.is_i64(),
         FieldType::Boolean => value.is_boolean(),
         // Any / Literal / Union / Array / Object / Record / Vector / Null:
         // no reliable static check; accept any scalar (existing behavior).
@@ -485,7 +503,27 @@ fn validate_jsonb_comparison_value(
 fn jsonb_lhs_and_bind(
     field: &str,
     value: &serde_json::Value,
+    ty: &FieldType,
 ) -> Result<(String, EqBind), RtDbError> {
+    // RT-002: declared Int64 fields must compare exactly on the jsonb path,
+    // same as the typed-column path. `(doc->>'f')::float8` rounds past 2^53,
+    // which made `eq 9007199254740993` match (and deleteByQuery destroy) the
+    // row holding 9007199254740992. Cast to `int8` and bind i64 — the write
+    // path validates int64 fields into the i64 domain, so the text form
+    // always parses exactly.
+    if matches!(ty, FieldType::Int64) {
+        let v = match value {
+            serde_json::Value::String(s) => s.parse::<i64>().ok(),
+            serde_json::Value::Number(n) => n.as_i64(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            RtDbError::bad_request(format!(
+                "filter on field '{field}' value must be an int64 string or integer number"
+            ))
+        })?;
+        return Ok((format!("(doc->>'{field}')::int8"), EqBind::I64(v)));
+    }
     match value {
         serde_json::Value::String(s) => Ok((format!("(doc->>'{field}')"), EqBind::Text(s.clone()))),
         serde_json::Value::Number(n) => {

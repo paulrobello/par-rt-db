@@ -5218,3 +5218,156 @@ async fn projection_keeps_owner_and_collaborator_authorization() -> anyhow::Resu
     }
     Ok(())
 }
+
+// =====================================================================
+// RT-002 regression (adversarial round 1, high): int64 filters compared
+// via ::float8 on the jsonb path — `eq 9007199254740993` matched (and
+// deleteByQuery destroyed) the row holding 9007199254740992, and the
+// exact int64 string form was rejected on that path while the indexed
+// path required it. Both paths now compile int64 comparisons to exact
+// int8/i64 binds and accept the same value kinds.
+// =====================================================================
+fn nodes_schema() -> SchemaDef {
+    serde_json::from_value(serde_json::json!({
+        "tables": {"nodes": {"idField": "id",
+                             "fields": {"name": {"type": "string"},
+                                        "i": {"type": "int64"},
+                                        "ii": {"type": "int64"}},
+                             "indexes": [{"name": "by_ii", "fields": ["ii"]}]}}
+    }))
+    .expect("parse nodes schema")
+}
+
+async fn seed_int64_pair(pool: &PgPool, db: &str, schema: &SchemaDef) {
+    ddl::push_schema(pool, db, schema.clone())
+        .await
+        .expect("push nodes schema");
+    for (name, v) in [
+        ("keep", 9007199254740992i64),
+        ("target", 9007199254740993i64),
+    ] {
+        execute_txn(
+            pool,
+            db,
+            schema,
+            &Transaction {
+                steps: vec![Step::Insert {
+                    table: "nodes".to_string(),
+                    doc: doc(serde_json::json!({
+                        "name": name,
+                        "i": v.to_string(),
+                        "ii": v.to_string()
+                    })),
+                }],
+            },
+            &PrincipalCtx::bypass(),
+            None,
+        )
+        .await
+        .expect("seed node");
+    }
+}
+
+#[tokio::test]
+async fn int64_filters_are_exact_and_kind_consistent_across_paths() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        .with_test_writer()
+        .try_init();
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&pool, &name).await?;
+    let db = crate::common::wrap_test_db(name);
+    let schema = nodes_schema();
+    seed_int64_pair(&pool, db.as_str(), &schema).await;
+    let ctx = PrincipalCtx::bypass();
+
+    let names = |result: &QueryResult| -> Vec<String> {
+        match result {
+            QueryResult::Docs(docs) => docs
+                .iter()
+                .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect(),
+            other => panic!("expected Docs result, got {other:?}"),
+        }
+    };
+    async fn run(
+        pool: &PgPool,
+        db: &str,
+        schema: &SchemaDef,
+        filter: serde_json::Value,
+    ) -> QueryResult {
+        let q: Query = serde_json::from_value(serde_json::json!({
+            "table": "nodes", "filter": filter
+        }))
+        .expect("parse query");
+        execute_query(pool, db, schema, &q, &PrincipalCtx::bypass(), false)
+            .await
+            .expect("query runs")
+    }
+
+    // Exactness past 2^53, both paths, string form (the documented wire
+    // convention).
+    for field in ["i", "ii"] {
+        let got = run(
+            &pool,
+            db.as_str(),
+            &schema,
+            serde_json::json!({"op": "eq", "field": field, "value": "9007199254740993"}),
+        )
+        .await;
+        assert_eq!(names(&got), ["target"], "eq {field} string form");
+        // Number form is accepted on BOTH paths now (kind consistency).
+        let got = run(
+            &pool,
+            db.as_str(),
+            &schema,
+            serde_json::json!({"op": "eq", "field": field, "value": 9007199254740993u64}),
+        )
+        .await;
+        assert_eq!(names(&got), ["target"], "eq {field} number form");
+    }
+
+    // Ordering is exact too: gt 9007199254740992 must return target, not
+    // both rows.
+    let got = run(
+        &pool,
+        db.as_str(),
+        &schema,
+        serde_json::json!({"op": "gt", "field": "i", "value": "9007199254740992"}),
+    )
+    .await;
+    assert_eq!(names(&got), ["target"], "gt past 2^53");
+
+    // deleteByQuery destroys exactly the matching row; `keep` survives.
+    let outcome = execute_txn(
+        &pool,
+        db.as_str(),
+        &schema,
+        &Transaction {
+            steps: vec![Step::DeleteByQuery {
+                table: "nodes".to_string(),
+                filter: serde_json::from_value(serde_json::json!(
+                    {"op": "eq", "field": "i", "value": "9007199254740993"}
+                ))
+                .expect("parse filter"),
+                limit: None,
+            }],
+        },
+        &ctx,
+        None,
+    )
+    .await
+    .expect("deleteByQuery");
+    assert_eq!(outcome.results[0]["deleted"], serde_json::json!(1));
+    let got = run(
+        &pool,
+        db.as_str(),
+        &schema,
+        serde_json::json!({"op": "eq", "field": "i", "value": "9007199254740992"}),
+    )
+    .await;
+    assert_eq!(names(&got), ["keep"], "keep survives");
+    Ok(())
+}
