@@ -352,6 +352,19 @@ async fn quota_basis_excludes_change_log_and_matches_admin_stats() -> anyhow::Re
         .bind(&schema)
         .fetch_one(&state.pool)
         .await?;
+    // RT-005: blobs moved to the LOGICAL basis (SUM(size) — what the file
+    // listing reports); their disk footprint is excluded from the doc-side
+    // sum instead.
+    let sql = sum_sql("AND c.relname IN ('storage','storage_chunks')");
+    let blob_disk: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(&schema)
+        .fetch_one(&state.pool)
+        .await?;
+    let blob_logical: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(size), 0)::bigint FROM \"db_{db}\".storage"
+    )))
+    .fetch_one(&state.pool)
+    .await?;
 
     let basis = rtdb_server::quota::UsageCache::measure(&state.pool, &db).await?;
     assert!(
@@ -359,9 +372,9 @@ async fn quota_basis_excludes_change_log_and_matches_admin_stats() -> anyhow::Re
         "change log must have charged the old basis: {old_basis} vs {basis}"
     );
     assert_eq!(
-        i64::try_from(basis)? + log_tables,
-        old_basis,
-        "excluded set must be exactly changes + change_head + workflows"
+        i64::try_from(basis)? + log_tables + blob_disk,
+        old_basis + blob_logical,
+        "basis = doc-disk + blob-logical; excluded set is exactly the log tables + blob disk"
     );
 
     // Admin stats must report the same basis enforcement acts on.
@@ -446,6 +459,58 @@ async fn parallel_uploads_cannot_overshoot_the_storage_quota() -> anyhow::Result
     assert!(
         (used as u64) <= cap,
         "stored {used} bytes against a {cap} cap — overshoot commits nothing"
+    );
+    Ok(())
+}
+
+// RT-005 sequential bound: three back-to-back 400 KB uploads against a
+// 1 MiB cap — the third must 507 (baseline refresh + shared counter).
+#[tokio::test]
+async fn sequential_uploads_are_bounded_by_the_refreshed_baseline() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+        .with_test_writer()
+        .try_init();
+    let state = crate::common::test_state().await;
+    let db = crate::common::fresh_db(&state).await;
+    let addr = crate::common::spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: 1024 * 1024,
+        ..crate::common::test_hot()
+    }));
+    let client = reqwest::Client::new();
+    let db_name = db.as_str().to_string();
+    for i in 0..3 {
+        let mut body = vec![0u8; 400 * 1024];
+        let seed = uuid::Uuid::new_v4();
+        for (j, byte) in body.iter_mut().enumerate() {
+            *byte = (i as u8)
+                .wrapping_mul(31)
+                .wrapping_add((j / 64) as u8)
+                .wrapping_add(seed.as_bytes()[j % 16]);
+        }
+        let resp = client
+            .post(format!("http://{addr}/api/storage/{db_name}"))
+            .bearer_auth(&token)
+            .header("content-type", "application/octet-stream")
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        eprintln!("DEBUG upload {i}: {status}");
+        if i == 2 {
+            assert_eq!(
+                status,
+                reqwest::StatusCode::INSUFFICIENT_STORAGE,
+                "the third 400 KB upload must cross the 1 MiB cap and 507"
+            );
+        }
+    }
+    let used = rtdb_server::quota::UsageCache::measure(&state.pool, &db).await?;
+    assert!(
+        used <= 1024 * 1024,
+        "sequential uploads must be bounded by the cap, stored {used}"
     );
     Ok(())
 }

@@ -113,13 +113,30 @@ impl UsageCache {
     /// `$1`-bound (no interpolation).
     pub async fn measure(pool: &PgPool, db: &str) -> Result<u64, RtDbError> {
         let schema = crate::ddl::pg_schema(db);
-        let bytes: i64 = sqlx::query_scalar(
+        // RT-005: blobs count LOGICAL bytes (`SUM(size)` — the same basis the
+        // file listing reports), not `pg_total_relation_size`. The disk-size
+        // proxy undercounts TOAST-compressed chunks (a compressible 400 KB
+        // blob occupies ~140 KB on disk), so an upload stream whose checks
+        // read the cached baseline saw ~3x too little and let sequential
+        // uploads blow past the cap. Doc tables keep the disk-size basis
+        // (no per-row logical size column; `changes`/`change_head` are
+        // engine bookkeeping, excluded below either way).
+        let blob_bytes: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE(SUM(size), 0)::bigint FROM \"{schema}\".storage"
+        )))
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(db = %db, error = %e, "measure db blob bytes failed");
+            RtDbError::internal("failed to measure storage")
+        })?;
+        let doc_bytes: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint \
              FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relkind = 'r' \
                AND c.relname NOT IN ('meta','mutations','mutation_cache_v2','scheduled_txns','schema_history',\
-                                     'workflows','changes','change_head')",
+                                     'workflows','changes','change_head','storage','storage_chunks')",
         )
         .bind(&schema)
         .fetch_one(pool)
@@ -130,7 +147,11 @@ impl UsageCache {
             tracing::error!(db = %db, error = %e, "measure db storage failed");
             RtDbError::internal("failed to measure storage")
         })?;
-        Ok(bytes.max(0) as u64)
+        // The `storage` table itself (metadata rows, ~150 B each) stays in the
+        // doc-side disk sum's place; counting its relation size would
+        // double-count nothing but keeps small overhead — excluded above,
+        // its metadata rows are negligible against SUM(size).
+        Ok((blob_bytes.max(0) + doc_bytes.max(0)) as u64)
     }
 
     pub fn store(&self, db: &str, bytes: u64) {
