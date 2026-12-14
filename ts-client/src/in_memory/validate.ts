@@ -130,8 +130,10 @@ export function coerceIndexValue(table: TableJson, fieldName: string, value: unk
       // mirrors the server's `i64::from_str` (rejects a leading `+` and
       // out-of-range values). eq is string === string, so the value is returned
       // as-is; only the comparator parses to BigInt for ordering.
-      if (!isInt64String(value)) {
-        throw new RtDbError("BAD_REQUEST", "eq value must be an int64 string");
+      // RT-002: an integral JSON number is accepted alongside the canonical
+      // decimal string (mirrors the server's `eq_bind_for`).
+      if (!isInt64String(value) && !(typeof value === "number" && Number.isInteger(value))) {
+        throw new RtDbError("BAD_REQUEST", "eq value must be an int64 string or integer number");
       }
       return value;
     case "boolean":
@@ -303,11 +305,12 @@ function checkLeafValue(field: string, value: unknown, table: TableJson): void {
 
 /** Mirrors server `validate_jsonb_comparison_value` (SEC-126): passes when
  * `value`'s JSON kind can be ordered against a declared-but-not-indexed field
- * of type `ty`; the `optional` wrapper is unwrapped first. Note the deliberate
- * asymmetry with the indexed path: a non-indexed int64 field takes a JSON
- * NUMBER (the jsonb `(doc->>'f')::float8` comparison) and rejects the decimal
- * string the typed bigint column binds — that is the server's actual
- * behavior. */
+ * of type `ty`; the `optional` wrapper is unwrapped first. RT-002 closed the
+ * old asymmetry: an int64 field now takes the exact decimal-string wire form
+ * OR an integral JSON number on both paths (the server binds exact
+ * `(doc->>'f')::int8`/i64 — the old `::float8` cast rounded past 2^53). A
+ * non-numeric string or fractional number stays rejected (the server rejects
+ * them at bind time). */
 function validateJsonbComparisonValue(field: string, ty: FieldTypeJson, value: unknown): void {
   const inner = ty.type === "optional" ? ty.inner : ty;
   let ok: boolean;
@@ -318,8 +321,10 @@ function validateJsonbComparisonValue(field: string, ty: FieldTypeJson, value: u
       ok = typeof value === "string";
       break;
     case "number":
-    case "int64":
       ok = typeof value === "number";
+      break;
+    case "int64":
+      ok = isInt64String(value) || (typeof value === "number" && Number.isInteger(value));
       break;
     case "boolean":
       ok = typeof value === "boolean";
@@ -435,17 +440,25 @@ function compareLeaf(
   if (docVal === null || docVal === undefined) {
     return false;
   }
-  if (typeof filterValue === "string" && isInt64Field(fields[field])) {
-    // The server binds a string filter value on an int64 field as a typed
-    // `bigint` against the typed column (indexed fields) and rejects it on
-    // the jsonb path — so any legal comparison is numeric. Parse both sides
-    // exactly as i64 (i64::MAX is not float-exact); an unparseable value
-    // never matches.
-    const lhs = typeof docVal === "string" ? parseI64(docVal) : null;
+  if (
+    isInt64Field(fields[field]) &&
+    (typeof filterValue === "string" ||
+      (typeof filterValue === "number" && Number.isInteger(filterValue)))
+  ) {
+    // RT-002: the server binds int64 filter comparisons (decimal string OR
+    // integral number) as exact `int8`/i64 on both the typed column and the
+    // jsonb path. Parse both sides exactly as i64 (i64::MAX is not
+    // float-exact); an unparseable value never matches.
+    const lhs =
+      typeof docVal === "string"
+        ? parseI64(docVal)
+        : typeof docVal === "number" && Number.isInteger(docVal)
+          ? BigInt(docVal)
+          : null;
     if (lhs === null) {
       return false;
     }
-    const rhs = parseI64(filterValue);
+    const rhs = typeof filterValue === "string" ? parseI64(filterValue) : BigInt(filterValue);
     return rhs === null ? false : compareValues(op, lhs, rhs);
   }
   if (typeof filterValue === "string") {

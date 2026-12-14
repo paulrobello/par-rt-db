@@ -37,6 +37,7 @@ import {
   evalFilterExpr,
   type FieldMap,
   indexColumnType,
+  isInt64String,
   isPlainObject,
   type PgType,
   validateFilter,
@@ -1711,7 +1712,19 @@ function validateCursorValues(
     // Null sorts (nulls-last) and is a legitimate value for an optional index
     // field; only type-check present values, mirroring the server's typed bind.
     if (value !== null) {
-      coerceIndexValue(tableDef, sortKeys[i], value);
+      // Cursor components stay in the server's minted (stored) wire form: an
+      // int64 field's cursor value is a decimal STRING — the server's cursor
+      // decode rejects JSON numbers there even though its eq/filter paths
+      // now accept them (RT-002 loosened eq, not cursors).
+      const fieldTy = tableDef.fields[sortKeys[i]];
+      const inner = fieldTy?.type === "optional" ? fieldTy.inner : fieldTy;
+      if (inner?.type === "int64") {
+        if (!isInt64String(value)) {
+          throw new RtDbError("BAD_REQUEST", "cursor value must be an int64 string");
+        }
+      } else {
+        coerceIndexValue(tableDef, sortKeys[i], value);
+      }
     }
   }
   const createdAt = cursorValues[sortKeys.length - 2];
