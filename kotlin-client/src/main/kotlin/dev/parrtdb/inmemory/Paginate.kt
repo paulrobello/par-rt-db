@@ -111,7 +111,20 @@ private fun validateCursorValues(values: List<JsonElement>, cols: List<SortCol>,
     for ((i, c) in cols.withIndex()) {
         val v = values[i]
         when (c.kind) {
-            SortKind.Index -> if (!isNullValue(v)) coerceIndexValue(table, c.field, v)
+            SortKind.Index -> if (!isNullValue(v)) {
+                // Cursor components stay in the server's minted (stored) wire
+                // form: an int64 field's cursor value is a decimal STRING - the
+                // server's cursor decode rejects JSON numbers there even though
+                // its eq/filter paths now accept them (RT-002 loosened eq, not
+                // cursors).
+                val ty = table.fields[c.field]
+                val inner = if (ty?.kind == "optional") ty.inner else ty
+                if (inner?.kind == "int64") {
+                    if (!isInt64String(v)) throw bad("cursor value must be an int64 string")
+                } else {
+                    coerceIndexValue(table, c.field, v)
+                }
+            }
             SortKind.CreatedAt -> if (!isJsonNumber(v)) throw bad("cursor value for created_at must be a number")
             SortKind.Id -> if (!(v is JsonPrimitive && v.isString)) throw bad("cursor value for id must be a string")
         }

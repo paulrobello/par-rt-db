@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** SEC-007 ceiling on and/or/not nesting (server filter::MAX_FILTER_DEPTH). */
 private const val MAX_FILTER_DEPTH = 32
@@ -130,7 +131,13 @@ private fun validateJsonbComparisonValue(field: String, ty: FieldType, value: Js
     val ok =
         when (inner.kind) {
             "string", "id", "bytes" -> strOf(value) != null
-            "number", "int64" -> isJsonNumber(value)
+            "number" -> isJsonNumber(value)
+            // RT-002: exact int64 - a parseable decimal string or an integral
+            // JSON number, no f64 rounding, same kinds as the indexed path
+            // (the server binds exact ::int8/i64; the old ::float8 cast
+            // rounded past 2^53). Non-numeric strings and fractions stay
+            // rejected.
+            "int64" -> isInt64String(value) || integralNumber(value)
             "boolean" -> boolOf(value) != null
             else -> strOf(value) != null || numOf(value) != null || boolOf(value) != null
         }
@@ -168,7 +175,11 @@ fun coerceIndexValue(table: TableDef, fieldName: String, value: JsonElement): Js
     when (indexColumnType(fty).pg) {
         PgType.Text -> if (strOf(value) == null) throw badRequest("eq value must be a string")
         PgType.Number -> if (!isJsonNumber(value)) throw badRequest("eq value must be a number")
-        PgType.Int64 -> if (!isInt64String(value)) throw badRequest("eq value must be an int64 string")
+        // RT-002: an integral JSON number is accepted alongside the
+        // canonical decimal string (mirrors the server's eq_bind_for).
+        PgType.Int64 ->
+            if (!isInt64String(value) && !integralNumber(value))
+                throw badRequest("eq value must be an int64 string or integer number")
         PgType.Boolean -> if (boolOf(value) == null) throw badRequest("eq value must be a boolean")
     }
     return value
@@ -222,10 +233,12 @@ private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, d
     val dv = doc[field] ?: return false
     if (dv is JsonNull) return false
     val fs = strOf(filterValue)
-    if (fs != null && isInt64Field(fields[field])) {
-        val docStr = strOf(dv) ?: return false
-        val lhs = parseI64(docStr) ?: return false
-        val rhs = parseI64(fs) ?: return false
+    if (isInt64Field(fields[field])) {
+        // RT-002: the server binds int64 filter comparisons (decimal string
+        // OR integral number) as exact int8/i64 on both paths. Parse both
+        // sides exactly as i64; an unparseable value never matches.
+        val lhs = i64DocValue(dv) ?: return false
+        val rhs = i64FilterValue(filterValue) ?: return false
         return cmp(op, lhs.compareTo(rhs))
     }
     if (fs != null) return cmp(op, compareUtf8(docToText(dv), fs))
@@ -259,6 +272,33 @@ private fun cmp(op: FilterOp, c: Int): Boolean =
 
 private fun isInt64Field(ty: FieldType?): Boolean =
     ty != null && (ty.kind == "int64" || (ty.kind == "optional" && ty.inner?.kind == "int64"))
+
+/** The exact i64 reading of a stored int64-field value: the canonical
+ *  decimal string (parsed exactly) or a JSON integer. null on anything else. */
+private fun i64DocValue(v: JsonElement): Long? {
+    strOf(v)?.let { return parseI64(it) }
+    val n = numOf(v) ?: return null
+    // A JSON integer literal keeps its exact text, so i64-exact even past 2^53.
+    return parseI64(n.content)
+}
+
+/** The exact i64 reading of a filter value: a parseable decimal string, a
+ *  JSON integer, or an integral JSON double (null on fractional/overflow -
+ *  the server rejects those at bind time). */
+private fun i64FilterValue(v: JsonElement): Long? {
+    strOf(v)?.let { return parseI64(it) }
+    return integralNumberValue(v)
+}
+
+/** Whether a JSON value is an integral number; returns its exact value. */
+private fun integralNumberValue(v: JsonElement): Long? {
+    val n = numOf(v) ?: return null
+    parseI64(n.content)?.let { return it }
+    val d = n.content.toDoubleOrNull() ?: return null
+    return if (d == Math.floor(d) && !d.isInfinite()) d.toLong() else null
+}
+
+private fun integralNumber(v: JsonElement): Boolean = integralNumberValue(v) != null
 
 /** Postgres `doc->>'field'`: the JSON text of the value (integer-valued numbers render without a decimal point). */
 private fun docToText(v: JsonElement): String {
