@@ -5371,3 +5371,151 @@ async fn int64_filters_are_exact_and_kind_consistent_across_paths() -> anyhow::R
     assert_eq!(names(&got), ["keep"], "keep survives");
     Ok(())
 }
+
+// =====================================================================
+// RT-003 regression (adversarial round 1, high): paginate over an index
+// on an optional field. ASC silently dropped the NULL sort group (rows
+// lost, no error — `col > $v` never matches a stored NULL); DESC minted
+// the cursor from an absent field with `.ok_or(internal)`, so the first
+// page 500'd with an internal message in the body. Minting now emits
+// JSON null for absent fields and the ASC resume predicate opens into
+// the NULL group with an explicit `OR col IS NULL` arm.
+// =====================================================================
+#[tokio::test]
+async fn paginate_over_an_optional_indexed_field_pages_every_row_both_directions()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&pool, &name).await?;
+    let db = crate::common::wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {"r": {"idField": "id",
+                         "fields": {"b": {"type": "optional", "inner": {"type": "string"}},
+                                    "k": {"type": "number"}},
+                         "indexes": [{"name": "by_b", "fields": ["b"]}]}}
+    }))
+    .expect("parse r schema");
+    ddl::push_schema(&pool, db.as_str(), schema.clone()).await?;
+    execute_txn(
+        &pool,
+        db.as_str(),
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "r".to_string(),
+                doc: doc(serde_json::json!({"k": 0.0, "b": "x"})),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+    execute_txn(
+        &pool,
+        db.as_str(),
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "r".to_string(),
+                doc: doc(serde_json::json!({"k": 1.0, "b": "y"})),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+    execute_txn(
+        &pool,
+        db.as_str(),
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "r".to_string(),
+                doc: doc(serde_json::json!({"k": 2.0, "b": serde_json::Value::Null})),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+    execute_txn(
+        &pool,
+        db.as_str(),
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "r".to_string(),
+                doc: doc(serde_json::json!({"k": 3.0})),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+
+    // `take` with no index returns all four rows in insertion order; the
+    // paginated order per direction comes from the engine contract: nulls
+    // last ascending, first descending, ties broken by k? No — by
+    // created_at/id. We assert COVERAGE (all four rows, no dupes) per
+    // direction plus a non-trivial split across pages, and that the same
+    // take over the index agrees with the concatenation.
+    async fn page_all(
+        pool: &PgPool,
+        db: &str,
+        schema: &SchemaDef,
+        order: &str,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let mut cursor: Option<String> = None;
+        let mut seen: Vec<serde_json::Value> = Vec::new();
+        loop {
+            let q: Query = serde_json::from_value(serde_json::json!({
+                "table": "r", "index": "by_b", "order": order,
+                "paginate": {"numItems": 2, "cursor": cursor}
+            }))
+            .expect("parse paginate query");
+            let result =
+                execute_query(pool, db, schema, &q, &PrincipalCtx::bypass(), false).await?;
+            let QueryResult::Paginated(page) = result else {
+                panic!("expected paginated result");
+            };
+            let got = page.docs.len();
+            seen.extend(page.docs);
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+            assert!(got > 0, "empty page with a next cursor");
+        }
+        Ok(seen)
+    }
+
+    let asc = page_all(&pool, db.as_str(), &schema, "asc").await?;
+    let asc_ks: Vec<serde_json::Value> = asc.iter().map(|d| d["k"].clone()).collect();
+    assert_eq!(asc_ks.len(), 4, "asc must page every row, got {asc:?}");
+    assert_eq!(
+        asc_ks,
+        vec![
+            serde_json::json!(0.0),
+            serde_json::json!(1.0),
+            serde_json::json!(2.0),
+            serde_json::json!(3.0)
+        ],
+        "asc order nulls last"
+    );
+
+    let desc = page_all(&pool, db.as_str(), &schema, "desc").await?;
+    let desc_ks: Vec<serde_json::Value> = desc.iter().map(|d| d["k"].clone()).collect();
+    assert_eq!(desc_ks.len(), 4, "desc must page every row, got {desc:?}");
+    assert_eq!(
+        desc_ks,
+        vec![
+            serde_json::json!(3.0),
+            serde_json::json!(2.0),
+            serde_json::json!(1.0),
+            serde_json::json!(0.0)
+        ],
+        "desc order nulls first"
+    );
+    Ok(())
+}

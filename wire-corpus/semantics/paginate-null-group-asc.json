@@ -1,0 +1,32 @@
+{
+  "name": "paginate-null-group-asc",
+  "$comment": "RT-003 (adversarial round 1): ASC paginate over an index on an optional field. Nulls sort LAST ascending, so the NULL group (explicit null and absent field alike) sits after every non-null row; the resume predicate's `col > $v` never matches a stored NULL, which silently dropped the whole group from page 2. The explicit null-aware arm keeps page 2 = the two null rows in created_at order, no nextCursor after them.",
+  "schema": {
+    "tables": {
+      "r": {
+        "fields": {
+          "k": { "type": "number" },
+          "b": { "type": "optional", "inner": { "type": "string" } }
+        },
+        "indexes": [{ "name": "by_b", "fields": ["b"] }]
+      }
+    }
+  },
+  "seed": [
+    { "k": 0, "b": "x" },
+    { "k": 1, "b": "y" },
+    { "k": 2, "b": null },
+    { "k": 3 }
+  ],
+  "op": {
+    "query": {
+      "table": "r",
+      "index": "by_b",
+      "order": "asc",
+      "paginate": { "cursor": "$prev", "numItems": 2 }
+    }
+  },
+  "expect": {
+    "docs": [{ "k": 2 }, { "k": 3 }]
+  }
+}

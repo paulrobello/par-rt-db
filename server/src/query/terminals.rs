@@ -1334,10 +1334,18 @@ pub(crate) async fn execute_paginate_terminal(
         let mut cursor_values: Vec<serde_json::Value> = Vec::new();
         if let Some(idx) = index_def {
             for fname in &idx.fields[eq_len..] {
-                let val = last_doc.get(fname).ok_or_else(|| {
-                    RtDbError::internal(format!("stored doc is missing indexed field '{fname}'"))
-                })?;
-                cursor_values.push(val.clone());
+                // RT-003: an optional indexed field can be absent — the stored
+                // absence is the NULL sort group, and the cursor carries it as
+                // JSON null (the same encoding `decode_cursor` hands back).
+                // Minting an internal error here made every DESC page over
+                // such an index fail with a 500 whose body leaked an internal
+                // message.
+                cursor_values.push(
+                    last_doc
+                        .get(fname)
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
             }
         }
         cursor_values.push(serde_json::json!(*last_created_at));
@@ -1635,7 +1643,20 @@ pub(crate) fn build_cursor_conditions(
             } else {
                 ">"
             };
-            conjuncts.push(format!("{} {cmp} {placeholder}", sort_cols[j]));
+            let cmp_sql = format!("{} {cmp} {placeholder}", sort_cols[j]);
+            // RT-003: under ASC NULLS LAST the NULL sort group sits AFTER
+            // every non-null value, and `col > $v` never matches a stored
+            // NULL (`NULL > v` is NULL) — without the explicit IS NULL arm,
+            // paginating past a non-null boundary silently dropped every
+            // null/absent row. DESC needs no arm: the NULL group sorts
+            // FIRST there, i.e. before any non-null cursor value, so strict
+            // `<` already excludes it (and a null cursor value takes the
+            // bindless null-group path above).
+            if j == i && dirs[j] == "ASC" && matches!(sort_col_types[j], SortCol::IndexField(_)) {
+                conjuncts.push(format!("({cmp_sql} OR {} IS NULL)", sort_cols[j]));
+            } else {
+                conjuncts.push(cmp_sql);
+            }
             binds.push(bind);
         }
         branches.push(conjuncts.join(" AND "));

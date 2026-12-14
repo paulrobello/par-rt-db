@@ -763,6 +763,18 @@ alter observable behavior on upgrade.
 
 ### Fixed
 
+- **Paginate over an optional indexed field pages every row in both
+  directions (adversarial round 1 RT-003).** The ASC keyset resume predicate
+  compared `col > $v`, which never matches a stored NULL, so the whole NULL
+  sort group (explicit null and absent optional fields alike) silently
+  vanished from page 2; minting the cursor read the last doc with
+  `.ok_or(internal)`, so every DESC page over such an index failed with a
+  500 whose body carried an internal message. Cursor minting now emits JSON
+  null for absent fields (the same encoding resume decodes) and the ASC
+  resume predicate opens into the NULL group with an explicit
+  `OR col IS NULL` arm; DESC needs none (its NULL group sorts first). Pinned
+  by `wire-corpus/semantics/paginate-null-group-{asc,desc}.json`.
+
 - **WS slow readers are dropped by enqueue-time outbound caps, not OOM-killed
   (`c3d7b64`, adversarial round 1 RT-001).** A `/sync` client that stopped
   reading while full-table subscriptions re-ran grew an unbounded outbound

@@ -1,0 +1,33 @@
+{
+  "name": "paginate-null-group-desc",
+  "$comment": "RT-003 (adversarial round 1): DESC paginate over an index on an optional field. Nulls sort FIRST descending, so page 1 is the NULL group (created_at-descending: k3 before k2) and page 2 resumes past it via the $prev sentinel — the minted cursor carries JSON null for the absent field, and the bindless null-group resume path hands back every non-null row. Pre-fix, minting an absent field threw an internal error and every DESC page 500'd.",
+  "schema": {
+    "tables": {
+      "r": {
+        "fields": {
+          "k": { "type": "number" },
+          "b": { "type": "optional", "inner": { "type": "string" } }
+        },
+        "indexes": [{ "name": "by_b", "fields": ["b"] }]
+      }
+    }
+  },
+  "seed": [
+    { "k": 0, "b": "x" },
+    { "k": 1, "b": "y" },
+    { "k": 2, "b": null },
+    { "k": 3 }
+  ],
+  "op": {
+    "query": {
+      "table": "r",
+      "index": "by_b",
+      "order": "desc",
+      "paginate": { "numItems": 2 }
+    }
+  },
+  "expect": {
+    "docs": [{ "k": 3 }, { "k": 2 }]
+  },
+  "expect_next_cursor": true
+}
