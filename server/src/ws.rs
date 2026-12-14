@@ -235,6 +235,47 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     };
     state.runtime.metrics.ws_connect();
 
+    // RT-008: register the connection with the liveness registry so the
+    // presence flush task's periodic sweep can tear down a connection whose
+    // credentials were revoked since the handshake (the Session deliberately
+    // carries no credential, so the manager cannot re-validate on its own).
+    {
+        let pool = state.pool.clone();
+        let principal = principal.clone();
+        let db = db.clone();
+        let outbound = outbound.clone();
+        let close = outbound.close.clone();
+        crate::ws_liveness::register(
+            conn_id,
+            db.clone(),
+            Arc::new(move || {
+                let pool = pool.clone();
+                let principal = principal.clone();
+                let db = db.clone();
+                let close = close.clone();
+                // A Pong wakes the writer loop if it is parked on an empty
+                // queue — it checks the close flag before sending, so the
+                // teardown happens without delivering anything the client
+                // must react to.
+                let kick = outbound.clone();
+                Box::pin(async move {
+                    match authorize_op(&pool, &principal, &db).await {
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::debug!(conn = conn_id, error = %error, "liveness check failed; closing");
+                            close.store(true, Ordering::Relaxed);
+                            // A Pong wakes the writer loop if it is parked on
+                            // an empty queue — the loop checks the close flag
+                            // before sending, so nothing reaches the client.
+                            let _ = kick.send(ServerMessage::Pong);
+                            false
+                        }
+                    }
+                })
+            }),
+        );
+    }
+
     let feeds = ws_feed::new_registry();
     let mut rate_limiter = ConnRateLimiter::new();
     let mut last_activity = Instant::now();
@@ -293,6 +334,18 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 if last_activity.elapsed() > LIVENESS_TIMEOUT {
                     break;
                 }
+                // RT-008: credential liveness sweep. A token revoked (or a
+                // session expired) after the handshake must not keep
+                // receiving subscription/presence fan-out on this open
+                // connection until it happens to send something: re-check
+                // authorization once per ping cycle and close with the auth
+                // close code — `remove_conn` below evicts the connection's
+                // subscriptions and presence sessions, so watchers stop
+                // seeing it and it stops seeing them.
+                if let Err(error) = authorize_op(&state.pool, &principal, &db).await {
+                    fail_and_close(&mut socket, error).await;
+                    break;
+                }
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;
                 }
@@ -301,6 +354,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     }
 
     ws_feed::shutdown(&feeds).await;
+    crate::ws_liveness::unregister(conn_id);
     state.realtime.subs.remove_conn(&db, conn_id).await;
     state.realtime.presence.remove_conn(&db, conn_id).await;
     state.runtime.metrics.ws_disconnect();
@@ -607,6 +661,14 @@ async fn handle_text_frame(
             ttl_ms,
         } => handle_presence_state(fctx, room, presence_state, ttl_ms).await,
         ClientMessage::LeavePresence { room } => {
+            // RT-008: gate the leave like every other presence op (it mutates
+            // room membership — an unauthorized leave could evict or probe
+            // another connection's session); the ping-cycle liveness sweep
+            // closes revoked connections regardless.
+            if let Err(error) = authorize_op(&fctx.state.pool, fctx.principal, fctx.db).await {
+                let _ = fctx.out_tx.send(ServerMessage::PresenceErr { room, error });
+                return false;
+            }
             fctx.state
                 .realtime
                 .presence
@@ -1139,6 +1201,17 @@ async fn handle_presence_state(
     let db = fctx.db;
     let conn_id = fctx.conn_id;
     let out_tx = fctx.out_tx;
+
+    // RT-008: `presenceState` must re-check authorization like every other
+    // per-op family (SEC-004) — `handle_presence` (join) does, and without
+    // this gate a machine token revoked after the handshake kept publishing
+    // presence states on its open connection. Refusal mirrors the subscribe
+    // arm: `PresenceErr`, the socket stays open (the ping-cycle liveness
+    // sweep below closes revoked connections).
+    if let Err(error) = authorize_op(&state.pool, fctx.principal, db).await {
+        let _ = out_tx.send(ServerMessage::PresenceErr { room, error });
+        return false;
+    }
 
     match state
         .realtime

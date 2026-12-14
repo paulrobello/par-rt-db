@@ -761,7 +761,6 @@ alter observable behavior on upgrade.
   (ARC-003, `beea806`).** Trait, dispatcher, and route arms now live in
   separate modules; a pure move with no behavior change.
 
-### Fixed
 
 - **Multi-instance presence no longer throttles broadcasts to the gossip beat
   (adversarial round 1 RT-004).** The presence flush task awaited the 50 ms

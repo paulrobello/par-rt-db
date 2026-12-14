@@ -65,6 +65,7 @@ pub mod webhook;
 pub mod workflows;
 pub mod ws;
 pub mod ws_feed;
+pub mod ws_liveness;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;

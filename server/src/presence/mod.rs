@@ -960,7 +960,22 @@ impl PresenceManager {
             // beat_interval_ms.
             let has_ticker = ticker.is_some();
             let mut beat_started = false;
+            // RT-008: periodic credential-liveness sweep of the WS connection
+            // registry — a revoked connection stops receiving fan-out within
+            // this cadence instead of at its next own op or ping.
+            let mut last_sweep = tokio::time::Instant::now();
             loop {
+                // RT-008: periodic credential-liveness sweep of the WS
+                // connection registry — a revoked connection stops receiving
+                // fan-out within this cadence instead of at its next own op
+                // or ping. Checked at the top of every loop iteration so it
+                // runs on the cooperative (interval 0) path too.
+                if last_sweep.elapsed()
+                    >= std::time::Duration::from_millis(crate::ws_liveness::SWEEP_INTERVAL_MS)
+                {
+                    crate::ws_liveness::sweep(&this).await;
+                    last_sweep = tokio::time::Instant::now();
+                }
                 let flush = async {
                     match ticker.as_mut() {
                         Some(t) => {

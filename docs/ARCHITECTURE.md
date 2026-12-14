@@ -552,6 +552,19 @@ the unbounded-buffering OOM the round-1 adversarial campaign demonstrated
 (RT-001). A single send that stalls TCP for 30 s (`SEND_TIMEOUT`) drops the
 connection the same way.
 
+**Credential-liveness sweep (`ws_liveness.rs`, RT-008)**: a WS connection
+authenticates once at the handshake and re-checks authorization per op
+(`authorize_op`) and once per ping cycle — but between those checks a
+credential revoked after the handshake keeps receiving fan-out, because the
+presence `Session` deliberately carries no credential (the wire `AuthedUser`
+strips it) so neither fan-out path can re-validate. The WS handler therefore
+registers every authed connection with a process-wide liveness registry, and
+the presence flush task sweeps it every 5 s: a connection whose
+`authorize_op` now fails has its outbound close flag set and is evicted
+(`remove_conn`), which tears down its subscriptions and presence sessions for
+every watcher. The bound on receive-after-revoke is the sweep interval; the
+bound on publish-after-revoke is zero (the per-op gate refuses immediately).
+
 Capacity semantics worth knowing when sizing a bursty consumer: the window is
 a shared wall-clock minute, not a rolling one — `Retry-After` is the seconds
 left in that minute, and a burst is measured against the whole calendar
