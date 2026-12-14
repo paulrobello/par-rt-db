@@ -99,15 +99,39 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         ),
     )
     .await?;
+    // RT-007: dedup is scoped per OWNER — the unique key is
+    // (sha256, coalesce(owner_id::text, '')). The old sha256-only index made
+    // one row serve every principal that uploaded identical bytes, so the
+    // original uploader's DELETE destroyed another token's blob (which that
+    // token could not delete itself), and the response echoed the caller's
+    // content type over a row holding someone else's. The old index is
+    // dropped here (a plain migration — (sha256) unique implies
+    // (sha256, owner) unique, so the new index always builds on a database
+    // the old one did).
+    if let Err(e) = ensure_module_table(
+        pool,
+        db,
+        format!("DROP INDEX IF EXISTS \"{schema}_storage_sha256_idx\""),
+    )
+    .await
+    {
+        tracing::warn!(
+            db = %db,
+            error = %e,
+            "storage: legacy sha256 dedup index could not be dropped; \
+             per-owner dedup may stay shadowed by it",
+        );
+    }
     // Best-effort: a database that predates dedup and already holds duplicate
-    // hashes cannot build the index, so dedup stays off for it (uploads keep
-    // working, `put` simply stores a copy) until an operator clears the dupes.
+    // (hash, owner) pairs cannot build the index, so dedup stays off for it
+    // (uploads keep working, `put` simply stores a copy) until an operator
+    // clears the dupes.
     if let Err(e) = ensure_module_table(
         pool,
         db,
         format!(
-            "CREATE UNIQUE INDEX IF NOT EXISTS \"{schema}_storage_sha256_idx\"
-         ON \"{schema}\".storage (sha256)"
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"{schema}_storage_sha_owner_idx\"
+         ON \"{schema}\".storage (sha256, coalesce(owner_id::text, ''))"
         ),
     )
     .await
@@ -115,7 +139,7 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         tracing::warn!(
             db = %db,
             error = %e,
-            "storage: sha256 dedup index not built (duplicate content present?); \
+            "storage: per-owner dedup index not built (duplicate content present?); \
              dedup disabled for this db",
         );
     }
@@ -153,10 +177,12 @@ pub struct FileMeta {
 }
 
 /// Inserts a blob + metadata and records the global index row, returning the
-/// id. Content-addressed dedup (`ENH-008`): if bytes with this `sha256` are
-/// already stored in the database, the existing id is returned and no second
-/// copy is written — so re-uploading identical bytes yields the same public
-/// URL. Dedup needs the per-db unique index on `sha256` (added by
+/// id. Content-addressed dedup (`ENH-008`, RT-007 scope): if bytes with this
+/// `sha256` from the SAME `owner_id` are already stored in the database, the
+/// existing id is returned and no second copy is written — so re-uploading
+/// identical bytes yields the same public URL. Identical bytes from a
+/// DIFFERENT principal store a fresh row (their own id, their own
+/// content type, deletable by them alone). Dedup needs the per-db unique index on `sha256` (added by
 /// `create_database` / `ensure_table`); `ON CONFLICT DO NOTHING` (no target)
 /// keeps this safe even when that index is absent — the insert then always
 /// lands and dedup is simply off for that database.
@@ -244,12 +270,16 @@ pub async fn put_with_epoch(
                 .await?;
             row_id
         }
-        // A blob with this sha256 already exists — reuse its id (dedup hit).
+        // A blob with this (sha256, owner) pair already exists — reuse its
+        // id (dedup hit). RT-007: the scope includes the uploader, so another
+        // principal's identical bytes never hand back their row.
         None => {
             let (existing,): (String,) = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT id FROM \"{schema}\".storage WHERE sha256 = $1"
+                "SELECT id FROM \"{schema}\".storage WHERE sha256 = $1 \
+                 AND coalesce(owner_id::text, '') = coalesce($2::text, '')"
             )))
             .bind(sha256)
+            .bind(owner_id)
             .fetch_one(&mut *tx)
             .await?;
             existing
@@ -420,7 +450,7 @@ where
     let inserted: Option<(String,)> = sqlx::query_as(AssertSqlSafe(format!(
         "INSERT INTO \"{schema}\".storage (id, sha256, size, content_type, bytes, created_at, owner_id)
          VALUES ($1, $2, $3, $4, NULL, $5, $6)
-         ON CONFLICT (sha256) DO NOTHING
+         ON CONFLICT (sha256, coalesce(owner_id::text, '')) DO NOTHING
          RETURNING id"
     )))
     .bind(&provisional_id)
@@ -441,9 +471,10 @@ where
             row_id
         }
         None => {
-            // Dedup hit: a blob with this sha256 already exists. Drop the
-            // provisional chunks so they don't leak (orphans would bill against
-            // the storage quota via `pg_total_relation_size`).
+            // Dedup hit: a blob with this (sha256, owner) pair already
+            // exists (RT-007 per-owner scope). Drop the provisional chunks so
+            // they don't leak (orphans would bill against the storage quota
+            // via `pg_total_relation_size`).
             sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM \"{schema}\".storage_chunks WHERE blob_id = $1"
             )))
@@ -451,9 +482,11 @@ where
             .execute(&mut *tx)
             .await?;
             let (existing,): (String,) = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT id FROM \"{schema}\".storage WHERE sha256 = $1"
+                "SELECT id FROM \"{schema}\".storage WHERE sha256 = $1 \
+                 AND coalesce(owner_id::text, '') = coalesce($2::text, '')"
             )))
             .bind(&sha256)
+            .bind(owner_id)
             .fetch_one(&mut *tx)
             .await?;
             existing

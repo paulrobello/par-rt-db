@@ -83,7 +83,12 @@ impl Caller {
             },
             Self::CapabilityOnly => crate::rate_limit::RateKey::Ip {
                 route,
-                ip: crate::http_api::client_ip_key(headers, addr.ip(), state.config.trusted_proxy),
+                ip: crate::http_api::client_ip_key(
+                    headers,
+                    addr.ip(),
+                    state.config.trusted_proxy,
+                    &state.config.trusted_proxy_cidrs,
+                ),
             },
         };
         state.limits.rate_limiter.check(key, limit_rpm).await
@@ -532,7 +537,12 @@ pub(super) async fn anonymous(
     // peer) — the same canonicalization the public storage route uses. Disabled
     // when `limits.anonymous_per_ip_rpm == 0` (code default; the shipped
     // `.env.example`/`docker-compose.yml` set a non-zero default).
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
+    let ip_key = crate::http_api::client_ip_key(
+        &headers,
+        addr.ip(),
+        state.config.trusted_proxy,
+        &state.config.trusted_proxy_cidrs,
+    );
     let limit = state.config.limits.anonymous_per_ip_rpm;
     if limit > 0 {
         match state

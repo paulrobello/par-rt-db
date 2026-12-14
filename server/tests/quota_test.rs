@@ -376,3 +376,74 @@ async fn quota_basis_excludes_change_log_and_matches_admin_stats() -> anyhow::Re
     );
     Ok(())
 }
+
+// =====================================================================
+// RT-005 regression (adversarial round 1, high): concurrent uploads each
+// sampled the same stale `used` baseline and checked only their OWN
+// running bytes, so 20 parallel 400 KB uploads stored ~8 MB against a
+// 1 MiB cap (7.6x over). Each upload now publishes its running total
+// into a shared per-db in-flight counter and the per-chunk check reads
+// baseline + shared total, so over-cap uploads abort mid-stream and
+// commit nothing.
+// =====================================================================
+#[tokio::test]
+async fn parallel_uploads_cannot_overshoot_the_storage_quota() -> anyhow::Result<()> {
+    let state = crate::common::test_state().await;
+    let db = crate::common::fresh_db(&state).await;
+    let addr = crate::common::spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let cap: u64 = 1024 * 1024;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: cap,
+        ..crate::common::test_hot()
+    }));
+
+    // 20 parallel 400 KB uploads with distinct random bodies (distinct so
+    // the content-hash dedup cannot collapse them).
+    let client = reqwest::Client::new();
+    let db_name = db.as_str().to_string();
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let client = client.clone();
+        let token = token.clone();
+        let db = db_name.clone();
+        let mut body = vec![0u8; 400 * 1024];
+        let seed = uuid::Uuid::new_v4();
+        for (j, byte) in body.iter_mut().enumerate() {
+            *byte = (i as u8)
+                .wrapping_mul(31)
+                .wrapping_add((j as u32 / 64) as u8)
+                .wrapping_add(seed.as_bytes()[j % 16]);
+        }
+        handles.push(tokio::spawn(async move {
+            client
+                .post(format!("http://{addr}/api/storage/{db}"))
+                .bearer_auth(token)
+                .header("content-type", "application/octet-stream")
+                .body(body)
+                .send()
+                .await
+                .expect("upload request completes")
+        }));
+    }
+    let mut accepted = 0usize;
+    for h in handles {
+        let resp = h.await?;
+        if resp.status() == StatusCode::OK {
+            accepted += 1;
+        }
+    }
+    assert!(
+        accepted < 20,
+        "over-cap uploads must be rejected, got {accepted} accepted"
+    );
+
+    let used = rtdb_server::quota::UsageCache::measure(&state.pool, &db).await?;
+    // The shared counter bounds the overshoot to roughly one chunk of slack:
+    // bytes accepted concurrently in the window before a rejection landed.
+    assert!(
+        (used as u64) <= cap + 512 * 1024,
+        "stored {used} bytes against a {cap} cap (+ one-chunk slack)"
+    );
+    Ok(())
+}

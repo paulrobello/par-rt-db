@@ -43,7 +43,12 @@ pub(super) async fn admin_login(
     // SEC-109: per-IP fixed-window rate limit. 0 = off (the default); a
     // non-zero value like 10 means one IP gets 10 attempts/minute before 429.
     // Checked BEFORE the ct_eq so a flood of guesses never reaches the compare.
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
+    let ip_key = crate::http_api::client_ip_key(
+        &headers,
+        addr.ip(),
+        state.config.trusted_proxy,
+        &state.config.trusted_proxy_cidrs,
+    );
     let limit = state.config.limits.admin_per_ip_rpm;
     if limit > 0 {
         match state

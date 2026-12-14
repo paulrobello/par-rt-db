@@ -98,20 +98,39 @@ pub(crate) async fn upload_handler(
     };
     let quota_db = db.clone();
     let quota_metrics = state.runtime.metrics.clone();
+    // RT-005: the closure publishes this upload's running total into the
+    // SHARED per-db in-flight counter, then checks `baseline + shared total`
+    // — concurrent uploads see each other's bytes instead of each racing the
+    // same stale baseline sample (which let 20 parallel uploads store 7.6x
+    // the cap). A rejected chunk restores the reservation state so the final
+    // release below subtracts exactly what is held.
+    let self_seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = self_seen.clone();
+    let shared_quotas = state.limits.quotas.clone();
+    let inflight_db = db.clone();
     let quota_check = move |running: u64| {
         let db = quota_db.clone();
         let metrics = quota_metrics.clone();
+        let seen = seen.clone();
+        let quotas = shared_quotas.clone();
+        let inflight_db = inflight_db.clone();
         async move {
             if storage_cap == 0 {
                 return Ok(());
             }
-            if baseline_used + running > storage_cap {
+            let prev = seen.load(std::sync::atomic::Ordering::Relaxed);
+            let delta = running.saturating_sub(prev);
+            let inflight_total = quotas.add_storage_inflight(&inflight_db, delta);
+            if baseline_used + inflight_total > storage_cap {
+                quotas.sub_storage_inflight(&inflight_db, delta);
+                seen.store(prev, std::sync::atomic::Ordering::Relaxed);
                 metrics.record_quota_rejection(&db, crate::metrics::QuotaKind::Storage);
                 return Err(RtDbError::quota_exceeded(format!(
                     "upload would exceed storage quota for db '{db}' ({baseline_used} used, \
                      +{running} in flight, limit {storage_cap})"
                 )));
             }
+            seen.store(running, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     };
@@ -126,7 +145,15 @@ pub(crate) async fn upload_handler(
         body_stream,
         Some(admission_epoch.0),
     )
-    .await?;
+    .await;
+    // RT-005: release this upload's reservation on BOTH paths (the `?` below
+    // must not skip it). Committed bytes become visible to the next check
+    // through the post-upload cache refresh.
+    let final_running = self_seen.load(std::sync::atomic::Ordering::Relaxed);
+    if final_running > 0 {
+        state.limits.quotas.sub_storage_inflight(&db, final_running);
+    }
+    let result = result?;
     // ENH-011: best-effort post-upload refresh of the storage cache so the next
     // check sees fresh bytes. Fire-and-forget — mirrors the committer refresh
     // spawn; a failure here just leaves the entry stale (TTL-bounded self-heal).
@@ -253,7 +280,12 @@ pub(crate) async fn serve_public_handler(
 ) -> Result<Response, RtDbError> {
     check_storage_public_rate_limit(
         &state,
-        &client_ip_key(&headers, addr.ip(), state.config.trusted_proxy),
+        &client_ip_key(
+            &headers,
+            addr.ip(),
+            state.config.trusted_proxy,
+            &state.config.trusted_proxy_cidrs,
+        ),
     )
     .await?;
     let has_exp = q.contains_key("exp");

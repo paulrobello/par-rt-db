@@ -349,7 +349,12 @@ pub(crate) async fn share_read_handler(
 ) -> Result<Json<serde_json::Value>, RtDbError> {
     check_storage_public_rate_limit(
         &state,
-        &client_ip_key(&headers, addr.ip(), state.config.trusted_proxy),
+        &client_ip_key(
+            &headers,
+            addr.ip(),
+            state.config.trusted_proxy,
+            &state.config.trusted_proxy_cidrs,
+        ),
     )
     .await?;
     let grant = resolve_grant(&state, &token).await?;
@@ -384,7 +389,12 @@ pub(crate) async fn share_signed_url_handler(
 ) -> Result<Json<SignedUrlResponse>, RtDbError> {
     check_storage_public_rate_limit(
         &state,
-        &client_ip_key(&headers, addr.ip(), state.config.trusted_proxy),
+        &client_ip_key(
+            &headers,
+            addr.ip(),
+            state.config.trusted_proxy,
+            &state.config.trusted_proxy_cidrs,
+        ),
     )
     .await?;
     let grant = resolve_grant(&state, &token).await?;

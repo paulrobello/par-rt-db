@@ -773,6 +773,43 @@ alter observable behavior on upgrade.
   `RTDB_PRESENCE_BEAT_INTERVAL_MS`. The cooperative `broadcast interval 0`
   mode now runs `expire_peers` too (it never did).
 
+- **A revoked WS credential no longer keeps a live presence session
+  (adversarial round 1 RT-008).** `presenceState` published with no per-op
+  authorization re-check (join had one), and the presence fan-out delivered
+  to every session with no credential-liveness check — so a token revoked
+  after the handshake kept receiving other members' states and publishing
+  its own indefinitely. `presenceState`/`leavePresence` now re-run
+  `authorize_op`, and a new liveness sweep (`ws_liveness.rs`, documented in
+  ARCHITECTURE) evicts a connection whose credentials stopped validating
+  within 5 s, closing it with the auth close code (4401) and removing its
+  subscriptions and presence sessions for every watcher.
+- **Concurrent uploads can no longer overshoot the storage quota (adversarial
+  round 1 RT-005).** Every streaming upload sampled the same cached `used`
+  baseline and checked only its own running bytes, so 20 parallel 400 KB
+  uploads stored ~8 MB against a 1 MiB cap (7.6x over). Each upload now
+  publishes its running total into a shared per-db in-flight counter and the
+  per-chunk check reads `baseline + shared total`: over-cap uploads abort
+  mid-stream and commit nothing, and the reservation is released on both the
+  commit and the abort path.
+- **Forwarding-header trust can be scoped to proxy CIDRs (adversarial round 1
+  RT-006, SEC-201 follow-through).** With the shipped `RTDB_TRUSTED_PROXY=true`
+  default on a directly reachable port, spoofed `CF-Connecting-IP` /
+  rightmost-XFF headers minted a fresh per-IP rate-limit bucket per request,
+  bypassing the admin-login brute-force limit, the anonymous mint limit and
+  the public storage limit. A new boot var `RTDB_TRUSTED_PROXY_CIDRS` (empty
+  default = unchanged behavior) restricts the header trust to connections
+  whose TCP peer sits inside the configured ranges, and header values must
+  now parse as IPs — a garbage value can never become the rate-limit key.
+- **Blob dedup is scoped per owner (adversarial round 1 RT-007).** The
+  content-hash dedup returned another principal's blob row: token B's upload
+  of identical bytes got token A's id (with A's stored content type echoed
+  over B's), B could not delete the id it was handed, and A's delete made
+  B's blob vanish. The per-db dedup unique index is now
+  `(sha256, coalesce(owner_id,''))` — created for new databases, migrated by
+  `ensure_table` for existing ones — so identical bytes from a different
+  principal store a fresh row with its own id, content type and delete
+  authority. Same-owner re-uploads still dedup (ENH-008 preserved).
+
 - **Paginate over an optional indexed field pages every row in both
   directions (adversarial round 1 RT-003).** The ASC keyset resume predicate
   compared `col > $v`, which never matches a stored NULL, so the whole NULL

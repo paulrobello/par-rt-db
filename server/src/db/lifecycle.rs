@@ -172,11 +172,14 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
     )))
     .execute(&mut *tx)
     .await?;
-    // Content-addressed dedup: one blob per sha256 so re-uploaded bytes reuse
-    // the existing id/URL (ENH-008). See `storage::put` / `ensure_table`.
+    // Content-addressed dedup: one blob per (sha256, owner) so re-uploaded
+    // bytes reuse the existing id/URL (ENH-008; RT-007 scope — identical
+    // bytes from a different principal store a fresh row with its own id,
+    // content type and delete authority). `ensure_table` migrates databases
+    // created before the owner scope by dropping the old sha256-only index.
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE UNIQUE INDEX \"{schema_name}_storage_sha256_idx\"
-         ON \"{schema_name}\".storage (sha256)"
+        "CREATE UNIQUE INDEX IF NOT EXISTS \"{schema_name}_storage_sha_owner_idx\"
+         ON \"{schema_name}\".storage (sha256, coalesce(owner_id::text, ''))"
     )))
     .execute(&mut *tx)
     .await?;

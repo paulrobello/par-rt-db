@@ -91,7 +91,12 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
     // canonicalization and limiter as the anonymous mint (SEC-103). Disabled
     // when `limits.oauth_begin_per_ip_rpm == 0` (code default; the shipped
     // `.env.example`/`docker-compose.yml` set a non-zero default).
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
+    let ip_key = crate::http_api::client_ip_key(
+        &headers,
+        addr.ip(),
+        state.config.trusted_proxy,
+        &state.config.trusted_proxy_cidrs,
+    );
     let limit = state.config.limits.oauth_begin_per_ip_rpm;
     if limit > 0 {
         match state

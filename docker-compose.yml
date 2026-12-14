@@ -152,6 +152,10 @@ services:
       # X-Forwarded-Proto) are proxy-observed, not caller-controlled. Set to
       # "false" only when the port is directly reachable.
       RTDB_TRUSTED_PROXY: ${RTDB_TRUSTED_PROXY:-true}
+      # RT-006: optional peer scoping of the header trust (see .env.example).
+      # Empty = trust from any peer (the tunnel deploy's shape); a CIDR list
+      # restricts the forwarded-header trust to those peers.
+      RTDB_TRUSTED_PROXY_CIDRS: ${RTDB_TRUSTED_PROXY_CIDRS:-}
       # Webhook delivery registry (off by default). Mirrors SEC-001 SSRF
       # hardening: when enabled, registration requires https + rejects private
       # IP ranges; RTDB_WEBHOOK_ALLOW_HTTP is the dev escape hatch (off).

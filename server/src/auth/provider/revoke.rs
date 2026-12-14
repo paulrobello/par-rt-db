@@ -258,7 +258,12 @@ pub(super) async fn state_revoke(
     // a tighter const budget. Denied requests answer the SAME unknown-shaped
     // 200 as everything else (uniformity — no distinct error envelope, no
     // confirmation of any capability).
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
+    let ip_key = crate::http_api::client_ip_key(
+        &headers,
+        addr.ip(),
+        state.config.trusted_proxy,
+        &state.config.trusted_proxy_cidrs,
+    );
     match state
         .limits
         .rate_limiter

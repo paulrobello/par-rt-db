@@ -1861,3 +1861,94 @@ async fn storage_list_user_visibility_filter() -> anyhow::Result<()> {
     assert_eq!(alice_ids, expected);
     Ok(())
 }
+
+// =====================================================================
+// RT-007 regression (adversarial round 1, high): the dedup hit returned
+// another principal's blob row — token B's upload of identical bytes got
+// token A's id (with A's stored content type despite the response echoing
+// B's), B could not delete that id, and A's delete made B's blob vanish.
+// Dedup is now scoped per owner: identical bytes from a different
+// principal store a fresh row (own id, own content type, deletable by
+// them alone).
+// =====================================================================
+#[tokio::test]
+async fn identical_uploads_from_different_principals_own_their_rows() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    async fn mint(addr: SocketAddr, db: &str, name: &str) -> String {
+        let resp = admin_post(addr, "/admin/mint-token", json!({"db": db, "name": name})).await;
+        assert_eq!(resp.status(), StatusCode::OK, "mint {name}");
+        resp.json::<serde_json::Value>().await.expect("json")["token"]
+            .as_str()
+            .expect("token")
+            .to_string()
+    }
+    let token_a = mint(addr, &db, "tok-a").await;
+    let token_b = mint(addr, &db, "tok-b").await;
+
+    let payload = b"shared bytes across principals";
+    async fn upload_ct(
+        addr: SocketAddr,
+        db: &str,
+        token: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> String {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/storage/{db}"))
+            .bearer_auth(token)
+            .header("content-type", content_type)
+            .body(body.to_vec())
+            .send()
+            .await
+            .expect("upload");
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("upload json");
+        v["id"].as_str().expect("id").to_string()
+    }
+    let id_a = upload_ct(addr, &db, &token_a, payload, "image/png").await;
+    let id_b = upload_ct(addr, &db, &token_b, payload, "text/plain").await;
+    assert_ne!(
+        id_a, id_b,
+        "identical bytes from different principals must not share a row"
+    );
+
+    async fn metadata_ct(addr: SocketAddr, db: &str, token: &str, id: &str) -> String {
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/storage/{db}/{id}/metadata"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("metadata");
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("metadata json");
+        v["contentType"].as_str().expect("ct").to_string()
+    }
+    assert_eq!(metadata_ct(addr, &db, &token_a, &id_a).await, "image/png");
+    assert_eq!(metadata_ct(addr, &db, &token_b, &id_b).await, "text/plain");
+
+    let resp = reqwest::Client::new()
+        .delete(format!("http://{addr}/api/storage/{db}/{id_b}"))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .expect("delete b");
+    let status = resp.status();
+    assert_eq!(status, StatusCode::OK, "B must delete its own row");
+
+    // A's blob is untouched and still serves.
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/api/storage/{db}/{id_a}"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .expect("serve a");
+    let status = resp.status();
+    assert_eq!(status, StatusCode::OK, "A's blob must survive");
+    Ok(())
+}

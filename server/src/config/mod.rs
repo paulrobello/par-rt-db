@@ -226,6 +226,17 @@ pub struct Config {
     /// cannot have rate-limit buckets rotated via spoofed headers (SEC-201).
     /// Boot-only (not hot-reloadable), like `cookie_secure`.
     pub trusted_proxy: bool,
+    /// RTDB_TRUSTED_PROXY_CIDRS (default empty; boot-only). Comma-separated
+    /// CIDR ranges that are ALLOWED to be the TCP peer when the forwarding
+    /// headers are honored (SEC-201 / RT-006). Empty (the default) preserves
+    /// the pre-existing `trusted_proxy` behavior — headers trusted from any
+    /// peer — which is correct for the Cloudflare-tunnel deploy where the
+    /// connection always arrives from the tunnel's local cloudflared. Non-
+    /// empty scopes the trust: a directly reachable port can no longer have
+    /// its per-IP rate-limit buckets rotated by spoofed CF-Connecting-IP /
+    /// X-Forwarded-For headers unless the caller actually sits inside one of
+    /// the configured proxy ranges.
+    pub trusted_proxy_cidrs: Vec<(std::net::IpAddr, u8)>,
     /// RTDB_SHUTDOWN_DRAIN_MS (default 30000). Upper bound, in
     /// milliseconds, on axum's graceful drain after SIGINT/SIGTERM. The drain
     /// waits for every connection task to finish; upgraded WebSockets detach
@@ -331,6 +342,7 @@ impl Default for Config {
             db_idle_reclaim_secs: 0,
             cookie_secure: true,
             trusted_proxy: false,
+            trusted_proxy_cidrs: Vec::new(),
             shutdown_drain_ms: 30_000,
             otel_enabled: false,
             otel_endpoint: "http://127.0.0.1:4317".to_string(),
@@ -644,6 +656,38 @@ impl Config {
         // attacker rotate per-IP rate-limit buckets (or flag cookie Secure /
         // HSTS) with arbitrary header values.
         let trusted_proxy = env_bool("RTDB_TRUSTED_PROXY", false);
+        // RT-006: optional peer-scoping of the forwarding-header trust.
+        // Parse errors fail boot loudly (a typo in a CIDR must not silently
+        // disable the scoping an operator believes is active).
+        let mut trusted_proxy_cidrs = Vec::new();
+        for entry in std::env::var("RTDB_TRUSTED_PROXY_CIDRS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (addr_text, bits_text) = entry.split_once('/').ok_or_else(|| {
+                format!(
+                    "RTDB_TRUSTED_PROXY_CIDRS entry '{entry}' is not a CIDR (expected addr/prefix)"
+                )
+            })?;
+            let addr: std::net::IpAddr = addr_text.parse().map_err(|_| {
+                format!("RTDB_TRUSTED_PROXY_CIDRS entry '{entry}' has an invalid address")
+            })?;
+            let bits: u8 = bits_text.parse().map_err(|_| {
+                format!("RTDB_TRUSTED_PROXY_CIDRS entry '{entry}' has an invalid prefix length")
+            })?;
+            let max_bits = match addr {
+                std::net::IpAddr::V4(_) => 32,
+                std::net::IpAddr::V6(_) => 128,
+            };
+            if bits > max_bits {
+                return Err(format!(
+                    "RTDB_TRUSTED_PROXY_CIDRS entry '{entry}' prefix exceeds {max_bits}"
+                ));
+            }
+            trusted_proxy_cidrs.push((addr, bits));
+        }
 
         // Deliberately unclamped: 0 selects the pre-bound "wait forever" drain,
         // so `max(1)` here would make that setting unreachable.
@@ -715,6 +759,7 @@ impl Config {
             db_idle_reclaim_secs,
             cookie_secure,
             trusted_proxy,
+            trusted_proxy_cidrs,
             shutdown_drain_ms,
             otel_enabled: otel.enabled,
             otel_endpoint: otel.endpoint,

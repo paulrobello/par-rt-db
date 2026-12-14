@@ -30,6 +30,13 @@ pub struct UsageCache {
     // RwLock: read-lock for the hot lookup, write-lock only for the brief
     // insert after the async size query completes (never held across .await).
     inner: Arc<RwLock<HashMap<String, StorageUsage>>>,
+    // RT-005: per-db sum of every concurrently-streaming upload's
+    // accepted-but-not-yet-committed bytes. The upload handler's per-chunk
+    // quota check reads `cached used + this counter`, so concurrent uploads
+    // see each other's bytes instead of each racing the same stale baseline
+    // (which let 20 parallel uploads store 7.6x the cap). std Mutex: the
+    // critical sections are arithmetic only, never held across `.await`.
+    inflight_storage: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for UsageCache {
@@ -42,6 +49,35 @@ impl UsageCache {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
+            inflight_storage: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Adds `delta` to `db`'s in-flight storage reservation and returns the
+    /// new shared total (all concurrently-streaming uploads).
+    pub fn add_storage_inflight(&self, db: &str, delta: u64) -> u64 {
+        let mut map = self
+            .inflight_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let total = map.entry(db.to_string()).or_insert(0);
+        *total += delta;
+        *total
+    }
+
+    /// Releases `delta` of `db`'s in-flight reservation (upload committed or
+    /// aborted). Committed bytes become visible to the next check through the
+    /// post-upload cache refresh.
+    pub fn sub_storage_inflight(&self, db: &str, delta: u64) {
+        let mut map = self
+            .inflight_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(total) = map.get_mut(db) {
+            *total = total.saturating_sub(delta);
+            if *total == 0 {
+                map.remove(db);
+            }
         }
     }
 

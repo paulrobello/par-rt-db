@@ -262,7 +262,12 @@ pub(crate) async fn enroll(
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     ApiJson(body): ApiJson<EnrollRequest>,
 ) -> Result<Json<EnrollResponse>, RtDbError> {
-    let ip_key = crate::http_api::client_ip_key(&headers, addr.ip(), state.config.trusted_proxy);
+    let ip_key = crate::http_api::client_ip_key(
+        &headers,
+        addr.ip(),
+        state.config.trusted_proxy,
+        &state.config.trusted_proxy_cidrs,
+    );
     let limit = state.config.limits.anonymous_per_ip_rpm;
     if limit > 0 {
         match state
