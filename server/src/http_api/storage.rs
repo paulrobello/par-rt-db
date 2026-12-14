@@ -154,16 +154,18 @@ pub(crate) async fn upload_handler(
         state.limits.quotas.sub_storage_inflight(&db, final_running);
     }
     let result = result?;
-    // ENH-011: best-effort post-upload refresh of the storage cache so the next
-    // check sees fresh bytes. Fire-and-forget — mirrors the committer refresh
-    // spawn; a failure here just leaves the entry stale (TTL-bounded self-heal).
+    // ENH-011: post-upload refresh of the storage cache so the next check
+    // sees fresh bytes. RT-005: awaited, not fire-and-forget — a serialized
+    // upload sequence shares the baseline through this refresh (the shared
+    // in-flight counter above only covers true concurrency), and without it
+    // a baseline lag let an upload stream admit up to N x cap back-to-back.
+    // One indexed size query per upload; a failure just leaves the entry
+    // stale (TTL-bounded self-heal).
     {
         let quotas = state.limits.quotas.clone();
         let pool = state.pool.clone();
         let db = db.clone();
-        tokio::spawn(async move {
-            let _ = quotas.refresh(&pool, &db).await;
-        });
+        let _ = quotas.refresh(&pool, &db).await;
     }
     state.runtime.metrics.record_upload();
     Ok(Json(UploadResponse {
