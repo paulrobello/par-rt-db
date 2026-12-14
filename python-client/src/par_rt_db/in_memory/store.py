@@ -1320,7 +1320,14 @@ def _coerce_index_value(table_def: TableDef, field_name: str, value: Any) -> Any
     elif pg == _BOOLEAN:
         ok = isinstance(value, bool)
     elif pg == _INT64:
-        ok = is_int64_string(value)
+        # RT-002: an integral JSON number is accepted alongside the canonical
+        # decimal string (mirrors the server's ``eq_bind_for``). Python ints
+        # are arbitrary precision, so a JSON integer arrives exact.
+        ok = (
+            is_int64_string(value)
+            or (isinstance(value, int) and not isinstance(value, bool))
+            or (isinstance(value, float) and value.is_integer())
+        )
     else:
         ok = True
     if not ok:

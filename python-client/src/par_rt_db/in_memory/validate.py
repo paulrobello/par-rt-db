@@ -184,20 +184,33 @@ def _validate_jsonb_comparison_value(field: str, ty: Any, value: Any) -> None:
     (non-indexed) field's type — a port of server
     ``query/filter.rs::validate_jsonb_comparison_value``. The ``Optional``
     wrapper is unwrapped first; ``string``/``id``/``bytes`` require a JSON
-    string, ``number``/``int64`` a JSON number (the jsonb-path asymmetry:
-    decimal strings are rejected here while the indexed path requires them),
-    ``boolean`` a JSON bool; every other field type accepts any non-null
-    scalar. Without this, ``gt{field:"note", value:5}`` on a String field
-    would compile to a per-row cast that errors on the first non-numeric
-    stored value."""
+    string, ``number`` a JSON number, ``int64`` a parseable decimal string or
+    integral number on both paths since RT-002 closed the old jsonb-path
+    asymmetry (the server binds exact ``::int8``/i64 — the old ``::float8``
+    cast rounded past 2^53), ``boolean`` a JSON bool; every other field type
+    accepts any non-null scalar. Without this, ``gt{field:"note", value:5}``
+    on a String field would compile to a per-row cast that errors on the
+    first non-numeric stored value."""
     inner = ty
     if _field_type_tag(inner) == "optional":
         inner = ty.get("inner") if isinstance(ty, dict) else getattr(ty, "inner", None)
     tag = _field_type_tag(inner)
     if tag in ("string", "id", "bytes"):
         ok = isinstance(value, str)
-    elif tag in ("number", "int64"):
+    elif tag == "number":
         ok = isinstance(value, float | int) and not isinstance(value, bool)
+    elif tag == "int64":
+        # RT-002: exact int64 — a parseable decimal string or an integral
+        # number, no f64 rounding, same kinds as the indexed path. A
+        # non-numeric string or fractional number stays rejected (the server
+        # rejects them at bind time).
+        from .store import is_int64_string
+
+        ok = (
+            is_int64_string(value)
+            or (isinstance(value, int) and not isinstance(value, bool))
+            or (isinstance(value, float) and value.is_integer())
+        )
     elif tag == "boolean":
         ok = isinstance(value, bool)
     else:
@@ -302,16 +315,28 @@ def _compare_leaf(
     doc_val = doc.get(field)
     if doc_val is None:
         return False
-    if isinstance(filter_value, str) and _is_int64_field(fields.get(field)):
-        # The server binds a string filter value on an int64 field as a typed
-        # ``bigint`` against the typed column (indexed fields) and rejects it
-        # on the jsonb path — so any legal comparison is numeric. Parse both
+    if _is_int64_field(fields.get(field)) and (
+        isinstance(filter_value, str)
+        or (isinstance(filter_value, int) and not isinstance(filter_value, bool))
+        or (isinstance(filter_value, float) and filter_value.is_integer())
+    ):
+        # RT-002: the server binds int64 filter comparisons (decimal string
+        # OR integral number) as exact ``int8``/i64 on both paths. Parse both
         # sides exactly as i64 (i64::MAX is not float-exact); an unparseable
         # value never matches.
-        lhs = _parse_i64_exact(doc_val) if isinstance(doc_val, str) else None
+        if isinstance(doc_val, str):
+            lhs = _parse_i64_exact(doc_val)
+        elif isinstance(doc_val, bool):
+            lhs = None
+        elif isinstance(doc_val, int):
+            lhs = doc_val
+        elif isinstance(doc_val, float) and doc_val.is_integer():
+            lhs = int(doc_val)
+        else:
+            lhs = None
         if lhs is None:
             return False
-        rhs = _parse_i64_exact(filter_value)
+        rhs = _parse_i64_exact(filter_value) if isinstance(filter_value, str) else int(filter_value)
         return False if rhs is None else _compare_values(op, lhs, rhs)
     if isinstance(filter_value, str):
         return _compare_values(op, _doc_to_text(doc_val), filter_value)

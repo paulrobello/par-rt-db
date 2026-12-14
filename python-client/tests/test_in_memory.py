@@ -990,24 +990,27 @@ def test_filter_rejects_wrong_kind_inside_in() -> None:
     assert ei.value.code is ErrorCode.BAD_REQUEST
 
 
-def test_filter_int64_kind_asymmetry_between_indexed_and_jsonb_paths() -> None:
+def test_filter_int64_kinds_consistent_across_indexed_and_jsonb_paths() -> None:
+    # RT-002 closed the kind asymmetry: both paths take the exact decimal
+    # string or an integral number and compare as exact i64.
     c = _kind_client()
-    # Indexed int64: the decimal-STRING wire form is required and compares
-    # numerically (ENH-027) — gt("9") keeps big="15".
     docs = _run_filter(c, {"op": "gt", "field": "big", "value": "9"})
     assert [d["big"] for d in docs] == ["15"]
-    # A JSON number on the indexed int64 path is rejected (eq_bind_for binds
-    # bigint from a string).
-    with pytest.raises(RtDbError) as ei:
-        _run_filter(c, {"op": "gt", "field": "big", "value": 9})
-    assert ei.value.code is ErrorCode.BAD_REQUEST
-    # Non-indexed int64 (jsonb path): the asymmetry — a decimal STRING is
-    # rejected, a JSON NUMBER is the accepted form (compares as float8).
-    with pytest.raises(RtDbError) as ei:
-        _run_filter(c, {"op": "gt", "field": "opt_big", "value": "9"})
-    assert ei.value.code is ErrorCode.BAD_REQUEST
+    docs = _run_filter(c, {"op": "gt", "field": "big", "value": 9})
+    assert [d["big"] for d in docs] == ["15"]
+    docs = _run_filter(c, {"op": "gt", "field": "opt_big", "value": "3"})
+    assert [d["opt_big"] for d in docs] == ["9"]
     docs = _run_filter(c, {"op": "gt", "field": "opt_big", "value": 5})
     assert [d["opt_big"] for d in docs] == ["9"]
+    # A non-numeric string and a fractional number stay rejected on both
+    # paths (the server rejects them at bind time).
+    for fld in ("big", "opt_big"):
+        with pytest.raises(RtDbError) as ei:
+            _run_filter(c, {"op": "gt", "field": fld, "value": "abc"})
+        assert ei.value.code is ErrorCode.BAD_REQUEST
+        with pytest.raises(RtDbError) as ei:
+            _run_filter(c, {"op": "gt", "field": fld, "value": 1.5})
+        assert ei.value.code is ErrorCode.BAD_REQUEST
 
 
 def test_filter_kind_correct_values_still_match() -> None:

@@ -47,7 +47,7 @@ from .store import (
     _require_index,
     _to_float,
 )
-from .validate import _eval_filter_expr, _validate_filter
+from .validate import _eval_filter_expr, _field_type_tag, _validate_filter
 
 if TYPE_CHECKING:
     from .store import _InMemoryStoreCore as _Core
@@ -703,7 +703,28 @@ def _validate_cursor_values(
     for (kind, fld), value in zip(sort_cols, cursor_values, strict=True):
         if kind == "index":
             if fld is not None and value is not None:
-                _coerce_index_value(table_def, fld, value)
+                # Cursor components stay in the server's minted (stored) wire
+                # form: an int64 field's cursor value is a decimal STRING —
+                # the server's cursor decode rejects JSON numbers there even
+                # though its eq/filter paths now accept them (RT-002 loosened
+                # eq, not cursors).
+                field_ty = table_def.fields.get(fld)
+                inner = field_ty
+                if inner is not None and _field_type_tag(inner) == "optional":
+                    inner = (
+                        inner.get("inner")
+                        if isinstance(inner, dict)
+                        else getattr(inner, "inner", None)
+                    )
+                from .store import is_int64_string
+
+                if inner is not None and _field_type_tag(inner) == "int64":
+                    if not is_int64_string(value):
+                        raise RtDbError(
+                            ErrorCode.BAD_REQUEST, "cursor value must be an int64 string"
+                        )
+                else:
+                    _coerce_index_value(table_def, fld, value)
         elif kind == "createdAt" and not _is_number(value):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
