@@ -83,3 +83,4 @@ bench/results/
 # topology is not repo config. Also protects the file from `make deploy`'s
 # rsync --delete, which honors gitignore rules.
 docker-compose.override.yml
+.adversarial-rounds/
