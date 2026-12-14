@@ -8,6 +8,7 @@
 //! 019fa9d44c867040a0a76e1c4a928343 (WebSocket permessage-deflate compression).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -17,7 +18,7 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, interval};
 
 use crate::AppState;
@@ -39,17 +40,109 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const RATE_LIMIT_MAX: u32 = 200;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
-/// Outbound-queue high-water mark: once a connection's `out_rx` backlog of
-/// unsent `ServerMessage`s (subscription pushes, etc.) exceeds this many, the
+/// Outbound-queue high-water mark (frames): once a connection's unsent
+/// `ServerMessage` backlog (subscription pushes, etc.) exceeds this many, the
 /// reader on the other end is hopelessly behind and the connection is
 /// dropped rather than letting the backlog grow without bound.
 const MAX_OUT_QUEUE: usize = 1024;
-/// Timeout for writing one outbound frame to the socket. Pairs with
-/// `MAX_OUT_QUEUE` above: the backlog check only runs after `socket.send`
-/// returns, so a client that stalls TCP entirely (not just a slow reader)
-/// blocks inside `send` while the channel keeps growing unchecked. On
-/// timeout the connection is dropped, same as any other send failure.
+/// Outbound-queue high-water mark (bytes): the frame cap alone does not
+/// bound memory — 1024 unsent multi-megabyte query snapshots are still
+/// gigabytes. `Outbound::send` enforces both caps at enqueue time, before
+/// anything is buffered, and a connection that trips either one is dropped.
+const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
+/// Timeout for writing one outbound frame to the socket. On timeout the
+/// connection is dropped, same as any other send failure. (The enqueue-time
+/// caps above bound the backlog; this bounds a single stalled write.)
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One queued outbound frame: the typed message plus its serialized size,
+/// which the byte ceiling accounts for at enqueue time. The writer loop
+/// serializes when it sends (once — the enqueue pass is for accounting).
+#[derive(Debug)]
+pub struct OutboundFrame {
+    pub msg: ServerMessage,
+    pub size: usize,
+}
+
+/// Per-connection outbound queue handle. Shared clones live in the
+/// subscription/presence/feed registries, so `send` runs on tasks that
+/// outlive any single frame; the frame-count cap (`MAX_OUT_QUEUE`, the
+/// channel capacity) and the byte ceiling (`MAX_OUT_BYTES`) are both
+/// enforced here at enqueue time — a connection that trips either is marked
+/// for teardown (the writer loop breaks promptly, `remove_conn` runs) instead
+/// of buffering without bound.
+pub struct Outbound {
+    tx: mpsc::Sender<OutboundFrame>,
+    close: Arc<AtomicBool>,
+    queued_bytes: Arc<AtomicU64>,
+}
+
+impl Outbound {
+    /// Enqueue one outbound frame. Returns false when the connection must be
+    /// torn down: the receiver is gone, the frame-count cap or the byte
+    /// ceiling is exceeded (slow/hopelessly-behind reader).
+    pub fn send(&self, msg: ServerMessage) -> bool {
+        let size = match serde_json::to_vec(&msg) {
+            Ok(bytes) => bytes.len(),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to serialize server message; skipping send");
+                return true;
+            }
+        };
+        if self.queued_bytes.load(Ordering::Relaxed) as usize + size > MAX_OUT_BYTES {
+            tracing::warn!("outbound byte ceiling exceeded; dropping slow connection");
+            self.close.store(true, Ordering::Relaxed);
+            return false;
+        }
+        match self.tx.try_send(OutboundFrame { msg, size }) {
+            Ok(()) => {
+                self.queued_bytes.fetch_add(size as u64, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!("outbound frame cap exceeded; dropping slow connection");
+                self.close.store(true, Ordering::Relaxed);
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Test aid (unit and integration tests): bounded at a small capacity
+    /// with the receiver held open by a task that drains and discards, so
+    /// registry tests get a handle whose sends succeed until the caps.
+    pub fn for_test() -> Arc<Self> {
+        let (this, rx) = Self::channel(64);
+        drop(rx);
+        this
+    }
+
+    /// Test aid: a real bounded pair the test holds the receiver of.
+    pub fn channel(cap: usize) -> (Arc<Self>, mpsc::Receiver<OutboundFrame>) {
+        let (tx, rx) = mpsc::channel::<OutboundFrame>(cap);
+        (
+            Arc::new(Self {
+                tx,
+                close: Arc::new(AtomicBool::new(false)),
+                queued_bytes: Arc::new(AtomicU64::new(0)),
+            }),
+            rx,
+        )
+    }
+}
+
+/// Test-side convenience over `Receiver<OutboundFrame>`: reads the typed
+/// message the way the old unbounded-channel tests did. Production code has
+/// no receiver access — only the connection loop owns it.
+pub trait FrameRecvExt {
+    fn try_recv_msg(&mut self) -> Result<ServerMessage, mpsc::error::TryRecvError>;
+}
+
+impl FrameRecvExt for mpsc::Receiver<OutboundFrame> {
+    fn try_recv_msg(&mut self) -> Result<ServerMessage, mpsc::error::TryRecvError> {
+        self.try_recv().map(|frame| frame.msg)
+    }
+}
 /// WS close code for an auth failure (bad/missing token, forbidden for this
 /// database): distinct from `CLOSE_PROTOCOL_VIOLATION` so clients know not
 /// to blind-retry with the same credentials. Both are in the 4000-4999
@@ -129,7 +222,12 @@ impl ConnRateLimiter {
 /// been registered yet).
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: HeaderMap) {
     let conn_id = next_conn_id();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(MAX_OUT_QUEUE);
+    let outbound = Arc::new(Outbound {
+        tx: out_tx,
+        close: Arc::new(AtomicBool::new(false)),
+        queued_bytes: Arc::new(AtomicU64::new(0)),
+    });
 
     let Some((principal, db, protocol_version)) = authenticate(&mut socket, &state, &headers).await
     else {
@@ -167,7 +265,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                             db: &db,
                             conn_id,
                             protocol_version,
-                            out_tx: &out_tx,
+                            out_tx: &outbound,
                             feeds: &feeds,
                         };
                         let should_close =
@@ -178,14 +276,16 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                     }
                 }
             }
-            Some(out_msg) = out_rx.recv() => {
-                let sent = tokio::time::timeout(SEND_TIMEOUT, send_message(&mut socket, &out_msg)).await;
-                if !matches!(sent, Ok(Ok(()))) {
+            Some(frame) = out_rx.recv() => {
+                // Enqueue-time caps tripped while this frame sat queued (or a
+                // direct enqueue failed): tear down without sending more.
+                if outbound.close.load(Ordering::Relaxed) {
                     break;
                 }
-                // A hopelessly-behind reader: drop it rather than let its
-                // backlog grow without bound. `remove_conn` below still runs.
-                if out_rx.len() > MAX_OUT_QUEUE {
+                let sent =
+                    tokio::time::timeout(SEND_TIMEOUT, send_message(&mut socket, &frame.msg)).await;
+                outbound.queued_bytes.fetch_sub(frame.size as u64, Ordering::Relaxed);
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -358,7 +458,7 @@ struct FrameCtx<'a> {
     /// negotiated at least `PRESENCE_DELTA_MIN_VERSION` and full snapshots
     /// to everything else (ARC-013 gate, protocol.rs).
     protocol_version: Option<u32>,
-    out_tx: &'a UnboundedSender<ServerMessage>,
+    out_tx: &'a Arc<Outbound>,
     feeds: &'a Feeds,
 }
 

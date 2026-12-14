@@ -4,13 +4,15 @@
 
 use crate::committer::*;
 use crate::schema::SchemaDefExt;
+use crate::ws::Outbound;
+use std::sync::Arc;
 
 pub(in crate::committer) async fn handle_subscribe(
     ctx: &CommitterCtx,
     conn: ConnId,
     query_id: String,
     query: Query,
-    tx: UnboundedSender<ServerMessage>,
+    tx: Arc<Outbound>,
     principal_ctx: PrincipalCtx,
 ) -> Result<(), RtDbError> {
     let schema = ctx.schemas.get(&ctx.pool, &ctx.db).await?;
@@ -29,13 +31,10 @@ pub(in crate::committer) async fn handle_subscribe(
     ctx.subs
         .authorize_host_push(&ctx.pool, &ctx.db, conn, &principal_ctx)
         .await?;
-    if tx
-        .send(ServerMessage::QueryUpdate {
-            query_id: query_id.clone(),
-            result: value,
-        })
-        .is_err()
-    {
+    if !tx.send(ServerMessage::QueryUpdate {
+        query_id: query_id.clone(),
+        result: value,
+    }) {
         tracing::debug!(
             db = %ctx.db,
             query_id,

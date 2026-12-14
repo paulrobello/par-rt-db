@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -415,14 +414,14 @@ async fn non_owner_table_is_unaffected_by_owner() -> anyhow::Result<()> {
 
 /// Drains the initial `QueryUpdate` that `subscribe` always sends, asserting
 /// it is a `Docs` result (the empty-table initial state in this test).
-async fn drain_initial(rx: &mut UnboundedReceiver<ServerMessage>) {
-    let msg = timeout(Duration::from_secs(2), rx.recv())
+async fn drain_initial(rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>) {
+    let frame = timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("initial QueryUpdate should arrive")
         .expect("channel not closed");
     assert!(
-        matches!(msg, ServerMessage::QueryUpdate { .. }),
-        "expected initial QueryUpdate, got {msg:?}"
+        matches!(frame.msg, ServerMessage::QueryUpdate { .. }),
+        "expected initial QueryUpdate, got {frame:?}"
     );
 }
 
@@ -440,8 +439,8 @@ async fn fan_out_does_not_push_cross_user_rows() -> anyhow::Result<()> {
 
     // Alice and Bob each open a `notes` subscription carrying their own owner.
     // `next_conn_id` mints a process-unique ConnId the same way ws.rs does.
-    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let (bob_tx, mut bob_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (alice_tx, mut alice_rx) = rtdb_server::ws::Outbound::channel(64);
+    let (bob_tx, mut bob_rx) = rtdb_server::ws::Outbound::channel(64);
     let q = notes_query();
     state
         .realtime
@@ -515,7 +514,8 @@ async fn fan_out_does_not_push_cross_user_rows() -> anyhow::Result<()> {
     let bob_msg = timeout(Duration::from_secs(2), bob_rx.recv())
         .await
         .expect("bob should receive his new row")
-        .expect("bob channel closed");
+        .expect("bob channel closed")
+        .msg;
     let bob_titles: Vec<String> = match bob_msg {
         // `QueryResult::Docs` is `#[serde(untagged)]` and serializes to a bare
         // JSON array of docs — parse it as such (QueryResult is serialize-only).
@@ -1383,7 +1383,7 @@ async fn patch_owner_change_does_not_inject_into_other_users_feed() -> anyhow::R
     push_schema(&pool, &db, schema.clone()).await?;
 
     // Bob subscribes on `notes` carrying his owner identity.
-    let (bob_tx, mut bob_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (bob_tx, mut bob_rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -2257,9 +2257,9 @@ async fn collab_fan_out_reaches_owner_and_collaborator() -> anyhow::Result<()> {
 
     // Alice (the future owner), bob (the future collaborator), and carol
     // (neither) each subscribe with their own owner identity.
-    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let (bob_tx, mut bob_rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let (carol_tx, mut carol_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (alice_tx, mut alice_rx) = rtdb_server::ws::Outbound::channel(64);
+    let (bob_tx, mut bob_rx) = rtdb_server::ws::Outbound::channel(64);
+    let (carol_tx, mut carol_rx) = rtdb_server::ws::Outbound::channel(64);
     let q = notes_query();
     state
         .realtime
@@ -2346,11 +2346,13 @@ async fn collab_fan_out_reaches_owner_and_collaborator() -> anyhow::Result<()> {
     let alice_msg = timeout(Duration::from_secs(2), alice_rx.recv())
         .await
         .expect("alice (owner) should receive the shared row")
-        .expect("alice channel closed");
+        .expect("alice channel closed")
+        .msg;
     let bob_msg = timeout(Duration::from_secs(2), bob_rx.recv())
         .await
         .expect("bob (collaborator) should receive the shared row")
-        .expect("bob channel closed");
+        .expect("bob channel closed")
+        .msg;
     for (who, msg) in [("alice", alice_msg), ("bob", bob_msg)] {
         let titles: Vec<String> = match msg {
             ServerMessage::QueryUpdate { result, .. } => {

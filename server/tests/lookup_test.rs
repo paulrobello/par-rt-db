@@ -17,8 +17,8 @@ use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::next_conn_id;
 use rtdb_server::txn::test_support::execute_txn;
 use rtdb_server::txn::{Step, Transaction};
+use rtdb_server::ws::{FrameRecvExt, OutboundFrame};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::common::{test_state, wrap_test_db};
 
@@ -642,26 +642,29 @@ async fn composes_with_paginate_and_search() {
 // canonical diff pushes only on visible change
 // =====================================================================
 
-fn drain_initial(rx: &mut UnboundedReceiver<ServerMessage>) {
-    match rx.try_recv() {
+fn drain_initial(rx: &mut tokio::sync::mpsc::Receiver<OutboundFrame>) {
+    match rx.try_recv_msg() {
         Ok(ServerMessage::QueryUpdate { .. }) => {}
         other => panic!("expected initial QueryUpdate, got {other:?}"),
     }
 }
 
-async fn expect_update(rx: &mut UnboundedReceiver<ServerMessage>, label: &str) {
+async fn expect_update(rx: &mut tokio::sync::mpsc::Receiver<OutboundFrame>, label: &str) {
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
-            Ok(Some(ServerMessage::QueryUpdate { .. })) => return,
-            Ok(Some(_)) => continue,
-            other => panic!("{label}: expected QueryUpdate, got {other:?}"),
+            Ok(Some(frame)) => match frame.msg {
+                ServerMessage::QueryUpdate { .. } => return,
+                _ => continue,
+            },
+            Ok(None) => panic!("{label}: expected QueryUpdate, channel closed"),
+            Err(_) => panic!("{label}: expected QueryUpdate, timed out"),
         }
     }
 }
 
-fn expect_no_update(rx: &mut UnboundedReceiver<ServerMessage>, label: &str) {
+fn expect_no_update(rx: &mut tokio::sync::mpsc::Receiver<OutboundFrame>, label: &str) {
     // `mutate().await` returns after fan_out completes, so nothing may follow.
-    if let Ok(msg) = rx.try_recv() {
+    if let Ok(msg) = rx.try_recv_msg() {
         panic!("{label}: expected no push, got {msg:?}");
     }
 }
@@ -697,7 +700,7 @@ async fn lookup_subscription_pushes_on_visible_child_change_only() {
     }))
     .expect("parse sub query");
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers

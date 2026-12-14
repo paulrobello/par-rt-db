@@ -448,7 +448,7 @@ async fn schema_cache_converges_after_a_missed_invalidation() -> anyhow::Result<
 async fn subscribe_peer_to_items(
     cluster: &Cluster,
     query_id: &str,
-) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<rtdb_server::protocol::ServerMessage>> {
+) -> anyhow::Result<tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>> {
     let b = cluster.replica(ReplicaId::B);
     assert!(
         rtdb_server::notify::wait_listener_ready(
@@ -459,7 +459,7 @@ async fn subscribe_peer_to_items(
         .await,
         "replica B's write-set listener did not come up"
     );
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let query: rtdb_server::query::Query = serde_json::from_value(json!({ "table": "items" }))?;
     b.state
         .realtime
@@ -507,7 +507,7 @@ async fn notify_write_set_channel(pool: &PgPool, payload: &str) -> anyhow::Resul
 }
 
 async fn assert_peer_converges(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rtdb_server::protocol::ServerMessage>,
+    rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>,
     query_id: &str,
 ) {
     let pushed = crate::multi_instance_stage4_test::await_query_update(rx, query_id, RECOVER_WAIT)

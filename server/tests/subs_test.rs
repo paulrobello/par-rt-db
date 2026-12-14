@@ -5,6 +5,7 @@ use rtdb_server::protocol::ServerMessage;
 use rtdb_server::query::Query;
 use rtdb_server::subs::next_conn_id;
 use rtdb_server::txn::{Step, Transaction};
+use rtdb_server::ws::FrameRecvExt;
 use tokio::sync::mpsc::error::TryRecvError;
 
 fn work_item_doc(status: &str, order: f64) -> serde_json::Map<String, serde_json::Value> {
@@ -91,7 +92,7 @@ async fn subscribe_sends_initial_query_update_with_seeded_rows() -> anyhow::Resu
         )
         .await?;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -106,7 +107,7 @@ async fn subscribe_sends_initial_query_update_with_seeded_rows() -> anyhow::Resu
         )
         .await?;
 
-    let msg = rx.try_recv().expect("initial query update");
+    let msg = rx.try_recv_msg().expect("initial query update");
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
             assert_eq!(query_id, "q1");
@@ -145,7 +146,7 @@ async fn mutate_pushes_update_to_matching_subscription() -> anyhow::Result<()> {
         )
         .await?;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -159,7 +160,7 @@ async fn mutate_pushes_update_to_matching_subscription() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state
         .realtime
@@ -172,7 +173,7 @@ async fn mutate_pushes_update_to_matching_subscription() -> anyhow::Result<()> {
         )
         .await?;
 
-    let msg = rx.try_recv().expect("update after mutate");
+    let msg = rx.try_recv_msg().expect("update after mutate");
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
             assert_eq!(query_id, "q1");
@@ -191,7 +192,7 @@ async fn mutate_on_unrelated_table_sends_no_update() -> anyhow::Result<()> {
     let state = test_state().await;
     let db = fresh_db(&state).await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -205,7 +206,7 @@ async fn mutate_on_unrelated_table_sends_no_update() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state
         .realtime
@@ -224,7 +225,7 @@ async fn mutate_with_same_idempotency_key_sends_no_second_update() -> anyhow::Re
     let state = test_state().await;
     let db = fresh_db(&state).await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -238,7 +239,7 @@ async fn mutate_with_same_idempotency_key_sends_no_second_update() -> anyhow::Re
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     let first = state
         .realtime
@@ -250,7 +251,7 @@ async fn mutate_with_same_idempotency_key_sends_no_second_update() -> anyhow::Re
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("update after first mutate");
+    rx.try_recv_msg().expect("update after first mutate");
 
     let second = state
         .realtime
@@ -285,7 +286,7 @@ async fn mutate_not_matching_eq_filter_sends_no_update() -> anyhow::Result<()> {
         )
         .await?;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -299,7 +300,7 @@ async fn mutate_not_matching_eq_filter_sends_no_update() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state
         .realtime
@@ -323,7 +324,7 @@ async fn two_subscriptions_both_receive_updates_from_one_mutate() -> anyhow::Res
     let state = test_state().await;
     let db = fresh_db(&state).await;
 
-    let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+    let (tx1, mut rx1) = rtdb_server::ws::Outbound::channel(64);
     let conn1 = next_conn_id();
     state
         .realtime
@@ -337,9 +338,9 @@ async fn two_subscriptions_both_receive_updates_from_one_mutate() -> anyhow::Res
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx1.try_recv().expect("initial q1");
+    rx1.try_recv_msg().expect("initial q1");
 
-    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (tx2, mut rx2) = rtdb_server::ws::Outbound::channel(64);
     let conn2 = next_conn_id();
     state
         .realtime
@@ -353,7 +354,7 @@ async fn two_subscriptions_both_receive_updates_from_one_mutate() -> anyhow::Res
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx2.try_recv().expect("initial q2");
+    rx2.try_recv_msg().expect("initial q2");
 
     state
         .realtime
@@ -366,8 +367,8 @@ async fn two_subscriptions_both_receive_updates_from_one_mutate() -> anyhow::Res
         )
         .await?;
 
-    let msg1 = rx1.try_recv().expect("q1 update");
-    let msg2 = rx2.try_recv().expect("q2 update");
+    let msg1 = rx1.try_recv_msg().expect("q1 update");
+    let msg2 = rx2.try_recv_msg().expect("q2 update");
     assert!(matches!(msg1, ServerMessage::QueryUpdate { ref query_id, .. } if query_id == "q1"));
     assert!(matches!(msg2, ServerMessage::QueryUpdate { ref query_id, .. } if query_id == "q2"));
 
@@ -385,7 +386,7 @@ async fn many_subscriptions_all_receive_updates_from_one_mutate() -> anyhow::Res
     const SUB_COUNT: usize = 40;
     let mut receivers = Vec::with_capacity(SUB_COUNT);
     for i in 0..SUB_COUNT {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
         let conn = next_conn_id();
         state
             .realtime
@@ -399,7 +400,7 @@ async fn many_subscriptions_all_receive_updates_from_one_mutate() -> anyhow::Res
                 PrincipalCtx::bypass(),
             )
             .await?;
-        rx.try_recv().expect("initial query update");
+        rx.try_recv_msg().expect("initial query update");
         receivers.push((format!("q{i}"), rx));
     }
 
@@ -416,7 +417,7 @@ async fn many_subscriptions_all_receive_updates_from_one_mutate() -> anyhow::Res
 
     for (query_id, mut rx) in receivers {
         let msg = rx
-            .try_recv()
+            .try_recv_msg()
             .unwrap_or_else(|_| panic!("update for {query_id}"));
         match msg {
             ServerMessage::QueryUpdate {
@@ -439,7 +440,7 @@ async fn remove_conn_stops_further_updates() -> anyhow::Result<()> {
     let state = test_state().await;
     let db = fresh_db(&state).await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -453,7 +454,7 @@ async fn remove_conn_stops_further_updates() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state.realtime.subs.remove_conn(&db, conn).await;
 
@@ -472,7 +473,7 @@ async fn remove_conn_stops_further_updates() -> anyhow::Result<()> {
     // since this test keeps no other clone of `tx` alive) removing the sole
     // subscription drops the last sender and the channel disconnects. Either
     // way, no message reaches the connection.
-    assert!(rx.try_recv().is_err());
+    assert!(rx.try_recv_msg().is_err());
 
     Ok(())
 }
@@ -585,7 +586,7 @@ async fn get_subscription_updates_when_its_doc_is_written() -> anyhow::Result<()
     }))
     .expect("parse get query");
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -599,7 +600,7 @@ async fn get_subscription_updates_when_its_doc_is_written() -> anyhow::Result<()
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state
         .realtime
@@ -622,7 +623,7 @@ async fn get_subscription_updates_when_its_doc_is_written() -> anyhow::Result<()
         .await?;
 
     let msg = rx
-        .try_recv()
+        .try_recv_msg()
         .expect("update after patching the subscribed doc");
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
@@ -664,7 +665,7 @@ async fn get_subscription_skips_update_for_unrelated_doc() -> anyhow::Result<()>
     }))
     .expect("parse get query");
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -678,7 +679,7 @@ async fn get_subscription_skips_update_for_unrelated_doc() -> anyhow::Result<()>
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     // Write a different document on the same table.
     state
@@ -703,7 +704,7 @@ async fn collect_subscription_still_reruns_on_table_write() -> anyhow::Result<()
     let state = test_state().await;
     let db = fresh_db(&state).await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -717,7 +718,7 @@ async fn collect_subscription_still_reruns_on_table_write() -> anyhow::Result<()
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state
         .realtime
@@ -730,7 +731,9 @@ async fn collect_subscription_still_reruns_on_table_write() -> anyhow::Result<()
         )
         .await?;
 
-    let msg = rx.try_recv().expect("collect sub re-ran on table write");
+    let msg = rx
+        .try_recv_msg()
+        .expect("collect sub re-ran on table write");
     match msg {
         ServerMessage::QueryUpdate { result, .. } => {
             assert_eq!(docs_len(&result), 1);
@@ -769,7 +772,7 @@ async fn get_subscription_updates_when_its_doc_is_deleted() -> anyhow::Result<()
     }))
     .expect("parse get query");
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     state
         .realtime
@@ -783,7 +786,7 @@ async fn get_subscription_updates_when_its_doc_is_deleted() -> anyhow::Result<()
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     state
         .realtime
@@ -802,7 +805,7 @@ async fn get_subscription_updates_when_its_doc_is_deleted() -> anyhow::Result<()
         .await?;
 
     let msg = rx
-        .try_recv()
+        .try_recv_msg()
         .expect("update after deleting the subscribed doc");
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
@@ -832,7 +835,7 @@ async fn inspector_snapshots_subscriptions_and_per_db_counters() -> anyhow::Resu
 
     // db_a: a plain collect (Table read-set, bypass principal) and an indexed
     // by_status read (Indexed read-set, an interactive-user principal).
-    let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+    let (tx1, _rx_hold1) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -845,7 +848,7 @@ async fn inspector_snapshots_subscriptions_and_per_db_counters() -> anyhow::Resu
             PrincipalCtx::bypass(),
         )
         .await?;
-    let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (tx2, _rx_hold2) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -867,7 +870,7 @@ async fn inspector_snapshots_subscriptions_and_per_db_counters() -> anyhow::Resu
         )
         .await?;
     // db_b: one plain collect (Table read-set, bypass principal).
-    let (tx3, _rx3) = tokio::sync::mpsc::unbounded_channel();
+    let (tx3, _rx_hold3) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -986,7 +989,7 @@ async fn per_db_rows_expose_skips_total_and_rerun_ratio_on_admin_stats() -> anyh
 
     // Table-level (aggregate) subscription — a plain collect has a Table read
     // set, so every write to workItems re-runs it.
-    let (tx_agg, _rx_agg) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_agg, _rx_hold4) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1003,7 +1006,7 @@ async fn per_db_rows_expose_skips_total_and_rerun_ratio_on_admin_stats() -> anyh
     let point_query: Query =
         serde_json::from_value(serde_json::json!({ "table": "workItems", "get": id }))
             .expect("parse get query");
-    let (tx_point, _rx_point) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_point, _rx_hold5) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1105,7 +1108,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1118,7 +1121,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
             ctx,
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     // Control: while the session is alive, a matching write pushes.
     state
@@ -1131,7 +1134,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("push while session is alive");
+    rx.try_recv_msg().expect("push while session is alive");
 
     // Path 1 — logout (plain session: hard delete). No push after.
     rtdb_server::auth::session::delete_session(&state.pool, &token).await?;
@@ -1168,7 +1171,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
         session_hash: Some(hash_b.clone()),
         ..Default::default()
     };
-    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_b, mut rx_b) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1181,7 +1184,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
             ctx_b,
         )
         .await?;
-    rx_b.try_recv().expect("initial update for session B");
+    rx_b.try_recv_msg().expect("initial update for session B");
     sqlx::query("UPDATE rtdb_auth.sessions SET revoked_at = $1 WHERE token_hash = $2")
         .bind(rtdb_server::db::now_ms())
         .bind(&hash_b)
@@ -1220,7 +1223,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
         session_hash: Some(hash_c.clone()),
         ..Default::default()
     };
-    let (tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_c, mut rx_c) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1233,7 +1236,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
             ctx_c,
         )
         .await?;
-    rx_c.try_recv().expect("initial update for session C");
+    rx_c.try_recv_msg().expect("initial update for session C");
     sqlx::query("UPDATE rtdb_auth.sessions SET expires_at = 1 WHERE token_hash = $1")
         .bind(&hash_c)
         .execute(&state.pool)

@@ -428,13 +428,14 @@ async fn forwarded_push_schema_reply_larger_than_notify_cap() -> anyhow::Result<
 
 /// Drain `rx` until a `QueryUpdate` for `query_id` arrives or `within` elapses.
 pub async fn await_query_update(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rtdb_server::protocol::ServerMessage>,
+    rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>,
     query_id: &str,
     within: std::time::Duration,
 ) -> Option<serde_json::Value> {
+    use rtdb_server::ws::FrameRecvExt;
     let deadline = std::time::Instant::now() + within;
     while std::time::Instant::now() < deadline {
-        match rx.try_recv() {
+        match rx.try_recv_msg() {
             Ok(rtdb_server::protocol::ServerMessage::QueryUpdate {
                 query_id: id,
                 result,
@@ -462,7 +463,7 @@ async fn owner_side_write_invalidates_peer_subscriptions() -> anyhow::Result<()>
     let db = cluster.db.as_str().to_string();
 
     // The subscription lives on B, which owns nothing.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let query: rtdb_server::query::Query =
         serde_json::from_value(serde_json::json!({ "table": "items" }))?;
     b.realtime
@@ -513,7 +514,7 @@ async fn oversized_write_set_invalidates_peer_subscriptions() -> anyhow::Result<
     let b = cluster.replica(ReplicaId::B).state.clone();
     let db = cluster.db.as_str().to_string();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let query: rtdb_server::query::Query =
         serde_json::from_value(serde_json::json!({ "table": "items" }))?;
     b.realtime

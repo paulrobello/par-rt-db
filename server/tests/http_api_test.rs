@@ -7,6 +7,7 @@ use rtdb_server::error::ErrorCode;
 use rtdb_server::protocol::ServerMessage;
 use rtdb_server::query::Query;
 use rtdb_server::subs::next_conn_id;
+use rtdb_server::ws::FrameRecvExt;
 use serde_json::json;
 
 async fn api_post(
@@ -343,7 +344,7 @@ async fn http_mutate_triggers_registered_subscription() -> anyhow::Result<()> {
     let name = fresh_db(&state).await;
     let (_, token) = mint_token(addr, &name).await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     let query: Query = serde_json::from_value(json!({"table": "workItems"})).expect("parse query");
     state
@@ -358,7 +359,7 @@ async fn http_mutate_triggers_registered_subscription() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    rx.try_recv().expect("initial query update");
+    rx.try_recv_msg().expect("initial query update");
 
     let resp = api_post(
         addr,
@@ -369,7 +370,7 @@ async fn http_mutate_triggers_registered_subscription() -> anyhow::Result<()> {
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-    let msg = rx.try_recv().expect("update after http mutate");
+    let msg = rx.try_recv_msg().expect("update after http mutate");
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
             assert_eq!(query_id, "q1");

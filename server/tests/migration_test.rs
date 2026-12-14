@@ -20,6 +20,7 @@ use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::next_conn_id;
 use rtdb_server::txn::test_support::execute_txn;
 use rtdb_server::txn::{OpKind, Step, Transaction};
+use rtdb_server::ws::FrameRecvExt;
 
 /// Owns the freshly-created db and the schema that was pushed to it. Each test
 /// builds one via `setup_db_with_schema` and drops it at the end.
@@ -1036,7 +1037,7 @@ async fn migrate_fires_subscription_fanout() {
 
     // Subscribe collecting all docs on table `u`. The initial push carries the
     // pre-migration doc (no `flag`).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let conn = next_conn_id();
     let query: Query =
         serde_json::from_value(serde_json::json!({"table":"u"})).expect("parse query");
@@ -1053,7 +1054,7 @@ async fn migrate_fires_subscription_fanout() {
         )
         .await
         .expect("subscribe");
-    let _initial = rx.try_recv().expect("initial query update");
+    let _initial = rx.try_recv_msg().expect("initial query update");
 
     // setDefault populates `flag` on rows lacking it; fan_out must re-run the
     // subscription, the result changes, and a push follows.
@@ -1064,7 +1065,7 @@ async fn migrate_fires_subscription_fanout() {
     .await;
     assert!(res.applied, "migrate committed");
 
-    let msg = rx.try_recv().expect("subscription push after migrate");
+    let msg = rx.try_recv_msg().expect("subscription push after migrate");
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
             assert_eq!(query_id, "q1");
@@ -1080,7 +1081,7 @@ async fn migrate_fires_subscription_fanout() {
         other => panic!("expected QueryUpdate, got {other:?}"),
     }
     assert!(
-        rx.try_recv().is_err(),
+        rx.try_recv_msg().is_err(),
         "no further pushes expected after the migrate fan-out"
     );
     drop_db(&db).await;

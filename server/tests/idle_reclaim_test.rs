@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use crate::common::{fresh_db, test_state_with_idle_reclaim};
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db::now_ms;
-use rtdb_server::protocol::ServerMessage;
 use rtdb_server::query::Query;
 use rtdb_server::scheduler;
 use rtdb_server::subs::next_conn_id;
@@ -136,7 +135,7 @@ async fn live_subscription_protects_db() -> anyhow::Result<()> {
         .await?;
     // Register a live subscription. The receiver is held for the test's scope so
     // the sub stays registered (count_for_db > 0).
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
+    let (tx, _rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers

@@ -949,8 +949,11 @@ connection crosses one of these:
 
 `4400` and `4401` are in the WebSocket private-use range. `4401` is kept
 distinct so a client knows not to blind-retry with the same credentials. A
-connection whose outbound backlog exceeds 1024 unsent frames, or that stalls a
-single send for 30 s, is also dropped.
+connection whose outbound backlog exceeds 1024 unsent frames or 16 MB of
+queued payload, or that stalls a single send for 30 s, is dropped. Both caps
+are enforced at enqueue time — subscription pushes, presence flushes, and
+replies all count — so a slow reader is disconnected before its backlog can
+consume unbounded server memory.
 
 `auth` and the HTTP API (`X-Rtdb-Protocol` request header, honored on both the
 per-db `/api/*` routes and the `/admin/*` control plane) both accept an

@@ -30,11 +30,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ws::Outbound;
 use futures::StreamExt;
 use serde::Serialize;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::Instrument;
 
 use crate::auth::{PrincipalCtx, authorize_table};
@@ -71,7 +71,7 @@ pub fn next_conn_id() -> ConnId {
 
 struct SubEntry {
     query: Query,
-    tx: UnboundedSender<ServerMessage>,
+    tx: Arc<Outbound>,
     last: String,
     read_set: ReadSet,
     /// The subscriber's per-row auth context, captured at subscribe time.
@@ -405,7 +405,7 @@ impl SubscriptionManager {
         conn: ConnId,
         query_id: String,
         query: Query,
-        tx: UnboundedSender<ServerMessage>,
+        tx: Arc<Outbound>,
         last: String,
         principal_ctx: PrincipalCtx,
         table_def: &TableDef,

@@ -538,6 +538,20 @@ handlers and WS arms to share; presence stays exempt); the
 per-connection WS frame cap (200 msgs/10s, closes the socket) is a separate
 coarse flood valve).
 
+**Outbound slow-client policy (`ws.rs`)**: every connection's outbound queue
+is a bounded channel shared by subscription fan-out, presence flushes, change
+feeds, and replies. `Outbound::send` enforces both caps **at enqueue time** —
+1024 frames (`MAX_OUT_QUEUE`, the channel capacity) and 16 MB of queued
+payload (`MAX_OUT_BYTES`, byte-accounted from the serialized size of each
+frame) — and marks a connection that trips either for teardown; the writer
+loop breaks on the flag before its next send, and the standard exit path
+(`remove_conn` for subs/presence, feed shutdown) runs. The enqueue-time
+placement is the point: a post-send backlog check can never fire while the
+fan-out keeps appending multi-MB snapshots behind a blocked writer, which is
+the unbounded-buffering OOM the round-1 adversarial campaign demonstrated
+(RT-001). A single send that stalls TCP for 30 s (`SEND_TIMEOUT`) drops the
+connection the same way.
+
 Capacity semantics worth knowing when sizing a bursty consumer: the window is
 a shared wall-clock minute, not a rolling one — `Retry-After` is the seconds
 left in that minute, and a burst is measured against the whole calendar

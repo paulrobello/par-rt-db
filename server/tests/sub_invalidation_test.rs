@@ -28,7 +28,7 @@ use rtdb_server::query::Query;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::next_conn_id;
 use rtdb_server::txn::{Step, Transaction, TxnOutcome};
-use tokio::sync::mpsc::UnboundedReceiver;
+use rtdb_server::ws::FrameRecvExt;
 use tokio::sync::mpsc::error::TryRecvError;
 
 // ---- doc + txn helpers (kanban workItems fixture) ----
@@ -157,17 +157,20 @@ fn sum_order_by_project_status(proj: &str, status: &str) -> Query {
 
 /// Drains the initial QueryUpdate sent right after `subscribe`. Panics if
 /// absent — the committer always sends exactly one before registering.
-fn drain_initial(rx: &mut UnboundedReceiver<ServerMessage>) {
-    match rx.try_recv() {
+fn drain_initial(rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>) {
+    match rx.try_recv_msg() {
         Ok(ServerMessage::QueryUpdate { .. }) => {}
         other => panic!("expected initial QueryUpdate, got {other:?}"),
     }
 }
 
 /// Asserts a QueryUpdate was pushed within a short timeout.
-async fn expect_update(rx: &mut UnboundedReceiver<ServerMessage>, label: &str) {
+async fn expect_update(
+    rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>,
+    label: &str,
+) {
     match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-        Ok(Some(ServerMessage::QueryUpdate { .. })) => {}
+        Ok(Some(frame)) if matches!(frame.msg, ServerMessage::QueryUpdate { .. }) => {}
         Ok(other) => panic!("{label}: expected QueryUpdate, got {other:?}"),
         Err(_) => panic!("{label}: timed out waiting for push"),
     }
@@ -177,8 +180,11 @@ async fn expect_update(rx: &mut UnboundedReceiver<ServerMessage>, label: &str) {
 /// `mutate().await?` returns only after the committer's fan_out has fully
 /// completed — the push (if any) is already buffered, or the skip already
 /// decided, by the time this runs.
-fn expect_no_update(rx: &mut UnboundedReceiver<ServerMessage>, label: &str) {
-    match rx.try_recv() {
+fn expect_no_update(
+    rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>,
+    label: &str,
+) {
+    match rx.try_recv_msg() {
         Err(TryRecvError::Empty) => {}
         Ok(other) => panic!("{label}: expected no update, got {other:?}"),
         Err(e) => panic!("{label}: channel error {e:?}"),
@@ -190,8 +196,8 @@ async fn sub(
     state: &std::sync::Arc<rtdb_server::AppState>,
     db: &str,
     query: Query,
-) -> UnboundedReceiver<ServerMessage> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+) -> tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame> {
+    let (tx, rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -803,7 +809,7 @@ async fn owner_filtered_collect_over_approximates_for_other_users_doc() -> anyho
 
     // Subscribe as userA: collect notes by_category="work". The subscription's
     // re-runs are filtered to userA's rows (owner=userA).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1760,7 +1766,7 @@ async fn projection_suppresses_non_projected_field_push() -> anyhow::Result<()> 
 
     // Sanity on the initial push: the projected doc shape (only system fields
     // + title + status).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -1774,7 +1780,7 @@ async fn projection_suppresses_non_projected_field_push() -> anyhow::Result<()> 
         )
         .await
         .expect("subscribe");
-    match rx.try_recv() {
+    match rx.try_recv_msg() {
         Ok(ServerMessage::QueryUpdate { result, .. }) => {
             // Docs serializes untagged: the result IS the array.
             let docs = result.as_array().expect("docs array");

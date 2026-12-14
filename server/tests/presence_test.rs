@@ -523,7 +523,7 @@ async fn presence_manager_is_wired_and_disabled_by_default() {
     let cfg = state.realtime.presence.config();
     assert!(!cfg.enabled, "test_config defaults presence off");
     // joining is rejected when disabled.
-    let (t, _r) = tokio::sync::mpsc::unbounded_channel();
+    let (t, _rx_hold1) = rtdb_server::ws::Outbound::channel(64);
     let err = state
         .realtime
         .presence

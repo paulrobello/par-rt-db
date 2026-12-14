@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, mpsc::UnboundedSender};
+use crate::ws::Outbound;
+use tokio::sync::Mutex;
 
 use crate::error::RtDbError;
 use crate::metrics::Metrics;
@@ -139,7 +140,7 @@ impl PresenceManager {
         room: &str,
         state: Option<serde_json::Value>,
         user: AuthedUser,
-        tx: UnboundedSender<ServerMessage>,
+        tx: Arc<Outbound>,
         protocol_version: Option<u32>,
     ) -> Result<(), RtDbError> {
         if !self.config.enabled {
@@ -856,7 +857,7 @@ impl PresenceManager {
             // or a pre-v3 connection) get the full snapshot instead — a
             // fresh join has nothing to diff against, and an older SDK must
             // never see a frame type it can't parse.
-            let recipients: Vec<(UnboundedSender<ServerMessage>, bool, Option<u32>)> = {
+            let recipients: Vec<(Arc<Outbound>, bool, Option<u32>)> = {
                 let mut p = shard.lock().await;
                 p.rooms
                     .get_mut(&room)

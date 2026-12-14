@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedSender;
+use crate::ws::Outbound;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -86,7 +86,7 @@ pub(crate) async fn subscribe(
     state: &Arc<AppState>,
     principal: &Principal,
     db: &str,
-    out_tx: &UnboundedSender<ServerMessage>,
+    out_tx: &Arc<Outbound>,
     req: Subscribe,
 ) {
     let Principal::Machine { .. } = principal else {
@@ -123,7 +123,7 @@ async fn run_feed(
     state: Arc<AppState>,
     principal: Principal,
     db: String,
-    out_tx: UnboundedSender<ServerMessage>,
+    out_tx: Arc<Outbound>,
     ack_rx: watch::Receiver<i64>,
     req: Subscribe,
 ) {
@@ -137,7 +137,7 @@ async fn stream(
     state: &Arc<AppState>,
     principal: &Principal,
     db: &str,
-    out_tx: &UnboundedSender<ServerMessage>,
+    out_tx: &Arc<Outbound>,
     mut ack_rx: watch::Receiver<i64>,
     req: Subscribe,
 ) -> Result<(), RtDbError> {
@@ -222,7 +222,7 @@ async fn stream(
             if let Some(op) = ops_last {
                 sent_through = op;
             }
-            if out_tx.send(frame).is_err() {
+            if !out_tx.send(frame) {
                 return Ok(());
             }
             confirmed = true;

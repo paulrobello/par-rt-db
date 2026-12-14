@@ -18,7 +18,7 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
             host: "testhost".into(),
         }),
     };
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx = crate::ws::Outbound::for_test();
     let entry = || SubEntry {
         query: schema.clone(),
         tx: tx.clone(),
@@ -68,7 +68,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
     let manager = SubscriptionManager::new();
     let schema = q(serde_json::json!({"table":"agents"}));
     let hash = "deadbeef".to_string();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx = crate::ws::Outbound::for_test();
     let entry = || SubEntry {
         query: schema.clone(),
         tx: tx.clone(),
@@ -110,7 +110,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
 fn session_may_push_bypass_unaffected() {
     let manager = SubscriptionManager::new();
     let schema = q(serde_json::json!({"table":"agents"}));
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx = crate::ws::Outbound::for_test();
     let entry = SubEntry {
         query: schema,
         tx,

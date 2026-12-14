@@ -86,7 +86,7 @@ async fn subscribe_over_cap_is_rejected() -> anyhow::Result<()> {
     let db = fresh_db(&state).await; // pushes the kanban fixture (workItems table)
 
     for qid in ["q1", "q2"] {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = rtdb_server::ws::Outbound::channel(64);
         state
             .realtime
             .committers
@@ -100,7 +100,7 @@ async fn subscribe_over_cap_is_rejected() -> anyhow::Result<()> {
             )
             .await?;
     }
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = rtdb_server::ws::Outbound::channel(64);
     let err = state
         .realtime
         .committers

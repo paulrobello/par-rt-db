@@ -20,8 +20,8 @@ use crate::common::cluster::{Cluster, ReplicaId, ReplicaOpts};
 use crate::common::{admin_get, wait_until};
 use rtdb_server::presence::{PresenceConfig, PresenceManager};
 use rtdb_server::protocol::{AuthedUser, PresenceMember, ServerMessage, UserKind};
+use rtdb_server::ws::FrameRecvExt;
 use serde_json::json;
-use tokio::sync::mpsc;
 
 /// Harness options for one presence-gossip replica: presence enabled with a
 /// non-zero broadcast interval so the flush task is spawned normally (matches
@@ -114,7 +114,7 @@ async fn cross_replica_presence_union_includes_namespaced_peer_member() -> anyho
             _ => None,
         }
     }
-    let (tx_b, rx_b) = mpsc::unbounded_channel::<ServerMessage>();
+    let (tx_b, rx_b) = rtdb_server::ws::Outbound::channel(64);
     let rx_b = std::cell::RefCell::new(rx_b);
     state_b
         .realtime
@@ -135,7 +135,7 @@ async fn cross_replica_presence_union_includes_namespaced_peer_member() -> anyho
     // already be the full union) — capture the peer if this drain happens to
     // contain it, rather than assuming it never can.
     let found: std::cell::RefCell<Option<PresenceMember>> = std::cell::RefCell::new(None);
-    while let Ok(msg) = rx_b.borrow_mut().try_recv() {
+    while let Ok(msg) = rx_b.borrow_mut().try_recv_msg() {
         if let Some(peer) = peer_in(&msg, &peer_conn_id) {
             *found.borrow_mut() = Some(peer);
         }
@@ -145,7 +145,7 @@ async fn cross_replica_presence_union_includes_namespaced_peer_member() -> anyho
     //    gossip_publish -> pg_notify('rtdb_presence', …). B's presence LISTEN
     //    task picks it up and calls ingest_peer_snapshot, which refreshes the
     //    shadow map and marks (db, room-x) dirty on B.
-    let (tx_a, _rx_a) = mpsc::unbounded_channel::<ServerMessage>();
+    let (tx_a, _rx_hold1) = rtdb_server::ws::Outbound::channel(64);
     state_a
         .realtime
         .presence
@@ -172,7 +172,7 @@ async fn cross_replica_presence_union_includes_namespaced_peer_member() -> anyho
         wait_until(std::time::Duration::from_secs(15), || async {
             state_b.realtime.presence.flush_once().await;
             let mut got = false;
-            while let Ok(msg) = rx_b.borrow_mut().try_recv() {
+            while let Ok(msg) = rx_b.borrow_mut().try_recv_msg() {
                 if let Some(peer) = peer_in(&msg, &peer_conn_id) {
                     *found.borrow_mut() = Some(peer);
                     got = true;
@@ -244,7 +244,7 @@ async fn expire_peers_evicts_dead_replica_members_from_union() -> anyhow::Result
 
     // 1. Local member conn 1 on "self" in "room-y". This is the subscriber
     //    whose received snapshot we assert against.
-    let (tx, rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (tx, rx) = rtdb_server::ws::Outbound::channel(64);
     let rx = std::cell::RefCell::new(rx);
     mgr.join(
         "db-y",
@@ -276,7 +276,7 @@ async fn expire_peers_evicts_dead_replica_members_from_union() -> anyhow::Result
     mgr.flush_once().await;
     let snap = rx
         .borrow_mut()
-        .try_recv()
+        .try_recv_msg()
         .expect("union snapshot after peer ingest");
     let ServerMessage::PresenceSnapshot { members, .. } = snap else {
         panic!("expected PresenceSnapshot, got {snap:?}")
@@ -312,7 +312,7 @@ async fn expire_peers_evicts_dead_replica_members_from_union() -> anyhow::Result
     // local member, which re-marks dirty without changing membership.
     // Simpler: directly assert via flush loop by joining a second local member
     // to force a fresh dirty+flush cycle.
-    let (tx2, rx2) = mpsc::unbounded_channel::<ServerMessage>();
+    let (tx2, rx2) = rtdb_server::ws::Outbound::channel(64);
     let rx2 = std::cell::RefCell::new(rx2);
     mgr.join(
         "db-y",
@@ -329,7 +329,9 @@ async fn expire_peers_evicts_dead_replica_members_from_union() -> anyhow::Result
     let confirmed_peer_gone = wait_until(std::time::Duration::from_secs(2), || async {
         mgr.flush_once().await;
         let mut confirmed = false;
-        while let Ok(ServerMessage::PresenceSnapshot { members, .. }) = rx.borrow_mut().try_recv() {
+        while let Ok(ServerMessage::PresenceSnapshot { members, .. }) =
+            rx.borrow_mut().try_recv_msg()
+        {
             let has_peer = members.iter().any(|m| m.connection_id == "replica-dead:42");
             if !has_peer {
                 confirmed = true;
@@ -340,7 +342,8 @@ async fn expire_peers_evicts_dead_replica_members_from_union() -> anyhow::Result
                 );
             }
         }
-        while let Ok(ServerMessage::PresenceSnapshot { members, .. }) = rx2.borrow_mut().try_recv()
+        while let Ok(ServerMessage::PresenceSnapshot { members, .. }) =
+            rx2.borrow_mut().try_recv_msg()
         {
             let has_peer = members.iter().any(|m| m.connection_id == "replica-dead:42");
             if !has_peer {
@@ -379,7 +382,7 @@ async fn admin_presence_inspector_merges_gossiped_peer_room() -> anyhow::Result<
     let db = cluster.db.as_str().to_string();
 
     // Join ONLY on replica A — replica B has zero local members in this room.
-    let (tx_a, _rx_a) = mpsc::unbounded_channel::<ServerMessage>();
+    let (tx_a, _rx_hold2) = rtdb_server::ws::Outbound::channel(64);
     state_a
         .realtime
         .presence
@@ -471,7 +474,7 @@ async fn single_instance_does_not_gossip() -> anyhow::Result<()> {
     // is a debug_assert-only guard (the listener is not spawned), so we verify
     // the WIRE shape instead: the local snapshot contains exactly one member
     // with a plain conn id, no namespacing, no peer contributions.
-    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     mgr.join(
         "db-solo",
         1,
@@ -484,7 +487,7 @@ async fn single_instance_does_not_gossip() -> anyhow::Result<()> {
     .await
     .expect("local join");
     mgr.flush_once().await;
-    let snap = rx.try_recv().expect("snapshot");
+    let snap = rx.try_recv_msg().expect("snapshot");
     let ServerMessage::PresenceSnapshot { members, .. } = snap else {
         panic!("expected PresenceSnapshot, got {snap:?}")
     };

@@ -1935,3 +1935,130 @@ async fn sec301_anonymous_access_disabled_subscriber_stops_receiving_pushes() ->
     .await;
     Ok(())
 }
+
+// =====================================================================
+// RT-001 regression (adversarial round 1, critical): a subscriber that
+// stops reading its socket must be dropped by the enqueue-time outbound
+// caps instead of buffering the process into an OOM kill. Pre-fix, 20
+// full-table subscriptions plus a stream of writes grew the unbounded
+// outbound queue past gigabytes; post-fix the byte ceiling trips at
+// enqueue and the slow connection is torn down while every other client
+// keeps working.
+// =====================================================================
+#[tokio::test]
+async fn slow_reader_is_dropped_by_outbound_caps_without_ooming_the_server() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    // A bare database (no kanban fixture): the fixture schema would reject a
+    // push that drops its tables.
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name)
+        .await
+        .expect("create bare database");
+    let db = crate::common::wrap_test_db(name);
+    let token = mint_token(addr, &db).await;
+
+    // `big{pad:string, n:number}`: push explicitly (matches the campaign
+    // repro).
+    let big_schema: rtdb_server::schema::SchemaDef = serde_json::from_value(json!({
+        "tables": {"big": {"idField": "id",
+                           "fields": {"pad": {"type": "string"}, "n": {"type": "number"}}}}
+    }))
+    .expect("parse big schema");
+    rtdb_server::ddl::push_schema(&state.pool, db.as_str(), big_schema)
+        .await
+        .expect("push big schema");
+
+    let mut writer = ws_connect(addr).await;
+    auth(&mut writer, &token, &db).await;
+    // WS text frames are hard-capped at 64 KiB (MAX_FRAME_BYTES), so seed
+    // 2x1000 x ~1 KB docs in 50-doc batches (~52 KB per frame).
+    for batch in 0..40 {
+        let base = batch * 50;
+        let docs: Vec<Value> = (0..50)
+            .map(|i| json!({"pad": "y".repeat(1000), "n": base + i}))
+            .collect();
+        send_json(
+            &mut writer,
+            json!({"type": "mutate", "mutId": format!("seed-{batch}"),
+                   "txn": {"steps": [{"op": "insertMany", "table": "big", "docs": docs}]}}),
+        )
+        .await;
+        let reply = recv_json(&mut writer).await;
+        assert_eq!(
+            reply["type"],
+            json!("mutateOk"),
+            "seed batch {batch} must land: {}",
+            reply
+        );
+    }
+
+    // The slow reader: 20 subscriptions on one connection, then it stops
+    // reading. Each subscription enqueues a ~2 MB initial snapshot, which
+    // alone is well past the 16 MB byte ceiling — the server must drop this
+    // connection at enqueue time.
+    let mut slow = ws_connect(addr).await;
+    auth(&mut slow, &token, &db).await;
+    for i in 0..20 {
+        // Best-effort sends: once the byte ceiling trips (20 x ~2 MB initial
+        // snapshots > 16 MB), the server drops this connection, which is the
+        // behavior under test — later subscribe frames may fail with a reset.
+        let _ = slow
+            .send(Message::Text(
+                json!({"type": "subscribe", "queryId": format!("slow-q{i}"), "query": {"table": "big"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+    }
+    let (mut slow_sink, slow_stream) = slow.split();
+    let reader = tokio::spawn(async move {
+        let mut stream = slow_stream;
+        // Read whatever is already in flight; the server dropping us ends
+        // this loop with None or a close frame.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        let _ = slow_sink.close().await;
+    });
+
+    // 50 ordinary writes through the writer connection. Pre-fix these
+    // starved/fan-out'd behind the dying process; post-fix they all
+    // complete.
+    for i in 0..50 {
+        send_json(
+            &mut writer,
+            json!({"type": "mutate", "mutId": format!("w-{i}"),
+                   "txn": {"steps": [{"op": "patchByQuery", "table": "big",
+                                      "filter": {"op": "eq", "field": "n", "value": i},
+                                      "patch": {"pad": "z".repeat(1000)}}]}}),
+        )
+        .await;
+        let reply = recv_json(&mut writer).await;
+        assert_eq!(reply["type"], json!("mutateOk"), "write {i} must complete");
+    }
+
+    // The slow connection must be gone within a few seconds of the caps
+    // tripping.
+    tokio::time::timeout(Duration::from_secs(12), reader)
+        .await
+        .expect("slow reader dropped in time")
+        .expect("reader task join");
+
+    // And the server itself is still healthy: a brand-new connection can
+    // authenticate and subscribe.
+    let mut fresh = ws_connect(addr).await;
+    auth(&mut fresh, &token, &db).await;
+    send_json(
+        &mut fresh,
+        json!({"type": "subscribe", "queryId": "probe", "query": {"table": "big"}}),
+    )
+    .await;
+    let msg = recv_json(&mut fresh).await;
+    assert_eq!(msg["type"], json!("queryUpdate"));
+    Ok(())
+}

@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::ws::Outbound;
 use arc_swap::ArcSwap;
 use sqlx::PgPool;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::Instrument;
 
@@ -107,7 +107,7 @@ pub enum CommitterRequest {
         conn: ConnId,
         query_id: String,
         query: Box<Query>,
-        tx: UnboundedSender<ServerMessage>,
+        tx: Arc<Outbound>,
         principal_ctx: PrincipalCtx,
         reply: oneshot::Sender<Result<(), RtDbError>>,
     },
@@ -960,7 +960,7 @@ impl Committers {
         conn: ConnId,
         query_id: String,
         query: Query,
-        tx: UnboundedSender<ServerMessage>,
+        tx: Arc<Outbound>,
         principal_ctx: PrincipalCtx,
     ) -> Result<(), RtDbError> {
         let (reply, reply_rx) = oneshot::channel();

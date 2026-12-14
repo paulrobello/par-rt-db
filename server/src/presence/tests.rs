@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::UserKind;
-use tokio::sync::mpsc;
+use crate::ws::FrameRecvExt;
 
 fn cfg() -> PresenceConfig {
     PresenceConfig {
@@ -28,10 +28,10 @@ fn user(email: &str) -> AuthedUser {
     }
 }
 fn tx() -> (
-    mpsc::UnboundedSender<ServerMessage>,
-    mpsc::UnboundedReceiver<ServerMessage>,
+    std::sync::Arc<crate::ws::Outbound>,
+    tokio::sync::mpsc::Receiver<crate::ws::OutboundFrame>,
 ) {
-    mpsc::unbounded_channel()
+    crate::ws::Outbound::channel(64)
 }
 fn mgr() -> Arc<PresenceManager> {
     PresenceManager::new(None, cfg(), false, "test".to_string(), None)
@@ -83,11 +83,11 @@ async fn flush_sends_deltas_to_v3_and_snapshots_to_prev3_connections() {
     // First flush: both are fresh joins (nothing to diff against) →
     // both get the full snapshot regardless of version.
     m.flush_once().await;
-    match r_v3.try_recv().expect("v3 first broadcast") {
+    match r_v3.try_recv_msg().expect("v3 first broadcast") {
         ServerMessage::PresenceSnapshot { members, .. } => assert_eq!(members.len(), 2),
         other => panic!("expected PresenceSnapshot, got {other:?}"),
     }
-    match r_old.try_recv().expect("legacy first broadcast") {
+    match r_old.try_recv_msg().expect("legacy first broadcast") {
         ServerMessage::PresenceSnapshot { members, .. } => assert_eq!(members.len(), 2),
         other => panic!("expected PresenceSnapshot, got {other:?}"),
     }
@@ -98,7 +98,7 @@ async fn flush_sends_deltas_to_v3_and_snapshots_to_prev3_connections() {
         .await
         .unwrap();
     m.flush_once().await;
-    match r_v3.try_recv().expect("v3 delta") {
+    match r_v3.try_recv_msg().expect("v3 delta") {
         ServerMessage::PresenceDelta {
             seq, state_changed, ..
         } => {
@@ -108,7 +108,7 @@ async fn flush_sends_deltas_to_v3_and_snapshots_to_prev3_connections() {
         }
         other => panic!("expected PresenceDelta, got {other:?}"),
     }
-    match r_old.try_recv().expect("legacy snapshot") {
+    match r_old.try_recv_msg().expect("legacy snapshot") {
         ServerMessage::PresenceSnapshot { members, .. } => {
             let m1 = members.iter().find(|m| m.connection_id == "1").unwrap();
             assert_eq!(m1.state, serde_json::json!({"n": 1}));
@@ -262,7 +262,7 @@ async fn remove_conn_evicts_every_room_the_conn_was_in() {
         "b",
         None,
         user("a@b.com"),
-        mpsc::unbounded_channel().0,
+        crate::ws::Outbound::for_test(),
         Some(3),
     )
     .await
@@ -337,7 +337,7 @@ async fn flush_once_sends_a_snapshot_to_each_member() {
     m.flush_once().await;
     // each member receives a snapshot listing both members
     for r in [&mut r1, &mut r2] {
-        let msg = r.try_recv().expect("snapshot");
+        let msg = r.try_recv_msg().expect("snapshot");
         match msg {
             ServerMessage::PresenceSnapshot { room, members } => {
                 assert_eq!(room, "room");
@@ -370,7 +370,7 @@ async fn flush_once_coalesces_multiple_updates_into_one_snapshot() {
         .await
         .unwrap();
     m.flush_once().await;
-    let msg = r1.try_recv().expect("snapshot");
+    let msg = r1.try_recv_msg().expect("snapshot");
     let ServerMessage::PresenceSnapshot { members, .. } = msg else {
         panic!()
     };
@@ -383,7 +383,7 @@ async fn flush_once_coalesces_multiple_updates_into_one_snapshot() {
         serde_json::json!({"n":3})
     );
     // only one snapshot was enqueued despite 3 updates + 2 joins:
-    assert!(r1.try_recv().is_err(), "expected exactly one snapshot");
+    assert!(r1.try_recv_msg().is_err(), "expected exactly one snapshot");
 }
 
 #[tokio::test]
@@ -401,10 +401,10 @@ async fn flush_once_clears_the_dirty_set() {
         .await
         .unwrap();
     m.flush_once().await;
-    let _ = r2.try_recv().expect("2nd conn got its snapshot");
+    let _ = r2.try_recv_msg().expect("2nd conn got its snapshot");
     m.flush_once().await;
     assert!(
-        r2.try_recv().is_err(),
+        r2.try_recv_msg().is_err(),
         "dirty set was cleared; no further snapshot"
     );
 }
@@ -463,7 +463,7 @@ async fn too_many_rooms_per_conn_is_rejected_forbidden() {
         "a",
         None,
         user("a@b.com"),
-        mpsc::unbounded_channel().0,
+        crate::ws::Outbound::for_test(),
         Some(3),
     )
     .await
@@ -557,7 +557,7 @@ async fn update_state_arms_ttl_that_expires_to_null_not_remove() {
     assert_eq!(members.len(), 2, "expiry clears state, not membership");
     // and the dirty room broadcast a snapshot with null state.
     m.flush_once().await;
-    let msg = r2.try_recv().expect("snapshot after expiry");
+    let msg = r2.try_recv_msg().expect("snapshot after expiry");
     let ServerMessage::PresenceSnapshot { members, .. } = msg else {
         panic!("snapshot")
     };

@@ -15,6 +15,7 @@ use rtdb_server::protocol::ServerMessage;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::next_conn_id;
 use rtdb_server::txn::{Step, Transaction};
+use rtdb_server::ws::FrameRecvExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use wiremock::matchers::{header, method, path};
@@ -470,7 +471,7 @@ async fn merge_users_fires_subscription_fan_out() -> anyhow::Result<()> {
         "eq": [anon]
     }))
     .expect("parse query");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -483,7 +484,7 @@ async fn merge_users_fires_subscription_fan_out() -> anyhow::Result<()> {
             PrincipalCtx::bypass(),
         )
         .await?;
-    match rx.try_recv().expect("initial query update") {
+    match rx.try_recv_msg().expect("initial query update") {
         ServerMessage::QueryUpdate { result, .. } => {
             assert_eq!(result.as_array().expect("docs array").len(), 1);
         }
@@ -498,7 +499,7 @@ async fn merge_users_fires_subscription_fan_out() -> anyhow::Result<()> {
     // The eq:[anon] window is now empty — fan-out must have pushed the new
     // (empty) result before merge_users replied.
     match rx
-        .try_recv()
+        .try_recv_msg()
         .expect("fan-out pushed a query update after the merge")
     {
         ServerMessage::QueryUpdate { result, .. } => {
@@ -604,7 +605,7 @@ async fn merge_users_publishes_committed_restamps_when_it_aborts_mid_way() -> an
         "eq": [anon]
     }))
     .expect("parse query");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     state
         .realtime
         .committers
@@ -617,7 +618,7 @@ async fn merge_users_publishes_committed_restamps_when_it_aborts_mid_way() -> an
             PrincipalCtx::bypass(),
         )
         .await?;
-    match rx.try_recv().expect("initial query update") {
+    match rx.try_recv_msg().expect("initial query update") {
         ServerMessage::QueryUpdate { result, .. } => {
             assert_eq!(result.as_array().expect("docs array").len(), 1);
         }
@@ -637,7 +638,7 @@ async fn merge_users_publishes_committed_restamps_when_it_aborts_mid_way() -> an
     // The committed alpha restamp still published: the eq:[anon] window went
     // empty and the subscriber was pushed the new result.
     match rx
-        .try_recv()
+        .try_recv_msg()
         .expect("fan-out pushed for the committed restamp despite the abort")
     {
         ServerMessage::QueryUpdate { result, .. } => {
@@ -793,7 +794,7 @@ async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -
             "eq": [anon]
         }))
         .expect("parse query");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
         state
             .realtime
             .committers
@@ -806,7 +807,7 @@ async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -
                 PrincipalCtx::bypass(),
             )
             .await?;
-        match rx.try_recv().expect("initial query update") {
+        match rx.try_recv_msg().expect("initial query update") {
             ServerMessage::QueryUpdate { result, .. } => {
                 assert_eq!(result.as_array().expect("docs array").len(), 1);
             }
@@ -827,7 +828,7 @@ async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -
         // The committed alpha restamp still published: the eq:[anon] window went
         // empty and the subscriber was pushed the new result.
         match rx
-            .try_recv()
+            .try_recv_msg()
             .expect("fan-out pushed for the committed restamp despite the abort")
         {
             ServerMessage::QueryUpdate { result, .. } => {

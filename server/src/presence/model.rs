@@ -6,9 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tokio::sync::mpsc::UnboundedSender;
+use crate::ws::Outbound;
+use std::sync::Arc;
 
-use crate::protocol::{AuthedUser, PresenceMember, ServerMessage};
+use crate::protocol::{AuthedUser, PresenceMember};
 use crate::subs::ConnId;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -61,7 +62,7 @@ impl PresenceConfig {
 pub(super) struct Session {
     pub(super) user: AuthedUser,
     pub(super) state: serde_json::Value,
-    pub(super) tx: UnboundedSender<ServerMessage>,
+    pub(super) tx: Arc<Outbound>,
     pub(super) updated_at: i64,
     /// Epoch-ms when this connection joined the room — the basis for the
     /// `oldestMemberAgeMs` column of `GET /admin/presence`. Never updated
