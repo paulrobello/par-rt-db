@@ -919,6 +919,16 @@ alter observable behavior on upgrade.
   `BAD_REQUEST`. SQLSTATE `54000` (a NUL in the SQL text itself) stays a
   500 on purpose: that would mean a value was interpolated instead of
   bound.
+- **Unknown API paths are a JSON `404`, never the dashboard's HTML
+  (adversarial round 1 RT-019).** With `RTDB_STATIC_DIR` set, the SPA
+  catch-all answered every unmatched path with a 200 `index.html`,
+  `/api/nonexistent` and `/admin/nonexistent` included, so an SDK that
+  typo'd a route or added a trailing slash parsed HTML as a success. The
+  fallback now answers the standard `NOT_FOUND` envelope for anything
+  under `/api`, `/admin`, `/auth`, `/share` or `/storage/`; other paths
+  still deep-link to the SPA (`/storage` alone is a dashboard page). In
+  API-only mode every unknown path gets the same envelope instead of
+  axum's empty-bodied 404.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

@@ -1334,6 +1334,80 @@ async fn no_static_dir_is_api_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+// RT-019: with RTDB_STATIC_DIR set, an unknown path under an API namespace is
+// the JSON `NOT_FOUND` envelope, not a 200 SPA shell — an SDK that typos a
+// route or adds a trailing slash must not parse HTML as a success. Dashboard
+// client routes still deep-link to the SPA, including `/storage` on its own.
+#[tokio::test]
+async fn unknown_api_paths_are_json_404_not_spa_html() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rtdb-static-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("index.html"),
+        "<html><body>dashboard</body></html>",
+    )?;
+    let mut cfg = crate::common::test_config();
+    cfg.static_dir = Some(dir.to_string_lossy().to_string());
+    let pool = crate::common::test_pool(&cfg.database_url).await?;
+    rtdb_server::db::bootstrap(&pool).await?;
+    let state = rtdb_server::AppState::new(pool, cfg, crate::common::test_hot());
+    let addr = crate::common::spawn_app(state).await;
+
+    for path in [
+        "/api",
+        "/api/",
+        "/api/nonexistent",
+        "/api/query/",
+        "/admin",
+        "/admin/",
+        "/admin/nonexistent",
+        "/auth",
+        "/auth/",
+        "/auth/nope/deeper",
+        "/share",
+        "/share/",
+        "/share/x/y",
+        "/storage/",
+    ] {
+        let resp = reqwest::get(format!("http://{addr}{path}")).await?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{path}");
+        assert!(
+            content_type.starts_with("application/json"),
+            "{path}: {content_type}"
+        );
+        assert_eq!(body["code"], "NOT_FOUND", "{path}");
+        assert!(body["message"].is_string(), "{path}");
+    }
+
+    for path in ["/dbs/some-db/tables", "/storage", "/console", "/"] {
+        let resp = reqwest::get(format!("http://{addr}{path}")).await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+        assert!(resp.text().await?.contains("dashboard"), "{path}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+
+    // API-only mode: the same envelope for any unknown path, where axum's
+    // default would be an empty-bodied 404.
+    let state = crate::common::test_state().await;
+    let addr = crate::common::spawn_app(state).await;
+    for path in ["/api/nonexistent", "/nowhere"] {
+        let resp = reqwest::get(format!("http://{addr}{path}")).await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "NOT_FOUND", "{path}");
+    }
+
+    Ok(())
+}
+
 // ENH-011: db_stats exposes the per-db resource caps (tables/storage/subs)
 // alongside live usage so the dashboard can render a usage bar. The caps come
 // from the runtime HotConfig; the storage-used value comes from the existing

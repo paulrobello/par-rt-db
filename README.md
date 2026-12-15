@@ -696,7 +696,7 @@ operators tune on first boot:
 | `RTDB_PORT` | no | `8300` | HTTP/WS listen port. |
 | `RTDB_PUBLIC_URL` | no | `http://localhost:8300` | Public origin (OAuth callback base, external links). |
 | `RTDB_ALLOWED_ORIGINS` | no | empty | Comma-separated browser origins; also the exact-match CORS allowlist for `/api/*` and `/auth/*`, and the Origin gate for cookie-authenticated `/api/*` requests (SEC-007). **Hot-reloadable.** |
-| `RTDB_STATIC_DIR` | no | unset | Directory of static SPA build artifacts. Set/unset existing dir ⇒ dashboard served same-origin at the catch-all route fallback; unset/empty/missing ⇒ API-only. |
+| `RTDB_STATIC_DIR` | no | unset | Directory of static SPA build artifacts. Set/unset existing dir ⇒ dashboard served same-origin at the catch-all route fallback (unknown paths under `/api`, `/admin`, `/auth`, `/share`, `/storage/` still answer a JSON `404`, not the SPA); unset/empty/missing ⇒ API-only. |
 | `RTDB_GITHUB_CLIENT_ID` + `RTDB_GITHUB_CLIENT_SECRET` | no | none | GitHub OAuth app credentials — both required to enable GitHub login. The other five providers (Google, GitLab, Microsoft, Apple, OIDC) follow the same `RTDB_<PROVIDER>_CLIENT_ID` + `_CLIENT_SECRET` pair pattern; see `.env.example` and [`docs/OAUTH_SETUP.md`](docs/OAUTH_SETUP.md). |
 | `RTDB_OTEL_ENABLED` | no | `false` | OpenTelemetry/OTLP tracing master switch (ENH-018). Requires the `otel` cargo feature — the shipped Docker image builds with it, source builds must pass `--features otel`. `false` (default) produces zero OTLP calls. Paired with `RTDB_OTEL_ENDPOINT` (default `http://127.0.0.1:4317`), `RTDB_OTEL_SERVICE_NAME` (default `par-rt-db`), and `RTDB_OTEL_SAMPLE_RATIO` (default `0.05`). A bearer-gated collector also needs the standard `OTEL_EXPORTER_OTLP_HEADERS` var (crate-native; the deploy-compose forwards it). See [Tracing](deploy/README.md#tracing-opentelemetry--otlp-enh-018). |
 | `RTDB_LOG_FORMAT` | no | `text` | Stdout log output format. `text` (default) keeps the historical human formatter; `json` makes every stdout log line a single JSON object so container log pipelines (Loki/Datadog) ingest stdout without regex parsing. Boot-only; an unrecognized value fails boot. |
@@ -758,6 +758,11 @@ mirrored as the HTTP `Retry-After` header); every other code omits it:
 ```json
 {"code": "RATE_LIMITED", "message": "rate limit exceeded", "retryAfter": 42}
 ```
+
+An unknown route answers `404` in the same envelope. With `RTDB_STATIC_DIR` set the
+dashboard SPA still owns every other unmatched path, but nothing under `/api`, `/admin`,
+`/auth`, `/share` or `/storage/` falls through to it — a typo'd or trailing-slashed route
+is a JSON `NOT_FOUND`, never a 200 HTML shell (`/storage` alone is a dashboard page).
 
 | `code`                | HTTP status | Notes |
 | --------------------- | ----------- | --- |
