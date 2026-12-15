@@ -719,9 +719,9 @@ behind a proxy or runs as more than one replica.
 | `RTDB_MULTI_INSTANCE` | `false` | Master switch for cross-replica coordination — see [Multi-instance](#multi-instance). |
 | `RTDB_INSTANCE_ID` | auto-generated | Stable replica id. Set it when you want log lines and notify payloads to name a replica you recognize. |
 | `RTDB_FORWARD_TIMEOUT_MS` | `5000` | How long a non-owner waits for the lease owner's reply before attempting takeover. Clamped to a 100 ms floor. |
-| `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. Under `RTDB_MULTI_INSTANCE`, ownership leases and listeners add to this; see [Connection budget](#connection-budget). |
+| `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. Under `RTDB_MULTI_INSTANCE`, ownership leases and listeners add to this; see [Connection budget](#connection-budget). Must be `>= 1`; `0` fails boot with a named error. |
 | `RTDB_ADMIN_EMAILS` | empty | Comma-separated emails seeded into `rtdb_auth.admins` at startup, so an OAuth login can reach the dashboard before any admin exists. |
-| `RTDB_BACKUP_ENABLED` | `false` | Enables scheduled `pg_dump` backups. Paired with `RTDB_BACKUP_CRON` (default daily at 03:00 UTC), `RTDB_BACKUP_DIR`, and `RTDB_BACKUP_RETENTION` (default `7` dumps kept). Defaults and semantics live in `server/src/config/`. |
+| `RTDB_BACKUP_ENABLED` | `false` | Enables scheduled `pg_dump` backups. Paired with `RTDB_BACKUP_CRON` (default daily at 03:00 UTC), `RTDB_BACKUP_DIR`, and `RTDB_BACKUP_RETENTION` (default `7` dumps kept). The cron is validated at boot while enabled: a malformed expression, or one with no future fire time, fails startup naming the variable. Defaults and semantics live in `server/src/config/`. |
 | `RTDB_SHUTDOWN_DRAIN_MS` | `30000` | Upper bound in milliseconds on the graceful-shutdown drain; `0` waits forever (the behavior before this knob existed). See [Graceful shutdown](#graceful-shutdown). |
 
 
@@ -732,10 +732,15 @@ and swapable via `PATCH /admin/config` without a restart): `allowed_origins`,
 per-database quota caps `max_tables_per_db` / `max_storage_bytes_per_db` /
 `max_subs_per_db` (`0` = unlimited, ENH-011), `change_log_max_rows`
 (durable change-feed retention), and the rate-limit ceilings
-`per_token_rpm` / `per_db_rpm` (`0` = unlimited). **Once any `PATCH /admin/config` has been
+`per_token_rpm` / `per_db_rpm` (`0` = unlimited). Their env knobs are validated
+at boot like every other numeric `RTDB_*` knob: an unparseable value, or one
+`PATCH /admin/config` would reject, fails startup naming the variable (a
+rate-limit typo used to read as `0`, i.e. unlimited). **Once any `PATCH /admin/config` has been
 applied, the persisted row is overlaid onto env on every boot — env edits to
 these ten settings stop taking effect; change them via `PATCH /admin/config`
-or the dashboard Settings page.** The full set of boot-time vars —
+or the dashboard Settings page.** The boot log says so: one INFO line when
+the row is applied, then a WARN (`hot knob ignored on boot …`) naming each
+env knob the row overrides, with the env value and the persisted one. The full set of boot-time vars —
 OAuth, rate limits, scheduling, presence, image transforms, backups, audit,
 webhooks, OTLP tracing, and more — is annotated in [`.env.example`](.env.example). `RTDB_ALLOWED_ORIGINS` is also the
 exact-match CORS allowlist for `/api/*` and `/auth/*` (GET, POST, OPTIONS;

@@ -103,7 +103,9 @@ services:
       RTDB_PUBLIC_URL: ${RTDB_PUBLIC_URL:-https://rtdb.example.com}
       # Serves the bundled operator console SPA same-origin (baked into the
       # image at /app/dashboard-dist). Override to "" for an API-only deploy.
-      RTDB_STATIC_DIR: ${RTDB_STATIC_DIR:-/app/dashboard-dist}
+      # `-`, not `:-`: `:-` substitutes on an empty value too, which turned
+      # every `RTDB_STATIC_DIR=` in .env back into the bundled console.
+      RTDB_STATIC_DIR: ${RTDB_STATIC_DIR-/app/dashboard-dist}
       RTDB_ALLOWED_ORIGINS: ${RTDB_ALLOWED_ORIGINS:-https://projects.example.com}
       RTDB_GITHUB_CLIENT_ID: ${RTDB_GITHUB_CLIENT_ID:-}
       RTDB_GITHUB_CLIENT_SECRET: ${RTDB_GITHUB_CLIENT_SECRET:-}
@@ -295,6 +297,8 @@ services:
       # 0 is still accepted and means unlimited (the code default) — these
       # shipped non-zero defaults make the limiters active out-of-the-box.
       # OAuth sessions carry no token id and are rate-limited per-db only.
+      # A malformed value fails boot naming the variable (it used to read as 0
+      # = unlimited).
       RTDB_RATE_LIMIT_PER_TOKEN_RPM: ${RTDB_RATE_LIMIT_PER_TOKEN_RPM:-1200}
       RTDB_RATE_LIMIT_PER_DB_RPM: ${RTDB_RATE_LIMIT_PER_DB_RPM:-12000}
       # ARC-007: multi-instance-only. false (default) counts locally per

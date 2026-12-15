@@ -233,9 +233,13 @@ async fn extractor_rejections_are_a_json_400() -> anyhow::Result<()> {
         Ok(body)
     }
 
-    // Missing `origin` on an OAuth begin: axum's plain-text "Failed to
-    // deserialize query string: missing field `origin`".
-    for path in ["/auth/github/begin", "/auth/state", "/auth/login"] {
+    // Missing `origin` on `/auth/state` and `/auth/login`: axum's plain-text
+    // "Failed to deserialize query string: missing field `origin`". RT-036
+    // deliberately moved `/auth/github/begin` OFF this list — its `origin` is
+    // optional now and an unconfigured provider answers 503 NOT_CONFIGURED
+    // before any origin validation (pinned by
+    // admin_test::oauth_begin_without_provider_is_not_configured_before_origin).
+    for path in ["/auth/state", "/auth/login"] {
         let resp = client.get(format!("http://{addr}{path}")).send().await?;
         let body = expect_bad_request(resp, path).await?;
         assert!(

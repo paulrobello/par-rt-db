@@ -142,7 +142,11 @@ async fn nul_in_a_query_or_path_parameter_is_a_400() -> anyhow::Result<()> {
             rtdb_server::error::ErrorCode::BadRequest,
             "{query}"
         );
-        assert_eq!(err.message, GENERIC, "{query}");
+        // RT-012 (landed on main before this shard) rejects these at the DSL
+        // bind seams with a specific message naming NUL, not the generic
+        // envelope message — the SQLSTATE net stays the fallback for surfaces
+        // without an explicit seam.
+        assert!(err.message.contains("NUL"), "{query}: {}", err.message);
     }
 
     // A document reaches Postgres two ways: an indexed field as a `text`
@@ -174,12 +178,16 @@ async fn nul_in_a_query_or_path_parameter_is_a_400() -> anyhow::Result<()> {
         )
         .await
         .expect_err("a NUL in a document must be rejected");
+        // RT-012 (landed on main before this shard) rejects a NUL in a doc
+        // at validate_doc — SCHEMA_VIOLATION naming the field path — before
+        // any bind exists; the SQLSTATE net below stays the fallback for
+        // surfaces without an explicit seam.
         assert_eq!(
             err.code,
-            rtdb_server::error::ErrorCode::BadRequest,
+            rtdb_server::error::ErrorCode::SchemaViolation,
             "{via}: {doc}"
         );
-        assert_eq!(err.message, GENERIC, "{via}: {doc}");
+        assert!(err.message.contains("NUL"), "{via}: {doc}: {}", err.message);
     }
 
     Ok(())

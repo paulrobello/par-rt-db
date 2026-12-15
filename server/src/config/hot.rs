@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::env_parsed;
 use crate::error::RtDbError;
 
 /// Hard upper bound on `HotConfig::max_file_size`, enforced at boot seed
@@ -59,10 +60,14 @@ pub struct HotConfig {
 }
 
 impl HotConfig {
-    /// Seeds defaults from env — the same parses `Config` used to perform before
-    /// these three settings became hot-reloadable. Invalid values fall back to the
-    /// documented default rather than failing boot.
-    pub fn from_env() -> Self {
+    /// Seeds from env — the same parses `Config` used to perform before these
+    /// settings became hot-reloadable, and the same posture as every
+    /// `env_parsed` boot knob (ARC-118): a PRESENT but unparseable value fails
+    /// boot naming the variable, and so does a value `PATCH /admin/config`
+    /// would reject. Each knob used to fall back silently instead, which read
+    /// a rate-limit typo as `0` (unlimited) and `RTDB_IDEMPOTENCY_TTL_MS=-1`
+    /// as "dedup off" (RT-021).
+    pub fn from_env() -> Result<Self, String> {
         let allowed_origins = match std::env::var("RTDB_ALLOWED_ORIGINS") {
             Ok(v) if !v.is_empty() => v
                 .split(',')
@@ -71,65 +76,30 @@ impl HotConfig {
                 .collect(),
             _ => Vec::new(),
         };
-        let session_ttl_days = match std::env::var("RTDB_SESSION_TTL_DAYS") {
-            Ok(v) => v.parse::<i64>().unwrap_or(30).min(MAX_SESSION_TTL_DAYS),
-            Err(_) => 30,
-        };
-        let max_file_size = match std::env::var("RTDB_MAX_FILE_SIZE") {
-            Ok(v) => v.parse::<usize>().unwrap_or(50 * 1024 * 1024),
-            Err(_) => 50 * 1024 * 1024,
-        };
-        // Clamp to the hard ceiling — protects against both an oversized
-        // `RTDB_MAX_FILE_SIZE` env seed and (defense-in-depth) any future code
-        // path that mutates `HotConfig` without going through `upload_handler`'s
-        // own clamp (SEC-008). The PATCH handler in admin.rs still accepts
-        // values above this ceiling into the persisted row; `upload_handler`
-        // re-clamps at the buffering point so the on-disk worst case is bounded
-        // regardless of what the persisted row says.
-        let max_file_size = max_file_size.min(HARD_MAX_FILE_SIZE);
-        let idempotency_ttl_ms = match std::env::var("RTDB_IDEMPOTENCY_TTL_MS") {
-            Ok(v) => v
-                .parse::<i64>()
-                .unwrap_or(crate::mutation_log::DEFAULT_DEDUP_TTL_MS),
-            Err(_) => crate::mutation_log::DEFAULT_DEDUP_TTL_MS,
-        };
-        // Per-database resource quotas (ENH-011). 0 = unlimited. An unparseable
-        // value falls back to 0 (quota disabled), matching the permissiveness of
-        // the parses above while failing open on the operator side.
-        let max_tables_per_db = match std::env::var("RTDB_MAX_TABLES_PER_DB") {
-            Ok(v) => v.parse::<usize>().unwrap_or(0),
-            Err(_) => 0,
-        };
-        let max_storage_bytes_per_db = match std::env::var("RTDB_MAX_STORAGE_BYTES_PER_DB") {
-            Ok(v) => v.parse::<u64>().unwrap_or(0),
-            Err(_) => 0,
-        };
-        let max_subs_per_db = match std::env::var("RTDB_MAX_SUBS_PER_DB") {
-            Ok(v) => v.parse::<usize>().unwrap_or(0),
-            Err(_) => 0,
-        };
-        let change_log_max_rows = match std::env::var("RTDB_CHANGE_LOG_MAX_ROWS") {
-            Ok(v) => v
-                .parse::<usize>()
-                .unwrap_or(crate::change_log::DEFAULT_MAX_ROWS),
-            Err(_) => crate::change_log::DEFAULT_MAX_ROWS,
-        };
-        let change_log_max_rows = if change_log_max_rows == 0 {
-            crate::change_log::DEFAULT_MAX_ROWS
-        } else {
-            change_log_max_rows.max(crate::change_log::MIN_MAX_ROWS)
-        };
-        // Rate-limit ceilings (0 = unlimited). An unparseable value falls back
-        // to 0, the permissive convention every other env seed here follows.
-        let per_token_rpm = match std::env::var("RTDB_RATE_LIMIT_PER_TOKEN_RPM") {
-            Ok(v) => v.parse::<u32>().unwrap_or(0),
-            Err(_) => 0,
-        };
-        let per_db_rpm = match std::env::var("RTDB_RATE_LIMIT_PER_DB_RPM") {
-            Ok(v) => v.parse::<u32>().unwrap_or(0),
-            Err(_) => 0,
-        };
-        Self {
+        let session_ttl_days = hot_knob("RTDB_SESSION_TTL_DAYS", 30i64, check_session_ttl_days)?;
+        let max_file_size = hot_knob(
+            "RTDB_MAX_FILE_SIZE",
+            50 * 1024 * 1024usize,
+            check_max_file_size,
+        )?;
+        let idempotency_ttl_ms = hot_knob(
+            "RTDB_IDEMPOTENCY_TTL_MS",
+            crate::mutation_log::DEFAULT_DEDUP_TTL_MS,
+            check_idempotency_ttl_ms,
+        )?;
+        // Per-database resource quotas (ENH-011) and the rate-limit ceilings:
+        // unsigned, 0 = unlimited, no ceiling — every representable value is
+        // one the PATCH handler accepts, so parsing is the whole check.
+        let max_tables_per_db = env_parsed("RTDB_MAX_TABLES_PER_DB", 0usize)?;
+        let max_storage_bytes_per_db = env_parsed("RTDB_MAX_STORAGE_BYTES_PER_DB", 0u64)?;
+        let max_subs_per_db = env_parsed("RTDB_MAX_SUBS_PER_DB", 0usize)?;
+        let change_log_max_rows = normalize_change_log_max_rows(env_parsed(
+            "RTDB_CHANGE_LOG_MAX_ROWS",
+            crate::change_log::DEFAULT_MAX_ROWS,
+        )?);
+        let per_token_rpm = env_parsed("RTDB_RATE_LIMIT_PER_TOKEN_RPM", 0u32)?;
+        let per_db_rpm = env_parsed("RTDB_RATE_LIMIT_PER_DB_RPM", 0u32)?;
+        let hot = Self {
             allowed_origins,
             session_ttl_days,
             max_file_size,
@@ -140,7 +110,14 @@ impl HotConfig {
             change_log_max_rows,
             per_token_rpm,
             per_db_rpm,
+        };
+        if let Some(origin) = hot.invalid_origin() {
+            return Err(format!(
+                "RTDB_ALLOWED_ORIGINS entry {origin:?} is not a valid origin (expected \
+                 scheme://host[:port]); fix the value or unset RTDB_ALLOWED_ORIGINS to allow none"
+            ));
         }
+        Ok(hot)
     }
 
     /// True when every origin is a strict `scheme://host[:port]` URL with no
@@ -153,8 +130,89 @@ impl HotConfig {
     /// `HeaderValue::from_str` alone permits `"`, `<`, `>`, which is
     /// insufficient, so the validator rejects them regardless.
     pub fn origins_valid(&self) -> bool {
-        self.allowed_origins.iter().all(|o| origin_is_valid(o))
+        self.invalid_origin().is_none()
     }
+
+    /// The first `allowed_origins` entry failing [`origin_is_valid`], if any.
+    fn invalid_origin(&self) -> Option<&str> {
+        self.allowed_origins
+            .iter()
+            .map(String::as_str)
+            .find(|o| !origin_is_valid(o))
+    }
+}
+
+/// Field rules shared by the env seed ([`HotConfig::from_env`]) and
+/// `PATCH /admin/config` (RT-021): whatever the admin plane rejects, a boot
+/// knob rejects too. `label` names the setting in the error — the wire field
+/// for a PATCH, `VAR=value` for env.
+pub(crate) fn check_session_ttl_days(label: &str, days: i64) -> Result<(), String> {
+    if days < 1 {
+        return Err(format!("{label} must be >= 1"));
+    }
+    // RT-025: an unbounded TTL overflows the epoch-ms expiry arithmetic
+    // (i64::MAX days × 86_400_000 wraps negative → every session born
+    // expired). 3650 days is 10 years — far past any session policy.
+    if days > MAX_SESSION_TTL_DAYS {
+        return Err(format!(
+            "{label} must be <= {MAX_SESSION_TTL_DAYS} (10 years)"
+        ));
+    }
+    Ok(())
+}
+
+/// See [`check_session_ttl_days`]. The ceiling keeps a configured limit and
+/// the enforced one equal: `upload_handler` clamps to `HARD_MAX_FILE_SIZE`, so
+/// a larger value would silently enforce less than it advertises (SEC-008).
+pub(crate) fn check_max_file_size(label: &str, bytes: usize) -> Result<(), String> {
+    if bytes == 0 {
+        return Err(format!("{label} must be > 0"));
+    }
+    if bytes > HARD_MAX_FILE_SIZE {
+        return Err(format!(
+            "{label} must be <= {HARD_MAX_FILE_SIZE} bytes (hard ceiling)"
+        ));
+    }
+    Ok(())
+}
+
+/// See [`check_session_ttl_days`].
+pub(crate) fn check_idempotency_ttl_ms(label: &str, ms: i64) -> Result<(), String> {
+    if ms <= 0 {
+        return Err(format!("{label} must be > 0"));
+    }
+    Ok(())
+}
+
+/// Change-feed retention normalization shared by the env seed and
+/// `PATCH /admin/config`: 0 restores the default, anything else is floored at
+/// `MIN_MAX_ROWS` (a floor of a few dozen rows would expire every cursor).
+pub(crate) fn normalize_change_log_max_rows(rows: usize) -> usize {
+    if rows == 0 {
+        crate::change_log::DEFAULT_MAX_ROWS
+    } else {
+        rows.max(crate::change_log::MIN_MAX_ROWS)
+    }
+}
+
+/// Parses a bounded hot knob: `env_parsed` for the value, then the field rule
+/// the PATCH handler applies to the same field. Either failure reads like
+/// every other boot error — `VAR=value …; fix the value or unset VAR to use
+/// the default`.
+fn hot_knob<T>(
+    key: &'static str,
+    default: T,
+    rule: fn(&str, T) -> Result<(), String>,
+) -> Result<T, String>
+where
+    T: std::str::FromStr + std::fmt::Display + Clone,
+    <T as std::str::FromStr>::Err: std::fmt::Display,
+{
+    let value = env_parsed(key, default)?;
+    let label = format!("{key}={value}");
+    rule(&label, value.clone())
+        .map_err(|rule| format!("{rule}; fix the value or unset {key} to use the default"))?;
+    Ok(value)
 }
 
 /// Strict per-origin validation for `HotConfig::origins_valid`. Accepts only
@@ -337,6 +395,70 @@ pub async fn reload_hot_into(
         hot.store(std::sync::Arc::new(merged));
     }
     Ok(())
+}
+
+/// An env knob the persisted `rtdb_config` row overrides at boot — see
+/// [`overridden_env_knobs`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct OverriddenEnvKnob {
+    /// The `RTDB_*` variable, e.g. `RTDB_RATE_LIMIT_PER_DB_RPM`.
+    pub key: &'static str,
+    /// What env carries, rendered for the log.
+    pub env_value: String,
+    /// What the row pins instead.
+    pub persisted_value: String,
+}
+
+/// IMP-003: the hot knobs that are SET in env yet not in effect, because the
+/// persisted `rtdb_config` row carries a different value for the same field.
+/// After any `PATCH /admin/config` that row is overlaid onto env on every
+/// boot, so an operator who edits one of these knobs and restarts sees no
+/// change. `env_seed` is what env alone would produce and `effective` the
+/// config after the overlay, so a field the row leaves alone compares equal.
+/// A knob that is merely unset in env is not reported: its default differing
+/// from the row is the documented workflow, not an ignored operator edit.
+pub fn overridden_env_knobs(env_seed: &HotConfig, effective: &HotConfig) -> Vec<OverriddenEnvKnob> {
+    let mut overridden = Vec::new();
+    macro_rules! diff {
+        ($($field:ident => $key:literal),* $(,)?) => {$(
+            if std::env::var_os($key).is_some() && env_seed.$field != effective.$field {
+                overridden.push(OverriddenEnvKnob {
+                    key: $key,
+                    env_value: format!("{:?}", env_seed.$field),
+                    persisted_value: format!("{:?}", effective.$field),
+                });
+            }
+        )*};
+    }
+    diff! {
+        allowed_origins => "RTDB_ALLOWED_ORIGINS",
+        session_ttl_days => "RTDB_SESSION_TTL_DAYS",
+        max_file_size => "RTDB_MAX_FILE_SIZE",
+        idempotency_ttl_ms => "RTDB_IDEMPOTENCY_TTL_MS",
+        max_tables_per_db => "RTDB_MAX_TABLES_PER_DB",
+        max_storage_bytes_per_db => "RTDB_MAX_STORAGE_BYTES_PER_DB",
+        max_subs_per_db => "RTDB_MAX_SUBS_PER_DB",
+        change_log_max_rows => "RTDB_CHANGE_LOG_MAX_ROWS",
+        per_token_rpm => "RTDB_RATE_LIMIT_PER_TOKEN_RPM",
+        per_db_rpm => "RTDB_RATE_LIMIT_PER_DB_RPM",
+    }
+    overridden
+}
+
+/// IMP-003: one WARN per env knob the persisted row overrides at boot. The
+/// overlay itself is documented ("hot config beats env"), but it used to
+/// happen with no log line at all, which left operators chasing a stale value
+/// through env edits that could never apply.
+pub fn warn_env_overridden(env_seed: &HotConfig, effective: &HotConfig) {
+    for knob in overridden_env_knobs(env_seed, effective) {
+        tracing::warn!(
+            knob = knob.key,
+            env_value = %knob.env_value,
+            persisted_value = %knob.persisted_value,
+            "hot knob ignored on boot: the persisted rtdb_config row overrides it; \
+             change it with PATCH /admin/config"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -523,5 +645,271 @@ mod tests {
         assert!(hot.origins_valid());
         hot.allowed_origins.push("https://c.com\"".into());
         assert!(!hot.origins_valid());
+    }
+
+    /// Every env knob `HotConfig::from_env` reads. The env-seed tests below
+    /// clear all of them first and restore them after — env is process-global,
+    /// so a left-behind value would leak into the other `from_env` tests.
+    const HOT_ENV_KEYS: [&str; 10] = [
+        "RTDB_ALLOWED_ORIGINS",
+        "RTDB_SESSION_TTL_DAYS",
+        "RTDB_MAX_FILE_SIZE",
+        "RTDB_IDEMPOTENCY_TTL_MS",
+        "RTDB_MAX_TABLES_PER_DB",
+        "RTDB_MAX_STORAGE_BYTES_PER_DB",
+        "RTDB_MAX_SUBS_PER_DB",
+        "RTDB_CHANGE_LOG_MAX_ROWS",
+        "RTDB_RATE_LIMIT_PER_TOKEN_RPM",
+        "RTDB_RATE_LIMIT_PER_DB_RPM",
+    ];
+
+    /// Clears the hot knobs, runs `body`, then restores each to its prior
+    /// state whether `body` panics or not.
+    fn with_hot_env<R>(body: impl FnOnce() -> R) -> R {
+        let saved: Vec<Option<String>> =
+            HOT_ENV_KEYS.iter().map(|k| std::env::var(k).ok()).collect();
+        let restore = move || {
+            for (key, value) in HOT_ENV_KEYS.iter().zip(&saved) {
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        };
+        unsafe {
+            for key in HOT_ENV_KEYS {
+                std::env::remove_var(key);
+            }
+        }
+        // A panic inside `body` would skip the restore below and poison the
+        // env for every later `from_env` test; the guard runs it either way.
+        struct Restore(Box<dyn Fn()>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let _restore = Restore(Box::new(restore));
+        body()
+    }
+
+    fn from_env_err() -> String {
+        HotConfig::from_env().expect_err("must fail boot")
+    }
+
+    /// The shared rules carry the PATCH handler's exact messages: moving them
+    /// out of the handler left that surface byte-identical.
+    #[test]
+    fn shared_rules_speak_the_patch_wire_names() {
+        assert_eq!(
+            check_session_ttl_days("sessionTtlDays", 0).unwrap_err(),
+            "sessionTtlDays must be >= 1"
+        );
+        assert_eq!(
+            check_max_file_size("maxFileSize", 0).unwrap_err(),
+            "maxFileSize must be > 0"
+        );
+        assert_eq!(
+            check_max_file_size("maxFileSize", HARD_MAX_FILE_SIZE + 1).unwrap_err(),
+            format!("maxFileSize must be <= {HARD_MAX_FILE_SIZE} bytes (hard ceiling)")
+        );
+        assert_eq!(
+            check_idempotency_ttl_ms("idempotencyTtlMs", -1).unwrap_err(),
+            "idempotencyTtlMs must be > 0"
+        );
+        assert_eq!(
+            normalize_change_log_max_rows(5),
+            crate::change_log::MIN_MAX_ROWS
+        );
+    }
+
+    /// Unset knobs seed the documented defaults.
+    #[test]
+    #[serial_test::serial]
+    fn hot_env_defaults_when_unset() {
+        with_hot_env(|| {
+            let hot = HotConfig::from_env().expect("defaults seed");
+            assert!(hot.allowed_origins.is_empty());
+            assert_eq!(hot.session_ttl_days, 30);
+            assert_eq!(hot.max_file_size, 50 * 1024 * 1024);
+            assert_eq!(
+                hot.idempotency_ttl_ms,
+                crate::mutation_log::DEFAULT_DEDUP_TTL_MS
+            );
+            assert_eq!(hot.max_tables_per_db, 0);
+            assert_eq!(hot.max_storage_bytes_per_db, 0);
+            assert_eq!(hot.max_subs_per_db, 0);
+            assert_eq!(hot.change_log_max_rows, crate::change_log::DEFAULT_MAX_ROWS);
+            assert_eq!(hot.per_token_rpm, 0);
+            assert_eq!(hot.per_db_rpm, 0);
+        });
+    }
+
+    /// RT-021: a present-but-unparseable value fails boot naming the variable.
+    /// Each of these used to fall back silently — the two rate limits to `0`,
+    /// i.e. unlimited.
+    #[test]
+    #[serial_test::serial]
+    fn unparseable_hot_knob_fails_boot_naming_the_variable() {
+        with_hot_env(|| {
+            for key in HOT_ENV_KEYS.into_iter().skip(1) {
+                for bad in ["1200rpm", "12,000", "", " "] {
+                    unsafe { std::env::set_var(key, bad) };
+                    let err = from_env_err();
+                    assert!(
+                        err.contains(key),
+                        "{key}={bad:?}: error names the var: {err}"
+                    );
+                    assert!(
+                        err.contains(bad.trim()),
+                        "{key}: error names the value: {err}"
+                    );
+                }
+                // Start the next key from a clean env, so the error under test
+                // is always this key's and not one left behind.
+                unsafe { std::env::remove_var(key) };
+            }
+        });
+    }
+
+    /// RT-021: env can't seed a value `PATCH /admin/config` rejects. The rule
+    /// text is the same shared one, so the errors match the PATCH messages.
+    #[test]
+    #[serial_test::serial]
+    fn hot_env_rejects_what_patch_rejects() {
+        with_hot_env(|| {
+            let over_ceiling = (HARD_MAX_FILE_SIZE + 1).to_string();
+            for (key, bad) in [
+                ("RTDB_SESSION_TTL_DAYS", "0"),
+                ("RTDB_SESSION_TTL_DAYS", "-1"),
+                ("RTDB_MAX_FILE_SIZE", "0"),
+                ("RTDB_MAX_FILE_SIZE", over_ceiling.as_str()),
+                ("RTDB_IDEMPOTENCY_TTL_MS", "0"),
+                ("RTDB_IDEMPOTENCY_TTL_MS", "-1"),
+            ] {
+                // One bad value at a time, so the reported error is this case's.
+                for clear in [
+                    "RTDB_SESSION_TTL_DAYS",
+                    "RTDB_MAX_FILE_SIZE",
+                    "RTDB_IDEMPOTENCY_TTL_MS",
+                ] {
+                    unsafe { std::env::remove_var(clear) };
+                }
+                unsafe { std::env::set_var(key, bad) };
+                let err = from_env_err();
+                assert!(err.starts_with(&format!("{key}={bad} must be")), "{err}");
+                assert!(err.contains("to use the default"), "{err}");
+            }
+            // The boundary values PATCH accepts boot too.
+            unsafe {
+                std::env::set_var("RTDB_SESSION_TTL_DAYS", "1");
+                std::env::set_var("RTDB_MAX_FILE_SIZE", (HARD_MAX_FILE_SIZE).to_string());
+                std::env::set_var("RTDB_IDEMPOTENCY_TTL_MS", "1");
+            }
+            let hot = HotConfig::from_env().expect("boundary values are valid");
+            assert_eq!(hot.session_ttl_days, 1);
+            assert_eq!(hot.max_file_size, HARD_MAX_FILE_SIZE);
+            assert_eq!(hot.idempotency_ttl_ms, 1);
+        });
+    }
+
+    /// RT-021: an origin the CORS layer could never match fails boot naming
+    /// the entry, instead of silently breaking CORS (and the OAuth `begin`
+    /// allowlist) for that origin.
+    #[test]
+    #[serial_test::serial]
+    fn invalid_env_origin_fails_boot() {
+        with_hot_env(|| {
+            unsafe {
+                std::env::set_var(
+                    "RTDB_ALLOWED_ORIGINS",
+                    "https://ok.example, https://bad.example/",
+                )
+            };
+            let err = from_env_err();
+            assert!(err.contains("RTDB_ALLOWED_ORIGINS"), "{err}");
+            assert!(err.contains("https://bad.example/"), "{err}");
+
+            unsafe {
+                std::env::set_var(
+                    "RTDB_ALLOWED_ORIGINS",
+                    "https://ok.example , ,https://two.example:8443",
+                )
+            };
+            let hot = HotConfig::from_env().expect("valid origins seed");
+            assert_eq!(
+                hot.allowed_origins,
+                ["https://ok.example", "https://two.example:8443"]
+            );
+        });
+    }
+
+    /// Valid overrides parse, and the change-log floor normalizes exactly as
+    /// the PATCH handler does.
+    #[test]
+    #[serial_test::serial]
+    fn hot_env_overrides_parse_and_change_log_normalizes() {
+        with_hot_env(|| {
+            unsafe {
+                std::env::set_var("RTDB_MAX_TABLES_PER_DB", "3");
+                std::env::set_var("RTDB_MAX_STORAGE_BYTES_PER_DB", "1073741824");
+                std::env::set_var("RTDB_MAX_SUBS_PER_DB", "42");
+                std::env::set_var("RTDB_RATE_LIMIT_PER_TOKEN_RPM", "1200");
+                std::env::set_var("RTDB_RATE_LIMIT_PER_DB_RPM", "12000");
+                std::env::set_var("RTDB_CHANGE_LOG_MAX_ROWS", "5");
+            }
+            let hot = HotConfig::from_env().expect("valid overrides seed");
+            assert_eq!(hot.max_tables_per_db, 3);
+            assert_eq!(hot.max_storage_bytes_per_db, 1_073_741_824);
+            assert_eq!(hot.max_subs_per_db, 42);
+            assert_eq!(hot.per_token_rpm, 1200);
+            assert_eq!(hot.per_db_rpm, 12_000);
+            assert_eq!(hot.change_log_max_rows, crate::change_log::MIN_MAX_ROWS);
+
+            unsafe { std::env::set_var("RTDB_CHANGE_LOG_MAX_ROWS", "0") };
+            let hot = HotConfig::from_env().expect("0 restores the default");
+            assert_eq!(hot.change_log_max_rows, crate::change_log::DEFAULT_MAX_ROWS);
+        });
+    }
+
+    /// IMP-003: only a knob that is set in env AND differs from what the
+    /// persisted row pins is reported. A row value that differs from an unset
+    /// knob's default is the documented workflow, not an ignored edit.
+    #[test]
+    #[serial_test::serial]
+    fn overridden_env_knobs_reports_only_set_knobs_the_row_changes() {
+        with_hot_env(|| {
+            unsafe {
+                std::env::set_var("RTDB_RATE_LIMIT_PER_DB_RPM", "555");
+                std::env::set_var("RTDB_MAX_SUBS_PER_DB", "7");
+                std::env::set_var("RTDB_ALLOWED_ORIGINS", "");
+            }
+            let env_seed = HotConfig::from_env().expect("env seed");
+            let mut effective = env_seed.clone();
+            effective.per_db_rpm = 0;
+            effective.session_ttl_days = 7;
+            effective.allowed_origins = vec!["https://row.example".into()];
+            assert_eq!(
+                overridden_env_knobs(&env_seed, &effective),
+                vec![
+                    OverriddenEnvKnob {
+                        key: "RTDB_ALLOWED_ORIGINS",
+                        env_value: "[]".into(),
+                        persisted_value: r#"["https://row.example"]"#.into(),
+                    },
+                    OverriddenEnvKnob {
+                        key: "RTDB_RATE_LIMIT_PER_DB_RPM",
+                        env_value: "555".into(),
+                        persisted_value: "0".into(),
+                    },
+                ]
+            );
+            assert!(
+                overridden_env_knobs(&env_seed, &env_seed).is_empty(),
+                "a row that changes nothing is not reported"
+            );
+        });
     }
 }

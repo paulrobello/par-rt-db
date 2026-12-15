@@ -140,41 +140,22 @@ pub(super) async fn patch_config(
             .filter(|s| !s.is_empty())
             .collect();
     }
+    // The three bounded fields run the same rules the env seed does
+    // (`config::hot`, RT-021), so PATCH and boot can never disagree.
     if let Some(ttl) = patch.session_ttl_days {
-        if ttl < 1 {
-            return Err(RtDbError::bad_request("sessionTtlDays must be >= 1"));
-        }
-        // RT-025: an unbounded TTL overflows the epoch-ms expiry arithmetic
-        // (i64::MAX days × 86_400_000 wraps negative → every session born
-        // expired). 3650 days is 10 years — far past any session policy.
-        if ttl > crate::config::MAX_SESSION_TTL_DAYS {
-            return Err(RtDbError::bad_request(format!(
-                "sessionTtlDays must be <= {} (10 years)",
-                crate::config::MAX_SESSION_TTL_DAYS
-            )));
-        }
+        // RT-021: the same rules the env seed enforces, ceiling included
+        // (RT-025's 3650 cap lives inside check_session_ttl_days).
+        crate::config::check_session_ttl_days("sessionTtlDays", ttl)
+            .map_err(RtDbError::bad_request)?;
         next.session_ttl_days = ttl;
     }
     if let Some(size) = patch.max_file_size {
-        if size == 0 {
-            return Err(RtDbError::bad_request("maxFileSize must be > 0"));
-        }
-        // SEC-008: reject an over-ceiling value at PATCH time so the persisted
-        // row can't advertise a limit `http_api` silently clamps back down to
-        // `HARD_MAX_FILE_SIZE` (2 GiB). Without this, the configured value
-        // and the enforced value disagree.
-        if size > crate::config::HARD_MAX_FILE_SIZE {
-            return Err(RtDbError::bad_request(format!(
-                "maxFileSize must be <= {} bytes (hard ceiling)",
-                crate::config::HARD_MAX_FILE_SIZE
-            )));
-        }
+        crate::config::check_max_file_size("maxFileSize", size).map_err(RtDbError::bad_request)?;
         next.max_file_size = size;
     }
     if let Some(ttl) = patch.idempotency_ttl_ms {
-        if ttl <= 0 {
-            return Err(RtDbError::bad_request("idempotencyTtlMs must be > 0"));
-        }
+        crate::config::check_idempotency_ttl_ms("idempotencyTtlMs", ttl)
+            .map_err(RtDbError::bad_request)?;
         next.idempotency_ttl_ms = ttl;
     }
     // Unsigned u32 fields reject negative/overflow values during extraction.
@@ -191,14 +172,8 @@ pub(super) async fn patch_config(
     if let Some(cap) = patch.max_tables_per_db {
         next.max_tables_per_db = cap;
     }
-    // Change-feed retention: 0 restores the default; anything else clamps to
-    // MIN_MAX_ROWS (a floor of a few dozen rows would expire every cursor).
     if let Some(cap) = patch.change_log_max_rows {
-        next.change_log_max_rows = if cap == 0 {
-            crate::change_log::DEFAULT_MAX_ROWS
-        } else {
-            cap.max(crate::change_log::MIN_MAX_ROWS)
-        };
+        next.change_log_max_rows = crate::config::normalize_change_log_max_rows(cap);
     }
     if let Some(cap) = patch.max_storage_bytes_per_db {
         next.max_storage_bytes_per_db = cap;

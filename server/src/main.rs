@@ -19,6 +19,13 @@ async fn main() {
         eprintln!("failed to load configuration: {err}");
         std::process::exit(1);
     });
+    // The hot settings are seeded from env, so their knobs are boot knobs
+    // too: parsed here, with the rest, so a bad value exits before any
+    // connection is opened (RT-021).
+    let env_hot = rtdb_server::config::HotConfig::from_env().unwrap_or_else(|err| {
+        eprintln!("failed to load configuration: {err}");
+        std::process::exit(1);
+    });
 
     // ENH-018: install the global tracing subscriber. Default build → stdout
     // fmt layer (byte-compatible with pre-ENH-018 behavior). `otel` feature +
@@ -197,9 +204,18 @@ async fn main() {
     // error — `load_hot` overlays it onto the env seed field by field, so an
     // operator's persisted PATCH survives a release that adds a setting. Only a
     // DB error or a structurally invalid row falls back wholesale, logged.
-    let env_hot = rtdb_server::config::HotConfig::from_env();
     let hot = match rtdb_server::config::load_hot(&pool, &env_hot).await {
-        Ok(Some(h)) => h,
+        Ok(Some(h)) => {
+            // IMP-003: the overlay is documented ("hot config beats env") but
+            // used to leave no trace in the log. Say so once, then name every
+            // env knob the row overrides.
+            tracing::info!(
+                "hot config: the persisted rtdb_config row is overlaid on env; env edits to \
+                 the hot settings take effect only through PATCH /admin/config"
+            );
+            rtdb_server::config::warn_env_overridden(&env_hot, &h);
+            h
+        }
         Ok(None) => env_hot,
         Err(e) => {
             tracing::warn!(error = %e, "failed to load rtdb_config; falling back to env defaults");
@@ -212,6 +228,7 @@ async fn main() {
     let drain_bound = std::time::Duration::from_millis(config.shutdown_drain_ms);
     let trusted_proxy = config.trusted_proxy;
     let state = AppState::new(pool, config, hot);
+    rtdb_server::log_spa_mode(state.config.static_dir.as_deref());
 
     // The managed backup task (see the block above for why it waits for
     // `AppState`): each dump opens the shared schema gate's backup window so

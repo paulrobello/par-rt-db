@@ -18,6 +18,7 @@ VPS and no reverse proxy is needed — TLS is terminated at Cloudflare's edge.
 - [Capacity planning: the per-database write budget](#capacity-planning-the-per-database-write-budget)
 - [Host machine authorization rollout](#host-machine-authorization-rollout)
 - [Postgres image](#postgres-image)
+- [Postgres memory under database churn](#postgres-memory-under-database-churn)
 - [Collation](#collation)
 - [Subscription-invalidation observability](#subscription-invalidation-observability)
 - [Monitoring](#monitoring)
@@ -403,6 +404,79 @@ has been live in prod since 2026-07-25 (vector 0.8.5); do not downgrade this
 image to bare `postgres:17`, or vector indexes will fail to compile on schema
 push.
 
+## Postgres memory under database churn
+
+Creating and dropping databases is DDL churn on the system catalogs: each
+`create-db` adds a schema with seven side tables and their indexes, each
+`push-schema` adds tables and indexes, and `delete-db` drops the schema with
+`CASCADE`. Nothing in the server retains a dropped database — `delete-db`
+evicts the schema-cache entry, drops its subscriptions, shuts down its
+committer (and the per-db tasks behind it), and evicts the quota cache — but
+**Postgres keeps memory until the backend that used it exits**. A backend that
+has churned through many short-lived schemas holds on to its heap, and the
+pages it read or wrote stay in the page cache until the kernel needs them.
+
+The server relies on pool recycling for the first part. The pool build does
+not override sqlx's defaults, so a connection lives at most 30 minutes, and
+one idle for 10 minutes is closed at the next sweep (every 10 minutes), down
+to the 5-connection warm floor: no backend accumulates indefinitely, and the
+connections a burst opened go away within 20 minutes of it.
+
+Measured 2026-12-14 (adversarial round 1 RT-009) on a `pgvector/pgvector:pg17`
+container capped at 1200 MiB, stock settings (`shared_buffers` 128 MiB), server
+pool ceiling 75, 900 sequential create-db → push-schema (two tables, five
+btree indexes, one search index, one vector index) → two inserts → delete-db
+cycles — about three wire-corpus runs:
+
+| cycles | container total | page cache | reclaimable slab | backend anon | shared buffers |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 127 MiB | 107 MiB | 5 MiB | 13 MiB | 28 MiB |
+| 300 | 312 MiB | 217 MiB | 48 MiB | 45 MiB | 36 MiB |
+| 600 | 468 MiB | 318 MiB | 91 MiB | 57 MiB | 36 MiB |
+| 900 | 625 MiB | 422 MiB | 133 MiB | 68 MiB | 38 MiB |
+
+No OOM kill, zero request errors, five or six pooled backends throughout.
+About 0.55 MiB accrues per cycle, and over four fifths of it is page cache
+plus reclaimable slab, which the kernel reclaims under pressure. What it
+cannot reclaim — backend anonymous memory, shared buffers, page tables — was
+about 110 MiB after 900 cycles.
+
+Idle afterwards, a live backend does not shrink: through 11 minutes idle after
+a 40-cycle burst the six backends held their 39.6 MiB of anonymous memory
+unchanged and the container stayed at 540 MiB. It goes with the backend: once
+the server disconnected, `anon` fell from 46 to 17 MiB, while the page cache
+stayed at 416 MiB until the kernel needs it. A high `docker stats` figure
+after churn is therefore mostly cache; `anon` in the container's cgroup
+`memory.stat` is the number that matters.
+
+Size the container for the part that is not reclaimable:
+
+- `shared_buffers` (128 MiB by default) and the lock table.
+- Each live backend: 4–6 MiB fresh, about 12 MiB on the busiest backend after
+  900 churn cycles. Count every backend that can be open at once:
+  `RTDB_POOL_MAX_CONNECTIONS` (75 by default), the per-replica lease and
+  listeners under `RTDB_MULTI_INSTANCE`, and autovacuum workers (up to
+  `autovacuum_max_workers` × `autovacuum_work_mem`, 3 × 64 MiB by default).
+  With the defaults that is roughly 1.2 GiB before the page cache gets any
+  room, so a 1200 MiB cap has no headroom once the pool is full. Give the
+  postgres container about 2 GiB, or lower `RTDB_POOL_MAX_CONNECTIONS` and
+  `autovacuum_work_mem` to fit a smaller one.
+- The page cache needs room for write-back as well. Under a cap that is too
+  tight, a checkpoint competes with the backends for the limit and the OOM
+  killer takes the largest backend (signal 9), which puts every database on
+  the instance into crash recovery.
+
+The report that opened RT-009 — postgres OOM-killed three times under a
+1200 MiB cap, once per corpus run — did not reproduce in the measurement
+above, with the same image and the same cap. Reaching the cap therefore takes
+something that run did not have, most plausibly a full pool (tens of live
+backends) or a write-back stall. If it recurs, capture these before
+restarting: `docker stats`, the backend count
+(`SELECT count(*) FROM pg_stat_activity`), and the container's cgroup
+`memory.stat` (`anon`, `file`, `file_dirty`, `shmem`, `slab`). Those separate
+"backends" (`anon`) from "write-back" (`file_dirty`) from "cache" (`file`,
+reclaimable).
+
 ## Collation
 
 The cluster initializes with a deterministic, versionless collation
@@ -767,6 +841,12 @@ the bun/vite build and copies `dist/` to `/app/dashboard-dist`, and
 - Same-origin serving means the dashboard needs **no `RTDB_ALLOWED_ORIGINS`
   entry** of its own.
 - Unset/empty `RTDB_STATIC_DIR` (or a missing dir) ⇒ API-only, no SPA served.
+  Compose distinguishes the two: a line that is **absent** from `.env` keeps
+  the bundled console (`/app/dashboard-dist` is the Compose default), while an
+  explicitly **empty** `RTDB_STATIC_DIR=` line selects API-only. The boot log
+  states which mode the server came up in — console served, API-only because
+  the knob is unset, or a WARN for API-only because the configured directory
+  does not exist.
 
 ## Admin bootstrap (after first deploy)
 
@@ -831,7 +911,10 @@ Enable the built-in managed backup loop with `RTDB_BACKUP_ENABLED=true`
 another persistent path. The generic server and `.env.example` default remains
 `./backups`, which resolves to `/backups` in the image's default `/` working
 directory. See `BackupConfig::from_env` in `server/src/config/backup.rs` and
-`.env.example` for the full semantics and reference values. The Docker image
+`.env.example` for the full semantics and reference values. While backups are
+enabled the cron is validated at boot: a malformed expression, or one with no
+future fire time (`0 0 31 2 *`), aborts startup naming `RTDB_BACKUP_CRON`
+rather than running healthy with backups that never fire. The Docker image
 creates `/backups` owned by UID 10001 with mode 0700 before switching to the
 non-root server user, so a newly created Compose volume is writable. The image
 installs the pinned PostgreSQL 17 client (`postgresql-client-17`) so its
@@ -994,6 +1077,10 @@ Common operator symptoms on the live deploy:
   [Hot config beats env](#hot-config-beats-env): once any `PATCH /admin/config`
   has been applied, the persisted `rtdb_config` row overlays env on every boot.
   Change the value via `PATCH /admin/config` or the dashboard Settings page.
+  The boot log names each overridden knob with a WARN —
+  `hot knob ignored on boot … knob=RTDB_RATE_LIMIT_PER_DB_RPM env_value=555
+  persisted_value=0` — so `docker logs <server> | grep 'hot knob ignored'`
+  lists every env edit that is not in effect.
 - **Boot fails with "RTDB_ADMIN_KEY is set to an obvious placeholder" (or the
   min-length error).** SEC-110's boot gate rejects an empty key, a key under
   16 characters, and a denylist of copy-paste placeholders
@@ -1002,7 +1089,16 @@ Common operator symptoms on the live deploy:
 - **Boot fails on a malformed numeric env value.** Every `RTDB_*` knob parsed
   as a number (timeouts, caps, intervals) aborts startup naming the offending
   variable — fix the value in `.env`; the server does not silently fall back
-  to the default.
+  to the default. The ten hot settings' knobs are included and go further:
+  any value `PATCH /admin/config` would reject (a negative
+  `RTDB_IDEMPOTENCY_TTL_MS`, a `0` session TTL, a `maxFileSize` over the
+  2 GiB ceiling) fails startup the same way.
+- **Boot fails with `RTDB_BACKUP_CRON=… is not a usable 5-field cron
+  expression`.** The backup cron is checked at startup while
+  `RTDB_BACKUP_ENABLED=true`. Fix the expression, or unset it for the default
+  daily 03:00 UTC schedule. Before this check a bad expression booted healthy
+  and logged `backup cron invalid; sleeping` once a minute with no dump ever
+  written.
 - **Dashboard shows the old SPA after a frontend change.** The SPA is baked into
   the server image, not a live-mounted volume — a frontend change ships only via
   `BUILDX_BUILDER=par-rt-db-builder docker compose up -d --build` (image rebuild

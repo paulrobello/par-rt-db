@@ -51,10 +51,11 @@ pub async fn run_backup_task(
         let next = match scheduler::next_fire(&cron, now, None) {
             Ok(t) => t,
             Err(err) => {
-                // An invalid cron expression was accepted at boot because
-                // validation is deferred to `next_fire`. Re-fire on a short
-                // timer so a bad config surfaces in logs without spinning, and
-                // so fixing the env + restarting catches up promptly.
+                // Unreachable from a booted server: `BackupConfig::from_env`
+                // rejects an unusable cron at boot when backups are enabled
+                // (RT-040). Kept for a direct caller of this task — re-fire on
+                // a short timer so a bad expression surfaces in logs without
+                // spinning, and never aborts the server.
                 tracing::warn!(error = %err, cron = %cron, "backup cron invalid; sleeping");
                 let _ = timeout(MAX_BACKUP_SLEEP, tokio::time::sleep(MAX_BACKUP_SLEEP)).await;
                 continue;

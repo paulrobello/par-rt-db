@@ -141,9 +141,52 @@ alter observable behavior on upgrade.
   now be limited on its own. The `rtdb_auth.rate_counters` table schema is
   unchanged (the route folds into `key_text`), so multi-instance deploys need no
   migration.
+- **A malformed hot-config env knob now fails boot (adversarial round 1
+  RT-021).** The ten hot settings' env knobs (`RTDB_ALLOWED_ORIGINS`,
+  `RTDB_SESSION_TTL_DAYS`, `RTDB_MAX_FILE_SIZE`, `RTDB_IDEMPOTENCY_TTL_MS`,
+  `RTDB_MAX_TABLES_PER_DB`, `RTDB_MAX_STORAGE_BYTES_PER_DB`,
+  `RTDB_MAX_SUBS_PER_DB`, `RTDB_CHANGE_LOG_MAX_ROWS`,
+  `RTDB_RATE_LIMIT_PER_TOKEN_RPM`, `RTDB_RATE_LIMIT_PER_DB_RPM`) parsed with
+  `unwrap_or(default)`, so a typo silently became the default — for the two
+  rate limits `0`, i.e. unlimited, while `RTDB_IDEMPOTENCY_TTL_MS=-1` disabled
+  mutation dedup outright. They now go through `env_parsed` like every other
+  numeric knob and are held to the field rules `PATCH /admin/config` applies,
+  which the handler and the env seed now share; boot exits naming the
+  variable. PATCH responses are unchanged. **Migration:** a deployment that
+  boots today on a value PATCH rejects must fix it before upgrading —
+  `RTDB_SESSION_TTL_DAYS` below 1, `RTDB_IDEMPOTENCY_TTL_MS` at or below 0,
+  `RTDB_MAX_FILE_SIZE` at 0 or above the 2 GiB hard ceiling (previously
+  clamped silently), or a malformed `RTDB_ALLOWED_ORIGINS` entry. The error
+  names the variable and the remedy.
+- **`RTDB_STATIC_DIR=` (empty) now selects API-only in the shipped Compose
+  file (adversarial round 1 RT-037).** The line read
+  `${RTDB_STATIC_DIR:-/app/dashboard-dist}`, and `:-` substitutes on an empty
+  value as well as an unset one — so the documented "override to `""` for an
+  API-only deploy" was unreachable, and `.env.example`'s own blank
+  `RTDB_STATIC_DIR=` served the console anyway. It is now
+  `${RTDB_STATIC_DIR-/app/dashboard-dist}`: an empty value reaches the server
+  and yields API-only, an absent line still yields the bundled console, and
+  `env-drift-check` fails if the `:-` form comes back. The boot log also
+  states which mode the server came up in, including a WARN when a configured
+  directory does not exist (previously a silent 404). **Migration:** a
+  deployment that copied `.env.example` verbatim and relies on the console
+  must delete the blank `RTDB_STATIC_DIR=` line or set it to
+  `/app/dashboard-dist`, or the console disappears on the next upgrade.
 
 ### Added
 
+- **Boot names every hot-config env knob a persisted row overrides
+  (adversarial round 1 IMP-003).** Once any `PATCH /admin/config` has been
+  applied, the `rtdb_config` row is overlaid on env at every boot —
+  documented, but it left no trace in the log, so an operator who edited
+  `RTDB_RATE_LIMIT_PER_DB_RPM` and recreated the container saw the old value
+  with nothing to explain it. Boot now logs one INFO line when the row is
+  applied and a WARN per knob that is set in env and differs from the row:
+  `hot knob ignored on boot … knob=RTDB_RATE_LIMIT_PER_DB_RPM env_value=555
+  persisted_value=0`. A knob that is unset in env is not reported. Per-field
+  provenance in `GET /admin/config` (the finding's second half) is not in
+  this change: the Python client strict-decodes that response
+  (`extra="forbid"`), so an additive field there needs a six-client mirror.
 - **Two new local checkall gates and pinned swift scanners (`4eb8afc`,
   ENH-056/ENH-057).** `changelog-check` fails when a user-visible commit
   since the recorded baseline lacks a `[Unreleased]` SHA citation or a
@@ -1079,6 +1122,21 @@ alter observable behavior on upgrade.
   JSON body error on every route is reported since RT-035; replacing it
   with a fixed message only here would make this one field less
   diagnosable than the rest.
+- **`RTDB_POOL_MAX_CONNECTIONS=0` fails boot with a named error instead of
+  panicking (adversarial round 1 RT-039).** The knob had no lower bound, so a
+  zero passed `Config::from_env` and the pool build died inside sqlx's queue
+  constructor (`capacity must be non-zero`) — an opaque crash loop under
+  `restart: unless-stopped`. Boot now exits with `failed to load
+  configuration: RTDB_POOL_MAX_CONNECTIONS must be >= 1 (got 0); raise it or
+  unset it to use the default (75)`.
+- **An unusable `RTDB_BACKUP_CRON` fails boot while backups are enabled
+  (adversarial round 1 RT-040).** `RTDB_BACKUP_ENABLED=true` with a malformed
+  cron booted healthy: the backup task logged `backup cron invalid; sleeping`
+  once a minute and never wrote a dump, so the missing backups surfaced only
+  when a restore was needed. The cron now goes through the scheduler's own
+  calculator at config load and boot exits naming the variable — which also
+  rejects a well-formed expression with no future fire time (`0 0 31 2 *`).
+  With backups disabled the cron is still unchecked.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare
@@ -1351,6 +1409,18 @@ alter observable behavior on upgrade.
 
 ### Documentation
 
+- **Postgres memory under database churn documented; RT-009 not reproduced
+  (adversarial round 1 RT-009).** The finding reported postgres OOM-killed
+  under a 1200 MiB cap, once per wire-corpus run, with memory not returned
+  after database deletion. Measured with the same image and the same cap: 900
+  create-db → push-schema → insert → delete-db cycles, six pooled backends,
+  the container at 127 → 625 MiB, over four fifths of it page cache and
+  reclaimable slab, and no OOM. Two of the suggested fixes were already in
+  place — `delete-db` drops the per-database committer, subscriptions,
+  schema-cache and quota entries, and the pool recycles connections on sqlx's
+  defaults (30-minute lifetime, 10-minute idle). `deploy/README.md` now
+  carries the measurement and a sizing rule for the part the kernel cannot
+  reclaim.
 - **2026-11-04 audit documentation sweep (DOC-001..011 + ARC-004).**
   kotlin-client added to every hub doc with counts recounted from the tree
   (10 packages, 6 SDKs, 7 wire implementations, 7 runners); the gate
