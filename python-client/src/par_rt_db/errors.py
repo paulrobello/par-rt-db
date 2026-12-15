@@ -33,6 +33,7 @@ class ErrorCode(StrEnum):
     #: Server overload: pool-acquire timeouts fast-fail as capacity, not a
     #: bug (HTTP 503); clients retry with backoff.
     OVERLOADED = "OVERLOADED"
+    NOT_CONFIGURED = "NOT_CONFIGURED"
 
 
 _STATUS: dict[ErrorCode, int] = {
@@ -50,6 +51,7 @@ _STATUS: dict[ErrorCode, int] = {
     ErrorCode.CURSOR_EXPIRED: 410,
     ErrorCode.READ_ONLY: 409,
     ErrorCode.OVERLOADED: 503,
+    ErrorCode.NOT_CONFIGURED: 503,
 }
 
 

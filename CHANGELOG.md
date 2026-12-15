@@ -851,6 +851,13 @@ alter observable behavior on upgrade.
   Pre-upgrade bare nonces fail closed and self-heal on the next dashboard
   poll; the login/OAuth-session/anonymous mint paths sign too. Bearer
   requests are unaffected (they never relied on the ambient cookie).
+- **OAuth begin with an unconfigured provider answers `NOT_CONFIGURED`
+  (503) before any origin validation (adversarial round 1 RT-036).** The
+  route previously answered 400 "missing origin" when the provider wasn't
+  even configured, and its 503 carried code INTERNAL. The `origin` param is
+  now optional, the provider check runs first, and the new wire code
+  `NOT_CONFIGURED` (HTTP 503) names the server-state condition; mirrored in
+  all six clients' error-code tables.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

@@ -20,7 +20,8 @@ export type RtDbErrorCode =
   | "UNSUPPORTED_PROTOCOL"
   | "CURSOR_EXPIRED"
   | "READ_ONLY"
-  | "OVERLOADED";
+  | "OVERLOADED"
+  | "NOT_CONFIGURED";
 
 /**
  * Every {@link RtDbErrorCode}, in fixture order — the closed set, generated
@@ -41,4 +42,5 @@ export const ALL_ERROR_CODES: readonly RtDbErrorCode[] = [
   "CURSOR_EXPIRED",
   "READ_ONLY",
   "OVERLOADED",
+  "NOT_CONFIGURED",
 ];

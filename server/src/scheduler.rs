@@ -994,6 +994,11 @@ pub async fn claim_external(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    // UPDATE..RETURNING yields rows in no defined order; restore the
+    // candidates' due_at ordering (id tie-break) so claims come back
+    // oldest-due-first, matching the pre-RT-018 single-CTE behavior.
+    let mut rows = rows;
+    rows.sort_by(|a, b| (a.2, &a.0).cmp(&(b.2, &b.0)));
     rows.into_iter()
         .map(
             |(

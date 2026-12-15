@@ -307,7 +307,13 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub(super) fn unconfigured_response(name: &str) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(RtDbError::internal(format!("{name} oauth not configured"))),
+        // RT-036: NOT_CONFIGURED, not INTERNAL — the login surface is
+        // intentionally off, a server-state condition a client can branch
+        // on, not a server fault.
+        Json(RtDbError::new(
+            crate::error::ErrorCode::NotConfigured,
+            format!("{name} oauth not configured"),
+        )),
     )
         .into_response()
 }

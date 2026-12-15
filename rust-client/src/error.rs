@@ -48,6 +48,10 @@ pub enum ErrorCode {
     /// `"OVERLOADED"` (HTTP 503): a pool-acquire timeout is server capacity
     /// saturation, not a bug — clients retry with backoff.
     Overloaded,
+    /// Mirrors server `error::ErrorCode::NotConfigured`. Serialized
+    /// `"NOT_CONFIGURED"` (HTTP 503): an optional integration (e.g. OAuth
+    /// login) is configured OFF — a server-state condition, not a fault.
+    NotConfigured,
 }
 
 #[path = "error_codes_gen.rs"]
@@ -60,7 +64,7 @@ impl ErrorCode {
     /// `error_codes_corpus_matches_enum` below, and the exhaustive match in
     /// that test's `corpus_status` makes a variant added without a corpus row
     /// a compile error rather than a silent omission.
-    pub const ALL: [ErrorCode; 14] = [
+    pub const ALL: [ErrorCode; 15] = [
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
         ErrorCode::NotFound,
@@ -75,6 +79,7 @@ impl ErrorCode {
         ErrorCode::CursorExpired,
         ErrorCode::ReadOnly,
         ErrorCode::Overloaded,
+        ErrorCode::NotConfigured,
     ];
 }
 
@@ -215,6 +220,7 @@ mod tests {
                 ErrorCode::CursorExpired => 410,
                 ErrorCode::ReadOnly => 409,
                 ErrorCode::Overloaded => 503,
+                ErrorCode::NotConfigured => 503,
             }
         }
         let mut from_enum: Vec<(String, u16)> = ErrorCode::ALL

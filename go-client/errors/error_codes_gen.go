@@ -37,6 +37,8 @@ const (
 	CodeReadOnly ErrorCode = "READ_ONLY"
 	//
 	CodeOverloaded ErrorCode = "OVERLOADED"
+	//
+	CodeNotConfigured ErrorCode = "NOT_CONFIGURED"
 )
 
 // httpStatus mirrors wire-corpus/error-codes.json's {code, httpStatus}
@@ -56,6 +58,7 @@ var httpStatus = map[ErrorCode]int{
 	CodeCursorExpired:       410,
 	CodeReadOnly:            409,
 	CodeOverloaded:          503,
+	CodeNotConfigured:       503,
 }
 
 // AllCodes is the closed set, in fixture order.
@@ -75,5 +78,6 @@ func AllCodes() []ErrorCode {
 		CodeCursorExpired,
 		CodeReadOnly,
 		CodeOverloaded,
+		CodeNotConfigured,
 	}
 }

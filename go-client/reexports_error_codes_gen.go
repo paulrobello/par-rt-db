@@ -23,4 +23,5 @@ const (
 	CodeCursorExpired       = errors.CodeCursorExpired
 	CodeReadOnly            = errors.CodeReadOnly
 	CodeOverloaded          = errors.CodeOverloaded
+	CodeNotConfigured       = errors.CodeNotConfigured
 )

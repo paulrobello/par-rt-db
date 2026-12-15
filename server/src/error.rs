@@ -67,6 +67,12 @@ pub enum ErrorCode {
     /// envelope carries no `retryAfter` hint: unlike a rate-limit denial there
     /// is no per-client budget to compute one from. Wire code `OVERLOADED`.
     Overloaded,
+    /// An optional integration is configured OFF — today the OAuth login
+    /// surface with no provider credentials (auth round 1 RT-036). HTTP 503:
+    /// the request is well-formed but the server cannot serve it until an
+    /// operator configures the feature; a server-state condition, not a
+    /// client bug and not a server fault.
+    NotConfigured,
 }
 
 /// Optional `Retry-After` hint, in seconds, attached to a `RateLimited` error.
@@ -239,6 +245,7 @@ impl RtDbError {
             ErrorCode::CursorExpired => StatusCode::GONE,
             ErrorCode::ReadOnly => StatusCode::CONFLICT,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -438,7 +445,7 @@ mod tests {
     /// variant present in the enum but missing from `ALL` or from
     /// `wire-corpus/error-codes.json`.
     fn generate_error_code_table() -> Vec<(&'static str, u16)> {
-        const ALL: [ErrorCode; 14] = [
+        const ALL: [ErrorCode; 15] = [
             ErrorCode::Unauthorized,
             ErrorCode::Forbidden,
             ErrorCode::NotFound,
@@ -453,6 +460,7 @@ mod tests {
             ErrorCode::CursorExpired,
             ErrorCode::ReadOnly,
             ErrorCode::Overloaded,
+            ErrorCode::NotConfigured,
         ];
         fn wire_str(code: ErrorCode) -> &'static str {
             match code {
@@ -470,6 +478,7 @@ mod tests {
                 ErrorCode::CursorExpired => "CURSOR_EXPIRED",
                 ErrorCode::ReadOnly => "READ_ONLY",
                 ErrorCode::Overloaded => "OVERLOADED",
+                ErrorCode::NotConfigured => "NOT_CONFIGURED",
             }
         }
         ALL.iter()

@@ -2915,14 +2915,20 @@ async fn admin_csrf_rejects_tossed_cookie_header_pair() -> anyhow::Result<()> {
         (session.expect("session cookie"), csrf.expect("csrf cookie"))
     };
 
-    let send = |cookie: String, csrf: String| async move {
-        reqwest::Client::new()
-            .post(format!("http://{addr}/admin/create-db"))
-            .header("Cookie", cookie)
-            .header("X-Rtdb-Csrf", csrf)
-            .json(&serde_json::json!({"name": "rt034"}))
-            .send()
-            .await
+    // Unique db name: nextest retries re-run the whole test, and create-db
+    // of an existing name would fail with 400 for an unrelated reason.
+    let db_name = format!("t{}", uuid::Uuid::now_v7().simple());
+    let send = |cookie: String, csrf: String| {
+        let db_name = db_name.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/admin/create-db"))
+                .header("Cookie", cookie)
+                .header("X-Rtdb-Csrf", csrf)
+                .json(&serde_json::json!({"name": db_name}))
+                .send()
+                .await
+        }
     };
     let m = |csrf: String| {
         let cookie = format!("rtdb_session={session}; rtdb-admin-csrf={csrf}");
@@ -2935,14 +2941,42 @@ async fn admin_csrf_rejects_tossed_cookie_header_pair() -> anyhow::Result<()> {
 
     // (b) The correct echo of the signed value passes.
     let resp = m(csrf.clone()).await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
     assert!(
-        resp.status().is_success(),
-        "valid signed nonce must pass, got {}",
-        resp.status()
+        status.is_success(),
+        "valid signed nonce must pass, got {}: {}",
+        status,
+        body
     );
 
     // (c) A bare pre-RT-034 nonce fails closed.
     let resp = m("deadbeef".to_string()).await?;
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+// ===== RT-036: /auth/{provider}/begin answers the provider-configured 503
+// (NOT_CONFIGURED) regardless of the origin param, and the 503 body no
+// longer carries code INTERNAL (adversarial round 1). =====
+#[tokio::test]
+async fn oauth_begin_without_provider_is_not_configured_before_origin() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    // No origin param: still the provider-configured 503, not a 400.
+    let resp = reqwest::get(format!("http://{addr}/auth/github/begin")).await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "NOT_CONFIGURED");
+
+    // With an origin param: same answer (the origin check never runs).
+    let resp = reqwest::get(format!(
+        "http://{addr}/auth/github/begin?origin=http://{addr}"
+    ))
+    .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "NOT_CONFIGURED");
     Ok(())
 }

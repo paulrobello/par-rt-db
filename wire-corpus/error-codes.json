@@ -1,19 +1,65 @@
 {
-  "$comment": "ARC-017: the canonical {code, httpStatus} pairs for every RtDbError wire code, one row per server/src/error.rs ErrorCode variant, in declaration order. server/src/error.rs::tests::error_codes_match_wire_corpus regenerates this table from the enum via an exhaustive match and fails if it drifts. Each of the six clients asserts every code here is known to its own error-code type (and, where the client models an HTTP status, that the status agrees). Update this file in the same change as any ErrorCode add/remove/status change, and mirror the change into all six clients' error-code types — the Go client's table (const block, status map, AllCodes) is generated from this file by 'make gen-error-codes' (ARC-001), and the swift test's expected set is derived from this file at run time.",
-  "codes": [
-    { "code": "UNAUTHORIZED", "httpStatus": 401 },
-    { "code": "FORBIDDEN", "httpStatus": 403 },
-    { "code": "NOT_FOUND", "httpStatus": 404 },
-    { "code": "SCHEMA_VIOLATION", "httpStatus": 422 },
-    { "code": "PRECONDITION_FAILED", "httpStatus": 409 },
-    { "code": "BAD_REQUEST", "httpStatus": 400 },
-    { "code": "INTERNAL", "httpStatus": 500 },
-    { "code": "RATE_LIMITED", "httpStatus": 429 },
-    { "code": "CONFLICT", "httpStatus": 409 },
-    { "code": "QUOTA_EXCEEDED", "httpStatus": 507 },
-    { "code": "UNSUPPORTED_PROTOCOL", "httpStatus": 400 },
-    { "code": "CURSOR_EXPIRED", "httpStatus": 410 },
-    { "code": "READ_ONLY", "httpStatus": 409 },
-    { "code": "OVERLOADED", "httpStatus": 503 }
-  ]
+ "$comment": "ARC-017: the canonical {code, httpStatus} pairs for every RtDbError wire code, one row per server/src/error.rs ErrorCode variant, in declaration order. server/src/error.rs::tests::error_codes_match_wire_corpus regenerates this table from the enum via an exhaustive match and fails if it drifts. Each of the six clients asserts every code here is known to its own error-code type (and, where the client models an HTTP status, that the status agrees). Update this file in the same change as any ErrorCode add/remove/status change, and mirror the change into all six clients' error-code types \u2014 the Go client's table (const block, status map, AllCodes) is generated from this file by 'make gen-error-codes' (ARC-001), and the swift test's expected set is derived from this file at run time.",
+ "codes": [
+  {
+   "code": "UNAUTHORIZED",
+   "httpStatus": 401
+  },
+  {
+   "code": "FORBIDDEN",
+   "httpStatus": 403
+  },
+  {
+   "code": "NOT_FOUND",
+   "httpStatus": 404
+  },
+  {
+   "code": "SCHEMA_VIOLATION",
+   "httpStatus": 422
+  },
+  {
+   "code": "PRECONDITION_FAILED",
+   "httpStatus": 409
+  },
+  {
+   "code": "BAD_REQUEST",
+   "httpStatus": 400
+  },
+  {
+   "code": "INTERNAL",
+   "httpStatus": 500
+  },
+  {
+   "code": "RATE_LIMITED",
+   "httpStatus": 429
+  },
+  {
+   "code": "CONFLICT",
+   "httpStatus": 409
+  },
+  {
+   "code": "QUOTA_EXCEEDED",
+   "httpStatus": 507
+  },
+  {
+   "code": "UNSUPPORTED_PROTOCOL",
+   "httpStatus": 400
+  },
+  {
+   "code": "CURSOR_EXPIRED",
+   "httpStatus": 410
+  },
+  {
+   "code": "READ_ONLY",
+   "httpStatus": 409
+  },
+  {
+   "code": "OVERLOADED",
+   "httpStatus": 503
+  },
+  {
+   "code": "NOT_CONFIGURED",
+   "httpStatus": 503
+  }
+ ]
 }

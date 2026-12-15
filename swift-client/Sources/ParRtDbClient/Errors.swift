@@ -35,6 +35,10 @@ public enum ErrorCode: String, Codable, Sendable, CaseIterable {
     /// Server overload: pool-acquire timeouts surface as capacity, not a
     /// bug (HTTP 503); clients retry with backoff.
     case overloaded = "OVERLOADED"
+    /// An optional integration is configured OFF (e.g. OAuth login with no
+    /// provider credentials) — a server-state condition, not a fault
+    /// (HTTP 503).
+    case notConfigured = "NOT_CONFIGURED"
 }
 
 /// Every failure is this envelope: `{code, message, retryAfter?}` on the wire

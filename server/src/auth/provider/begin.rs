@@ -29,6 +29,10 @@ use super::{
 
 #[derive(Deserialize)]
 pub(super) struct BeginParams {
+    /// RT-036: optional so the provider-configured check runs FIRST — an
+    /// unconfigured provider must answer its 503 whether or not the caller
+    /// sent an origin. An absent origin fails the allowlist check below.
+    #[serde(default)]
     origin: String,
     /// Credential delivery for this login: absent (historical default — token
     /// via poll AND cookie), `cookie` (SEC-207 — cookie only), or `bearer`
