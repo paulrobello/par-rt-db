@@ -1325,3 +1325,107 @@ async fn read_only_token_cannot_manage_schedule() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Drive `/api/query` and `/api/mutate` with an unresolvable bearer and
+/// assert each answers the retryable `OVERLOADED` 503, never a 500.
+async fn assert_data_plane_answers_overloaded(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    label: &str,
+) -> anyhow::Result<()> {
+    for (path, body) in [
+        (
+            "/api/query",
+            json!({"db": "anydb", "query": {"table": "workItems"}}),
+        ),
+        (
+            "/api/mutate",
+            json!({"db": "anydb", "txn": insert_work_item_txn()}),
+        ),
+    ] {
+        let resp = client
+            .post(format!("http://{addr}{path}"))
+            .header("Authorization", "Bearer bogus-token")
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "{label} {path}"
+        );
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "OVERLOADED", "{label} {path}");
+        assert_eq!(
+            body["message"], "server is overloaded; retry with backoff",
+            "{label} {path}"
+        );
+        assert!(body.get("retryAfter").is_none(), "{label} {path}");
+
+        // The admin control plane shares the classification.
+        let resp = client
+            .get(format!("http://{addr}/admin/dbs"))
+            .header("Authorization", "Bearer test-admin-key")
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "{label} {path}"
+        );
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "OVERLOADED", "{label} admin/dbs");
+    }
+
+    // `/healthz` reports the same condition as `postgres: false` at the same
+    // moment — the data plane and the probe must agree on what happened.
+    let resp = client.get(format!("http://{addr}/healthz")).send().await?;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "{label} healthz"
+    );
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["postgres"], false, "{label} healthz");
+    Ok(())
+}
+
+// RT-020: a data-plane request while the backing Postgres is unreachable
+// (stopped container, dropped connection) is an availability condition, not a
+// server bug. It used to answer 500 `INTERNAL`, which clients treat as
+// non-retryable; it now answers the same retryable `OVERLOADED`/503 as a
+// pool-acquire timeout, with a static message that leaks no driver text.
+#[tokio::test]
+async fn postgres_outage_answers_overloaded_503_not_internal_500() -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+
+    // Scenario 1 — Postgres never reachable: a lazily-connected pool aimed at
+    // a host that cannot resolve (the `.invalid` TLD is reserved for this), so
+    // every acquire fails in `sqlx::Error::Io`. A refused *port* is not used on
+    // purpose: sqlx retries `ConnectionRefused` with backoff until the acquire
+    // timeout, which surfaces as `PoolTimedOut` — the pre-existing path.
+    let mut config = crate::common::test_config();
+    config.database_url =
+        "postgres://nobody:nobody@rtdb-no-such-host.invalid:5432/postgres".to_string();
+    let options: sqlx::postgres::PgConnectOptions = config.database_url.parse()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        // Only a bound: a resolver that somehow answers for `.invalid` would
+        // otherwise wait out the 30 s default on each request.
+        .acquire_timeout(std::time::Duration::from_secs(3))
+        .connect_lazy_with(options);
+    let state = rtdb_server::AppState::new(pool, config, crate::common::test_hot());
+    let _bg = crate::common::background_guard(&state);
+    let addr = spawn_app(state).await;
+    assert_data_plane_answers_overloaded(&client, addr, "unreachable postgres").await?;
+
+    // Scenario 2 — Postgres was reachable and went away mid-life: a live
+    // server whose pool is closed, so every acquire fails in `PoolClosed`.
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let _db = fresh_db(&state).await;
+    state.pool.close().await;
+    assert_data_plane_answers_overloaded(&client, addr, "closed pool").await?;
+
+    Ok(())
+}

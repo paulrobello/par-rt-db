@@ -774,7 +774,7 @@ mirrored as the HTTP `Retry-After` header); every other code omits it:
 | `CURSOR_EXPIRED`      | 410         | Change-feed cursor older than the retention window or ahead of the log; resync from `since=0` (see [Change feed](#change-feed)). |
 | `QUOTA_EXCEEDED`      | 507         | Per-database resource cap hit (tables / storage bytes / concurrent subscriptions — ENH-011). |
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`); client-plane document writes are rejected until it is unfrozen. |
-| `OVERLOADED`          | 503         | Server capacity: a connection-pool acquire timeout (pool saturation, typically a backing Postgres stall). The request was fine — retry with backoff; the envelope carries no `retryAfter`. |
+| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall). The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent), so retry with an `idempotencyKey`. |
 
 ## Wire protocol
 

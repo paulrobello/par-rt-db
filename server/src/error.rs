@@ -60,12 +60,16 @@ pub enum ErrorCode {
     /// principle — the database's current state refuses it. Wire code
     /// `READ_ONLY`.
     ReadOnly,
-    /// Server overload: the connection pool could not hand out a connection
+    /// Server unavailable: the connection pool could not hand out a connection
     /// within its acquire timeout (pool saturation, typically a backing
-    /// Postgres stall). HTTP 503: the request is well-formed and authorized —
-    /// the server lacks capacity right now; clients retry with backoff. The
-    /// envelope carries no `retryAfter` hint: unlike a rate-limit denial there
-    /// is no per-client budget to compute one from. Wire code `OVERLOADED`.
+    /// Postgres stall), or the backing Postgres itself is unreachable —
+    /// connection refused, dropped mid-request, or shutting down. HTTP 503:
+    /// the request is well-formed and authorized, the server lacks capacity
+    /// right now, so clients retry with backoff. A 503 on a write does not say
+    /// whether it committed (the connection can drop after the commit was
+    /// sent); an `idempotencyKey` makes the retry safe. The envelope carries
+    /// no `retryAfter` hint: unlike a rate-limit denial there is no per-client
+    /// budget to compute one from. Wire code `OVERLOADED`.
     Overloaded,
 }
 
@@ -210,11 +214,12 @@ impl RtDbError {
         )
     }
 
-    /// Server overload: the connection pool is saturated (backing Postgres
+    /// Server unavailable: the connection pool is saturated (backing Postgres
     /// stall or pool exhaustion) and no connection could be acquired within
-    /// the pool's acquire timeout (HTTP 503). The message is static — pool
-    /// internals never leak into client-facing bodies; the underlying error
-    /// is logged via tracing at the match site.
+    /// the pool's acquire timeout, or the backing Postgres is unreachable
+    /// (HTTP 503). The message is static — pool and driver internals never
+    /// leak into client-facing bodies; the underlying error is logged via
+    /// tracing at the match site.
     pub fn overloaded() -> Self {
         Self::new(
             ErrorCode::Overloaded,
@@ -243,6 +248,32 @@ impl RtDbError {
     }
 }
 
+/// SQLSTATEs for which the backing Postgres could not serve the request:
+/// connection exceptions (class `08`) and the connection-terminating operator
+/// commands — `57P01` admin_shutdown, `57P02` crash_shutdown, `57P03`
+/// cannot_connect_now. Every other class-57 code (such as `57014`
+/// statement_timeout) is a request outcome, not an outage.
+fn is_unavailable_sqlstate(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
+}
+
+/// True for a sqlx error that means no Postgres connection could serve the
+/// request: the server is unreachable (`Io`, `Tls`), a live connection broke
+/// (`Protocol`, `WorkerCrashed`), or the pool is closed.
+fn is_unavailable(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_)
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::WorkerCrashed
+        | sqlx::Error::Protocol(_) => true,
+        _ => err
+            .as_database_error()
+            .and_then(|db| db.code())
+            .is_some_and(|code| is_unavailable_sqlstate(&code)),
+    }
+}
+
 impl From<sqlx::Error> for RtDbError {
     fn from(err: sqlx::Error) -> Self {
         if let Some(db) = err.as_database_error()
@@ -261,6 +292,16 @@ impl From<sqlx::Error> for RtDbError {
             tracing::warn!(
                 error = %err,
                 "pool acquire timed out; responding OVERLOADED"
+            );
+            return Self::overloaded();
+        }
+        if is_unavailable(&err) {
+            // A backing-store outage is an availability condition, not a
+            // server bug: same retryable code as the pool timeout above, so
+            // clients retry instead of dropping writes on a 500.
+            tracing::warn!(
+                error = %err,
+                "postgres unavailable; responding OVERLOADED"
             );
             return Self::overloaded();
         }
@@ -407,6 +448,112 @@ mod tests {
             json!({"code": "OVERLOADED", "message": "server is overloaded; retry with backoff"})
         );
         assert_eq!(err.retry_after_secs, None);
+    }
+
+    /// A database error that carries only a SQLSTATE, so the
+    /// `From<sqlx::Error>` classification can be exercised without inducing a
+    /// live fault.
+    #[derive(Debug)]
+    struct SqlStateError(&'static str);
+
+    impl std::fmt::Display for SqlStateError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "synthetic database error {}", self.0)
+        }
+    }
+
+    impl std::error::Error for SqlStateError {}
+
+    impl sqlx::error::DatabaseError for SqlStateError {
+        fn message(&self) -> &str {
+            "synthetic database error"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.0))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn from_sqlstate(code: &'static str) -> RtDbError {
+        RtDbError::from(sqlx::Error::Database(Box::new(SqlStateError(code))))
+    }
+
+    // RT-020: a Postgres outage (server stopped, connection dropped) used to
+    // land in the Internal catch-all and answer 500, which clients treat as a
+    // non-retryable bug. It is an availability condition, so it answers the
+    // same retryable OVERLOADED/503 as a pool-acquire timeout.
+    #[test]
+    fn connection_class_sqlx_errors_map_to_overloaded_503() {
+        let errors = vec![
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            )),
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Tls("handshake failed".into()),
+            sqlx::Error::WorkerCrashed,
+            sqlx::Error::Protocol("unexpected message".into()),
+        ];
+        for err in errors {
+            let mapped = RtDbError::from(err);
+            assert_eq!(mapped.code, ErrorCode::Overloaded);
+            assert_eq!(mapped.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Static message: driver internals never reach the body.
+            assert_eq!(mapped.message, "server is overloaded; retry with backoff");
+            assert_eq!(mapped.retry_after_secs, None);
+        }
+    }
+
+    #[test]
+    fn outage_sqlstates_map_to_overloaded_503() {
+        for code in [
+            "08000", "08001", "08003", "08004", "08006", "08007", "08P01", "57P01", "57P02",
+            "57P03",
+        ] {
+            let mapped = from_sqlstate(code);
+            assert_eq!(mapped.code, ErrorCode::Overloaded, "sqlstate {code}");
+            assert_eq!(
+                mapped.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sqlstate {code}"
+            );
+        }
+    }
+
+    /// Only an outage is OVERLOADED: a statement that failed on a healthy
+    /// connection (division by zero, statement timeout, too many connections)
+    /// is still a server-side 500 with the generic message.
+    #[test]
+    fn request_outcome_sqlstates_stay_internal() {
+        for code in [
+            "22012", "22P02", "23514", "57014", "53300", "42P01", "25P02",
+        ] {
+            let mapped = from_sqlstate(code);
+            assert_eq!(mapped.code, ErrorCode::Internal, "sqlstate {code}");
+            assert_eq!(
+                mapped.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sqlstate {code}"
+            );
+            assert_eq!(mapped.message, "internal error", "sqlstate {code}");
+        }
+        assert_eq!(from_sqlstate("23505").code, ErrorCode::Conflict);
     }
 
     /// ARC-017: `{code, httpStatus}` for every `ErrorCode` variant, regenerated

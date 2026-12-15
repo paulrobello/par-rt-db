@@ -890,6 +890,21 @@ alter observable behavior on upgrade.
   of 100") on a three-row table with nothing saying why. The message now
   states that an unbounded step counts as 1000 and that a `limit` of at
   most the cap is what makes it pass; the README row documents the same.
+- **A Postgres outage answers 503 `OVERLOADED`, not 500 `INTERNAL`
+  (adversarial round 1 RT-020).** While the backing Postgres is unreachable
+  (stopped container, dropped connection, shutting down), `/api/mutate` and
+  `/api/query` answered 500 `INTERNAL` — the code documented for unexpected
+  server errors — so a client that treats 500 as non-retryable dropped
+  writes and error-rate alerts fired on an infrastructure blip. Only a
+  pool-acquire timeout was classified as `OVERLOADED`. Connection-class
+  sqlx errors (`Io`, `PoolClosed`, `Tls`, `WorkerCrashed`, `Protocol`) and
+  database errors with SQLSTATE class `08` or `57P01`–`57P03` now map to
+  `OVERLOADED`/503 on HTTP and WS alike, logged at `warn` like the pool
+  timeout. A statement that fails on a healthy connection (statement
+  timeout, division by zero, too many connections) stays `INTERNAL`. A 503
+  on a write does not say whether it committed — the connection can drop
+  after the commit was sent — so pass an `idempotencyKey` to make the
+  retry safe.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare
