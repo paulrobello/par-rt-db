@@ -383,6 +383,70 @@ pub async fn reload_hot_into(
     Ok(())
 }
 
+/// An env knob the persisted `rtdb_config` row overrides at boot — see
+/// [`overridden_env_knobs`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct OverriddenEnvKnob {
+    /// The `RTDB_*` variable, e.g. `RTDB_RATE_LIMIT_PER_DB_RPM`.
+    pub key: &'static str,
+    /// What env carries, rendered for the log.
+    pub env_value: String,
+    /// What the row pins instead.
+    pub persisted_value: String,
+}
+
+/// IMP-003: the hot knobs that are SET in env yet not in effect, because the
+/// persisted `rtdb_config` row carries a different value for the same field.
+/// After any `PATCH /admin/config` that row is overlaid onto env on every
+/// boot, so an operator who edits one of these knobs and restarts sees no
+/// change. `env_seed` is what env alone would produce and `effective` the
+/// config after the overlay, so a field the row leaves alone compares equal.
+/// A knob that is merely unset in env is not reported: its default differing
+/// from the row is the documented workflow, not an ignored operator edit.
+pub fn overridden_env_knobs(env_seed: &HotConfig, effective: &HotConfig) -> Vec<OverriddenEnvKnob> {
+    let mut overridden = Vec::new();
+    macro_rules! diff {
+        ($($field:ident => $key:literal),* $(,)?) => {$(
+            if std::env::var_os($key).is_some() && env_seed.$field != effective.$field {
+                overridden.push(OverriddenEnvKnob {
+                    key: $key,
+                    env_value: format!("{:?}", env_seed.$field),
+                    persisted_value: format!("{:?}", effective.$field),
+                });
+            }
+        )*};
+    }
+    diff! {
+        allowed_origins => "RTDB_ALLOWED_ORIGINS",
+        session_ttl_days => "RTDB_SESSION_TTL_DAYS",
+        max_file_size => "RTDB_MAX_FILE_SIZE",
+        idempotency_ttl_ms => "RTDB_IDEMPOTENCY_TTL_MS",
+        max_tables_per_db => "RTDB_MAX_TABLES_PER_DB",
+        max_storage_bytes_per_db => "RTDB_MAX_STORAGE_BYTES_PER_DB",
+        max_subs_per_db => "RTDB_MAX_SUBS_PER_DB",
+        change_log_max_rows => "RTDB_CHANGE_LOG_MAX_ROWS",
+        per_token_rpm => "RTDB_RATE_LIMIT_PER_TOKEN_RPM",
+        per_db_rpm => "RTDB_RATE_LIMIT_PER_DB_RPM",
+    }
+    overridden
+}
+
+/// IMP-003: one WARN per env knob the persisted row overrides at boot. The
+/// overlay itself is documented ("hot config beats env"), but it used to
+/// happen with no log line at all, which left operators chasing a stale value
+/// through env edits that could never apply.
+pub fn warn_env_overridden(env_seed: &HotConfig, effective: &HotConfig) {
+    for knob in overridden_env_knobs(env_seed, effective) {
+        tracing::warn!(
+            knob = knob.key,
+            env_value = %knob.env_value,
+            persisted_value = %knob.persisted_value,
+            "hot knob ignored on boot: the persisted rtdb_config row overrides it; \
+             change it with PATCH /admin/config"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,6 +857,45 @@ mod tests {
             unsafe { std::env::set_var("RTDB_CHANGE_LOG_MAX_ROWS", "0") };
             let hot = HotConfig::from_env().expect("0 restores the default");
             assert_eq!(hot.change_log_max_rows, crate::change_log::DEFAULT_MAX_ROWS);
+        });
+    }
+
+    /// IMP-003: only a knob that is set in env AND differs from what the
+    /// persisted row pins is reported. A row value that differs from an unset
+    /// knob's default is the documented workflow, not an ignored edit.
+    #[test]
+    #[serial_test::serial]
+    fn overridden_env_knobs_reports_only_set_knobs_the_row_changes() {
+        with_hot_env(|| {
+            unsafe {
+                std::env::set_var("RTDB_RATE_LIMIT_PER_DB_RPM", "555");
+                std::env::set_var("RTDB_MAX_SUBS_PER_DB", "7");
+                std::env::set_var("RTDB_ALLOWED_ORIGINS", "");
+            }
+            let env_seed = HotConfig::from_env().expect("env seed");
+            let mut effective = env_seed.clone();
+            effective.per_db_rpm = 0;
+            effective.session_ttl_days = 7;
+            effective.allowed_origins = vec!["https://row.example".into()];
+            assert_eq!(
+                overridden_env_knobs(&env_seed, &effective),
+                vec![
+                    OverriddenEnvKnob {
+                        key: "RTDB_ALLOWED_ORIGINS",
+                        env_value: "[]".into(),
+                        persisted_value: r#"["https://row.example"]"#.into(),
+                    },
+                    OverriddenEnvKnob {
+                        key: "RTDB_RATE_LIMIT_PER_DB_RPM",
+                        env_value: "555".into(),
+                        persisted_value: "0".into(),
+                    },
+                ]
+            );
+            assert!(
+                overridden_env_knobs(&env_seed, &env_seed).is_empty(),
+                "a row that changes nothing is not reported"
+            );
         });
     }
 }

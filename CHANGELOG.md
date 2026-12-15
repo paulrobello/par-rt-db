@@ -158,6 +158,18 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **Boot names every hot-config env knob a persisted row overrides
+  (adversarial round 1 IMP-003).** Once any `PATCH /admin/config` has been
+  applied, the `rtdb_config` row is overlaid on env at every boot —
+  documented, but it left no trace in the log, so an operator who edited
+  `RTDB_RATE_LIMIT_PER_DB_RPM` and recreated the container saw the old value
+  with nothing to explain it. Boot now logs one INFO line when the row is
+  applied and a WARN per knob that is set in env and differs from the row:
+  `hot knob ignored on boot … knob=RTDB_RATE_LIMIT_PER_DB_RPM env_value=555
+  persisted_value=0`. A knob that is unset in env is not reported. Per-field
+  provenance in `GET /admin/config` (the finding's second half) is not in
+  this change: the Python client strict-decodes that response
+  (`extra="forbid"`), so an additive field there needs a six-client mirror.
 - **Two new local checkall gates and pinned swift scanners (`4eb8afc`,
   ENH-056/ENH-057).** `changelog-check` fails when a user-visible commit
   since the recorded baseline lacks a `[Unreleased]` SHA citation or a

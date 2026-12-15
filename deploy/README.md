@@ -1003,6 +1003,10 @@ Common operator symptoms on the live deploy:
   [Hot config beats env](#hot-config-beats-env): once any `PATCH /admin/config`
   has been applied, the persisted `rtdb_config` row overlays env on every boot.
   Change the value via `PATCH /admin/config` or the dashboard Settings page.
+  The boot log names each overridden knob with a WARN —
+  `hot knob ignored on boot … knob=RTDB_RATE_LIMIT_PER_DB_RPM env_value=555
+  persisted_value=0` — so `docker logs <server> | grep 'hot knob ignored'`
+  lists every env edit that is not in effect.
 - **Boot fails with "RTDB_ADMIN_KEY is set to an obvious placeholder" (or the
   min-length error).** SEC-110's boot gate rejects an empty key, a key under
   16 characters, and a denylist of copy-paste placeholders

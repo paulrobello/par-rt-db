@@ -17,7 +17,10 @@ mod oauth;
 mod storage;
 pub use backup::BackupConfig;
 pub(crate) use hot::HARD_MAX_FILE_SIZE;
-pub use hot::{HotConfig, load_hot, reload_hot_into, save_hot};
+pub use hot::{
+    HotConfig, OverriddenEnvKnob, load_hot, overridden_env_knobs, reload_hot_into, save_hot,
+    warn_env_overridden,
+};
 pub(crate) use hot::{
     check_idempotency_ttl_ms, check_max_file_size, check_session_ttl_days,
     normalize_change_log_max_rows,

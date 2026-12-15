@@ -205,7 +205,17 @@ async fn main() {
     // operator's persisted PATCH survives a release that adds a setting. Only a
     // DB error or a structurally invalid row falls back wholesale, logged.
     let hot = match rtdb_server::config::load_hot(&pool, &env_hot).await {
-        Ok(Some(h)) => h,
+        Ok(Some(h)) => {
+            // IMP-003: the overlay is documented ("hot config beats env") but
+            // used to leave no trace in the log. Say so once, then name every
+            // env knob the row overrides.
+            tracing::info!(
+                "hot config: the persisted rtdb_config row is overlaid on env; env edits to \
+                 the hot settings take effect only through PATCH /admin/config"
+            );
+            rtdb_server::config::warn_env_overridden(&env_hot, &h);
+            h
+        }
         Ok(None) => env_hot,
         Err(e) => {
             tracing::warn!(error = %e, "failed to load rtdb_config; falling back to env defaults");

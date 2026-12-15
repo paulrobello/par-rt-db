@@ -738,7 +738,9 @@ at boot like every other numeric `RTDB_*` knob: an unparseable value, or one
 rate-limit typo used to read as `0`, i.e. unlimited). **Once any `PATCH /admin/config` has been
 applied, the persisted row is overlaid onto env on every boot — env edits to
 these ten settings stop taking effect; change them via `PATCH /admin/config`
-or the dashboard Settings page.** The full set of boot-time vars —
+or the dashboard Settings page.** The boot log says so: one INFO line when
+the row is applied, then a WARN (`hot knob ignored on boot …`) naming each
+env knob the row overrides, with the env value and the persisted one. The full set of boot-time vars —
 OAuth, rate limits, scheduling, presence, image transforms, backups, audit,
 webhooks, OTLP tracing, and more — is annotated in [`.env.example`](.env.example). `RTDB_ALLOWED_ORIGINS` is also the
 exact-match CORS allowlist for `/api/*` and `/auth/*` (GET, POST, OPTIONS;

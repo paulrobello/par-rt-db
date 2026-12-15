@@ -1458,10 +1458,12 @@ the DB role (new — the server previously only ran `CREATE SCHEMA`/
 (`maxTablesPerDb`/`maxStorageBytesPerDb`/`maxSubsPerDb`) — are
 runtime-mutable, held on `AppState` as `Arc<ArcSwap<HotConfig>>` and
 persisted in a single-row
-`rtdb_config` table (boot seeds from env when no row exists; a malformed row
-warns and falls back to env rather than blocking startup — while the env seed
-itself is held to boot-knob rules: an unparseable knob, or a value the PATCH
-handler would reject, fails startup naming the variable, RT-021). Every consumer
+`rtdb_config` table. Boot seeds from env when no row exists; a malformed row
+warns and falls back to env rather than blocking startup. The env seed itself
+is held to boot-knob rules — an unparseable knob, or a value the PATCH handler
+would reject, fails startup naming the variable (RT-021) — and when a row is
+overlaid on it, boot logs a WARN per env knob the row overrides (IMP-003).
+Every consumer
 reads `state.runtime.hot.load()` (the committer reads `idempotency_ttl_ms` live at
 mutate-dedup time via the same shared `Arc`); `PATCH /admin/config` validates
 + persists + swaps live (no restart). Under `RTDB_MULTI_INSTANCE` the patch
