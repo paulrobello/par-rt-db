@@ -5641,3 +5641,104 @@ async fn nul_in_search_text_is_bad_request() -> anyhow::Result<()> {
     assert!(err.message.contains("NUL"));
     Ok(())
 }
+
+// ===== RT-013: trgm search treats the query text literally — '%' and '_'
+// are not LIKE wildcards (adversarial round 1). =====
+
+fn trgm_schema() -> SchemaDef {
+    serde_json::from_value(serde_json::json!({"tables":{
+      "d":{
+        "fields":{"body": {"type": "string"}},
+        "indexes":[{"name": "s", "fields": ["body"], "search": true, "trgm": true}]
+      }
+    }}))
+    .expect("parse schema")
+}
+
+async fn trgm_seed(
+    pool: &PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    bodies: &[&str],
+) -> anyhow::Result<()> {
+    execute_txn(
+        pool,
+        db,
+        schema,
+        &Transaction {
+            steps: vec![Step::InsertMany {
+                table: "d".to_string(),
+                docs: bodies
+                    .iter()
+                    .map(|b| doc(serde_json::json!({"body": b})))
+                    .collect(),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn trgm_search(
+    pool: &PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    query: &str,
+) -> anyhow::Result<Vec<String>> {
+    let q = Query {
+        search: Some(rtdb_server::query::SearchQuery {
+            index: "s".into(),
+            query: query.into(),
+            filter: None,
+            mode: Some(rtdb_server::query::SearchMode::Trgm),
+            snippet: None,
+            rank_mode: None,
+            min_similarity: None,
+        }),
+        ..bare_query()
+    };
+    let result = execute_query(pool, db, schema, &q, &PrincipalCtx::bypass(), false).await?;
+    match result {
+        QueryResult::Docs(docs) => Ok(docs
+            .into_iter()
+            .filter_map(|d| d.get("body").and_then(|v| v.as_str()).map(String::from))
+            .collect()),
+        other => anyhow::bail!("expected Docs, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn trgm_percent_is_literal_not_wildcard() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = trgm_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+    trgm_seed(&pool, &db, &schema, &["abc", "hello", "100% sure"]).await?;
+
+    let hits = trgm_search(&pool, &db, &schema, "%").await?;
+    assert_eq!(hits, vec!["100% sure".to_string()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trgm_underscore_is_literal_not_wildcard() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = trgm_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+    trgm_seed(&pool, &db, &schema, &["abc", "hello", "100% sure"]).await?;
+
+    let hits = trgm_search(&pool, &db, &schema, "_").await?;
+    assert!(hits.is_empty(), "expected no hits, got {hits:?}");
+    let hits = trgm_search(&pool, &db, &schema, "a_c").await?;
+    assert!(hits.is_empty(), "expected no hits, got {hits:?}");
+    Ok(())
+}

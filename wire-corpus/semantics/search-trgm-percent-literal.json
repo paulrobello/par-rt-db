@@ -1,0 +1,51 @@
+{
+ "name": "search-trgm-percent-literal",
+ "$comment": "trgm mode matches the query text literally: '%' is a literal percent sign, not a LIKE wildcard (RT-013).",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "body": {
+      "type": "string"
+     }
+    },
+    "indexes": [
+     {
+      "name": "s",
+      "fields": [
+       "body"
+      ],
+      "search": true,
+      "trgm": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "body": "abc"
+  },
+  {
+   "body": "hello"
+  },
+  {
+   "body": "100% sure"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "d",
+   "search": {
+    "index": "s",
+    "query": "%",
+    "mode": "trgm"
+   }
+  }
+ },
+ "expect": [
+  {
+   "body": "100% sure"
+  }
+ ]
+}

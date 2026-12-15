@@ -1,0 +1,47 @@
+{
+ "name": "search-trgm-underscore-in-pattern",
+ "$comment": "trgm mode: 'a_c' matches only literal 'a_c', not 'abc' (RT-013).",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "body": {
+      "type": "string"
+     }
+    },
+    "indexes": [
+     {
+      "name": "s",
+      "fields": [
+       "body"
+      ],
+      "search": true,
+      "trgm": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "body": "abc"
+  },
+  {
+   "body": "hello"
+  },
+  {
+   "body": "100% sure"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "d",
+   "search": {
+    "index": "s",
+    "query": "a_c",
+    "mode": "trgm"
+   }
+  }
+ },
+ "expect": []
+}

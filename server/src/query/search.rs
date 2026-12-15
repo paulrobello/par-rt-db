@@ -262,7 +262,11 @@ pub(crate) fn compile_search(
     let mut all = Vec::with_capacity(start - 1 + binds.len() + cursor_binds.len() + 1);
     all.push(EqBind::Text(search.query.clone()));
     if mode == SearchMode::Trgm {
-        all.push(EqBind::Text(format!("%{}%", search.query)));
+        // The trgm substring match is a literal substring: escape the
+        // LIKE/ILIKE metacharacters so a query of '%' or '_' cannot match
+        // every row (adversarial round 1 RT-013). Postgres's default LIKE
+        // escape character is `\`.
+        all.push(EqBind::Text(format!("%{}%", escape_like(&search.query))));
         if let Some(min) = search.min_similarity {
             all.push(EqBind::Num(min));
         }
@@ -275,6 +279,24 @@ pub(crate) fn compile_search(
         binds: all,
         terminal: "search",
     })
+}
+
+/// Escapes the LIKE/ILIKE metacharacters (`\`, `%`, `_`) so the trgm
+/// substring pattern treats the query text literally. Postgres's default
+/// LIKE escape character is `\`.
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Request-shape validation for a `search` terminal, run before any SQL is

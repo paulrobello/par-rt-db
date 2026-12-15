@@ -796,6 +796,13 @@ alter observable behavior on upgrade.
   `a_b.c` and `a.b_c` both map to schema-scoped `i_a_b_c` and the second
   CREATE INDEX failed at apply time with an opaque 500. Push validation now
   rejects the collision naming the physical name.
+- **trgm search matches the query text literally (adversarial round 1
+  RT-013).** The `mode: "trgm"` substring search interpolated its `%…%`
+  ILIKE pattern raw, so a query of `%` matched every row and `_` acted as a
+  single-character wildcard — diverging from the documented SUBSTRING
+  semantics and from every in-memory engine. The server now escapes `\`,
+  `%` and `_` (Postgres's default LIKE escape character); the wire corpus
+  pins `%` → only `100% sure`, `_`/`a_c` → no hits.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to
