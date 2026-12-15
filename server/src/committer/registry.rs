@@ -465,9 +465,11 @@ impl Committers {
                     owns_writes: true,
                 })
             }
-            Err(err) if err.code == crate::error::ErrorCode::Conflict => {
+            Err(err) if err.message.contains(lease::SHADOW_CONFLICT_MARKER) => {
                 // ENH-049: the lease is held elsewhere — this replica becomes
-                // a shadow.
+                // a shadow. Classified by the marker phrase, not the code
+                // (RT-041: the lease-contested answer is now OVERLOADED, and
+                // the marker is what stably identifies it).
                 self.metrics.record_lease_contended();
                 Ok(SpawnPlan {
                     ctx_pool: self.pool.clone(),

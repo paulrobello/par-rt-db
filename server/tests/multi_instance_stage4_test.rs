@@ -261,7 +261,9 @@ async fn forward_timeout_conflicts_then_takes_over_when_lease_frees() -> anyhow:
         )
         .await
         .expect_err("no owner answers and the lease is held");
-    assert_eq!(err.code, ErrorCode::Conflict, "got: {err}");
+    // RT-041: the lease-contested answer is OVERLOADED (retryable 503 with
+    // committed-unknown semantics), not CONFLICT.
+    assert_eq!(err.code, ErrorCode::Overloaded, "got: {err}");
     let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM \"db_{db}\".\"t_items\""
     )))
@@ -408,7 +410,7 @@ async fn forwarded_push_schema_reply_larger_than_notify_cap() -> anyhow::Result<
             .await
         {
             Ok(schema) => break schema,
-            Err(err) if err.code == ErrorCode::Conflict => {
+            Err(err) if err.code == ErrorCode::Overloaded => {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "forwarded push kept conflicting: {err}"
@@ -951,7 +953,7 @@ async fn schema_push_invalidates_peer_cache() -> anyhow::Result<()> {
     loop {
         match b.realtime.committers.push_schema(&db, v3.clone()).await {
             Ok(_) => break,
-            Err(err) if err.code == ErrorCode::Conflict => {
+            Err(err) if err.code == ErrorCode::Overloaded => {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "forwarded push kept conflicting: {err}"

@@ -102,10 +102,11 @@ pub(in crate::committer) async fn acquire_ownership_lease(
             );
             if held {
                 return Err(RtDbError::new(
-                    crate::error::ErrorCode::Conflict,
+                    crate::error::ErrorCode::Overloaded,
                     format!(
-                        "database '{db}' is owned by another instance ({SHADOW_CONFLICT_MARKER}); \
-                         writes must reach the owning replica until it releases"
+                        "database '{db}' is owned by another replica ({SHADOW_CONFLICT_MARKER}); \
+                         the write raced an ownership handoff, so its outcome is unknown — \
+                         resubmit with the same idempotencyKey to reach the owning replica"
                     ),
                 ));
             }
@@ -126,10 +127,11 @@ pub(in crate::committer) async fn acquire_ownership_lease(
         // The connection returns to the pool and is closed with it on drop —
         // a failed acquire leaves nothing held.
         return Err(RtDbError::new(
-            crate::error::ErrorCode::Conflict,
+            crate::error::ErrorCode::Overloaded,
             format!(
-                "database '{db}' is owned by another instance ({SHADOW_CONFLICT_MARKER}); \
-                 writes must reach the owning replica until it releases"
+                "database '{db}' is owned by another replica ({SHADOW_CONFLICT_MARKER}); \
+                 the write raced an ownership handoff, so its outcome is unknown — \
+                 resubmit with the same idempotencyKey to reach the owning replica"
             ),
         ));
     }
@@ -164,7 +166,8 @@ pub(in crate::committer) async fn verify_lease(conn: &mut sqlx::PgConnection, db
     held
 }
 
-/// Replies CONFLICT to a write arm that reached a SHADOW (non-owner)
+/// Replies OVERLOADED (lease contested, RT-041) to a write arm that reached
+/// a SHADOW (non-owner)
 /// committer (ENH-022 Stage 4). Fire-and-forget arms have no reply — the
 /// shadow runs no scheduler/reaper pollers, so those only arrive from a
 /// submit racing the takeover; log loudly instead.
@@ -173,10 +176,11 @@ pub(in crate::committer) async fn reply_ownership_conflict(
     req: CommitterRequest,
 ) {
     let err = RtDbError::new(
-        crate::error::ErrorCode::Conflict,
+        crate::error::ErrorCode::Overloaded,
         format!(
-            "database '{}' is owned by another instance ({SHADOW_CONFLICT_MARKER}); \
-             writes must reach the owning replica until it releases",
+            "database '{}' is owned by another replica ({SHADOW_CONFLICT_MARKER}); \
+             the write raced an ownership handoff, so its outcome is unknown — \
+             resubmit with the same idempotencyKey to reach the owning replica",
             ctx.db
         ),
     );

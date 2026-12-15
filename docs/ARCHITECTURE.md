@@ -656,11 +656,15 @@ sound:
 #### Shutdown after a lease loss
 
 When the per-turn lease check fails, `verify_write_lease_and_demote`
-(`committer/lease.rs`) flips `lease_lost`, replies CONFLICT to the failing
+(`committer/lease.rs`) flips `lease_lost`, replies OVERLOADED to the failing
 write, closes the receiver, and answers every request already queued behind it
-with CONFLICT. The task then exits and the supervisor clears the channel entry,
-so the next request respawns the committer as owner or shadow. Three windows
-meet that exit, and each has one answer:
+with OVERLOADED (RT-041: the lease-contested answer took the retryable 503
+with committed-unknown semantics — a write racing the ownership handoff may
+still land late server-side, so resubmit with the same `idempotencyKey`;
+classification of the backstop is by the `single-writer lease` marker phrase,
+not by error code). The task then exits and the supervisor clears the channel
+entry, so the next request respawns the committer as owner or shadow. Three
+windows meet that exit, and each has one answer:
 
 - **Sender outlived the task.** A caller cloned the sender from the entry, the
   task exited, and the send meets a closed receiver. The request never entered

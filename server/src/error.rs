@@ -63,11 +63,14 @@ pub enum ErrorCode {
     /// Server unavailable: the connection pool could not hand out a connection
     /// within its acquire timeout (pool saturation, typically a backing
     /// Postgres stall), or the backing Postgres itself is unreachable —
-    /// connection refused, dropped mid-request, or shutting down. HTTP 503:
-    /// the request is well-formed and authorized, the server lacks capacity
-    /// right now, so clients retry with backoff. A 503 on a write does not say
-    /// whether it committed (the connection can drop after the commit was
-    /// sent); an `idempotencyKey` makes the retry safe. The envelope carries
+    /// connection refused, dropped mid-request, or shutting down — or a write
+    /// raced the multi-instance single-writer ownership lease (RT-041: the
+    /// lease-contested answer used to be a CONFLICT, which invited no retry).
+    /// HTTP 503: the request is well-formed and authorized, the server lacks
+    /// capacity right now, so clients retry with backoff. A 503 on a write
+    /// does not say whether it committed (the connection can drop after the
+    /// commit was sent, and the lease race leaves the outcome unknown);
+    /// an `idempotencyKey` makes the retry safe. The envelope carries
     /// no `retryAfter` hint: unlike a rate-limit denial there is no per-client
     /// budget to compute one from. Wire code `OVERLOADED`.
     Overloaded,

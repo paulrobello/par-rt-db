@@ -589,12 +589,15 @@ pub fn insert_item(title: &str) -> Transaction {
 
 /// Whether `mutate_until_landed` retries `err`. CONFLICT is the documented
 /// multi-instance retry: the write met a replica that is not the lease owner.
-/// `committer_gone` is the same takeover seen by a caller whose send met a
+/// OVERLOADED joins it (RT-041): the lease-contested backstop now answers
+/// 503 with committed-unknown semantics, and retry-with-backoff is the
+/// documented client behavior for that code generally. `committer_gone` is
+/// the same takeover seen by a caller whose send met a
 /// closed channel: the request never entered the queue, so it did not execute.
 /// A dropped reply is NOT retried: the task accepted the request and then died
 /// (a panic), so whether it executed is unknown. Nothing else is retried.
 fn landing_is_retryable(err: &RtDbError) -> bool {
-    err.code == ErrorCode::Conflict || err.is_committer_gone()
+    err.code == ErrorCode::Conflict || err.code == ErrorCode::Overloaded || err.is_committer_gone()
 }
 
 /// Runs `attempt` until it lands, retrying while it fails with an error
@@ -645,6 +648,11 @@ mod landing_retry_tests {
             "lease held elsewhere"
         )));
         assert!(landing_is_retryable(&RtDbError::committer_gone()));
+        // RT-041: the lease-contested backstop now answers OVERLOADED.
+        assert!(landing_is_retryable(&RtDbError::new(
+            ErrorCode::Overloaded,
+            "database 'db1' is owned by another replica (single-writer lease)",
+        )));
     }
 
     #[test]

@@ -469,20 +469,24 @@ async fn recv_forwarded<T>(rx: oneshot::Receiver<Result<T, RtDbError>>) -> Resul
     }
 }
 
-/// ARC-016: true when `err` is the shadow committer's ownership-conflict
-/// backstop rather than a genuine execution failure. `execute_as_owner`
+/// ARC-016: true when `err` is the shadow committer's ownership backstop
+/// rather than a genuine execution failure. `execute_as_owner`
 /// checks `is_owner` and then submits — a window in which this replica can
 /// lose the lease (the takeover race), landing the write on a freshly
-/// respawned SHADOW committer, which replies this exact CONFLICT. That is
+/// respawned SHADOW committer, which replies the lease-contested
+/// OVERLOADED. That is
 /// not the forwarded write's real outcome; it is an artifact of the race, and
 /// the correct response is the same as never having been the owner at all:
 /// stay silent so the origin's timeout → takeover path runs, rather than
-/// surfacing a CONFLICT the client would see as a genuine failure.
+/// surfacing a failure the client would see as a genuine rejection.
+///
+/// Classified by the `SHADOW_CONFLICT_MARKER` phrase, not by error code
+/// (RT-041): the backstop changed from CONFLICT to OVERLOADED when the
+/// lease-contested answer took the retryable 503 semantics, and the marker
+/// is the one stable thing across both.
 fn is_shadow_ownership_conflict(err: &RtDbError) -> bool {
-    err.code == crate::error::ErrorCode::Conflict
-        && err
-            .message
-            .contains(crate::committer::SHADOW_CONFLICT_MARKER)
+    err.message
+        .contains(crate::committer::SHADOW_CONFLICT_MARKER)
 }
 
 /// Owner-side half of Stage 4c, run inside the shared listener: execute a
@@ -937,14 +941,17 @@ mod tests {
     }
 
     #[test]
-    fn shadow_ownership_conflict_is_classified_by_code_and_message() {
+    fn shadow_ownership_conflict_is_classified_by_marker() {
         // The exact wording the shadow backstop emits (mirrored from
         // `committer::lease::reply_ownership_conflict` /
         // `acquire_ownership_lease`) — must classify as the TOCTOU race.
+        // Classification is by the marker phrase only (RT-041): the
+        // backstop's code is now OVERLOADED, and the marker is stable.
         let shadow = RtDbError::new(
-            crate::error::ErrorCode::Conflict,
-            "database 'db1' is owned by another instance (single-writer lease); \
-             writes must reach the owning replica until it releases",
+            crate::error::ErrorCode::Overloaded,
+            "database 'db1' is owned by another replica (single-writer lease); \
+             the write raced an ownership handoff, so its outcome is unknown — \
+             resubmit with the same idempotencyKey to reach the owning replica",
         );
         assert!(is_shadow_ownership_conflict(&shadow));
 
@@ -953,11 +960,12 @@ mod tests {
         let unrelated_conflict = RtDbError::conflict("unique constraint violated");
         assert!(!is_shadow_ownership_conflict(&unrelated_conflict));
 
-        // Same message text under a different code must not match either —
-        // the classification requires both.
-        let wrong_code = RtDbError::internal(
-            "database 'db1' is owned by another instance (single-writer lease)",
+        // A pool-saturation OVERLOADED without the marker must not match
+        // either — the marker phrase is what identifies the backstop.
+        let plain_overloaded = RtDbError::new(
+            crate::error::ErrorCode::Overloaded,
+            "connection pool acquire timed out",
         );
-        assert!(!is_shadow_ownership_conflict(&wrong_code));
+        assert!(!is_shadow_ownership_conflict(&plain_overloaded));
     }
 }
