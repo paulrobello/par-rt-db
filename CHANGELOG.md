@@ -811,6 +811,12 @@ alter observable behavior on upgrade.
   string form. Aggregate `avg`/`sum` whose double-precision result
   overflows now return BAD_REQUEST ("value out of range") instead of a
   500 INTERNAL; all six client engines mirror both behaviors.
+- **`POST /admin/mint-token` rejects unknown restriction fields (adversarial
+  round 1 RT-017).** A misspelled `readOnly` (`readonly`, `read_only`) or
+  `tables` (`table`) was silently ignored and a **full read-write** token
+  minted. The request now fails `deny_unknown_fields` validation with a 400
+  naming the unknown field; correctly-spelled mints are unchanged. Noted in
+  FEATURE_MATRIX row "One-shot HTTP for machines" (admin-surface strictness).
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

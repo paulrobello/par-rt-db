@@ -2747,3 +2747,38 @@ async fn sec120_cookie_session_still_reads_admin_surfaces() -> anyhow::Result<()
     );
     Ok(())
 }
+
+// ===== RT-017: mint-token rejects unknown/misspelled restriction fields
+// instead of silently minting a full read-write token (adversarial round 1).
+#[tokio::test]
+async fn mint_token_rejects_unknown_restriction_fields() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+
+    for body in [
+        serde_json::json!({"db": db, "name": "t", "readonly": true}),
+        serde_json::json!({"db": db, "name": "t", "read_only": true}),
+        serde_json::json!({"db": db, "name": "t", "table": ["notes"]}),
+        serde_json::json!({"db": db, "name": "t", "bogus": 1}),
+    ] {
+        let resp = admin_post(addr, "/admin/mint-token", body).await;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "misspelled restriction field must be rejected, not ignored"
+        );
+        let err: serde_json::Value = resp.json().await?;
+        assert_eq!(err["code"], "BAD_REQUEST");
+    }
+
+    // Control: the correctly-spelled field still mints.
+    let resp = admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({"db": db, "name": "ok", "readOnly": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    Ok(())
+}

@@ -16,7 +16,7 @@ use crate::{AppState, auth, db};
 use super::OkResponse;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct MintTokenRequest {
     db: String,
     name: String,
