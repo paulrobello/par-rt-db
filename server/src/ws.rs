@@ -225,7 +225,14 @@ impl Outbound {
                 let size = text.len();
                 self.push(OutboundFrame::Terminal { text, code }, size)
             }
-            None => true,
+            // Nothing to send, and an empty queue would leave the writer
+            // loop parked: tear the connection down the way the caps do,
+            // with a frame to wake that loop.
+            None => {
+                self.close.store(true, Ordering::Relaxed);
+                let _ = self.send(ServerMessage::Pong);
+                false
+            }
         }
     }
 
