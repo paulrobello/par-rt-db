@@ -972,6 +972,26 @@ alter observable behavior on upgrade.
   error-code types (TS, Rust and Go tables regenerated; Python, Swift
   and Kotlin hand-mirrored). It is HTTP-only. No SDK branched on the old
   400 for this case.
+- **A typo'd `ttlSeconds` on a signed-URL mint is a 400, not a silent
+  1-hour default (adversarial round 1 IMP-013).** `GET /api/storage/{db}/{id}/signed-url?ttlSeconds=abc`
+  and `ttlSeconds=1.5` were ignored and the mint fell back to the 3600 s
+  default, so a typo produced an hour-long public URL instead of an
+  error — while the storage listing next to it answered 400 for the same
+  garbage, and a JSON-body `ttlSeconds: 1.5` on share-grants was a 400.
+  Both mint routes (the authed one and `/share/{token}/signed-url`) now
+  parse the parameter through one `signed_url::ttl_from_param`: absent or
+  empty is the default, an integer is clamped as before, anything else is
+  `BAD_REQUEST`. The image-transform quality also had two messages for
+  one constraint (`q must be 1..=100` when unparsable, `q must be between
+  1 and 100` when out of range); both now read `q must be between 1 and
+  100`.
+
+  Not changed: a JSON body with a wrong field type (`ttlSeconds: 1.5` on
+  share-grants) still answers 400 `BAD_REQUEST` with the deserializer's
+  reason, which names the field and the expected type. That is how every
+  JSON body error on every route is reported since RT-035; replacing it
+  with a fixed message only here would make this one field less
+  diagnosable than the rest.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

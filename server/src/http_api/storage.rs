@@ -221,11 +221,7 @@ pub(crate) async fn signed_url_handler(
             .ok_or_else(|| RtDbError::not_found("unknown file"))?;
         enforce_blob_owner(principal, &meta.owner_id)?;
     }
-    let ttl = q
-        .get("ttlSeconds")
-        .and_then(|v| v.parse::<i64>().ok())
-        .map(|v| v.clamp(1, signed_url::MAX_SIGNED_URL_TTL_SECS as i64) as u64)
-        .unwrap_or(signed_url::DEFAULT_SIGNED_URL_TTL_SECS);
+    let ttl = signed_url::ttl_from_param(q.get("ttlSeconds").map(String::as_str))?;
     let exp = now_ms() + (ttl as i64) * 1000;
     // Canonicalize whatever render was requested; `None` (no transform params)
     // canonicalizes to the empty string, which is what the serve path computes

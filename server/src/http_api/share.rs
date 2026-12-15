@@ -419,11 +419,7 @@ pub(crate) async fn share_signed_url_handler(
     if owner != grant.db {
         return Err(grant_rejected());
     }
-    let ttl = q
-        .get("ttlSeconds")
-        .and_then(|v| v.parse::<i64>().ok())
-        .map(|v| v.clamp(1, signed_url::MAX_SIGNED_URL_TTL_SECS as i64) as u64)
-        .unwrap_or(signed_url::DEFAULT_SIGNED_URL_TTL_SECS);
+    let ttl = signed_url::ttl_from_param(q.get("ttlSeconds").map(String::as_str))?;
     let exp = now_ms() + (ttl as i64) * 1000;
     let sig = signed_url::sign(&state.limits.signed_url_key, &blob_id, exp, "");
     let base = state.config.public_url.trim_end_matches('/');
