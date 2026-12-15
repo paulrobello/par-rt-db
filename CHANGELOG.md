@@ -1317,6 +1317,14 @@ alter observable behavior on upgrade.
   never kept live — and every refused subscribe still cost one query. The
   cap check now runs first: an over-cap subscribe is answered with
   `subscribeErr` alone and runs no query.
+- **The WebSocket frame-rate limit is a true rolling window (adversarial
+  round 1 RT-042).** README promises `200 frames per rolling 10 s window`,
+  but the per-connection limiter counted frames in a fixed 10 s window that
+  reset on its boundary, so 199 frames just before it and 200 just after it
+  — 399 in 600 ms — were all admitted: twice the documented rate, on every
+  boundary. The limiter now keeps the arrival time of the last 200 frames
+  and refuses any frame that lands within 10 s of 200 earlier ones. A steady
+  client is unaffected; only a burst timed across a boundary is.
 
 ### Security
 

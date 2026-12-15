@@ -7,6 +7,7 @@
 //! WS library (yawc/fastwebsockets). Tracked on the kanban board as card
 //! 019fa9d44c867040a0a76e1c4a928343 (WebSocket permessage-deflate compression).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -188,33 +189,40 @@ async fn ws_upgrade(
         .on_upgrade(move |socket| handle_socket(socket, state, headers))
 }
 
-/// Tracks a tumbling 10s message-count window per connection: >200 messages
-/// in a window closes the connection (see `handle_text_frame`). Tumbling
-/// (not rolling) means a burst spanning a window boundary can briefly see up
-/// to ~2x the nominal rate before the reset; acceptable at this
-/// connection-level granularity.
+/// Tracks a sliding 10s message-count window per connection: more than 200
+/// messages within ANY 10s span closes the connection (see
+/// `handle_text_frame`). Sliding, not tumbling: a fixed window that resets on
+/// a boundary admitted ~400 messages in under a second when a client burst
+/// on both sides of it (RT-042), twice the rate the README promises.
 struct ConnRateLimiter {
-    window_start: Instant,
-    count: u32,
+    /// Arrival time of each counted message still inside the window, oldest
+    /// first. Bounded by `RATE_LIMIT_MAX`: a message that finds the window
+    /// full is refused without being recorded.
+    arrivals: VecDeque<Instant>,
 }
 
 impl ConnRateLimiter {
     fn new() -> Self {
         Self {
-            window_start: Instant::now(),
-            count: 0,
+            arrivals: VecDeque::new(),
         }
     }
 
-    /// Records one message and returns whether this message pushed the
-    /// connection over the limit.
-    fn hit(&mut self) -> bool {
-        if self.window_start.elapsed() >= RATE_LIMIT_WINDOW {
-            self.window_start = Instant::now();
-            self.count = 0;
+    /// Records one message received at `now` and returns whether it pushed
+    /// the connection over the limit.
+    fn hit(&mut self, now: Instant) -> bool {
+        while self
+            .arrivals
+            .front()
+            .is_some_and(|seen| now.duration_since(*seen) >= RATE_LIMIT_WINDOW)
+        {
+            self.arrivals.pop_front();
         }
-        self.count += 1;
-        self.count > RATE_LIMIT_MAX
+        if self.arrivals.len() >= RATE_LIMIT_MAX as usize {
+            return true;
+        }
+        self.arrivals.push_back(now);
+        false
     }
 }
 
@@ -553,7 +561,7 @@ async fn handle_text_frame(
         return true;
     }
 
-    if rate_limiter.hit() {
+    if rate_limiter.hit(Instant::now()) {
         fail_and_close(socket, RtDbError::bad_request("rate limit exceeded")).await;
         return true;
     }
@@ -1305,4 +1313,55 @@ async fn send_message(socket: &mut WebSocket, msg: &ServerMessage) -> Result<(),
         }
     };
     socket.send(Message::Text(text.into())).await
+}
+
+#[cfg(test)]
+mod conn_rate_limiter_tests {
+    use super::*;
+
+    /// An instant `offset_ms` from now; `hit` only ever compares instants, so
+    /// synthetic times make the window arithmetic exact.
+    fn at(offset_ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(offset_ms)
+    }
+
+    /// Delivers `count` messages at `offset_ms` and returns how many were
+    /// admitted.
+    fn burst(limiter: &mut ConnRateLimiter, offset_ms: u64, count: u32) -> u32 {
+        (0..count).filter(|_| !limiter.hit(at(offset_ms))).count() as u32
+    }
+
+    #[test]
+    fn admits_the_limit_in_one_window_and_refuses_the_next() {
+        let mut limiter = ConnRateLimiter::new();
+        assert_eq!(burst(&mut limiter, 0, RATE_LIMIT_MAX), RATE_LIMIT_MAX);
+        assert!(limiter.hit(at(1)));
+    }
+
+    // RT-042: the limiter used to reset on a fixed 10 s boundary, so 199
+    // messages just before it and 200 just after it — 399 inside 600 ms —
+    // were all admitted.
+    #[test]
+    fn burst_across_the_old_window_boundary_is_capped_at_the_limit() {
+        let mut limiter = ConnRateLimiter::new();
+        assert_eq!(burst(&mut limiter, 9_700, 199), 199);
+        // 600 ms later the first 199 are still inside the sliding window:
+        // exactly one slot is free, not 200.
+        assert_eq!(burst(&mut limiter, 10_300, 200), 1);
+    }
+
+    #[test]
+    fn slots_return_as_each_arrival_ages_out() {
+        let mut limiter = ConnRateLimiter::new();
+        for i in 0..RATE_LIMIT_MAX {
+            assert!(!limiter.hit(at(u64::from(i))));
+        }
+        // 1 ms short of the first arrival's window nothing has expired.
+        assert!(limiter.hit(at(9_999)));
+        // Exactly one window after the first arrival, exactly one slot has
+        // opened — and no more until the second arrival ages out.
+        assert!(!limiter.hit(at(10_000)));
+        assert!(limiter.hit(at(10_000)));
+        assert!(!limiter.hit(at(10_001)));
+    }
 }
