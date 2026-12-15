@@ -53,6 +53,13 @@ par-rt-db-core.workspace = true
 arc-swap = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
+# Both already compiled transitively through axum (its `Json` extractor and its
+# `ws` feature); naming them adds no crate to the build. `tungstenite` must
+# track the major version axum's `ws` feature pins (0.29 for axum 0.8) — a
+# mismatch would leave the oversize-frame check in `ws.rs` never matching,
+# which `ws_test`'s oversized-frame tests would catch.
+serde_path_to_error = "0.1"
+tungstenite = { version = "0.29", default-features = false }
 bytes = "1"
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }

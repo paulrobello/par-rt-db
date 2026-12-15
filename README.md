@@ -962,6 +962,16 @@ connection crosses one of these:
 | Auth failure (bad, missing, or expired credentials) | — | `4401` |
 | First frame is not `auth` | 10 s handshake timeout | `4401` |
 
+Before closing, the server sends one error frame. A rejection before `authOk`
+and a credential that was revoked or expired since (`4401`) are `authErr`.
+Any other protocol violation on an authenticated connection (`4400`) is
+`protocolErr` — the same `{code, message}` envelope, in its own frame so a
+client that treats `authErr` as a terminal credential failure does not read
+a bad frame as a rejected token. For a frame that did not decode, the
+`protocolErr` message carries serde's text with the path to the offending
+frame and field, for example `malformed subscribe frame: query.limit:
+unknown field `limit`, expected one of `table`, `get`, ...`.
+
 `4400` and `4401` are in the WebSocket private-use range. `4401` is kept
 distinct so a client knows not to blind-retry with the same credentials. A
 connection whose outbound backlog exceeds 1024 unsent frames or 16 MB of

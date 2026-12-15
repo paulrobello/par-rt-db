@@ -630,6 +630,21 @@ def test_server_auth_err():
     }
 
 
+def test_server_protocol_err():
+    # A post-auth protocol violation is its own frame, not a borrowed `authErr`
+    # (adversarial round 1 IMP-010).
+    dumped = _server_model(
+        {
+            "type": "protocolErr",
+            "error": {"code": "BAD_REQUEST", "message": "query: unknown field `limit`"},
+        }
+    )
+    assert dumped == {
+        "type": "protocolErr",
+        "error": {"code": "BAD_REQUEST", "message": "query: unknown field `limit`"},
+    }
+
+
 def test_server_subscribe_err():
     dumped = _server_model(
         {

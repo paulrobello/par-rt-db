@@ -374,6 +374,25 @@ describe("RtDbClient", () => {
     expect(typeCount(sockets[0], "unsubscribe")).toBe(1);
   });
 
+  it("a protocolErr after authOk is not a credential failure: the 4400 close reconnects", () => {
+    // Adversarial round 1 IMP-005/IMP-010: the server reports a post-auth
+    // protocol violation as `protocolErr`, then closes 4400. The old frame
+    // (`authErr`) parked the client unauthenticated for a bad frame.
+    const { client, sockets, runTimers } = newClient();
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    sockets[0].deliver({
+      type: "protocolErr",
+      error: { code: "BAD_REQUEST", message: "rate limit exceeded" },
+    });
+    expect(client.getAuthState()).toBe("authenticated");
+    sockets[0].close(4400, "");
+    runTimers();
+    expect(sockets.length).toBe(2);
+    expect(client.getAuthState()).not.toBe("unauthenticated");
+  });
+
   it("does not reconnect on a 4401 auth-failure close, even after timers fire", () => {
     const { client, sockets, runTimers } = newClient();
     client.connect();

@@ -493,6 +493,21 @@ func (v ServerAuthErr) MarshalJSON() ([]byte, error) {
 	return MarshalTagged("type", "authErr", alias(v))
 }
 
+// Mirrors server/src/protocol.rs::ServerMessage::ProtocolErr — a protocol
+// violation on an authenticated connection (undecodable, out-of-order,
+// oversized, or over-rate frame). Sent once, then the socket closes with
+// 4400; not a credential failure.
+type ServerProtocolErr struct {
+	Error ErrorEnvelope `json:"error"`
+}
+
+func (ServerProtocolErr) isServerMessage() {}
+
+func (v ServerProtocolErr) MarshalJSON() ([]byte, error) {
+	type alias ServerProtocolErr
+	return MarshalTagged("type", "protocolErr", alias(v))
+}
+
 // Mirrors server/src/protocol.rs::ServerMessage::QueryUpdate
 type ServerQueryUpdate struct {
 	QueryID string    `json:"queryId"`
@@ -813,6 +828,8 @@ func UnmarshalServerMessage(data []byte) (ServerMessage, error) {
 		return DecodeTagged[ServerAuthOk](data, "type")
 	case "authErr":
 		return DecodeTagged[ServerAuthErr](data, "type")
+	case "protocolErr":
+		return DecodeTagged[ServerProtocolErr](data, "type")
 	case "queryUpdate":
 		return DecodeTagged[ServerQueryUpdate](data, "type")
 	case "mutateOk":

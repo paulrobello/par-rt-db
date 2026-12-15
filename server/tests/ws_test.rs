@@ -571,13 +571,14 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
         send_json(&mut ws, json!({"type": "ping"})).await;
     }
 
-    let mut saw_auth_err = false;
+    let mut saw_protocol_err = false;
     for _ in 0..201 {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => {
                 let value: Value = serde_json::from_str(&text)?;
-                if value["type"] == json!("authErr") {
-                    saw_auth_err = true;
+                if value["type"] == json!("protocolErr") {
+                    saw_protocol_err = true;
+                    assert_eq!(value["error"]["code"], json!("BAD_REQUEST"));
                     break;
                 }
             }
@@ -587,9 +588,87 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
         }
     }
     assert!(
-        saw_auth_err,
-        "expected an authErr for exceeding the rate limit"
+        saw_protocol_err,
+        "expected a protocolErr for exceeding the rate limit"
     );
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// IMP-010 (adversarial round 1): a frame that fails to decode on an
+// authenticated connection is answered with `protocolErr`, not `authErr`.
+// `authErr` reads as a rejected credential to a client that treats that frame
+// as terminal — the ts-client, for one, drops to `unauthenticated` and stops
+// reconnecting — and the old fixed "malformed message" named no field. The
+// message now carries serde's own text with the path to the field, the same
+// detail the HTTP surface gives for a bad body.
+#[tokio::test]
+async fn malformed_post_auth_frame_answers_protocol_err_naming_the_field() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // `limit` is not a query field.
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q", "query": {"table": "workItems", "limit": 1}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    let message = msg["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("malformed subscribe frame: query.limit: unknown field `limit`"),
+        "the message must name the frame, the field and its path, got: {message}"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// IMP-010: the path reaches into nested frames — a bad step op is reported
+// at `txn.steps[0].op`, and a frame that is not JSON at all gets serde's
+// syntax error with no path prefix.
+#[tokio::test]
+async fn malformed_post_auth_frame_message_carries_the_nested_path() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    send_json(
+        &mut ws,
+        json!({"type": "mutate", "mutId": "m", "txn": {"steps": [{"op": "nope", "table": "workItems"}]}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    let message = msg["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("malformed mutate frame: txn.steps[0]")
+            && message.contains("unknown variant `nope`"),
+        "the path must reach the offending step, got: {message}"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    ws.send(Message::Text(r#"{"type":"ping""#.into()))
+        .await
+        .expect("send frame");
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    let message = msg["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("malformed message: EOF while parsing an object at line 1 column 14"),
+        "got: {message}"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
     Ok(())
 }
 

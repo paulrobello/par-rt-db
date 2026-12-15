@@ -314,6 +314,16 @@ struct WireServerMessageTests {
         #expect(try encodedText(ServerMessage.pong) == #"{"type":"pong"}"#)
     }
 
+    @Test func protocolErrIsItsOwnFrameNotABorrowedAuthErr() throws {
+        // Adversarial round 1 IMP-010: a post-auth protocol violation.
+        try expectEncodes(
+            ServerMessage.protocolErr(
+                error: RtDbError(code: .badRequest, message: "rate limit exceeded")
+            ),
+            as: #"{"type":"protocolErr","error":{"code":"BAD_REQUEST","message":"rate limit exceeded"}}"#
+        )
+    }
+
     @Test func authOkCarriesExplicitNullEmailAndName() throws {
         // AuthedUser.email/name are plain Options — null on the wire when
         // absent (never omitted); githubLogin/githubId are omitted (below).

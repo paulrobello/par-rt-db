@@ -489,6 +489,18 @@ mod tests {
             serde_json::to_value(ServerMessage::Pong).unwrap(),
             json!({"type":"pong"})
         );
+        // A post-auth protocol violation is its own frame, not a borrowed
+        // `authErr` (adversarial round 1 IMP-010).
+        assert_eq!(
+            serde_json::to_value(ServerMessage::ProtocolErr {
+                error: crate::error::RtDbError::new(
+                    crate::error::ErrorCode::BadRequest,
+                    "query: unknown field `limit`",
+                ),
+            })
+            .unwrap(),
+            json!({"type":"protocolErr","error":{"code":"BAD_REQUEST","message":"query: unknown field `limit`"}})
+        );
     }
 
     // Presence wire tags — port of `server/src/protocol.rs`'s Task-1 presence

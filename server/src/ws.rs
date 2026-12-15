@@ -533,7 +533,7 @@ async fn authenticate(
             Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
             Ok(Some(Ok(Message::Binary(_)))) => {
-                fail_and_close(
+                reject_handshake(
                     socket,
                     RtDbError::bad_request("binary frames are not supported"),
                 )
@@ -543,14 +543,14 @@ async fn authenticate(
             _ => {
                 // Timeout elapsed or the socket errored before a first data
                 // frame was received.
-                fail_and_close(socket, RtDbError::unauthorized("authentication required")).await;
+                reject_handshake(socket, RtDbError::unauthorized("authentication required")).await;
                 return None;
             }
         }
     };
 
     if text.len() > MAX_FRAME_BYTES {
-        fail_and_close(socket, RtDbError::bad_request("frame too large")).await;
+        reject_handshake(socket, RtDbError::bad_request("frame too large")).await;
         return None;
     }
 
@@ -561,7 +561,7 @@ async fn authenticate(
             protocol_version,
         }) => (token, db, protocol_version),
         _ => {
-            fail_and_close(
+            reject_handshake(
                 socket,
                 RtDbError::unauthorized("first message must be auth"),
             )
@@ -575,7 +575,7 @@ async fn authenticate(
     if let Some(requested) = protocol_version
         && requested > crate::protocol::PROTOCOL_VERSION
     {
-        fail_and_close(
+        reject_handshake(
             socket,
             RtDbError::unsupported_protocol(format!(
                 "requested protocol version {requested} is newer than this server's {}",
@@ -595,7 +595,7 @@ async fn authenticate(
         None => match crate::auth::cookie::session_cookie(headers) {
             Some(c) => c,
             None => {
-                fail_and_close(socket, RtDbError::unauthorized("authentication required")).await;
+                reject_handshake(socket, RtDbError::unauthorized("authentication required")).await;
                 return None;
             }
         },
@@ -603,7 +603,7 @@ async fn authenticate(
     let principal = match resolve_bearer(&state.pool, credential).await {
         Ok(principal) => principal,
         Err(err) => {
-            fail_and_close(socket, err).await;
+            reject_handshake(socket, err).await;
             return None;
         }
     };
@@ -614,7 +614,7 @@ async fn authenticate(
     // principals are never admin.
     let admin = is_admin(&state.pool, &principal).await;
     if !admin && let Err(err) = authorize(&state.pool, &principal, &db).await {
-        fail_and_close(socket, err).await;
+        reject_handshake(socket, err).await;
         return None;
     }
 
@@ -699,13 +699,14 @@ async fn handle_text_frame(
         return true;
     }
 
-    let client_msg: ClientMessage = match serde_json::from_str(text) {
-        Ok(msg) => msg,
-        Err(_) => {
-            fail_and_close(socket, RtDbError::bad_request("malformed message")).await;
-            return true;
-        }
-    };
+    let client_msg: ClientMessage =
+        match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) {
+            Ok(msg) => msg,
+            Err(err) => {
+                fail_and_close(socket, RtDbError::bad_request(decode_failure(text, err))).await;
+                return true;
+            }
+        };
 
     if let Some(capability) = &fctx.principal.row_ctx().host_capability
         && !matches!(
@@ -1412,24 +1413,111 @@ async fn handle_presence_state(
     false
 }
 
-/// Sends `AuthErr { error }` (best-effort) then closes the socket with a
-/// close code derived from `error`'s `ErrorCode`: `Unauthorized`/`Forbidden`
-/// (bad credentials, revoked authz) close with `CLOSE_AUTH_FAILED` so the
-/// client knows not to blind-retry the same token; anything else closes with
-/// `CLOSE_PROTOCOL_VIOLATION`. Used for every protocol violation, pre- and
-/// post-auth alike.
-async fn fail_and_close(socket: &mut WebSocket, error: RtDbError) {
-    let code = match error.code {
+/// Client-facing text for a frame that failed to decode: serde's own
+/// message, which names the offending field or variant. It quotes only the
+/// client's frame back to that client — the same detail the HTTP surface
+/// gives for a bad body.
+///
+/// `serde_path_to_error` supplies the path to the field, except inside an
+/// internally tagged frame: serde buffers such a frame's content before
+/// visiting its fields, which hides them from the path tracker. The two
+/// payloads that carry nested DSL (`subscribe`'s `query`, `mutate`'s `txn`)
+/// are therefore decoded once more on their own to recover it.
+fn decode_failure(text: &str, err: serde_path_to_error::Error<serde_json::Error>) -> String {
+    let mut detail = err.to_string();
+    let frame = serde_json::from_str::<serde_json::Value>(text).ok();
+    if unlocated(&err)
+        && let Some(frame) = &frame
+        && let Some((label, inner)) = payload_failure(frame)
+    {
+        detail = if unlocated(&inner) {
+            format!("{label}: {}", inner.inner())
+        } else {
+            format!("{label}.{inner}")
+        };
+    }
+    match frame.as_ref().and_then(|frame| frame["type"].as_str()) {
+        Some(kind) => format!("malformed {kind} frame: {detail}"),
+        None => format!("malformed message: {detail}"),
+    }
+}
+
+/// The tracked decode failure of a frame's DSL payload, when it has one and
+/// it fails to decode.
+fn payload_failure(
+    frame: &serde_json::Value,
+) -> Option<(&'static str, serde_path_to_error::Error<serde_json::Error>)> {
+    match frame["type"].as_str()? {
+        "subscribe" => tracked::<crate::query::Query>(&frame["query"])
+            .err()
+            .map(|err| ("query", err)),
+        "mutate" => tracked::<crate::txn::Transaction>(&frame["txn"])
+            .err()
+            .map(|err| ("txn", err)),
+        _ => None,
+    }
+}
+
+/// Whether a tracked failure names no element: the error is not inside a
+/// particular field or index.
+fn unlocated(err: &serde_path_to_error::Error<serde_json::Error>) -> bool {
+    use serde_path_to_error::Segment;
+    err.path()
+        .iter()
+        .all(|segment| matches!(segment, Segment::Unknown))
+}
+
+/// Decodes `payload` as `T`, keeping the path of any failure.
+fn tracked<'de, T: serde::Deserialize<'de>>(
+    payload: &'de serde_json::Value,
+) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+    serde_path_to_error::deserialize(payload)
+}
+
+/// The close code for a rejected handshake or a dropped connection:
+/// `Unauthorized`/`Forbidden` (bad credentials, revoked authz) close with
+/// `CLOSE_AUTH_FAILED` so the client knows not to blind-retry the same
+/// token; anything else closes with `CLOSE_PROTOCOL_VIOLATION`.
+fn close_code_for(error: &RtDbError) -> u16 {
+    match error.code {
         ErrorCode::Unauthorized | ErrorCode::Forbidden => CLOSE_AUTH_FAILED,
         _ => CLOSE_PROTOCOL_VIOLATION,
-    };
-    let _ = send_message(socket, &ServerMessage::AuthErr { error }).await;
+    }
+}
+
+/// Sends `frame` (best-effort) then a close frame carrying `code`.
+async fn close_with(socket: &mut WebSocket, frame: ServerMessage, code: u16) {
+    let _ = send_message(socket, &frame).await;
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: Utf8Bytes::from_static(""),
         })))
         .await;
+}
+
+/// Ends a handshake that failed. `AuthErr` is the only error frame a client
+/// has been told to expect before `authOk`, so every pre-auth rejection — a
+/// bad credential, a non-`auth` first frame, an unsupported protocol version
+/// — uses it, whatever its error code.
+async fn reject_handshake(socket: &mut WebSocket, error: RtDbError) {
+    let code = close_code_for(&error);
+    close_with(socket, ServerMessage::AuthErr { error }, code).await;
+}
+
+/// Drops an authenticated connection. A credential failure (`Unauthorized`/
+/// `Forbidden`: a token or session revoked since the handshake) is still
+/// `AuthErr`, so a client treats it as terminal for its credentials. Any
+/// other failure is a protocol violation and is reported as `ProtocolErr`:
+/// reporting it as `authErr` read as a rejected token to clients that treat
+/// that frame as terminal (adversarial round 1 IMP-010).
+async fn fail_and_close(socket: &mut WebSocket, error: RtDbError) {
+    let code = close_code_for(&error);
+    let frame = match error.code {
+        ErrorCode::Unauthorized | ErrorCode::Forbidden => ServerMessage::AuthErr { error },
+        _ => ServerMessage::ProtocolErr { error },
+    };
+    close_with(socket, frame, code).await;
 }
 
 /// Serializes `msg` and sends it as a text frame. `ServerMessage` cannot

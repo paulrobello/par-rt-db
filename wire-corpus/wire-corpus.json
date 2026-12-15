@@ -1143,6 +1143,13 @@
     },
     {
       "type": "pong"
+    },
+    {
+      "type": "protocolErr",
+      "error": {
+        "code": "BAD_REQUEST",
+        "message": "query: unknown field `limit`, expected one of `table`, `get`, `index`"
+      }
     }
   ],
   "authed_users": [

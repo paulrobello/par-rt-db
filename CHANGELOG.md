@@ -1342,6 +1342,25 @@ alter observable behavior on upgrade.
   queued frames. See `docs/ARCHITECTURE.md` (Outbound slow-client policy)
   for the measurements. RT-022's memory growth is therefore not fixed by
   this change.
+- **A protocol violation on an authenticated WebSocket is reported as
+  `protocolErr`, not `authErr` (adversarial round 1 IMP-010).** Every
+  post-auth violation — an undecodable frame, an unknown frame type, an
+  out-of-order `auth`, a binary frame, an oversized frame, the frame-rate
+  limit — was answered with `authErr` before the `4400` close, although the
+  credentials were fine. A client that treats `authErr` as terminal for its
+  credentials misread it: the ts-client, for one, dropped to
+  `unauthenticated` and stopped reconnecting. These are now a new server
+  frame, `{"type":"protocolErr","error":{code,message}}`; the socket still
+  closes with `4400`. The message for a frame that failed to decode now
+  names the frame and carries serde's text with the path to the field
+  (`malformed subscribe frame: query.limit: unknown field `limit`,
+  expected ...`) instead of a fixed "malformed message". **A new server
+  frame type:** the six clients'
+  wire modules all know it (pinned by the `wire-corpus.json`
+  `server_messages` section), and a client that does not recognize it
+  ignores it and sees the close. `authErr` is unchanged where it is
+  literally true: before `authOk`, and for a credential revoked or expired
+  since the handshake.
 
 ### Security
 
