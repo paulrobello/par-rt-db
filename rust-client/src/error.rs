@@ -52,6 +52,10 @@ pub enum ErrorCode {
     /// (HTTP 405). HTTP-only: the WS transport has no methods. Mirrors server
     /// `error::ErrorCode::MethodNotAllowed`. Serialized `"METHOD_NOT_ALLOWED"`.
     MethodNotAllowed,
+    /// An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit in
+    /// bytes (HTTP 413). HTTP-only. Mirrors server
+    /// `error::ErrorCode::PayloadTooLarge`. Serialized `"PAYLOAD_TOO_LARGE"`.
+    PayloadTooLarge,
 }
 
 #[path = "error_codes_gen.rs"]
@@ -64,7 +68,7 @@ impl ErrorCode {
     /// `error_codes_corpus_matches_enum` below, and the exhaustive match in
     /// that test's `corpus_status` makes a variant added without a corpus row
     /// a compile error rather than a silent omission.
-    pub const ALL: [ErrorCode; 15] = [
+    pub const ALL: [ErrorCode; 16] = [
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
         ErrorCode::NotFound,
@@ -80,6 +84,7 @@ impl ErrorCode {
         ErrorCode::ReadOnly,
         ErrorCode::Overloaded,
         ErrorCode::MethodNotAllowed,
+        ErrorCode::PayloadTooLarge,
     ];
 }
 
@@ -221,6 +226,7 @@ mod tests {
                 ErrorCode::ReadOnly => 409,
                 ErrorCode::Overloaded => 503,
                 ErrorCode::MethodNotAllowed => 405,
+                ErrorCode::PayloadTooLarge => 413,
             }
         }
         let mut from_enum: Vec<(String, u16)> = ErrorCode::ALL

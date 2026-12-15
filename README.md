@@ -289,7 +289,7 @@ compression.
 | Method & path | Auth | Description |
 | --- | --- | --- |
 | `GET /api/storage/{db}` | Bearer token | Lists the db's files, newest-first, paged: optional `?limit=N` (default 1000, ceiling 1000) and `?offset=M` (default 0) → `{ files: [{ id, sha256, size, contentType?, creationTime }] }`; invalid values are 400s. Per-file visibility follows the serve/metadata owner semantics (SEC-118): rows the caller could not fetch via `/metadata` are excluded from the listing, not an error, and `ownerId` never appears on the wire. Lets a database-scoped token sweep its own orphans without the instance admin key. |
-| `POST /api/storage/{db}` | Bearer token | Upload: raw body + `Content-Type` → `{ id, sha256, size, contentType }`. Enforces `RTDB_MAX_FILE_SIZE`. |
+| `POST /api/storage/{db}` | Bearer token | Upload: raw body + `Content-Type` → `{ id, sha256, size, contentType }`. Enforces `RTDB_MAX_FILE_SIZE` (enforced while streaming; a body over the limit is `413 PAYLOAD_TOO_LARGE`). |
 | `GET /storage/{id}` | **none** | **Unauthenticated public serve** — anyone with the opaque uuid-v7 URL fetches it (Convex parity; revoke by delete). The single unauthenticated route. |
 | `GET /api/storage/{db}/{id}` | Bearer token | Authed, caller-db-scoped serve. |
 | `DELETE /api/storage/{db}/{id}` | Bearer token | Deletes a blob (idempotent; revokes the public URL). **Principal-scoped**: a machine token deletes only blobs it uploaded (`machine:{token_id}` owner stamp) and an OAuth user only its own; reads stay db-open for machine-owned blobs (consumer references survive token churn), and `None`-owner legacy rows stay deletable by any db-scoped principal. Consumer rule: never split uploader and sweeper across tokens — run uploads and cleanup under one token, or use the admin `DELETE /admin/db/{db}/storage/{id}` route (admin bypasses per-row ownership). |
@@ -775,6 +775,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `FORBIDDEN`           | 403         | Per-row `ownerField`/`authorize` denial; anonymous auth disabled; signed-URL verification failure. |
 | `NOT_FOUND`           | 404         | Unknown document/file/route; cross-db storage mismatch is reported as 404 (no existence disclosure). |
 | `METHOD_NOT_ALLOWED`  | 405         | The path matches a route but not with the request's HTTP method (e.g. `PUT /api/query`). HTTP-only. |
+| `PAYLOAD_TOO_LARGE`   | 413         | An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit in bytes (`upload exceeds max file size of 1048576 bytes`). HTTP-only. |
 | `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write. |
 | `PRECONDITION_FAILED` | 409         | `expectVersion` / `expectFields` / `expectAbsent` / `expectNoMatch` / `expectBefore` guard failed. |
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |

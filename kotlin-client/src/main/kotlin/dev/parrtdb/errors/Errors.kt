@@ -19,7 +19,8 @@ enum class ErrorCode(val wire: String, val httpStatus: Int) {
     CURSOR_EXPIRED("CURSOR_EXPIRED", 410),
     READ_ONLY("READ_ONLY", 409),
     OVERLOADED("OVERLOADED", 503),
-    METHOD_NOT_ALLOWED("METHOD_NOT_ALLOWED", 405);
+    METHOD_NOT_ALLOWED("METHOD_NOT_ALLOWED", 405),
+    PAYLOAD_TOO_LARGE("PAYLOAD_TOO_LARGE", 413);
 
     companion object {
         fun fromWire(code: String): ErrorCode? = entries.firstOrNull { it.wire == code }

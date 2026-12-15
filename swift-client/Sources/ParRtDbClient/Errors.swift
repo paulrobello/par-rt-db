@@ -38,6 +38,9 @@ public enum ErrorCode: String, Codable, Sendable, CaseIterable {
     /// The path matches a route but not with the request's HTTP method
     /// (HTTP 405). HTTP-only: the WS transport has no methods.
     case methodNotAllowed = "METHOD_NOT_ALLOWED"
+    /// An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit
+    /// in bytes (HTTP 413). HTTP-only.
+    case payloadTooLarge = "PAYLOAD_TOO_LARGE"
 }
 
 /// Every failure is this envelope: `{code, message, retryAfter?}` on the wire

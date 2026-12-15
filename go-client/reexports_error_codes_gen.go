@@ -24,4 +24,5 @@ const (
 	CodeReadOnly            = errors.CodeReadOnly
 	CodeOverloaded          = errors.CodeOverloaded
 	CodeMethodNotAllowed    = errors.CodeMethodNotAllowed
+	CodePayloadTooLarge     = errors.CodePayloadTooLarge
 )

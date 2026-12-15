@@ -36,6 +36,9 @@ class ErrorCode(StrEnum):
     #: The path matches a route but not with the request's HTTP method
     #: (HTTP 405). HTTP-only: the WS transport has no methods.
     METHOD_NOT_ALLOWED = "METHOD_NOT_ALLOWED"
+    #: An upload exceeded ``RTDB_MAX_FILE_SIZE``; the message names the limit
+    #: in bytes (HTTP 413). HTTP-only.
+    PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
 
 
 _STATUS: dict[ErrorCode, int] = {
@@ -54,6 +57,7 @@ _STATUS: dict[ErrorCode, int] = {
     ErrorCode.READ_ONLY: 409,
     ErrorCode.OVERLOADED: 503,
     ErrorCode.METHOD_NOT_ALLOWED: 405,
+    ErrorCode.PAYLOAD_TOO_LARGE: 413,
 }
 
 

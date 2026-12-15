@@ -39,6 +39,8 @@ const (
 	CodeOverloaded ErrorCode = "OVERLOADED"
 	//
 	CodeMethodNotAllowed ErrorCode = "METHOD_NOT_ALLOWED"
+	//
+	CodePayloadTooLarge ErrorCode = "PAYLOAD_TOO_LARGE"
 )
 
 // httpStatus mirrors wire-corpus/error-codes.json's {code, httpStatus}
@@ -59,6 +61,7 @@ var httpStatus = map[ErrorCode]int{
 	CodeReadOnly:            409,
 	CodeOverloaded:          503,
 	CodeMethodNotAllowed:    405,
+	CodePayloadTooLarge:     413,
 }
 
 // AllCodes is the closed set, in fixture order.
@@ -79,5 +82,6 @@ func AllCodes() []ErrorCode {
 		CodeReadOnly,
 		CodeOverloaded,
 		CodeMethodNotAllowed,
+		CodePayloadTooLarge,
 	}
 }

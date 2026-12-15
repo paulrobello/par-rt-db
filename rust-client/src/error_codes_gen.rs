@@ -23,4 +23,5 @@ pub const CORPUS_ERROR_CODES: &[(&str, u16)] = &[
     ("READ_ONLY", 409),
     ("OVERLOADED", 503),
     ("METHOD_NOT_ALLOWED", 405),
+    ("PAYLOAD_TOO_LARGE", 413),
 ];

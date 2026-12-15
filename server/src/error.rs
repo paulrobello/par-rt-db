@@ -77,6 +77,11 @@ pub enum ErrorCode {
     /// axum's empty-bodied 405 (HTTP 405). HTTP-only: the WebSocket transport
     /// has no methods. Wire code `METHOD_NOT_ALLOWED`.
     MethodNotAllowed,
+    /// An upload exceeded the configured size limit (`RTDB_MAX_FILE_SIZE`,
+    /// clamped to `HARD_MAX_FILE_SIZE`); the message names the limit in bytes
+    /// (HTTP 413). HTTP-only: it is raised by the storage upload routes. Wire
+    /// code `PAYLOAD_TOO_LARGE`.
+    PayloadTooLarge,
 }
 
 /// Optional `Retry-After` hint, in seconds, attached to a `RateLimited` error.
@@ -238,6 +243,12 @@ impl RtDbError {
         Self::new(ErrorCode::MethodNotAllowed, "method not allowed")
     }
 
+    /// A request body exceeded its size limit; `msg` should name the limit
+    /// (HTTP 413).
+    pub fn payload_too_large(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PayloadTooLarge, msg)
+    }
+
     /// The HTTP status for this error's code.
     pub fn status(&self) -> StatusCode {
         match self.code {
@@ -256,6 +267,7 @@ impl RtDbError {
             ErrorCode::ReadOnly => StatusCode::CONFLICT,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
 }
@@ -459,6 +471,19 @@ mod tests {
         );
     }
 
+    // IMP-012: an upload over the limit used to answer 400 BAD_REQUEST, the
+    // same code as a malformed request, so a client could not tell them apart.
+    #[test]
+    fn payload_too_large_maps_to_http_413() {
+        let err = RtDbError::payload_too_large("upload exceeds max file size of 1024 bytes");
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "PAYLOAD_TOO_LARGE", "message": "upload exceeds max file size of 1024 bytes"})
+        );
+    }
+
     #[test]
     fn conflict_error_maps_to_http_409() {
         assert_eq!(RtDbError::conflict("dup").status(), StatusCode::CONFLICT);
@@ -632,7 +657,7 @@ mod tests {
     /// variant present in the enum but missing from `ALL` or from
     /// `wire-corpus/error-codes.json`.
     fn generate_error_code_table() -> Vec<(&'static str, u16)> {
-        const ALL: [ErrorCode; 15] = [
+        const ALL: [ErrorCode; 16] = [
             ErrorCode::Unauthorized,
             ErrorCode::Forbidden,
             ErrorCode::NotFound,
@@ -648,6 +673,7 @@ mod tests {
             ErrorCode::ReadOnly,
             ErrorCode::Overloaded,
             ErrorCode::MethodNotAllowed,
+            ErrorCode::PayloadTooLarge,
         ];
         fn wire_str(code: ErrorCode) -> &'static str {
             match code {
@@ -666,6 +692,7 @@ mod tests {
                 ErrorCode::ReadOnly => "READ_ONLY",
                 ErrorCode::Overloaded => "OVERLOADED",
                 ErrorCode::MethodNotAllowed => "METHOD_NOT_ALLOWED",
+                ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             }
         }
         ALL.iter()

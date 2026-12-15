@@ -65,7 +65,9 @@ pub(super) async fn admin_storage_upload(
     let limit = crate::config::HARD_MAX_FILE_SIZE.min(state.runtime.hot.load().max_file_size);
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
-        .map_err(|_| RtDbError::bad_request("upload exceeds max file size"))?;
+        .map_err(|_| {
+            RtDbError::payload_too_large(format!("upload exceeds max file size of {limit} bytes"))
+        })?;
     let size = bytes.len() as i64;
     let sha256 = storage::sha256_hex_bytes(&bytes);
     let content_type = _headers

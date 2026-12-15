@@ -956,6 +956,22 @@ alter observable behavior on upgrade.
   that is not JSON `{code, message}` fails. That sweep is what found the
   non-numeric `{version}` path and the middleware's path rejection, which
   a hand list would have missed.
+- **An upload over `RTDB_MAX_FILE_SIZE` is `413 PAYLOAD_TOO_LARGE`, not
+  400 `BAD_REQUEST`; new wire code (adversarial round 1 IMP-012).** The
+  size limit itself used to answer 400 `BAD_REQUEST`, the same code as a
+  malformed request, so a client could not tell "too big, split or
+  resize" from "bad request" without parsing the message. Both upload
+  routes (`POST /api/storage/{db}` and the admin twin) now answer 413
+  with code `PAYLOAD_TOO_LARGE`, and the message names the limit in
+  bytes (`upload exceeds max file size of 1048576 bytes`). The boundary
+  is unchanged: a body of exactly the limit is accepted, and the limit is
+  still enforced while streaming.
+
+  **New wire code:** `PAYLOAD_TOO_LARGE` (HTTP 413) is added to
+  `wire-corpus/error-codes.json` and mirrored into all six clients'
+  error-code types (TS, Rust and Go tables regenerated; Python, Swift
+  and Kotlin hand-mirrored). It is HTTP-only. No SDK branched on the old
+  400 for this case.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

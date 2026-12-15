@@ -15,6 +15,7 @@
     { "code": "CURSOR_EXPIRED", "httpStatus": 410 },
     { "code": "READ_ONLY", "httpStatus": 409 },
     { "code": "OVERLOADED", "httpStatus": 503 },
-    { "code": "METHOD_NOT_ALLOWED", "httpStatus": 405 }
+    { "code": "METHOD_NOT_ALLOWED", "httpStatus": 405 },
+    { "code": "PAYLOAD_TOO_LARGE", "httpStatus": 413 }
   ]
 }
