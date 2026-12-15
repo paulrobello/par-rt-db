@@ -756,6 +756,106 @@ async fn subscribe_over_subs_cap_gets_subscribe_err_without_initial_query_update
     Ok(())
 }
 
+/// A WS text frame of exactly `bytes` bytes: a `ping` carrying one padded
+/// field (extra fields on a `ping` are ignored).
+fn padded_frame(bytes: usize) -> String {
+    let overhead = r#"{"type":"ping","pad":""}"#.len();
+    format!(
+        r#"{{"type":"ping","pad":"{}"}}"#,
+        "a".repeat(bytes - overhead)
+    )
+}
+
+async fn send_raw(ws: &mut WsStream, frame: String) {
+    ws.send(Message::Text(frame.into()))
+        .await
+        .expect("send frame");
+}
+
+// RT-030 (adversarial round 1): an oversized frame is refused with the
+// documented answer — an error frame naming the reason, then `4400`. Pre-fix
+// the protocol layer rejected the frame at its own limit first, so the socket
+// was dropped with no close frame at all (1006), and before `authOk` the
+// client was told `UNAUTHORIZED`.
+#[tokio::test]
+async fn oversized_frame_is_refused_with_the_documented_error_and_4400() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // The cap is inclusive: 64 KB exactly is a valid frame.
+    send_raw(&mut ws, padded_frame(64 * 1024)).await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
+
+    // One byte over.
+    send_raw(&mut ws, padded_frame(64 * 1024 + 1)).await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    assert_eq!(msg["error"]["message"], json!("frame too large"));
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_frame_before_auth_is_refused_with_4400_not_unauthorized() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let mut ws = ws_connect(addr).await;
+
+    send_raw(&mut ws, padded_frame(70_000)).await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("authErr"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    assert_eq!(msg["error"]["message"], json!("frame too large"));
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// RT-030: a frame past the protocol layer's own limit is refused too. The
+// server cannot read that frame's payload, so this answer is best effort —
+// the reader runs alongside the send, as any client that reads while it
+// writes would.
+#[tokio::test]
+async fn frame_over_the_protocol_limit_is_refused_best_effort() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    let (mut sink, mut stream) = ws.split();
+    let sender = tokio::spawn(async move {
+        // Fails once the server drops its end; the frames below are the test.
+        let _ = sink.send(Message::Text(padded_frame(200_000).into())).await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let msg = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, stream.next())
+            .await
+            .expect("the refusal arrives before the deadline")
+        {
+            Some(Ok(Message::Text(text))) => break serde_json::from_str::<Value>(&text)?,
+            other => panic!("expected the protocolErr frame, got {other:?}"),
+        }
+    };
+    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["error"]["message"], json!("frame too large"));
+    match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+        Ok(Some(Ok(Message::Close(frame)))) => {
+            assert_eq!(frame.map(|frame| u16::from(frame.code)), Some(4400));
+        }
+        other => panic!("expected a close frame with code 4400, got {other:?}"),
+    }
+    sender.abort();
+    Ok(())
+}
+
 // IMP-005 (adversarial round 1): the replies a client is already owed are
 // delivered before the error that ends its connection. Pre-fix the protocol
 // error was written straight to the socket, past the outbound queue, so a

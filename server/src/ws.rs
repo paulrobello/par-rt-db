@@ -39,6 +39,19 @@ use crate::ws_feed::{self, Feeds};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Inbound limit enforced by the WebSocket protocol layer, set above
+/// [`MAX_FRAME_BYTES`] so an oversized frame reaches [`handle_socket`] whole
+/// and is refused with the documented error frame and close code. tungstenite
+/// rejects a larger frame at its header and leaves the payload unread, so a
+/// frame past this limit gets the same answer only as best effort — hence a
+/// small multiple of the cap, not something larger: at most one oversized
+/// frame is ever buffered per connection, including before authentication.
+const MAX_PROTOCOL_FRAME_BYTES: usize = MAX_FRAME_BYTES * 2;
+/// How long a socket is held after refusing a frame the protocol layer
+/// rejected. That frame's payload is still unread, so dropping the socket at
+/// once makes the kernel reset the connection, and a peer that has not read
+/// yet loses the error and close frames it was just sent.
+const OVERSIZE_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const RATE_LIMIT_MAX: u32 = 200;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -341,9 +354,12 @@ async fn ws_upgrade(
     }
     // Enforced at the protocol layer (not just the app-level length checks
     // below) so an unauthenticated `/sync` connection can't run axum's
-    // default 64 MiB max message size as a memory-DoS vector.
-    ws.max_message_size(MAX_FRAME_BYTES)
-        .max_frame_size(MAX_FRAME_BYTES)
+    // default 64 MiB max message size as a memory-DoS vector. The limit sits
+    // at `MAX_PROTOCOL_FRAME_BYTES`, above the application's 64 KB cap, so an
+    // oversized frame reaches the handler whole and is refused with the
+    // documented error frame and close code instead of a bare disconnect.
+    ws.max_message_size(MAX_PROTOCOL_FRAME_BYTES)
+        .max_frame_size(MAX_PROTOCOL_FRAME_BYTES)
         // `headers` are forwarded so SEC-001 phase 2 can authenticate a
         // tokenless Auth message from the `rtdb_session` cookie.
         .on_upgrade(move |socket| handle_socket(socket, state, headers))
@@ -464,8 +480,15 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     loop {
         tokio::select! {
             incoming = socket.recv(), if !closing => {
-                let Some(incoming) = incoming else { break };
-                let Ok(msg) = incoming else { break };
+                let msg = match incoming {
+                    Some(Ok(msg)) => msg,
+                    // Larger than the protocol layer will hand over (RT-030).
+                    Some(Err(err)) if is_oversize(&err) => {
+                        refuse_oversize(&mut socket, true).await;
+                        break;
+                    }
+                    _ => break,
+                };
                 last_activity = Instant::now();
                 match msg {
                     Message::Close(_) => break,
@@ -582,6 +605,10 @@ async fn authenticate(
                     RtDbError::bad_request("binary frames are not supported"),
                 )
                 .await;
+                return None;
+            }
+            Ok(Some(Err(err))) if is_oversize(&err) => {
+                refuse_oversize(socket, false).await;
                 return None;
             }
             _ => {
@@ -1560,13 +1587,44 @@ async fn reject_handshake(socket: &mut WebSocket, error: RtDbError) {
 /// read as a rejected token to clients that treat that frame as terminal
 /// (adversarial round 1 IMP-010). The error frame is queued behind the
 /// replies already owed to the client (see [`Outbound::terminate`]).
-fn terminate(outbound: &Outbound, error: RtDbError) {
+fn session_failure(error: RtDbError) -> (ServerMessage, u16) {
     let code = close_code_for(&error);
     let frame = match error.code {
         ErrorCode::Unauthorized | ErrorCode::Forbidden => ServerMessage::AuthErr { error },
         _ => ServerMessage::ProtocolErr { error },
     };
+    (frame, code)
+}
+
+fn terminate(outbound: &Outbound, error: RtDbError) {
+    let (frame, code) = session_failure(error);
     outbound.terminate(frame, code);
+}
+
+/// Whether a receive error is the protocol layer refusing an inbound frame
+/// over `MAX_PROTOCOL_FRAME_BYTES`.
+fn is_oversize(err: &axum::Error) -> bool {
+    use std::error::Error as _;
+    matches!(
+        err.source()
+            .and_then(|source| source.downcast_ref::<tungstenite::Error>()),
+        Some(tungstenite::Error::Capacity(_))
+    )
+}
+
+/// Refuses a frame the protocol layer rejected for size (RT-030). The frame
+/// never reached the handler, so nothing is queued to drain: the error frame
+/// and the close go straight to the socket, then the socket is held for
+/// `OVERSIZE_CLOSE_GRACE` before it is dropped.
+async fn refuse_oversize(socket: &mut WebSocket, authenticated: bool) {
+    let error = RtDbError::bad_request("frame too large");
+    if authenticated {
+        let (frame, code) = session_failure(error);
+        close_with(socket, frame, code).await;
+    } else {
+        reject_handshake(socket, error).await;
+    }
+    tokio::time::sleep(OVERSIZE_CLOSE_GRACE).await;
 }
 
 /// Serializes `msg` and sends it as a text frame. `ServerMessage` cannot

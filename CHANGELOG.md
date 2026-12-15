@@ -1374,6 +1374,19 @@ alter observable behavior on upgrade.
   and no further frame from that client is handled once the error is
   queued. The queue is bounded (1024 frames, 16 MB) and each send keeps its
   30 s timeout, so the drain cannot hold a stalled connection open.
+- **An oversized `/sync` frame gets the documented `4400`, not a silent
+  disconnect (adversarial round 1 RT-030).** README's connection-limits
+  table promises `4400` for a frame over 64 KB. The WebSocket protocol layer
+  was set to the same 64 KB limit and rejected the frame first, so the
+  application's check never ran: the socket was dropped with no close frame
+  (the client sees `1006`, indistinguishable from a network drop, which
+  invites a reconnect-and-resend loop), and before `authOk` the client was
+  told `UNAUTHORIZED`. An oversized frame is now answered with the error
+  frame and `4400` (`protocolErr` after `authOk`, `authErr` before it),
+  naming `frame too large`. The cap itself is unchanged at 64 KB; the
+  protocol layer's limit moved to 128 KB so the oversized frame reaches the
+  handler whole, and a frame past that is refused the same way as best
+  effort.
 
 ### Security
 
