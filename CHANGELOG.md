@@ -780,6 +780,16 @@ alter observable behavior on upgrade.
   out-of-range bound arrived as f64 and got the misleading "must be an
   integer" message. Push now rejects any int64 bound outside i64 and names
   the range.
+- **Migrate evalExpr writes are validated (adversarial round 1 RT-011,
+  `fca909f`).** 'set' must name a declared field at plan time, and the apply
+  layer re-reads touched docs running the write path's type + constraint
+  checks — the SQL-evaluated result can no longer land outside the declared
+  schema. Wire-visible: a populate-then-add flow must add the field first.
+- **Delete + recreate of the same db name no longer breaks schema history
+  (adversarial round 1 RT-015, `d4907ef`).** The ddl ensure-registry
+  memoized the per-pool side-table init; drop-db now evicts the entries for
+  the dropped name so the recreated db re-runs ensure_table instead of
+  reading a missing table (opaque 500 on push) until restart.
 - **Non-injective physical index names are rejected at push (adversarial
   round 1 RT-010).** The generated name `i_{table}_{index}` (and the trigram
   `tg_…`) uses `_` as both separator and a legal name character, so
