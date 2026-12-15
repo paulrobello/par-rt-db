@@ -882,6 +882,14 @@ alter observable behavior on upgrade.
   `restart: unless-stopped`. Boot now exits with `failed to load
   configuration: RTDB_POOL_MAX_CONNECTIONS must be >= 1 (got 0); raise it or
   unset it to use the default (75)`.
+- **An unusable `RTDB_BACKUP_CRON` fails boot while backups are enabled
+  (adversarial round 1 RT-040).** `RTDB_BACKUP_ENABLED=true` with a malformed
+  cron booted healthy: the backup task logged `backup cron invalid; sleeping`
+  once a minute and never wrote a dump, so the missing backups surfaced only
+  when a restore was needed. The cron now goes through the scheduler's own
+  calculator at config load and boot exits naming the variable — which also
+  rejects a well-formed expression with no future fire time (`0 0 31 2 *`).
+  With backups disabled the cron is still unchecked.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

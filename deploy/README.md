@@ -831,7 +831,10 @@ Enable the built-in managed backup loop with `RTDB_BACKUP_ENABLED=true`
 another persistent path. The generic server and `.env.example` default remains
 `./backups`, which resolves to `/backups` in the image's default `/` working
 directory. See `BackupConfig::from_env` in `server/src/config/backup.rs` and
-`.env.example` for the full semantics and reference values. The Docker image
+`.env.example` for the full semantics and reference values. While backups are
+enabled the cron is validated at boot: a malformed expression, or one with no
+future fire time (`0 0 31 2 *`), aborts startup naming `RTDB_BACKUP_CRON`
+rather than running healthy with backups that never fire. The Docker image
 creates `/backups` owned by UID 10001 with mode 0700 before switching to the
 non-root server user, so a newly created Compose volume is writable. The image
 installs the pinned PostgreSQL 17 client (`postgresql-client-17`) so its
@@ -1003,6 +1006,12 @@ Common operator symptoms on the live deploy:
   as a number (timeouts, caps, intervals) aborts startup naming the offending
   variable — fix the value in `.env`; the server does not silently fall back
   to the default.
+- **Boot fails with `RTDB_BACKUP_CRON=… is not a usable 5-field cron
+  expression`.** The backup cron is checked at startup while
+  `RTDB_BACKUP_ENABLED=true`. Fix the expression, or unset it for the default
+  daily 03:00 UTC schedule. Before this check a bad expression booted healthy
+  and logged `backup cron invalid; sleeping` once a minute with no dump ever
+  written.
 - **Dashboard shows the old SPA after a frontend change.** The SPA is baked into
   the server image, not a live-mounted volume — a frontend change ships only via
   `BUILDX_BUILDER=par-rt-db-builder docker compose up -d --build` (image rebuild
