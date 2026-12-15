@@ -128,6 +128,13 @@ private fun checkLeafKind(field: String, value: JsonElement, table: TableDef) {
 
 private fun validateJsonbComparisonValue(field: String, ty: FieldType, value: JsonElement) {
     val inner = if (ty.kind == "optional") requireInner(ty) else ty
+    // Postgres text cannot carry U+0000; reject at the bind seam (RT-012).
+    // The int64 arm compares on the exact-i64 path and already rejects
+    // unparseable strings through its kind check, so it skips this gate
+    // like the server's jsonb_lhs_and_bind.
+    if (inner.kind != "int64" && strOf(value)?.let { containsNUL(it) } == true) {
+        throw badRequest("filter value contains NUL (U+0000), which Postgres text/jsonb cannot store")
+    }
     val ok =
         when (inner.kind) {
             "string", "id", "bytes" -> strOf(value) != null
@@ -173,7 +180,14 @@ fun indexColumnType(ty: FieldType): IndexedType {
 fun coerceIndexValue(table: TableDef, fieldName: String, value: JsonElement): JsonElement {
     val fty = table.fields[fieldName] ?: throw RtDbException(ErrorCode.INTERNAL, "index references unknown field '$fieldName'")
     when (indexColumnType(fty).pg) {
-        PgType.Text -> if (strOf(value) == null) throw badRequest("eq value must be a string")
+        PgType.Text -> {
+            val s = strOf(value)
+            // Postgres text cannot carry U+0000; reject at the bind seam (RT-012).
+            if (s != null && containsNUL(s)) {
+                throw badRequest("eq value contains NUL (U+0000), which Postgres text/jsonb cannot store")
+            }
+            if (s == null) throw badRequest("eq value must be a string")
+        }
         PgType.Number -> if (!isJsonNumber(value)) throw badRequest("eq value must be a number")
         // RT-002: an integral JSON number is accepted alongside the
         // canonical decimal string (mirrors the server's eq_bind_for).

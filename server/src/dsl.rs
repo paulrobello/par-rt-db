@@ -292,10 +292,13 @@ pub(crate) fn integral_f64_to_i64(value: &serde_json::Value) -> Option<i64> {
 pub(crate) fn eq_bind_for(ty: &FieldType, value: &serde_json::Value) -> Result<EqBind, RtDbError> {
     let (pg_type, _nullable) = indexed_column_type(ty)?;
     match pg_type {
-        "text" => value
-            .as_str()
-            .map(|s| EqBind::Text(s.to_string()))
-            .ok_or_else(|| RtDbError::bad_request("eq value must be a string")),
+        "text" => match value.as_str() {
+            Some(s) if s.contains('\0') => Err(RtDbError::bad_request(
+                "eq value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+            )),
+            Some(s) => Ok(EqBind::Text(s.to_string())),
+            None => Err(RtDbError::bad_request("eq value must be a string")),
+        },
         "double precision" => value
             .as_f64()
             .map(EqBind::Num)

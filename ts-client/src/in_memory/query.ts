@@ -1063,6 +1063,11 @@ function planSearch(q: QueryJson, tableDef: TableJson): SearchPlan {
       `search query text must be at most ${MAX_SEARCH_QUERY_BYTES} bytes`,
     );
   }
+  // Postgres text cannot carry U+0000; reject before the text reaches a bind
+  // (RT-012).
+  if (search.query.includes("\u0000")) {
+    throw new RtDbError("BAD_REQUEST", "search query text must not contain NUL (U+0000)");
+  }
   const searchDef = tableDef.indexes?.find((i) => i.name === search.index && i.search);
   if (!searchDef) {
     throw new RtDbError("BAD_REQUEST", `search index '${search.index}' not found`);

@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.math.abs
 
 /** True for a 32-char lowercase hex string (an `_id` shape). */
 fun isHexId(v: JsonElement): Boolean {
@@ -67,16 +68,54 @@ fun validateValue(ty: FieldType, value: JsonElement): Boolean =
         "record" -> value is JsonObject && value.values.all { validateValue(requireInner(ty), it) }
         "vector" ->
             value is JsonArray && value.size == ty.dimensions &&
-                value.all { numOf(it)?.let { n -> jsonNumberF64(n).let { f -> !f.isNaN() && !f.isInfinite() } } ?: false }
+                value.all {
+                    numOf(it)?.let { n ->
+                        val f = jsonNumberF64(n)
+                        // pgvector backs the column with float4, so a component
+                        // must be finite AND within the f32 range (RT-012) —
+                        // 1e308 is finite but unrepresentable and must reject.
+                        !f.isNaN() && !f.isInfinite() && abs(f) <= MAX_FLOAT32
+                    } ?: false
+                }
         else -> false
+    }
+
+/** f32::MAX, the pgvector float4 component ceiling (RT-012). */
+internal val MAX_FLOAT32: Double = Float.MAX_VALUE.toDouble()
+
+/** True when [s] contains U+0000 — Postgres text and jsonb cannot store it (RT-012). */
+internal fun containsNUL(s: String): Boolean = s.contains('\u0000')
+
+/**
+ * The path of the first NUL (U+0000) string value or object key in [value] ("[i]" joins array
+ * indices, "." joins keys), or null when the tree is clean (server find_nul_path). The caller
+ * prefixes the root field name.
+ */
+internal fun findNULPath(value: JsonElement): String? =
+    when (value) {
+        is JsonPrimitive -> if (strOf(value)?.contains('\u0000') == true) "" else null
+        is JsonArray ->
+            value.withIndex().firstNotNullOfOrNull { (i, item) -> findNULPath(item)?.let { "[$i]$it" } }
+        is JsonObject -> {
+            for ((key, item) in value) {
+                if (key.contains('\u0000')) return key
+                findNULPath(item)?.let { return "$key.$it" }
+            }
+            null
+        }
     }
 
 /**
  * Full-document validator: reserved (`_`-prefixed) and unknown fields are rejected, every declared
- * field is present-and-valid or absent-and-optional. Throws SCHEMA_VIOLATION on the first violation.
+ * field is present-and-valid or absent-and-optional, and no string value or object key anywhere in
+ * the doc carries a NUL (U+0000) — Postgres text/jsonb cannot store one (RT-012). Throws
+ * SCHEMA_VIOLATION on the first violation.
  */
 fun validateDoc(table: TableDef, doc: JsonObject) {
     for (key in doc.keys) {
+        if (containsNUL(key)) {
+            throw schemaViolation("field '$key' contains NUL (U+0000), which Postgres text/jsonb cannot store")
+        }
         if (key.startsWith("_")) throw schemaViolation("field '$key' is reserved")
         if (key !in table.fields) throw schemaViolation("unknown field '$key'")
     }
@@ -84,6 +123,10 @@ fun validateDoc(table: TableDef, doc: JsonObject) {
         val v = doc[field]
         if (v != null) {
             if (!validateValue(fty, v)) throw schemaViolation("field '$field' has an invalid value")
+            findNULPath(v)?.let { path ->
+                val full = if (path.isEmpty()) field else "$field.$path"
+                throw schemaViolation("field '$full' contains NUL (U+0000), which Postgres text/jsonb cannot store")
+            }
             checkConstraintsForField(table, field, v)
         } else if (fty.kind != "optional") {
             throw schemaViolation("field '$field' is required")

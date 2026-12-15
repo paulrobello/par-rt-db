@@ -217,6 +217,16 @@ func validateJSONBComparisonValue(field string, ty *FieldType, value wire.JSONVa
 	if inner.Kind == "optional" {
 		inner = inner.Inner
 	}
+	// Postgres text cannot carry U+0000; reject at the bind seam (RT-012).
+	// The int64 arm compares on the exact-i64 path and already rejects
+	// unparseable strings through its kind check, so it skips this gate
+	// like the server's jsonb_lhs_and_bind.
+	if inner.Kind != "int64" {
+		if s, isStr := value.(wire.String); isStr && containsNUL(string(s)) {
+			return rtdberrors.New(rtdberrors.CodeBadRequest,
+				"filter value contains NUL (U+0000), which Postgres text/jsonb cannot store")
+		}
+	}
 	var ok bool
 	switch inner.Kind {
 	case "string", "id", "bytes":
@@ -344,6 +354,10 @@ func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (
 	}
 	switch pg.Pg {
 	case PgText:
+		if s, isStr := value.(wire.String); isStr && containsNUL(string(s)) {
+			return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+				"eq value contains NUL (U+0000), which Postgres text/jsonb cannot store")
+		}
 		if _, ok := value.(wire.String); !ok {
 			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be a string")
 		}

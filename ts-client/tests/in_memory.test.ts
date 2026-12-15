@@ -4367,3 +4367,102 @@ describe("InMemoryRtDbClient — onDelete push validation (FM-33)", () => {
     await c2.mutate(mutation().insert("tasks", { name: "dup" }).build());
   });
 });
+
+// --- RT-012: NUL (U+0000) and float4-range vector validation -----------------
+// Mirrors the server corpus cases `error-nul-*` /
+// `error-vector-component-out-of-range`: Postgres text/jsonb cannot store
+// U+0000 and pgvector stores float4 components, so the in-memory engine
+// rejects both at the same seams (SCHEMA_VIOLATION on doc writes, BAD_REQUEST
+// on query binds) with the server's message shapes.
+
+const nulSchema = defineSchema({
+  d: defineTable({
+    s: t.string(),
+    e: t.optional(t.any()),
+    v: t.optional(t.vector(3)),
+  })
+    .index("by_s", ["s"])
+    .searchIndex("fts", ["s"]),
+});
+
+const nulApi = createApi(nulSchema);
+
+function newNulClient(): InMemoryRtDbClient {
+  let ms = 1_700_000_000_000;
+  const c = new InMemoryRtDbClient({ now: () => ms++, random: () => 0 });
+  c.pushSchema(nulSchema);
+  return c;
+}
+
+describe("RT-012: NUL (U+0000) and float4-range vector validation", () => {
+  it("rejects a NUL inside a doc string value (insert and patch)", async () => {
+    const c = newNulClient();
+    const p = c.mutate(mutation().insert("d", { s: "a\u0000b" }).build());
+    await expect(p).rejects.toMatchObject({ code: "SCHEMA_VIOLATION" });
+    await expect(p).rejects.toThrow(/NUL \(U\+0000\)/);
+    // The patch path re-validates the merged doc through the same seam.
+    const [res] = await c.mutate(mutation().insert("d", { s: "ok" }).build());
+    const id = (res as { id: string }).id;
+    const p2 = c.mutate(mutation().patch("d", id, { s: "x\u0000" }).build());
+    await expect(p2).rejects.toMatchObject({ code: "SCHEMA_VIOLATION" });
+    await expect(p2).rejects.toThrow(/NUL \(U\+0000\)/);
+  });
+
+  it("rejects a NUL inside a nested object key of an any field", async () => {
+    const c = newNulClient();
+    const p = c.mutate(
+      mutation()
+        .insert("d", { s: "ok", e: { "k\u0000": 1 } })
+        .build(),
+    );
+    await expect(p).rejects.toMatchObject({ code: "SCHEMA_VIOLATION" });
+    await expect(p).rejects.toThrow(/NUL \(U\+0000\)/);
+  });
+
+  it("rejects a filter value containing NUL", async () => {
+    const c = newNulClient();
+    await c.mutate(mutation().insert("d", { s: "ok" }).build());
+    const p = c.query(
+      nulApi.d.query().filter({ op: "eq", field: "s", value: "a\u0000" }).collect(),
+    );
+    await expect(p).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(p).rejects.toThrow(/NUL/);
+  });
+
+  it("rejects an index eq value containing NUL", async () => {
+    const c = newNulClient();
+    await c.mutate(mutation().insert("d", { s: "ok" }).build());
+    const p = c.query(nulApi.d.query().withIndex("by_s", ["\u0000"]).collect());
+    await expect(p).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(p).rejects.toThrow(/NUL/);
+  });
+
+  it("rejects search query text containing NUL", async () => {
+    const c = newNulClient();
+    await c.mutate(mutation().insert("d", { s: "ok" }).build());
+    const p = c.query(nulApi.d.query().search("fts", "\u0000").take(10));
+    await expect(p).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(p).rejects.toThrow(/NUL/);
+  });
+
+  it("rejects a vector component beyond float4 range", async () => {
+    const c = newNulClient();
+    const p = c.mutate(
+      mutation()
+        .insert("d", { s: "ok", v: [1, 2, 1e308] })
+        .build(),
+    );
+    await expect(p).rejects.toMatchObject({ code: "SCHEMA_VIOLATION" });
+    await expect(p).rejects.toThrow(/invalid value/);
+  });
+
+  it("accepts a vector component at the float4 boundary", async () => {
+    const c = newNulClient();
+    const [res] = await c.mutate(
+      mutation()
+        .insert("d", { s: "ok", v: [-3.4028234663852886e38, 0, 3.4028234663852886e38] })
+        .build(),
+    );
+    expect((res as { id: string }).id).toMatch(/^[0-9a-f]{32}$/);
+  });
+});

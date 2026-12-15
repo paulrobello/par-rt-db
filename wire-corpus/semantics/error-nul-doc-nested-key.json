@@ -1,0 +1,65 @@
+{
+ "name": "error-nul-doc-nested-key",
+ "$comment": "A NUL inside an object key nested in an any field is SCHEMA_VIOLATION (RT-012); the doc carries the required field so the NUL scan is not shadowed by the required-field check.",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "s": {
+      "type": "string"
+     },
+     "e": {
+      "type": "optional",
+      "inner": {
+       "type": "any"
+      }
+     },
+     "v": {
+      "type": "optional",
+      "inner": {
+       "type": "vector",
+       "dimensions": 3
+      }
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_s",
+      "fields": [
+       "s"
+      ]
+     },
+     {
+      "name": "fts",
+      "fields": [
+       "s"
+      ],
+      "search": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [],
+ "op": {
+  "txn": {
+   "steps": [
+    {
+     "op": "insert",
+     "table": "d",
+     "doc": {
+      "s": "ok",
+      "e": {
+       "k\u0000": 1
+      }
+     }
+    }
+   ]
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "SCHEMA_VIOLATION"
+  }
+ }
+}

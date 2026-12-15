@@ -275,6 +275,12 @@ func planSearch(search *wire.SearchQuery, table *TableDef) (*searchPlan, error) 
 		return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
 			"search query text must be at most "+formatI64(maxSearchQueryBytes)+" bytes")
 	}
+	// Postgres text cannot carry U+0000; reject before the text reaches a
+	// bind (adversarial round 1 RT-012).
+	if containsNUL(search.Query) {
+		return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+			"search query text must not contain NUL (U+0000)")
+	}
 	var indexDef *IndexDef
 	for i := range table.Indexes {
 		if table.Indexes[i].Name == search.Index && table.Indexes[i].Search {

@@ -1047,3 +1047,22 @@ async fn query_filter_int64_string_form_is_indexed_only_and_orders_numerically()
     names.sort();
     assert_eq!(names, vec!["big".to_string(), "fifteen".to_string()]);
 }
+
+// ---- RT-012: a NUL (U+0000) filter value is BAD_REQUEST -----------
+
+#[test]
+fn validate_filter_rejects_nul_in_string_value() {
+    // Postgres text cannot carry U+0000; the jsonb comparison bind rejects
+    // the value before any row is evaluated (server jsonb_lhs_and_bind).
+    let table = filter_unit_table();
+    let err = validate_filter(
+        &FilterExpr::Eq {
+            field: "name".into(),
+            value: json!("a\u{0000}"),
+        },
+        &table,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("NUL"), "got: {}", err.message);
+}

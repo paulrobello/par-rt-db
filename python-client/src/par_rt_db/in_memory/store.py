@@ -853,12 +853,42 @@ def validate_value(ty: Any, value: Any) -> bool:
         case _FVector(dimensions=dims):
             if not isinstance(value, list) or len(value) != dims:
                 return False
+            # pgvector stores float4 components: a finite component beyond
+            # f32::MAX cannot round-trip (RT-012).
             return all(
-                isinstance(v, float | int) and not isinstance(v, bool) and math.isfinite(v)
+                isinstance(v, float | int)
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                and abs(v) <= 3.4028234663852886e38
                 for v in value
             )
         case _:
             return False
+
+
+def _find_nul_path(value: Any) -> str | None:
+    """The relative path of the first string value or object key inside
+    ``value`` containing a NUL (U+0000), or ``None`` when the tree is clean —
+    a port of server ``schema::value::find_nul_path``. Path segments join with
+    ``.`` from the scanned root; the caller adds the field name. Postgres text
+    and jsonb cannot store U+0000, so a doc Postgres would reject must fail
+    validation before it reaches a bind (RT-012)."""
+    if isinstance(value, str):
+        return "" if "\x00" in value else None
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            rest = _find_nul_path(item)
+            if rest is not None:
+                return f"[{i}]{rest}"
+        return None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if "\x00" in key:
+                return key
+            rest = _find_nul_path(item)
+            if rest is not None:
+                return f"{key}.{rest}"
+    return None
 
 
 def validate_doc(table: TableDef, doc: dict[str, Any]) -> None:
@@ -866,6 +896,11 @@ def validate_doc(table: TableDef, doc: dict[str, Any]) -> None:
     rejected; every declared field is either present-and-valid or absent-and-optional.
     Raises :class:`RtDbError` ``SCHEMA_VIOLATION`` on the first violation."""
     for key in doc:
+        if "\x00" in key:
+            raise RtDbError(
+                ErrorCode.SCHEMA_VIOLATION,
+                f"field '{key}' contains NUL (U+0000), which Postgres text/jsonb cannot store",
+            )
         if key.startswith("_"):
             raise RtDbError(ErrorCode.SCHEMA_VIOLATION, f"field '{key}' is reserved")
         if key not in table.fields:
@@ -874,6 +909,13 @@ def validate_doc(table: TableDef, doc: dict[str, Any]) -> None:
         if field in doc:
             if not validate_value(field_ty, doc[field]):
                 raise RtDbError(ErrorCode.SCHEMA_VIOLATION, f"field '{field}' has an invalid value")
+            nul_path = _find_nul_path(doc[field])
+            if nul_path is not None:
+                full = field if nul_path == "" else f"{field}.{nul_path}"
+                raise RtDbError(
+                    ErrorCode.SCHEMA_VIOLATION,
+                    f"field '{full}' contains NUL (U+0000), which Postgres text/jsonb cannot store",
+                )
             _check_constraints_for_field(table, field, doc[field])
         elif field_ty.type != "optional":
             raise RtDbError(ErrorCode.SCHEMA_VIOLATION, f"field '{field}' is required")
@@ -1332,6 +1374,13 @@ def _coerce_index_value(table_def: TableDef, field_name: str, value: Any) -> Any
         ok = True
     if not ok:
         raise RtDbError(ErrorCode.BAD_REQUEST, f"eq value must be {_EXPECTED_INDEX_VALUE[pg]}")
+    # Postgres text cannot carry U+0000 (RT-012). Runs after the must-be-a-
+    # string check, mirroring server ``eq_bind_for``'s match-guard order.
+    if pg == _TEXT and isinstance(value, str) and "\x00" in value:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            "eq value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+        )
     return value
 
 

@@ -129,7 +129,16 @@ pub fn coerce_index_value(
     let indexed = index_column_type(field_ty)?;
     match indexed.pg {
         PgType::Text => {
-            if !value.is_string() {
+            // Postgres text cannot carry U+0000; reject at the bind seam
+            // (adversarial round 1 RT-012).
+            if let Some(s) = value.as_str() {
+                if s.contains('\0') {
+                    return Err(RtDbError::new(
+                        ErrorCode::BadRequest,
+                        "eq value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+                    ));
+                }
+            } else {
                 return Err(RtDbError::new(
                     ErrorCode::BadRequest,
                     "eq value must be a string",

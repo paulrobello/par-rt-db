@@ -1,0 +1,63 @@
+{
+ "name": "error-nul-filter-value",
+ "$comment": "A NUL inside a filter value is BAD_REQUEST: the bind would be rejected by Postgres (RT-012).",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "s": {
+      "type": "string"
+     },
+     "e": {
+      "type": "optional",
+      "inner": {
+       "type": "any"
+      }
+     },
+     "v": {
+      "type": "optional",
+      "inner": {
+       "type": "vector",
+       "dimensions": 3
+      }
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_s",
+      "fields": [
+       "s"
+      ]
+     },
+     {
+      "name": "fts",
+      "fields": [
+       "s"
+      ],
+      "search": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "s": "ok"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "d",
+   "filter": {
+    "op": "eq",
+    "field": "s",
+    "value": "a\u0000"
+   }
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "BAD_REQUEST"
+  }
+ }
+}

@@ -254,6 +254,16 @@ impl From<sqlx::Error> for RtDbError {
                 .unwrap_or_default();
             return Self::conflict(format!("unique constraint{constraint} violated"));
         }
+        // Postgres cannot carry U+0000 in text/jsonb; a value that slipped
+        // past the DSL checks surfaces here as a client error instead of a
+        // 500.
+        if let Some(db) = err.as_database_error()
+            && db.code().as_deref() == Some("22021")
+        {
+            return Self::bad_request(
+                "value contains NUL (0x00), which Postgres text cannot store",
+            );
+        }
         if matches!(err, sqlx::Error::PoolTimedOut) {
             // Fast-fail the acquire timeout as a distinct capacity code
             // instead of the generic Internal catch-all below: clients can

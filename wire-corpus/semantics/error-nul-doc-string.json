@@ -1,0 +1,62 @@
+{
+ "name": "error-nul-doc-string",
+ "$comment": "A NUL (\\u0000) inside a doc string is SCHEMA_VIOLATION: Postgres text/jsonb cannot store U+0000 (RT-012).",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "s": {
+      "type": "string"
+     },
+     "e": {
+      "type": "optional",
+      "inner": {
+       "type": "any"
+      }
+     },
+     "v": {
+      "type": "optional",
+      "inner": {
+       "type": "vector",
+       "dimensions": 3
+      }
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_s",
+      "fields": [
+       "s"
+      ]
+     },
+     {
+      "name": "fts",
+      "fields": [
+       "s"
+      ],
+      "search": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [],
+ "op": {
+  "txn": {
+   "steps": [
+    {
+     "op": "insert",
+     "table": "d",
+     "doc": {
+      "s": "a\u0000b"
+     }
+    }
+   ]
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "SCHEMA_VIOLATION"
+  }
+ }
+}

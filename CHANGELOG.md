@@ -796,6 +796,14 @@ alter observable behavior on upgrade.
   `a_b.c` and `a.b_c` both map to schema-scoped `i_a_b_c` and the second
   CREATE INDEX failed at apply time with an opaque 500. Push validation now
   rejects the collision naming the physical name.
+- **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
+  round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
+  string or object key, an index eq or filter value, or search text used to
+  surface as an opaque 500 INTERNAL. Doc writes now fail SCHEMA_VIOLATION
+  naming the field path; eq/filter values and search text fail BAD_REQUEST;
+  a vector component beyond the physical float4 range fails at validation
+  too. All six client in-memory engines mirror the rules; the wire corpus
+  pins the error codes across all seven runners.
 - **Dependency and CI-audit pins (`c52c1b7`, `940f4cf`, `9977278`,
   `a5e6bfe`).** ecdsa bumped to 0.17.1 clearing RUSTSEC-2026-0675 and the
   serde trio moved off yanked 1.0.229; the go toolchain is pinned to

@@ -149,12 +149,41 @@ pub fn validate_value(ty: &FieldType, value: &serde_json::Value) -> bool {
         FieldType::Vector { dimensions } => match value.as_array() {
             Some(items) => {
                 items.len() == *dimensions as usize
-                    && items
-                        .iter()
-                        .all(|el| el.as_f64().is_some_and(|n| n.is_finite()))
+                    && items.iter().all(|el| {
+                        el.as_f64()
+                            .is_some_and(|n| n.is_finite() && n.abs() <= f32::MAX as f64)
+                    })
             }
             None => false,
         },
+    }
+}
+
+/// Returns the relative path of the first string value or object key inside
+/// `value` that contains a NUL (U+0000), or `None` when the tree is clean.
+/// Path segments join with `.` from the scanned root; the root caller adds
+/// the field name. Postgres text and jsonb cannot store U+0000, so a doc
+/// Postgres would reject must fail validation before it reaches a bind
+/// (adversarial round 1 RT-012).
+pub(crate) fn find_nul_path(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => s.contains('\0').then(String::new),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| find_nul_path(item).map(|rest| format!("[{i}]{rest}"))),
+        serde_json::Value::Object(obj) => {
+            for (key, item) in obj {
+                if key.contains('\0') {
+                    return Some(key.clone());
+                }
+                if let Some(rest) = find_nul_path(item) {
+                    return Some(format!("{key}.{rest}"));
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -169,6 +198,11 @@ pub fn validate_doc(
     doc: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), RtDbError> {
     for key in doc.keys() {
+        if key.contains('\0') {
+            return Err(RtDbError::schema(format!(
+                "field '{key}' contains NUL (U+0000), which Postgres text/jsonb cannot store"
+            )));
+        }
         if key.starts_with('_') {
             return Err(RtDbError::schema(format!("field '{key}' is reserved")));
         }
@@ -183,6 +217,16 @@ pub fn validate_doc(
                 if !validate_value(field_type, value) {
                     return Err(RtDbError::schema(format!(
                         "field '{field_name}' has an invalid value"
+                    )));
+                }
+                if let Some(path) = find_nul_path(value) {
+                    let full = if path.is_empty() {
+                        field_name.clone()
+                    } else {
+                        format!("{field_name}.{path}")
+                    };
+                    return Err(RtDbError::schema(format!(
+                        "field '{full}' contains NUL (U+0000), which Postgres text/jsonb cannot store"
                     )));
                 }
                 check_constraints_for_field(table, field_name, value)?;

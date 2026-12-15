@@ -1251,6 +1251,12 @@ class _QueryEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes",
             )
+        # Postgres text cannot carry U+0000; reject before the text reaches a
+        # bind (RT-012).
+        if "\x00" in q.search.query:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST, "search query text must not contain NUL (U+0000)"
+            )
         search_def = next(
             (i for i in table_def.indexes if i.name == q.search.index and i.search), None
         )

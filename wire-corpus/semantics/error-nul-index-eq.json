@@ -1,0 +1,62 @@
+{
+ "name": "error-nul-index-eq",
+ "$comment": "A NUL inside an index eq value is BAD_REQUEST (RT-012).",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "s": {
+      "type": "string"
+     },
+     "e": {
+      "type": "optional",
+      "inner": {
+       "type": "any"
+      }
+     },
+     "v": {
+      "type": "optional",
+      "inner": {
+       "type": "vector",
+       "dimensions": 3
+      }
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_s",
+      "fields": [
+       "s"
+      ]
+     },
+     {
+      "name": "fts",
+      "fields": [
+       "s"
+      ],
+      "search": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "s": "ok"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "d",
+   "index": "by_s",
+   "eq": [
+    "\u0000"
+   ]
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "BAD_REQUEST"
+  }
+ }
+}

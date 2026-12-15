@@ -450,6 +450,14 @@ impl InMemoryRtDbClient {
                 format!("search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"),
             ));
         }
+        // Postgres text cannot carry U+0000; reject before the text reaches
+        // a bind (adversarial round 1 RT-012).
+        if search.query.contains('\0') {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                "search query text must not contain NUL (U+0000)",
+            ));
+        }
         let search_not_found = || {
             RtDbError::new(
                 ErrorCode::BadRequest,

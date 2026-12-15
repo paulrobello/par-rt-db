@@ -1,4 +1,4 @@
-use crate::common::test_state;
+use crate::common::{test_state, wrap_test_db};
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db;
 use rtdb_server::ddl;
@@ -564,4 +564,144 @@ async fn delete_then_recreate_same_name_pushes_cleanly() {
     ddl::push_schema(&state.pool, &name, schema)
         .await
         .expect("push on the recreated db must not hit the dropped schema");
+}
+// ===== RT-012: NUL (U+0000) and out-of-float4-range vector components are
+// rejected before they reach Postgres (adversarial round 1). =====
+
+fn nul_schema_json() -> serde_json::Value {
+    serde_json::json!({"tables":{
+      "d":{
+        "fields":{
+          "s": {"type": "optional", "inner": {"type": "string"}},
+          "e": {"type": "optional", "inner": {"type": "any"}},
+          "v": {"type": "optional", "inner": {"type": "vector", "dimensions": 3}}
+        },
+        "indexes": []
+      }
+    }})
+}
+
+async fn insert_doc_expect_err(
+    state: &rtdb_server::AppState,
+    db: &str,
+    schema: &SchemaDef,
+    doc_json: serde_json::Value,
+    want_code: ErrorCode,
+    msg_contains: &str,
+) {
+    let err = execute_txn(
+        &state.pool,
+        db,
+        schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "d".to_string(),
+                doc: doc(doc_json),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect_err("expected write to fail");
+    assert_eq!(err.code, want_code);
+    assert!(
+        err.message.contains(msg_contains),
+        "message '{}' lacks {msg_contains}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn nul_in_string_field_is_schema_violation() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(nul_schema_json()).expect("parse schema");
+    ddl::push_schema(&state.pool, &db, schema.clone()).await?;
+    insert_doc_expect_err(
+        &state,
+        &db,
+        &schema,
+        serde_json::json!({"s": "a\u{0}b"}),
+        ErrorCode::SchemaViolation,
+        "NUL",
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn nul_in_nested_any_key_is_schema_violation() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(nul_schema_json()).expect("parse schema");
+    ddl::push_schema(&state.pool, &db, schema.clone()).await?;
+    insert_doc_expect_err(
+        &state,
+        &db,
+        &schema,
+        serde_json::json!({"e": {"k\u{0}": 1}}),
+        ErrorCode::SchemaViolation,
+        "NUL",
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn vector_component_beyond_float4_is_schema_violation() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(nul_schema_json()).expect("parse schema");
+    ddl::push_schema(&state.pool, &db, schema.clone()).await?;
+    insert_doc_expect_err(
+        &state,
+        &db,
+        &schema,
+        serde_json::json!({"v": [1.0, 2.0, 1e308]}),
+        ErrorCode::SchemaViolation,
+        "invalid value",
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn vector_component_at_finite_float4_range_is_accepted() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(nul_schema_json()).expect("parse schema");
+    ddl::push_schema(&state.pool, &db, schema.clone()).await?;
+    execute_txn(
+        &state.pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "d".to_string(),
+                doc: doc(serde_json::json!({"v": [1.0, 2.0, 3.0e38]})),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("finite float4-range vector must insert");
+    Ok(())
 }

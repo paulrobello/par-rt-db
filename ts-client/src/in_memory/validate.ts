@@ -119,6 +119,13 @@ export function coerceIndexValue(table: TableJson, fieldName: string, value: unk
       if (typeof value !== "string") {
         throw new RtDbError("BAD_REQUEST", "eq value must be a string");
       }
+      // Postgres text cannot carry U+0000 (RT-012).
+      if (value.includes("\u0000")) {
+        throw new RtDbError(
+          "BAD_REQUEST",
+          "eq value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+        );
+      }
       return value;
     case "number":
       if (typeof value !== "number") {
@@ -300,6 +307,15 @@ function checkLeafValue(field: string, value: unknown, table: TableJson): void {
     coerceIndexValue(table, field, value);
   } else {
     validateJsonbComparisonValue(field, table.fields[field], value);
+    // jsonb_lhs_and_bind's String arm: Postgres text cannot carry U+0000
+    // (RT-012). Runs after the kind check, mirroring server
+    // field_lhs_and_bind's order.
+    if (typeof value === "string" && value.includes("\u0000")) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        "filter value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+      );
+    }
   }
 }
 

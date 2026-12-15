@@ -175,6 +175,8 @@ private class ScoredRow(val score: Double, val createdAt: Long, val id: String, 
 internal fun executeSearchTerminal(s: Store, q: Query, search: SearchQuery, table: TableDef): JsonElement {
     if (search.query.trim { isSpace(it) }.isEmpty()) throw bad("search query text must not be empty")
     if (byteLen(search.query) > maxSearchQueryBytes) throw bad("search query text must be at most $maxSearchQueryBytes bytes")
+    // Postgres text cannot carry U+0000; reject before the text reaches a bind (RT-012).
+    if (containsNUL(search.query)) throw bad("search query text must not contain NUL (U+0000)")
     val indexDef =
         table.indexes.firstOrNull { it.name == search.index && it.search } ?: throw bad("search index '${search.index}' not found")
     if (search.mode == SearchMode.Trgm && !indexDef.trgm) {

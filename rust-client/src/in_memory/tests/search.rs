@@ -745,3 +745,37 @@ async fn query_vector_search_with_unknown_filter_field_is_bad_request() {
     assert_eq!(err.code, ErrorCode::BadRequest);
     assert!(err.message.contains("nonexistent"), "got: {err}");
 }
+
+// ---- RT-012: a NUL (U+0000) bind or query text is BAD_REQUEST -----
+
+#[tokio::test]
+async fn query_rejects_nul_in_index_eq_value() {
+    // Postgres text cannot carry U+0000; the eq bind rejects before any
+    // row is compared (server eq_bind_for).
+    let mut c = new_client();
+    seed_query_rows(&mut c).await;
+    let err = c
+        .run_query(&Query {
+            table: "items".into(),
+            index: Some("by_name".into()),
+            eq: vec![json!("\u{0000}")],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("NUL"), "got: {}", err.message);
+}
+
+#[tokio::test]
+async fn query_rejects_nul_in_search_query_text() {
+    let c = new_client();
+    let err = c
+        .run::<Vec<Value>>(
+            &TableQuery::new("items")
+                .search("by_content", "\u{0000}", ())
+                .take(5),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("NUL"), "got: {}", err.message);
+}

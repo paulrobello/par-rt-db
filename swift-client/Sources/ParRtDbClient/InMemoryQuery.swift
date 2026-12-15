@@ -1107,6 +1107,11 @@ private func executeSearchTerminal(
             message: "search query text must be at most \(InMemoryLimits.maxSearchQueryBytes) bytes"
         )
     }
+    // Postgres text cannot carry U+0000; reject before the text reaches a
+    // bind (adversarial round 1 RT-012).
+    if search.query.contains("\u{0000}") {
+        throw RtDbError(code: .badRequest, message: "search query text must not contain NUL (U+0000)")
+    }
     guard let searchDef = (tableDef.indexes ?? []).first(where: {
         $0.name == search.index && $0.search
     }) else {

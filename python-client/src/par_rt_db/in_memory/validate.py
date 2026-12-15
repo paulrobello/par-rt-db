@@ -177,6 +177,14 @@ def _check_leaf_value(field: str, value: Any, table_def: TableDef) -> None:
         _coerce_index_value(table_def, field, value)
         return
     _validate_jsonb_comparison_value(field, table_def.fields[field], value)
+    # ``jsonb_lhs_and_bind``'s String arm: Postgres text cannot carry U+0000
+    # (RT-012). Runs after the kind check, mirroring server
+    # ``field_lhs_and_bind``'s order.
+    if isinstance(value, str) and "\x00" in value:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            "filter value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+        )
 
 
 def _validate_jsonb_comparison_value(field: str, ty: Any, value: Any) -> None:

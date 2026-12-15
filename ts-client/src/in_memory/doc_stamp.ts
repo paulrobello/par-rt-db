@@ -64,12 +64,52 @@ export function validateValue(ty: FieldTypeJson, value: unknown): boolean {
     case "record":
       return isPlainObject(value) && Object.values(value).every((v) => validateValue(ty.value, v));
     case "vector":
+      // pgvector stores float4 components: a finite component beyond
+      // f32::MAX cannot round-trip (RT-012).
       return (
         Array.isArray(value) &&
         value.length === ty.dimensions &&
-        value.every((item) => typeof item === "number" && Number.isFinite(item))
+        value.every(
+          (item) =>
+            typeof item === "number" &&
+            Number.isFinite(item) &&
+            Math.abs(item) <= 3.4028234663852886e38,
+        )
       );
   }
+}
+
+/** The relative path of the first string value or object key inside `value`
+ * containing a NUL (U+0000), or `null` when the tree is clean — a port of
+ * server `schema::value::find_nul_path`. Path segments join with `.` from the
+ * scanned root; the caller adds the field name. Postgres text and jsonb cannot
+ * store U+0000, so a doc Postgres would reject must fail validation before it
+ * reaches a bind (RT-012). */
+function findNulPath(value: unknown): string | null {
+  if (typeof value === "string") {
+    return value.includes("\u0000") ? "" : null;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const rest = findNulPath(value[i]);
+      if (rest !== null) {
+        return `[${i}]${rest}`;
+      }
+    }
+    return null;
+  }
+  if (isPlainObject(value)) {
+    for (const [key, item] of Object.entries(value)) {
+      if (key.includes("\u0000")) {
+        return key;
+      }
+      const rest = findNulPath(item);
+      if (rest !== null) {
+        return `${key}.${rest}`;
+      }
+    }
+  }
+  return null;
 }
 
 /** Write-path constraint check for one present field value — a port of server
@@ -134,6 +174,12 @@ export function checkConstraintsForField(table: TableJson, field: string, value:
 /** Full-document validation — a port of server `schema::validate_doc`. */
 export function validateDoc(table: TableJson, doc: Record<string, unknown>): void {
   for (const key of Object.keys(doc)) {
+    if (key.includes("\u0000")) {
+      throw new RtDbError(
+        "SCHEMA_VIOLATION",
+        `field '${key}' contains NUL (U+0000), which Postgres text/jsonb cannot store`,
+      );
+    }
     if (key.startsWith("_")) {
       throw new RtDbError("SCHEMA_VIOLATION", `field '${key}' is reserved`);
     }
@@ -145,6 +191,14 @@ export function validateDoc(table: TableJson, doc: Record<string, unknown>): voi
     if (field in doc) {
       if (!validateValue(fieldTy, doc[field])) {
         throw new RtDbError("SCHEMA_VIOLATION", `field '${field}' has an invalid value`);
+      }
+      const nulPath = findNulPath(doc[field]);
+      if (nulPath !== null) {
+        const full = nulPath === "" ? field : `${field}.${nulPath}`;
+        throw new RtDbError(
+          "SCHEMA_VIOLATION",
+          `field '${full}' contains NUL (U+0000), which Postgres text/jsonb cannot store`,
+        );
       }
       checkConstraintsForField(table, field, doc[field]);
     } else if (fieldTy.type !== "optional") {

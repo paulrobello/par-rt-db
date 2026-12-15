@@ -530,7 +530,16 @@ fn jsonb_lhs_and_bind(
         return Ok((format!("(doc->>'{field}')::int8"), EqBind::I64(v)));
     }
     match value {
-        serde_json::Value::String(s) => Ok((format!("(doc->>'{field}')"), EqBind::Text(s.clone()))),
+        serde_json::Value::String(s) => {
+            // Postgres text cannot carry U+0000; reject at the bind seam
+            // (adversarial round 1 RT-012).
+            if s.contains('\0') {
+                return Err(RtDbError::bad_request(
+                    "filter value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+                ));
+            }
+            Ok((format!("(doc->>'{field}')"), EqBind::Text(s.clone())))
+        }
         serde_json::Value::Number(n) => {
             let f = n.as_f64().ok_or_else(|| {
                 RtDbError::bad_request("filter number value is out of representable range")

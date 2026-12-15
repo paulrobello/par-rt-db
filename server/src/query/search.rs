@@ -298,6 +298,13 @@ fn validate_search<'a>(
             "search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"
         )));
     }
+    // Postgres text cannot carry U+0000; reject before the text reaches a
+    // bind (adversarial round 1 RT-012).
+    if search.query.contains('\0') {
+        return Err(RtDbError::bad_request(
+            "search query text must not contain NUL (U+0000)",
+        ));
+    }
     let index_def = table_def
         .indexes
         .iter()

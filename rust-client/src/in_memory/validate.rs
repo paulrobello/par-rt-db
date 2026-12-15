@@ -130,11 +130,42 @@ pub fn validate_value(ty: &FieldType, value: &Value) -> bool {
                 Some(a) => a,
                 None => return false,
             };
+            // pgvector stores float4: a component must be finite AND within
+            // the f32 range (RT-012) — 1e308 is finite but unrepresentable.
             arr.len() == (*dimensions as usize)
-                && arr
-                    .iter()
-                    .all(|v| v.as_f64().is_some_and(|f| f.is_finite()))
+                && arr.iter().all(|v| {
+                    v.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.abs() <= f32::MAX as f64)
+                })
         }
+    }
+}
+
+/// Returns the relative path of the first string value or object key inside
+/// `value` that contains a NUL (U+0000), or `None` when the tree is clean —
+/// the mirror of server `find_nul_path`. Path segments join with `.` from
+/// the scanned root; the caller adds the field name. Postgres text and jsonb
+/// cannot store U+0000, so a doc Postgres would reject must fail validation
+/// before it reaches a bind (adversarial round 1 RT-012).
+pub(crate) fn find_nul_path(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => s.contains('\0').then(String::new),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| find_nul_path(item).map(|rest| format!("[{i}]{rest}"))),
+        Value::Object(obj) => {
+            for (key, item) in obj {
+                if key.contains('\0') {
+                    return Some(key.clone());
+                }
+                if let Some(rest) = find_nul_path(item) {
+                    return Some(format!("{key}.{rest}"));
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -143,7 +174,9 @@ pub fn validate_value(ty: &FieldType, value: &Value) -> bool {
 /// violation as an [`RtDbError`] with code `SCHEMA_VIOLATION`.
 ///
 /// Reserved (`_`-prefixed) and unknown fields are rejected, every declared
-/// field is either present-and-valid or absent-and-optional.
+/// field is either present-and-valid or absent-and-optional, and no string
+/// value or object key anywhere in the doc carries a NUL (U+0000) — Postgres
+/// text/jsonb cannot store one (RT-012).
 pub fn validate_doc(table: &TableDef, doc: &Value) -> Result<(), RtDbError> {
     let map = doc.as_object();
     let map = match map {
@@ -156,6 +189,14 @@ pub fn validate_doc(table: &TableDef, doc: &Value) -> Result<(), RtDbError> {
         }
     };
     for key in map.keys() {
+        if key.contains('\0') {
+            return Err(RtDbError::new(
+                ErrorCode::SchemaViolation,
+                format!(
+                    "field '{key}' contains NUL (U+0000), which Postgres text/jsonb cannot store"
+                ),
+            ));
+        }
         if key.starts_with('_') {
             return Err(RtDbError::new(
                 ErrorCode::SchemaViolation,
@@ -176,6 +217,19 @@ pub fn validate_doc(table: &TableDef, doc: &Value) -> Result<(), RtDbError> {
                     return Err(RtDbError::new(
                         ErrorCode::SchemaViolation,
                         format!("field '{field}' has an invalid value"),
+                    ));
+                }
+                if let Some(path) = find_nul_path(v) {
+                    let full = if path.is_empty() {
+                        field.clone()
+                    } else {
+                        format!("{field}.{path}")
+                    };
+                    return Err(RtDbError::new(
+                        ErrorCode::SchemaViolation,
+                        format!(
+                            "field '{full}' contains NUL (U+0000), which Postgres text/jsonb cannot store"
+                        ),
                     ));
                 }
                 check_constraints_for_field(table, field, v)?;
@@ -861,6 +915,19 @@ fn validate_jsonb_comparison_value(
         FieldType::Optional { inner } => inner.as_ref(),
         _ => ty,
     };
+    // Postgres text cannot carry U+0000; reject at the bind seam (RT-012).
+    // The int64 arm compares on the exact-i64 path and already rejects
+    // unparseable strings through its kind check, so it skips this gate
+    // like the server's jsonb_lhs_and_bind.
+    if !matches!(inner, FieldType::Int64)
+        && let Value::String(s) = value
+        && s.contains('\0')
+    {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            "filter value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+        ));
+    }
     let ok = match inner {
         FieldType::String | FieldType::Id { .. } | FieldType::Bytes => value.is_string(),
         FieldType::Number => value.is_number(),

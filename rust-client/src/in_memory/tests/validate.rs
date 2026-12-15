@@ -219,3 +219,67 @@ fn apply_patch_rejects_unknown_field() {
     assert_eq!(err.code, ErrorCode::SchemaViolation);
     assert!(err.message.contains("bogus"));
 }
+
+// ---- RT-012: NUL (U+0000) + float4-range vector guards ------------
+
+/// The six RT-012 corpus cases' schema: a string field, an optional any
+/// field, and an optional 3-dimensional vector field, with a btree and a
+/// search index on the string.
+fn nul_corpus_schema() -> SchemaDef {
+    Schema::builder()
+        .table(
+            "d",
+            Table::new()
+                .field("s", FieldType::String)
+                .field("e", FieldType::optional(FieldType::Any))
+                .field(
+                    "v",
+                    FieldType::optional(FieldType::Vector { dimensions: 3 }),
+                )
+                .index("by_s", &["s"])
+                .search_index("fts", &["s"], None),
+        )
+        .build()
+}
+
+fn d_table(schema: &SchemaDef) -> &TableDef {
+    schema.tables.get("d").expect("d table present")
+}
+
+#[test]
+fn validate_doc_rejects_nul_in_doc_string() {
+    let schema = nul_corpus_schema();
+    let bad = json!({"s": "a\u{0000}b"});
+    let err = validate_doc(d_table(&schema), &bad).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert!(err.message.contains("NUL"), "got: {}", err.message);
+}
+
+#[test]
+fn validate_doc_rejects_nul_in_nested_key() {
+    let schema = nul_corpus_schema();
+    let bad = json!({"s": "ok", "e": {"k\u{0000}": 1}});
+    let err = validate_doc(d_table(&schema), &bad).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert!(err.message.contains("NUL"), "got: {}", err.message);
+}
+
+#[test]
+fn validate_doc_rejects_vector_component_beyond_float4() {
+    let schema = nul_corpus_schema();
+    let bad = json!({"s": "ok", "v": [1.0, 2.0, 1e308]});
+    let err = validate_doc(d_table(&schema), &bad).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert!(
+        err.message.contains("invalid value"),
+        "got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn validate_doc_accepts_vector_component_at_3e38() {
+    let schema = nul_corpus_schema();
+    let good = json!({"s": "ok", "v": [1.0, 2.0, 3.0e38]});
+    validate_doc(d_table(&schema), &good).expect("3.0e38 is inside the float4 range");
+}

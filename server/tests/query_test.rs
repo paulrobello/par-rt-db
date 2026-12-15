@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{fresh_db, kanban_schema_json, test_state};
+use crate::common::{fresh_db, kanban_schema_json, test_state, wrap_test_db};
 use rtdb_server::AppState;
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db;
@@ -5517,5 +5517,127 @@ async fn paginate_over_an_optional_indexed_field_pages_every_row_both_directions
         ],
         "desc order nulls first"
     );
+    Ok(())
+}
+
+// ===== RT-012: NUL (U+0000) in query values is rejected as BadRequest
+// before it reaches a Postgres bind (adversarial round 1). =====
+
+fn bare_string_schema() -> SchemaDef {
+    serde_json::from_value(serde_json::json!({"tables":{
+      "d":{
+        "fields":{
+          "s": {"type": "string"},
+          "plain": {"type": "string"}
+        },
+        "indexes": [{"name": "by_s", "fields": ["s"]},
+                    {"name": "fts", "fields": ["plain"], "search": true}]
+      }
+    }}))
+    .expect("parse schema")
+}
+
+fn bare_query() -> Query {
+    Query {
+        lookups: Vec::new(),
+        table: "d".to_string(),
+        get: None,
+        index: None,
+        eq: vec![],
+        gt: None,
+        gte: None,
+        lt: None,
+        lte: None,
+        order: None,
+        take: None,
+        unique: false,
+        first: false,
+        count: false,
+        distinct: false,
+        paginate: None,
+        filter: None,
+        search: None,
+        vector_search: None,
+        hybrid_search: None,
+        fields: None,
+        aggregate: None,
+    }
+}
+
+#[tokio::test]
+async fn nul_in_index_eq_value_is_bad_request() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema = bare_string_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+
+    let mut q = bare_query();
+    q.index = Some("by_s".to_string());
+    q.eq = vec![serde_json::json!("a\u{0}")];
+    let err = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .expect_err("expected bad request");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("NUL"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nul_in_filter_value_is_bad_request() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema = bare_string_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+
+    let mut q = bare_query();
+    q.filter = Some(rtdb_server::query::FilterExpr::Eq {
+        field: "plain".to_string(),
+        value: serde_json::json!("a\u{0}"),
+    });
+    let err = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .expect_err("expected bad request");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("NUL"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nul_in_search_text_is_bad_request() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = wrap_test_db(name);
+    let schema = bare_string_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+
+    let mut q = bare_query();
+    q.search = Some(rtdb_server::query::SearchQuery {
+        index: "fts".into(),
+        query: "\u{0}".into(),
+        filter: None,
+        mode: None,
+        snippet: None,
+        rank_mode: None,
+        min_similarity: None,
+    });
+    let err = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .expect_err("expected bad request");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("NUL"));
     Ok(())
 }

@@ -51,14 +51,19 @@ func validateValue(_ ty: FieldType, _ value: JSONValue) -> Bool {
         return map.values.allSatisfy { validateValue(valueTy, $0) }
     case let (.vector(dimensions), .array(items)):
         guard items.count == Int(dimensions) else { return false }
+        // pgvector backs the column with float4, so a component must be
+        // finite AND within the f32 range (RT-012) — 1e308 is finite but
+        // unrepresentable and must reject.
         return items.allSatisfy { item in
-            if case .int = item {
-                return true
+            switch item {
+            case let .int(component):
+                abs(Double(component)) <= Double(Float.greatestFiniteMagnitude)
+            case let .double(double):
+                double.isFinite
+                    && abs(double) <= Double(Float.greatestFiniteMagnitude)
+            default:
+                false
             }
-            if case let .double(double) = item {
-                return double.isFinite
-            }
-            return false
         }
     default: return false
     }
@@ -66,10 +71,46 @@ func validateValue(_ ty: FieldType, _ value: JSONValue) -> Bool {
 
 // swiftlint:enable cyclomatic_complexity
 
+/// Returns the path of the first NUL (U+0000) string value or object key in
+/// `value` ("[i]" joins array indices, "." joins keys), or nil when the tree
+/// is clean — a port of server `find_nul_path`. The caller prefixes the root
+/// field name.
+private func findNULPath(_ value: JSONValue) -> String? {
+    switch value {
+    case let .string(str):
+        return str.contains("\u{0000}") ? "" : nil
+    case let .array(items):
+        for (index, item) in items.enumerated() {
+            if let rest = findNULPath(item) {
+                return "[\(index)]" + rest
+            }
+        }
+        return nil
+    case let .object(obj):
+        for (key, item) in obj {
+            if key.contains("\u{0000}") {
+                return key
+            }
+            if let rest = findNULPath(item) {
+                return key + "." + rest
+            }
+        }
+        return nil
+    default:
+        return nil
+    }
+}
+
 /// Full-document validation — a port of server `schema::validate_doc`
 /// (store.ts `validateDoc`).
 func validateDoc(_ table: TableDef, _ doc: [String: JSONValue]) throws {
     for key in doc.keys {
+        if key.contains("\u{0000}") {
+            throw RtDbError(
+                code: .schemaViolation,
+                message: "field '\(key)' contains NUL (U+0000), which Postgres text/jsonb cannot store"
+            )
+        }
         if key.hasPrefix("_") {
             throw RtDbError(code: .schemaViolation, message: "field '\(key)' is reserved")
         }
@@ -82,6 +123,13 @@ func validateDoc(_ table: TableDef, _ doc: [String: JSONValue]) throws {
             if !validateValue(fieldTy, value) {
                 throw RtDbError(
                     code: .schemaViolation, message: "field '\(field)' has an invalid value"
+                )
+            }
+            if let path = findNULPath(value) {
+                let full = path.isEmpty ? field : field + "." + path
+                throw RtDbError(
+                    code: .schemaViolation,
+                    message: "field '\(full)' contains NUL (U+0000), which Postgres text/jsonb cannot store"
                 )
             }
             try checkConstraintsForField(table, field, value)

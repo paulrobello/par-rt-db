@@ -213,10 +213,18 @@ public func coerceIndexValue(
     let pg = try indexColumnType(fieldTy).pg
     switch pg {
     case .text:
-        guard case .string = value else {
-            throw RtDbError(code: .badRequest, message: "eq value must be a string")
+        if case let .string(str) = value {
+            // Postgres text cannot carry U+0000; reject at the bind seam
+            // (adversarial round 1 RT-012).
+            if str.contains("\u{0000}") {
+                throw RtDbError(
+                    code: .badRequest,
+                    message: "eq value contains NUL (U+0000), which Postgres text/jsonb cannot store"
+                )
+            }
+            return value
         }
-        return value
+        throw RtDbError(code: .badRequest, message: "eq value must be a string")
     case .number:
         guard isJSONNumber(value) else {
             throw RtDbError(code: .badRequest, message: "eq value must be a number")
@@ -418,6 +426,17 @@ private func validateJsonbComparisonValue(
         wrapped
     } else {
         ty
+    }
+    // Postgres text cannot carry U+0000; reject at the bind seam (RT-012).
+    // The int64 arm compares on the exact-i64 path and already rejects
+    // unparseable strings through its kind check, so it skips this gate
+    // like the server's jsonb_lhs_and_bind.
+    if fieldTypeTag(inner) != "int64", case let .string(str) = value,
+       str.contains("\u{0000}") {
+        throw RtDbError(
+            code: .badRequest,
+            message: "filter value contains NUL (U+0000), which Postgres text/jsonb cannot store"
+        )
     }
     if !jsonbKindMatches(inner, value) {
         throw RtDbError(

@@ -4260,3 +4260,112 @@ def test_search_rank_mode_and_min_similarity_validation_and_floor() -> None:
             run(**kw)
         assert ei.value.code == ErrorCode.BAD_REQUEST
         assert msg in str(ei.value)
+
+
+# --- RT-012: NUL (U+0000) and float4-range vector validation -----------------
+# Mirrors the server corpus cases `error-nul-*` /
+# `error-vector-component-out-of-range`: Postgres text/jsonb cannot store
+# U+0000 and pgvector stores float4 components, so the in-memory engine
+# rejects both at the same seams (SCHEMA_VIOLATION on doc writes, BAD_REQUEST
+# on query binds) with the server's message shapes.
+
+
+def _nul_schema() -> SchemaDef:
+    """The corpus schema: table ``d`` with an indexed string ``s``, an optional
+    ``any`` ``e``, an optional ``vector(3)`` ``v``, a btree index, and a
+    search index."""
+    return (
+        Schema.builder()
+        .table(
+            "d",
+            lambda tb: (
+                tb.field("s", t.string())
+                .field("e", t.optional(t.any()))
+                .field("v", t.optional(t.vector(3)))
+                .index("by_s", ["s"])
+                .search_index("fts", ["s"])
+            ),
+        )
+        .build()
+    )
+
+
+def _nul_client() -> InMemoryRtDbClient:
+    counter = [1_700_000_000_000]
+
+    def now() -> int:
+        v = counter[0]
+        counter[0] += 1
+        return v
+
+    c = InMemoryRtDbClient(InMemoryRtDbClientOptions(now=now, random=lambda: 0.0))
+    c.push_schema(_nul_schema())
+    return c
+
+
+def test_nul_doc_string_is_schema_violation() -> None:
+    c = _nul_client()
+    with pytest.raises(RtDbError) as exc:
+        c.mutate(Mutation.builder().insert("d", {"s": "a\x00b"}).build())
+    assert exc.value.code == ErrorCode.SCHEMA_VIOLATION
+    assert "NUL (U+0000)" in exc.value.message
+    # The patch path re-validates the merged doc through the same seam.
+    [res] = c.mutate(Mutation.builder().insert("d", {"s": "ok"}).build())
+    with pytest.raises(RtDbError) as exc:
+        c.mutate(Mutation.builder().patch("d", _id_of(res), {"s": "x\x00"}).build())
+    assert exc.value.code == ErrorCode.SCHEMA_VIOLATION
+    assert "NUL (U+0000)" in exc.value.message
+
+
+def test_nul_doc_nested_key_is_schema_violation() -> None:
+    c = _nul_client()
+    with pytest.raises(RtDbError) as exc:
+        c.mutate(Mutation.builder().insert("d", {"s": "ok", "e": {"k\x00": 1}}).build())
+    assert exc.value.code == ErrorCode.SCHEMA_VIOLATION
+    assert "NUL (U+0000)" in exc.value.message
+    assert "e.k\x00" in exc.value.message
+
+
+def test_nul_filter_value_is_bad_request() -> None:
+    c = _nul_client()
+    c.mutate(Mutation.builder().insert("d", {"s": "ok"}).build())
+    q = TableQuery("d").filter(_flt({"op": "eq", "field": "s", "value": "a\x00"})).build()
+    with pytest.raises(RtDbError) as exc:
+        c.run_query(q)
+    assert exc.value.code == ErrorCode.BAD_REQUEST
+    assert "NUL" in exc.value.message
+
+
+def test_nul_index_eq_value_is_bad_request() -> None:
+    c = _nul_client()
+    c.mutate(Mutation.builder().insert("d", {"s": "ok"}).build())
+    q = TableQuery("d").with_index("by_s").eq("\x00").build()
+    with pytest.raises(RtDbError) as exc:
+        c.run_query(q)
+    assert exc.value.code == ErrorCode.BAD_REQUEST
+    assert "NUL" in exc.value.message
+
+
+def test_nul_search_text_is_bad_request() -> None:
+    c = _nul_client()
+    c.mutate(Mutation.builder().insert("d", {"s": "ok"}).build())
+    q = TableQuery("d").search("fts", "\x00").take(10).build()
+    with pytest.raises(RtDbError) as exc:
+        c.run_query(q)
+    assert exc.value.code == ErrorCode.BAD_REQUEST
+    assert "NUL" in exc.value.message
+
+
+def test_vector_component_beyond_float4_range_is_schema_violation() -> None:
+    c = _nul_client()
+    with pytest.raises(RtDbError) as exc:
+        c.mutate(Mutation.builder().insert("d", {"s": "ok", "v": [1.0, 2.0, 1e308]}).build())
+    assert exc.value.code == ErrorCode.SCHEMA_VIOLATION
+    assert "invalid value" in exc.value.message
+
+
+def test_vector_component_at_float4_boundary_is_accepted() -> None:
+    c = _nul_client()
+    bound = 3.4028234663852886e38
+    [res] = c.mutate(Mutation.builder().insert("d", {"s": "ok", "v": [-bound, 0.0, bound]}).build())
+    assert _id_of(res)

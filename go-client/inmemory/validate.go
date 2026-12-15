@@ -7,11 +7,50 @@ import (
 	"encoding/json"
 	"regexp"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
+
+// maxFloat32 is f32::MAX, the pgvector float4 component ceiling (RT-012).
+const maxFloat32 = 3.4028234663852886e38
+
+// containsNUL reports whether s contains U+0000 — Postgres text and jsonb
+// cannot store it (adversarial round 1 RT-012).
+func containsNUL(s string) bool {
+	return strings.ContainsRune(s, '\x00')
+}
+
+// findNULPath reports the path of the first NUL-bearing string value or
+// object key inside value ("[i]" joins array indices, "." joins keys), and
+// false when the tree is clean (server find_nul_path). The caller prefixes
+// the root field name.
+func findNULPath(value wire.JSONValue) (string, bool) {
+	switch v := value.(type) {
+	case wire.String:
+		if containsNUL(string(v)) {
+			return "", true
+		}
+	case wire.Array:
+		for i, item := range v {
+			if rest, found := findNULPath(item); found {
+				return "[" + strconv.Itoa(i) + "]" + rest, true
+			}
+		}
+	case wire.Object:
+		for key, item := range v {
+			if containsNUL(key) {
+				return key, true
+			}
+			if rest, found := findNULPath(item); found {
+				return key + "." + rest, true
+			}
+		}
+	}
+	return "", false
+}
 
 // isHexID reports a 32-char lowercase hex string (an _id shape).
 func isHexID(v wire.JSONValue) bool {
@@ -154,7 +193,7 @@ func validateValue(ty FieldType, value wire.JSONValue) bool {
 				return false
 			}
 			f := jsonNumberF64(n)
-			if isInfOrNaN(f) {
+			if isInfOrNaN(f) || f > maxFloat32 || f < -maxFloat32 {
 				return false
 			}
 		}
@@ -170,10 +209,15 @@ func isInfOrNaN(f float64) bool {
 
 // validateDoc is the full-document validator: reserved (`_`-prefixed) and
 // unknown fields are rejected, every declared field is either
-// present-and-valid or absent-and-optional. SCHEMA_VIOLATION on the first
-// violation.
+// present-and-valid or absent-and-optional, and no string value or object
+// key anywhere in the doc carries a NUL (U+0000) — Postgres text/jsonb
+// cannot store one (RT-012). SCHEMA_VIOLATION on the first violation.
 func validateDoc(table *TableDef, doc wire.Object) error {
 	for key := range doc {
+		if containsNUL(key) {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+				"field '"+key+"' contains NUL (U+0000), which Postgres text/jsonb cannot store")
+		}
 		if len(key) > 0 && key[0] == '_' {
 			return rtdberrors.New(rtdberrors.CodeSchemaViolation, "field '"+key+"' is reserved")
 		}
@@ -187,6 +231,14 @@ func validateDoc(table *TableDef, doc wire.Object) error {
 			if !validateValue(fty, v) {
 				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
 					"field '"+field+"' has an invalid value")
+			}
+			if path, found := findNULPath(v); found {
+				full := field
+				if path != "" {
+					full = field + "." + path
+				}
+				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+					"field '"+full+"' contains NUL (U+0000), which Postgres text/jsonb cannot store")
 			}
 			if err := checkConstraintsForField(table, field, v); err != nil {
 				return err
