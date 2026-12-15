@@ -666,3 +666,106 @@ async fn int64_aggregate_sum_past_u64_stays_exact() {
         .expect("sum");
     assert_eq!(sum, json!("27670116110564327421"));
 }
+
+// ---- RT-014: distinct int64 decimal-string convention + aggregate overflow
+//
+// Distinct over an int64 index projects through the decimal-string wire
+// convention (server `to_jsonb("col"::text)`) and orders the string forms
+// lexicographically; a number-field sum/avg whose double result overflows is
+// the server's Postgres 22003 mapping — BadRequest "value out of range".
+
+/// Mirrors corpus `distinct-int64-string-convention`: distinct over an int64
+/// index returns decimal strings, ordered lexicographically (the server's
+/// ORDER BY runs over the jsonb string projection). The 3/20 pair separates
+/// the lexicographic domain from int64-numeric ("20" < "3" as strings).
+#[tokio::test]
+async fn distinct_int64_returns_decimal_strings_ordered_lexicographically() {
+    let mut c = int64_client();
+    seed_int64_events(
+        &mut c,
+        &[
+            ("1", "a"),
+            ("9223372036854775807", "b"),
+            ("1", "dup"),
+            ("3", "c"),
+            ("20", "d"),
+            ("9007199254740993", "e"),
+        ],
+    )
+    .await;
+
+    let v = c
+        .run_query(
+            &TableQuery::new("events")
+                .with_index("by_ts", &[])
+                .distinct(),
+        )
+        .expect("distinct ok");
+    assert_eq!(
+        v,
+        json!(["1", "20", "3", "9007199254740993", "9223372036854775807"])
+    );
+}
+
+/// Positive guard: distinct over a NUMBER (not int64) index still returns
+/// bare numbers.
+#[tokio::test]
+async fn distinct_number_field_still_returns_numbers() {
+    let mut c = new_client();
+    seed_dup_orders(&mut c).await; // orders 3,1,2,1,2
+    let v = c
+        .run_query(
+            &TableQuery::new("items")
+                .with_index("by_status_and_order", &[json!("todo")])
+                .distinct(),
+        )
+        .expect("distinct ok");
+    assert_eq!(v, json!([1, 2, 3]));
+}
+
+/// Mirrors corpus `error-aggregate-avg-number-overflow`: a number-field
+/// sum/avg whose mathematical result is not a finite double is the server's
+/// Postgres 22003 mapping — BadRequest "value out of range". max/min
+/// unaffected.
+#[tokio::test]
+async fn aggregate_number_overflow_is_bad_request_out_of_range() {
+    let mut c = new_client();
+    for order in [1e300_f64, 1e308, 1e308] {
+        c.mutate(
+            &Mutation::new()
+                .insert(
+                    "items",
+                    json!({"name": "n", "status": "todo", "order": order}),
+                )
+                .build(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let err = c
+            .run_query(
+                &TableQuery::new("items")
+                    .with_index("by_status_and_order", &[json!("todo")])
+                    .aggregate(op, false),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest, "op {op:?}: {err:?}");
+        assert!(
+            err.message.contains("out of range"),
+            "op {op:?}: got {}",
+            err.message
+        );
+    }
+
+    // max/min are unaffected — the largest value is finite.
+    let max = c
+        .run_query(
+            &TableQuery::new("items")
+                .with_index("by_status_and_order", &[json!("todo")])
+                .aggregate(AggregateOp::Max, false),
+        )
+        .expect("max ok");
+    assert_eq!(max, json!(1e308));
+}

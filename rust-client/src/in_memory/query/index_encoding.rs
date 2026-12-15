@@ -235,8 +235,10 @@ pub fn compare_index_values(a: &Value, b: &Value, pg: PgType) -> std::cmp::Order
 /// SUM/AVG reduce numerically (`int64` values are decimal strings → parsed);
 /// MIN/MAX pick the smallest/largest per [`compare_index_values`], so a string
 /// field's extremes match Postgres lexicographic ordering. Only called on
-/// non-empty input — the caller maps an empty set to JSON null.
-pub fn apply_aggregate(op: AggregateOp, values: &[Value], pg: PgType) -> Value {
+/// non-empty input — the caller maps an empty set to JSON null. A sum/avg
+/// whose double result is non-finite is `BadRequest` (RT-014: the server's
+/// Postgres 22003 mapping, "value out of range").
+pub fn apply_aggregate(op: AggregateOp, values: &[Value], pg: PgType) -> Result<Value, RtDbError> {
     match op {
         // Exact decimal-string sum over an int64 field — the int64 wire
         // convention the server projects (`OP("col")::text`, exact
@@ -257,7 +259,7 @@ pub fn apply_aggregate(op: AggregateOp, values: &[Value], pg: PgType) -> Value {
                     None => return f64_aggregate(op, values, pg),
                 }
             }
-            Value::String(total.to_string())
+            Ok(Value::String(total.to_string()))
         }
         AggregateOp::Sum | AggregateOp::Avg => f64_aggregate(op, values, pg),
         AggregateOp::Min | AggregateOp::Max => {
@@ -271,28 +273,33 @@ pub fn apply_aggregate(op: AggregateOp, values: &[Value], pg: PgType) -> Value {
                     best = v;
                 }
             }
-            best.clone()
+            Ok(best.clone())
         }
         // Count counts rows and is handled by an early return in the aggregate
         // path (it consumes no field); this arm is for exhaustiveness when the
         // helper is called directly — it returns the count of provided values.
-        AggregateOp::Count => Value::Number(serde_json::Number::from(values.len() as i64)),
+        AggregateOp::Count => Ok(Value::Number(serde_json::Number::from(values.len() as i64))),
     }
 }
 
 /// The f64 reduction shared by number-field sum/avg, int64 avg (a fractional
 /// mean has no int64 representation — documented f64 form), and the
-/// beyond-i128 int64-sum fallback.
-fn f64_aggregate(op: AggregateOp, values: &[Value], pg: PgType) -> Value {
+/// beyond-i128 int64-sum fallback. RT-014: a non-finite result (double
+/// overflow) mirrors the server's Postgres 22003 mapping — `BadRequest`
+/// "value out of range" — where the engines previously emitted JSON null.
+fn f64_aggregate(op: AggregateOp, values: &[Value], pg: PgType) -> Result<Value, RtDbError> {
     let sum: f64 = values.iter().filter_map(|v| numeric_value(v, pg)).sum();
     let result = if matches!(op, AggregateOp::Avg) {
         sum / values.len() as f64
     } else {
         sum
     };
+    if !result.is_finite() {
+        return Err(RtDbError::new(ErrorCode::BadRequest, "value out of range"));
+    }
     serde_json::Number::from_f64(result)
         .map(Value::Number)
-        .unwrap_or(Value::Null)
+        .ok_or_else(|| RtDbError::new(ErrorCode::BadRequest, "value out of range"))
 }
 
 /// Parses an index value to `f64` for SUM/AVG. `Number` columns are JSON

@@ -202,6 +202,29 @@ function compareIndexValues(a: unknown, b: unknown, pg?: PgType): number {
   return 0;
 }
 
+/** DISTINCT ordering for an int64 field: the server's `ORDER BY v` runs over
+ *  the projected jsonb STRING form (`to_jsonb(col)::text`, RT-014), whose
+ *  comparison is bytewise lexicographic — not the int8 column's numeric order
+ *  (`"100"` < `"20"` < `"3"`). Nulls keep the server's NULLS-last default. */
+function compareDistinctInt64Values(a: string | null, b: string | null): number {
+  if (a === null && b === null) {
+    return 0;
+  }
+  if (a === null) {
+    return 1;
+  }
+  if (b === null) {
+    return -1;
+  }
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
+}
+
 /** Applies one aggregate op over a non-empty `values` array. Mirrors the SQL
  *  semantics: SUM/AVG require all entries numeric; MIN/MAX pick the smallest/
  *  largest per `compareIndexValues` so a string field's MIN/MAX matches Postgres
@@ -211,7 +234,9 @@ function compareIndexValues(a: unknown, b: unknown, pg?: PgType): number {
  *  casts the aggregate to `::text` — see `is_int64_index_field` in
  *  `server/src/query/terminals.rs`), exact past 2^53 where a JSON number is an
  *  IEEE-754 double. AVG stays a number: a fractional mean has no int64
- *  representation (documented f64 form). */
+ *  representation (documented f64 form). A float8 SUM/AVG whose result is not
+ *  a finite double raises BAD_REQUEST "value out of range" — the server maps
+ *  Postgres 22003 there (RT-014, `server/src/error.rs`). */
 function applyAggregate(op: AggregateOp, values: unknown[], pg?: PgType): unknown {
   switch (op) {
     case "count":
@@ -224,17 +249,29 @@ function applyAggregate(op: AggregateOp, values: unknown[], pg?: PgType): unknow
         // 2^53.
         return values.reduce<bigint>((acc, v) => acc + BigInt(v as string), 0n).toString();
       }
-      return values.reduce<number>((acc, v) => acc + (v as number), 0);
+      return assertFiniteAggregate(values.reduce<number>((acc, v) => acc + (v as number), 0));
     case "avg":
       if (pg === "int64") {
         return values.reduce<number>((acc, v) => acc + Number(v), 0) / values.length;
       }
-      return values.reduce<number>((acc, v) => acc + (v as number), 0) / values.length;
+      return assertFiniteAggregate(
+        values.reduce<number>((acc, v) => acc + (v as number), 0) / values.length,
+      );
     case "min":
       return values.reduce((best, v) => (compareIndexValues(best, v, pg) <= 0 ? best : v));
     case "max":
       return values.reduce((best, v) => (compareIndexValues(best, v, pg) >= 0 ? best : v));
   }
+}
+
+/** RT-014: a float8 SUM/AVG whose result is not a finite double fails on the
+ *  server (Postgres 22003 → BAD_REQUEST "value out of range") — mirror that
+ *  instead of silently shipping Infinity through the wire. */
+function assertFiniteAggregate(value: number): number {
+  if (!Number.isFinite(value)) {
+    throw new RtDbError("BAD_REQUEST", "value out of range");
+  }
+  return value;
 }
 
 /** Resolves an index definition from a table, throwing the server-shaped
@@ -1189,7 +1226,10 @@ function executeCountTerminal(filtered: StoredRow[]): number {
 }
 
 /** `distinct` terminal: unique values of the index field after the eq prefix
- *  over the matching set. */
+ *  over the matching set. An int64 field projects through the decimal-string
+ *  wire convention (RT-014) — values emit as decimal strings sorted
+ *  lexicographically (`compareDistinctInt64Values`), not as the raw numbers
+ *  the int8 column order would give. */
 function executeDistinctTerminal(
   tableDef: TableJson,
   indexDef: IndexJson | null,
@@ -1204,6 +1244,7 @@ function executeDistinctTerminal(
   }
   const field = indexDef.fields[eqLen];
   const fieldPg = indexColumnType(tableDef.fields[field]).pg;
+  const isInt64Field = fieldPg === "int64";
   const seen = new Set<unknown>();
   const values: unknown[] = [];
   for (const row of filtered) {
@@ -1213,18 +1254,28 @@ function executeDistinctTerminal(
     // distinct from the string "null" in the Set, so the two cannot collapse.
     const raw = row.doc[field];
     const v = raw === undefined ? null : raw;
+    // RT-014: an int64 field projects through the same decimal-string wire
+    // convention as aggregate sum/min/max (`to_jsonb(col)::text`) — every
+    // distinct value emits as its exact decimal string (a raw JSON number
+    // loses precision past 2^53), and equal values stored in mixed
+    // string/number forms collapse onto one row like the server's DISTINCT.
+    const out = isInt64Field && v !== null ? (typeof v === "string" ? v : String(v)) : v;
     const key =
-      v === null
+      out === null
         ? null
-        : typeof v === "number" || typeof v === "string" || typeof v === "boolean"
-          ? v
-          : JSON.stringify(v);
+        : typeof out === "number" || typeof out === "string" || typeof out === "boolean"
+          ? out
+          : JSON.stringify(out);
     if (!seen.has(key)) {
       seen.add(key);
-      values.push(v);
+      values.push(out);
     }
   }
-  values.sort((a, b) => compareIndexValues(a, b, fieldPg));
+  values.sort((a, b) =>
+    isInt64Field
+      ? compareDistinctInt64Values(a as string | null, b as string | null)
+      : compareIndexValues(a, b, fieldPg),
+  );
   return values.slice(0, MAX_TAKE);
 }
 

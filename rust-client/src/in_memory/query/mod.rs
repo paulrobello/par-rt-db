@@ -663,6 +663,17 @@ impl InMemoryRtDbClient {
             .and_then(|ty| index_column_type(ty).ok())
             .map(|it| it.pg)
             .unwrap_or(PgType::Text);
+        // RT-014: an int64 field projects through the decimal-string wire
+        // convention (server `to_jsonb("col"::text)`), so values past 2^53
+        // keep precision as strings, and the ordering runs over the jsonb
+        // string projection — lexicographic on the string forms, not
+        // int64-numeric.
+        let field_is_int64 = field_pg == PgType::Int64;
+        let sort_pg = if field_is_int64 {
+            PgType::Text
+        } else {
+            field_pg
+        };
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut values: Vec<Value> = Vec::new();
         for row in filtered {
@@ -670,12 +681,17 @@ impl InMemoryRtDbClient {
             // one NULL row (the corpus README's documented semantics);
             // `compare_index_values` sorts the null last in ASC.
             let v = row.doc.get(field).cloned().unwrap_or(Value::Null);
+            let v = if field_is_int64 {
+                int64_distinct_value(v)
+            } else {
+                v
+            };
             // Canonical JSON key so equal scalars dedupe.
             if seen.insert(v.to_string()) {
                 values.push(v);
             }
         }
-        values.sort_by(|a, b| compare_index_values(a, b, field_pg));
+        values.sort_by(|a, b| compare_index_values(a, b, sort_pg));
         let out: Vec<Value> = values.into_iter().take(MAX_TAKE).collect();
         Ok(Value::Array(out))
     }
@@ -717,6 +733,20 @@ impl InMemoryRtDbClient {
 /// cannot drift; this thin wrapper keeps the internal call sites unchanged.
 fn query_clauses(q: &Query) -> std::collections::HashSet<&'static str> {
     par_rt_db_core::query::query_clauses(q)
+}
+
+/// The distinct terminal's int64 projection (RT-014): mirrors the server's
+/// `to_jsonb("col"::text)` — a decimal string. Stored int64 values already
+/// are decimal strings (the int64 wire convention), so only a JSON number
+/// canonicalizes, through `i64`.
+fn int64_distinct_value(v: Value) -> Value {
+    match v {
+        Value::Number(n) => Value::String(match n.as_i64() {
+            Some(i) => i.to_string(),
+            None => n.to_string(),
+        }),
+        other => other,
+    }
 }
 
 /// ENH-028 phase 2: the single combination check for the in-memory engine,

@@ -221,7 +221,10 @@ private fun f64Aggregate(op: AggregateOp, values: List<JsonElement>, pg: PgType)
     var sum = 0.0
     for (v in values) sum += numericValue(v, pg)
     val result = if (op == AggregateOp.Avg) sum / values.size else sum
-    if (result.isNaN() || result.isInfinite()) return JsonNull
+    // RT-014: a non-finite result (double overflow) mirrors the server's
+    // Postgres 22003 mapping — BadRequest "value out of range" — where the
+    // engines previously emitted JSON null.
+    if (result.isNaN() || result.isInfinite()) throw bad("value out of range")
     return jsonNumberFromF64(result)
 }
 

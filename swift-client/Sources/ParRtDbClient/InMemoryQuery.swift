@@ -265,8 +265,19 @@ func jsonNumber(_ double: Double) -> JSONValue {
 /// decimal string — the int64 wire convention the server casts to
 /// (`OP("col")::text`), exact past 2^53 where a JSON number is an IEEE-754
 /// double. AVG stays a number (a fractional mean has no int64 form —
-/// documented f64).
-func applyAggregate(_ op: AggregateOp, _ values: [JSONValue], _ pg: PgType?) -> JSONValue {
+/// documented f64). A sum/avg whose double result is non-finite is
+/// `badRequest` "value out of range" (RT-014: the server's Postgres 22003
+/// mapping).
+func applyAggregate(_ op: AggregateOp, _ values: [JSONValue], _ pg: PgType?) throws -> JSONValue {
+    /// RT-014: a finite-input double reduction whose result overflows to
+    /// Inf/NaN mirrors the server's Postgres 22003 mapping, where the engines
+    /// previously emitted JSON null.
+    func numberResult(_ value: Double) throws -> JSONValue {
+        guard value.isFinite else {
+            throw RtDbError(code: .badRequest, message: "value out of range")
+        }
+        return jsonNumber(value)
+    }
     switch op {
     case .count:
         return .int(Int64(values.count))
@@ -282,7 +293,7 @@ func applyAggregate(_ op: AggregateOp, _ values: [JSONValue], _ pg: PgType?) -> 
             return .string(total.description)
         }
         let total = values.reduce(0.0) { $0 + ($1.doubleValue ?? 0) }
-        return jsonNumber(total)
+        return try numberResult(total)
     case .avg:
         // An int64 field's values are decimal strings — `doubleValue` is nil
         // for those, so parse them explicitly instead of reducing to 0.
@@ -291,7 +302,7 @@ func applyAggregate(_ op: AggregateOp, _ values: [JSONValue], _ pg: PgType?) -> 
                 ? (value.stringValue.flatMap { Double($0) } ?? 0)
                 : (value.doubleValue ?? 0))
         }
-        return jsonNumber(total / Double(values.count))
+        return try numberResult(total / Double(values.count))
     case .min:
         return values.dropFirst().reduce(values[0]) { best, next in
             compareIndexValues(best, next, pg) <= 0 ? best : next
@@ -1256,17 +1267,37 @@ private func executeDistinctTerminal(
     }
     let field = indexDef.fields[eqLen]
     let fieldPg = try indexColumnType(requireFieldType(tableDef, field)).pg
+    // RT-014: an int64 field projects through the decimal-string wire
+    // convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
+    // precision as strings, and the ordering runs over the jsonb string
+    // projection — lexicographic on the string forms, not int64-numeric.
+    let fieldIsInt64 = fieldPg == .int64
+    let sortPg: PgType? = fieldIsInt64 ? .text : fieldPg
     var seen = Set<JSONValue>()
     var values: [JSONValue] = []
     for row in filtered {
-        let value = row.doc[field] ?? .null
+        var value = row.doc[field] ?? .null
+        if fieldIsInt64 {
+            value = int64DistinctValue(value)
+        }
         if !seen.contains(value) {
             seen.insert(value)
             values.append(value)
         }
     }
-    values.sort { compareIndexValues($0, $1, fieldPg) < 0 }
+    values.sort { compareIndexValues($0, $1, sortPg) < 0 }
     return .array(Array(values.prefix(maxQueryTake)))
+}
+
+/// The distinct terminal's int64 projection (RT-014): mirrors the server's
+/// `to_jsonb("col"::text)` — a decimal string. Stored int64 values already are
+/// decimal strings (the int64 wire convention), so strings pass through
+/// unchanged; an integer JSON number renders through Int64.
+private func int64DistinctValue(_ value: JSONValue) -> JSONValue {
+    if case let .int(number) = value {
+        return .string(String(number))
+    }
+    return value
 }
 
 /// One (alias, op) pair to evaluate. A single-`op` spec aliases its one
@@ -1403,7 +1434,7 @@ private func executeAggregateTerminal(
         numericAgg: aggField.map(isNumeric) ?? false
     )
 
-    func evaluate(_ rows: [StoredRow], _ op: AggregateOp) -> JSONValue {
+    func evaluate(_ rows: [StoredRow], _ op: AggregateOp) throws -> JSONValue {
         if op == .count {
             return .int(Int64(rows.count))
         }
@@ -1411,7 +1442,7 @@ private func executeAggregateTerminal(
             guard let field = aggField, let value = row.doc[field], value != .null else { return nil }
             return value
         }
-        return values.isEmpty ? .null : applyAggregate(op, values, aggFieldPg)
+        return values.isEmpty ? .null : try applyAggregate(op, values, aggFieldPg)
     }
 
     if !groupFields.isEmpty {
@@ -1442,24 +1473,24 @@ private func executeAggregateTerminal(
             return false
         }
         if legacy, case .bool(true) = aggregate.groupBy {
-            return finishGroups(groups.map { group in
-                .object(["key": group.keys[0], "value": evaluate(group.rows, ops[0].op)])
+            return try finishGroups(groups.map { group in
+                try .object(["key": group.keys[0], "value": evaluate(group.rows, ops[0].op)])
             }, having: aggregate.having)
         }
-        return finishGroups(groups.map { group in
+        return try finishGroups(groups.map { group in
             var values: [String: JSONValue] = [:]
             for entry in ops {
-                values[entry.alias] = evaluate(group.rows, entry.op)
+                values[entry.alias] = try evaluate(group.rows, entry.op)
             }
             return .object(["keys": .array(group.keys), "values": .object(values)])
         }, having: aggregate.having)
     }
     if legacy {
-        return evaluate(filtered, ops[0].op)
+        return try evaluate(filtered, ops[0].op)
     }
     var out: [String: JSONValue] = [:]
     for entry in ops {
-        out[entry.alias] = evaluate(filtered, entry.op)
+        out[entry.alias] = try evaluate(filtered, entry.op)
     }
     return .object(out)
 }

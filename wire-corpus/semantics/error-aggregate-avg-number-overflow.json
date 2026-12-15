@@ -1,0 +1,60 @@
+{
+ "name": "error-aggregate-avg-number-overflow",
+ "$comment": "avg over number values whose sum overflows double precision is BAD_REQUEST, not a 500 (RT-014).",
+ "schema": {
+  "tables": {
+   "d": {
+    "fields": {
+     "i": {
+      "type": "int64"
+     },
+     "n": {
+      "type": "number"
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_i",
+      "fields": [
+       "i"
+      ]
+     },
+     {
+      "name": "by_n",
+      "fields": [
+       "n"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "i": "9007199254740993",
+   "n": 1e+300
+  },
+  {
+   "i": "9223372036854775807",
+   "n": 1e+308
+  },
+  {
+   "i": "1",
+   "n": 1e+308
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "d",
+   "index": "by_n",
+   "aggregate": {
+    "op": "avg"
+   }
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "BAD_REQUEST"
+  }
+ }
+}

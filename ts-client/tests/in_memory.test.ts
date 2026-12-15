@@ -201,6 +201,18 @@ describe("InMemoryRtDbClient — query by index", () => {
     expect(values).toEqual([2, 3]);
   });
 
+  it("distinct over a number field still returns numbers (RT-014 guards over-conversion)", async () => {
+    const c = newClient();
+    await seed(c);
+    // Only an int64 field projects to decimal strings; a number field's
+    // distinct values stay JSON numbers.
+    const values = await c.query(
+      api.items.query().withIndex("by_status_and_order", ["todo"]).distinct(),
+    );
+    expect(values).toEqual([1, 2, 3]);
+    expect(values.every((v) => typeof v === "number")).toBe(true);
+  });
+
   it("distinct rejects when the eq prefix consumes every index field", async () => {
     const c = newClient();
     await seed(c);
@@ -257,6 +269,35 @@ describe("InMemoryRtDbClient — query by index", () => {
       api.items.query().withIndex("by_status_and_order", ["done"]).aggregate("sum"),
     );
     expect(v).toBeNull();
+  });
+
+  it("aggregate avg/sum over a number field that overflow a finite double fail BAD_REQUEST (RT-014)", async () => {
+    const c = newClient();
+    // avg/sum of [1e300, 1e308, 1e308] is Infinity in JS doubles; the server
+    // fails the statement (Postgres 22003 → BAD_REQUEST "value out of
+    // range", wire-corpus/semantics/error-aggregate-avg-number-overflow.json)
+    // instead of shipping Infinity.
+    for (const [name, order] of [
+      ["a", 1e300],
+      ["b", 1e308],
+      ["c", 1e308],
+    ]) {
+      await c.mutate(mutation().insert("items", { name, status: "todo", order }).build());
+    }
+    await expect(
+      c.query(api.items.query().withIndex("by_status_and_order", ["todo"]).aggregate("avg")),
+    ).rejects.toMatchObject({
+      name: "RtDbError",
+      code: "BAD_REQUEST",
+      message: /out of range/,
+    });
+    await expect(
+      c.query(api.items.query().withIndex("by_status_and_order", ["todo"]).aggregate("sum")),
+    ).rejects.toMatchObject({
+      name: "RtDbError",
+      code: "BAD_REQUEST",
+      message: /out of range/,
+    });
   });
 
   it("aggregate count counts matching rows (scalar, needs no index field)", async () => {
@@ -2160,14 +2201,49 @@ describe("InMemoryRtDbClient — int64 index", () => {
     expect((lt as Array<{ kind: string }>).map((d) => d.kind)).toEqual(["c"]); // 3
   });
 
-  it("distinct returns numeric-ordered unique int64 values", async () => {
+  it("distinct returns unique int64 values as decimal strings in string order (RT-014)", async () => {
     const c = newClient();
     await seed(c);
     // Add a duplicate ts to confirm distinct collapses by string equality.
     await c.mutate(mutation().insert("events", { ts: "20", kind: "d" }).build());
 
+    // RT-014: the server projects DISTINCT over an int64 field to its
+    // decimal-string form (`to_jsonb(col)::text`), so the result sorts
+    // lexicographically — "100" < "20" < "3" — not by the int8 column's
+    // numeric order.
     const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
-    expect(values).toEqual(["3", "20", "100"]);
+    expect(values).toEqual(["100", "20", "3"]);
+  });
+
+  it("distinct matches the corpus decimal-string convention past 2^53 (RT-014)", async () => {
+    const c = newClient();
+    // wire-corpus/semantics/distinct-int64-string-convention.json: values
+    // past 2^53 keep their exact digits as decimal strings, ordered by the
+    // projected string form.
+    for (const [ts, kind] of [
+      ["1", "a"],
+      ["9007199254740993", "b"],
+      ["9223372036854775807", "c"],
+    ]) {
+      await c.mutate(mutation().insert("events", { ts, kind }).build());
+    }
+    const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
+    expect(values).toEqual(["1", "9007199254740993", "9223372036854775807"]);
+  });
+
+  it("distinct sorts int64 values lexicographically, not numerically (RT-014)", async () => {
+    const c = newClient();
+    // "10" < "3" < "9" bytewise; the int8 column's numeric order would be
+    // 3 < 9 < 10.
+    for (const [ts, kind] of [
+      ["3", "a"],
+      ["10", "b"],
+      ["9", "c"],
+    ]) {
+      await c.mutate(mutation().insert("events", { ts, kind }).build());
+    }
+    const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
+    expect(values).toEqual(["10", "3", "9"]);
   });
 
   it("eq matches an int64 by decimal-string equality", async () => {

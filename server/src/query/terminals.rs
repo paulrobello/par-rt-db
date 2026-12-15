@@ -176,7 +176,10 @@ pub fn compile_query(
         return Ok((compile_count_terminal(w, db, &q.table)?, warnings));
     }
     if q.distinct {
-        return Ok((compile_distinct_terminal(w, db, &q.table)?, warnings));
+        return Ok((
+            compile_distinct_terminal(w, table_def, db, &q.table)?,
+            warnings,
+        ));
     }
     if let Some(agg) = &q.aggregate {
         return Ok((
@@ -473,6 +476,7 @@ pub(crate) async fn execute_count_terminal(
 /// bind-order byte-for-byte identical to the pre-refactor cascade.
 fn compile_distinct_terminal(
     w: QueryWindow<'_>,
+    table_def: &TableDef,
     db: &str,
     table: &str,
 ) -> Result<CompiledQuery, RtDbError> {
@@ -503,9 +507,20 @@ fn compile_distinct_terminal(
     // handles text/number/boolean columns uniformly. The physical column
     // name and schema/table identifiers are schema-validated and double-
     // quoted; only the LIMIT is `$n`-bound.
-    let mut sql = format!(
-        "SELECT DISTINCT to_jsonb(\"{col}\") AS v FROM \"{pg_schema_name}\".\"{table_ident}\""
-    );
+    // An int64 field projects through the same decimal-string wire
+    // convention as aggregate sum/min/max (`OP(col)::text`): a raw jsonb
+    // number loses precision past 2^53 in every JS/double client (RT-014).
+    let field_is_int64 = table_def
+        .fields
+        .get(field_name)
+        .is_some_and(is_int64_index_field);
+    let projection = if field_is_int64 {
+        format!("to_jsonb(\"{col}\"::text)")
+    } else {
+        format!("to_jsonb(\"{col}\")")
+    };
+    let mut sql =
+        format!("SELECT DISTINCT {projection} AS v FROM \"{pg_schema_name}\".\"{table_ident}\"");
     if !where_conditions.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&where_conditions.join(" AND "));

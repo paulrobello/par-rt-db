@@ -11,6 +11,7 @@ mirroring the server's single ``execute_query`` tail."""
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache, cmp_to_key
@@ -588,8 +589,10 @@ def _apply_aggregate(op: str, values: list[Any], pg: _PgType) -> Any:
     numerically (a fractional mean has no int64 representation — documented
     f64 form); MIN/MAX pick the smallest/largest per
     :func:`_compare_index_values`, so a string field's extremes match Postgres
-    lexicographic ordering. Only called on non-empty input — the caller maps an
-    empty set to ``None``."""
+    lexicographic ordering. A float8 SUM/AVG whose result is not a finite
+    double raises BAD_REQUEST "value out of range" — the server maps Postgres
+    22003 there (RT-014, ``server/src/error.rs``). Only called on non-empty
+    input — the caller maps an empty set to ``None``."""
     if op == AggregateOp.SUM and pg == _INT64:
         # Python ints are arbitrary precision, so the exact sum needs no
         # widened accumulator — str() emits the same decimal digits the
@@ -598,7 +601,13 @@ def _apply_aggregate(op: str, values: list[Any], pg: _PgType) -> Any:
     if op in (AggregateOp.SUM, AggregateOp.AVG):
         nums = [_to_numeric(v, pg) for v in values]
         total = sum(nums)
-        return total / len(values) if op == AggregateOp.AVG else total
+        result = total / len(values) if op == AggregateOp.AVG else total
+        if isinstance(result, float) and not math.isfinite(result):
+            # RT-014: a float8 sum/avg whose result is not a finite double
+            # fails on the server (Postgres 22003 -> BAD_REQUEST "value out of
+            # range") — mirror that instead of shipping Infinity.
+            raise RtDbError(ErrorCode.BAD_REQUEST, "value out of range")
+        return result
     want_min = op == AggregateOp.MIN
     best = values[0]
     for v in values[1:]:
@@ -621,6 +630,21 @@ def _dedupe_key(v: Any) -> str:
     key. Distinct/group keys are always index fields (scalars), so this reduces
     to the scalar's string form in practice."""
     return json.dumps(v, sort_keys=True, separators=(",", ":"))
+
+
+def _distinct_int64_cmp(a: Any, b: Any) -> int:
+    """DISTINCT ordering for an int64 field: the server's ``ORDER BY v`` runs
+    over the projected jsonb STRING form (``to_jsonb(col)::text``, RT-014),
+    whose comparison is bytewise lexicographic — not the int8 column's numeric
+    order (``"100"`` < ``"20"`` < ``"3"``). Nulls keep the server's NULLS-last
+    default."""
+    if a is None and b is None:
+        return 0
+    if a is None:
+        return 1
+    if b is None:
+        return -1
+    return (a > b) - (a < b)
 
 
 def _dir_order(o: int, direction: str) -> int:
@@ -1509,7 +1533,11 @@ class _QueryEngine(_Core):
         after the eq prefix over the matching set, sorted ascending, capped by
         ``MAX_TAKE``. Absent field values appear as one ``None`` entry sorted
         last — the server's ``SELECT DISTINCT to_jsonb("<col>")`` keeps a
-        single NULL row and ``ORDER BY v`` defaults to NULLS LAST.
+        single NULL row and ``ORDER BY v`` defaults to NULLS LAST. An int64
+        field projects through the decimal-string wire convention (RT-014):
+        values emit as decimal strings sorted lexicographically
+        (:func:`_distinct_int64_cmp`), not as the raw numbers the int8 column
+        order would give.
 
         Lift of the former inline ``if q.distinct:`` arm of :meth:`run_query`;
         mirrors ``ts-client``'s ``executeDistinctTerminal``.
@@ -1525,11 +1553,22 @@ class _QueryEngine(_Core):
         distinct_values: list[Any] = []
         for row in filtered:
             v = row.doc.get(field)
+            # RT-014: an int64 field projects through the same decimal-string
+            # wire convention as aggregate sum/min/max (``to_jsonb(col)::text``)
+            # — every distinct value emits as its exact decimal string (a raw
+            # JSON number loses precision past 2^53), and equal values stored
+            # in mixed str/int forms collapse onto one row like the server's
+            # DISTINCT.
+            if field_pg == _INT64 and v is not None and not isinstance(v, str):
+                v = str(v)
             key = _dedupe_key(v)
             if key not in seen:
                 seen.add(key)
                 distinct_values.append(v)
-        distinct_values.sort(key=cmp_to_key(lambda a, b: _compare_index_values(a, b, field_pg)))
+        if field_pg == _INT64:
+            distinct_values.sort(key=cmp_to_key(_distinct_int64_cmp))
+        else:
+            distinct_values.sort(key=cmp_to_key(lambda a, b: _compare_index_values(a, b, field_pg)))
         return distinct_values[:MAX_TAKE]
 
     def _execute_aggregate_terminal(

@@ -123,11 +123,11 @@ impl InMemoryRtDbClient {
             .map(|it| it.pg)
             .unwrap_or(PgType::Text);
         let numeric_agg = matches!(agg_pg, PgType::Number | PgType::Int64);
-        let eval = |op: AggregateOp, values: &[Value]| {
+        let eval = |op: AggregateOp, values: &[Value]| -> Result<Value, RtDbError> {
             if matches!(op, AggregateOp::Count) {
-                Value::Number(serde_json::Number::from(values.len() as i64))
+                Ok(Value::Number(serde_json::Number::from(values.len() as i64)))
             } else if values.is_empty() {
-                Value::Null
+                Ok(Value::Null)
             } else {
                 apply_aggregate(op, values, agg_pg)
             }
@@ -147,7 +147,7 @@ impl InMemoryRtDbClient {
                 .unwrap_or_default();
             let mut object = Map::new();
             for (alias, op) in ops {
-                object.insert(alias, eval(op, &values));
+                object.insert(alias, eval(op, &values)?);
             }
             return Ok(Value::Object(object));
         }
@@ -178,7 +178,7 @@ impl InMemoryRtDbClient {
         });
         let rows: Vec<Value> = output
             .into_iter()
-            .map(|(keys, rows)| {
+            .map(|(keys, rows)| -> Result<Value, RtDbError> {
                 let mut values = std::collections::BTreeMap::new();
                 for (alias, op) in &ops {
                     let items = if matches!(op, AggregateOp::Count) {
@@ -198,7 +198,7 @@ impl InMemoryRtDbClient {
                     let value = if matches!(op, AggregateOp::Count) {
                         Value::Number(serde_json::Number::from(rows.len() as i64))
                     } else {
-                        eval(*op, &items)
+                        eval(*op, &items)?
                     };
                     values.insert(alias.clone(), value);
                 }
@@ -208,9 +208,9 @@ impl InMemoryRtDbClient {
                     "values".to_string(),
                     serde_json::to_value(values).unwrap_or(Value::Null),
                 );
-                Value::Object(object)
+                Ok(Value::Object(object))
             })
-            .collect();
+            .collect::<Result<Vec<Value>, RtDbError>>()?;
         finish_groups(agg, rows, numeric_agg, true)
     }
 
@@ -323,18 +323,18 @@ impl InMemoryRtDbClient {
             }
             let mut out: Vec<Value> = groups
                 .into_iter()
-                .map(|(k, vs)| {
+                .map(|(k, vs)| -> Result<Value, RtDbError> {
                     let value = if vs.is_empty() {
                         Value::Null
                     } else {
-                        apply_aggregate(op, &vs, agg_field_pg)
+                        apply_aggregate(op, &vs, agg_field_pg)?
                     };
                     let mut obj = Map::new();
                     obj.insert("key".to_string(), k);
                     obj.insert("value".to_string(), value);
-                    Value::Object(obj)
+                    Ok(Value::Object(obj))
                 })
-                .collect();
+                .collect::<Result<Vec<Value>, RtDbError>>()?;
             out.sort_by(|a, b| compare_index_values(&a["key"], &b["key"], group_field_pg));
             let numeric = matches!(agg_field_pg, PgType::Number | PgType::Int64);
             return finish_groups(agg, out, numeric, true);
@@ -350,7 +350,7 @@ impl InMemoryRtDbClient {
         if values.is_empty() {
             return Ok(Value::Null);
         }
-        Ok(apply_aggregate(op, &values, agg_field_pg))
+        apply_aggregate(op, &values, agg_field_pg)
     }
 
     /// Legacy `count`: grouped count emits one `{key, value: <group size>}`

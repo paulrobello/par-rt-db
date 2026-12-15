@@ -624,12 +624,24 @@ func executeDistinctTerminal(table *TableDef, plan *scanPlan, filtered []*Stored
 	}
 	field := plan.indexDef.Fields[len(plan.typedEq)]
 	fieldPg := plan.fieldPg(table, field)
+	// RT-014: an int64 field projects through the decimal-string wire
+	// convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
+	// precision as strings, and the ordering runs over the jsonb string
+	// projection — lexicographic on the string forms, not int64-numeric.
+	fieldIsInt64 := fieldPg == PgInt64
+	sortPg := fieldPg
+	if fieldIsInt64 {
+		sortPg = PgText
+	}
 	seen := map[string]bool{}
 	var values wire.Array
 	for _, row := range filtered {
 		v, present := row.Doc[field]
 		if !present {
 			v = wire.Null{}
+		}
+		if fieldIsInt64 {
+			v = int64DistinctValue(v)
 		}
 		key := canonical(v)
 		if !seen[key] {
@@ -638,7 +650,7 @@ func executeDistinctTerminal(table *TableDef, plan *scanPlan, filtered []*Stored
 		}
 	}
 	sort.SliceStable(values, func(a, b int) bool {
-		return compareIndexValues(values[a], values[b], fieldPg) == cmpLess
+		return compareIndexValues(values[a], values[b], sortPg) == cmpLess
 	})
 	if len(values) > maxTake {
 		values = values[:maxTake]
@@ -875,9 +887,9 @@ func executeAggregateTerminal(agg *wire.AggregateSpec, table *TableDef, plan *sc
 		return nil, err
 	}
 
-	evaluate := func(rows []*StoredRow, op wire.AggregateOp) wire.JSONValue {
+	evaluate := func(rows []*StoredRow, op wire.AggregateOp) (wire.JSONValue, error) {
 		if op == wire.AggCount {
-			return wire.Number(formatI64(int64(len(rows))))
+			return wire.Number(formatI64(int64(len(rows)))), nil
 		}
 		var values wire.Array
 		for _, row := range rows {
@@ -886,21 +898,21 @@ func executeAggregateTerminal(agg *wire.AggregateSpec, table *TableDef, plan *sc
 			}
 		}
 		if len(values) == 0 {
-			return wire.Null{}
+			return wire.Null{}, nil
 		}
 		return applyAggregate(op, values, ap.aggFieldPg)
 	}
 
 	if len(ap.groupFields) > 0 {
-		return aggregateGrouped(ap, filtered, evaluate), nil
+		return aggregateGrouped(ap, filtered, evaluate)
 	}
-	return aggregateScalar(ap, filtered, evaluate), nil
+	return aggregateScalar(ap, filtered, evaluate)
 }
 
 // aggregateGrouped shapes the grouped result: one row per group, sorted by
 // key ascending (legacy emits {key, value}; wire-v2 emits {keys, values}),
 // capped by maxTake.
-func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*StoredRow, wire.AggregateOp) wire.JSONValue) wire.JSONValue {
+func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*StoredRow, wire.AggregateOp) (wire.JSONValue, error)) (wire.JSONValue, error) {
 	type groupEntry struct {
 		keys []wire.JSONValue
 		rows []*StoredRow
@@ -941,11 +953,19 @@ func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]
 	for _, g := range groups {
 		var row wire.Object
 		if ap.legacy {
-			row = wire.Object{"key": g.keys[0], "value": evaluate(g.rows, ap.ops[0].op)}
+			value, err := evaluate(g.rows, ap.ops[0].op)
+			if err != nil {
+				return nil, err
+			}
+			row = wire.Object{"key": g.keys[0], "value": value}
 		} else {
 			values := wire.Object{}
 			for _, o := range ap.ops {
-				values[o.alias] = evaluate(g.rows, o.op)
+				value, err := evaluate(g.rows, o.op)
+				if err != nil {
+					return nil, err
+				}
+				values[o.alias] = value
 			}
 			row = wire.Object{"keys": wire.Array(g.keys), "values": values}
 		}
@@ -955,9 +975,9 @@ func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]
 	}
 	// The cap applies AFTER having; a capped result carries the marker.
 	if len(out) > maxTake {
-		return wire.Object{"groups": out[:maxTake], "truncated": wire.Bool(true)}
+		return wire.Object{"groups": out[:maxTake], "truncated": wire.Bool(true)}, nil
 	}
-	return out
+	return out, nil
 }
 
 // havingKeeps reports whether a grouped row satisfies every having entry. A
@@ -990,15 +1010,19 @@ func havingKeeps(having map[string]wire.HavingCmp, row wire.Object) bool {
 
 // aggregateScalar shapes the ungrouped result: a single evaluated object
 // (legacy: the bare value; wire-v2: one {alias: value} entry per op).
-func aggregateScalar(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*StoredRow, wire.AggregateOp) wire.JSONValue) wire.JSONValue {
+func aggregateScalar(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*StoredRow, wire.AggregateOp) (wire.JSONValue, error)) (wire.JSONValue, error) {
 	if ap.legacy {
 		return evaluate(filtered, ap.ops[0].op)
 	}
 	out := wire.Object{}
 	for _, o := range ap.ops {
-		out[o.alias] = evaluate(filtered, o.op)
+		v, err := evaluate(filtered, o.op)
+		if err != nil {
+			return nil, err
+		}
+		out[o.alias] = v
 	}
-	return out
+	return out, nil
 }
 
 // applyAggregate applies one aggregate op over a non-empty value set:
@@ -1006,8 +1030,10 @@ func aggregateScalar(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*
 // projects the exact decimal string (the int64 wire convention — the server
 // casts OP("col")::text; a JSON number is an IEEE-754 double past 2^53);
 // other SUM/AVG reduce numerically (int64 values parsed from decimal
-// strings); MIN/MAX pick the extreme per compareIndexValues.
-func applyAggregate(op wire.AggregateOp, values wire.Array, pg PgType) wire.JSONValue {
+// strings); MIN/MAX pick the extreme per compareIndexValues. A sum/avg whose
+// double result is non-finite is BadRequest "value out of range" (RT-014:
+// the server's Postgres 22003 mapping).
+func applyAggregate(op wire.AggregateOp, values wire.Array, pg PgType) (wire.JSONValue, error) {
 	switch op {
 	case wire.AggSum:
 		if pg == PgInt64 {
@@ -1024,7 +1050,7 @@ func applyAggregate(op wire.AggregateOp, values wire.Array, pg PgType) wire.JSON
 				}
 				total.Add(total, n)
 			}
-			return wire.String(total.String())
+			return wire.String(total.String()), nil
 		}
 		return f64Aggregate(op, values, pg)
 	case wire.AggAvg:
@@ -1037,16 +1063,18 @@ func applyAggregate(op wire.AggregateOp, values wire.Array, pg PgType) wire.JSON
 				best = v
 			}
 		}
-		return best
+		return best, nil
 	default: // count over provided values
-		return wire.Number(formatI64(int64(len(values))))
+		return wire.Number(formatI64(int64(len(values)))), nil
 	}
 }
 
 // f64Aggregate is the numeric reduction shared by number-field SUM/AVG and
 // int64 AVG (a fractional mean has no int64 representation — documented f64
-// form).
-func f64Aggregate(op wire.AggregateOp, values wire.Array, pg PgType) wire.JSONValue {
+// form). RT-014: a non-finite result (double overflow) mirrors the server's
+// Postgres 22003 mapping — BadRequest "value out of range" — where the
+// engines previously emitted JSON null.
+func f64Aggregate(op wire.AggregateOp, values wire.Array, pg PgType) (wire.JSONValue, error) {
 	var sum float64
 	for _, v := range values {
 		sum += numericValue(v, pg)
@@ -1056,9 +1084,30 @@ func f64Aggregate(op wire.AggregateOp, values wire.Array, pg PgType) wire.JSONVa
 		result = sum / float64(len(values))
 	}
 	if isInfOrNaN(result) {
-		return wire.Null{}
+		return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "value out of range")
 	}
-	return jsonNumberFromF64(result)
+	return jsonNumberFromF64(result), nil
+}
+
+// int64DistinctValue is the distinct terminal's int64 projection (RT-014):
+// mirrors the server's `to_jsonb("col"::text)` — a decimal string. Stored
+// int64 values already are decimal strings (the int64 wire convention), so
+// strings pass through unchanged; a JSON number canonicalizes through big.Int.
+func int64DistinctValue(v wire.JSONValue) wire.JSONValue {
+	switch t := v.(type) {
+	case wire.Null:
+		return wire.Null{}
+	case wire.String:
+		return v
+	case wire.Number:
+		n, ok := new(big.Int).SetString(string(t), 10)
+		if !ok {
+			return v
+		}
+		return wire.String(n.String())
+	default:
+		return v
+	}
 }
 
 func numericValue(v wire.JSONValue, pg PgType) float64 {

@@ -386,3 +386,89 @@ func TestQueryInt64AggregateSumPast2p53AndU64(t *testing.T) {
 		t.Fatalf("int64 sum past u64: %v", got)
 	}
 }
+
+// ---- RT-014: distinct int64 decimal-string convention + aggregate overflow
+//
+// Distinct over an int64 index projects through the decimal-string wire
+// convention (server `to_jsonb("col"::text)`) and orders the string forms
+// lexicographically; a number-field sum/avg whose double result overflows is
+// the server's Postgres 22003 mapping — BadRequest "value out of range".
+
+// TestQueryDistinctInt64DecimalStringConvention mirrors corpus
+// `distinct-int64-string-convention`: distinct over an int64 index returns
+// decimal strings, ordered lexicographically (the server's ORDER BY runs
+// over the jsonb string projection). The 3/20 pair separates the
+// lexicographic domain from int64-numeric ("20" < "3" as strings).
+func TestQueryDistinctInt64DecimalStringConvention(t *testing.T) {
+	s := NewStore()
+	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("nums", func(tb *dsl.TableBuilder) {
+			tb.Field("bucket", dsl.Str()).Field("n", dsl.Int64()).Index("by_bucket_n", "bucket", "n")
+		})
+	})); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	seedRow(t, s, "nums", 10, docObj("bucket", "b", "n", "1"))
+	seedRow(t, s, "nums", 20, docObj("bucket", "b", "n", "9223372036854775807"))
+	seedRow(t, s, "nums", 30, docObj("bucket", "b", "n", "1"))
+	seedRow(t, s, "nums", 40, docObj("bucket", "b", "n", "3"))
+	seedRow(t, s, "nums", 50, docObj("bucket", "b", "n", "20"))
+	seedRow(t, s, "nums", 60, docObj("bucket", "b", "n", "9007199254740993"))
+
+	v := mustEval(t, s, wire.Query{Table: "nums", Index: strPtr("by_bucket_n"),
+		Eq:       []wire.JSONValue{wire.String("b")},
+		Distinct: true})
+	want := wire.Array{
+		wire.String("1"), wire.String("20"), wire.String("3"),
+		wire.String("9007199254740993"), wire.String("9223372036854775807"),
+	}
+	if !jsonEq(v, want) {
+		t.Fatalf("distinct int64: got %v want %v", v, want)
+	}
+}
+
+// TestQueryDistinctNumberStaysNumbers is the positive guard: distinct over a
+// NUMBER (not int64) index still returns bare numbers.
+func TestQueryDistinctNumberStaysNumbers(t *testing.T) {
+	s := newTestStore(t)
+	seedThreeRows(t, s)
+	v := mustEval(t, s, wire.Query{Table: "items", Index: strPtr("by_status_and_order"),
+		Eq:       []wire.JSONValue{wire.String("todo")},
+		Distinct: true})
+	want := wire.Array{wire.Number("1"), wire.Number("2"), wire.Number("3")}
+	if !jsonEq(v, want) {
+		t.Fatalf("distinct number: got %v want %v", v, want)
+	}
+}
+
+// TestQueryAggregateNumberOverflowOutOfRange mirrors corpus
+// `error-aggregate-avg-number-overflow`: a number-field sum/avg whose
+// mathematical result is not a finite double is the server's Postgres 22003
+// mapping — BadRequest "value out of range". max/min unaffected.
+func TestQueryAggregateNumberOverflowOutOfRange(t *testing.T) {
+	s := newTestStore(t)
+	seedRow(t, s, "items", 10, docObj("name", "n", "status", "todo", "order", 1e300))
+	seedRow(t, s, "items", 20, docObj("name", "n", "status", "todo", "order", 1e308))
+	seedRow(t, s, "items", 30, docObj("name", "n", "status", "todo", "order", 1e308))
+
+	for _, op := range []wire.AggregateOp{wire.AggSum, wire.AggAvg} {
+		_, err := EvalQuery(s, wire.Query{Table: "items", Index: strPtr("by_status_and_order"),
+			Eq:        []wire.JSONValue{wire.String("todo")},
+			Aggregate: &wire.AggregateSpec{Op: op}})
+		re, ok := err.(*rtdberrors.RtDbError)
+		if !ok || re.Code != rtdberrors.CodeBadRequest {
+			t.Fatalf("op %s: got %v", op, err)
+		}
+		if !strings.Contains(re.Message, "out of range") {
+			t.Fatalf("op %s: got %s", op, re.Message)
+		}
+	}
+
+	// max/min are unaffected — the largest value is finite.
+	v := mustEval(t, s, wire.Query{Table: "items", Index: strPtr("by_status_and_order"),
+		Eq:        []wire.JSONValue{wire.String("todo")},
+		Aggregate: &wire.AggregateSpec{Op: wire.AggMax}})
+	if !jsonEq(v, wire.Number(floatToJSONText(1e308))) {
+		t.Fatalf("max over overflow rows: %v", v)
+	}
+}

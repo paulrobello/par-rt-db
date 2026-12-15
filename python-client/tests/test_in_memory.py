@@ -1833,6 +1833,39 @@ def test_distinct_composes_with_range_bound() -> None:
     assert v == [2, 3]
 
 
+def test_distinct_over_number_field_still_returns_numbers() -> None:
+    # RT-014 regression guard: only an int64 field projects to decimal
+    # strings; a number field's distinct values stay JSON numbers.
+    c = _new_client()
+    _seed_orders(c, [3, 1, 2])
+    v = c.run_query(
+        TableQuery("items").with_index("by_status_and_order").eq("todo").distinct().build()
+    )
+    assert v == [1, 2, 3]
+    assert all(isinstance(x, int) and not isinstance(x, bool) for x in v)
+
+
+def test_distinct_int64_values_are_decimal_strings_in_string_order() -> None:
+    # RT-014 (wire-corpus/semantics/distinct-int64-string-convention.json):
+    # the server projects DISTINCT over an int64 field to its decimal-string
+    # form (`to_jsonb(col)::text`) — values past 2^53 keep their exact digits,
+    # and the result sorts lexicographically by the projected string, not by
+    # the int8 column's numeric order.
+    c = _int64_events_client()
+    _seed_int64_events(c, [("1", "a"), ("9007199254740993", "b"), ("9223372036854775807", "c")])
+    v = c.run_query(TableQuery("events").with_index("by_ts").distinct().build())
+    assert v == ["1", "9007199254740993", "9223372036854775807"]
+
+
+def test_distinct_int64_sorts_lexicographically_not_numerically() -> None:
+    # "10" < "3" < "9" bytewise; the int8 column's numeric order would be
+    # 3 < 9 < 10.
+    c = _int64_events_client()
+    _seed_int64_events(c, [("3", "a"), ("10", "b"), ("9", "c")])
+    v = c.run_query(TableQuery("events").with_index("by_ts").distinct().build())
+    assert v == ["10", "3", "9"]
+
+
 def test_distinct_empty_matching_set_returns_empty_list() -> None:
     c = _new_client()
     _seed_orders(c, [3, 1, 2])
@@ -1895,6 +1928,42 @@ def test_aggregate_sum_avg_min_max_over_numeric_field() -> None:
     assert agg("avg") == 2.0
     assert agg("min") == 1
     assert agg("max") == 3
+
+
+def test_aggregate_avg_number_overflow_is_bad_request() -> None:
+    # RT-014: avg/sum of [1e300, 1e308, 1e308] is not a finite double; the
+    # server fails the statement (Postgres 22003 -> BAD_REQUEST "value out of
+    # range", wire-corpus/semantics/error-aggregate-avg-number-overflow.json)
+    # instead of shipping Infinity.
+    c = _new_client()
+    for name, order in (("a", 1e308), ("b", 1e308), ("c", 1e300)):
+        c.mutate(
+            Mutation.builder()
+            .insert("items", {"name": name, "status": "todo", "order": order})
+            .build()
+        )
+    for op in ("avg", "sum"):
+        with pytest.raises(RtDbError) as ei:
+            c.run_query(
+                TableQuery("items")
+                .with_index("by_status_and_order")
+                .eq("todo")
+                .aggregate(op)
+                .build()
+            )
+        assert ei.value.code is ErrorCode.BAD_REQUEST
+        assert "out of range" in ei.value.message
+
+
+def test_aggregate_int64_avg_stays_a_number_under_overflow_guards() -> None:
+    # The int64 sum arm returns the exact decimal string before the float8
+    # guard, and the int64 avg arm reduces through Python ints — neither
+    # regressed by the RT-014 guard (corpus aggregate-int64-avg-number).
+    c = _int64_events_client()
+    _seed_int64_events(c, [("3", "c"), ("4", "d")])
+    q = TableQuery("events").with_index("by_ts")
+    assert c.run_query(q.aggregate("sum").build()) == "7"
+    assert c.run_query(q.aggregate("avg").build()) == 3.5
 
 
 def test_aggregate_empty_matching_set_returns_none() -> None:

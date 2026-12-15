@@ -803,6 +803,14 @@ alter observable behavior on upgrade.
   semantics and from every in-memory engine. The server now escapes `\`,
   `%` and `_` (Postgres's default LIKE escape character); the wire corpus
   pins `%` → only `100% sure`, `_`/`a_c` → no hits.
+- **distinct over an int64 index returns decimal strings (adversarial
+  round 1 RT-014).** The terminal projected the raw typed column through
+  jsonb, decoding as a JSON number that loses precision past 2^53 in every
+  JS/double client; it now projects `to_jsonb(col::text)` — the same
+  decimal-string convention aggregate sum/min/max use — and orders by the
+  string form. Aggregate `avg`/`sum` whose double-precision result
+  overflows now return BAD_REQUEST ("value out of range") instead of a
+  500 INTERNAL; all six client engines mirror both behaviors.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

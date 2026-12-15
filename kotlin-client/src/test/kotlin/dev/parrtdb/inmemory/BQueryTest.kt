@@ -180,4 +180,58 @@ class BQueryTest {
         val s = seeded()
         assertEquals(ErrorCode.BAD_REQUEST, code { evalQuery(s, Query("items", take = 5000)) })
     }
+    // ---- RT-014: distinct int64 decimal-string convention + aggregate overflow
+    //
+    // Distinct over an int64 index projects through the decimal-string wire
+    // convention (server to_jsonb("col"::text)) and orders the string forms
+    // lexicographically; a number-field sum/avg whose double result overflows
+    // is the server's Postgres 22003 mapping — BadRequest "value out of range".
+
+    @Test
+    fun distinctInt64IsDecimalStringsOrderedLexicographically() {
+        // Mirrors corpus distinct-int64-string-convention: distinct over an
+        // int64 index returns decimal strings, ordered lexicographically (the
+        // server's ORDER BY runs over the jsonb string projection). The 3/20
+        // pair separates the lexicographic domain from int64-numeric
+        // ("20" < "3" as strings).
+        val s = BSupport.store()
+        put(s, "items", "d1", 10, """{"status":"todo","big":"1"}""")
+        put(s, "items", "d2", 20, """{"status":"todo","big":"9223372036854775807"}""")
+        put(s, "items", "d3", 30, """{"status":"todo","big":"1"}""")
+        put(s, "items", "d4", 40, """{"status":"todo","big":"3"}""")
+        put(s, "items", "d5", 50, """{"status":"todo","big":"20"}""")
+        put(s, "items", "d6", 60, """{"status":"todo","big":"9007199254740993"}""")
+        val q = Query("items", index = "by_status_big", eq = listOf(json("\"todo\"")), distinct = true)
+        assertEquals(json("""["1","20","3","9007199254740993","9223372036854775807"]"""), evalQuery(s, q))
+    }
+
+    @Test
+    fun distinctOverNumberFieldStaysNumbersAndOverflowIsOutOfRange() {
+        // Positive guard: distinct over a NUMBER (not int64) index still
+        // returns bare numbers.
+        val s = seeded()
+        assertEquals(
+            json("[1,2,3]"),
+            evalQuery(s, Query("items", index = "by_status_score", eq = listOf(json("\"todo\"")), distinct = true)),
+        )
+        // Mirrors corpus error-aggregate-avg-number-overflow: a number-field
+        // sum/avg whose mathematical result is not a finite double is the
+        // server's Postgres 22003 mapping — BadRequest "value out of range".
+        // max/min are unaffected.
+        val of = BSupport.store()
+        put(of, "items", "o1", 10, """{"status":"todo","score":1e300}""")
+        put(of, "items", "o2", 20, """{"status":"todo","score":1e308}""")
+        put(of, "items", "o3", 30, """{"status":"todo","score":1e308}""")
+        for (op in listOf(AggregateOp.Sum, AggregateOp.Avg)) {
+            val e = assertFailsWith<RtDbException> {
+                evalQuery(of, Query("items", index = "by_status_score", eq = listOf(json("\"todo\"")), aggregate = AggregateSpec(op = op)))
+            }
+            assertEquals(ErrorCode.BAD_REQUEST, e.code)
+            assertTrue(e.message.contains("out of range"), e.message)
+        }
+        val max = evalQuery(of, Query("items", index = "by_status_score", eq = listOf(json("\"todo\"")), aggregate = AggregateSpec(op = AggregateOp.Max)))
+        val maxPrimitive = max as JsonPrimitive
+        assertTrue(!maxPrimitive.isString)
+        assertEquals(1e308, maxPrimitive.content.toDouble(), 0.0)
+    }
 }

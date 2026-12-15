@@ -5742,3 +5742,110 @@ async fn trgm_underscore_is_literal_not_wildcard() -> anyhow::Result<()> {
     assert!(hits.is_empty(), "expected no hits, got {hits:?}");
     Ok(())
 }
+
+// ===== RT-014: distinct over an int64 index uses the decimal-string wire
+// convention, and a double-precision aggregate overflow is BadRequest
+// (adversarial round 1). =====
+
+fn int64_number_schema() -> SchemaDef {
+    serde_json::from_value(serde_json::json!({"tables":{
+      "d":{
+        "fields":{"i": {"type": "int64"}, "n": {"type": "number"}},
+        "indexes":[{"name": "by_i", "fields": ["i"]}, {"name": "by_n", "fields": ["n"]}]
+      }
+    }}))
+    .expect("parse schema")
+}
+
+#[tokio::test]
+async fn distinct_over_int64_returns_decimal_strings() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = int64_number_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::InsertMany {
+                table: "d".to_string(),
+                docs: vec![
+                    doc(serde_json::json!({"i": "9007199254740993", "n": 1e300})),
+                    doc(serde_json::json!({"i": "9223372036854775807", "n": 1e308})),
+                    doc(serde_json::json!({"i": "1", "n": 1e308})),
+                ],
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+
+    let q = Query {
+        index: Some("by_i".to_string()),
+        distinct: true,
+        ..bare_query()
+    };
+    let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?;
+    match result {
+        QueryResult::Distinct(values) => assert_eq!(
+            values,
+            vec![
+                serde_json::json!("1"),
+                serde_json::json!("9007199254740993"),
+                serde_json::json!("9223372036854775807"),
+            ]
+        ),
+        other => anyhow::bail!("expected Distinct, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_avg_number_overflow_is_bad_request() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = int64_number_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::InsertMany {
+                table: "d".to_string(),
+                docs: vec![
+                    doc(serde_json::json!({"i": "1", "n": 1e300})),
+                    doc(serde_json::json!({"i": "2", "n": 1e308})),
+                    doc(serde_json::json!({"i": "3", "n": 1e308})),
+                ],
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+
+    let q = Query {
+        index: Some("by_n".to_string()),
+        aggregate: Some(AggregateSpec {
+            op: Some(AggregateOp::Avg),
+            group_by: GroupBy::Bool(false),
+            having: None,
+            aggregates: None,
+        }),
+        ..bare_query()
+    };
+    let err = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .expect_err("expected bad request");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    Ok(())
+}

@@ -6,6 +6,7 @@ import dev.parrtdb.wire.FilterExpr
 import dev.parrtdb.wire.Order
 import dev.parrtdb.wire.Query
 import dev.parrtdb.wire.jsonNum
+import dev.parrtdb.wire.jsonStr
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -279,12 +280,31 @@ internal fun executeDistinctTerminal(table: TableDef, plan: ScanPlan, filtered: 
     if (idx == null || plan.typedEq.size >= idx.fields.size) throw bad("distinct requires an index field beyond the eq prefix")
     val field = idx.fields[plan.typedEq.size]
     val pg = plan.fieldPg(table, field)
+    // RT-014: an int64 field projects through the decimal-string wire
+    // convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
+    // precision as strings, and the ordering runs over the jsonb string
+    // projection — lexicographic on the string forms, not int64-numeric.
+    val fieldIsInt64 = pg == PgType.Int64
+    val sortPg = if (fieldIsInt64) PgType.Text else pg
     val seen = HashSet<String>()
     val values = ArrayList<JsonElement>()
     for (row in filtered) {
-        val v = row.doc[field] ?: JsonNull
+        var v = row.doc[field] ?: JsonNull
+        if (fieldIsInt64) v = int64DistinctValue(v)
         if (seen.add(canonical(v))) values += v
     }
-    val sorted = values.sortedWith { x, y -> compareIndexValues(x, y, pg) }
+    val sorted = values.sortedWith { x, y -> compareIndexValues(x, y, sortPg) }
     return JsonArray(sorted.take(maxTake))
+}
+
+/**
+ * The distinct terminal's int64 projection (RT-014): mirrors the server's
+ * `to_jsonb("col"::text)` — a decimal string. Stored int64 values already are
+ * decimal strings (the int64 wire convention), so strings pass through
+ * unchanged; a JSON number canonicalizes through BigInteger.
+ */
+private fun int64DistinctValue(v: JsonElement): JsonElement {
+    val p = v as? JsonPrimitive ?: return v
+    if (p.isString) return v
+    return p.content.toBigIntegerOrNull()?.let { jsonStr(it.toString()) } ?: v
 }

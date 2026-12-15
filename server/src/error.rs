@@ -264,6 +264,14 @@ impl From<sqlx::Error> for RtDbError {
                 "value contains NUL (0x00), which Postgres text cannot store",
             );
         }
+        // A finite double that overflows a float8 aggregate or a float4
+        // vector column is a data-driven range failure, not a server fault
+        // (RT-014 avg overflow).
+        if let Some(db) = err.as_database_error()
+            && db.code().as_deref() == Some("22003")
+        {
+            return Self::bad_request("value out of range");
+        }
         if matches!(err, sqlx::Error::PoolTimedOut) {
             // Fast-fail the acquire timeout as a distinct capacity code
             // instead of the generic Internal catch-all below: clients can
