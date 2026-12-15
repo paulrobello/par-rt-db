@@ -218,6 +218,7 @@ async fn main() {
     let drain_bound = std::time::Duration::from_millis(config.shutdown_drain_ms);
     let trusted_proxy = config.trusted_proxy;
     let state = AppState::new(pool, config, hot);
+    rtdb_server::log_spa_mode(state.config.static_dir.as_deref());
 
     // The managed backup task (see the block above for why it waits for
     // `AppState`): each dump opens the shared schema gate's backup window so

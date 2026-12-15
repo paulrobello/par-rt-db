@@ -1334,6 +1334,34 @@ async fn no_static_dir_is_api_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+// RT-037: a configured RTDB_STATIC_DIR that is empty or does not exist is
+// API-only too — the same outcome as leaving it unset. Compose forwards an
+// explicitly empty value for exactly this purpose (`RTDB_STATIC_DIR=` in .env).
+#[tokio::test]
+async fn empty_or_missing_static_dir_is_api_only() -> anyhow::Result<()> {
+    for static_dir in [
+        String::new(),
+        format!("/nonexistent/rtdb-static-{}", uuid::Uuid::now_v7().simple()),
+    ] {
+        let mut cfg = crate::common::test_config();
+        cfg.static_dir = Some(static_dir.clone());
+        let pool = crate::common::test_pool(&cfg.database_url).await?;
+        rtdb_server::db::bootstrap(&pool).await?;
+        let state = rtdb_server::AppState::new(pool, cfg, crate::common::test_hot());
+        let addr = crate::common::spawn_app(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/")).await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "RTDB_STATIC_DIR={static_dir:?} must not serve the SPA"
+        );
+        let resp = crate::common::admin_get(addr, "/admin/dbs").await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+    Ok(())
+}
+
 // ENH-011: db_stats exposes the per-db resource caps (tables/storage/subs)
 // alongside live usage so the dashboard can render a usage bar. The caps come
 // from the runtime HotConfig; the storage-used value comes from the existing

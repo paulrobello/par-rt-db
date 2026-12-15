@@ -87,3 +87,16 @@ if [ -n "$missing_from_code" ]; then
 fi
 
 echo "env-drift-check: all $(echo "$read_in_code" | wc -l | tr -d ' ') server-read RTDB_* keys are forwarded or explicitly exempt"
+
+# RT-037: RTDB_STATIC_DIR is the one knob whose EMPTY value is meaningful —
+# API-only, no console (deploy/README.md) — so Compose must pass an explicitly
+# empty value through. `${VAR:-default}` substitutes on empty as well as unset
+# and turned every `RTDB_STATIC_DIR=` in .env (the .env.example spelling) back
+# into the bundled console; the `-` form substitutes only when unset.
+if ! grep -qE '^ *RTDB_STATIC_DIR: \$\{RTDB_STATIC_DIR-/app/dashboard-dist\}' docker-compose.yml; then
+  echo "env drift: docker-compose.yml must forward RTDB_STATIC_DIR as \${RTDB_STATIC_DIR-/app/dashboard-dist}:" >&2
+  echo "  the '-' form (not ':-') keeps an explicitly empty value, which selects API-only." >&2
+  exit 1
+fi
+
+echo "env-drift-check: RTDB_STATIC_DIR keeps an explicitly empty value (API-only)"

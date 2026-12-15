@@ -141,6 +141,20 @@ alter observable behavior on upgrade.
   `RTDB_MAX_FILE_SIZE` at 0 or above the 2 GiB hard ceiling (previously
   clamped silently), or a malformed `RTDB_ALLOWED_ORIGINS` entry. The error
   names the variable and the remedy.
+- **`RTDB_STATIC_DIR=` (empty) now selects API-only in the shipped Compose
+  file (adversarial round 1 RT-037).** The line read
+  `${RTDB_STATIC_DIR:-/app/dashboard-dist}`, and `:-` substitutes on an empty
+  value as well as an unset one — so the documented "override to `""` for an
+  API-only deploy" was unreachable, and `.env.example`'s own blank
+  `RTDB_STATIC_DIR=` served the console anyway. It is now
+  `${RTDB_STATIC_DIR-/app/dashboard-dist}`: an empty value reaches the server
+  and yields API-only, an absent line still yields the bundled console, and
+  `env-drift-check` fails if the `:-` form comes back. The boot log also
+  states which mode the server came up in, including a WARN when a configured
+  directory does not exist (previously a silent 404). **Migration:** a
+  deployment that copied `.env.example` verbatim and relies on the console
+  must delete the blank `RTDB_STATIC_DIR=` line or set it to
+  `/app/dashboard-dist`, or the console disappears on the next upgrade.
 
 ### Added
 

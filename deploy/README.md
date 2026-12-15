@@ -767,6 +767,12 @@ the bun/vite build and copies `dist/` to `/app/dashboard-dist`, and
 - Same-origin serving means the dashboard needs **no `RTDB_ALLOWED_ORIGINS`
   entry** of its own.
 - Unset/empty `RTDB_STATIC_DIR` (or a missing dir) ⇒ API-only, no SPA served.
+  Compose distinguishes the two: a line that is **absent** from `.env` keeps
+  the bundled console (`/app/dashboard-dist` is the Compose default), while an
+  explicitly **empty** `RTDB_STATIC_DIR=` line selects API-only. The boot log
+  states which mode the server came up in — console served, API-only because
+  the knob is unset, or a WARN for API-only because the configured directory
+  does not exist.
 
 ## Admin bootstrap (after first deploy)
 

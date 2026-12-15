@@ -612,6 +612,34 @@ async fn prometheus_metrics_handler(
     (StatusCode::OK, h, body).into_response()
 }
 
+/// The directory the operator console SPA is served from, or `None` for
+/// API-only: `RTDB_STATIC_DIR` has to be set AND name an existing directory.
+/// One definition for [`build_router`] and [`log_spa_mode`], so the router and
+/// the boot log cannot disagree about which mode the server came up in.
+pub(crate) fn spa_dir(static_dir: Option<&str>) -> Option<&str> {
+    static_dir.filter(|dir| Path::new(dir).is_dir())
+}
+
+/// States at boot which static mode the server came up in (RT-037): the
+/// console served from `RTDB_STATIC_DIR`, or API-only — either because the
+/// knob is unset/empty or because the configured directory is missing. The
+/// last case used to be silent, leaving an operator who asked for the console
+/// to find a 404 with nothing in the log to explain it.
+pub fn log_spa_mode(static_dir: Option<&str>) {
+    match (static_dir, spa_dir(static_dir)) {
+        (_, Some(dir)) => {
+            tracing::info!(dir, "serving the operator console SPA from RTDB_STATIC_DIR")
+        }
+        (Some(dir), None) => tracing::warn!(
+            dir,
+            "RTDB_STATIC_DIR is not a directory; serving API-only without the operator console"
+        ),
+        (None, None) => {
+            tracing::info!("RTDB_STATIC_DIR is unset; API-only, no operator console served")
+        }
+    }
+}
+
 /// Assembles the complete axum [`Router`] — health/ops, client HTTP+WS, admin,
 /// storage, and the SPA static fallback — onto `state`.
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -642,14 +670,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(http_api::storage_serve_routes(state.clone()));
 
     // Static SPA hosting, mounted LAST as the fallback so it can never shadow a
-    // real route. Only when RTDB_STATIC_DIR is set and the directory exists;
+    // real route. Only when RTDB_STATIC_DIR names an existing directory;
     // otherwise the server is API-only (today's behavior). `static_dir` is
     // cloned out so `state` can still move into `with_state` below.
-    if let Some(dir) = state.config.static_dir.clone()
-        && Path::new(&dir).is_dir()
-    {
-        let serve_dir =
-            ServeDir::new(dir.clone()).fallback(ServeFile::new(format!("{dir}/index.html")));
+    if let Some(dir) = spa_dir(state.config.static_dir.as_deref()) {
+        let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(format!("{dir}/index.html")));
         router = router.fallback_service(
             ServiceBuilder::new()
                 .layer(from_fn(set_static_cache_headers))
@@ -752,5 +777,19 @@ mod lib_tests {
         // A sensitive path with no query still records just the path.
         let uri: Uri = "/auth/callback".parse().unwrap();
         assert_eq!(redacted_request_uri(&uri), "/auth/callback");
+    }
+
+    /// RT-037: only a set knob naming an existing directory mounts the SPA.
+    /// Unset, empty, and a missing path are all API-only.
+    #[test]
+    fn spa_dir_requires_an_existing_directory() {
+        let dir = std::env::temp_dir().join(format!("rtdb-spa-dir-{}", std::process::id()));
+        let dir = dir.to_str().unwrap().to_string();
+        assert_eq!(spa_dir(Some(&dir)), None, "a missing dir is API-only");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(spa_dir(Some(&dir)), Some(dir.as_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(spa_dir(Some("")), None, "an empty knob is API-only");
+        assert_eq!(spa_dir(None), None);
     }
 }
