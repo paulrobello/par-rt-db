@@ -7,10 +7,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use crate::http_api::{AdmissionEpoch, authed, client_ip_key};
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Extension, Path, Query as AxumQuery, Request, State};
+use axum::extract::{ConnectInfo, Extension, Request, State};
+
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 
@@ -36,7 +39,7 @@ pub(crate) async fn upload_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     request: Request,
 ) -> Result<Json<UploadResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
@@ -184,8 +187,8 @@ pub(crate) struct SignedUrlResponse {
 pub(crate) async fn signed_url_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
-    AxumQuery(q): AxumQuery<HashMap<String, String>>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
+    ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Json<SignedUrlResponse>, RtDbError> {
     // The admin key may mint directly — the `RtDbAdminClient.getSignedUrl`
     // contract promises it (card 01a18ac4904): the key is instance-wide, and
@@ -259,8 +262,8 @@ pub(crate) async fn serve_public_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    Path(id): Path<String>,
-    AxumQuery(q): AxumQuery<HashMap<String, String>>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Response, RtDbError> {
     check_storage_public_rate_limit(
         &state,
@@ -384,8 +387,8 @@ fn enforce_blob_deletion(
 pub(crate) async fn serve_authed_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
-    AxumQuery(q): AxumQuery<HashMap<String, String>>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
+    ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Response, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     check_http_rate_limits(&state, &principal, &db).await?;
@@ -797,7 +800,7 @@ pub(crate) async fn delete_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     if principal.is_read_only() {
@@ -826,7 +829,7 @@ pub(crate) async fn delete_handler(
 pub(crate) async fn metadata_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<storage::FileMeta>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     check_http_rate_limits(&state, &principal, &db).await?;
@@ -856,8 +859,8 @@ pub(crate) struct StorageListResponse {
 pub(crate) async fn storage_list_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(db): Path<String>,
-    AxumQuery(q): AxumQuery<HashMap<String, String>>,
+    ApiPath(db): ApiPath<String>,
+    ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Json<StorageListResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     check_http_rate_limits(&state, &principal, &db).await?;

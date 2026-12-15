@@ -33,6 +33,9 @@ class ErrorCode(StrEnum):
     #: Server overload: pool-acquire timeouts fast-fail as capacity, not a
     #: bug (HTTP 503); clients retry with backoff.
     OVERLOADED = "OVERLOADED"
+    #: The path matches a route but not with the request's HTTP method
+    #: (HTTP 405). HTTP-only: the WS transport has no methods.
+    METHOD_NOT_ALLOWED = "METHOD_NOT_ALLOWED"
 
 
 _STATUS: dict[ErrorCode, int] = {
@@ -50,6 +53,7 @@ _STATUS: dict[ErrorCode, int] = {
     ErrorCode.CURSOR_EXPIRED: 410,
     ErrorCode.READ_ONLY: 409,
     ErrorCode.OVERLOADED: 503,
+    ErrorCode.METHOD_NOT_ALLOWED: 405,
 }
 
 

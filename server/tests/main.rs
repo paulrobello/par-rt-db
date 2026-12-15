@@ -31,6 +31,7 @@ mod dashboard_test;
 mod db_cleanup_test;
 mod deadline_test;
 mod defaults_test;
+mod error_envelope_test;
 mod expect_no_match_test;
 mod field_constraints_test;
 mod field_guard_test;

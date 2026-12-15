@@ -35,6 +35,9 @@ public enum ErrorCode: String, Codable, Sendable, CaseIterable {
     /// Server overload: pool-acquire timeouts surface as capacity, not a
     /// bug (HTTP 503); clients retry with backoff.
     case overloaded = "OVERLOADED"
+    /// The path matches a route but not with the request's HTTP method
+    /// (HTTP 405). HTTP-only: the WS transport has no methods.
+    case methodNotAllowed = "METHOD_NOT_ALLOWED"
 }
 
 /// Every failure is this envelope: `{code, message, retryAfter?}` on the wire

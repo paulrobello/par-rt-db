@@ -10,8 +10,11 @@
 use std::sync::Arc;
 
 use axum::RequestExt;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{
+    DefaultBodyLimit, Form, FromRequest, FromRequestParts, Path, Query, Request, State,
+};
 use axum::http::HeaderMap;
+use axum::http::request::Parts;
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -300,6 +303,67 @@ mod nul_site_tests {
     }
 }
 
+/// Like `axum::extract::Query`, but a query string that does not deserialize
+/// answers the `RtDbError` envelope with `BadRequest` (400) instead of axum's
+/// plain-text rejection. Every `/api`, `/admin` and `/auth` route that reads
+/// query parameters uses it.
+pub(crate) struct ApiQuery<T>(pub(crate) T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = RtDbError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(RtDbError::bad_request(rejection.to_string())),
+        }
+    }
+}
+
+/// Like `axum::extract::Path`, but a segment that does not deserialize — a
+/// non-numeric `{version}`, or bytes that are not valid UTF-8 — answers the
+/// `BadRequest` envelope instead of axum's plain-text "Invalid URL" rejection.
+pub(crate) struct ApiPath<T>(pub(crate) T);
+
+impl<T, S> FromRequestParts<S> for ApiPath<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = RtDbError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) => Err(RtDbError::bad_request(rejection.body_text())),
+        }
+    }
+}
+
+/// Like `axum::extract::Form`, for the provider callback that posts a
+/// URL-encoded body: a missing form content type or a failed parse is the
+/// same `BadRequest` envelope rather than axum's plain-text 415/400.
+pub(crate) struct ApiForm<T>(pub(crate) T);
+
+impl<T, S> FromRequest<S> for ApiForm<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = RtDbError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Form::<T>::from_request(req, state).await {
+            Ok(Form(value)) => Ok(Self(value)),
+            Err(rejection) => Err(RtDbError::bad_request(rejection.to_string())),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AdmissionEpoch(pub(crate) i64);
 
@@ -524,7 +588,7 @@ async fn host_surface_guard(
 async fn db_schema_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<crate::schema::SchemaDef>, RtDbError> {
     authed(&state, &headers, &db).await?;
     let schema = state.schemas.get(&state.pool, &db).await?;

@@ -764,6 +764,9 @@ dashboard SPA still owns every other unmatched path, but nothing under `/api`, `
 `/auth`, `/share` or `/storage/` falls through to it — a typo'd or trailing-slashed route
 is a JSON `NOT_FOUND`, never a 200 HTML shell (`/storage` alone is a dashboard page).
 
+Every rejection uses the envelope — a wrong method (`405 METHOD_NOT_ALLOWED`), a missing or malformed query
+parameter, JSON body, form body or path segment, and a plain `GET /sync` without WebSocket upgrade headers.
+
 | `code`                | HTTP status | Notes |
 | --------------------- | ----------- | --- |
 | `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`); also a string containing NUL (`\u0000`), which Postgres cannot store — a JSON body is rejected naming the field (`"txn.steps[0].doc.title": string contains a NUL character…`). |
@@ -771,6 +774,7 @@ is a JSON `NOT_FOUND`, never a 200 HTML shell (`/storage` alone is a dashboard p
 | `UNAUTHORIZED`        | 401         | Missing/invalid/expired token or session. |
 | `FORBIDDEN`           | 403         | Per-row `ownerField`/`authorize` denial; anonymous auth disabled; signed-URL verification failure. |
 | `NOT_FOUND`           | 404         | Unknown document/file/route; cross-db storage mismatch is reported as 404 (no existence disclosure). |
+| `METHOD_NOT_ALLOWED`  | 405         | The path matches a route but not with the request's HTTP method (e.g. `PUT /api/query`). HTTP-only. |
 | `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write. |
 | `PRECONDITION_FAILED` | 409         | `expectVersion` / `expectFields` / `expectAbsent` / `expectNoMatch` / `expectBefore` guard failed. |
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |

@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{ConnectInfo, Query as QueryParams, State};
+use axum::extract::{ConnectInfo, State};
+
 use axum::http::{HeaderMap, header::SET_COOKIE};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -79,7 +81,7 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    QueryParams(params): QueryParams<BeginParams>,
+    ApiQuery(params): ApiQuery<BeginParams>,
 ) -> Response {
     let Some(provider) = P::from_config(&state.config) else {
         return unconfigured_response(P::name());
@@ -279,7 +281,7 @@ pub(super) struct LoginBootstrapParams {
 pub(super) async fn login_bootstrap(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    QueryParams(params): QueryParams<LoginBootstrapParams>,
+    ApiQuery(params): ApiQuery<LoginBootstrapParams>,
 ) -> Response {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT provider FROM rtdb_auth.oauth_states \

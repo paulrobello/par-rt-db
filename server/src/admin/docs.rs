@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +37,7 @@ pub(super) struct AdminQueryResponse {
 pub(super) async fn admin_query(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<AdminQueryRequest>,
 ) -> Result<Json<AdminQueryResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -83,7 +84,7 @@ pub(super) async fn admin_mutate(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<AdminMutateRequest>,
 ) -> Result<Json<AdminMutateResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {

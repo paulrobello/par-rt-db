@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{DefaultBodyLimit, RawPathParams, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
@@ -238,10 +239,16 @@ pub(super) async fn require_admin_mw(
 /// non-admin behavior is unchanged.
 pub(super) async fn require_schema_read_mw(
     State(state): State<Arc<AppState>>,
-    path_params: RawPathParams,
+    path_params: Result<RawPathParams, RawPathParamsRejection>,
     req: Request,
     next: Next,
 ) -> Response {
+    // A path segment that is not valid UTF-8 is the envelope like every other
+    // rejection, not axum's plain-text 400.
+    let path_params = match path_params {
+        Ok(path_params) => path_params,
+        Err(rejection) => return RtDbError::bad_request(rejection.body_text()).into_response(),
+    };
     if let Err(e) = crate::http_api::check_protocol_version(req.headers()) {
         return e.into_response();
     }

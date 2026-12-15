@@ -71,6 +71,12 @@ pub enum ErrorCode {
     /// no `retryAfter` hint: unlike a rate-limit denial there is no per-client
     /// budget to compute one from. Wire code `OVERLOADED`.
     Overloaded,
+    /// The path matches a route, but not with the request's HTTP method.
+    /// Raised by the router's method-not-allowed fallback so a wrong-method
+    /// request gets the same envelope as every other rejection instead of
+    /// axum's empty-bodied 405 (HTTP 405). HTTP-only: the WebSocket transport
+    /// has no methods. Wire code `METHOD_NOT_ALLOWED`.
+    MethodNotAllowed,
 }
 
 /// Optional `Retry-After` hint, in seconds, attached to a `RateLimited` error.
@@ -227,6 +233,11 @@ impl RtDbError {
         )
     }
 
+    /// The path matches a route but not with the request's method (HTTP 405).
+    pub fn method_not_allowed() -> Self {
+        Self::new(ErrorCode::MethodNotAllowed, "method not allowed")
+    }
+
     /// The HTTP status for this error's code.
     pub fn status(&self) -> StatusCode {
         match self.code {
@@ -244,6 +255,7 @@ impl RtDbError {
             ErrorCode::CursorExpired => StatusCode::GONE,
             ErrorCode::ReadOnly => StatusCode::CONFLICT,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
     }
 }
@@ -433,6 +445,20 @@ mod tests {
         assert_eq!(v, json!({"code": "BAD_REQUEST", "message": "x"}));
     }
 
+    // RT-035: a wrong-method request used to get axum's empty-bodied 405, the
+    // one rejection that never carried the envelope.
+    #[test]
+    fn method_not_allowed_maps_to_http_405() {
+        let err = RtDbError::method_not_allowed();
+        assert_eq!(err.code, ErrorCode::MethodNotAllowed);
+        assert_eq!(err.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(err.retry_after_secs, None);
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "METHOD_NOT_ALLOWED", "message": "method not allowed"})
+        );
+    }
+
     #[test]
     fn conflict_error_maps_to_http_409() {
         assert_eq!(RtDbError::conflict("dup").status(), StatusCode::CONFLICT);
@@ -606,7 +632,7 @@ mod tests {
     /// variant present in the enum but missing from `ALL` or from
     /// `wire-corpus/error-codes.json`.
     fn generate_error_code_table() -> Vec<(&'static str, u16)> {
-        const ALL: [ErrorCode; 14] = [
+        const ALL: [ErrorCode; 15] = [
             ErrorCode::Unauthorized,
             ErrorCode::Forbidden,
             ErrorCode::NotFound,
@@ -621,6 +647,7 @@ mod tests {
             ErrorCode::CursorExpired,
             ErrorCode::ReadOnly,
             ErrorCode::Overloaded,
+            ErrorCode::MethodNotAllowed,
         ];
         fn wire_str(code: ErrorCode) -> &'static str {
             match code {
@@ -638,6 +665,7 @@ mod tests {
                 ErrorCode::CursorExpired => "CURSOR_EXPIRED",
                 ErrorCode::ReadOnly => "READ_ONLY",
                 ErrorCode::Overloaded => "OVERLOADED",
+                ErrorCode::MethodNotAllowed => "METHOD_NOT_ALLOWED",
             }
         }
         ALL.iter()

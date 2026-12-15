@@ -6,8 +6,10 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{ConnectInfo, Query as QueryParams, Request, State};
+use axum::extract::{ConnectInfo, Request, State};
+
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -85,7 +87,7 @@ enum StateResponse {
 pub(super) async fn auth_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    QueryParams(params): QueryParams<StateQuery>,
+    ApiQuery(params): ApiQuery<StateQuery>,
 ) -> Response {
     let cookie_ok = crate::auth::cookie::oauth_state_cookie(&headers)
         .is_some_and(|c| bool::from(c.as_bytes().ct_eq(params.state.as_bytes())));

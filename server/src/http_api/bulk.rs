@@ -8,8 +8,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{Extension, Path, Query as AxumQuery, State};
+use axum::extract::{Extension, State};
+
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -146,8 +149,8 @@ fn phase_str(phase: BulkPhase) -> &'static str {
 pub(crate) async fn bulk_status_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(op_id): Path<String>,
-    AxumQuery(query): AxumQuery<HashMap<String, String>>,
+    ApiPath(op_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<HashMap<String, String>>,
 ) -> Result<Json<BulkStatusResponse>, RtDbError> {
     let Some(db) = query.get("db") else {
         return Err(RtDbError::bad_request("`db` query parameter is required"));

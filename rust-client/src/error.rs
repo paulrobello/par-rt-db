@@ -48,6 +48,10 @@ pub enum ErrorCode {
     /// `"OVERLOADED"` (HTTP 503): a pool-acquire timeout is server capacity
     /// saturation, not a bug — clients retry with backoff.
     Overloaded,
+    /// The path matches a route but not with the request's HTTP method
+    /// (HTTP 405). HTTP-only: the WS transport has no methods. Mirrors server
+    /// `error::ErrorCode::MethodNotAllowed`. Serialized `"METHOD_NOT_ALLOWED"`.
+    MethodNotAllowed,
 }
 
 #[path = "error_codes_gen.rs"]
@@ -60,7 +64,7 @@ impl ErrorCode {
     /// `error_codes_corpus_matches_enum` below, and the exhaustive match in
     /// that test's `corpus_status` makes a variant added without a corpus row
     /// a compile error rather than a silent omission.
-    pub const ALL: [ErrorCode; 14] = [
+    pub const ALL: [ErrorCode; 15] = [
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
         ErrorCode::NotFound,
@@ -75,6 +79,7 @@ impl ErrorCode {
         ErrorCode::CursorExpired,
         ErrorCode::ReadOnly,
         ErrorCode::Overloaded,
+        ErrorCode::MethodNotAllowed,
     ];
 }
 
@@ -215,6 +220,7 @@ mod tests {
                 ErrorCode::CursorExpired => 410,
                 ErrorCode::ReadOnly => 409,
                 ErrorCode::Overloaded => 503,
+                ErrorCode::MethodNotAllowed => 405,
             }
         }
         let mut from_enum: Vec<(String, u16)> = ErrorCode::ALL

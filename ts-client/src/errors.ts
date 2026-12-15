@@ -33,6 +33,8 @@
  *   it is unfrozen.
  * - `OVERLOADED` (503) — server capacity: pool-acquire timeouts fast-fail
  *   as OVERLOADED instead of generic Internal; retry with backoff.
+ * - `METHOD_NOT_ALLOWED` (405) — the path matches a route but not with the
+ *   request's HTTP method. HTTP-only: the WS transport has no methods.
  */
 
 import { ALL_ERROR_CODES } from "./errors_gen.js";

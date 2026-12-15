@@ -50,8 +50,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{ConnectInfo, Path, Query as AxumQuery, State};
+use axum::extract::{ConnectInfo, State};
+
 use axum::http::HeaderMap;
 
 use crate::AppState;
@@ -229,7 +232,7 @@ pub(crate) struct ShareGrantResponse {
 pub(crate) async fn mint_share_grant_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<ShareGrantRequest>,
 ) -> Result<Json<ShareGrantResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
@@ -311,7 +314,7 @@ pub(crate) async fn mint_share_grant_handler(
 pub(crate) async fn revoke_share_grant_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path((db, token)): Path<(String, String)>,
+    ApiPath((db, token)): ApiPath<(String, String)>,
 ) -> Result<Json<crate::http_api::storage::OkResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     check_http_rate_limits(&state, &principal, &db).await?;
@@ -345,7 +348,7 @@ pub(crate) async fn share_read_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    Path(token): Path<String>,
+    ApiPath(token): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, RtDbError> {
     check_storage_public_rate_limit(
         &state,
@@ -384,8 +387,8 @@ pub(crate) async fn share_signed_url_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    Path(token): Path<String>,
-    AxumQuery(q): AxumQuery<HashMap<String, String>>,
+    ApiPath(token): ApiPath<String>,
+    ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Json<SignedUrlResponse>, RtDbError> {
     check_storage_public_rate_limit(
         &state,

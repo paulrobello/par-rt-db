@@ -14,6 +14,7 @@
     { "code": "UNSUPPORTED_PROTOCOL", "httpStatus": 400 },
     { "code": "CURSOR_EXPIRED", "httpStatus": 410 },
     { "code": "READ_ONLY", "httpStatus": 409 },
-    { "code": "OVERLOADED", "httpStatus": 503 }
+    { "code": "OVERLOADED", "httpStatus": 503 },
+    { "code": "METHOD_NOT_ALLOWED", "httpStatus": 405 }
   ]
 }

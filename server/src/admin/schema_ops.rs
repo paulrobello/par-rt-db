@@ -3,8 +3,11 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{Extension, Path, Query as QueryParams, State};
+use axum::extract::{Extension, State};
+
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +21,7 @@ use super::AdminPrincipal;
 pub(super) async fn get_schema(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<crate::schema::SchemaDef>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -32,7 +35,7 @@ pub(super) async fn get_schema(
 pub(super) async fn get_json_schema(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -56,8 +59,8 @@ pub(super) struct HistoryParams {
 pub(super) async fn schema_history_list(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
-    QueryParams(params): QueryParams<HistoryParams>,
+    ApiPath(db): ApiPath<String>,
+    ApiQuery(params): ApiQuery<HistoryParams>,
 ) -> Result<Json<serde_json::Value>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -73,7 +76,7 @@ pub(super) async fn schema_history_list(
 pub(super) async fn schema_history_get(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, version)): Path<(String, i64)>,
+    ApiPath((db, version)): ApiPath<(String, i64)>,
 ) -> Result<Json<schema_history::HistoryEntry>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -98,7 +101,7 @@ pub(super) struct PreviewSchemaRequest {
 pub(super) async fn preview_schema(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<PreviewSchemaRequest>,
 ) -> Result<Json<crate::schema_diff::SchemaDiff>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -118,7 +121,7 @@ pub(super) async fn preview_schema(
 pub(super) async fn admin_migrate(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<AdminPrincipal>,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<crate::migrate::MigrateRequest>,
 ) -> Result<Json<crate::migrate::MigrateResult>, RtDbError> {
     // SEC-108: `principal` is stashed by `require_admin_mw`.
@@ -190,7 +193,7 @@ pub(super) struct RestoreSchemaResponse {
 pub(super) async fn restore_schema(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<RestoreSchemaRequest>,
 ) -> Result<Json<RestoreSchemaResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {

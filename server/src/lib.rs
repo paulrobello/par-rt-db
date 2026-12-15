@@ -635,6 +635,13 @@ async fn route_not_found() -> RtDbError {
     RtDbError::not_found("route not found")
 }
 
+/// The router's answer when a path matches a route but not with the request's
+/// method. axum's default is an empty-bodied 405 — the one rejection that
+/// never carried the envelope.
+async fn method_not_allowed() -> RtDbError {
+    RtDbError::method_not_allowed()
+}
+
 /// Outermost layer of the SPA fallback: an API namespace path that reached the
 /// fallback is an unknown route and gets the envelope, never the HTML shell.
 /// Outermost on purpose — the static cache-header layer below would otherwise
@@ -696,6 +703,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     }
 
     router
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(from_fn_with_state(state.clone(), security_headers))
         .layer(
             // SEC-121: the default `TraceLayer::new_for_http()` records the full

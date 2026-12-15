@@ -929,6 +929,33 @@ alter observable behavior on upgrade.
   still deep-link to the SPA (`/storage` alone is a dashboard page). In
   API-only mode every unknown path gets the same envelope instead of
   axum's empty-bodied 404.
+- **Every HTTP rejection is the `{code, message}` envelope; new
+  `METHOD_NOT_ALLOWED` (405) wire code (adversarial round 1 RT-035).**
+  axum's own rejections bypass the envelope: a missing query parameter on
+  `/auth/*/begin`, `/auth/*/callback`, `/auth/state` and `/auth/login` was
+  a plain-text 400, a wrong content type on `/auth/apple/callback` a
+  plain-text 415, `{}` to `/admin/db/{db}/explain` a plain-text 422 while
+  its sibling admin routes answered a JSON 400, a plain `GET /sync` a
+  plain-text 400, and a wrong method an empty-bodied 405. Every raw
+  `Query`, `Form`, `Json` and `Path` extractor is replaced by envelope
+  wrappers (`ApiQuery`, `ApiForm`, `ApiPath` beside the existing
+  `ApiJson`), the `/sync` handshake rejection and the admin schema-read
+  middleware's path rejection answer the envelope, and a router-wide
+  method-not-allowed fallback returns `405 METHOD_NOT_ALLOWED`.
+
+  **New wire code:** `METHOD_NOT_ALLOWED` (HTTP 405) is added to
+  `wire-corpus/error-codes.json` and mirrored into all six clients'
+  error-code types (TS, Rust and Go tables regenerated from the fixture;
+  the Python, Swift and Kotlin enum cases hand-mirrored). It is
+  HTTP-only; the WS transport has no methods. A client that switches
+  exhaustively on the error-code type needs the new case.
+
+  **Verified by a sweep, not by hand:** `error_envelope_test` scans every
+  registered route and sends five methods with and without credentials,
+  plus a non-UTF-8 path segment on every parameterised route; any 4xx/5xx
+  that is not JSON `{code, message}` fails. That sweep is what found the
+  non-numeric `{version}` path and the middleware's path rejection, which
+  a hand list would have missed.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

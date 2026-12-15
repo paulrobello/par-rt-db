@@ -5,9 +5,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::http_api::ApiPath;
+use crate::http_api::{ApiJson, ApiQuery};
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequest, Path, Query as QueryParams, Request, State};
+use axum::extract::{FromRequest, Request, State};
+
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
@@ -114,7 +117,7 @@ pub(super) struct AuditResponse {
 pub(super) async fn audit_recent(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<AuditParams>,
+    ApiQuery(params): ApiQuery<AuditParams>,
 ) -> Result<Json<AuditResponse>, RtDbError> {
     if !state.config.audit_log_enabled {
         return Ok(Json(AuditResponse {
@@ -172,7 +175,7 @@ pub(super) struct SubscriptionsResponse {
 pub(super) async fn list_subscriptions(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<SubscriptionsParams>,
+    ApiQuery(params): ApiQuery<SubscriptionsParams>,
 ) -> Result<Json<SubscriptionsResponse>, RtDbError> {
     // Reuse the metrics snapshot for the global + per-db counters (the inspector
     // is a low-frequency admin poll, so the extra pool/latency reads are
@@ -211,7 +214,7 @@ pub(super) struct OpsRecentResponse {
 pub(super) async fn ops_recent(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<OpsRecentParams>,
+    ApiQuery(params): ApiQuery<OpsRecentParams>,
 ) -> Result<Json<OpsRecentResponse>, RtDbError> {
     let ops = state
         .realtime
@@ -246,7 +249,7 @@ pub(super) struct StreamParams {
 pub(super) async fn admin_stream(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<StreamParams>,
+    ApiQuery(params): ApiQuery<StreamParams>,
     req: Request,
 ) -> Result<Response, RtDbError> {
     // SEC-105: WS handshakes are CORS-exempt — reject a cookie-authenticated
@@ -430,8 +433,8 @@ pub(super) struct ExplainResponse {
 /// schema-cache invariant says cannot miss).
 pub(super) async fn admin_explain(
     State(state): State<Arc<AppState>>,
-    Path(db): Path<String>,
-    Json(body): Json<ExplainBody>,
+    ApiPath(db): ApiPath<String>,
+    ApiJson(body): ApiJson<ExplainBody>,
 ) -> Result<Json<ExplainResponse>, RtDbError> {
     let schema = state.schemas.get(&state.pool, &db).await?;
     // Admins bypass the per-db allowlist but `compile_query` still runs
@@ -550,7 +553,7 @@ pub(super) struct SlowQueriesResponse {
 pub(super) async fn list_slow_queries(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<SlowQueriesParams>,
+    ApiQuery(params): ApiQuery<SlowQueriesParams>,
 ) -> Result<Json<SlowQueriesResponse>, RtDbError> {
     let threshold_ms = state.config.slow_query_ms;
     let capacity = state.config.slow_query_capacity;

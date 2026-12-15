@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query as QueryParams, State};
+use crate::http_api::ApiQuery;
+use axum::extract::State;
+
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header::SET_COOKIE};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
@@ -36,7 +38,7 @@ pub(super) struct CallbackParams {
 pub(super) async fn provider_callback<P: OAuthProvider>(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    QueryParams(params): QueryParams<CallbackParams>,
+    ApiQuery(params): ApiQuery<CallbackParams>,
 ) -> Response {
     // Login-CSRF gate: the browser that hits the callback must be the one that hit
     // begin (it carries the matching nonce cookie). Checked before the entry is

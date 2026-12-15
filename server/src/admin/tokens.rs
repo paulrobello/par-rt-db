@@ -3,8 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{Query as QueryParams, State};
+use axum::extract::State;
+
 use axum::http::HeaderMap;
 use par_rt_db_core::host_capability::HostCapability;
 use serde::{Deserialize, Serialize};
@@ -176,7 +178,7 @@ pub(super) struct TokensParams {
 pub(super) async fn list_tokens(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<TokensParams>,
+    ApiQuery(params): ApiQuery<TokensParams>,
 ) -> Result<Json<TokensResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &params.db).await? {
         return Err(RtDbError::bad_request("unknown database"));

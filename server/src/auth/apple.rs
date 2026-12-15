@@ -7,8 +7,9 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::http_api::ApiForm;
 use async_trait::async_trait;
-use axum::extract::{Form, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -358,7 +359,7 @@ pub(super) struct AppleCallbackForm {
 pub(super) async fn apple_callback(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Form(form): Form<AppleCallbackForm>,
+    ApiForm(form): ApiForm<AppleCallbackForm>,
 ) -> Response {
     if state.config.oauth_login_csrf {
         let ok = crate::auth::cookie::oauth_csrf_cookie(&headers)
