@@ -138,6 +138,16 @@ The optional `default` chooses the failure policy:
 
 ### `evalExpr` — the scoped raw-SQL boundary
 
+> **Superseded in part (2026-12-15).** The boundary below is the original
+> design. The text-scanning check it describes ("no `FROM` clause / joins, no
+> DDL verbs") was removed as unsound under SEC-107, which instead admits the
+> legacy raw-SQL form only to the root admin key. IMP-001 then added a second
+> control: the server refuses the legacy form with `400 BAD_REQUEST` unless its
+> database role is confined (not a superuser and no server-file/program role),
+> because raw SQL otherwise runs with that role's reach. ENH-020 added the
+> typed `ValueExpr` form for safe backfills. The current contract is in
+> `docs/ARCHITECTURE.md`, "The two `evalExpr` arms and their boundaries".
+
 The C-option power op, scoped so it costs no real power:
 
 ```sql

@@ -699,6 +699,18 @@ async fn apply_eval_expr(
         // Legacy raw-SQL path (SEC-107 boundary, gated to root admin_key by
         // `admin_migrate`). `expr` and `where` run as-is against this db's
         // `doc`. Retained for one deprecation cycle under dual-accept.
+        //
+        // IMP-001: the principal gate is not the whole boundary. The root
+        // admin_key is an application credential; the role executing this
+        // transaction is whatever `RTDB_DATABASE_URL` names, and the shipped
+        // Compose connects as the cluster's bootstrap superuser. `expr` and
+        // `where` are arbitrary expressions, function calls and subqueries
+        // included, so run as that role they reach past the database:
+        // `pg_read_file` puts a server file into a document, and `lo_import`
+        // in one of the two statements with `lo_export` in the other writes
+        // one out. The arm therefore runs only under a role confined to the
+        // database and fails closed otherwise. The typed arm needs no such
+        // check: its grammar has no function-call node.
         (ExprSource::Legacy(raw), where_clause) => {
             let (cond_sql, binds): (String, Vec<MigrateBind>) = match where_clause {
                 Some(CondSource::Legacy(cond)) => (cond.clone(), Vec::new()),
@@ -710,14 +722,26 @@ async fn apply_eval_expr(
                 }
                 None => ("true".to_string(), Vec::new()),
             };
-            let ids = ids_where(tx, schema_name, &t, &cond_sql, &binds).await?;
+            if !raw_sql_role_confined(tx).await? {
+                tracing::warn!(
+                    schema_name,
+                    table,
+                    "legacy raw-SQL evalExpr refused: the database role is a superuser \
+                     or can reach server files or programs"
+                );
+                return Err(RtDbError::bad_request(LEGACY_RAW_SQL_REFUSED));
+            }
+            let ids = ids_where(tx, schema_name, &t, &cond_sql, &binds)
+                .await
+                .map_err(raw_sql_rejected)?;
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE \"{schema_name}\".\"{t}\" \
                  SET doc = jsonb_set(doc, '{{\"{set}\"}}', to_jsonb(({raw})), true) \
                  WHERE {cond_sql}"
             )))
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(raw_sql_rejected)?;
             // The legacy rewrite feeds the same computed re-stamp: whichever
             // path rewrote the doc, computed values derived from pre-rewrite
             // inputs would be stale until each row's next write.
@@ -734,6 +758,64 @@ async fn apply_eval_expr(
             recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
             Ok(report(table, ids, fx))
         }
+    }
+}
+
+/// Client-facing text when the legacy raw-SQL arm is refused because the role
+/// executing it can reach past the database. Names both remedies: the typed
+/// form, which is never refused, and a confined server role.
+const LEGACY_RAW_SQL_REFUSED: &str = "legacy raw-SQL evalExpr is refused while the server's \
+     database role is a superuser or can read server files or run programs; use the typed \
+     ValueExpr form, or run the server under a non-superuser role";
+
+/// True when the role executing `tx` is confined to the database: not a
+/// superuser, and holding none of the predefined roles that read or write
+/// server files or run programs. Holding includes membership, because a
+/// role's privileges are inherited by its members: a plain member of the
+/// superuser role can already read the server's data directory. Read on
+/// `tx`'s own connection, so it is the role the raw SQL would run as.
+async fn raw_sql_role_confined(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<bool, RtDbError> {
+    let (confined,): (bool,) = sqlx::query_as(
+        "SELECT NOT EXISTS ( \
+             SELECT 1 FROM pg_catalog.pg_roles r \
+             WHERE (r.rolsuper OR r.rolname IN ( \
+                        'pg_read_server_files', 'pg_write_server_files', \
+                        'pg_execute_server_program')) \
+               AND pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER'))",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(confined)
+}
+
+/// True for a SQLSTATE class in which Postgres rejected the statement itself:
+/// a data exception, an integrity violation, a syntax or access-rule
+/// violation, an unsupported feature. Lock waits, timeouts, serialization
+/// failures and resource exhaustion are outcomes, not rejections, and keep the
+/// default `From<sqlx::Error>` mapping.
+pub(super) fn is_rejected_sqlstate(code: &str) -> bool {
+    matches!(code.get(..2), Some("22" | "23" | "42" | "0A"))
+}
+
+/// Maps a failure of the legacy raw SQL. A rejection is the caller's own
+/// statement, so it is a 400 naming the SQLSTATE. The driver's text is not
+/// returned: it echoes identifiers and fragments of the statement. Anything
+/// that is not a rejection keeps the default mapping.
+fn raw_sql_rejected(err: sqlx::Error) -> RtDbError {
+    let rejected = err
+        .as_database_error()
+        .and_then(|db| db.code())
+        .filter(|code| is_rejected_sqlstate(code));
+    match rejected {
+        Some(code) => {
+            tracing::warn!(error = %err, "legacy evalExpr raw SQL rejected by Postgres");
+            RtDbError::bad_request(format!(
+                "legacy evalExpr raw SQL was rejected by Postgres (SQLSTATE {code})"
+            ))
+        }
+        None => RtDbError::from(err),
     }
 }
 

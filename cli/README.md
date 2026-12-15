@@ -619,7 +619,10 @@ Example directives file:
 The closed `cast` set is `toString`/`toNumber`/`toInt64`/`toBoolean`; the optional
 `default` substitutes for un-coercible rows (without it a single bad value rolls
 the whole migrate back atomically). `evalExpr` is the scoped raw-SQL escape hatch
-(one table's `doc` jsonb, no joins/DDL verbs). See the design spec at
+(one table's `doc` jsonb, no joins/DDL verbs). The server refuses it with
+`400 BAD_REQUEST` unless its database role is confined — the shipped Compose
+connects as the superuser — so a directives file that uses it must move to the
+typed `ValueExpr` form. See the design spec at
 [`../docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md`](../docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md).
 
 ## JSONL import (`rtdb import`)

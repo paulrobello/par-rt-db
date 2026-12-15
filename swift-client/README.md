@@ -499,7 +499,10 @@ The `Migration` builder queues every directive kind — `renameField`,
 `dropField`, `dropTable`, `dropIndex`, `setDefault`, and `evalExpr` in both
 the legacy raw-SQL form and the typed `ValueExpr` grammar (ENH-020 — field
 reads, literals, concat/arithmetic, `coalesce`, text ops, closed casts,
-`now`, and `case`/`when` branches; no raw-SQL escape). `build()` yields the
+`now`, and `case`/`when` branches; no raw-SQL escape). The legacy form is
+root-admin-key only, and the server refuses it with `400 BAD_REQUEST` unless
+its database role is confined — the shipped Compose connects as the
+superuser. `build()` yields the
 directives for `migrateSchema`; `buildRequest()` wraps them with the dry-run
 flag.
 

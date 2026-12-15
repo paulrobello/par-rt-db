@@ -19,6 +19,7 @@ VPS and no reverse proxy is needed — TLS is terminated at Cloudflare's edge.
 - [Host machine authorization rollout](#host-machine-authorization-rollout)
 - [Postgres image](#postgres-image)
 - [Postgres memory under database churn](#postgres-memory-under-database-churn)
+- [Database role privilege](#database-role-privilege)
 - [Collation](#collation)
 - [Subscription-invalidation observability](#subscription-invalidation-observability)
 - [Monitoring](#monitoring)
@@ -476,6 +477,45 @@ restarting: `docker stats`, the backend count
 `memory.stat` (`anon`, `file`, `file_dirty`, `shmem`, `slab`). Those separate
 "backends" (`anon`) from "write-back" (`file_dirty`) from "cache" (`file`,
 reclaimable).
+
+## Database role privilege
+
+The server connects as whatever role `RTDB_DATABASE_URL` names, and every
+statement it issues runs as that role — including the legacy raw-SQL
+`evalExpr` that a root `admin_key` holder may send to
+`POST /admin/db/{db}/migrate`. In the shipped Compose file that role is `rtdb`
+(`POSTGRES_USER`), which the Postgres image creates as the cluster's
+**bootstrap superuser**.
+
+- **What the server does about it (IMP-001).** The legacy raw-SQL `evalExpr` is
+  refused with `400 BAD_REQUEST` unless the server's role is *confined*: not a
+  superuser, and holding neither `pg_read_server_files`,
+  `pg_write_server_files` nor `pg_execute_server_program`. Membership counts,
+  because a role's privileges are inherited by its members. The check runs on
+  the migration's own connection before any of the caller's SQL, so under the
+  Compose default the legacy form never executes; a dry run is refused the same
+  way. The typed `ValueExpr` form needs no raw SQL and is unaffected. A
+  raw-SQL statement Postgres rejects now returns `400` naming the SQLSTATE
+  instead of a `500`.
+- **Why the admin key is not the boundary.** The root `admin_key` is an
+  application credential. `expr` is an arbitrary expression, so raw SQL run as
+  a superuser reaches past the application: `pg_read_file` reads the Postgres
+  container's filesystem into a document, and `lo_export` writes a file out.
+  That is why the control is the role, not the SQL text.
+- **Moving to a non-superuser role is a migration, not a setting.** The
+  Compose default is deliberately unchanged. On an existing volume
+  `POSTGRES_USER` is read only when the data directory is first initialized, so
+  editing it in `docker-compose.yml` does not change the server's role. And
+  pointing `RTDB_DATABASE_URL` at a lesser role breaks the server until that
+  role owns what the superuser created (every tenant schema and table) and
+  holds what the server needs beyond ownership: `CREATEDB` for
+  `POST /admin/restore` (see Restore), `CREATE` on the database for new
+  schemas, and the ability to install the `vector` and `pg_trgm` extensions —
+  a non-superuser can install an extension only if its control file marks it
+  `trusted`, otherwise a superuser must install it in the database first (the
+  server's `CREATE EXTENSION IF NOT EXISTS` is then a no-op). Rehearse that
+  migration against a restore before doing it on the live volume. Until then
+  the role check above is the control that closes the raw-SQL path.
 
 ## Collation
 

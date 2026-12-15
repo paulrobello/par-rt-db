@@ -21,9 +21,10 @@ use super::{CondSource, Directive, ExprSource};
 /// invalid for the old→new type pair; an `evalExpr` whose `set` field is not a
 /// valid identifier, or that targets a missing table. `evalExpr`'s `expr`/`where`
 /// SQL text is intentionally NOT parsed here — a denylist over SQL text cannot
-/// be made sound, so containment is enforced structurally at the admin gate
-/// (`admin_migrate` admits `evalExpr` only to the root admin_key holder, not to
-/// delegated/OAuth-allowlist admins).
+/// be made sound, so containment is enforced structurally elsewhere: at the
+/// admin gate (`admin_migrate` admits a legacy `evalExpr` only to the root
+/// admin_key holder, not to delegated/OAuth-allowlist admins) and, at apply
+/// time, by the database-role check in `apply_eval_expr` (IMP-001).
 pub fn plan_migration(old: &SchemaDef, directives: &[Directive]) -> Result<SchemaDef, RtDbError> {
     let mut schema = old.clone();
     for d in directives {
@@ -349,11 +350,13 @@ fn plan_eval_expr(
     // `expr` cannot carry an injection by construction. The typed `where` (a
     // `FilterExpr`) is likewise field-validated here via the same
     // `validate_filter_expr_fields` chokepoint the read path uses. The legacy
-    // string `expr`/`where` forms remain raw SQL interpolated unbound — their
-    // containment boundary is the admin gate (`admin_migrate` admits a legacy
-    // `evalExpr` only to the root admin_key holder, whose reach it does not
-    // expand), retained for one deprecation cycle under the dual-accept
-    // rollout.
+    // string `expr`/`where` forms remain raw SQL interpolated unbound, and the
+    // planner does not inspect them. Their boundary is the admin gate
+    // (`admin_migrate` admits a legacy `evalExpr` only to the root admin_key
+    // holder) plus the apply-time database-role check, which refuses them
+    // unless the role executing them is confined to the database (IMP-001: the
+    // root key does not imply that). Retained for one deprecation cycle under
+    // the dual-accept rollout.
     match expr {
         ExprSource::Typed(ve) => validate_value_expr_fields(ve, t)?,
         ExprSource::Legacy(_) => {}
