@@ -159,8 +159,9 @@ once you've reviewed them.
 The flow lives beside the schema viewer on a database. Directives cover
 `renameField`/`renameTable` (no data loss), `changeType` (closed cast matrix +
 optional `default` for atomic-fail-vs-substitute), `dropField`/`dropTable`/
-`dropIndex`, `setDefault` (one-time backfill), and `evalExpr` (a scoped raw-SQL
-doc-rewrite escape — one table's `doc` jsonb, no joins/DDL verbs). Because the
+`dropIndex`, `setDefault` (one-time backfill), and `evalExpr` (typed `ValueExpr`
+form — a scoped doc rewrite of one table's `doc` jsonb; the legacy raw-SQL
+form is root-admin-key only and is refused for a dashboard session). Because the
 server runs the migrate inside the committer's serialized turn, live queries
 re-run and push, and the op feed / audit log / webhook outbox all fire on the
 rewrite — the same guarantees as a regular mutation. A snapshot of the reviewed

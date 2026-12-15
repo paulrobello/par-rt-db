@@ -389,6 +389,19 @@ substitutes for un-coercible rows (without it one bad value rolls the whole
 migrate back atomically). Spec:
 [`docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md`](docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md).
 
+`evalExpr` takes one of two forms. The typed form carries a `ValueExpr` for
+`expr` and a `FilterExpr` for `where`: every literal is bound and every field is
+checked against the table, so it has no SQL-injection surface and is available
+to delegated dashboard admins. The legacy form carries raw-SQL strings. It is
+root-admin-key only, and the server refuses it with `400 BAD_REQUEST` unless
+its own database role is confined — not a superuser, and holding no
+server-file or program-execution role — because the caller's SQL otherwise runs
+with that role's reach (`pg_read_file` reads a server file into a document,
+`lo_export` writes one out). The shipped
+Compose connects as the superuser, so there the legacy form is always refused;
+see [Database role privilege](deploy/README.md#database-role-privilege). A
+legacy statement Postgres rejects also returns `400`, naming the SQLSTATE.
+
 #### JSON Schema export
 
 `GET /admin/db/{db}/schema/json-schema` returns `{ "$schema": "https://json-schema.org/draft/2020-12/schema", "$defs": { "<table>": {...} } }`

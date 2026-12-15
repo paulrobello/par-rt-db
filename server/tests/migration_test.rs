@@ -626,9 +626,127 @@ async fn change_type_indexed_default_bool_recasts_cleanly_to_number() {
     drop_db(&db).await;
 }
 
+// ---- IMP-001: the legacy raw-SQL arm under a throwaway database role --------
+//
+// The legacy string form of `evalExpr` runs only when the transaction's role is
+// confined to the database (IMP-001). The test pool connects as the superuser —
+// the shipped Compose's shape — so the legacy arm's success path needs a role
+// that passes that check, and its refusal tests need roles that do not.
+
+/// What a throwaway role is beyond its grants on the test database's schema.
+#[derive(Clone, Copy)]
+enum RoleMembership {
+    /// Nothing more: confined to the database.
+    Confined,
+    /// A member of the pool's own role, which is the superuser here.
+    Superuser,
+    /// A member of a predefined role, which reaches the server's files or
+    /// programs without `rolsuper`.
+    Predefined(&'static str),
+}
+
+/// Applies `request_json` as a throwaway NOLOGIN role: create the role, grant
+/// it `db`'s schema, make it a member per `membership`, switch with
+/// `SET LOCAL ROLE`, and call `apply_migration`. On success the transaction
+/// commits with the migration's writes (the grants and the role are dropped
+/// first); on failure it rolls back. Roles and grants are transactional, so
+/// neither path leaves a role behind in the shared test Postgres.
+async fn migrate_as_role(
+    db: &Db,
+    request_json: &str,
+    membership: RoleMembership,
+) -> Result<rtdb_server::migrate::MigrationEffects, rtdb_server::error::RtDbError> {
+    let request: MigrateRequest =
+        serde_json::from_str(request_json).expect("parse migrate request");
+    let derived = plan_migration(&db.schema, &request.directives).expect("plan migration");
+    let role = format!("rtdb_t{}", uuid::Uuid::now_v7().simple());
+    let schema_name = format!("db_{}", db.name);
+    let mut tx = db.state.pool.begin().await.expect("begin tx");
+    for sql in [
+        format!("CREATE ROLE \"{role}\" NOLOGIN NOSUPERUSER"),
+        format!("GRANT USAGE ON SCHEMA \"{schema_name}\" TO \"{role}\""),
+        format!("GRANT SELECT, UPDATE ON ALL TABLES IN SCHEMA \"{schema_name}\" TO \"{role}\""),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .expect("provision throwaway role");
+    }
+    match membership {
+        RoleMembership::Confined => {}
+        RoleMembership::Superuser => {
+            let (superuser,): (String,) = sqlx::query_as("SELECT current_user::text")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read the pool's session role");
+            assert!(
+                superuser
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "unexpected quote in the pool's role name"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "GRANT \"{superuser}\" TO \"{role}\""
+            )))
+            .execute(&mut *tx)
+            .await
+            .expect("make throwaway role a superuser member");
+        }
+        RoleMembership::Predefined(name) => {
+            sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {name} TO \"{role}\"")))
+                .execute(&mut *tx)
+                .await
+                .expect("make throwaway role a predefined-role member");
+        }
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE \"{role}\"")))
+        .execute(&mut *tx)
+        .await
+        .expect("switch to the throwaway role");
+
+    let applied = apply_migration(
+        &mut tx,
+        &db.name,
+        &request.directives,
+        &derived,
+        request.dry_run,
+    )
+    .await;
+    let fx = match applied {
+        Ok(fx) => fx,
+        Err(err) => {
+            tx.rollback().await.ok();
+            return Err(err);
+        }
+    };
+
+    for sql in [
+        "RESET ROLE".to_string(),
+        format!("DROP OWNED BY \"{role}\""),
+        format!("DROP ROLE \"{role}\""),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .expect("remove the throwaway role");
+    }
+    tx.commit().await.expect("commit");
+    Ok(fx)
+}
+
+fn assert_refused_by_role(err: &rtdb_server::error::RtDbError) {
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::BadRequest);
+    assert!(
+        err.message.contains("legacy raw-SQL evalExpr"),
+        "should name the refused directive: {}",
+        err.message
+    );
+}
+
 // (k) evalExpr rewrites a doc field via a scoped SQL expression. The expr is
 // interpolated as SQL text over the row's `doc`; the new value is written back
-// under the `set` key.
+// under the `set` key. Legacy raw SQL, so it runs under a throwaway role
+// confined to the database (IMP-001).
 #[tokio::test]
 async fn eval_expr_rewrites_doc_field() {
     let db = setup_db_with_schema(
@@ -636,16 +754,127 @@ async fn eval_expr_rewrites_doc_field() {
     )
     .await;
     let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
-    migrate(
+    migrate_as_role(
         &db,
         r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"upper(doc->>'name')"}]}"#,
+        RoleMembership::Confined,
     )
-    .await;
+    .await
+    .expect("apply legacy evalExpr under a confined role");
     assert_eq!(get_doc(&db, "u", &id).await["upper"], "ADA");
     drop_db(&db).await;
 }
 
-// (l) evalExpr `where` scopes the rewrite to matching rows only.
+// The legacy arm must refuse to run when the transaction's role can reach past
+// the database. The test pool's role is the superuser, which is the shipped
+// Compose's shape, so it is refused — and so is every membership that carries
+// the same reach without `rolsuper`. Privileges are inherited: a plain member
+// of the superuser role is not a superuser and can still read the server's
+// data directory, and the predefined roles carry the server-file and program
+// grants. The `expr` is the IMP-001 payload: run as the superuser it wrote a
+// file off the Postgres server's filesystem into the doc.
+#[tokio::test]
+async fn imp001_legacy_eval_expr_refused_for_unconfined_roles() {
+    let db = setup_db_with_schema(
+        r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"upper":{"type":"optional","inner":{"type":"string"}}},"indexes":[]}}}"#,
+    )
+    .await;
+    let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
+    let file_read = r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"pg_read_file('/etc/hostname')"}]}"#;
+
+    assert_refused_by_role(&migrate_err(&db, file_read).await);
+    for membership in [
+        RoleMembership::Superuser,
+        RoleMembership::Predefined("pg_read_server_files"),
+        RoleMembership::Predefined("pg_write_server_files"),
+        RoleMembership::Predefined("pg_execute_server_program"),
+    ] {
+        let err = migrate_as_role(&db, file_read, membership)
+            .await
+            .expect_err("an unconfined role must not run raw SQL");
+        assert_refused_by_role(&err);
+    }
+    let after = get_doc(&db, "u", &id).await;
+    assert!(
+        after.get("upper").is_none(),
+        "no raw SQL may have run, doc={after:?}"
+    );
+
+    // Positive control: under a role that holds nothing but its schema grants,
+    // the same directive shape does execute.
+    migrate_as_role(
+        &db,
+        r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"upper(doc->>'name')"}]}"#,
+        RoleMembership::Confined,
+    )
+    .await
+    .expect("a confined role runs the legacy arm");
+    assert_eq!(get_doc(&db, "u", &id).await["upper"], "ADA");
+    drop_db(&db).await;
+}
+
+// A Postgres rejection of the legacy raw SQL is the caller's own statement, so
+// it is a 400 that names the SQLSTATE — never the driver's text, which echoes
+// identifiers out of the statement (the undefined function's name here). The
+// third body is the IMP-001 payload under a confined role: Postgres denies the
+// file read, and the denial surfaces the same sanitized way. The last is the
+// finding's own multi-statement `where`: the driver prepares each statement,
+// so Postgres rejects it instead of running a second command.
+#[tokio::test]
+async fn imp001_legacy_eval_expr_sql_failure_is_sanitized_bad_request() {
+    let db = setup_db_with_schema(
+        r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"upper":{"type":"optional","inner":{"type":"string"}}},"indexes":[]}}}"#,
+    )
+    .await;
+    let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
+
+    for (request_json, sqlstate, echo) in [
+        (
+            r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"imp001_nosuch_fn(doc->>'name')"}]}"#,
+            "42883",
+            "imp001_nosuch_fn",
+        ),
+        (
+            r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"'x'","where":"imp001_nosuch_fn(doc->>'name') IS NOT NULL"}]}"#,
+            "42883",
+            "imp001_nosuch_fn",
+        ),
+        (
+            r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"pg_read_file('/etc/hostname')"}]}"#,
+            "42501",
+            "pg_read_file",
+        ),
+        (
+            r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"'x'","where":"true; select 1"}]}"#,
+            "42601",
+            "prepared statement",
+        ),
+    ] {
+        let err = migrate_as_role(&db, request_json, RoleMembership::Confined)
+            .await
+            .expect_err("Postgres rejects this raw SQL");
+        assert_eq!(err.code, rtdb_server::error::ErrorCode::BadRequest);
+        assert!(
+            err.message.contains(sqlstate),
+            "message should name SQLSTATE {sqlstate}: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(echo),
+            "message must not echo the driver's text ({echo}): {}",
+            err.message
+        );
+    }
+    let after = get_doc(&db, "u", &id).await;
+    assert!(
+        after.get("upper").is_none(),
+        "a rejected migrate leaves no write, doc={after:?}"
+    );
+    drop_db(&db).await;
+}
+
+// (l) evalExpr `where` scopes the rewrite to matching rows only. Legacy raw
+// SQL, so it runs under a throwaway role confined to the database (IMP-001).
 #[tokio::test]
 async fn eval_expr_where_filters() {
     let db = setup_db_with_schema(
@@ -654,11 +883,13 @@ async fn eval_expr_where_filters() {
     .await;
     insert_doc(&db, "u", r#"{"n":1}"#).await;
     insert_doc(&db, "u", r#"{"n":2}"#).await;
-    migrate(
+    migrate_as_role(
         &db,
         r#"{"directives":[{"op":"evalExpr","table":"u","set":"doubled","expr":"(doc->>'n')::float8 * 2","where":"(doc->>'n')::float8 >= 2"}]}"#,
+        RoleMembership::Confined,
     )
-    .await;
+    .await
+    .expect("apply legacy evalExpr under a confined role");
     let docs = query_docs(&db, "u").await;
     // only the n=2 row gets `doubled` set to 4 ...
     assert!(
@@ -680,7 +911,8 @@ async fn eval_expr_where_filters() {
 
 // (m) evalExpr recomputes the indexed `f_` column when its source field is the
 // `set` target. `upper` is indexed by `by_upper`, so `f_upper` must track the
-// new doc value after the rewrite (not stay NULL).
+// new doc value after the rewrite (not stay NULL). Legacy raw SQL, so it runs
+// under a throwaway role confined to the database (IMP-001).
 #[tokio::test]
 async fn eval_expr_recomputes_indexed_column() {
     let db = setup_db_with_schema(
@@ -688,11 +920,13 @@ async fn eval_expr_recomputes_indexed_column() {
     )
     .await;
     let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
-    migrate(
+    migrate_as_role(
         &db,
         r#"{"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"upper(doc->>'name')"}]}"#,
+        RoleMembership::Confined,
     )
-    .await;
+    .await
+    .expect("apply legacy evalExpr under a confined role");
     // The doc carries the new value ...
     assert_eq!(get_doc(&db, "u", &id).await["upper"], "ADA");
     // ... and so does the typed `f_upper` column.
@@ -1748,11 +1982,14 @@ async fn drop_index_drops_search_and_vector_columns() {
     drop_db(&db).await;
 }
 
-// ---- SEC-107: evalExpr root-admin gate -------------------------------------
+// ---- SEC-107 / IMP-001: the legacy evalExpr gates ---------------------------
 //
-// `evalExpr` interpolates client SQL text into an UPDATE; containment is now
-// structural (root admin_key only), not a substring denylist. These exercise
-// the HTTP gate in `admin_migrate` — the one path the denylist used to guard.
+// The legacy `evalExpr` interpolates client SQL text into an UPDATE.
+// Containment is structural, in two gates, not a substring denylist: the
+// principal gate in `admin_migrate` admits it only to the root admin_key, and
+// the apply layer runs it only when the transaction's database role is
+// confined to the database (IMP-001). These exercise the HTTP route; the role
+// gate's own matrix is in the `imp001_legacy_eval_expr_*` apply-layer tests.
 
 // POST helper carrying an arbitrary bearer (the OAuth-allowlist-admin session
 // token), mirroring dashboard_test's `bearer_get`.
@@ -1825,33 +2062,63 @@ async fn sec107_evalexpr_rejected_for_oauth_allowlist_admin() {
     drop_db(&db).await;
 }
 
-// SEC-107: the SAME evalExpr directive is admitted under the root admin_key
-// (the dashboard CLI / `rtdb` CLI automation path). The root admin_key holder
-// already has full server/DB access, so evalExpr under it does not expand
-// their reach — the gate rejects only the delegated-admin tier.
+// SEC-107 / IMP-001: the root admin_key clears the principal gate (FORBIDDEN is
+// the delegated-admin outcome in the test above; BAD_REQUEST means the root
+// key passed that gate and was refused further in). The legacy raw-SQL arm
+// must then refuse, because the test pool connects as the superuser — exactly
+// the shipped Compose's shape — and raw SQL run as that role reaches past the
+// database. Before the role check the `expr` below wrote a file off the
+// Postgres server's filesystem into the document. A dry run and a raw `where`
+// are refused the same way, and the typed form of the same backfill still runs.
 #[tokio::test]
-async fn sec107_evalexpr_allowed_for_root_admin_key() {
+async fn imp001_legacy_eval_expr_refused_under_superuser_role() {
     let db = setup_db_with_schema(
         r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"upper":{"type":"optional","inner":{"type":"string"}}},"indexes":[]}}}"#,
     )
     .await;
     let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
     let addr = spawn_app(db.state.clone()).await;
+    let path = format!("/admin/db/{}/migrate", db.name);
+    let file_read = "pg_read_file('/etc/hostname')";
 
+    let bodies = [
+        serde_json::json!({"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":file_read}]}),
+        serde_json::json!({"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":"'x'","where":format!("{file_read} IS NOT NULL")}]}),
+        serde_json::json!({"directives":[{"op":"evalExpr","table":"u","set":"upper","expr":file_read}],"dryRun":true}),
+    ];
+    for body in &bodies {
+        let resp = admin_post(addr, &path, body.clone()).await;
+        let status = resp.status();
+        let got: serde_json::Value = resp.json().await.expect("json body");
+        let after = get_doc(&db, "u", &id).await;
+        assert!(
+            status == reqwest::StatusCode::BAD_REQUEST && got["code"] == "BAD_REQUEST",
+            "legacy raw-SQL evalExpr under a superuser role must be 400 BAD_REQUEST: \
+             status={status}, body={got:?}, doc after={after:?}"
+        );
+        assert!(
+            got["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("legacy raw-SQL evalExpr")),
+            "should name the refused directive: {got:?}"
+        );
+        assert!(
+            after.get("upper").is_none(),
+            "no raw SQL may have run, doc={after:?}"
+        );
+    }
+
+    // The typed form of the same backfill has no SQL to run raw, so it is
+    // unaffected by the role check.
     let resp = admin_post(
         addr,
-        &format!("/admin/db/{}/migrate", db.name),
+        &path,
         serde_json::json!({"directives":[
-            {"op":"evalExpr","table":"u","set":"upper","expr":"upper(doc->>'name')"}
+            {"op":"evalExpr","table":"u","set":"upper","expr":{"op":"upper","value":{"op":"field","field":"name"}}}
         ]}),
     )
     .await;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::OK,
-        "root admin admits evalExpr"
-    );
-    // The rewrite actually ran.
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
     assert_eq!(get_doc(&db, "u", &id).await["upper"], "ADA");
     drop_db(&db).await;
 }

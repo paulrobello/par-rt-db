@@ -656,7 +656,9 @@ if (result.applied) { /* … */ }   // re-run without .dryRun() to apply
 the optional `default` substitutes for un-coercible rows (without it a single bad
 value rolls the whole migrate back atomically). `evalExprTyped` (preferred) and the
 legacy raw-SQL `evalExpr` are the scoped escape hatch (one table's `doc` jsonb,
-no joins/DDL). See
+no joins/DDL). The legacy form is root-admin-key only, and the server refuses it
+with `400 BAD_REQUEST` unless its database role is confined — the shipped
+Compose connects as the superuser. See
 [`docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md`](../docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md).
 
 ## Change feed

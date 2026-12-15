@@ -131,11 +131,13 @@ pub(super) async fn admin_migrate(
     // structurally here: a LEGACY `evalExpr` (either `expr` or `where` carrying
     // a raw-SQL string) is admitted only under the root `admin_key`
     // (`AdminPrincipal::Key`), never under a delegated credential (dashboard
-    // cookie session, `Session`; OAuth allowlist admin, `User`). The root
-    // admin_key holder already has full server/DB access, so it
-    // does not expand their reach; a delegated admin must not reach
-    // `rtdb_auth.machine_tokens`/`sessions`/`admins` or other tenants' documents
-    // through raw SQL. The TYPED path (ENH-020 — a closed `ValueExpr` /
+    // cookie session, `Session`; OAuth allowlist admin, `User`). A delegated
+    // admin must not reach `rtdb_auth.machine_tokens`/`sessions`/`admins` or
+    // other tenants' documents through raw SQL. This gate is about the caller,
+    // and for the root key it is not the whole boundary: the raw SQL runs as
+    // the server's database role, so `apply_eval_expr` additionally refuses
+    // the legacy arm unless that role is confined to the database (IMP-001).
+    // The TYPED path (ENH-020 — a closed `ValueExpr` /
     // `FilterExpr` with every literal bound and every field schema-validated) has
     // no SQL-injection surface by construction, so it is available to delegated
     // admins for safe backfills. All other directives (renameField/etc.) are

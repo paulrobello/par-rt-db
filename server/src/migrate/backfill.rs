@@ -252,23 +252,27 @@ pub(super) async fn all_ids(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema_name: &str,
     table: &str,
-) -> Result<Vec<String>, RtDbError> {
+) -> Result<Vec<String>, sqlx::Error> {
     ids_where(tx, schema_name, table, "true", &[]).await
 }
 
 /// Selects `id` for rows matching `cond`. `cond` is composed from validated
 /// field identifiers (regex-clean per the schema layer) for every caller EXCEPT
-/// `apply_eval_expr`, where `cond` is the admin-supplied `where` SQL text gated
-/// by the root admin_key (see `apply_eval_expr`). The `evalExpr` path is the
-/// scoped raw-SQL escape hatch; all other callers pass `doc ? '{field}'` shapes
-/// the same way `ddl::push_schema` does for its backfill.
+/// the legacy arm of `apply_eval_expr`, where `cond` is the admin-supplied
+/// `where` SQL text, admitted by the root-admin gate and then by the
+/// database-role check (IMP-001). All other callers pass `doc ? '{field}'`
+/// shapes the same way `ddl::push_schema` does for its backfill.
+///
+/// Returns the driver's error unmapped so a caller can tell a Postgres
+/// rejection of its own SQL from an outage; every other caller propagates it
+/// with `?` and gets the default mapping.
 pub(super) async fn ids_where(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema_name: &str,
     table: &str,
     cond: &str,
     binds: &[MigrateBind],
-) -> Result<Vec<String>, RtDbError> {
+) -> Result<Vec<String>, sqlx::Error> {
     let sql = format!("SELECT id FROM \"{schema_name}\".\"{table}\" WHERE {cond}");
     let mut q = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(sql));
     for b in binds {

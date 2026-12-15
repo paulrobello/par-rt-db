@@ -140,6 +140,19 @@ slot-response shapes) under `queryBatch*`/`mutateBatch*` keys, verified
 server-side by `protocol::tests::http_shapes_fixture_parity` and mirrored by
 per-client tests wherever the client models the batch slots.
 
+**Documented decision — the legacy raw-SQL `evalExpr` role check (2026-12-15,
+adversarial round 1 IMP-001).** The server refuses a string-form `evalExpr`
+with `400 BAD_REQUEST` unless its database role is confined (not a superuser
+and no server-file/program role). That outcome depends on the deployment's
+role, so it cannot be a fixture: a server connected as a confined role
+executes the directive, and the six in-memory engines answer `BAD_REQUEST`
+for every `evalExpr`, typed or legacy, because they have no SQL engine — the
+same code for a different reason. The rule is met by the server integration
+tests instead (`server/tests/migration_test.rs`, the `imp001_legacy_eval_expr_*`
+tests). The wire shape is unchanged and stays pinned under `migrate_requests`;
+in-memory engines mirror nothing here. Should the string form be removed
+outright, that is an engine-independent outcome and ships with a case.
+
 ## Every wire section must be consumed
 
 Every top-level section in `wire-corpus.json` must be consumed by all seven

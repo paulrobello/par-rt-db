@@ -263,12 +263,14 @@ fn plan_rejects_cast_with_no_accepted_source() {
 // SEC-107: `plan_migration` intentionally does NOT inspect `expr`/`where` SQL
 // text. The prior `has_sql_violation` denylist was unsound (bypassed by
 // whitespace variants around ` FROM ` and by `SELECT` without `FROM`) and
-// was removed. Containment is now structural: `admin_migrate` admits an
+// was removed. Containment is structural: `admin_migrate` admits a legacy
 // evalExpr directive only under the root admin_key, never under a delegated
 // (OAuth-allowlist) admin — covered by the HTTP-layer tests in
-// migration_test.rs (`sec107_*`). This test pins the planner half: a
-// FROM-clause `expr` is ACCEPTED here (the gate is the control, not the
-// planner), so the next reader does not reintroduce a SQL denylist.
+// migration_test.rs (`sec107_*`) — and the apply layer runs it only under a
+// database role confined to the database (IMP-001, `imp001_*` there). This
+// test pins the planner half: a FROM-clause `expr` is ACCEPTED here (the
+// gates are the control, not the planner), so the next reader does not
+// reintroduce a SQL denylist.
 #[test]
 fn plan_does_not_inspect_evalexpr_sql_text() {
     let old = one_table_schema();
@@ -280,8 +282,32 @@ fn plan_does_not_inspect_evalexpr_sql_text() {
     }];
     assert!(
         plan_migration(&old, &d).is_ok(),
-        "planner no longer SQL-gates evalExpr; the admin gate does"
+        "planner no longer SQL-gates evalExpr; the gates do"
     );
+}
+
+// IMP-001: only a Postgres rejection of the statement is reported as the
+// caller's raw SQL failing. Lock waits, timeouts, serialization failures,
+// resource exhaustion and connection loss are outcomes, not rejections — they
+// keep the default mapping.
+#[test]
+fn rejected_sqlstate_is_only_a_statement_rejection() {
+    for code in [
+        "22012", "22P02", "23505", "23514", "42501", "42601", "42883", "42P01", "0A000",
+    ] {
+        assert!(
+            super::apply::is_rejected_sqlstate(code),
+            "{code} is a rejection"
+        );
+    }
+    for code in [
+        "08006", "40001", "40P01", "53300", "54000", "55P03", "57014", "57023", "XX000",
+    ] {
+        assert!(
+            !super::apply::is_rejected_sqlstate(code),
+            "{code} is not a rejection"
+        );
+    }
 }
 
 #[test]

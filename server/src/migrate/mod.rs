@@ -57,11 +57,14 @@ pub enum Directive {
         table: String,
         set: String,
         /// ENH-020: dual-accept. A typed `ValueExpr` (safe, all-literals-bound
-        /// path) or a legacy raw-SQL string (deprecated, gated to the root
-        /// admin_key — the SEC-107 boundary until the string form is removed).
+        /// path) or a legacy raw-SQL string (deprecated: gated to the root
+        /// admin_key — the SEC-107 boundary — and run only when the server's
+        /// database role is confined to the database, IMP-001; both stand
+        /// until the string form is removed).
         expr: ExprSource,
         /// Dual-accept `where`: a typed `FilterExpr` (safe) or a legacy raw-SQL
-        /// predicate string (deprecated, same root-admin gate).
+        /// predicate string (deprecated, same root-admin and database-role
+        /// gates).
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "where")]
         where_clause: Option<CondSource>,
     },

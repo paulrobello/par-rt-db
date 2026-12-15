@@ -389,7 +389,7 @@ way it cuts (⬆ par-rt-db · ⬆ Convex · ⚖ tradeoff).
 | §1 (system fields) | Doc versioning | internal `_version`, not surfaced | `_version` on every doc → client-side OCC via `expectVersion` | ⬆ par-rt-db |
 | #4 | Mutation retry | automatic, exactly-once | explicit, opt-in idempotency key (hot-config TTL, 5-min default); default at-most-once | ⚖ |
 | §1, §4 | Read/write consistency | serializable + OCC + auto-retry | serial-writer committer + READ COMMITTED, no retries | ⚖ |
-| §1 (schema migration) | Schema changes | additive + migrate/backfill | additive on push; destructive/type-changing via declarative migrate directives (`renameField`/`renameTable`/`changeType`/`drop*`/`setDefault` + scoped `evalExpr` with a typed `ValueExpr` grammar — every literal bound, every field schema-validated, no SQL-injection surface; ENH-020) | ⬆ par-rt-db |
+| §1 (schema migration) | Schema changes | additive + migrate/backfill | additive on push; destructive/type-changing via declarative migrate directives (`renameField`/`renameTable`/`changeType`/`drop*`/`setDefault` + scoped `evalExpr` with a typed `ValueExpr` grammar — every literal bound, every field schema-validated, no SQL-injection surface; ENH-020. The legacy raw-SQL string form is root-admin-key only and refused with `400 BAD_REQUEST` unless the server's database role is confined, i.e. not a superuser; IMP-001) | ⬆ par-rt-db |
 | #3, #3b | `count` / `distinct` | needs aggregate component / no native | native `SELECT COUNT(*)` / `SELECT DISTINCT` | ⬆ par-rt-db |
 | #11 | Full-text search | search index (built-in) | generated `tsvector` + GIN | ⚖ |
 | #17 | Vector search | one-shot action; embeddings via component/client | reactive, pushes live; client-supplied (no runtime) | ⚖ |

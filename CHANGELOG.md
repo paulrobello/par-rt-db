@@ -172,6 +172,18 @@ alter observable behavior on upgrade.
   deployment that copied `.env.example` verbatim and relies on the console
   must delete the blank `RTDB_STATIC_DIR=` line or set it to
   `/app/dashboard-dist`, or the console disappears on the next upgrade.
+- **The legacy raw-SQL `evalExpr` is refused unless the server's database
+  role is confined (adversarial round 1 IMP-001).** A migrate directive
+  whose `expr` or `where` is a raw-SQL string now fails `400 BAD_REQUEST`
+  whenever the role behind `RTDB_DATABASE_URL` is a superuser or holds a
+  server-file/program role — including the shipped Compose, which connects
+  as the cluster's bootstrap superuser. It used to run the caller's SQL as
+  that role. The typed `ValueExpr` form is unaffected and no client wire
+  type changes. **Migration:** move backfills to the typed form
+  (`evalExprTyped` / `eval_expr_typed`), or run the server under a
+  non-superuser role — a migration, not a setting; see Database role
+  privilege in `deploy/README.md`. Also on that path, a raw-SQL statement
+  Postgres rejects is `400` naming the SQLSTATE (was `500 INTERNAL`).
 
 ### Added
 
@@ -1406,6 +1418,28 @@ alter observable behavior on upgrade.
   quiesce/unquiesce join, workflow/scheduler/schedule-api status parsing)
   now log the error via `tracing::error!` server-side and return the generic
   `internal error` envelope.
+- **Legacy raw-SQL `evalExpr` no longer runs as a database superuser
+  (adversarial round 1 IMP-001).** `migrate/apply.rs` interpolated the root
+  admin's raw `expr`/`where` into an `UPDATE` and executed it as whatever
+  role `RTDB_DATABASE_URL` names — the bootstrap superuser in the shipped
+  Compose. The root `admin_key` is an application credential, but raw SQL as
+  that role reached past the application: `expr` is an arbitrary expression, so
+  `pg_read_file` read the Postgres server's filesystem into a document and
+  `lo_export` could write a file out. The SEC-107 principal gate
+  (root key only) was the sole control and assumed the root key's reach
+  already covered this. The legacy arm now checks, on the migration's own
+  connection and before any caller SQL, that `current_user` is not a
+  superuser and holds none of `pg_read_server_files`,
+  `pg_write_server_files`, `pg_execute_server_program` — directly or by
+  membership, since a role's privileges are inherited by its members — and
+  refuses with a sanitized `400` otherwise; a dry run is refused the same
+  way. The string form is restricted rather than removed because every client
+  SDK ships it as public API and the wire corpus pins its shape. Verified on
+  the integration-test Postgres (16.16): the superuser, a member of it, and a
+  member of each predefined role are all refused; a role holding only its
+  schema grants still executes the directive; and Postgres's own denials
+  surface as sanitized `400`s — the file read as `SQLSTATE 42501` and the
+  finding's multi-statement `where` as `SQLSTATE 42601` (was a bare `500`).
 
 ### Documentation
 

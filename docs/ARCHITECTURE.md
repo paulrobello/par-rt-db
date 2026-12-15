@@ -230,6 +230,40 @@ publishes at the same tap sites — so the op-feed/audit/webhook "every durable
 write publishes here" guarantee extends to migrate (see `migrate.rs` and the
 2026-07-31 spec).
 
+### The two `evalExpr` arms and their boundaries
+
+`evalExpr` is the one directive that evaluates an expression, and it has two
+arms with different controls. The typed arm (ENH-020) compiles a closed
+`ValueExpr`/`FilterExpr` to SQL with every literal bound and every field
+schema-validated, so it has no injection surface and is open to delegated
+admins. The legacy arm interpolates the caller's raw-SQL `expr`/`where` into an
+`UPDATE`. Its text is never parsed, because a denylist over SQL text cannot be
+made sound, so it is bounded by two checks instead:
+
+1. **Principal.** `admin_migrate` admits a legacy `evalExpr` only to the root
+   `admin_key`, never to a delegated admin (SEC-107).
+2. **Database role (IMP-001).** The arm runs the caller's SQL only when the
+   transaction's own role is confined to the database: `current_user` is not a
+   superuser and holds none of `pg_read_server_files`,
+   `pg_write_server_files`, `pg_execute_server_program`, directly or by
+   membership. Otherwise it fails closed with `400 BAD_REQUEST` before any
+   caller SQL runs, dry runs included.
+
+The second check exists because the first is not the whole boundary: the root
+`admin_key` is an application credential, while the role is whatever
+`RTDB_DATABASE_URL` names — the bootstrap superuser in the shipped Compose.
+`expr` and `where` are arbitrary expressions, so raw SQL as that role reaches
+past the application: `pg_read_file` puts a server file into a document, and
+`lo_import` in one of the arm's two statements with `lo_export` in the other
+writes one out. Each statement is prepared, so a fragment cannot append a
+second statement; the reach is in what one expression can call. Membership
+counts because a role's privileges are inherited: a plain member of the
+superuser role is not a superuser and can still read the server's data
+directory. The string form is restricted rather than removed because every
+client SDK ships it as public API and the wire corpus pins its shape. The
+Compose default is unchanged on purpose; moving to a non-superuser role is a
+migration, documented in `deploy/README.md` (Database role privilege).
+
 ## Per-database background tasks
 
 `Committers::channel_for` spawns the per-db task set: committer, scheduler,
