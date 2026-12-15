@@ -487,3 +487,51 @@ async fn int64_constraint_bounds_outside_i64_range_are_rejected() {
         .await
         .expect("in-range bounds accepted");
 }
+
+// RT-010 (adversarial round 1): the physical index name `i_{table}_{index}`
+// is not injective (`a_b.c` and `a.b_c` both map to `i_a_b_c`), and Postgres
+// index names are schema-scoped — the second CREATE INDEX failed at apply
+// time with an opaque 500. Push validation now rejects the collision with a
+// message naming the colliding physical name (trigram `tg_…` names have the
+// same shape and are checked too).
+#[tokio::test]
+async fn non_injective_physical_index_names_are_rejected_at_push() {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let _db = crate::common::wrap_test_db(name.clone());
+
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {
+            "a_b": {"fields": {"c": {"type": "string"}},
+                    "indexes": [{"name": "c", "fields": ["c"]}]},
+            "a": {"fields": {"b_c": {"type": "string"}},
+                  "indexes": [{"name": "b_c", "fields": ["b_c"]}]}
+        }
+    }))
+    .expect("parse schema");
+    let err = ddl::push_schema(&state.pool, &name, schema)
+        .await
+        .expect_err("non-injective physical names must be rejected");
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert!(
+        err.message.contains("i_a_b_c"),
+        "message must name the colliding physical name, got: {err}"
+    );
+
+    // Injective names on the same shapes still push fine.
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {
+            "a_b": {"fields": {"d": {"type": "string"}},
+                    "indexes": [{"name": "d", "fields": ["d"]}]},
+            "a": {"fields": {"b_c": {"type": "string"}},
+                  "indexes": [{"name": "b_c", "fields": ["b_c"]}]}
+        }
+    }))
+    .expect("parse schema");
+    ddl::push_schema(&state.pool, &name, schema)
+        .await
+        .expect("injective names accepted");
+}
