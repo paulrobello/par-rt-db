@@ -755,6 +755,19 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **WebSocket transport robustness from adversarial round 1 (RT-022, RT-024,
+  RT-030, RT-042, IMP-005, IMP-010; `4e8e216`, `99918ea`, `9387578`,
+  `74191e7`, `328da0b`, `993ef45`, `dbdbdf5`).** Subscription fan-out
+  coalesces pushes and queues pre-serialized wire text, and each re-run
+  releases its results as it finishes instead of holding the whole pass
+  (RT-022); a subscribe refused by `maxSubsPerDb` runs no query and ships no
+  initial `queryUpdate` (RT-024); an oversized frame gets the documented
+  `4400` close instead of a silent disconnect, at both the auth handshake
+  and mid-session (RT-030); the per-connection frame-rate limit is the
+  sliding window README documents (RT-042); queued replies are delivered
+  before the terminal error closes a connection (IMP-005); and post-auth
+  protocol violations answer `protocolErr` naming the offending field
+  (IMP-010). Details in the Breaking entry and the sections below.
 - **PATCH /admin/config type errors name the field and range; the session
   cookie's Max-Age follows the session TTL (IMP-011; the gate stamps the
   implementing commit in the short SHA below).** Two ergonomics fixes
