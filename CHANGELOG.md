@@ -1326,8 +1326,8 @@ alter observable behavior on upgrade.
   and refuses any frame that lands within 10 s of 200 earlier ones. A steady
   client is unaffected; only a burst timed across a boundary is.
 - **Subscription pushes no longer stack up for a lagging connection, and the
-  outbound queue stores wire text (adversarial round 1 RT-022 — cause
-  corrected, memory growth still open).** Each subscription now has one
+  outbound queue stores wire text (adversarial round 1 RT-022 — suspected
+  cause corrected).** Each subscription now has one
   slot in its connection's outbound queue: until the writer has sent the
   previous `queryUpdate`, a newer result replaces it, so a reader that has
   fallen behind is owed one frame per subscription instead of one per change
@@ -1340,8 +1340,8 @@ alter observable behavior on upgrade.
   workload these changes make no difference to memory, because the growth
   is the fan-out pass's working set plus allocator arena retention, not
   queued frames. See `docs/ARCHITECTURE.md` (Outbound slow-client policy)
-  for the measurements. RT-022's memory growth is therefore not fixed by
-  this change.
+  for the measurements; the fan-out change in the next entry is what
+  brings the memory down.
 - **A fan-out pass no longer holds every subscriber's result until the
   slowest one finishes (adversarial round 1 RT-022).** This is where the
   memory RT-022 reported was actually going. A write re-runs every affected
