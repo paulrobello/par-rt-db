@@ -883,6 +883,13 @@ alter observable behavior on upgrade.
   a positive integer; anything else is `BAD_REQUEST` (400). An absent
   header still means version 1, and every SDK sends a positive integer, so
   no shipped client is affected.
+- **Admin mutate names `limit` when a by-query step busts the budget
+  (adversarial round 1 IMP-006).** For the `RTDB_MAX_AFFECTED_DOCS` budget a
+  `patchByQuery`/`deleteByQuery` step with no `limit` counts as 1000, so it
+  was rejected ("could affect up to 1000 document(s), exceeding the limit
+  of 100") on a three-row table with nothing saying why. The message now
+  states that an unbounded step counts as 1000 and that a `limit` of at
+  most the cap is what makes it pass; the README row documents the same.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

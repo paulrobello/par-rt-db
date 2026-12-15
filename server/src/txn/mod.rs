@@ -90,9 +90,10 @@ pub(crate) fn count_steps(txn: &Transaction) -> usize {
 /// whose match set exceeds its `limit` patches/deletes exactly `limit` and
 /// reports `truncated: true` so the caller can re-run (the cron archiver
 /// pattern). The step's optional `limit` is clamped to this ceiling; `None`
-/// means "use this default". NOTE: a by-query step is ONE step, so the admin
-/// `max_affected_docs` step-COUNT guardrail does not bound it — this const does.
-const MAX_BY_QUERY_ROWS: u32 = 1000;
+/// means "use this default". For the admin `max_affected_docs` guardrail
+/// (`worst_case_affected`) a step with no `limit` counts as this ceiling, so
+/// it exceeds the default 100 budget until it carries a smaller `limit`.
+pub(crate) const MAX_BY_QUERY_ROWS: u32 = 1000;
 
 /// Hard cap on the number of by-query (`PatchByQuery`/`DeleteByQuery`) steps a
 /// single transaction may contain. Each such step can sweep up to

@@ -13,7 +13,7 @@ use crate::error::RtDbError;
 use crate::http_api::AdmissionEpoch;
 use crate::http_api::ApiJson;
 use crate::query::{Query, QueryResult, execute_query};
-use crate::txn::{Transaction, worst_case_affected};
+use crate::txn::{MAX_BY_QUERY_ROWS, Transaction, worst_case_affected};
 use crate::{AppState, db};
 
 #[derive(Deserialize)]
@@ -93,7 +93,9 @@ pub(super) async fn admin_mutate(
     let worst = worst_case_affected(&body.txn);
     if worst > cap {
         return Err(RtDbError::bad_request(format!(
-            "mutation could affect up to {worst} document(s), exceeding the limit of {cap}"
+            "mutation could affect up to {worst} document(s), exceeding the limit of {cap}; \
+             a patchByQuery/deleteByQuery step without a `limit` counts as {MAX_BY_QUERY_ROWS}, \
+             so add a `limit` of at most {cap} to those steps or split the mutation"
         )));
     }
     let outcome = state
