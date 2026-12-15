@@ -875,6 +875,13 @@ alter observable behavior on upgrade.
   `int8`/i64 binds and accept the same value kinds (int64 string or integral
   number); a fractional/exponent number is a kind mismatch on both. Pinned
   by `wire-corpus/semantics/int64-filter-exactness.json`.
+- **`RTDB_POOL_MAX_CONNECTIONS=0` fails boot with a named error instead of
+  panicking (adversarial round 1 RT-039).** The knob had no lower bound, so a
+  zero passed `Config::from_env` and the pool build died inside sqlx's queue
+  constructor (`capacity must be non-zero`) — an opaque crash loop under
+  `restart: unless-stopped`. Boot now exits with `failed to load
+  configuration: RTDB_POOL_MAX_CONNECTIONS must be >= 1 (got 0); raise it or
+  unset it to use the default (75)`.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

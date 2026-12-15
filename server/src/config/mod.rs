@@ -30,6 +30,12 @@ pub use storage::{ImageTransformConfig, SignedUrlsScope, StorageConfig};
 /// recommended length is far higher (a 32-byte hex string, e.g. 64 chars).
 pub(crate) const MIN_ADMIN_KEY_LEN: usize = 16;
 
+/// Floor for `RTDB_POOL_MAX_CONNECTIONS`. sqlx sizes its idle queue and
+/// admission semaphore from this value, and `0` panicked inside the queue
+/// constructor (`capacity must be non-zero`) — an opaque crash loop under
+/// `restart: unless-stopped` instead of a config error (RT-039).
+pub(crate) const MIN_POOL_MAX_CONNECTIONS: u32 = 1;
+
 /// Default sampling interval for the subscription-skip shadow verifier
 /// (ARC-101). A wrong skip is otherwise silent (no error — the client just
 /// never hears the update), so the verifier ships ON at 1-in-1000: one extra
@@ -570,6 +576,12 @@ impl Config {
         // headroom for concurrent subscription re-runs and HTTP reads
         // without overcommitting a typical Postgres `max_connections=100`.
         let pool_max_connections = env_parsed("RTDB_POOL_MAX_CONNECTIONS", 75u32)?;
+        if pool_max_connections < MIN_POOL_MAX_CONNECTIONS {
+            return Err(format!(
+                "RTDB_POOL_MAX_CONNECTIONS must be >= {MIN_POOL_MAX_CONNECTIONS} (got \
+                 {pool_max_connections}); raise it or unset it to use the default (75)"
+            ));
+        }
         // ARC-119: bound the per-process schema cache. 0 = unbounded.
         let schema_cache_max_entries = env_parsed("RTDB_SCHEMA_CACHE_MAX_ENTRIES", 1024u64)?;
         // ENH-019: slow-query log threshold + capacity + params capture.
@@ -976,6 +988,53 @@ mod tests {
             match saved_max {
                 Some(v) => std::env::set_var("RTDB_MAX_AFFECTED_DOCS", v),
                 None => std::env::remove_var("RTDB_MAX_AFFECTED_DOCS"),
+            }
+        }
+    }
+
+    /// RT-039: `RTDB_POOL_MAX_CONNECTIONS=0` used to pass validation and panic
+    /// inside sqlx's queue constructor when the pool was built. It now fails
+    /// boot naming the variable; a positive override parses and unset keeps 75.
+    /// Mirrors the `log_format_env_defaults_and_overrides` env-mutation pattern.
+    #[test]
+    #[serial_test::serial]
+    fn pool_max_connections_zero_fails_boot() {
+        unsafe {
+            let saved_db = std::env::var("RTDB_DATABASE_URL").ok();
+            let saved_key = std::env::var("RTDB_ADMIN_KEY").ok();
+            let saved_pool = std::env::var("RTDB_POOL_MAX_CONNECTIONS").ok();
+            std::env::set_var("RTDB_DATABASE_URL", "postgres://test");
+            std::env::set_var("RTDB_ADMIN_KEY", "test-admin-key-0123");
+
+            std::env::remove_var("RTDB_POOL_MAX_CONNECTIONS");
+            let c = Config::from_env().expect("from_env with required vars set");
+            assert_eq!(c.pool_max_connections, 75, "unset keeps the default");
+
+            for value in ["0", " 0 "] {
+                std::env::set_var("RTDB_POOL_MAX_CONNECTIONS", value);
+                let err =
+                    Config::from_env().expect_err("0 must fail boot, not panic at pool build");
+                assert!(
+                    err.contains("RTDB_POOL_MAX_CONNECTIONS"),
+                    "error names the var: {err}"
+                );
+            }
+
+            std::env::set_var("RTDB_POOL_MAX_CONNECTIONS", "1");
+            let c = Config::from_env().expect("the floor itself is accepted");
+            assert_eq!(c.pool_max_connections, 1);
+
+            match saved_pool {
+                Some(v) => std::env::set_var("RTDB_POOL_MAX_CONNECTIONS", v),
+                None => std::env::remove_var("RTDB_POOL_MAX_CONNECTIONS"),
+            }
+            match saved_db {
+                Some(v) => std::env::set_var("RTDB_DATABASE_URL", v),
+                None => std::env::remove_var("RTDB_DATABASE_URL"),
+            }
+            match saved_key {
+                Some(v) => std::env::set_var("RTDB_ADMIN_KEY", v),
+                None => std::env::remove_var("RTDB_ADMIN_KEY"),
             }
         }
     }
