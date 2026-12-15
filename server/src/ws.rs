@@ -70,6 +70,9 @@ pub enum OutboundFrame {
     Ready(String),
     /// A subscription push waiting in its [`OutboundSlot`].
     Slot(Arc<OutboundSlot>),
+    /// The last frame of a connection the server is dropping: it goes out
+    /// after everything queued ahead of it, then the socket closes with `code`.
+    Terminal { text: String, code: u16 },
 }
 
 impl OutboundFrame {
@@ -78,6 +81,15 @@ impl OutboundFrame {
         match self {
             OutboundFrame::Ready(text) => text,
             OutboundFrame::Slot(slot) => slot.take(),
+            OutboundFrame::Terminal { text, .. } => text,
+        }
+    }
+
+    /// The close code carried by a terminal frame.
+    pub fn close_code(&self) -> Option<u16> {
+        match self {
+            OutboundFrame::Terminal { code, .. } => Some(*code),
+            _ => None,
         }
     }
 
@@ -176,6 +188,25 @@ impl Outbound {
                 self.unreserve(size);
                 false
             }
+        }
+    }
+
+    /// Queue `msg` as the connection's last frame: whatever is already
+    /// queued — replies to frames the client sent before the one that ended
+    /// the connection — is sent first, then `msg`, then the socket closes
+    /// with `code`. Writing the error straight to the socket skipped that
+    /// queue, so a client that sent valid frames and then a bad one lost the
+    /// replies to the valid ones and could not tell whether they had applied
+    /// (adversarial round 1 IMP-005). Returns false like [`send`](Self::send)
+    /// when the terminal frame could not be queued and the connection is torn
+    /// down without it.
+    pub fn terminate(&self, msg: ServerMessage, code: u16) -> bool {
+        match serialize(&msg) {
+            Some(text) => {
+                let size = text.len();
+                self.push(OutboundFrame::Terminal { text, code }, size)
+            }
+            None => true,
         }
     }
 
@@ -425,10 +456,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     let mut last_activity = Instant::now();
     let mut ping_timer = interval(PING_INTERVAL);
     ping_timer.tick().await; // interval's first tick fires immediately; skip it
+    // Set once a terminal frame is queued: the loop then only drains the
+    // queue, because a reply to any further inbound frame could only land
+    // behind the terminal frame, where it would never be sent.
+    let mut closing = false;
 
     loop {
         tokio::select! {
-            incoming = socket.recv() => {
+            incoming = socket.recv(), if !closing => {
                 let Some(incoming) = incoming else { break };
                 let Ok(msg) = incoming else { break };
                 last_activity = Instant::now();
@@ -436,12 +471,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                     Message::Close(_) => break,
                     Message::Ping(_) | Message::Pong(_) => {}
                     Message::Binary(_) => {
-                        fail_and_close(
-                            &mut socket,
+                        terminate(
+                            &outbound,
                             RtDbError::bad_request("binary frames are not supported"),
-                        )
-                        .await;
-                        break;
+                        );
+                        closing = true;
                     }
                     Message::Text(text) => {
                         let fctx = FrameCtx {
@@ -453,10 +487,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                             out_tx: &outbound,
                             feeds: &feeds,
                         };
-                        let should_close =
-                            handle_text_frame(&mut socket, &fctx, &mut rate_limiter, &text).await;
-                        if should_close {
-                            break;
+                        if handle_text_frame(&fctx, &mut rate_limiter, &text).await {
+                            closing = true;
                         }
                     }
                 }
@@ -467,6 +499,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 if outbound.close.load(Ordering::Relaxed) {
                     break;
                 }
+                let close_code = frame.close_code();
                 let text = frame.into_text();
                 outbound.queued_bytes.fetch_sub(text.len() as u64, Ordering::Relaxed);
                 let sent = tokio::time::timeout(
@@ -477,8 +510,18 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
+                // The terminal frame is the last thing the client is owed.
+                if let Some(code) = close_code {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: Utf8Bytes::from_static(""),
+                        })))
+                        .await;
+                    break;
+                }
             }
-            _ = ping_timer.tick() => {
+            _ = ping_timer.tick(), if !closing => {
                 if last_activity.elapsed() > LIVENESS_TIMEOUT {
                     break;
                 }
@@ -490,12 +533,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 // close code — `remove_conn` below evicts the connection's
                 // subscriptions and presence sessions, so watchers stop
                 // seeing it and it stops seeing them.
-                if let Err(error) = authorize_op(&state.pool, &principal, &db).await {
-                    fail_and_close(&mut socket, error).await;
-                    break;
-                }
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
+                match authorize_op(&state.pool, &principal, &db).await {
+                    Err(error) => {
+                        terminate(&outbound, error);
+                        closing = true;
+                    }
+                    Ok(_) if socket.send(Message::Ping(Bytes::new())).await.is_err() => break,
+                    Ok(_) => {}
                 }
             }
         }
@@ -642,10 +686,11 @@ async fn authenticate(
 /// [`handle_text_frame`] dispatches to (QA-107). Bundles the per-connection
 /// reads every interactive frame shares — the app state, the authenticated
 /// principal, the database name, the connection id, and the outbound channel
-/// — so each handler signature stays flat. The socket and connection-level
-/// rate limiter stay in `handle_text_frame`'s preamble (handlers reply over
-/// the outbound channel, never via direct socket writes; the conn-level
-/// limiter is a flood valve checked once per frame before dispatch). Mirrors
+/// — so each handler signature stays flat. The socket never reaches a
+/// handler: they reply over the outbound channel and end the connection by
+/// queueing a terminal frame on it, so nothing they send can overtake the
+/// replies already queued. The conn-level rate limiter is a flood valve
+/// checked once per frame in `handle_text_frame`'s preamble. Mirrors
 /// the `StepCtx`/`SearchCtx` pattern (QA-105) and the `CommitterCtx`
 /// precedent (ARC-002); handlers take `&FrameCtx` and copy out the shared
 /// reference fields at the top of the body.
@@ -665,9 +710,11 @@ struct FrameCtx<'a> {
 }
 
 /// Validates and dispatches one post-auth text frame. Returns whether the
-/// connection should now close (frame too large, connection-level rate limit
-/// exceeded, malformed JSON, or an out-of-order `Auth`); every other message
-/// is handled and the connection stays open.
+/// connection has been terminated — a terminal frame is queued and no
+/// further frame from this client is handled (frame too large,
+/// connection-level rate limit exceeded, a frame that did not decode, or an
+/// out-of-order `Auth`); every other message is handled and the connection
+/// stays open.
 ///
 /// The frame-size and per-connection rate-limit checks live here in the
 /// preamble (no handler needs them); the per-arm work is delegated to one
@@ -684,18 +731,17 @@ struct FrameCtx<'a> {
 /// error), so a transient Postgres outage withholds the bypass, never widens
 /// it.
 async fn handle_text_frame(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     rate_limiter: &mut ConnRateLimiter,
     text: &str,
 ) -> bool {
     if text.len() > MAX_FRAME_BYTES {
-        fail_and_close(socket, RtDbError::bad_request("frame too large")).await;
+        terminate(fctx.out_tx, RtDbError::bad_request("frame too large"));
         return true;
     }
 
     if rate_limiter.hit(Instant::now()) {
-        fail_and_close(socket, RtDbError::bad_request("rate limit exceeded")).await;
+        terminate(fctx.out_tx, RtDbError::bad_request("rate limit exceeded"));
         return true;
     }
 
@@ -703,7 +749,10 @@ async fn handle_text_frame(
         match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) {
             Ok(msg) => msg,
             Err(err) => {
-                fail_and_close(socket, RtDbError::bad_request(decode_failure(text, err))).await;
+                terminate(
+                    fctx.out_tx,
+                    RtDbError::bad_request(decode_failure(text, err)),
+                );
                 return true;
             }
         };
@@ -717,23 +766,25 @@ async fn handle_text_frame(
                 | ClientMessage::Ping
         )
     {
-        fail_and_close(
-            socket,
+        terminate(
+            fctx.out_tx,
             crate::auth::host_policy::denied(
                 capability,
                 "this connection may only send subscribe, mutate, unsubscribe and ping frames",
             ),
-        )
-        .await;
+        );
         return true;
     }
     match client_msg {
         ClientMessage::Auth { .. } => {
-            fail_and_close(socket, RtDbError::bad_request("unexpected message type")).await;
+            terminate(
+                fctx.out_tx,
+                RtDbError::bad_request("unexpected message type"),
+            );
             true
         }
         ClientMessage::Subscribe { query_id, query } => {
-            handle_subscribe(socket, fctx, query_id, query).await
+            handle_subscribe(fctx, query_id, query).await
         }
         ClientMessage::Unsubscribe { query_id } => {
             fctx.state
@@ -747,7 +798,7 @@ async fn handle_text_frame(
             mut_id,
             idempotency_key,
             txn,
-        } => handle_mutate(socket, fctx, mut_id, idempotency_key, txn).await,
+        } => handle_mutate(fctx, mut_id, idempotency_key, txn).await,
         ClientMessage::Ping => {
             let _ = fctx.out_tx.send(ServerMessage::Pong);
             false
@@ -803,12 +854,12 @@ async fn handle_text_frame(
         ClientMessage::Presence {
             room,
             state: presence_state,
-        } => handle_presence(socket, fctx, room, presence_state).await,
+        } => handle_presence(fctx, room, presence_state).await,
         ClientMessage::PresenceState {
             room,
             state: presence_state,
             ttl_ms,
-        } => handle_presence_state(socket, fctx, room, presence_state, ttl_ms).await,
+        } => handle_presence_state(fctx, room, presence_state, ttl_ms).await,
         ClientMessage::LeavePresence { room } => {
             // RT-008: gate the leave like every other presence op (it mutates
             // room membership — an unauthorized leave could evict or probe
@@ -871,8 +922,8 @@ async fn authorize_op(
 /// RT-008: per-op authorize with the revoked-credential closure policy. An
 /// UNAUTHORIZED verdict (revoked/expired token or session) means the client's
 /// credentials died since the handshake — the connection is closed with the
-/// auth close code (`fail_and_close`) and the arm reports `Closed` so the
-/// loop tears the socket down; a live fan-out session must not survive a
+/// auth close code (a terminal `authErr` frame) and the arm reports `Closed`
+/// so the loop stops handling frames; a live fan-out session must not survive a
 /// revocation for longer than the offending op. Other denials (`Forbidden`
 /// for a db the token never had, etc.) answer in place without closing.
 enum AuthzOutcome {
@@ -881,11 +932,11 @@ enum AuthzOutcome {
     Closed,
 }
 
-async fn authorize_or_close(socket: &mut WebSocket, fctx: &FrameCtx<'_>) -> AuthzOutcome {
+async fn authorize_or_close(fctx: &FrameCtx<'_>) -> AuthzOutcome {
     match authorize_op(&fctx.state.pool, fctx.principal, fctx.db).await {
         Ok((ctx, admin)) => AuthzOutcome::Ok(ctx, admin),
         Err(error) if error.code == ErrorCode::Unauthorized => {
-            fail_and_close(socket, error).await;
+            terminate(fctx.out_tx, error);
             AuthzOutcome::Closed
         }
         Err(error) => AuthzOutcome::Reply(error),
@@ -931,7 +982,6 @@ async fn check_rate_limit_mutate(
 /// `execute_query` → send initial result → register); subsequent
 /// push-on-change re-runs are `fan_out` work and not included.
 async fn handle_subscribe(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     query_id: String,
     query: Box<crate::query::Query>,
@@ -944,7 +994,7 @@ async fn handle_subscribe(
     // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
     // connection instead of leaving a fan-out session alive on it.
     let db = fctx.db;
-    let (principal_ctx, _admin) = match authorize_or_close(socket, fctx).await {
+    let (principal_ctx, _admin) = match authorize_or_close(fctx).await {
         AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
         AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
@@ -1029,7 +1079,6 @@ async fn handle_feed_subscribe(
 /// the bound is worst-case affected documents, not raw step count (a
 /// by-query step can touch many rows; SEC-104).
 async fn handle_mutate(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     mut_id: String,
     idempotency_key: Option<String>,
@@ -1049,7 +1098,7 @@ async fn handle_mutate(
 
     // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
     // connection instead of leaving a fan-out session alive on it.
-    let (principal_ctx, admin) = match authorize_or_close(socket, fctx).await {
+    let (principal_ctx, admin) = match authorize_or_close(fctx).await {
         AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
         AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
@@ -1338,7 +1387,6 @@ async fn handle_list_workflows(
 /// session (admins must hold a live session — revocation applies to every
 /// interactive principal).
 async fn handle_presence(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     room: String,
     presence_state: Option<serde_json::Value>,
@@ -1347,7 +1395,7 @@ async fn handle_presence(
     let conn_id = fctx.conn_id;
     let out_tx = fctx.out_tx;
 
-    if let AuthzOutcome::Closed = authorize_or_close(socket, fctx).await {
+    if let AuthzOutcome::Closed = authorize_or_close(fctx).await {
         return true;
     }
     let principal = fctx.principal;
@@ -1379,7 +1427,6 @@ async fn handle_presence(
 /// NOT re-run `authorize` — membership implies prior auth, and keeping
 /// cursor updates off Postgres is a stated design rule (ENH-015).
 async fn handle_presence_state(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     room: String,
     presence_state: serde_json::Value,
@@ -1395,7 +1442,7 @@ async fn handle_presence_state(
     // credentials) the connection closes right here: a revoked client must
     // not keep a live fan-out session on an open socket. Other denials
     // answer with `PresenceErr` in place.
-    if let AuthzOutcome::Closed = authorize_or_close(socket, fctx).await {
+    if let AuthzOutcome::Closed = authorize_or_close(fctx).await {
         return true;
     }
 
@@ -1505,19 +1552,21 @@ async fn reject_handshake(socket: &mut WebSocket, error: RtDbError) {
     close_with(socket, ServerMessage::AuthErr { error }, code).await;
 }
 
-/// Drops an authenticated connection. A credential failure (`Unauthorized`/
-/// `Forbidden`: a token or session revoked since the handshake) is still
-/// `AuthErr`, so a client treats it as terminal for its credentials. Any
-/// other failure is a protocol violation and is reported as `ProtocolErr`:
-/// reporting it as `authErr` read as a rejected token to clients that treat
-/// that frame as terminal (adversarial round 1 IMP-010).
-async fn fail_and_close(socket: &mut WebSocket, error: RtDbError) {
+/// Ends an authenticated connection with `error`. A credential failure
+/// (`Unauthorized`/`Forbidden`: a token or session revoked since the
+/// handshake) is `AuthErr` with the `4401` close, so a client treats it as
+/// terminal for its credentials. Any other failure is a protocol violation
+/// and is reported as `ProtocolErr` with `4400`: reporting it as `authErr`
+/// read as a rejected token to clients that treat that frame as terminal
+/// (adversarial round 1 IMP-010). The error frame is queued behind the
+/// replies already owed to the client (see [`Outbound::terminate`]).
+fn terminate(outbound: &Outbound, error: RtDbError) {
     let code = close_code_for(&error);
     let frame = match error.code {
         ErrorCode::Unauthorized | ErrorCode::Forbidden => ServerMessage::AuthErr { error },
         _ => ServerMessage::ProtocolErr { error },
     };
-    close_with(socket, frame, code).await;
+    outbound.terminate(frame, code);
 }
 
 /// Serializes `msg` and sends it as a text frame. `ServerMessage` cannot

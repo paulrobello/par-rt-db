@@ -970,7 +970,9 @@ client that treats `authErr` as a terminal credential failure does not read
 a bad frame as a rejected token. For a frame that did not decode, the
 `protocolErr` message carries serde's text with the path to the offending
 frame and field, for example `malformed subscribe frame: query.limit:
-unknown field `limit`, expected one of `table`, `get`, ...`.
+unknown field `limit`, expected one of `table`, `get`, ...`. Replies the
+connection already owed — the `mutateOk` of a committed write, for instance
+— are sent before that error frame and the close.
 
 `4400` and `4401` are in the WebSocket private-use range. `4401` is kept
 distinct so a client knows not to blind-retry with the same credentials. A

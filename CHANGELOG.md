@@ -1361,6 +1361,19 @@ alter observable behavior on upgrade.
   ignores it and sees the close. `authErr` is unchanged where it is
   literally true: before `authOk`, and for a credential revoked or expired
   since the handshake.
+- **Replies already owed to a WebSocket client are delivered before the
+  error that closes its connection (adversarial round 1 IMP-005).** When the
+  server dropped a connection for a protocol violation or a revoked
+  credential, it wrote the error frame straight to the socket, past the
+  outbound queue. Everything still queued behind it was discarded: in the
+  campaign's 201-ping test 168 of 200 pongs arrived, and for a client that
+  had sent a mutation and then a bad frame the `mutateOk` of a write that
+  HAD been applied was lost, leaving the client unable to tell whether it
+  committed. The error is now the connection's last queued frame, so the
+  queue drains in order — earlier replies, then the error, then the close —
+  and no further frame from that client is handled once the error is
+  queued. The queue is bounded (1024 frames, 16 MB) and each send keeps its
+  30 s timeout, so the drain cannot hold a stalled connection open.
 
 ### Security
 

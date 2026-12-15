@@ -756,6 +756,74 @@ async fn subscribe_over_subs_cap_gets_subscribe_err_without_initial_query_update
     Ok(())
 }
 
+// IMP-005 (adversarial round 1): the replies a client is already owed are
+// delivered before the error that ends its connection. Pre-fix the protocol
+// error was written straight to the socket, past the outbound queue, so a
+// client that sent valid frames and then a bad one lost the replies to the
+// valid ones — `mutateOk` for a write that HAD been applied included.
+#[tokio::test]
+async fn queued_replies_are_delivered_before_the_closing_error() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // All sent back-to-back and none read until the end: a committed write,
+    // 150 pings (under the 200-frames-per-10 s limit), then a frame that does
+    // not decode (`limit` is not a query field).
+    send_json(
+        &mut ws,
+        json!({"type": "mutate", "mutId": "m1", "txn": insert_work_item_txn()}),
+    )
+    .await;
+    for _ in 0..150 {
+        send_json(&mut ws, json!({"type": "ping"})).await;
+    }
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q", "query": {"table": "workItems", "limit": 1}}),
+    )
+    .await;
+
+    let mut saw_mutate_ok = false;
+    let mut pongs = 0;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let value: Value = serde_json::from_str(&text)?;
+                match value["type"].as_str().expect("type") {
+                    "mutateOk" => {
+                        assert_eq!(value["mutId"], json!("m1"));
+                        saw_mutate_ok = true;
+                    }
+                    "pong" => {
+                        pongs += 1;
+                        assert!(pongs <= 150, "more pongs than pings were sent");
+                    }
+                    "protocolErr" => {
+                        assert_eq!(value["error"]["code"], json!("BAD_REQUEST"));
+                        break;
+                    }
+                    other => panic!("unexpected frame before the close: {other}"),
+                }
+            }
+            other => panic!("expected the protocolErr before the socket closed, got {other:?}"),
+        }
+    }
+    assert!(
+        saw_mutate_ok,
+        "the reply to a committed write queued before the bad frame must arrive"
+    );
+    assert_eq!(
+        pongs, 150,
+        "every reply queued before the bad frame arrives first"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
 // F2: schedule a one-shot over WS -> scheduleOk with an id; cancel it over the
 // same connection -> scheduleAck ok:true. `afterMs` is set well into the
 // future so the scheduler loop cannot claim+fire the job before our cancel
