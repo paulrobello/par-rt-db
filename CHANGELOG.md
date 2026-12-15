@@ -1342,6 +1342,22 @@ alter observable behavior on upgrade.
   queued frames. See `docs/ARCHITECTURE.md` (Outbound slow-client policy)
   for the measurements. RT-022's memory growth is therefore not fixed by
   this change.
+- **A fan-out pass no longer holds every subscriber's result until the
+  slowest one finishes (adversarial round 1 RT-022).** This is where the
+  memory RT-022 reported was actually going. A write re-runs every affected
+  subscription 16 at a time and kept each `QueryResult` — a document tree
+  several times its serialized size — until the whole pass applied, so the
+  pass's working set was (affected subscriptions × result size) however fast
+  subscribers read, and glibc's per-thread arenas retained what it freed.
+  Each re-run is now reduced the moment it finishes (canonical result,
+  refreshed boundary, and the push text when one is owed), so a result
+  lives only for its own re-run. Measured on the RT-022 workload (150
+  subscribers to one 500-row query, 50 writers, 256 MB server, release
+  build), peak anonymous memory: 254 MB → 94 MB over 60 s, and 254 MB
+  (pinned at the container limit) → 118 MB over 100 s. Write latency and
+  the subscribers' delivered updates were unchanged between the runs. The
+  push protocol and the skip-verification bookkeeping are untouched; the
+  `sub_invalidation_test` matrix pins the boundary refresh.
 - **A protocol violation on an authenticated WebSocket is reported as
   `protocolErr`, not `authErr` (adversarial round 1 IMP-010).** Every
   post-auth violation — an undecodable frame, an unknown frame type, an

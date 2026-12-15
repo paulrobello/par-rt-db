@@ -173,6 +173,12 @@ impl Outbound {
         let Some(text) = serialize(&msg) else {
             return true;
         };
+        self.send_coalesced_text(slot, text)
+    }
+
+    /// [`send_coalesced`](Self::send_coalesced) for a frame that is already
+    /// wire text.
+    pub fn send_coalesced_text(&self, slot: &Arc<OutboundSlot>, text: String) -> bool {
         let size = text.len();
         // Held across the enqueue: a concurrent push for the same
         // subscription must not "replace" a result whose frame never made it
@@ -284,6 +290,24 @@ impl Outbound {
             }),
             rx,
         )
+    }
+}
+
+/// Wire text of the `queryUpdate` that carries `result` for `query_id`, or
+/// `None` (already logged) when the result cannot be serialized.
+pub(crate) fn query_update_text(
+    query_id: &str,
+    result: &crate::query::QueryResult,
+) -> Option<String> {
+    match serde_json::to_value(result) {
+        Ok(result) => serialize(&ServerMessage::QueryUpdate {
+            query_id: query_id.to_string(),
+            result,
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to serialize query result");
+            None
+        }
     }
 }
 

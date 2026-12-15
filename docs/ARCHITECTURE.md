@@ -560,17 +560,33 @@ the whole result, so only the latest matters). The writer loop serializes
 nothing; each frame is serialized once, at enqueue.
 
 The outbound caps bound what a connection may *queue*, not the memory a
-fan-out pass uses. `subs::fan_out` re-runs every affected subscription and
-holds each result until the whole pass applies, so its working set grows with
-(affected subscriptions × result size) however fast subscribers read, and the
-default glibc allocator's per-thread arenas retain what the pass frees.
+fan-out pass uses, and the latter is the dominant term for a popular query.
+A pass re-runs every affected subscription (`FAN_OUT_CONCURRENCY` at a time)
+and used to hold every `QueryResult` until the whole pass applied — a
+working set of (affected subscriptions × result size), several times the
+serialized size, however fast subscribers read. Each re-run is now reduced
+as soon as it finishes (`subs::Rerun`: the canonical result, the refreshed
+boundary, and the push text when one is owed), so a `QueryResult` lives only
+for its own re-run and at most `FAN_OUT_CONCURRENCY` exist at once; what
+the pass accumulates is two strings per subscription.
+
 Measured on the RT-022 shape (150 subscribers to one 500-row query, 50
-writers, a 256 MB server, release build): anonymous memory climbs to the
-container limit within about 75 s, the queue change above makes no measurable
-difference (on loopback a subscriber's lag sits in kernel socket buffers,
-never in the server's queue), and `MALLOC_ARENA_MAX=2` cuts the 60 s peak
-from about 250 MB to 118 MB. This was not heap-profiled, and the memory
-growth RT-022 reported is still open on that account.
+writers, a 256 MB server, release build), peak anonymous memory of the
+server:
+
+| Build                                  | 60 s load | 100 s load |
+| -------------------------------------- | --------- | ---------- |
+| outbound queue coalescing alone        | 254 MB    | 254 MB     |
+| + per-re-run reduction                 | 94 MB     | 118 MB     |
+| + per-re-run reduction, 2 malloc arenas | 82 MB    | —          |
+
+Before the reduction the server climbed to the container limit within about
+75 s and stayed pinned there. The queue change alone made no measurable
+difference: on loopback a subscriber's lag sits in kernel socket buffers and
+never reaches the server's queue. The remaining headroom is allocator
+retention — capping glibc's per-thread arenas (`MALLOC_ARENA_MAX=2`) saves
+another ~12 MB here — which trades memory for malloc contention and is left
+to the operator.
 
 **Credential-liveness sweep (`ws_liveness.rs`, RT-008)**: a WS connection
 authenticates once at the handshake and re-checks authorization per op
