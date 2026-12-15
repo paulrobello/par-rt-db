@@ -1034,12 +1034,21 @@ subscriptions.
   (RT-027); the 4-bytes-per-pixel `max_alloc` stays as a second guard;
   `RTDB_IMAGE_CACHE_BYTES`, `RTDB_IMAGE_CONCURRENCY`,
   `RTDB_IMAGE_DEFAULT_QUALITY`); a request with no transform params is a
-  zero-overhead passthrough, a transformed response carries
-  `Cache-Control: public, max-age=31536000, immutable`.
+  zero-overhead passthrough. Every storage response's `Cache-Control` is
+  set by how the request was authorized (`public_cache_control` /
+  `AUTHED_PRIVATE` in `http_api/storage.rs`): the unsigned opaque URL is
+  `public, max-age=31536000, immutable`; a signed URL is `public,
+  max-age=<seconds left on its signature>`, rounded down; the
+  bearer-authed serve is `private, max-age=60`. The same header lands on
+  the plain serve, on `Range` replies and on transformed renders. The old
+  one-year header on every serve kept a signed URL fresh in caches for a
+  year after `exp`, and `public` on an `Authorization`-bearing response
+  let a shared cache replay it without the token (RT-029).
 - **Signed, time-limited URLs** (ENH-017) are an additive capability on that
   public route: when `?exp=&sig=` are present the route HMAC-verifies (key
   derived from `admin_key`) and enforces expiry (403 on failure); absent,
-  behavior is unchanged. A bearer-authorized
+  behavior is unchanged. A cache may keep the response only until `exp`. A
+  bearer-authorized
   `GET /api/storage/{db}/{id}/signed-url` mints them.
 - **HTTP `Range` requests** (ENH-016, `serve_bytes` in `http_api/storage.rs`):
   `Range: bytes=...` → `206 Partial Content` with `Content-Range`/

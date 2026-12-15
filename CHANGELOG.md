@@ -1354,6 +1354,21 @@ alter observable behavior on upgrade.
 
 ### Security
 
+- **Storage `Cache-Control` follows how the request was authorized
+  (adversarial round 1 RT-029).** Every storage serve — a signed URL, the
+  bearer-authenticated `GET /api/storage/{db}/{id}`, and the unsigned
+  opaque `GET /storage/{id}` — sent `Cache-Control: public,
+  max-age=31536000, immutable`. A signed URL minted for one second
+  therefore stayed fresh in a CDN or browser for a year, past its `exp` and
+  past a later delete, and the `public` directive let a shared cache store
+  a response that was authorized by an `Authorization` header and replay it
+  without the header (RFC 9111 §3.5). A signed URL now answers `public,
+  max-age=<seconds left on the signature>`, rounded down. An authenticated
+  serve answers `private, max-age=60`. The unsigned opaque URL keeps the
+  one-year `immutable` header. The header is the same on the plain serve,
+  on `Range` replies and on transformed renders. A cache that fronted
+  authenticated storage serves for longer than a minute per request now
+  fetches from the origin more often.
 - **Live subscriptions are re-authorized on the push path (SEC-301,
   `2d2a2a1`).**
   `fan_out` used to re-check only host-capability tokens and session

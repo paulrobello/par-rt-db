@@ -288,7 +288,9 @@ pub(crate) async fn serve_public_handler(
     // reachable when require-signed mode is off), behavior is unchanged
     // (public by opaque id) — `?sig=` alone is treated as a malformed signed
     // URL, never as a public fetch.
-    if has_exp || has_sig {
+    // `Some(exp)` once a complete, valid, unexpired signature has been
+    // verified; it bounds the response's cache lifetime below.
+    let signed_exp_ms = if has_exp || has_sig {
         let exp_s = q
             .get("exp")
             .ok_or_else(|| RtDbError::forbidden("invalid or expired signature"))?;
@@ -319,7 +321,10 @@ pub(crate) async fn serve_public_handler(
         if !signed_url::verify(&state.limits.signed_url_key, &id, exp, &transform, sig) {
             return Err(RtDbError::forbidden("invalid or expired signature"));
         }
-    }
+        Some(exp)
+    } else {
+        None
+    };
     let db = storage::resolve_db(&state.pool, &id)
         .await?
         .ok_or_else(|| RtDbError::not_found("unknown file"))?;
@@ -329,7 +334,33 @@ pub(crate) async fn serve_public_handler(
         return Err(RtDbError::forbidden("signed url required"));
     }
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    serve_bytes(&state, &db, &id, &q, range).await
+    let cache_control = public_cache_control(signed_exp_ms);
+    serve_bytes(&state, &db, &id, &q, range, &cache_control).await
+}
+
+/// Unsigned opaque public serve: any change to a stored blob produces a fresh
+/// id, so a cached response is always valid.
+const PUBLIC_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+/// Bearer-authed serve. `private` because RFC 9111 lets a shared cache store
+/// and replay a response marked `public` without the `Authorization` header
+/// that authorized it. A private cache (the caller's own browser) may reuse
+/// the response for a minute, so a revoked token or a deleted blob reaches
+/// that browser on its next request after the window.
+const AUTHED_PRIVATE: &str = "private, max-age=60";
+
+/// `Cache-Control` for a serve on the public route. A signed URL is public
+/// too (it exists to be embedded and fetched by anyone), but a cache must
+/// drop it when the signature expires, so its lifetime is the time left on
+/// `exp` — under the one-year header a 1-second URL stayed fresh for a year.
+fn public_cache_control(signed_exp_ms: Option<i64>) -> String {
+    match signed_exp_ms {
+        None => PUBLIC_IMMUTABLE.to_string(),
+        Some(exp) => format!(
+            "public, max-age={}",
+            signed_url::cache_max_age_secs(exp, now_ms())
+        ),
+    }
 }
 
 /// Per-row READ authorization: `blob_owner == None` allows every caller;
@@ -395,19 +426,20 @@ pub(crate) async fn serve_authed_handler(
         .ok_or_else(|| RtDbError::not_found("unknown file"))?;
     enforce_blob_owner(&principal, &meta.owner_id)?;
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    serve_bytes(&state, &db, &id, &q, range).await
+    serve_bytes(&state, &db, &id, &q, range, AUTHED_PRIVATE).await
 }
 
+/// Builds the serve response. `cache_control` is set by the caller from how
+/// the request was authorized ([`public_cache_control`] / [`AUTHED_PRIVATE`])
+/// and lands on every response shape below, including `Range` replies.
 async fn serve_bytes(
     state: &Arc<AppState>,
     db: &str,
     id: &str,
     q: &HashMap<String, String>,
     range_header: Option<&str>,
+    cache_control: &str,
 ) -> Result<Response, RtDbError> {
-    // Immutable: serve URLs are opaque ids (no enumeration), and any change to
-    // a stored blob produces a fresh id, so a cached response is always valid.
-    const IMMUTABLE: &str = "public, max-age=31536000, immutable";
     // Parse params (None ⇒ passthrough); honor the enabled kill switch.
     let params = TransformParams::parse(q, state.limits.image.cfg())?;
     let resolved = match params {
@@ -434,14 +466,14 @@ async fn serve_bytes(
     if supports_range {
         let raw_range = range_header.map(str::trim).filter(|s| !s.is_empty());
         if let Some(raw_range) = raw_range {
-            return build_range_response(&state.pool, db, id, raw_range, IMMUTABLE).await;
+            return build_range_response(&state.pool, db, id, raw_range, cache_control).await;
         }
     }
     match resolved {
         Some(Resolved::Transformed(cached)) => build_serve_response(
             cached.bytes.to_vec(),
             cached.content_type,
-            IMMUTABLE,
+            cache_control,
             supports_range,
             range_header,
         ),
@@ -451,7 +483,7 @@ async fn serve_bytes(
         }) => build_serve_response(
             bytes.to_vec(),
             &content_type,
-            IMMUTABLE,
+            cache_control,
             supports_range,
             range_header,
         ),
@@ -486,7 +518,7 @@ async fn serve_bytes(
                     Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, served_ct)
-                        .header(header::CACHE_CONTROL, IMMUTABLE)
+                        .header(header::CACHE_CONTROL, cache_control)
                         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                         .header(header::CONTENT_DISPOSITION, disposition)
                         .header(header::ACCEPT_RANGES, ACCEPT_RANGES_BYTES)
@@ -508,7 +540,7 @@ async fn serve_bytes(
                     build_serve_response(
                         raw.to_vec(),
                         &content_type,
-                        IMMUTABLE,
+                        cache_control,
                         supports_range,
                         range_header,
                     )
@@ -531,7 +563,7 @@ async fn build_range_response(
     db: &str,
     id: &str,
     raw_range: &str,
-    cache_control: &'static str,
+    cache_control: &str,
 ) -> Result<Response, RtDbError> {
     // Cheap total via octet_length — does not materialize the bytea.
     let total = match storage::total_bytes(pool, db, id).await? {
@@ -1022,5 +1054,42 @@ mod range_tests {
             resolve_byte_range(Some("bytes=0_9"), 100),
             RangeOutcome::Full
         ));
+    }
+}
+
+#[cfg(test)]
+mod cache_control_tests {
+    use super::{AUTHED_PRIVATE, PUBLIC_IMMUTABLE, public_cache_control};
+
+    fn max_age(value: &str) -> u64 {
+        value
+            .split(", ")
+            .find_map(|directive| directive.strip_prefix("max-age="))
+            .expect("max-age directive")
+            .parse()
+            .expect("numeric max-age")
+    }
+
+    // RT-029: the one-year header is for the unsigned opaque URL only. A
+    // signed URL carries the time left on its signature and nothing else that
+    // would let a cache keep it longer.
+    #[test]
+    fn unsigned_public_serve_keeps_the_immutable_header() {
+        assert_eq!(public_cache_control(None), PUBLIC_IMMUTABLE);
+    }
+
+    #[test]
+    fn signed_serve_is_public_only_until_the_signature_expires() {
+        let exp = crate::db::now_ms() + 60_000;
+        let value = public_cache_control(Some(exp));
+        assert!(value.starts_with("public, max-age="), "{value}");
+        assert!(max_age(&value) <= 60, "{value}");
+        assert!(!value.contains("immutable"), "{value}");
+    }
+
+    #[test]
+    fn authed_serve_is_private() {
+        assert!(AUTHED_PRIVATE.starts_with("private, "), "{AUTHED_PRIVATE}");
+        assert!(!AUTHED_PRIVATE.contains("public"), "{AUTHED_PRIVATE}");
     }
 }

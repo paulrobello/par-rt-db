@@ -296,6 +296,157 @@ async fn no_signature_remains_public() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Mint a signed URL for `id` with `ttl_seconds` and return its
+/// `/storage/...?...` path + query, to fetch against the live test addr.
+async fn mint_path(addr: SocketAddr, db: &str, id: &str, bearer: &str, ttl_seconds: u64) -> String {
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/api/storage/{db}/{id}/signed-url"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .query(&[("ttlSeconds", ttl_seconds.to_string())])
+        .send()
+        .await
+        .expect("mint signed url");
+    let url = resp.json::<serde_json::Value>().await.expect("mint json")["url"]
+        .as_str()
+        .expect("url present")
+        .to_string();
+    url[url.find("/storage/").expect("path present")..].to_string()
+}
+
+fn cache_control(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get("cache-control")
+        .and_then(|value| value.to_str().ok())
+        .expect("cache-control header")
+        .to_string()
+}
+
+fn max_age(cache_control: &str) -> u64 {
+    cache_control
+        .split(", ")
+        .find_map(|directive| directive.strip_prefix("max-age="))
+        .expect("max-age directive")
+        .parse()
+        .expect("numeric max-age")
+}
+
+/// Signed URL of `image_id` minted with a transform, as path + query.
+async fn mint_render_path(addr: SocketAddr, db: &str, image_id: &str, bearer: &str) -> String {
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/api/storage/{db}/{image_id}/signed-url"
+        ))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .query(&[("w", "16"), ("ttlSeconds", "60")])
+        .send()
+        .await
+        .expect("mint signed render url");
+    let url = resp.json::<serde_json::Value>().await.expect("mint json")["url"]
+        .as_str()
+        .expect("url present")
+        .to_string();
+    url[url.find("/storage/").expect("path present")..].to_string()
+}
+
+/// RT-029: every serve used the one-year `immutable` header, so a signed URL
+/// stayed fresh in a CDN or browser long after its signature expired. A signed
+/// response is now public only for the time left on the signature — on the
+/// plain serve, a `Range` reply and a transformed render alike — while the
+/// unsigned opaque URL of the same blob keeps the one-year header.
+#[tokio::test]
+async fn signed_serve_cache_lifetime_is_bounded_by_the_signature() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let (id, bytes) = seed(&state, &db).await;
+    let token = mint_token(addr, &db).await;
+
+    let public = reqwest::get(format!("http://{addr}/storage/{id}")).await?;
+    assert_eq!(public.status(), 200);
+    assert_eq!(
+        cache_control(&public),
+        "public, max-age=31536000, immutable"
+    );
+
+    let path = mint_path(addr, &db, &id, &token, 60).await;
+
+    let plain = reqwest::get(format!("http://{addr}{path}")).await?;
+    assert_eq!(plain.status(), 200);
+    let cc = cache_control(&plain);
+    assert_eq!(plain.bytes().await?.as_ref(), &bytes[..]);
+    assert!(cc.starts_with("public, max-age="), "{cc}");
+    assert!((1..=60).contains(&max_age(&cc)), "{cc}");
+    assert!(!cc.contains("immutable"), "{cc}");
+
+    let partial = reqwest::Client::new()
+        .get(format!("http://{addr}{path}"))
+        .header("Range", "bytes=0-3")
+        .send()
+        .await?;
+    assert_eq!(partial.status(), 206);
+    assert!(max_age(&cache_control(&partial)) <= 60);
+
+    // A signed render is a public URL too, bounded the same way.
+    let img = image::RgbImage::from_fn(32, 32, |x, _| image::Rgb([(x * 8) as u8, 64, 128]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    let upload = reqwest::Client::new()
+        .post(format!("http://{addr}/api/storage/{db}"))
+        .bearer_auth(&token)
+        .header("content-type", "image/png")
+        .body(png)
+        .send()
+        .await?;
+    let image_id = upload.json::<serde_json::Value>().await?["id"]
+        .as_str()
+        .expect("uploaded id")
+        .to_string();
+    let render_path = mint_render_path(addr, &db, &image_id, &token).await;
+    let rendered = reqwest::get(format!("http://{addr}{render_path}")).await?;
+    assert_eq!(rendered.status(), 200);
+    assert_eq!(rendered.headers().get("content-type").unwrap(), "image/png");
+    let cc = cache_control(&rendered);
+    assert!(cc.starts_with("public, max-age="), "{cc}");
+    assert!(max_age(&cc) <= 60, "{cc}");
+    Ok(())
+}
+
+/// RT-029: an `Authorization`-bearing response marked `public` may be stored
+/// by a shared cache and replayed without the token (RFC 9111 §3.5). The
+/// authed serve is now `private`, on the plain serve and the `Range` reply.
+#[tokio::test]
+async fn authed_serve_cache_control_is_private() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let (id, bytes) = seed(&state, &db).await;
+    let token = mint_token(addr, &db).await;
+
+    let plain = reqwest::Client::new()
+        .get(format!("http://{addr}/api/storage/{db}/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(plain.status(), 200);
+    let cc = cache_control(&plain);
+    assert_eq!(plain.bytes().await?.as_ref(), &bytes[..]);
+    assert!(cc.starts_with("private, max-age="), "{cc}");
+    assert!(!cc.contains("public"), "{cc}");
+    assert!(!cc.contains("immutable"), "{cc}");
+
+    let partial = reqwest::Client::new()
+        .get(format!("http://{addr}/api/storage/{db}/{id}"))
+        .bearer_auth(&token)
+        .header("Range", "bytes=0-3")
+        .send()
+        .await?;
+    assert_eq!(partial.status(), 206);
+    assert!(cache_control(&partial).starts_with("private, "));
+    Ok(())
+}
+
 #[tokio::test]
 async fn ttl_is_clamped() -> anyhow::Result<()> {
     let state = test_state().await;
