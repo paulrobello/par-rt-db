@@ -45,6 +45,7 @@ public enum ErrorCode: String, Codable, Sendable, CaseIterable {
     /// provider credentials) — a server-state condition, not a fault
     /// (HTTP 503).
     case notConfigured = "NOT_CONFIGURED"
+    case idempotencyMismatch = "IDEMPOTENCY_MISMATCH"
 }
 
 /// Every failure is this envelope: `{code, message, retryAfter?}` on the wire

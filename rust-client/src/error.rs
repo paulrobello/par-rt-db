@@ -60,6 +60,10 @@ pub enum ErrorCode {
     /// `"NOT_CONFIGURED"` (HTTP 503): an optional integration (e.g. OAuth
     /// login) is configured OFF — a server-state condition, not a fault.
     NotConfigured,
+    /// Mirrors server `error::ErrorCode::IdempotencyMismatch`. Serialized
+    /// `"IDEMPOTENCY_MISMATCH"` (HTTP 409): an idempotency key was reused
+    /// with a different payload — use a new key rather than retrying.
+    IdempotencyMismatch,
 }
 
 #[path = "error_codes_gen.rs"]
@@ -72,7 +76,7 @@ impl ErrorCode {
     /// `error_codes_corpus_matches_enum` below, and the exhaustive match in
     /// that test's `corpus_status` makes a variant added without a corpus row
     /// a compile error rather than a silent omission.
-    pub const ALL: [ErrorCode; 17] = [
+    pub const ALL: [ErrorCode; 18] = [
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
         ErrorCode::NotFound,
@@ -90,6 +94,7 @@ impl ErrorCode {
         ErrorCode::MethodNotAllowed,
         ErrorCode::PayloadTooLarge,
         ErrorCode::NotConfigured,
+        ErrorCode::IdempotencyMismatch,
     ];
 }
 
@@ -233,6 +238,7 @@ mod tests {
                 ErrorCode::MethodNotAllowed => 405,
                 ErrorCode::PayloadTooLarge => 413,
                 ErrorCode::NotConfigured => 503,
+                ErrorCode::IdempotencyMismatch => 409,
             }
         }
         let mut from_enum: Vec<(String, u16)> = ErrorCode::ALL

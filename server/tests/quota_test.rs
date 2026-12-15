@@ -184,6 +184,7 @@ async fn mutation_cache_growth_does_not_consume_storage_quota() -> anyhow::Resul
             &state.pool,
             &db,
             &format!("cache-{i}"),
+            "test-payload-hash",
             &[serde_json::json!(payload)],
             300000,
         )

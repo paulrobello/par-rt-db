@@ -2578,6 +2578,25 @@ async fn patch_token_tables_updates_scope_in_place() -> anyhow::Result<()> {
         serde_json::json!("mutateOk")
     );
 
+    // IMP-004: the idempotency-key namespace is the token id — NEVER the
+    // tables allowlist — so a keyed retry after an in-place scope update
+    // still replays the first result instead of re-executing.
+    let keyed = serde_json::json!({"type": "mutate", "mutId": "m-rk", "idempotencyKey": "rk",
+        "txn": {"steps": [{"op": "insert", "table": "t1", "doc": {"name": "keyed"}}]}});
+    send_json(&mut ws, keyed.clone()).await;
+    let ok1 = recv_json(&mut ws).await;
+    assert_eq!(ok1["type"], serde_json::json!("mutateOk"), "got {ok1}");
+    let replayed_id = ok1["results"][0]["id"].clone();
+    let resp = patch_token(addr, &token_id, serde_json::json!(["t1", "t2"])).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    send_json(&mut ws, keyed).await;
+    let ok2 = recv_json(&mut ws).await;
+    assert_eq!(ok2["type"], serde_json::json!("mutateOk"), "got {ok2}");
+    assert_eq!(
+        ok2["results"][0]["id"], replayed_id,
+        "the keyed retry after the scope update must replay, not re-execute"
+    );
+
     // Strictness: unknown fields are a 400; an unknown token id is a 404.
     let resp = reqwest::Client::new()
         .patch(format!("http://{addr}/admin/token/{token_id}"))

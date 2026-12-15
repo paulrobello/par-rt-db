@@ -21,7 +21,8 @@ enum class ErrorCode(val wire: String, val httpStatus: Int) {
     OVERLOADED("OVERLOADED", 503),
     METHOD_NOT_ALLOWED("METHOD_NOT_ALLOWED", 405),
     PAYLOAD_TOO_LARGE("PAYLOAD_TOO_LARGE", 413),
-    NOT_CONFIGURED("NOT_CONFIGURED", 503);
+    NOT_CONFIGURED("NOT_CONFIGURED", 503),
+    IDEMPOTENCY_MISMATCH("IDEMPOTENCY_MISMATCH", 409);
 
     companion object {
         fun fromWire(code: String): ErrorCode? = entries.firstOrNull { it.wire == code }

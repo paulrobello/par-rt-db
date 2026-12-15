@@ -888,6 +888,7 @@ mod tests {
                 principal: PrincipalCtx {
                     user_id: Some("u1".into()),
                     email: Some("u1@example.com".into()),
+                    token_id: None,
                     tables: None,
                     host_capability: None,
                     enqueuer: None,

@@ -40,6 +40,7 @@ class ErrorCode(StrEnum):
     #: in bytes (HTTP 413). HTTP-only.
     PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
     NOT_CONFIGURED = "NOT_CONFIGURED"
+    IDEMPOTENCY_MISMATCH = "IDEMPOTENCY_MISMATCH"
 
 
 _STATUS: dict[ErrorCode, int] = {
@@ -60,6 +61,7 @@ _STATUS: dict[ErrorCode, int] = {
     ErrorCode.METHOD_NOT_ALLOWED: 405,
     ErrorCode.PAYLOAD_TOO_LARGE: 413,
     ErrorCode.NOT_CONFIGURED: 503,
+    ErrorCode.IDEMPOTENCY_MISMATCH: 409,
 }
 
 

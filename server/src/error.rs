@@ -91,6 +91,14 @@ pub enum ErrorCode {
     /// operator configures the feature; a server-state condition, not a
     /// client bug and not a server fault.
     NotConfigured,
+    /// IMP-004: an idempotency key was reused with a DIFFERENT payload — the
+    /// stored dedup row carries a request fingerprint that does not match
+    /// this request, so replaying the cached result would answer the wrong
+    /// mutation. HTTP 409: the key's commit conflicts with this payload;
+    /// the fix is a NEW key (or re-checking what was sent under the old
+    /// one), not a retry. The message names the key. Wire code
+    /// `IDEMPOTENCY_MISMATCH`.
+    IdempotencyMismatch,
 }
 
 /// Optional `Retry-After` hint, in seconds, attached to a `RateLimited` error.
@@ -278,6 +286,7 @@ impl RtDbError {
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::IdempotencyMismatch => StatusCode::CONFLICT,
         }
     }
 }
@@ -685,7 +694,7 @@ mod tests {
     /// variant present in the enum but missing from `ALL` or from
     /// `wire-corpus/error-codes.json`.
     fn generate_error_code_table() -> Vec<(&'static str, u16)> {
-        const ALL: [ErrorCode; 17] = [
+        const ALL: [ErrorCode; 18] = [
             ErrorCode::Unauthorized,
             ErrorCode::Forbidden,
             ErrorCode::NotFound,
@@ -703,6 +712,7 @@ mod tests {
             ErrorCode::MethodNotAllowed,
             ErrorCode::PayloadTooLarge,
             ErrorCode::NotConfigured,
+            ErrorCode::IdempotencyMismatch,
         ];
         fn wire_str(code: ErrorCode) -> &'static str {
             match code {
@@ -723,6 +733,7 @@ mod tests {
                 ErrorCode::MethodNotAllowed => "METHOD_NOT_ALLOWED",
                 ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
                 ErrorCode::NotConfigured => "NOT_CONFIGURED",
+                ErrorCode::IdempotencyMismatch => "IDEMPOTENCY_MISMATCH",
             }
         }
         ALL.iter()

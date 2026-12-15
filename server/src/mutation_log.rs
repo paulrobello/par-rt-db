@@ -37,8 +37,20 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
             "CREATE TABLE IF NOT EXISTS \"{schema}\".mutation_cache_v2 (
             mut_id text PRIMARY KEY,
             result jsonb NOT NULL,
-            expires_at bigint NOT NULL
+            expires_at bigint NOT NULL,
+            payload_hash text
         )"
+        ),
+    )
+    .await?;
+    // IMP-004: the request fingerprint column postdates the table, so existing
+    // databases need the additive ALTER. NULL rows predate the fingerprint
+    // and replay as before (documented tolerance).
+    ensure_module_table(
+        pool,
+        db,
+        format!(
+            "ALTER TABLE \"{schema}\".mutation_cache_v2 ADD COLUMN IF NOT EXISTS payload_hash text"
         ),
     )
     .await?;
@@ -61,12 +73,30 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
 /// form remains for the other callers: the dedup tests, and the ARC-003 race
 /// path in the Mutate arm that re-reads the cached result after a
 /// `is_idempotency_replay` error.
-pub async fn check(pool: &PgPool, db: &str, mut_id: &str) -> Result<Option<Vec<Value>>, RtDbError> {
+/// The verdict of an idempotency-cache read (IMP-004): `Hit` replays the
+/// stored results (fingerprint equal, or a pre-fingerprint legacy row whose
+/// stored hash is NULL), `Mismatch` means the key is live under a DIFFERENT
+/// payload and answering it would replay the wrong mutation, `Absent` means
+/// the key is free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdemLookup {
+    Hit(Vec<Value>),
+    Mismatch,
+    Absent,
+}
+
+pub async fn check(
+    pool: &PgPool,
+    db: &str,
+    mut_id: &str,
+    payload_hash: &str,
+) -> Result<IdemLookup, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
 
-    let row: Option<(Value,)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT result FROM \"{schema}\".mutation_cache_v2 WHERE mut_id = $1 AND expires_at > $2"
+    let row: Option<(Value, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT result, payload_hash FROM \"{schema}\".mutation_cache_v2 \
+         WHERE mut_id = $1 AND expires_at > $2"
     )))
     .bind(mut_id)
     .bind(now_ms())
@@ -74,14 +104,21 @@ pub async fn check(pool: &PgPool, db: &str, mut_id: &str) -> Result<Option<Vec<V
     .await?;
 
     match row {
-        Some((value,)) => {
+        Some((value, stored_hash)) => {
+            // IMP-004: a stored NULL hash predates the fingerprint column —
+            // replay it (the first post-upgrade reuse under that key keeps
+            // the pre-upgrade semantics rather than manufacturing a
+            // mismatch).
+            if stored_hash.is_some() && stored_hash.as_deref() != Some(payload_hash) {
+                return Ok(IdemLookup::Mismatch);
+            }
             let results: Vec<Value> = serde_json::from_value(value).map_err(|err| {
                 tracing::error!(error = %err, db, mut_id, "failed to deserialize cached mutation result");
                 RtDbError::internal("failed to read cached mutation result")
             })?;
-            Ok(Some(results))
+            Ok(IdemLookup::Hit(results))
         }
-        None => Ok(None),
+        None => Ok(IdemLookup::Absent),
     }
 }
 
@@ -207,6 +244,7 @@ pub async fn store_on(
     conn: &mut sqlx::PgConnection,
     db: &str,
     mut_id: &str,
+    payload_hash: &str,
     results: &[Value],
     ttl_ms: i64,
 ) -> Result<bool, RtDbError> {
@@ -230,13 +268,14 @@ pub async fn store_on(
     .await?;
 
     let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(format!(
-        "INSERT INTO \"{schema}\".mutation_cache_v2 (mut_id, result, expires_at) VALUES ($1, $2, $3)
+        "INSERT INTO \"{schema}\".mutation_cache_v2 (mut_id, result, expires_at, payload_hash) VALUES ($1, $2, $3, $4)
          ON CONFLICT (mut_id) DO NOTHING
          RETURNING mut_id"
     )))
     .bind(mut_id)
     .bind(value)
     .bind(expires_at)
+    .bind(payload_hash)
     .fetch_optional(conn)
     .await?;
     Ok(row.is_some())
@@ -246,10 +285,12 @@ pub async fn store_on(
 /// as a safety net only — the per-db committer already serializes every
 /// mutation for `db`, so two concurrent stores of the same `mut_id` cannot
 /// actually happen.
+#[allow(clippy::too_many_arguments)]
 pub async fn store(
     pool: &PgPool,
     db: &str,
     mut_id: &str,
+    payload_hash: &str,
     results: &[Value],
     ttl_ms: i64,
 ) -> Result<(), RtDbError> {
@@ -262,12 +303,13 @@ pub async fn store(
     })?;
 
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO \"{schema}\".mutation_cache_v2 (mut_id, result, expires_at) VALUES ($1, $2, $3)
+        "INSERT INTO \"{schema}\".mutation_cache_v2 (mut_id, result, expires_at, payload_hash) VALUES ($1, $2, $3, $4)
          ON CONFLICT (mut_id) DO NOTHING"
     )))
     .bind(mut_id)
     .bind(value)
     .bind(expires_at)
+    .bind(payload_hash)
     .execute(pool)
     .await?;
     Ok(())

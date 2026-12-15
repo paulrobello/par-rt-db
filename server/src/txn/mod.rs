@@ -321,6 +321,19 @@ pub fn is_idempotency_replay(err: &RtDbError) -> bool {
     err.code == ErrorCode::Internal && err.message == IDEMPOTENCY_REPLAY_MSG
 }
 
+/// IMP-004: the request fingerprint stored alongside an idempotency key —
+/// the canonical serialization of the parsed transaction, so the same
+/// logical payload hashes identically on every replica and every replay.
+/// A key reused with a DIFFERENT fingerprint is `IDEMPOTENCY_MISMATCH`,
+/// never a stale replay.
+pub(crate) fn idempotency_payload_hash(txn: &Transaction) -> Result<String, RtDbError> {
+    let canonical = serde_json::to_string(txn).map_err(|err| {
+        tracing::error!(error = %err, "failed to serialize transaction for fingerprinting");
+        RtDbError::internal("failed to fingerprint transaction")
+    })?;
+    Ok(crate::db::sha256_hex(&canonical))
+}
+
 /// ENH-047: which post-commit taps `execute_txn_with_side` has already
 /// satisfied IN the write's transaction. When `audit`/`webhooks` are set, the
 /// audit-log and webhook-delivery INSERTs run on the open transaction before
@@ -424,12 +437,21 @@ pub(crate) async fn execute_txn_with_side(
             admission::check_quiesce_admission(pool, db, preamble.check_quiesce).await?;
 
         let mut tx = pool.begin().await?;
+        // IMP-004: compute the fingerprint once when a key is present — it
+        // rides both the preamble's cache read (mismatch verdict) and the
+        // tail's dedup-row insert.
+        let payload_hash = if idem.is_some() {
+            Some(idempotency_payload_hash(txn)?)
+        } else {
+            None
+        };
         match admission::run_mutate_preamble(
             &mut tx,
             db,
             pg_schema_name.as_str(),
             preamble,
             admission_generation,
+            payload_hash.as_deref(),
         )
         .await?
         {
@@ -441,6 +463,17 @@ pub(crate) async fn execute_txn_with_side(
                     results,
                     write_set: WriteSet::default(),
                 });
+            }
+            // IMP-004: the key is live under a DIFFERENT payload — replaying
+            // would answer the wrong mutation. Rolled back, nothing commits;
+            // a 409 that names the key.
+            TxnAdmission::Mismatch => {
+                tx.rollback().await?;
+                let key = idem.map(|(key, _)| key).unwrap_or_default();
+                return Err(RtDbError::new(
+                    ErrorCode::IdempotencyMismatch,
+                    format!("idempotency key '{key}' was already used with a different payload"),
+                ));
             }
             // Fenced off (read-only freeze / quiesce / generation change):
             // rolled back, nothing commits.
@@ -466,7 +499,9 @@ pub(crate) async fn execute_txn_with_side(
         }
         steps::run_steps(&mut sctx, &txn.steps).await?;
 
-        write_txn_tail(&mut sctx, idem, side).await?;
+        let idem_with_hash =
+            idem.map(|(key, ttl)| (key, ttl, payload_hash.as_deref().unwrap_or_default()));
+        write_txn_tail(&mut sctx, idem_with_hash, side).await?;
 
         // All asynchronous document, dedup and outbox work is still rollbackable here.
         if deadline.is_some_and(|value| now_ms() >= value) {
@@ -485,7 +520,7 @@ pub(crate) async fn execute_txn_with_side(
 /// stamp. Any failure propagates and rolls the whole write back.
 async fn write_txn_tail(
     sctx: &mut StepCtx<'_>,
-    idem: Option<(&str, i64)>,
+    idem: Option<(&str, i64, &str)>,
     side: TxnSideWrites,
 ) -> Result<(), RtDbError> {
     // ARC-003: record the dedup row in the SAME transaction as the writes,
@@ -494,9 +529,9 @@ async fn write_txn_tail(
     // resubmit re-apply an already-committed mutation. A `false` return
     // means the key was already committed; rolling back here leaves the
     // first execution's result in place for the caller to replay.
-    if let Some((key, ttl)) = idem {
+    if let Some((key, ttl, hash)) = idem {
         let inserted =
-            crate::mutation_log::store_on(sctx.tx, sctx.db, key, sctx.results, ttl).await?;
+            crate::mutation_log::store_on(sctx.tx, sctx.db, key, hash, sctx.results, ttl).await?;
         if !inserted {
             return Err(RtDbError::internal(IDEMPOTENCY_REPLAY_MSG));
         }

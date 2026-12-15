@@ -83,7 +83,8 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
         "CREATE TABLE \"{schema_name}\".mutation_cache_v2 (
             mut_id text PRIMARY KEY,
             result jsonb NOT NULL,
-            expires_at bigint NOT NULL
+            expires_at bigint NOT NULL,
+            payload_hash text
         )"
     )))
     .execute(&mut *tx)

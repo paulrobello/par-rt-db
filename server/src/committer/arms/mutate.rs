@@ -21,8 +21,20 @@ pub(in crate::committer) async fn handle_mutate(
     // Encode EVERY caller class, not just hosts: arbitrary legacy keys cannot
     // address the host tuple. The cache is transient (default TTL five minutes).
     // Upgrade all replicas together; old raw cache keys are not retry identities.
+    // IMP-004: the namespace is the STABLE principal identity — the machine
+    // token's id (or a user's uid), never the `tables` allowlist. An in-place
+    // scope update (PATCH /admin/token/{id}) must not shift a key's identity,
+    // or a keyed retry after the patch would re-execute instead of replaying.
     let idempotency_key = idempotency_key.map(|key| {
-        serde_json::json!([principal_ctx.host_capability, principal_ctx.tables, key]).to_string()
+        serde_json::json!([
+            principal_ctx.host_capability,
+            principal_ctx
+                .token_id
+                .clone()
+                .or(principal_ctx.user_id.clone()),
+            key
+        ])
+        .to_string()
     });
 
     // Per-database read-only freeze: after the idempotency replay (a retry of
@@ -96,21 +108,36 @@ pub(in crate::committer) async fn handle_mutate(
             // A previous execution already committed under this key (its
             // dedup row raced ours inside the serialized turn). Replay the
             // stored result with an empty write set — no second fan-out.
+            // IMP-004: the race replay also honors the fingerprint — the
+            // raced twin was by construction the same forwarded payload,
+            // but a mismatching row answers IDEMPOTENCY_MISMATCH instead
+            // of the wrong mutation's result.
             let key = idempotency_key.as_deref().unwrap_or_default();
-            let results = mutation_log::check(&ctx.pool, &ctx.db, key)
-                .await?
-                .ok_or_else(|| {
+            let payload_hash = crate::txn::idempotency_payload_hash(&txn)?;
+            match mutation_log::check(&ctx.pool, &ctx.db, key, &payload_hash).await? {
+                mutation_log::IdemLookup::Hit(results) => {
+                    return Ok(TxnOutcome {
+                        results,
+                        write_set: WriteSet::default(),
+                    });
+                }
+                mutation_log::IdemLookup::Mismatch => {
+                    return Err(RtDbError::new(
+                        crate::error::ErrorCode::IdempotencyMismatch,
+                        format!(
+                            "idempotency key '{key}' was already used with a different payload"
+                        ),
+                    ));
+                }
+                mutation_log::IdemLookup::Absent => {
                     tracing::error!(
                         db = %ctx.db,
                         key,
                         "idempotency replay flagged but no cached result found"
                     );
-                    RtDbError::internal("failed to read cached mutation result")
-                })?;
-            return Ok(TxnOutcome {
-                results,
-                write_set: WriteSet::default(),
-            });
+                    return Err(RtDbError::internal("failed to read cached mutation result"));
+                }
+            }
         }
         Err(err) => return Err(err),
     };

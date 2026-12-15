@@ -26,4 +26,5 @@ const (
 	CodeMethodNotAllowed    = errors.CodeMethodNotAllowed
 	CodePayloadTooLarge     = errors.CodePayloadTooLarge
 	CodeNotConfigured       = errors.CodeNotConfigured
+	CodeIdempotencyMismatch = errors.CodeIdempotencyMismatch
 )

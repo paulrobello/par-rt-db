@@ -661,6 +661,7 @@ async fn spec_bounds_and_allowlist_rejected() -> anyhow::Result<()> {
     let scoped = PrincipalCtx {
         user_id: None,
         email: None,
+        token_id: None,
         tables: Some(vec!["projects".to_string()]),
         host_capability: None,
         enqueuer: None,

@@ -23,7 +23,8 @@ export type RtDbErrorCode =
   | "OVERLOADED"
   | "METHOD_NOT_ALLOWED"
   | "PAYLOAD_TOO_LARGE"
-  | "NOT_CONFIGURED";
+  | "NOT_CONFIGURED"
+  | "IDEMPOTENCY_MISMATCH";
 
 /**
  * Every {@link RtDbErrorCode}, in fixture order — the closed set, generated
@@ -47,4 +48,5 @@ export const ALL_ERROR_CODES: readonly RtDbErrorCode[] = [
   "METHOD_NOT_ALLOWED",
   "PAYLOAD_TOO_LARGE",
   "NOT_CONFIGURED",
+  "IDEMPOTENCY_MISMATCH",
 ];

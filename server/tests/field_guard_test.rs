@@ -143,6 +143,7 @@ fn user(id: &str) -> PrincipalCtx {
     PrincipalCtx {
         user_id: Some(id.into()),
         email: None,
+        token_id: None,
         tables: None,
         host_capability: None,
         enqueuer: None,

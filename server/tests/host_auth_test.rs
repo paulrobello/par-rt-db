@@ -2066,6 +2066,7 @@ fn principal_ctx_capability_round_trips_and_defaults_to_none() {
     let ctx = PrincipalCtx {
         user_id: None,
         email: None,
+        token_id: None,
         tables: None,
         host_capability: Some(HostCapability::ParMeshV1 {
             host: "macdaddy".to_string(),

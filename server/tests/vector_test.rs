@@ -1279,6 +1279,7 @@ async fn vector_search_paginate_pages_reconstruct_the_unpaginated_ranking() {
     let ctx = PrincipalCtx {
         user_id: Some("u1".to_string()),
         email: None,
+        token_id: None,
         tables: None,
         host_capability: None,
         enqueuer: None,
@@ -1549,6 +1550,7 @@ async fn hybrid_search_paginate_binds_after_the_owner_predicate() {
     let ctx = PrincipalCtx {
         user_id: Some("u1".to_string()),
         email: None,
+        token_id: None,
         tables: None,
         host_capability: None,
         enqueuer: None,

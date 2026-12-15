@@ -42,6 +42,7 @@ async fn run(f: &Fixture, steps: Vec<Step>) -> Result<TxnOutcome, RtDbError> {
     let ctx = PrincipalCtx {
         user_id: Some("u".into()),
         email: None,
+        token_id: None,
         tables: None,
         host_capability: None,
         enqueuer: None,

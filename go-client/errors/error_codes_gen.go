@@ -43,6 +43,8 @@ const (
 	CodePayloadTooLarge ErrorCode = "PAYLOAD_TOO_LARGE"
 	//
 	CodeNotConfigured ErrorCode = "NOT_CONFIGURED"
+	//
+	CodeIdempotencyMismatch ErrorCode = "IDEMPOTENCY_MISMATCH"
 )
 
 // httpStatus mirrors wire-corpus/error-codes.json's {code, httpStatus}
@@ -65,6 +67,7 @@ var httpStatus = map[ErrorCode]int{
 	CodeMethodNotAllowed:    405,
 	CodePayloadTooLarge:     413,
 	CodeNotConfigured:       503,
+	CodeIdempotencyMismatch: 409,
 }
 
 // AllCodes is the closed set, in fixture order.
@@ -87,5 +90,6 @@ func AllCodes() []ErrorCode {
 		CodeMethodNotAllowed,
 		CodePayloadTooLarge,
 		CodeNotConfigured,
+		CodeIdempotencyMismatch,
 	}
 }

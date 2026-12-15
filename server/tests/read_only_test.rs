@@ -914,6 +914,7 @@ async fn quiesce_pauses_mutation_log_cleanup() -> anyhow::Result<()> {
         &state.pool,
         &db_name,
         "mut-quiesce-1",
+        "test-payload-hash",
         &[json!({"ok": true})],
         60_000,
     )

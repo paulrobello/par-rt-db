@@ -35,6 +35,9 @@ pub(crate) enum TxnAdmission {
     /// Idempotency-cache hit: a previous execution already committed under
     /// this key. Replay these stored results verbatim instead of executing.
     Replay(Vec<serde_json::Value>),
+    /// IMP-004: the key is live under a DIFFERENT payload fingerprint.
+    /// Answering with the stored result would replay the wrong mutation.
+    Mismatch,
     /// Fenced off: read-only freeze, quiesce, or a quiesce-generation change
     /// behind the admission's back. Surface `READ_ONLY`.
     ReadOnly,
@@ -128,6 +131,7 @@ pub(crate) async fn run_mutate_preamble(
     pg_schema_name: &str,
     preamble: MutatePreamble<'_>,
     admission_generation: Option<i64>,
+    payload_hash: Option<&str>,
 ) -> Result<TxnAdmission, RtDbError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(quiesce_key(db))
@@ -165,17 +169,35 @@ pub(crate) async fn run_mutate_preamble(
          COALESCE((SELECT quiesced FROM rtdb_auth.databases WHERE name = $2), FALSE), \
          COALESCE((SELECT quiesce_generation FROM rtdb_auth.databases WHERE name = $2), 0), \
          (SELECT result FROM \"{pg_schema_name}\".mutation_cache_v2 \
+          WHERE mut_id = $3 AND expires_at > $4), \
+         (SELECT payload_hash FROM \"{pg_schema_name}\".mutation_cache_v2 \
           WHERE mut_id = $3 AND expires_at > $4)"
     );
-    let row: (String, bool, bool, i64, Option<serde_json::Value>) =
-        sqlx::query_as(sqlx::AssertSqlSafe(combined))
-            .bind(STATEMENT_TIMEOUT_MS.to_string())
-            .bind(db)
-            .bind(preamble.idem_key)
-            .bind(now_ms())
-            .fetch_one(&mut *tx)
-            .await?;
+    let row: (
+        String,
+        bool,
+        bool,
+        i64,
+        Option<serde_json::Value>,
+        Option<String>,
+    ) = sqlx::query_as(sqlx::AssertSqlSafe(combined))
+        .bind(STATEMENT_TIMEOUT_MS.to_string())
+        .bind(db)
+        .bind(preamble.idem_key)
+        .bind(now_ms())
+        .fetch_one(&mut *tx)
+        .await?;
     if let Some(value) = row.4 {
+        // IMP-004: a stored fingerprint that differs from this request's
+        // means the key is live under a DIFFERENT payload — mismatch, never
+        // replay. A stored NULL predates the fingerprint column and keeps
+        // the pre-upgrade replay semantics.
+        if let Some(expected) = payload_hash {
+            let stored = row.5.as_deref();
+            if stored.is_some() && stored != Some(expected) {
+                return Ok(TxnAdmission::Mismatch);
+            }
+        }
         let results: Vec<serde_json::Value> = serde_json::from_value(value).map_err(|err| {
             tracing::error!(error = %err, db, "failed to deserialize cached mutation result");
             RtDbError::internal("failed to read cached mutation result")

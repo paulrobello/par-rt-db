@@ -861,6 +861,7 @@ async fn inspector_snapshots_subscriptions_and_per_db_counters() -> anyhow::Resu
             PrincipalCtx {
                 user_id: Some("user-1".to_string()),
                 email: Some("user-1@example.com".to_string()),
+                token_id: None,
                 tables: None,
                 host_capability: None,
                 enqueuer: None,

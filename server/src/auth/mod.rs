@@ -156,6 +156,7 @@ pub async fn resolve_enqueuer(
             return Ok(PrincipalCtx {
                 user_id: Some(enqueuer.user_id.clone()),
                 email: None,
+                token_id: None,
                 tables: None,
                 host_capability: None,
                 enqueuer: Some(enqueuer.clone()),
@@ -176,6 +177,7 @@ pub async fn resolve_enqueuer(
         Ok(PrincipalCtx {
             user_id: Some(enqueuer.user_id.clone()),
             email: Some(email.clone()),
+            token_id: None,
             tables: None,
             host_capability: None,
             enqueuer: Some(enqueuer.clone()),
@@ -410,6 +412,13 @@ pub async fn session_still_valid(pool: &PgPool, principal: &Principal) -> Result
 pub struct PrincipalCtx {
     pub user_id: Option<String>,
     pub email: Option<String>,
+    /// IMP-004: the machine token's stable id, threaded so the idempotency
+    /// key namespace keys on an identity that does NOT move when the token's
+    /// `tables` allowlist is updated in place (PATCH /admin/token/{id} — the
+    /// namespace must not shift, or a keyed retry after the patch re-executes
+    /// instead of replaying). `None` for user/bypass contexts.
+    #[serde(default)]
+    pub token_id: Option<String>,
     pub tables: Option<Vec<String>>,
     /// Host machine authorization (host-machine-auth Task 1): the machine
     /// token's capability, threaded so enforcement (Task 2) and forwarded
@@ -465,6 +474,7 @@ impl PrincipalCtx {
         PrincipalCtx {
             user_id: None,
             email: None,
+            token_id: None,
             tables: None,
             host_capability: None,
             enqueuer: None,
@@ -498,6 +508,7 @@ impl Principal {
             } => PrincipalCtx {
                 user_id: Some(user_id.clone()),
                 email: email.clone(),
+                token_id: None,
                 tables: None,
                 host_capability: None,
                 enqueuer: self.enqueuer(),
@@ -505,12 +516,14 @@ impl Principal {
                 session_hash: session_hash.clone(),
             },
             Principal::Machine {
+                token_id,
                 tables,
                 host_capability,
                 ..
             } => PrincipalCtx {
                 user_id: None,
                 email: None,
+                token_id: Some(token_id.clone()),
                 tables: tables.clone(),
                 host_capability: host_capability.clone(),
                 enqueuer: None,

@@ -212,6 +212,22 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **Idempotency-key payload mismatch detection — new `IDEMPOTENCY_MISMATCH`
+  wire code (IMP-004).** An idempotency key reused with a DIFFERENT payload
+  used to silently replay the first mutation's result: the dedup table
+  stored key → result with no request fingerprint. Each dedup row now also
+  stores the canonical serialization hash of its transaction; a key reused
+  with a differing fingerprint answers `409 IDEMPOTENCY_MISMATCH` naming
+  the key — the fix is a new key, not a retry. Same-key/same-payload
+  replays unchanged; rows written before the fingerprint column carry NULL
+  and keep the pre-upgrade replay semantics. The key namespace is now the
+  principal's stable identity (`[hostCapability, tokenId or userId,
+  rawKey]`) instead of the token's tables allowlist, so an in-place token
+  scope update (`PATCH /admin/token/{id}`) never shifts a key's identity —
+  a keyed retry after the patch replays instead of re-executing. One new
+  wire error code: a client switching exhaustively on the code type needs
+  the new case; carried by `error-codes.json` and mirrored in all six
+  clients' error-code types.
 - **`PATCH /admin/token/{tokenId}` replaces a machine token's table scope in
   place (production ask, the-cube 2026-12-15).** A machine token minted with
   a `tables` allowlist could not gain a later-created table without minting
