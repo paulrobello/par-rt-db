@@ -2816,3 +2816,70 @@ async fn patch_config_rejects_session_ttl_above_ceiling() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+// ===== RT-032: POST /admin/logout invalidates the session when it arrives
+// as the Authorization bearer, not just as the cookie (adversarial round 1).
+#[tokio::test]
+async fn logout_invalidates_bearer_presented_session() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    // Log in with the admin key to mint a session cookie value.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/admin/login"))
+        .json(&serde_json::json!({"adminKey": "test-admin-key"}))
+        .send()
+        .await?;
+    assert!(
+        matches!(
+            resp.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT
+        ),
+        "login answered {}",
+        resp.status()
+    );
+    let cookie = resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .and_then(|v| v.strip_prefix("rtdb_session="))
+        .expect("session cookie")
+        .to_string();
+
+    // The session works as a bearer before logout.
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/admin/dbs"))
+        .header("Authorization", format!("Bearer {cookie}"))
+        .send()
+        .await?;
+    assert!(
+        matches!(
+            resp.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT
+        ),
+        "bearer session works, got {}",
+        resp.status()
+    );
+
+    // Logout with the session as the bearer.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/admin/logout"))
+        .header("Authorization", format!("Bearer {cookie}"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // The bearer session must now be dead.
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/admin/dbs"))
+        .header("Authorization", format!("Bearer {cookie}"))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "bearer session must be invalid after bearer logout"
+    );
+    Ok(())
+}

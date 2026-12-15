@@ -837,6 +837,12 @@ alter observable behavior on upgrade.
   and a minted URL's expiry (up to 7 days) outlived the grant. The mint now
   re-verifies the granted doc (gone row → generic 401) and clamps the
   URL's expiry to the grant's own.
+- **`POST /admin/logout` also invalidates the bearer-presented session
+  (adversarial round 1 RT-032).** The route only consulted the session
+  cookie, so a logout that presented the session as the `Authorization`
+  bearer returned 204 while the session stayed valid. The bearer session
+  row is now deleted too; a bearer holding the admin key itself remains a
+  harmless no-op.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

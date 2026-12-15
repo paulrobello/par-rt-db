@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Query as QueryParams, State};
-use axum::http::{HeaderMap, StatusCode, header::SET_COOKIE};
+use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::SET_COOKIE};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -132,6 +132,16 @@ pub(super) async fn admin_logout(
         && let Err(err) = auth::session::delete_admin_session(&state.pool, token).await
     {
         tracing::warn!(error = %err, "admin: failed to delete admin session at logout");
+    }
+    // RT-032: admin surfaces also accept the session as the Authorization
+    // bearer, so a logout presented that way must invalidate the session
+    // too. delete_admin_session hashes-and-looks-up, so a bearer holding the
+    // admin KEY itself hashes to no session row and is a harmless no-op.
+    if let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(token) = value.strip_prefix("Bearer ")
+        && let Err(err) = auth::session::delete_admin_session(&state.pool, token).await
+    {
+        tracing::warn!(error = %err, "admin: failed to delete bearer session at logout");
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut()
