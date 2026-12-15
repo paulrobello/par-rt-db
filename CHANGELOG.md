@@ -1309,6 +1309,14 @@ alter observable behavior on upgrade.
   documented it upstream to par-mesh (SEC-005, `cc9ab0c`), and pinned the
   rate-limit clock and the lease-lock poll, fixing two Release-flake sources
   (`0f6a19c`).
+- **A subscribe refused by `RTDB_MAX_SUBS_PER_DB` ships no result
+  (adversarial round 1 RT-024).** The committer's Subscribe arm ran the
+  initial query and queued its `queryUpdate` before checking the per-db
+  subscription cap, so an over-cap client received a full result and then
+  `subscribeErr` `QUOTA_EXCEEDED` for the same `queryId` — data that was
+  never kept live — and every refused subscribe still cost one query. The
+  cap check now runs first: an over-cap subscribe is answered with
+  `subscribeErr` alone and runs no query.
 
 ### Security
 

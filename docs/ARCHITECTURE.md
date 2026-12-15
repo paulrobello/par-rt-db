@@ -1055,9 +1055,10 @@ a shared instance.
 - **Tables**: `SchemaDef::check_table_quota` at the admin push-schema handler
   + `handle_migrate` (**not** in `ddl::push_schema`, which the test harness's
   `fresh_db` calls regardless of caps).
-- **Subs**: `SubscriptionManager::count_for_db` checked in
-  `handle_subscribe` before `register` (`SubscribeErr`, connection stays
-  open).
+- **Subs**: `SubscriptionManager::count_for_db` checked at the top of
+  `handle_subscribe` — before the initial query runs, not only before
+  `register` — so a refused subscribe costs no query and ships no result
+  (`SubscribeErr`, connection stays open).
 - **Storage**: a per-db usage cache (`quota::UsageCache`,
   `Arc<RwLock<HashMap>>` on `AppState` + cloned into `CommitterCtx`) measured
   by a `SUM(pg_total_relation_size)` query (heap + indexes + TOAST + the

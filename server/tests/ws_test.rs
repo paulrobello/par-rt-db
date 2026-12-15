@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
@@ -588,6 +590,90 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
         saw_auth_err,
         "expected an authErr for exceeding the rate limit"
     );
+    Ok(())
+}
+
+// RT-024 (adversarial round 1): a subscribe refused by `maxSubsPerDb` gets
+// only `subscribeErr`. Pre-fix the committer ran the query and queued the
+// initial `QueryUpdate` before the cap check, so the client saw a result and
+// then an error for the same queryId — data that was never kept live — and
+// every refused subscribe still cost a full query.
+#[tokio::test]
+async fn subscribe_over_subs_cap_gets_subscribe_err_without_initial_query_update()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    state
+        .runtime
+        .hot
+        .store(Arc::new(rtdb_server::config::HotConfig {
+            max_subs_per_db: 2,
+            ..crate::common::test_hot()
+        }));
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    for qid in ["q1", "q2"] {
+        send_json(
+            &mut ws,
+            json!({"type": "subscribe", "queryId": qid, "query": {"table": "workItems"}}),
+        )
+        .await;
+        let msg = recv_json(&mut ws).await;
+        assert_eq!(
+            msg["type"],
+            json!("queryUpdate"),
+            "still under the cap of 2"
+        );
+        assert_eq!(msg["queryId"], json!(qid));
+    }
+
+    // The third subscribe is over the cap: the FIRST frame back must be the
+    // refusal — no initial result may precede it.
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q3", "query": {"table": "workItems"}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("subscribeErr"));
+    assert_eq!(msg["queryId"], json!("q3"));
+    assert_eq!(msg["error"]["code"], json!("QUOTA_EXCEEDED"));
+
+    // A write that changes every `workItems` result reaches the two live
+    // subscriptions only — the refused one was never registered.
+    let mut writer = ws_connect(addr).await;
+    auth(&mut writer, &token, &db).await;
+    send_json(
+        &mut writer,
+        json!({"type": "mutate", "mutId": "m1", "txn": insert_work_item_txn()}),
+    )
+    .await;
+    let reply = recv_json(&mut writer).await;
+    assert_eq!(reply["type"], json!("mutateOk"));
+
+    let mut updated = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while updated.len() < 2 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(left, ws.next())
+            .await
+            .expect("both live subscriptions get the update");
+        match frame {
+            Some(Ok(Message::Text(text))) => {
+                let value: Value = serde_json::from_str(&text)?;
+                if value["type"] != json!("queryUpdate") {
+                    continue;
+                }
+                let qid = value["queryId"].as_str().expect("queryId");
+                assert_ne!(qid, "q3", "a refused subscribe must never be pushed to");
+                updated.insert(qid.to_string());
+            }
+            other => panic!("connection dropped while waiting for updates: {other:?}"),
+        }
+    }
     Ok(())
 }
 
