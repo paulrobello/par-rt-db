@@ -728,3 +728,33 @@ async fn signed_url_mint_dies_with_row_and_is_clamped_to_grant_expiry() -> anyho
     assert_eq!(resp.status(), 401, "doc share after row delete stays 401");
     Ok(())
 }
+
+// IMP-013: the public share mint parses `ttlSeconds` exactly like the authed
+// mint — a value that is not a whole number is a 400, not a silent default.
+#[tokio::test]
+async fn share_signed_url_rejects_unparsable_ttl() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let (blob, _) = seed_blob(&state, &db, b"t").await;
+    let id = insert_project(addr, &db, &token, "ttl-typo").await;
+    let grant = mint_grant(
+        addr,
+        &db,
+        &token,
+        json!({"table": "projects", "id": id, "blobId": blob}),
+    )
+    .await;
+    let share = grant["token"].as_str().expect("token");
+
+    let resp = reqwest::get(format!(
+        "http://{addr}/share/{share}/signed-url?ttlSeconds=abc"
+    ))
+    .await?;
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "BAD_REQUEST");
+
+    Ok(())
+}

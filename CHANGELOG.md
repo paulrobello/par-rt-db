@@ -21,6 +21,23 @@ alter observable behavior on upgrade.
 
 ### Breaking
 
+- **HTTP status and error-code changes from adversarial round 1 (RT-016,
+  RT-019, RT-020, RT-035, IMP-007, IMP-012, IMP-013).** A consumer that
+  branches on a status or a code sees these differences after upgrade: an
+  upload over `RTDB_MAX_FILE_SIZE` is `413 PAYLOAD_TOO_LARGE` (was `400
+  BAD_REQUEST`); a request during a Postgres outage is `503 OVERLOADED`
+  (was `500 INTERNAL`); a NUL character in any string is `400 BAD_REQUEST`
+  (was `500 INTERNAL`); an unknown path under `/api`, `/admin`, `/auth`,
+  `/share` or `/storage/` is `404 NOT_FOUND` (was a 200 dashboard shell
+  when `RTDB_STATIC_DIR` is set); a wrong method is `405
+  METHOD_NOT_ALLOWED` with a JSON body (was an empty 405); a present but
+  malformed `X-Rtdb-Protocol` header and a non-integer `ttlSeconds` are
+  `400 BAD_REQUEST` (were silently read as version 1 and as the default
+  TTL); axum's
+  plain-text extractor rejections are JSON `400 BAD_REQUEST`. Two wire
+  error codes were added (`METHOD_NOT_ALLOWED`, `PAYLOAD_TOO_LARGE`), so
+  a client that switches exhaustively on the code type needs both cases.
+  Each change is detailed under Changed.
 - **Go DSL: `InsertIf` now returns `(Mutation, error)` (QA-008, `6a81591`).**
   A doc the JSON encoder cannot represent used to panic mid-builder; the
   error now returns instead, and the panic is confined to the new
@@ -945,6 +962,123 @@ alter observable behavior on upgrade.
   `int8`/i64 binds and accept the same value kinds (int64 string or integral
   number); a fractional/exponent number is a kind mismatch on both. Pinned
   by `wire-corpus/semantics/int64-filter-exactness.json`.
+- **A malformed `X-Rtdb-Protocol` header is a 400 (adversarial round 1
+  IMP-007).** A present header that did not parse as a `u32` (`abc`, `-1`,
+  `3, 2`, `3.0`) was silently treated as version 1, so a skewed client
+  declaring `4.0` got v1 semantics instead of the diagnosable
+  `UNSUPPORTED_PROTOCOL`. On `/api/*` and `/admin/*` the header must now be
+  a positive integer; anything else is `BAD_REQUEST` (400). An absent
+  header still means version 1, and every SDK sends a positive integer, so
+  no shipped client is affected.
+- **Admin mutate names `limit` when a by-query step busts the budget
+  (adversarial round 1 IMP-006).** For the `RTDB_MAX_AFFECTED_DOCS` budget a
+  `patchByQuery`/`deleteByQuery` step with no `limit` counts as 1000, so it
+  was rejected ("could affect up to 1000 document(s), exceeding the limit
+  of 100") on a three-row table with nothing saying why. The message now
+  states that an unbounded step counts as 1000 and that a `limit` of at
+  most the cap is what makes it pass; the README row documents the same.
+- **A Postgres outage answers 503 `OVERLOADED`, not 500 `INTERNAL`
+  (adversarial round 1 RT-020).** While the backing Postgres is unreachable
+  (stopped container, dropped connection, shutting down), `/api/mutate` and
+  `/api/query` answered 500 `INTERNAL` — the code documented for unexpected
+  server errors — so a client that treats 500 as non-retryable dropped
+  writes and error-rate alerts fired on an infrastructure blip. Only a
+  pool-acquire timeout was classified as `OVERLOADED`. Connection-class
+  sqlx errors (`Io`, `PoolClosed`, `Tls`, `WorkerCrashed`, `Protocol`) and
+  database errors with SQLSTATE class `08` or `57P01`–`57P03` now map to
+  `OVERLOADED`/503 on HTTP and WS alike, logged at `warn` like the pool
+  timeout. A statement that fails on a healthy connection (statement
+  timeout, division by zero, too many connections) stays `INTERNAL`. A 503
+  on a write does not say whether it committed — the connection can drop
+  after the commit was sent — so pass an `idempotencyKey` to make the
+  retry safe.
+- **A NUL character in any client string is a 400, not a 500 (adversarial
+  round 1 RT-016; also covers RT-012's document/filter shapes).** Postgres
+  cannot store U+0000 in `text` or `jsonb`, and the driver's rejection went
+  through the `Internal` catch-all: nine routes, `/api/mutate` included,
+  answered 500 `INTERNAL` with an ERROR log line for a `\u0000` in a body
+  string or a `%00` in a query or path parameter. A JSON body is now
+  rejected by the `ApiJson` extractor before the handler runs, naming the
+  field (`"txn.steps[0].doc.title": string contains a NUL character…`; an
+  object key is reported without being echoed). Everything that is not a
+  JSON body — query and path parameters, WebSocket frames — is classified
+  at the database by SQLSTATE (`22021`, `22P05`) and answers the same
+  `BAD_REQUEST`. SQLSTATE `54000` (a NUL in the SQL text itself) stays a
+  500 on purpose: that would mean a value was interpolated instead of
+  bound.
+- **Unknown API paths are a JSON `404`, never the dashboard's HTML
+  (adversarial round 1 RT-019).** With `RTDB_STATIC_DIR` set, the SPA
+  catch-all answered every unmatched path with a 200 `index.html`,
+  `/api/nonexistent` and `/admin/nonexistent` included, so an SDK that
+  typo'd a route or added a trailing slash parsed HTML as a success. The
+  fallback now answers the standard `NOT_FOUND` envelope for anything
+  under `/api`, `/admin`, `/auth`, `/share` or `/storage/`; other paths
+  still deep-link to the SPA (`/storage` alone is a dashboard page). In
+  API-only mode every unknown path gets the same envelope instead of
+  axum's empty-bodied 404.
+- **Every HTTP rejection is the `{code, message}` envelope; new
+  `METHOD_NOT_ALLOWED` (405) wire code (adversarial round 1 RT-035).**
+  axum's own rejections bypass the envelope: a missing query parameter on
+  `/auth/*/begin`, `/auth/*/callback`, `/auth/state` and `/auth/login` was
+  a plain-text 400, a wrong content type on `/auth/apple/callback` a
+  plain-text 415, `{}` to `/admin/db/{db}/explain` a plain-text 422 while
+  its sibling admin routes answered a JSON 400, a plain `GET /sync` a
+  plain-text 400, and a wrong method an empty-bodied 405. Every raw
+  `Query`, `Form`, `Json` and `Path` extractor is replaced by envelope
+  wrappers (`ApiQuery`, `ApiForm`, `ApiPath` beside the existing
+  `ApiJson`), the `/sync` handshake rejection and the admin schema-read
+  middleware's path rejection answer the envelope, and a router-wide
+  method-not-allowed fallback returns `405 METHOD_NOT_ALLOWED`.
+
+  **New wire code:** `METHOD_NOT_ALLOWED` (HTTP 405) is added to
+  `wire-corpus/error-codes.json` and mirrored into all six clients'
+  error-code types (TS, Rust and Go tables regenerated from the fixture;
+  the Python, Swift and Kotlin enum cases hand-mirrored). It is
+  HTTP-only; the WS transport has no methods. A client that switches
+  exhaustively on the error-code type needs the new case.
+
+  **Verified by a sweep, not by hand:** `error_envelope_test` scans every
+  registered route and sends five methods with and without credentials,
+  plus a non-UTF-8 path segment on every parameterised route; any 4xx/5xx
+  that is not JSON `{code, message}` fails. That sweep is what found the
+  non-numeric `{version}` path and the middleware's path rejection, which
+  a hand list would have missed.
+- **An upload over `RTDB_MAX_FILE_SIZE` is `413 PAYLOAD_TOO_LARGE`, not
+  400 `BAD_REQUEST`; new wire code (adversarial round 1 IMP-012).** The
+  size limit itself used to answer 400 `BAD_REQUEST`, the same code as a
+  malformed request, so a client could not tell "too big, split or
+  resize" from "bad request" without parsing the message. Both upload
+  routes (`POST /api/storage/{db}` and the admin twin) now answer 413
+  with code `PAYLOAD_TOO_LARGE`, and the message names the limit in
+  bytes (`upload exceeds max file size of 1048576 bytes`). The boundary
+  is unchanged: a body of exactly the limit is accepted, and the limit is
+  still enforced while streaming.
+
+  **New wire code:** `PAYLOAD_TOO_LARGE` (HTTP 413) is added to
+  `wire-corpus/error-codes.json` and mirrored into all six clients'
+  error-code types (TS, Rust and Go tables regenerated; Python, Swift
+  and Kotlin hand-mirrored). It is HTTP-only. No SDK branched on the old
+  400 for this case.
+- **A typo'd `ttlSeconds` on a signed-URL mint is a 400, not a silent
+  1-hour default (adversarial round 1 IMP-013).** `GET /api/storage/{db}/{id}/signed-url?ttlSeconds=abc`
+  and `ttlSeconds=1.5` were ignored and the mint fell back to the 3600 s
+  default, so a typo produced an hour-long public URL instead of an
+  error — while the storage listing next to it answered 400 for the same
+  garbage, and a JSON-body `ttlSeconds: 1.5` on share-grants was a 400.
+  Both mint routes (the authed one and `/share/{token}/signed-url`) now
+  parse the parameter through one `signed_url::ttl_from_param`: absent or
+  empty is the default, an integer is clamped as before, anything else is
+  `BAD_REQUEST`. The image-transform quality also had two messages for
+  one constraint (`q must be 1..=100` when unparsable, `q must be between
+  1 and 100` when out of range); both now read `q must be between 1 and
+  100`.
+
+  Not changed: a JSON body with a wrong field type (`ttlSeconds: 1.5` on
+  share-grants) still answers 400 `BAD_REQUEST` with the deserializer's
+  reason, which names the field and the expected type. That is how every
+  JSON body error on every route is reported since RT-035; replacing it
+  with a fixed message only here would make this one field less
+  diagnosable than the rest.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

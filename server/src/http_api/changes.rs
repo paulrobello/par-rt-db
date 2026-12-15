@@ -4,15 +4,16 @@
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 
 use crate::AppState;
 use crate::auth::Principal;
 use crate::error::RtDbError;
+use crate::http_api::ApiQuery;
 use crate::http_api::authed;
 use crate::rate_limit::check_http_rate_limits;
-use axum::extract::Query as AxumQuery;
 use axum::http::HeaderMap;
 
 /// GET /api/db/{db}/schema — the pushed `SchemaDef`, authorized with the same
@@ -41,8 +42,8 @@ pub(crate) struct ChangesQuery {
 pub(crate) async fn changes_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(db): Path<String>,
-    AxumQuery(query): AxumQuery<ChangesQuery>,
+    ApiPath(db): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ChangesQuery>,
 ) -> Result<Json<crate::protocol::ChangeFeedResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
     let Principal::Machine { .. } = &principal else {

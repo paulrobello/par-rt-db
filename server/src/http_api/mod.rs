@@ -9,8 +9,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::RequestExt;
+use axum::extract::{
+    DefaultBodyLimit, Form, FromRequest, FromRequestParts, Path, Query, Request, State,
+};
 use axum::http::HeaderMap;
+use axum::http::request::Parts;
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -25,21 +29,25 @@ use crate::error::RtDbError;
 pub(crate) const PROTOCOL_HEADER: &str = "x-rtdb-protocol";
 
 /// ARC-013: parse the optional `X-Rtdb-Protocol` request header and reject a
-/// version newer than this build's `PROTOCOL_VERSION`. Absent or non-numeric
-/// (never sent by a real client) is treated as version 1 — mirrors the WS
-/// `Auth` frame's `protocolVersion` handling in `ws::authenticate`.
+/// version newer than this build's `PROTOCOL_VERSION`. Absent is treated as
+/// version 1 — mirrors the WS `Auth` frame's `protocolVersion` handling in
+/// `ws::authenticate`. A present header must be a positive integer: silently
+/// treating `4.0` or `abc` as version 1 would hand a skewed client v1
+/// semantics instead of the `UNSUPPORTED_PROTOCOL` that makes skew diagnosable.
 ///
 /// Called from `authed` for the per-db `/api/*` routes and from
 /// `admin::require_admin_mw` for the `/admin/*` control plane, so a version
 /// skew is diagnosable on both surfaces rather than only the data plane.
 pub(crate) fn check_protocol_version(headers: &HeaderMap) -> Result<(), RtDbError> {
-    let Some(requested) = headers
-        .get(PROTOCOL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u32>().ok())
-    else {
+    let Some(raw) = headers.get(PROTOCOL_HEADER) else {
         return Ok(());
     };
+    let requested = raw
+        .to_str()
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| RtDbError::bad_request("X-Rtdb-Protocol must be a positive integer"))?;
     if requested > crate::protocol::PROTOCOL_VERSION {
         return Err(RtDbError::unsupported_protocol(format!(
             "requested protocol version {requested} is newer than this server's {}",
@@ -47,6 +55,63 @@ pub(crate) fn check_protocol_version(headers: &HeaderMap) -> Result<(), RtDbErro
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod protocol_header_tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use axum::http::StatusCode;
+
+    fn headers(value: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(v) = value {
+            h.insert(PROTOCOL_HEADER, v.parse().expect("header value"));
+        }
+        h
+    }
+
+    #[test]
+    fn absent_header_means_version_1() {
+        assert!(check_protocol_version(&headers(None)).is_ok());
+    }
+
+    #[test]
+    fn every_supported_version_is_accepted() {
+        for v in 1..=crate::protocol::PROTOCOL_VERSION {
+            assert!(check_protocol_version(&headers(Some(&v.to_string()))).is_ok());
+        }
+    }
+
+    // IMP-007: a present header that is not a positive integer used to be
+    // silently treated as version 1, so a client declaring "4.0" got v1
+    // semantics instead of a diagnosable rejection.
+    #[test]
+    fn malformed_header_is_bad_request() {
+        for v in [
+            "abc",
+            "-1",
+            "3, 2",
+            "3.0",
+            "0",
+            "",
+            " 3",
+            "v3",
+            "99999999999",
+        ] {
+            let err = check_protocol_version(&headers(Some(v)))
+                .expect_err("malformed header must be rejected");
+            assert_eq!(err.code, ErrorCode::BadRequest, "header {v:?}");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "header {v:?}");
+        }
+    }
+
+    #[test]
+    fn newer_version_is_unsupported_protocol() {
+        let newer = (crate::protocol::PROTOCOL_VERSION + 1).to_string();
+        let err = check_protocol_version(&headers(Some(&newer))).expect_err("newer is rejected");
+        assert_eq!(err.code, ErrorCode::UnsupportedProtocol);
+    }
 }
 
 fn explicit_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -105,7 +170,199 @@ async fn authed(
 /// unknown enum tags, malformed JSON) to the `RtDbError` wire envelope with
 /// `BadRequest` (400) instead of axum's default split between 400 and 422.
 /// Shared with `admin.rs` so malformed admin bodies get the same envelope.
+///
+/// A body carrying a JSON string with `\u0000` is rejected here with the
+/// field named. Postgres cannot store U+0000 in `text` or `jsonb`, so such a
+/// request can only fail at the database (`error::NUL_MESSAGE` is the
+/// backstop for the paths that never pass through this extractor).
 pub(crate) struct ApiJson<T>(pub(crate) T);
+
+/// The only JSON spelling of an escaped NUL; a raw 0x00 byte is a syntax
+/// error in its own right.
+const ESCAPED_NUL: &[u8] = b"\\u0000";
+
+/// Where the first NUL-bearing string of a JSON body sits.
+struct NulSite {
+    /// Dot/bracket path from the body root, e.g. `txn.steps[0].doc.title`.
+    path: String,
+    /// The NUL is in an object key rather than in a string value.
+    is_key: bool,
+}
+
+/// Locate the first JSON string containing U+0000 in `body`. `None` when
+/// there is none or the body is not valid JSON — the ordinary parse error is
+/// then the answer to give.
+fn nul_site(body: &[u8]) -> Option<NulSite> {
+    if !body
+        .windows(ESCAPED_NUL.len())
+        .any(|window| window == ESCAPED_NUL)
+    {
+        return None;
+    }
+    // The byte scan also hits an escaped backslash followed by `u0000`, which
+    // is six literal characters rather than a NUL, so the hit is confirmed on
+    // the parsed value.
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    find_nul(&value, String::new())
+}
+
+fn find_nul(value: &serde_json::Value, path: String) -> Option<NulSite> {
+    match value {
+        serde_json::Value::String(text) => text.contains('\0').then_some(NulSite {
+            path,
+            is_key: false,
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| find_nul(item, format!("{path}[{index}]"))),
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, item)| {
+            if key.contains('\0') {
+                return Some(NulSite {
+                    path: path.clone(),
+                    is_key: true,
+                });
+            }
+            let child = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            find_nul(item, child)
+        }),
+        _ => None,
+    }
+}
+
+impl NulSite {
+    fn message(&self) -> String {
+        // A key is never echoed: it would put the NUL itself into the body.
+        let subject = if self.is_key {
+            format!("an object key under \"{}\"", or_root(&self.path))
+        } else {
+            format!("\"{}\"", or_root(&self.path))
+        };
+        format!("{subject}: {}", crate::error::NUL_MESSAGE)
+    }
+}
+
+fn or_root(path: &str) -> &str {
+    if path.is_empty() { "body" } else { path }
+}
+
+#[cfg(test)]
+mod nul_site_tests {
+    use super::*;
+
+    fn site(body: &str) -> Option<NulSite> {
+        nul_site(body.as_bytes())
+    }
+
+    const TAIL: &str = "string contains a NUL character (\\u0000), which cannot be stored";
+
+    #[test]
+    fn names_the_first_nul_string_by_its_path() {
+        let s = site(
+            r#"{"txn":{"steps":[{"op":"insert","doc":{"title":"a","tags":["x","b\u0000"]}}]}}"#,
+        )
+        .expect("NUL found");
+        assert_eq!(s.path, "txn.steps[0].doc.tags[1]");
+        assert!(!s.is_key);
+        assert_eq!(s.message(), format!("\"txn.steps[0].doc.tags[1]\": {TAIL}"));
+    }
+
+    #[test]
+    fn an_object_key_is_reported_without_being_echoed() {
+        let s = site(r#"{"doc":{"k\u0000":1}}"#).expect("NUL found");
+        assert!(s.is_key);
+        assert_eq!(s.path, "doc");
+        let message = s.message();
+        assert_eq!(message, format!("an object key under \"doc\": {TAIL}"));
+        assert!(
+            !message.contains('\0'),
+            "the NUL itself must not reach the body"
+        );
+    }
+
+    #[test]
+    fn a_root_level_string_is_called_body() {
+        let s = site(r#""a\u0000b""#).expect("NUL found");
+        assert_eq!(s.path, "");
+        assert_eq!(s.message(), format!("\"body\": {TAIL}"));
+    }
+
+    #[test]
+    fn clean_and_malformed_bodies_report_nothing() {
+        assert!(site(r#"{"a":"b"}"#).is_none());
+        // An escaped backslash followed by `u0000`: six literal characters.
+        assert!(site(r#"{"a":"\\u0000"}"#).is_none());
+        // Truncated JSON and a raw 0x00 byte are syntax errors for `Json`.
+        assert!(site(r#"{"a":"b\u0000"#).is_none());
+        assert!(site("{\"a\":\"b\0\"}").is_none());
+        assert!(site("").is_none());
+    }
+}
+
+/// Like `axum::extract::Query`, but a query string that does not deserialize
+/// answers the `RtDbError` envelope with `BadRequest` (400) instead of axum's
+/// plain-text rejection. Every `/api`, `/admin` and `/auth` route that reads
+/// query parameters uses it.
+pub(crate) struct ApiQuery<T>(pub(crate) T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = RtDbError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(RtDbError::bad_request(rejection.to_string())),
+        }
+    }
+}
+
+/// Like `axum::extract::Path`, but a segment that does not deserialize — a
+/// non-numeric `{version}`, or bytes that are not valid UTF-8 — answers the
+/// `BadRequest` envelope instead of axum's plain-text "Invalid URL" rejection.
+pub(crate) struct ApiPath<T>(pub(crate) T);
+
+impl<T, S> FromRequestParts<S> for ApiPath<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = RtDbError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) => Err(RtDbError::bad_request(rejection.body_text())),
+        }
+    }
+}
+
+/// Like `axum::extract::Form`, for the provider callback that posts a
+/// URL-encoded body: a missing form content type or a failed parse is the
+/// same `BadRequest` envelope rather than axum's plain-text 415/400.
+pub(crate) struct ApiForm<T>(pub(crate) T);
+
+impl<T, S> FromRequest<S> for ApiForm<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = RtDbError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Form::<T>::from_request(req, state).await {
+            Ok(Form(value)) => Ok(Self(value)),
+            Err(rejection) => Err(RtDbError::bad_request(rejection.to_string())),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct AdmissionEpoch(pub(crate) i64);
@@ -158,6 +415,19 @@ where
     type Rejection = RtDbError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // `with_limited_body` applies the route's body limit; buffering the
+        // body any other way here would read past it.
+        let (parts, body) = req.with_limited_body().into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .map_err(|_| RtDbError::bad_request("Failed to buffer the request body"))?;
+        if let Some(site) = nul_site(&bytes) {
+            return Err(RtDbError::bad_request(site.message()));
+        }
+        // `Json` keeps every other decision (content type, parse, unknown
+        // fields) and its message wording, so non-NUL bodies answer exactly
+        // as they did before the scan.
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
             Err(rejection) => Err(RtDbError::bad_request(rejection.to_string())),
@@ -318,7 +588,7 @@ async fn host_surface_guard(
 async fn db_schema_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<crate::schema::SchemaDef>, RtDbError> {
     authed(&state, &headers, &db).await?;
     let schema = state.schemas.get(&state.pool, &db).await?;

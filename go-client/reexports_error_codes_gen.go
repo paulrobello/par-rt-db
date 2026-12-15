@@ -23,5 +23,7 @@ const (
 	CodeCursorExpired       = errors.CodeCursorExpired
 	CodeReadOnly            = errors.CodeReadOnly
 	CodeOverloaded          = errors.CodeOverloaded
+	CodeMethodNotAllowed    = errors.CodeMethodNotAllowed
+	CodePayloadTooLarge     = errors.CodePayloadTooLarge
 	CodeNotConfigured       = errors.CodeNotConfigured
 )

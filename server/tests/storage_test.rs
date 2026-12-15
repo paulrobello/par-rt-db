@@ -299,9 +299,16 @@ async fn upload_rejects_oversized_body() -> anyhow::Result<()> {
         .body(too_big)
         .send()
         .await?;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // IMP-012: the limit itself is a 413 with its own code — not the 400 a
+    // malformed request gets — and the message names the limit.
+    let max = state.runtime.hot.load().max_file_size;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body: serde_json::Value = resp.json().await?;
-    assert_eq!(body["code"], json!("BAD_REQUEST"));
+    assert_eq!(body["code"], json!("PAYLOAD_TOO_LARGE"));
+    assert_eq!(
+        body["message"],
+        json!(format!("upload exceeds max file size of {max} bytes"))
+    );
     Ok(())
 }
 
@@ -1403,7 +1410,7 @@ async fn enh021_dedup_leaves_no_orphan_chunks() -> anyhow::Result<()> {
 
 /// ENH-021 #5: an over-size upload is rejected WITHOUT committing any chunk
 /// rows — the txn rolls back when `put_stream` detects `total > limit`. We
-/// verify by asserting the response is 400 BAD_REQUEST and no chunk rows
+/// verify by asserting the response is 413 PAYLOAD_TOO_LARGE and no chunk rows
 /// exist in the schema for ANY blob_id (the provisional id is never published
 /// to the client, but its chunks must be gone).
 #[tokio::test]
@@ -1425,11 +1432,11 @@ async fn enh021_oversize_upload_commits_no_chunks() -> anyhow::Result<()> {
         .await?;
     assert_eq!(
         resp.status(),
-        StatusCode::BAD_REQUEST,
+        StatusCode::PAYLOAD_TOO_LARGE,
         "51 MiB upload under a 50 MiB cap must be rejected"
     );
     let body_json: serde_json::Value = resp.json().await?;
-    assert_eq!(body_json["code"], json!("BAD_REQUEST"));
+    assert_eq!(body_json["code"], json!("PAYLOAD_TOO_LARGE"));
 
     // No chunk rows committed at all — the txn rolled back. Count over the
     // whole schema (no blob_id predicate) so we catch any leaked provisional
@@ -1950,5 +1957,46 @@ async fn identical_uploads_from_different_principals_own_their_rows() -> anyhow:
         .expect("serve a");
     let status = resp.status();
     assert_eq!(status, StatusCode::OK, "A's blob must survive");
+    Ok(())
+}
+
+// IMP-012: the admin upload twin answers the same 413 with its own code, and
+// a body of exactly the limit is still accepted — only the status and code of
+// the rejection changed, not the boundary.
+#[tokio::test]
+async fn admin_upload_over_the_limit_is_413_and_at_the_limit_is_ok() -> anyhow::Result<()> {
+    let cfg = crate::common::test_config();
+    let pool = crate::common::test_pool(&cfg.database_url).await?;
+    rtdb_server::db::bootstrap(&pool).await?;
+    let mut hot = crate::common::test_hot();
+    hot.max_file_size = 1024;
+    let state = rtdb_server::AppState::new(pool, cfg, hot);
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let client = reqwest::Client::new();
+
+    for (size, expected) in [
+        (1025_usize, StatusCode::PAYLOAD_TOO_LARGE),
+        (1024_usize, StatusCode::OK),
+    ] {
+        let resp = client
+            .post(format!("http://{addr}/admin/db/{db}/storage"))
+            .header("Authorization", "Bearer test-admin-key")
+            .body(vec![0_u8; size])
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        assert_eq!(status, expected, "{size} bytes: {text}");
+        if expected == StatusCode::PAYLOAD_TOO_LARGE {
+            let body: serde_json::Value = serde_json::from_str(&text)?;
+            assert_eq!(body["code"], json!("PAYLOAD_TOO_LARGE"));
+            assert_eq!(
+                body["message"],
+                json!("upload exceeds max file size of 1024 bytes")
+            );
+        }
+    }
+
     Ok(())
 }

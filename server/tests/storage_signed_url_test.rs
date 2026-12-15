@@ -703,3 +703,51 @@ async fn sec303_machine_owned_and_unowned_blobs_stay_mintable_db_wide() -> anyho
     }
     Ok(())
 }
+
+// IMP-013: an unparsable `ttlSeconds` used to be silently replaced by the 1h
+// default, minting an hour-long URL the caller never asked for. It is now a
+// 400; absent or empty still selects the default, and integers keep the clamp.
+#[tokio::test]
+async fn unparsable_ttl_is_a_400_not_a_silent_default() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let (id, _) = seed(&state, &db).await;
+    let token = mint_token(addr, &db).await;
+    let now = rtdb_server::db::now_ms();
+    let mint = |query: &str| {
+        let token = token.clone();
+        let url = format!("http://{addr}/api/storage/{db}/{id}/signed-url{query}");
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+        }
+    };
+
+    for value in ["abc", "1.5", "60s"] {
+        let resp = mint(&format!("?ttlSeconds={value}")).await?;
+        assert_eq!(resp.status(), 400, "ttlSeconds={value}");
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "BAD_REQUEST", "ttlSeconds={value}");
+        assert_eq!(
+            body["message"], "ttlSeconds must be a whole number of seconds",
+            "ttlSeconds={value}"
+        );
+    }
+
+    for query in ["", "?ttlSeconds="] {
+        let resp = mint(query).await?;
+        assert_eq!(resp.status(), 200, "query {query:?}");
+        let exp = resp.json::<serde_json::Value>().await?["expiresAt"]
+            .as_i64()
+            .unwrap();
+        // ~1h out: the default, not a 1s clamp and not a rejection.
+        assert!(exp >= now + 3600 * 1000, "query {query:?}");
+        assert!(exp <= now + (3600 + 5) * 1000, "query {query:?}");
+    }
+
+    Ok(())
+}

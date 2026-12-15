@@ -60,13 +60,28 @@ pub enum ErrorCode {
     /// principle — the database's current state refuses it. Wire code
     /// `READ_ONLY`.
     ReadOnly,
-    /// Server overload: the connection pool could not hand out a connection
+    /// Server unavailable: the connection pool could not hand out a connection
     /// within its acquire timeout (pool saturation, typically a backing
-    /// Postgres stall). HTTP 503: the request is well-formed and authorized —
-    /// the server lacks capacity right now; clients retry with backoff. The
-    /// envelope carries no `retryAfter` hint: unlike a rate-limit denial there
-    /// is no per-client budget to compute one from. Wire code `OVERLOADED`.
+    /// Postgres stall), or the backing Postgres itself is unreachable —
+    /// connection refused, dropped mid-request, or shutting down. HTTP 503:
+    /// the request is well-formed and authorized, the server lacks capacity
+    /// right now, so clients retry with backoff. A 503 on a write does not say
+    /// whether it committed (the connection can drop after the commit was
+    /// sent); an `idempotencyKey` makes the retry safe. The envelope carries
+    /// no `retryAfter` hint: unlike a rate-limit denial there is no per-client
+    /// budget to compute one from. Wire code `OVERLOADED`.
     Overloaded,
+    /// The path matches a route, but not with the request's HTTP method.
+    /// Raised by the router's method-not-allowed fallback so a wrong-method
+    /// request gets the same envelope as every other rejection instead of
+    /// axum's empty-bodied 405 (HTTP 405). HTTP-only: the WebSocket transport
+    /// has no methods. Wire code `METHOD_NOT_ALLOWED`.
+    MethodNotAllowed,
+    /// An upload exceeded the configured size limit (`RTDB_MAX_FILE_SIZE`,
+    /// clamped to `HARD_MAX_FILE_SIZE`); the message names the limit in bytes
+    /// (HTTP 413). HTTP-only: it is raised by the storage upload routes. Wire
+    /// code `PAYLOAD_TOO_LARGE`.
+    PayloadTooLarge,
     /// An optional integration is configured OFF — today the OAuth login
     /// surface with no provider credentials (auth round 1 RT-036). HTTP 503:
     /// the request is well-formed but the server cannot serve it until an
@@ -216,16 +231,28 @@ impl RtDbError {
         )
     }
 
-    /// Server overload: the connection pool is saturated (backing Postgres
+    /// Server unavailable: the connection pool is saturated (backing Postgres
     /// stall or pool exhaustion) and no connection could be acquired within
-    /// the pool's acquire timeout (HTTP 503). The message is static — pool
-    /// internals never leak into client-facing bodies; the underlying error
-    /// is logged via tracing at the match site.
+    /// the pool's acquire timeout, or the backing Postgres is unreachable
+    /// (HTTP 503). The message is static — pool and driver internals never
+    /// leak into client-facing bodies; the underlying error is logged via
+    /// tracing at the match site.
     pub fn overloaded() -> Self {
         Self::new(
             ErrorCode::Overloaded,
             "server is overloaded; retry with backoff",
         )
+    }
+
+    /// The path matches a route but not with the request's method (HTTP 405).
+    pub fn method_not_allowed() -> Self {
+        Self::new(ErrorCode::MethodNotAllowed, "method not allowed")
+    }
+
+    /// A request body exceeded its size limit; `msg` should name the limit
+    /// (HTTP 413).
+    pub fn payload_too_large(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PayloadTooLarge, msg)
     }
 
     /// The HTTP status for this error's code.
@@ -245,13 +272,65 @@ impl RtDbError {
             ErrorCode::CursorExpired => StatusCode::GONE,
             ErrorCode::ReadOnly => StatusCode::CONFLICT,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
 
+/// SQLSTATEs for which the backing Postgres could not serve the request:
+/// connection exceptions (class `08`) and the connection-terminating operator
+/// commands — `57P01` admin_shutdown, `57P02` crash_shutdown, `57P03`
+/// cannot_connect_now. Every other class-57 code (such as `57014`
+/// statement_timeout) is a request outcome, not an outage.
+fn is_unavailable_sqlstate(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
+}
+
+/// SQLSTATE raised when a bound string contains U+0000, which Postgres cannot
+/// store: `22021` character_not_in_repertoire (a `text` bind) and `22P05`
+/// untranslatable_character (a `jsonb` `\u0000` escape). Only client input
+/// reaches here — every `String` this server binds is valid UTF-8, so no
+/// other byte can trip `22021`. `54000` (`null character not permitted`) is
+/// deliberately absent: it means a NUL got into the SQL *text*, i.e. a value
+/// was interpolated instead of bound — a server bug that must stay a 500.
+fn is_nul_sqlstate(code: &str) -> bool {
+    matches!(code, "22021" | "22P05")
+}
+
+/// Fixed message for a NUL in a bound string. Static on purpose: it names the
+/// caller's own input, so there is nothing to explain from the driver side.
+pub(crate) const NUL_MESSAGE: &str =
+    "string contains a NUL character (\\u0000), which cannot be stored";
+
+/// True for a sqlx error that means no Postgres connection could serve the
+/// request: the server is unreachable (`Io`, `Tls`), a live connection broke
+/// (`Protocol`, `WorkerCrashed`), or the pool is closed.
+fn is_unavailable(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_)
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::WorkerCrashed
+        | sqlx::Error::Protocol(_) => true,
+        _ => err
+            .as_database_error()
+            .and_then(|db| db.code())
+            .is_some_and(|code| is_unavailable_sqlstate(&code)),
+    }
+}
+
 impl From<sqlx::Error> for RtDbError {
     fn from(err: sqlx::Error) -> Self {
+        if let Some(db) = err.as_database_error()
+            && db.code().is_some_and(|code| is_nul_sqlstate(&code))
+        {
+            // The caller's own string is unusable, so this is a client error,
+            // not a server fault: no error-level log, nothing from the driver.
+            tracing::debug!(error = %err, "NUL in a bound string");
+            return Self::bad_request(NUL_MESSAGE);
+        }
         if let Some(db) = err.as_database_error()
             && db.code().as_deref() == Some("23505")
         {
@@ -286,6 +365,16 @@ impl From<sqlx::Error> for RtDbError {
             tracing::warn!(
                 error = %err,
                 "pool acquire timed out; responding OVERLOADED"
+            );
+            return Self::overloaded();
+        }
+        if is_unavailable(&err) {
+            // A backing-store outage is an availability condition, not a
+            // server bug: same retryable code as the pool timeout above, so
+            // clients retry instead of dropping writes on a 500.
+            tracing::warn!(
+                error = %err,
+                "postgres unavailable; responding OVERLOADED"
             );
             return Self::overloaded();
         }
@@ -393,6 +482,33 @@ mod tests {
         assert_eq!(v, json!({"code": "BAD_REQUEST", "message": "x"}));
     }
 
+    // RT-035: a wrong-method request used to get axum's empty-bodied 405, the
+    // one rejection that never carried the envelope.
+    #[test]
+    fn method_not_allowed_maps_to_http_405() {
+        let err = RtDbError::method_not_allowed();
+        assert_eq!(err.code, ErrorCode::MethodNotAllowed);
+        assert_eq!(err.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(err.retry_after_secs, None);
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "METHOD_NOT_ALLOWED", "message": "method not allowed"})
+        );
+    }
+
+    // IMP-012: an upload over the limit used to answer 400 BAD_REQUEST, the
+    // same code as a malformed request, so a client could not tell them apart.
+    #[test]
+    fn payload_too_large_maps_to_http_413() {
+        let err = RtDbError::payload_too_large("upload exceeds max file size of 1024 bytes");
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "PAYLOAD_TOO_LARGE", "message": "upload exceeds max file size of 1024 bytes"})
+        );
+    }
+
     #[test]
     fn conflict_error_maps_to_http_409() {
         assert_eq!(RtDbError::conflict("dup").status(), StatusCode::CONFLICT);
@@ -434,6 +550,127 @@ mod tests {
         assert_eq!(err.retry_after_secs, None);
     }
 
+    /// A database error that carries only a SQLSTATE, so the
+    /// `From<sqlx::Error>` classification can be exercised without inducing a
+    /// live fault.
+    #[derive(Debug)]
+    struct SqlStateError(&'static str);
+
+    impl std::fmt::Display for SqlStateError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "synthetic database error {}", self.0)
+        }
+    }
+
+    impl std::error::Error for SqlStateError {}
+
+    impl sqlx::error::DatabaseError for SqlStateError {
+        fn message(&self) -> &str {
+            "synthetic database error"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.0))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn from_sqlstate(code: &'static str) -> RtDbError {
+        RtDbError::from(sqlx::Error::Database(Box::new(SqlStateError(code))))
+    }
+
+    // RT-020: a Postgres outage (server stopped, connection dropped) used to
+    // land in the Internal catch-all and answer 500, which clients treat as a
+    // non-retryable bug. It is an availability condition, so it answers the
+    // same retryable OVERLOADED/503 as a pool-acquire timeout.
+    #[test]
+    fn connection_class_sqlx_errors_map_to_overloaded_503() {
+        let errors = vec![
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            )),
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Tls("handshake failed".into()),
+            sqlx::Error::WorkerCrashed,
+            sqlx::Error::Protocol("unexpected message".into()),
+        ];
+        for err in errors {
+            let mapped = RtDbError::from(err);
+            assert_eq!(mapped.code, ErrorCode::Overloaded);
+            assert_eq!(mapped.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Static message: driver internals never reach the body.
+            assert_eq!(mapped.message, "server is overloaded; retry with backoff");
+            assert_eq!(mapped.retry_after_secs, None);
+        }
+    }
+
+    #[test]
+    fn outage_sqlstates_map_to_overloaded_503() {
+        for code in [
+            "08000", "08001", "08003", "08004", "08006", "08007", "08P01", "57P01", "57P02",
+            "57P03",
+        ] {
+            let mapped = from_sqlstate(code);
+            assert_eq!(mapped.code, ErrorCode::Overloaded, "sqlstate {code}");
+            assert_eq!(
+                mapped.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sqlstate {code}"
+            );
+        }
+    }
+
+    /// Only an outage is OVERLOADED: a statement that failed on a healthy
+    /// connection (division by zero, statement timeout, too many connections)
+    /// is still a server-side 500 with the generic message.
+    #[test]
+    fn request_outcome_sqlstates_stay_internal() {
+        for code in [
+            "22012", "22P02", "23514", "57014", "53300", "42P01", "25P02",
+        ] {
+            let mapped = from_sqlstate(code);
+            assert_eq!(mapped.code, ErrorCode::Internal, "sqlstate {code}");
+            assert_eq!(
+                mapped.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sqlstate {code}"
+            );
+            assert_eq!(mapped.message, "internal error", "sqlstate {code}");
+        }
+        assert_eq!(from_sqlstate("23505").code, ErrorCode::Conflict);
+    }
+
+    // RT-016: a NUL in a bound string (text → 22021, jsonb → 22P05) is the
+    // caller's own input. It used to answer 500 INTERNAL with an ERROR log
+    // line, so any client could raise server-error alerts at will.
+    #[test]
+    fn nul_sqlstates_map_to_bad_request() {
+        for code in ["22021", "22P05"] {
+            let mapped = from_sqlstate(code);
+            assert_eq!(mapped.code, ErrorCode::BadRequest, "sqlstate {code}");
+            assert_eq!(mapped.status(), StatusCode::BAD_REQUEST, "sqlstate {code}");
+            assert_eq!(mapped.message, NUL_MESSAGE, "sqlstate {code}");
+        }
+        // A NUL that reached the SQL text itself is a server bug, not input.
+        assert_eq!(from_sqlstate("54000").code, ErrorCode::Internal);
+    }
+
     /// ARC-017: `{code, httpStatus}` for every `ErrorCode` variant, regenerated
     /// from the enum. `wire_str` is an EXHAUSTIVE match (no catch-all) over
     /// `ErrorCode` — adding a variant fails this function to compile until a
@@ -445,7 +682,7 @@ mod tests {
     /// variant present in the enum but missing from `ALL` or from
     /// `wire-corpus/error-codes.json`.
     fn generate_error_code_table() -> Vec<(&'static str, u16)> {
-        const ALL: [ErrorCode; 15] = [
+        const ALL: [ErrorCode; 17] = [
             ErrorCode::Unauthorized,
             ErrorCode::Forbidden,
             ErrorCode::NotFound,
@@ -460,6 +697,8 @@ mod tests {
             ErrorCode::CursorExpired,
             ErrorCode::ReadOnly,
             ErrorCode::Overloaded,
+            ErrorCode::MethodNotAllowed,
+            ErrorCode::PayloadTooLarge,
             ErrorCode::NotConfigured,
         ];
         fn wire_str(code: ErrorCode) -> &'static str {
@@ -478,6 +717,8 @@ mod tests {
                 ErrorCode::CursorExpired => "CURSOR_EXPIRED",
                 ErrorCode::ReadOnly => "READ_ONLY",
                 ErrorCode::Overloaded => "OVERLOADED",
+                ErrorCode::MethodNotAllowed => "METHOD_NOT_ALLOWED",
+                ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
                 ErrorCode::NotConfigured => "NOT_CONFIGURED",
             }
         }

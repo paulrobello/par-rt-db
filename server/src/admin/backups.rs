@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::http_api::ApiPath;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,7 @@ pub(super) async fn create_backup(
 pub(super) async fn download_backup(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(name): Path<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<Response, RtDbError> {
     crate::backup::validate_dump_name(&name)?;
     let mut path = PathBuf::from(&state.config.backup.dir);
@@ -125,7 +126,7 @@ pub(super) async fn download_backup(
 pub(super) async fn delete_backup(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(name): Path<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<StatusCode, RtDbError> {
     crate::backup::validate_dump_name(&name)?;
     let mut path = PathBuf::from(&state.config.backup.dir);

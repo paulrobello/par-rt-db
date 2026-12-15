@@ -20,6 +20,8 @@
 //! minted for a thumbnail. See
 //! docs/superpowers/specs/2026-08-08-signed-storage-urls-design.md.
 
+use crate::error::RtDbError;
+
 /// Domain-separation label mixed into key derivation so a signed URL (which
 /// exposes only `id`, `exp`, and the signature — never the key) cannot be
 /// turned into an admin credential, and `admin_key` is never placed directly on
@@ -32,6 +34,21 @@ pub const DEFAULT_SIGNED_URL_TTL_SECS: u64 = 3600;
 /// Upper bound on a minted TTL: 7 days. A compile-time const (not an env knob)
 /// keeps the feature zero-config; raising it is a code change.
 pub const MAX_SIGNED_URL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Resolve the `ttlSeconds` query parameter of a signed-URL mint. Absent (or
+/// empty) selects [`DEFAULT_SIGNED_URL_TTL_SECS`]; a whole number of seconds
+/// is clamped to `[1, MAX_SIGNED_URL_TTL_SECS]`. Anything else is a
+/// `BAD_REQUEST` rather than a silent default: a typo must not mint an
+/// hour-long public URL the caller never asked for.
+pub fn ttl_from_param(raw: Option<&str>) -> Result<u64, RtDbError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(DEFAULT_SIGNED_URL_TTL_SECS);
+    };
+    let secs: i64 = raw
+        .parse()
+        .map_err(|_| RtDbError::bad_request("ttlSeconds must be a whole number of seconds"))?;
+    Ok(secs.clamp(1, MAX_SIGNED_URL_TTL_SECS as i64) as u64)
+}
 
 /// Derives the storage signing key from `admin_key`. Two-level HKDF-style
 /// derivation: the label is HMAC'd under the raw admin key, and the result
@@ -77,6 +94,44 @@ mod tests {
     use super::*;
 
     const EXP: i64 = 1_700_000_000_000;
+
+    // IMP-013: an unparsable `ttlSeconds` used to fall back to the 1h default
+    // silently, so a typo minted an hour-long public URL.
+    #[test]
+    fn ttl_param_absent_or_empty_is_the_default() {
+        assert_eq!(ttl_from_param(None).unwrap(), DEFAULT_SIGNED_URL_TTL_SECS);
+        assert_eq!(
+            ttl_from_param(Some("")).unwrap(),
+            DEFAULT_SIGNED_URL_TTL_SECS
+        );
+        assert_eq!(
+            ttl_from_param(Some("  ")).unwrap(),
+            DEFAULT_SIGNED_URL_TTL_SECS
+        );
+    }
+
+    #[test]
+    fn ttl_param_integers_are_clamped() {
+        assert_eq!(ttl_from_param(Some("60")).unwrap(), 60);
+        assert_eq!(ttl_from_param(Some("-5")).unwrap(), 1);
+        assert_eq!(ttl_from_param(Some("0")).unwrap(), 1);
+        assert_eq!(
+            ttl_from_param(Some("999999999")).unwrap(),
+            MAX_SIGNED_URL_TTL_SECS
+        );
+    }
+
+    #[test]
+    fn ttl_param_non_integers_are_bad_request() {
+        for raw in ["abc", "1.5", "1e3", "60s", "+", "0x10"] {
+            let err = ttl_from_param(Some(raw)).expect_err("must be rejected");
+            assert_eq!(err.code, crate::error::ErrorCode::BadRequest, "{raw}");
+            assert_eq!(
+                err.message, "ttlSeconds must be a whole number of seconds",
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn sign_verify_roundtrip() {

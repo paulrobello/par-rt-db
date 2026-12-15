@@ -22,5 +22,7 @@ pub const CORPUS_ERROR_CODES: &[(&str, u16)] = &[
     ("CURSOR_EXPIRED", 410),
     ("READ_ONLY", 409),
     ("OVERLOADED", 503),
+    ("METHOD_NOT_ALLOWED", 405),
+    ("PAYLOAD_TOO_LARGE", 413),
     ("NOT_CONFIGURED", 503),
 ];

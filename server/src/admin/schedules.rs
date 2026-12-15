@@ -7,8 +7,9 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +52,7 @@ pub(super) struct AdminScheduleManageResponse {
 pub(super) async fn admin_list_schedules(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<AdminScheduleListResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -75,7 +76,7 @@ pub(super) async fn admin_list_schedules(
 pub(super) async fn admin_create_schedule(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<AdminScheduleCreateRequest>,
 ) -> Result<Json<AdminScheduleCreateResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -98,7 +99,7 @@ pub(super) async fn admin_create_schedule(
 pub(super) async fn admin_cancel_schedule(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<AdminScheduleManageResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -129,7 +130,7 @@ async fn admin_set_schedule_paused(
 pub(super) async fn admin_pause_schedule(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<AdminScheduleManageResponse>, RtDbError> {
     admin_set_schedule_paused(&state, &db, &id, true).await
 }
@@ -138,7 +139,7 @@ pub(super) async fn admin_pause_schedule(
 pub(super) async fn admin_resume_schedule(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<AdminScheduleManageResponse>, RtDbError> {
     admin_set_schedule_paused(&state, &db, &id, false).await
 }

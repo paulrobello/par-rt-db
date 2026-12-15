@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Extension, Path, Request, State};
+use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, header::CONTENT_TYPE};
 use serde::Serialize;
 
@@ -32,7 +33,7 @@ pub(super) struct AdminStorageUploadResponse {
 pub(super) async fn admin_storage_list(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<AdminStorageListResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -51,7 +52,7 @@ pub(super) async fn admin_storage_upload(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     request: Request,
 ) -> Result<Json<AdminStorageUploadResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -64,7 +65,9 @@ pub(super) async fn admin_storage_upload(
     let limit = crate::config::HARD_MAX_FILE_SIZE.min(state.runtime.hot.load().max_file_size);
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
-        .map_err(|_| RtDbError::bad_request("upload exceeds max file size"))?;
+        .map_err(|_| {
+            RtDbError::payload_too_large(format!("upload exceeds max file size of {limit} bytes"))
+        })?;
     let size = bytes.len() as i64;
     let sha256 = storage::sha256_hex_bytes(&bytes);
     let content_type = _headers
@@ -96,7 +99,7 @@ pub(super) async fn admin_storage_delete(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));

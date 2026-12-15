@@ -48,6 +48,14 @@ pub enum ErrorCode {
     /// `"OVERLOADED"` (HTTP 503): a pool-acquire timeout is server capacity
     /// saturation, not a bug — clients retry with backoff.
     Overloaded,
+    /// The path matches a route but not with the request's HTTP method
+    /// (HTTP 405). HTTP-only: the WS transport has no methods. Mirrors server
+    /// `error::ErrorCode::MethodNotAllowed`. Serialized `"METHOD_NOT_ALLOWED"`.
+    MethodNotAllowed,
+    /// An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit in
+    /// bytes (HTTP 413). HTTP-only. Mirrors server
+    /// `error::ErrorCode::PayloadTooLarge`. Serialized `"PAYLOAD_TOO_LARGE"`.
+    PayloadTooLarge,
     /// Mirrors server `error::ErrorCode::NotConfigured`. Serialized
     /// `"NOT_CONFIGURED"` (HTTP 503): an optional integration (e.g. OAuth
     /// login) is configured OFF — a server-state condition, not a fault.
@@ -64,7 +72,7 @@ impl ErrorCode {
     /// `error_codes_corpus_matches_enum` below, and the exhaustive match in
     /// that test's `corpus_status` makes a variant added without a corpus row
     /// a compile error rather than a silent omission.
-    pub const ALL: [ErrorCode; 15] = [
+    pub const ALL: [ErrorCode; 17] = [
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
         ErrorCode::NotFound,
@@ -79,6 +87,8 @@ impl ErrorCode {
         ErrorCode::CursorExpired,
         ErrorCode::ReadOnly,
         ErrorCode::Overloaded,
+        ErrorCode::MethodNotAllowed,
+        ErrorCode::PayloadTooLarge,
         ErrorCode::NotConfigured,
     ];
 }
@@ -220,6 +230,8 @@ mod tests {
                 ErrorCode::CursorExpired => 410,
                 ErrorCode::ReadOnly => 409,
                 ErrorCode::Overloaded => 503,
+                ErrorCode::MethodNotAllowed => 405,
+                ErrorCode::PayloadTooLarge => 413,
                 ErrorCode::NotConfigured => 503,
             }
         }

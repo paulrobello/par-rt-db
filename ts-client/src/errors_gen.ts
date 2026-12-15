@@ -21,6 +21,8 @@ export type RtDbErrorCode =
   | "CURSOR_EXPIRED"
   | "READ_ONLY"
   | "OVERLOADED"
+  | "METHOD_NOT_ALLOWED"
+  | "PAYLOAD_TOO_LARGE"
   | "NOT_CONFIGURED";
 
 /**
@@ -42,5 +44,7 @@ export const ALL_ERROR_CODES: readonly RtDbErrorCode[] = [
   "CURSOR_EXPIRED",
   "READ_ONLY",
   "OVERLOADED",
+  "METHOD_NOT_ALLOWED",
+  "PAYLOAD_TOO_LARGE",
   "NOT_CONFIGURED",
 ];

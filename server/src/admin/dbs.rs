@@ -3,9 +3,12 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Query as QueryParams, State};
+use axum::extract::State;
+
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
@@ -141,7 +144,7 @@ pub(super) struct ExportDbParams {
 pub(super) async fn export_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<ExportDbParams>,
+    ApiQuery(params): ApiQuery<ExportDbParams>,
 ) -> Result<Response, RtDbError> {
     if !db::database_exists(&state.pool, &params.db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -184,7 +187,7 @@ pub(super) struct ImportDbParams {
 pub(super) async fn import_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<ImportDbParams>,
+    ApiQuery(params): ApiQuery<ImportDbParams>,
     body: Body,
 ) -> Result<Json<OkResponse>, RtDbError> {
     snapshot::ensure_target_empty(&state.pool, &params.db).await?;
@@ -218,7 +221,7 @@ pub(super) struct CloneDbParams {
 pub(super) async fn clone_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<CloneDbParams>,
+    ApiQuery(params): ApiQuery<CloneDbParams>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     if params.from == params.to {
         return Err(RtDbError::bad_request(
@@ -282,7 +285,7 @@ pub(super) struct DbStatsResponse {
 pub(super) async fn db_stats(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<DbStatsResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -355,7 +358,7 @@ pub(super) struct AnonymousAccessResponse {
 pub(super) async fn get_anonymous_access(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<AnonymousAccessResponse>, RtDbError> {
     let (enabled,): (bool,) = sqlx::query_as(
         "SELECT COALESCE((
@@ -382,7 +385,7 @@ pub(super) struct PatchAnonymousAccessRequest {
 pub(super) async fn patch_anonymous_access(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<PatchAnonymousAccessRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     let result =
@@ -416,7 +419,7 @@ pub(super) struct ReadOnlyResponse {
 pub(super) async fn get_readonly(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<ReadOnlyResponse>, RtDbError> {
     let read_only = crate::db::is_read_only(&state.pool, &db).await?;
     Ok(Json(ReadOnlyResponse { read_only }))
@@ -436,7 +439,7 @@ pub(super) struct PatchReadOnlyRequest {
 pub(super) async fn patch_readonly(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<PatchReadOnlyRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     let registered = crate::db::set_read_only(&state.pool, &db, body.read_only).await?;
@@ -461,7 +464,7 @@ pub(super) struct QuiesceResponse {
 pub(super) async fn get_quiesce(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<QuiesceResponse>, RtDbError> {
     let Some((quiesced, generation)) = crate::db::quiesce_state(&state.pool, &db).await? else {
         return Err(RtDbError::not_found("database not found"));
@@ -479,7 +482,7 @@ pub(super) async fn get_quiesce(
 pub(super) async fn quiesce_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<QuiesceResponse>, RtDbError> {
     // Detach the lifecycle from this request future: an admin client that
     // disconnects mid-quiesce must not cancel the sequence between the
@@ -501,7 +504,7 @@ pub(super) async fn quiesce_db(
 pub(super) async fn unquiesce_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<QuiesceResponse>, RtDbError> {
     let generation = _headers
         .get("x-rtdb-quiesce-generation")

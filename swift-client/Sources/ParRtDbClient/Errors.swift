@@ -35,6 +35,12 @@ public enum ErrorCode: String, Codable, Sendable, CaseIterable {
     /// Server overload: pool-acquire timeouts surface as capacity, not a
     /// bug (HTTP 503); clients retry with backoff.
     case overloaded = "OVERLOADED"
+    /// The path matches a route but not with the request's HTTP method
+    /// (HTTP 405). HTTP-only: the WS transport has no methods.
+    case methodNotAllowed = "METHOD_NOT_ALLOWED"
+    /// An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit
+    /// in bytes (HTTP 413). HTTP-only.
+    case payloadTooLarge = "PAYLOAD_TOO_LARGE"
     /// An optional integration is configured OFF (e.g. OAuth login with no
     /// provider credentials) — a server-state condition, not a fault
     /// (HTTP 503).

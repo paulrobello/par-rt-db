@@ -8,8 +8,10 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -49,8 +51,8 @@ pub(super) struct AdminWorkflowManageResponse {
 pub(super) async fn admin_list_workflows(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
-    Query(params): Query<AdminWorkflowListParams>,
+    ApiPath(db): ApiPath<String>,
+    ApiQuery(params): ApiQuery<AdminWorkflowListParams>,
 ) -> Result<Json<AdminWorkflowListResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -78,7 +80,7 @@ pub(super) async fn admin_list_workflows(
 pub(super) async fn admin_create_workflow(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(spec): ApiJson<WorkflowSpec>,
 ) -> Result<Json<AdminWorkflowCreateResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -92,7 +94,7 @@ pub(super) async fn admin_create_workflow(
 pub(super) async fn admin_get_workflow(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<WorkflowInfoFull>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -109,7 +111,7 @@ pub(super) async fn admin_get_workflow(
 pub(super) async fn admin_cancel_workflow(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<AdminWorkflowManageResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -132,7 +134,7 @@ pub(super) struct AdminSignalParams {
 pub(super) async fn admin_signal_workflow(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
     ApiJson(params): ApiJson<AdminSignalParams>,
 ) -> Result<Json<AdminWorkflowManageResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -156,7 +158,7 @@ pub(super) async fn admin_signal_workflow(
 pub(super) async fn admin_delete_workflow(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<AdminWorkflowManageResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));

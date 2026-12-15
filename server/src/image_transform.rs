@@ -123,7 +123,10 @@ impl TransformParams {
             None => None,
         };
         let q = match get("q") {
-            Some(v) => Some(v.parse::<u8>().map_err(|_| bad("q must be 1..=100"))?),
+            Some(v) => Some(
+                v.parse::<u8>()
+                    .map_err(|_| bad("q must be between 1 and 100"))?,
+            ),
             None => None,
         };
         if let Some(v) = q
@@ -517,6 +520,29 @@ mod tests {
         let mut q = std::collections::HashMap::new();
         q.insert("q".into(), "200".into());
         assert!(TransformParams::parse(&q, &c).is_err());
+    }
+
+    // IMP-013: an unparsable quality used to be "q must be 1..=100" while an
+    // out-of-range one was "q must be between 1 and 100" — one constraint,
+    // two messages. Both now read the same.
+    #[test]
+    fn quality_has_one_message_for_unparsable_and_out_of_range() {
+        let c = cfg();
+        let message = |value: &str| {
+            let mut q = std::collections::HashMap::new();
+            q.insert("q".into(), value.into());
+            TransformParams::parse(&q, &c)
+                .expect_err("invalid quality must be rejected")
+                .message
+        };
+        let reference = message("0");
+        assert_eq!(reference, "q must be between 1 and 100");
+        for value in ["abc", "-1", "101", "1.5", ""] {
+            // An empty value is "absent" by design; everything else is rejected.
+            if !value.is_empty() {
+                assert_eq!(message(value), reference, "q={value}");
+            }
+        }
     }
 
     #[test]

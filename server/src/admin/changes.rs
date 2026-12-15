@@ -9,9 +9,10 @@
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::Query as AxumQuery;
-use axum::extract::{Path, State};
+use axum::extract::State;
 
 use crate::error::RtDbError;
 use crate::protocol::ChangeFeedResponse;
@@ -40,8 +41,8 @@ pub(super) struct AdminChangesQuery {
 /// authorization boundary and it grants the whole database.
 pub(super) async fn admin_changes(
     State(state): State<Arc<AppState>>,
-    Path(db): Path<String>,
-    AxumQuery(query): AxumQuery<AdminChangesQuery>,
+    ApiPath(db): ApiPath<String>,
+    ApiQuery(query): ApiQuery<AdminChangesQuery>,
 ) -> Result<Json<ChangeFeedResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));

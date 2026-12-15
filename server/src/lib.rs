@@ -81,6 +81,7 @@ use axum::{Router, routing::get};
 use committer::Committers;
 use config::{Config, HotConfig};
 use db::SchemaCache;
+use error::RtDbError;
 use subs::SubscriptionManager;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -612,6 +613,46 @@ async fn prometheus_metrics_handler(
     (StatusCode::OK, h, body).into_response()
 }
 
+/// Path roots that belong to the HTTP API and must never be answered by the
+/// SPA shell, in their bare form or with anything after a slash.
+const API_ROOTS: [&str; 4] = ["/api", "/admin", "/auth", "/share"];
+
+/// True for a path under an API namespace. `/storage` is the one name the API
+/// shares with a dashboard client route, so only `/storage/…` (the blob and
+/// transform routes) is an API path — the bare form deep-links to the SPA.
+fn is_api_path(path: &str) -> bool {
+    path.starts_with("/storage/")
+        || API_ROOTS.iter().any(|root| {
+            path.strip_prefix(root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+/// The answer for an unknown route: the standard `NOT_FOUND` envelope, so an
+/// SDK that typos a path or adds a trailing slash reads a JSON error instead
+/// of parsing HTML — or an empty body — as a result.
+async fn route_not_found() -> RtDbError {
+    RtDbError::not_found("route not found")
+}
+
+/// The router's answer when a path matches a route but not with the request's
+/// method. axum's default is an empty-bodied 405 — the one rejection that
+/// never carried the envelope.
+async fn method_not_allowed() -> RtDbError {
+    RtDbError::method_not_allowed()
+}
+
+/// Outermost layer of the SPA fallback: an API namespace path that reached the
+/// fallback is an unknown route and gets the envelope, never the HTML shell.
+/// Outermost on purpose — the static cache-header layer below would otherwise
+/// stamp the JSON 404 with the SPA's `immutable` asset caching.
+async fn spa_excludes_api_namespaces(req: Request, next: Next) -> Response {
+    if is_api_path(req.uri().path()) {
+        return route_not_found().await.into_response();
+    }
+    next.run(req).await
+}
+
 /// Assembles the complete axum [`Router`] — health/ops, client HTTP+WS, admin,
 /// storage, and the SPA static fallback — onto `state`.
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -652,12 +693,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             ServeDir::new(dir.clone()).fallback(ServeFile::new(format!("{dir}/index.html")));
         router = router.fallback_service(
             ServiceBuilder::new()
+                .layer(from_fn(spa_excludes_api_namespaces))
                 .layer(from_fn(set_static_cache_headers))
                 .service(serve_dir),
         );
+    } else {
+        // API-only: there is no SPA, so every unknown path gets the envelope.
+        router = router.fallback(route_not_found);
     }
 
     router
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(from_fn_with_state(state.clone(), security_headers))
         .layer(
             // SEC-121: the default `TraceLayer::new_for_http()` records the full
@@ -745,6 +791,37 @@ mod lib_tests {
 
         let uri: Uri = "/admin/audit?db=mydb&limit=50".parse().unwrap();
         assert_eq!(redacted_request_uri(&uri), "/admin/audit?db=mydb&limit=50");
+    }
+
+    // RT-019: the SPA may answer anything except the API namespaces. `/storage`
+    // is the one name shared with a dashboard client route, so only its
+    // slash-suffixed forms are API paths.
+    #[test]
+    fn api_namespaces_are_recognized_by_prefix() {
+        for path in [
+            "/api",
+            "/api/",
+            "/api/nonexistent",
+            "/api/query/",
+            "/admin/nonexistent",
+            "/auth/github/begin",
+            "/share/token/signed-url",
+            "/storage/",
+            "/storage/blob-id",
+        ] {
+            assert!(is_api_path(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/storage",
+            "/dbs/db/tables/t",
+            "/apix",
+            "/admins-page",
+            "/healthz",
+            "/HEALTHZ",
+        ] {
+            assert!(!is_api_path(path), "{path}");
+        }
     }
 
     #[test]

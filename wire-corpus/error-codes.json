@@ -58,6 +58,14 @@
    "httpStatus": 503
   },
   {
+   "code": "METHOD_NOT_ALLOWED",
+   "httpStatus": 405
+  },
+  {
+   "code": "PAYLOAD_TOO_LARGE",
+   "httpStatus": 413
+  },
+  {
    "code": "NOT_CONFIGURED",
    "httpStatus": 503
   }

@@ -38,6 +38,10 @@ const (
 	//
 	CodeOverloaded ErrorCode = "OVERLOADED"
 	//
+	CodeMethodNotAllowed ErrorCode = "METHOD_NOT_ALLOWED"
+	//
+	CodePayloadTooLarge ErrorCode = "PAYLOAD_TOO_LARGE"
+	//
 	CodeNotConfigured ErrorCode = "NOT_CONFIGURED"
 )
 
@@ -58,6 +62,8 @@ var httpStatus = map[ErrorCode]int{
 	CodeCursorExpired:       410,
 	CodeReadOnly:            409,
 	CodeOverloaded:          503,
+	CodeMethodNotAllowed:    405,
+	CodePayloadTooLarge:     413,
 	CodeNotConfigured:       503,
 }
 
@@ -78,6 +84,8 @@ func AllCodes() []ErrorCode {
 		CodeCursorExpired,
 		CodeReadOnly,
 		CodeOverloaded,
+		CodeMethodNotAllowed,
+		CodePayloadTooLarge,
 		CodeNotConfigured,
 	}
 }

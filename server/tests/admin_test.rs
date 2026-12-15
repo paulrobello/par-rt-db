@@ -2980,3 +2980,51 @@ async fn oauth_begin_without_provider_is_not_configured_before_origin() -> anyho
     assert_eq!(body["code"], "NOT_CONFIGURED");
     Ok(())
 }
+
+// IMP-006: for the admin affected-docs budget a by-query step with no
+// `limit` counts as MAX_BY_QUERY_ROWS (1000), so it can never pass the default
+// cap of 100 however few rows match. The rejection has to name `limit` as the
+// fix, and a bounded step on the same empty table has to pass.
+#[tokio::test]
+async fn admin_mutate_unbounded_by_query_step_names_the_limit_fix() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    assert_eq!(state.config.max_affected_docs, 100);
+    let path = format!("/admin/db/{name}/mutate");
+
+    for op in ["deleteByQuery", "patchByQuery"] {
+        let mut step = serde_json::json!({
+            "op": op,
+            "table": "workItems",
+            "filter": {"op": "eq", "field": "title", "value": "no-such-item"},
+        });
+        if op == "patchByQuery" {
+            step["patch"] = serde_json::json!({"order": 2.0});
+        }
+
+        let resp = admin_post(
+            addr,
+            &path,
+            serde_json::json!({"txn": {"steps": [step.clone()]}}),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{op}");
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "BAD_REQUEST", "{op}");
+        let message = body["message"].as_str().expect("message");
+        assert!(
+            message.contains("could affect up to 1000 document(s)"),
+            "{op}: {message}"
+        );
+        assert!(message.contains("`limit`"), "{op}: {message}");
+
+        step["limit"] = serde_json::json!(100);
+        let resp = admin_post(addr, &path, serde_json::json!({"txn": {"steps": [step]}})).await;
+        let status = resp.status();
+        let text = resp.text().await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "{op}: {text}");
+    }
+
+    Ok(())
+}

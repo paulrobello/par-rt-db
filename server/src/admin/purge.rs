@@ -7,8 +7,9 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +77,7 @@ pub(super) async fn admin_purge(
     _headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
     Extension(principal): Extension<AdminPrincipal>,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<PurgeRequest>,
 ) -> Result<Json<PurgeResponse>, RtDbError> {
     // Owner direction 2026-10-31: admin-key only — delegated credentials

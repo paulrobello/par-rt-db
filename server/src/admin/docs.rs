@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,7 @@ use crate::error::RtDbError;
 use crate::http_api::AdmissionEpoch;
 use crate::http_api::ApiJson;
 use crate::query::{Query, QueryResult, execute_query};
-use crate::txn::{Transaction, worst_case_affected};
+use crate::txn::{MAX_BY_QUERY_ROWS, Transaction, worst_case_affected};
 use crate::{AppState, db};
 
 #[derive(Deserialize)]
@@ -36,7 +37,7 @@ pub(super) struct AdminQueryResponse {
 pub(super) async fn admin_query(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<AdminQueryRequest>,
 ) -> Result<Json<AdminQueryResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -83,7 +84,7 @@ pub(super) async fn admin_mutate(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
     Extension(admission_epoch): Extension<AdmissionEpoch>,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<AdminMutateRequest>,
 ) -> Result<Json<AdminMutateResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -93,7 +94,9 @@ pub(super) async fn admin_mutate(
     let worst = worst_case_affected(&body.txn);
     if worst > cap {
         return Err(RtDbError::bad_request(format!(
-            "mutation could affect up to {worst} document(s), exceeding the limit of {cap}"
+            "mutation could affect up to {worst} document(s), exceeding the limit of {cap}; \
+             a patchByQuery/deleteByQuery step without a `limit` counts as {MAX_BY_QUERY_ROWS}, \
+             so add a `limit` of at most {cap} to those steps or split the mutation"
         )));
     }
     let outcome = state

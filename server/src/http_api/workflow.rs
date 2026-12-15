@@ -4,8 +4,9 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 
 use crate::AppState;
@@ -85,7 +86,7 @@ pub(crate) struct CancelWorkflowResponse {
 pub(crate) async fn cancel_workflow_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ManageRequest>,
 ) -> Result<Json<CancelWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
@@ -113,7 +114,7 @@ pub(crate) struct SignalWorkflowResponse {
 pub(crate) async fn signal_workflow_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<SignalWorkflowRequest>,
 ) -> Result<Json<SignalWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;

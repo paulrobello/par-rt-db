@@ -403,7 +403,9 @@ where
             .ok_or_else(|| RtDbError::bad_request("upload size overflow"))?;
         if total > limit {
             // Roll back by returning; the txn guard drops uncommitted.
-            return Err(RtDbError::bad_request("upload exceeds max file size"));
+            return Err(RtDbError::payload_too_large(format!(
+                "upload exceeds max file size of {limit} bytes"
+            )));
         }
         // Quota check: caller's closure re-evaluates `used + total > cap`
         // against the live cache (cheap; no `pg_total_relation_size` scan on

@@ -3,8 +3,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{ConnectInfo, Query as QueryParams, State};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::SET_COOKIE};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -213,7 +214,7 @@ pub(super) struct AllowlistListResponse {
 pub(super) async fn allowlist_list(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<AllowlistListParams>,
+    ApiQuery(params): ApiQuery<AllowlistListParams>,
 ) -> Result<Json<AllowlistListResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &params.db).await? {
         return Err(RtDbError::bad_request("unknown database"));

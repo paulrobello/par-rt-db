@@ -289,12 +289,12 @@ compression.
 | Method & path | Auth | Description |
 | --- | --- | --- |
 | `GET /api/storage/{db}` | Bearer token | Lists the db's files, newest-first, paged: optional `?limit=N` (default 1000, ceiling 1000) and `?offset=M` (default 0) → `{ files: [{ id, sha256, size, contentType?, creationTime }] }`; invalid values are 400s. Per-file visibility follows the serve/metadata owner semantics (SEC-118): rows the caller could not fetch via `/metadata` are excluded from the listing, not an error, and `ownerId` never appears on the wire. Lets a database-scoped token sweep its own orphans without the instance admin key. |
-| `POST /api/storage/{db}` | Bearer token | Upload: raw body + `Content-Type` → `{ id, sha256, size, contentType }`. Enforces `RTDB_MAX_FILE_SIZE`. |
+| `POST /api/storage/{db}` | Bearer token | Upload: raw body + `Content-Type` → `{ id, sha256, size, contentType }`. Enforces `RTDB_MAX_FILE_SIZE` (enforced while streaming; a body over the limit is `413 PAYLOAD_TOO_LARGE`). |
 | `GET /storage/{id}` | **none** | **Unauthenticated public serve** — anyone with the opaque uuid-v7 URL fetches it (Convex parity; revoke by delete). The single unauthenticated route. |
 | `GET /api/storage/{db}/{id}` | Bearer token | Authed, caller-db-scoped serve. |
 | `DELETE /api/storage/{db}/{id}` | Bearer token | Deletes a blob (idempotent; revokes the public URL). **Principal-scoped**: a machine token deletes only blobs it uploaded (`machine:{token_id}` owner stamp) and an OAuth user only its own; reads stay db-open for machine-owned blobs (consumer references survive token churn), and `None`-owner legacy rows stay deletable by any db-scoped principal. Consumer rule: never split uploader and sweeper across tokens — run uploads and cleanup under one token, or use the admin `DELETE /admin/db/{db}/storage/{id}` route (admin bypasses per-row ownership). |
 | `GET /api/storage/{db}/{id}/metadata` | Bearer token | `{ id, sha256, size, contentType?, creationTime }`. |
-| `GET /api/storage/{db}/{id}/signed-url` | Bearer token | Mints a signed, time-limited public URL (`?exp=` + HMAC `?sig=`) for the blob. The mint is db-scoped: a caller authorized for db A cannot mint for a blob in db B (SEC-113). `?ttlSeconds=` clamps to `[1, MAX_SIGNED_URL_TTL_SECS]`; default `DEFAULT_SIGNED_URL_TTL_SECS`. The unauthenticated `GET /storage/{id}` route verifies `?exp=&sig=` when present (403 on failure) and behaves unchanged when absent (ENH-017). |
+| `GET /api/storage/{db}/{id}/signed-url` | Bearer token | Mints a signed, time-limited public URL (`?exp=` + HMAC `?sig=`) for the blob. The mint is db-scoped: a caller authorized for db A cannot mint for a blob in db B (SEC-113). `?ttlSeconds=` must be a whole number of seconds — anything else is `400 BAD_REQUEST`, never a silent default — and clamps to `[1, MAX_SIGNED_URL_TTL_SECS]`; absent or empty uses `DEFAULT_SIGNED_URL_TTL_SECS`. The unauthenticated `GET /storage/{id}` route verifies `?exp=&sig=` when present (403 on failure) and behaves unchanged when absent (ENH-017). |
 
 **Signed-only serving (SEC-113).** `RTDB_STORAGE_REQUIRE_SIGNED_URLS` (boot-only) makes `GET /storage/{id}` reject any request without a valid `?exp=&sig=` pair (403). `false`/unset (default) keeps opaque public URLs, `true` requires signatures for every database, and a comma-separated list of database names (case-insensitive, whitespace and empty entries ignored, e.g. `RTDB_STORAGE_REQUIRE_SIGNED_URLS=secure_docs,private`) requires them only for blobs in those databases while every other database stays public. A malformed value (anything that is neither a boolean nor valid database names) aborts startup. The scope is read back via `GET /admin/config` as `storageSignedUrls: { mode: "off" | "all" | "databases", databases: [...] }`. Share-minted signed URLs serve normally under every mode.
 
@@ -438,7 +438,7 @@ loss is `DROP TABLE` for tables absent from the target snapshot, and migrate dat
 | Method & path | Auth | Description |
 | --- | --- | --- |
 | `POST /admin/db/{db}/query` | Bearer admin key | Admin reads documents across any database (`owner=None`, bypassing per-row `ownerField`). Accepts `includeDeleted: true` (admin-route param, not a wire `Query` field) to surface soft-deleted rows. |
-| `POST /admin/db/{db}/mutate` | Bearer admin key | Admin writes documents across any database. Capped by `RTDB_MAX_AFFECTED_DOCS`. |
+| `POST /admin/db/{db}/mutate` | Bearer admin key | Admin writes documents across any database. Capped by `RTDB_MAX_AFFECTED_DOCS`: per-id steps count 1 each and each `patchByQuery`/`deleteByQuery` step counts up to its `limit` — **a by-query step with no `limit` counts as 1000**, so it is rejected until it carries `limit` ≤ the cap. |
 | `POST /admin/db/{db}/purge` | Bearer admin key | Two-phase reclamation of `insertOnly` rows by predicate. Body `{table, filter?, limit?, confirm?}` where `filter` is the DSL `where` shape (omit to match the whole table) and `limit` clamps to [1, 10000] (default 10000). Without `confirm` the call is a preview: `{matching, confirmToken, limit}`, nothing deleted. With `confirm: confirmToken` the call deletes up to `limit` rows through the committer (`RunPurge` arm — serialized with every write, forwarded to the lease owner under multi-instance, four-tap published with `source="purge"`, so audit rows land in `rtdb.audit_log`): `{deleted, truncated}`. The token binds db+table+filter+the current matching count, so any churn (including the purge's own deletes) stales it: a truncated reply (`truncated: true`) means rows still match — re-preview, then confirm again, until `truncated: false` and `deleted: 0`. Errors: 404 unknown db/table, 400 table not `insertOnly` (use admin mutate `deleteByQuery` for other tables), 409 while the db is quiesced or frozen `readonly` (a purge is a document mutation), 409 `PRECONDITION_FAILED` on a stale/mismatched token (re-preview). Hard-deletes — even on a `softDelete` table — so the rows actually leave storage; `onDelete` children cascade/setNull with the same per-row budget the reaper uses. |
 | `GET /admin/db/{db}/schedules` | Bearer admin key | Lists scheduled jobs for a database (admin-scoped). |
 | `POST /admin/db/{db}/schedules` | Bearer admin key | Creates a scheduled job for a database (admin-scoped). |
@@ -696,7 +696,7 @@ operators tune on first boot:
 | `RTDB_PORT` | no | `8300` | HTTP/WS listen port. |
 | `RTDB_PUBLIC_URL` | no | `http://localhost:8300` | Public origin (OAuth callback base, external links). |
 | `RTDB_ALLOWED_ORIGINS` | no | empty | Comma-separated browser origins; also the exact-match CORS allowlist for `/api/*` and `/auth/*`, and the Origin gate for cookie-authenticated `/api/*` requests (SEC-007). **Hot-reloadable.** |
-| `RTDB_STATIC_DIR` | no | unset | Directory of static SPA build artifacts. Set/unset existing dir ⇒ dashboard served same-origin at the catch-all route fallback; unset/empty/missing ⇒ API-only. |
+| `RTDB_STATIC_DIR` | no | unset | Directory of static SPA build artifacts. Set/unset existing dir ⇒ dashboard served same-origin at the catch-all route fallback (unknown paths under `/api`, `/admin`, `/auth`, `/share`, `/storage/` still answer a JSON `404`, not the SPA); unset/empty/missing ⇒ API-only. |
 | `RTDB_GITHUB_CLIENT_ID` + `RTDB_GITHUB_CLIENT_SECRET` | no | none | GitHub OAuth app credentials — both required to enable GitHub login. The other five providers (Google, GitLab, Microsoft, Apple, OIDC) follow the same `RTDB_<PROVIDER>_CLIENT_ID` + `_CLIENT_SECRET` pair pattern; see `.env.example` and [`docs/OAUTH_SETUP.md`](docs/OAUTH_SETUP.md). |
 | `RTDB_OTEL_ENABLED` | no | `false` | OpenTelemetry/OTLP tracing master switch (ENH-018). Requires the `otel` cargo feature — the shipped Docker image builds with it, source builds must pass `--features otel`. `false` (default) produces zero OTLP calls. Paired with `RTDB_OTEL_ENDPOINT` (default `http://127.0.0.1:4317`), `RTDB_OTEL_SERVICE_NAME` (default `par-rt-db`), and `RTDB_OTEL_SAMPLE_RATIO` (default `0.05`). A bearer-gated collector also needs the standard `OTEL_EXPORTER_OTLP_HEADERS` var (crate-native; the deploy-compose forwards it). See [Tracing](deploy/README.md#tracing-opentelemetry--otlp-enh-018). |
 | `RTDB_LOG_FORMAT` | no | `text` | Stdout log output format. `text` (default) keeps the historical human formatter; `json` makes every stdout log line a single JSON object so container log pipelines (Loki/Datadog) ingest stdout without regex parsing. Boot-only; an unrecognized value fails boot. |
@@ -759,13 +759,23 @@ mirrored as the HTTP `Retry-After` header); every other code omits it:
 {"code": "RATE_LIMITED", "message": "rate limit exceeded", "retryAfter": 42}
 ```
 
+An unknown route answers `404` in the same envelope. With `RTDB_STATIC_DIR` set the
+dashboard SPA still owns every other unmatched path, but nothing under `/api`, `/admin`,
+`/auth`, `/share` or `/storage/` falls through to it — a typo'd or trailing-slashed route
+is a JSON `NOT_FOUND`, never a 200 HTML shell (`/storage` alone is a dashboard page).
+
+Every rejection uses the envelope — a wrong method (`405 METHOD_NOT_ALLOWED`), a missing or malformed query
+parameter, JSON body, form body or path segment, and a plain `GET /sync` without WebSocket upgrade headers.
+
 | `code`                | HTTP status | Notes |
 | --------------------- | ----------- | --- |
-| `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`). |
+| `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`); also a string containing NUL (`\u0000`), which Postgres cannot store — a JSON body is rejected naming the field (`"txn.steps[0].doc.title": string contains a NUL character…`). |
 | `UNSUPPORTED_PROTOCOL`| 400         | Requested `protocolVersion` (WS `auth` frame or `X-Rtdb-Protocol` HTTP header) is newer than the server's `PROTOCOL_VERSION` (ARC-013). |
 | `UNAUTHORIZED`        | 401         | Missing/invalid/expired token or session. |
 | `FORBIDDEN`           | 403         | Per-row `ownerField`/`authorize` denial; anonymous auth disabled; signed-URL verification failure. |
 | `NOT_FOUND`           | 404         | Unknown document/file/route; cross-db storage mismatch is reported as 404 (no existence disclosure). |
+| `METHOD_NOT_ALLOWED`  | 405         | The path matches a route but not with the request's HTTP method (e.g. `PUT /api/query`). HTTP-only. |
+| `PAYLOAD_TOO_LARGE`   | 413         | An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit in bytes (`upload exceeds max file size of 1048576 bytes`). HTTP-only. |
 | `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write. |
 | `PRECONDITION_FAILED` | 409         | `expectVersion` / `expectFields` / `expectAbsent` / `expectNoMatch` / `expectBefore` guard failed. |
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |
@@ -774,7 +784,7 @@ mirrored as the HTTP `Retry-After` header); every other code omits it:
 | `CURSOR_EXPIRED`      | 410         | Change-feed cursor older than the retention window or ahead of the log; resync from `since=0` (see [Change feed](#change-feed)). |
 | `QUOTA_EXCEEDED`      | 507         | Per-database resource cap hit (tables / storage bytes / concurrent subscriptions — ENH-011). |
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`); client-plane document writes are rejected until it is unfrozen. |
-| `OVERLOADED`          | 503         | Server capacity: a connection-pool acquire timeout (pool saturation, typically a backing Postgres stall). The request was fine — retry with backoff; the envelope carries no `retryAfter`. |
+| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall). The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent), so retry with an `idempotencyKey`. |
 
 ## Wire protocol
 
@@ -958,7 +968,9 @@ consume unbounded server memory.
 `auth` and the HTTP API (`X-Rtdb-Protocol` request header, honored on both the
 per-db `/api/*` routes and the `/admin/*` control plane) both accept an
 optional `protocolVersion` (ARC-013) so a client can declare the wire version it
-speaks. Omitting it is backward-compatible (treated as version `1`); a client
+speaks. Omitting it is backward-compatible (treated as version `1`); a header
+that is present but is not a positive integer (`abc`, `3.0`, `0`) is rejected
+with `BAD_REQUEST` (400) rather than silently read as version `1`; a client
 requesting a version *newer* than the server's is
 rejected with `UNSUPPORTED_PROTOCOL` (400) instead of a generic `deny_unknown_fields`
 400, so a version skew is diagnosable. All six SDKs send the header on every

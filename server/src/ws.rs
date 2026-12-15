@@ -14,6 +14,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -161,8 +162,14 @@ pub fn ws_routes() -> Router<Arc<AppState>> {
 async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    // A plain GET (no upgrade headers) answers the JSON envelope like every
+    // other rejection, not axum's plain-text 400. Same message as
+    // `/admin/stream`, which rejects the same handshake after its auth gate.
+    let Ok(ws) = ws else {
+        return RtDbError::bad_request("expected websocket upgrade request").into_response();
+    };
     // SEC-105: CORS does not apply to a WS handshake, so a cookie-authenticated
     // upgrade from a disallowed (e.g. cross-origin-XSS) sibling host would
     // otherwise be admitted. Browsers always send `Origin`; a present value

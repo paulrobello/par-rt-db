@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{Path, Query as QueryParams, State};
+use axum::extract::State;
+
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +37,7 @@ pub(super) struct SessionsResponse {
 pub(super) async fn list_sessions_handler(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<SessionsParams>,
+    ApiQuery(params): ApiQuery<SessionsParams>,
 ) -> Result<Json<SessionsResponse>, RtDbError> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let sessions = session::list_sessions(&state.pool, params.user.as_deref(), limit).await?;
@@ -45,7 +48,7 @@ pub(super) async fn list_sessions_handler(
 pub(super) async fn revoke_session_handler(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(token_hash): Path<String>,
+    ApiPath(token_hash): ApiPath<String>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     session::delete_session_by_hash(&state.pool, &token_hash).await?;
     Ok(Json(OkResponse { ok: true }))
@@ -76,7 +79,7 @@ pub(super) struct RevokeBulkResponse {
 pub(super) async fn revoke_user_sessions_handler(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    QueryParams(params): QueryParams<RevokeBulkParams>,
+    ApiQuery(params): ApiQuery<RevokeBulkParams>,
 ) -> Result<Json<RevokeBulkResponse>, RtDbError> {
     let revoked = match (params.user.as_deref(), params.expired.unwrap_or(false)) {
         (Some(user), false) => session::delete_sessions_for_user(&state.pool, user).await?,

@@ -33,6 +33,10 @@
  *   it is unfrozen.
  * - `OVERLOADED` (503) — server capacity: pool-acquire timeouts fast-fail
  *   as OVERLOADED instead of generic Internal; retry with backoff.
+ * - `METHOD_NOT_ALLOWED` (405) — the path matches a route but not with the
+ *   request's HTTP method. HTTP-only: the WS transport has no methods.
+ * - `PAYLOAD_TOO_LARGE` (413) — an upload exceeded `RTDB_MAX_FILE_SIZE`;
+ *   the message names the limit in bytes. HTTP-only.
  */
 
 import { ALL_ERROR_CODES } from "./errors_gen.js";

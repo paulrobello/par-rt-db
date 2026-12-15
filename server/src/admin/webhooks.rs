@@ -4,8 +4,11 @@
 
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
+use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{Path, Query as QueryParams, State};
+use axum::extract::State;
+
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +29,7 @@ pub(super) struct WebhooksResponse {
 pub(super) async fn admin_list_webhooks(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
 ) -> Result<Json<WebhooksResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -76,7 +79,7 @@ fn is_valid_event(name: &str) -> bool {
 pub(super) async fn admin_create_webhook(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path(db): Path<String>,
+    ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<AdminCreateWebhookRequest>,
 ) -> Result<Json<AdminCreateWebhookResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -134,7 +137,7 @@ pub(super) async fn admin_create_webhook(
 pub(super) async fn admin_delete_webhook(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -194,7 +197,7 @@ pub(super) struct AdminEditWebhookRequest {
 pub(super) async fn admin_edit_webhook(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<AdminEditWebhookRequest>,
 ) -> Result<Json<crate::webhook::Webhook>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
@@ -285,7 +288,7 @@ pub(super) struct RedeliverFailedResponse {
 pub(super) async fn admin_redeliver_delivery(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id, delivery_id)): Path<(String, String, String)>,
+    ApiPath((db, id, delivery_id)): ApiPath<(String, String, String)>,
 ) -> Result<Json<crate::webhook::DeliveryRow>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -320,7 +323,7 @@ pub(super) async fn admin_redeliver_delivery(
 pub(super) async fn admin_redeliver_failed(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<RedeliverFailedResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -369,8 +372,8 @@ pub(super) struct DeliveriesResponse {
 pub(super) async fn admin_list_deliveries(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
-    Path((db, id)): Path<(String, String)>,
-    QueryParams(params): QueryParams<DeliveryListParams>,
+    ApiPath((db, id)): ApiPath<(String, String)>,
+    ApiQuery(params): ApiQuery<DeliveryListParams>,
 ) -> Result<Json<DeliveriesResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));

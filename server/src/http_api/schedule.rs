@@ -5,8 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 
 use crate::AppState;
@@ -203,7 +204,7 @@ pub(crate) struct FinalizeScheduleRequest {
 pub(crate) async fn complete_schedule_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<FinalizeScheduleRequest>,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     run_finalize_op(
@@ -221,7 +222,7 @@ pub(crate) async fn complete_schedule_handler(
 pub(crate) async fn retry_schedule_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<FinalizeScheduleRequest>,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     let delay_ms = body
@@ -243,7 +244,7 @@ pub(crate) async fn retry_schedule_handler(
 pub(crate) async fn fail_schedule_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<FinalizeScheduleRequest>,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     if body.error.is_none() {
@@ -291,7 +292,7 @@ async fn run_manage_op(
 pub(crate) async fn cancel_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ManageRequest>,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     run_manage_op(&state, &headers, &body.db, &id, ManageOp::Cancel).await
@@ -300,7 +301,7 @@ pub(crate) async fn cancel_handler(
 pub(crate) async fn pause_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ManageRequest>,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     run_manage_op(&state, &headers, &body.db, &id, ManageOp::Pause).await
@@ -309,7 +310,7 @@ pub(crate) async fn pause_handler(
 pub(crate) async fn resume_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ManageRequest>,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     run_manage_op(&state, &headers, &body.db, &id, ManageOp::Resume).await
