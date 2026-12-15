@@ -520,7 +520,8 @@ async fn snapshot_export_import_preserves_stamped_value() -> anyhow::Result<()> 
         .await
         .expect("create target database");
     let _target_db = wrap_test_db(target.clone());
-    let imported = rtdb_server::snapshot::import_database(&pool, &target, &jsonl).await?;
+    let imported =
+        rtdb_server::snapshot::import_database(&pool, &target, &jsonl, &Default::default()).await?;
     assert_eq!(
         imported.tables["tasks"].updated_at_field,
         Some("updatedAt".to_string()),

@@ -96,6 +96,21 @@ impl UsageCache {
     /// Reads `pg_total_relation_size` — sub-millisecond. Schema name is
     /// `$1`-bound (no interpolation).
     pub async fn measure(pool: &PgPool, db: &str) -> Result<u64, RtDbError> {
+        let mut conn = pool.acquire().await?;
+        Self::measure_on(&mut conn, db).await
+    }
+
+    /// [`Self::measure`] on a caller's open transaction. Relation sizes are
+    /// physical, so only the connection that wrote the rows sees them before
+    /// commit — a pool measurement would miss the transaction's own work.
+    pub async fn measure_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        db: &str,
+    ) -> Result<u64, RtDbError> {
+        Self::measure_on(tx, db).await
+    }
+
+    async fn measure_on(conn: &mut sqlx::PgConnection, db: &str) -> Result<u64, RtDbError> {
         let schema = crate::ddl::pg_schema(db);
         // RT-005: blobs count LOGICAL bytes (`SUM(size)` — the same basis the
         // file listing reports), not `pg_total_relation_size`. The disk-size
@@ -108,7 +123,7 @@ impl UsageCache {
         let blob_bytes: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(size), 0)::bigint FROM \"{schema}\".storage"
         )))
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| {
             tracing::error!(db = %db, error = %e, "measure db blob bytes failed");
@@ -123,7 +138,7 @@ impl UsageCache {
                                      'workflows','changes','change_head','storage','storage_chunks')",
         )
         .bind(&schema)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| {
             // SEC-002: the sqlx error text can name schemas/roles/relations.

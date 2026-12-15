@@ -1053,8 +1053,9 @@ unlimited, default off) — enforced **hard** so one db cannot crowd the rest on
 a shared instance.
 
 - **Tables**: `SchemaDef::check_table_quota` at the admin push-schema handler
-  + `handle_migrate` (**not** in `ddl::push_schema`, which the test harness's
-  `fresh_db` calls regardless of caps).
+  + `handle_migrate` + `snapshot::import_lines` (import-db and clone-db,
+  checked before any DDL) (**not** in `ddl::push_schema`, which the test
+  harness's `fresh_db` calls regardless of caps).
 - **Subs**: `SubscriptionManager::count_for_db` checked in
   `handle_subscribe` before `register` (`SubscribeErr`, connection stays
   open).
@@ -1080,6 +1081,17 @@ a shared instance.
   (TTL-bounded, measure-on-miss) for the exact `used + blob > cap` figure
   since it is per-HTTP-request, not the serialized committer. `delete-db`
   evicts the entry.
+- **Snapshot import** (`import-db`, `clone-db`): `snapshot::import_lines`
+  takes the caps as an `ImportQuotas`, read once from hot config by the
+  handler. Tables are checked on the snapshot's schema before the schema
+  push. Storage can use neither the cache nor the stale-read: the import
+  writes document tables directly, and relation sizes are physical, so only
+  the connection doing the writing sees its uncommitted rows. The target is
+  measured inside the open import transaction (`UsageCache::measure_in`) at
+  every stamp boundary (1,000 rows / 8 MiB) and once more before commit; at
+  or over the cap the transaction rolls back, so an over-cap import is cut
+  off after one batch. A passing import seeds the usage cache with that final
+  reading, since no committer tap refreshes it.
 
 The counter is **disk truth, not logical bytes**: `pg_total_relation_size`
 counts heap rows, every index, TOAST, and page bloat for the user tables, so

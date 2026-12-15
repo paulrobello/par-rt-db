@@ -394,7 +394,7 @@ async fn snapshot_import_stamps_the_feed() -> anyhow::Result<()> {
     let before = change_log::head(&state.pool, &target.0).await?;
     assert_eq!(before.seq, 0);
 
-    snapshot::import_database(&state.pool, &target.0, &jsonl).await?;
+    snapshot::import_database(&state.pool, &target.0, &jsonl, &Default::default()).await?;
 
     let head = change_log::head(&state.pool, &target.0).await?;
     assert_eq!(head.seq, 2, "both restored rows are observable");

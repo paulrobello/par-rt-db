@@ -689,7 +689,7 @@ async fn unique_index_rejects_duplicate_imported_values_with_conflict() -> anyho
         .await
         .expect("create target database");
     let _target_db = wrap_test_db(target.clone());
-    let err = rtdb_server::snapshot::import_database(&pool, &target, &jsonl)
+    let err = rtdb_server::snapshot::import_database(&pool, &target, &jsonl, &Default::default())
         .await
         .unwrap_err();
     assert_eq!(
@@ -719,7 +719,8 @@ async fn snapshot_import_continues_past_imported_max() -> anyhow::Result<()> {
         .await
         .expect("create target database");
     let _target_db = wrap_test_db(target.clone());
-    let imported = rtdb_server::snapshot::import_database(&pool, &target, &jsonl).await?;
+    let imported =
+        rtdb_server::snapshot::import_database(&pool, &target, &jsonl, &Default::default()).await?;
     assert_eq!(
         imported.tables["tickets"].auto_increment_field,
         Some("num".to_string()),

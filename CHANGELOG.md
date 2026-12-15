@@ -692,6 +692,25 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **`import-db` and `clone-db` are held to the per-database table and storage
+  caps (adversarial round 1 RT-023).** Both replay a snapshot through
+  `ddl::push_schema` and a direct document write, and neither checks a cap,
+  so an admin could import or clone a database past `maxTablesPerDb` and
+  `maxStorageBytesPerDb` that `push-schema` and a mutate refuse (6 tables and
+  4 MB of documents under caps of 3 and 1 MiB, in the finding's
+  reproduction), leaving the database over cap, where every later write
+  answered 507. The table cap is now checked on the snapshot's schema before
+  any DDL, so a rejected import creates no table. The storage cap is
+  measured on the open import transaction — the same disk-size basis every
+  other cap check uses — at each stamp boundary (1,000 rows / 8 MiB) and
+  once more before commit, so an import headed over the cap stops after one
+  batch and commits nothing. A rejected import or clone answers `507
+  QUOTA_EXCEEDED` and is counted on `rtdb_quota_rejections_total`. As
+  before, a schema pushed by a rejected import stays, and `clone-db` still
+  creates its destination before the replay, so a rejected clone leaves an
+  empty destination to delete. In the Rust library,
+  `snapshot::import_lines` and `snapshot::import_database` take a
+  `snapshot::ImportQuotas` argument.
 - **Session verify and revoke tell machine-token callers throttled and
   unavailable apart from not-bound (`970be46`).** `POST /auth/session/verify` and
   `POST /auth/session/revoke` now answer a caller that presents a valid
