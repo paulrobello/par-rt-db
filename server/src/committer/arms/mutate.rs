@@ -44,8 +44,13 @@ pub(in crate::committer) async fn handle_mutate(
     // `pg_total_relation_size` scan in the serialized turn); a per-db background
     // warmer (`run_quota_warmer`) plus this path's post-commit refresh keep the
     // reading current, and the only inline measure is a one-time cold start.
+    // RT-026: the cap gates growth. A txn that cannot grow the db (only
+    // deletes and read-only preconditions) is admitted even over cap —
+    // refusing it blocked the very write that frees space, leaving an over-cap
+    // app no per-row way back under it.
     let storage_cap = ctx.hot.load().max_storage_bytes_per_db;
     if storage_cap > 0
+        && !txn_only_shrinks(&txn)
         && let Err(e) = ctx.quotas.enforce(&ctx.pool, &ctx.db, storage_cap).await
     {
         ctx.metrics
@@ -129,4 +134,24 @@ pub(in crate::committer) async fn handle_mutate(
     .await;
 
     Ok(outcome)
+}
+
+/// Whether `txn` can only free storage or leave it untouched: every step is a
+/// document delete or a read-only precondition. Anything else counts as
+/// growth, so a step kind added later is gated until it is classified here.
+/// Schedule and workflow steps are gated on purpose: a job enqueued on an
+/// over-cap db would fail at fire time, away from the caller that submitted it.
+fn txn_only_shrinks(txn: &Transaction) -> bool {
+    txn.steps.iter().all(|step| {
+        matches!(
+            step,
+            crate::txn::Step::Delete { .. }
+                | crate::txn::Step::DeleteByQuery { .. }
+                | crate::txn::Step::ExpectVersion { .. }
+                | crate::txn::Step::ExpectFields { .. }
+                | crate::txn::Step::ExpectBefore { .. }
+                | crate::txn::Step::ExpectAbsent { .. }
+                | crate::txn::Step::ExpectNoMatch { .. }
+        )
+    })
 }

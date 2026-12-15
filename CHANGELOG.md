@@ -692,6 +692,19 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **An over-cap database accepts delete-only mutations (adversarial round 1
+  RT-026).** `maxStorageBytesPerDb` was checked on every mutation before it
+  ran, whatever its steps, so a database already over the cap (the cap was
+  lowered under it, or an upload race pushed it past) answered `507
+  QUOTA_EXCEEDED` to the very delete that would free space — on the per-row
+  path, while `/api/bulk/delete` and storage deletes went through. A
+  transaction whose every step is a `delete`, a `deleteByQuery` or a
+  read-only precondition (`expectVersion`, `expectFields`, `expectBefore`,
+  `expectAbsent`, `expectNoMatch`) is now admitted over cap. Any
+  transaction that writes a document — including one that pairs a delete
+  with an insert — is checked exactly as before. Scheduled jobs and
+  workflow steps are unchanged: their cap check still runs on every
+  transaction.
 - **`import-db` and `clone-db` are held to the per-database table and storage
   caps (adversarial round 1 RT-023).** Both replay a snapshot through
   `ddl::push_schema` and a direct document write, and neither checks a cap,

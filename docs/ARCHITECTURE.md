@@ -1080,7 +1080,11 @@ a shared instance.
   configured (default off). The `upload_handler` path uses `current_usage`
   (TTL-bounded, measure-on-miss) for the exact `used + blob > cap` figure
   since it is per-HTTP-request, not the serialized committer. `delete-db`
-  evicts the entry.
+  evicts the entry. `handle_mutate` skips the check for a transaction whose
+  every step is a `delete`, a `deleteByQuery` or a read-only precondition
+  (`expect*`): it cannot grow the db, and refusing it left an over-cap db no
+  per-row way back under the cap (RT-026). The scheduled and workflow arms
+  still check every transaction.
 - **Snapshot import** (`import-db`, `clone-db`): `snapshot::import_lines`
   takes the caps as an `ImportQuotas`, read once from hot config by the
   handler. Tables are checked on the snapshot's schema before the schema
