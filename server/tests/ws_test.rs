@@ -836,12 +836,12 @@ async fn frame_over_the_protocol_limit_is_refused_best_effort() -> anyhow::Resul
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let msg = loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(left, stream.next())
-            .await
-            .expect("the refusal arrives before the deadline")
-        {
-            Some(Ok(Message::Text(text))) => break serde_json::from_str::<Value>(&text)?,
-            other => panic!("expected the protocolErr frame, got {other:?}"),
+        match tokio::time::timeout(left, stream.next()).await {
+            // The server's protocol-level keepalive may land first.
+            Ok(Some(Ok(Message::Ping(_)))) => continue,
+            Ok(Some(Ok(Message::Text(text)))) => break serde_json::from_str::<Value>(&text)?,
+            Ok(other) => panic!("expected the protocolErr frame, got {other:?}"),
+            Err(_) => panic!("the refusal did not arrive before the deadline"),
         }
     };
     assert_eq!(msg["type"], json!("protocolErr"));
