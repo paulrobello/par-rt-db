@@ -1205,6 +1205,18 @@ alter observable behavior on upgrade.
 
 ### Documentation
 
+- **Postgres memory under database churn documented; RT-009 not reproduced
+  (adversarial round 1 RT-009).** The finding reported postgres OOM-killed
+  under a 1200 MiB cap, once per wire-corpus run, with memory not returned
+  after database deletion. Measured with the same image and the same cap: 900
+  create-db → push-schema → insert → delete-db cycles, six pooled backends,
+  the container at 127 → 625 MiB, over four fifths of it page cache and
+  reclaimable slab, and no OOM. Two of the suggested fixes were already in
+  place — `delete-db` drops the per-database committer, subscriptions,
+  schema-cache and quota entries, and the pool recycles connections on sqlx's
+  defaults (30-minute lifetime, 10-minute idle). `deploy/README.md` now
+  carries the measurement and a sizing rule for the part the kernel cannot
+  reclaim.
 - **2026-11-04 audit documentation sweep (DOC-001..011 + ARC-004).**
   kotlin-client added to every hub doc with counts recounted from the tree
   (10 packages, 6 SDKs, 7 wire implementations, 7 runners); the gate
