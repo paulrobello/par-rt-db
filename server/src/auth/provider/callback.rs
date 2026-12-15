@@ -84,7 +84,12 @@ pub(super) async fn provider_callback<P: OAuthProvider>(
             if delivery == DELIVERY_BEARER {
                 bearer_callback_close_response()
             } else {
-                callback_close_response(&state.limits.signed_url_key, &token, secure)
+                callback_close_response(
+                    &state.limits.signed_url_key,
+                    &token,
+                    secure,
+                    state.runtime.hot.load().session_ttl_days,
+                )
             }
         }
         Err(err) => {
@@ -108,12 +113,15 @@ fn callback_close_html() -> &'static str {
 }
 
 /// Close response for the historical default and SEC-207 cookie deliveries:
-/// identical popup HTML + CSP, plus the HttpOnly `rtdb_session` cookie, the
+/// identical popup HTML + CSP, plus the HttpOnly `rtdb_session` cookie (its
+/// Max-Age mirrors `session_ttl_days`, the TTL the session row was minted
+/// with — IMP-011), the
 /// SEC-106 admin-CSRF nonce, and the login-CSRF nonce clear.
 pub(crate) fn callback_close_response(
     key: &ring::hmac::Key,
     token: &str,
     secure: bool,
+    session_ttl_days: i64,
 ) -> Response {
     let mut response = Html(callback_close_html()).into_response();
     response.headers_mut().insert(
@@ -122,7 +130,8 @@ pub(crate) fn callback_close_response(
             "default-src 'none'; script-src 'sha256-Wn5wULmWNAS84lRO4JMQ9jE/kYWz1ADWjWy4z2jjosA='",
         ),
     );
-    match crate::auth::cookie::set_session_cookie(token, secure) {
+    // IMP-011: the cookie Max-Age mirrors the minted session row's TTL.
+    match crate::auth::cookie::set_session_cookie(token, secure, session_ttl_days as u64 * 86_400) {
         Ok(cookie) => {
             response.headers_mut().append(SET_COOKIE, cookie);
             // SEC-106: mint the readable admin-CSRF nonce alongside the session

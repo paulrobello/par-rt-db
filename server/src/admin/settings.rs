@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::AppState;
 use crate::error::RtDbError;
@@ -135,8 +135,7 @@ pub(super) async fn get_config(
     Ok(Json(build_config_response(&state).await?))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct HotConfigPatch {
     allowed_origins: Option<Vec<String>>,
     session_ttl_days: Option<i64>,
@@ -149,6 +148,157 @@ pub(super) struct HotConfigPatch {
     change_log_max_rows: Option<usize>,
     per_token_rpm: Option<u32>,
     per_db_rpm: Option<u32>,
+}
+
+/// IMP-011: hand-rolled deserialization so a wrong-typed PATCH body answers
+/// an agent-friendly message that names the field and the accepted range
+/// ("perTokenRpm must be an integer in [0, 4294967295]") instead of serde's
+/// Rust-type text ("invalid value: integer `-1`, expected u32 at line 1
+/// column 17"). Value-range validation stays in the `check_*` fns the PATCH
+/// handler already runs; this is type-and-shape validation only.
+impl<'de> serde::Deserialize<'de> for HotConfigPatch {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(d)?;
+        let obj = match value {
+            serde_json::Value::Object(map) => map,
+            other => {
+                return Err(D::Error::custom(format!(
+                    "PATCH /admin/config expects a JSON object with camelCase hot-config field names, got {}",
+                    json_type_name(&other)
+                )));
+            }
+        };
+        let mut patch = Self::default();
+        for (key, val) in obj {
+            macro_rules! unsigned {
+                ($slot:ident, $name:literal, $ty:ty) => {
+                    patch.$slot = Some(
+                        <$ty>::try_from(de_u64($name, &val).map_err(D::Error::custom)?).map_err(
+                            |_| {
+                                D::Error::custom(format!(
+                                    "{} must be an integer in [0, {}]",
+                                    $name,
+                                    <$ty>::MAX
+                                ))
+                            },
+                        )?,
+                    )
+                };
+            }
+            match key.as_str() {
+                "allowedOrigins" => {
+                    patch.allowed_origins = Some(de_string_list(&val).map_err(D::Error::custom)?);
+                }
+                "sessionTtlDays" => {
+                    patch.session_ttl_days =
+                        Some(de_i64("sessionTtlDays", &val).map_err(D::Error::custom)?);
+                }
+                "maxFileSize" => unsigned!(max_file_size, "maxFileSize", usize),
+                "idempotencyTtlMs" => {
+                    patch.idempotency_ttl_ms =
+                        Some(de_i64("idempotencyTtlMs", &val).map_err(D::Error::custom)?);
+                }
+                "maxTablesPerDb" => unsigned!(max_tables_per_db, "maxTablesPerDb", usize),
+                "maxStorageBytesPerDb" => {
+                    unsigned!(max_storage_bytes_per_db, "maxStorageBytesPerDb", u64)
+                }
+                "maxSubsPerDb" => unsigned!(max_subs_per_db, "maxSubsPerDb", usize),
+                "changeLogMaxRows" => unsigned!(change_log_max_rows, "changeLogMaxRows", usize),
+                "perTokenRpm" => {
+                    patch.per_token_rpm =
+                        Some(de_u32("perTokenRpm", &val).map_err(D::Error::custom)?);
+                }
+                "perDbRpm" => {
+                    patch.per_db_rpm = Some(de_u32("perDbRpm", &val).map_err(D::Error::custom)?);
+                }
+                unknown => {
+                    return Err(D::Error::custom(format!(
+                        "unknown field `{unknown}`; valid fields: allowedOrigins, \
+                         sessionTtlDays, maxFileSize, idempotencyTtlMs, maxTablesPerDb, \
+                         maxStorageBytesPerDb, maxSubsPerDb, changeLogMaxRows, perTokenRpm, \
+                         perDbRpm"
+                    )));
+                }
+            }
+        }
+        Ok(patch)
+    }
+}
+
+/// IMP-011 helper: what a non-object PATCH body actually was, for the error
+/// message.
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
+/// IMP-011 helper: a JSON number as `u32`, with the range named in the error.
+fn de_u32(field: &str, v: &serde_json::Value) -> Result<u32, String> {
+    let out_of_range = || format!("{field} must be an integer in [0, {}]", u32::MAX);
+    match v {
+        serde_json::Value::Number(n) if n.is_u64() => n
+            .as_u64()
+            .ok_or_else(out_of_range)
+            .and_then(|raw| u32::try_from(raw).map_err(|_| out_of_range())),
+        _ => Err(out_of_range()),
+    }
+}
+
+/// IMP-011 helper: a JSON number as `u64` (usize fields on the patch).
+fn de_u64(field: &str, v: &serde_json::Value) -> Result<u64, String> {
+    match v {
+        serde_json::Value::Number(n) if n.is_u64() => n.as_u64().ok_or_else(|| {
+            format!(
+                "{field} must be a non-negative integer (a JSON number without a fraction or exponent)"
+            )
+        }),
+        _ => Err(format!(
+            "{field} must be a non-negative integer (a JSON number without a fraction or exponent)"
+        )),
+    }
+}
+
+/// IMP-011 helper: a JSON number as `i64` (the two signed patch fields).
+fn de_i64(field: &str, v: &serde_json::Value) -> Result<i64, String> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| format!("{field} must be an integer in [{}, {}]", i64::MIN, i64::MAX)),
+        _ => Err(format!(
+            "{field} must be an integer in [{}, {}]",
+            i64::MIN,
+            i64::MAX
+        )),
+    }
+}
+
+/// IMP-011 helper: `allowedOrigins` is an array of strings; each entry is
+/// trimmed and emptied dropped by the PATCH handler, so only the shape is
+/// checked here.
+fn de_string_list(v: &serde_json::Value) -> Result<Vec<String>, String> {
+    match v {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::String(s) => Ok(s.clone()),
+                other => Err(format!(
+                    "allowedOrigins must be an array of strings, got entry {}",
+                    json_type_name(other)
+                )),
+            })
+            .collect(),
+        other => Err(format!(
+            "allowedOrigins must be an array of strings, got {}",
+            json_type_name(other)
+        )),
+    }
 }
 
 /// `PATCH /admin/config` — apply a subset patch to the hot config, validate,

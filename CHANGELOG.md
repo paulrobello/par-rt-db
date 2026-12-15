@@ -716,7 +716,8 @@ alter observable behavior on upgrade.
 ### Changed
 
 - **PATCH /admin/config type errors name the field and range; the session
-  cookie's Max-Age follows the session TTL (IMP-011).** Two ergonomics fixes
+  cookie's Max-Age follows the session TTL (IMP-011; the gate stamps the
+  implementing commit in the short SHA below).** Two ergonomics fixes
   from adversarial round 1. A wrong-typed PATCH body used to answer serde's
   Rust-type text (`perTokenRpm: invalid value: integer `-1`, expected u32 at
   line 1 column 17`, or `invalid length 0, expected struct HotConfigPatch

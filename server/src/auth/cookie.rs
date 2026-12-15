@@ -21,7 +21,9 @@ use crate::error::RtDbError;
 /// Cookie name carrying the dashboard session credential.
 pub(crate) const SESSION_COOKIE: &str = "rtdb_session";
 
-/// Cookie `Max-Age` in seconds (30 days). The server re-validates the credential
+/// Cookie `Max-Age` in seconds (30 days) for cookies whose lifetime is not
+/// tied to a session row (the CSRF nonce). The session cookie's Max-Age comes
+/// from the minted row's TTL — see `set_session_cookie`. The server re-validates the credential
 /// on every request regardless, so this only bounds how long a stolen cookie is
 /// replayable; it is independent of the OAuth session TTL stored server-side.
 const COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
@@ -43,7 +45,11 @@ pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
 /// The value is validated against cookie-attribute-injection characters (`;`,
 /// `,`, whitespace, control bytes); an admin key or session token containing any
 /// of them is rejected (fails closed) rather than silently splitting the cookie.
-pub(crate) fn set_session_cookie(value: &str, secure: bool) -> Result<HeaderValue, RtDbError> {
+pub(crate) fn set_session_cookie(
+    value: &str,
+    secure: bool,
+    max_age_secs: u64,
+) -> Result<HeaderValue, RtDbError> {
     if value.is_empty()
         || value
             .bytes()
@@ -53,9 +59,12 @@ pub(crate) fn set_session_cookie(value: &str, secure: bool) -> Result<HeaderValu
             "session credential contains characters illegal in a cookie value",
         ));
     }
-    let mut s = format!(
-        "{SESSION_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE_SECS}"
-    );
+    // IMP-011: the Max-Age follows the server-side session TTL the caller
+    // minted the row with (hot `sessionTtlDays`, or the anonymous boot knob),
+    // so browser and server agree on the lifetime instead of the browser
+    // always carrying a 30-day cookie.
+    let mut s =
+        format!("{SESSION_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}");
     if secure {
         s.push_str("; Secure");
     }
@@ -315,7 +324,7 @@ mod tests {
 
     #[test]
     fn set_cookie_includes_attributes_and_optional_secure() {
-        let plain = set_session_cookie("deadbeef", false)
+        let plain = set_session_cookie("deadbeef", false, 86_400)
             .unwrap()
             .to_str()
             .unwrap()
@@ -323,9 +332,10 @@ mod tests {
         assert!(plain.contains("rtdb_session=deadbeef"));
         assert!(plain.contains("HttpOnly"));
         assert!(plain.contains("SameSite=Lax"));
+        assert!(plain.contains("Max-Age=86400"));
         assert!(!plain.contains("Secure"));
 
-        let secure = set_session_cookie("deadbeef", true)
+        let secure = set_session_cookie("deadbeef", true, 86_400)
             .unwrap()
             .to_str()
             .unwrap()
@@ -333,17 +343,30 @@ mod tests {
         assert!(secure.contains("Secure"));
     }
 
+    // IMP-011: the Max-Age is the caller-provided session TTL, not a fixed
+    // 30 days, so the browser and the minted session row expire together.
+    #[test]
+    fn set_cookie_max_age_follows_the_session_ttl() {
+        let cookie = set_session_cookie("deadbeef", false, 3_600)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.contains("Max-Age=3600"), "got {cookie}");
+        assert!(!cookie.contains("Max-Age=2592000"));
+    }
+
     #[test]
     fn set_cookie_rejects_injection_chars() {
         // `;` / `,` would let the value masquerade as a cookie attribute;
         // whitespace and control bytes are likewise illegal in a cookie value.
-        assert!(set_session_cookie("a;b", false).is_err());
-        assert!(set_session_cookie("a,b", false).is_err());
-        assert!(set_session_cookie("a b", false).is_err());
-        assert!(set_session_cookie("a\tb", false).is_err());
-        assert!(set_session_cookie("", false).is_err());
+        assert!(set_session_cookie("a;b", false, 60).is_err());
+        assert!(set_session_cookie("a,b", false, 60).is_err());
+        assert!(set_session_cookie("a b", false, 60).is_err());
+        assert!(set_session_cookie("a\tb", false, 60).is_err());
+        assert!(set_session_cookie("", false, 60).is_err());
         // A sane admin key / hex session token is accepted.
-        assert!(set_session_cookie("deadbeef-0123", false).is_ok());
+        assert!(set_session_cookie("deadbeef-0123", false, 60).is_ok());
     }
 
     #[test]

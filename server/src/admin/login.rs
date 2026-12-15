@@ -106,7 +106,8 @@ pub(super) async fn admin_login(
     let admin_session_token = auth::session::create_admin_session(&state.pool, ttl_days).await?;
     let secure = state.config.cookie_secure
         || auth::cookie::request_is_secure(&headers, state.config.trusted_proxy);
-    let cookie = auth::cookie::set_session_cookie(&admin_session_token, secure)?;
+    let cookie =
+        auth::cookie::set_session_cookie(&admin_session_token, secure, ttl_days as u64 * 86_400)?;
     // SEC-106: mint the readable CSRF nonce alongside the session cookie. The
     // dashboard reads it via `document.cookie` and echoes it in the
     // `X-Rtdb-Csrf` header on mutating admin requests; a cross-site forge

@@ -3028,3 +3028,51 @@ async fn admin_mutate_unbounded_by_query_step_names_the_limit_fix() -> anyhow::R
 
     Ok(())
 }
+
+// ===== IMP-011(b): the session cookie's Max-Age mirrors the TTL of the row
+// it was minted with (hot sessionTtlDays), not a fixed 30 days.
+#[tokio::test]
+async fn admin_login_cookie_max_age_follows_session_ttl() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    // One-day session TTL via the hot PATCH. The guard keeps the GLOBAL
+    // rtdb_config row stable against parallel patch tests.
+    {
+        let _row = crate::common::cluster::config_row_guard().await;
+        let resp = reqwest::Client::new()
+            .patch(format!("http://{addr}/admin/config"))
+            .header("Authorization", "Bearer test-admin-key")
+            .json(&serde_json::json!({"sessionTtlDays": 1}))
+            .send()
+            .await
+            .expect("patch config");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build client")
+        .post(format!("http://{addr}/admin/login"))
+        .json(&serde_json::json!({"adminKey": "test-admin-key"}))
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let mut saw_session = false;
+    for v in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        let s = v.to_str().expect("set-cookie str");
+        if s.starts_with("rtdb_session=") {
+            saw_session = true;
+            assert!(
+                s.contains("Max-Age=86400"),
+                "session cookie Max-Age must mirror the 1-day TTL, got {s}"
+            );
+            assert!(!s.contains("Max-Age=2592000"), "got {s}");
+        }
+    }
+    assert!(saw_session, "login must set the rtdb_session cookie");
+    Ok(())
+}

@@ -608,7 +608,9 @@ pub(super) async fn anonymous(
         token: token.clone(),
     })
     .into_response();
-    if let Ok(cookie) = crate::auth::cookie::set_session_cookie(&token, secure) {
+    if let Ok(cookie) =
+        crate::auth::cookie::set_session_cookie(&token, secure, ttl_days as u64 * 86_400)
+    {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
     // SEC-106: anonymous sessions cannot be dashboard admins (no email, not on
