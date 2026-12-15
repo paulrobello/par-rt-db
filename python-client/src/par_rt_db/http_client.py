@@ -80,6 +80,7 @@ from .admin import (
     _op_push_schema,
     _op_restore_backup,
     _op_revoke_token,
+    _op_update_token,
     _require_json_object,
     _SyncAdminExecutor,
 )
@@ -830,6 +831,13 @@ class RtDbHttpClient(_HttpClientBase):
     def revoke_token(self, token_id: str) -> None:
         """``POST /admin/revoke-token`` ``{tokenId}`` → ``{ok:true}``."""
         self._admin_executor.run(_op_revoke_token(token_id))
+
+    def update_token(self, token_id: str, tables: list[str]) -> TokenInfo:
+        """``PATCH /admin/token/{token_id}`` ``{tables}`` → ``TokenInfo``.
+
+        See :meth:`par_rt_db.admin.RtDbAdminClient.update_token` for semantics.
+        """
+        return self._admin_executor.run(_op_update_token(token_id, tables))
 
     def export_db(self, db: str) -> str:
         """``GET /admin/export-db?db=<db>`` → the database snapshot as JSONL text."""

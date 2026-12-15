@@ -689,6 +689,46 @@ struct AdminClientTests {
         try await makeAdminClient().revokeToken("t1")
     }
 
+    @Test func updateTokenPatchesTablesAllowlist() async throws {
+        StubProtocol.handler = { request in
+            try demand(request.httpMethod == "PATCH", "expected PATCH")
+            try demand(request.url?.path == "/admin/token/t1", "expected /admin/token/t1")
+            let body = try jsonObjectBody(request)
+            try demand(body["tables"] as? [String] == ["t1", "t2"], "tables mismatch: \(body)")
+            return (
+                200,
+                Data(
+                    #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"readOnly":false,"tables":["t1","t2"]}"#.utf8
+                )
+            )
+        }
+        let updated = try await makeAdminClient().updateToken("t1", tables: ["t1", "t2"])
+        #expect(updated == TokenInfo(
+            id: "t1", name: "ci", createdAt: 5, revoked: false, tables: ["t1", "t2"]
+        ))
+    }
+
+    /// The server's documented unrestricted form: the request must carry
+    /// `{"tables":[]}` (not an omitted key), and the server answers with
+    /// `"tables":null` — decoded here as nil.
+    @Test func updateTokenEmptyTablesPostsEmptyArray() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(
+                Set(body.keys) == ["tables"] && (body["tables"] as? [String])?.isEmpty == true,
+                "expected {\"tables\":[]}, got \(body)"
+            )
+            return (
+                200,
+                Data(
+                    #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"readOnly":false,"tables":null}"#.utf8
+                )
+            )
+        }
+        let updated = try await makeAdminClient().updateToken("t1", tables: [])
+        #expect(updated.tables == nil)
+    }
+
     // MARK: enrollment grants (host machine authorization, frozen 7460912)
 
     @Test func mintTokenWithHostCapabilityPostsCapability() async throws {

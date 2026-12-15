@@ -222,6 +222,26 @@ impl RtDbAdminClient {
         self.expect_ok(resp).await
     }
 
+    /// `PATCH /admin/token/{tokenId}` `{tables}` → the updated
+    /// [`TokenInfo`](crate::wire::admin::TokenInfo). An in-place FULL REPLACE
+    /// of the token's table allowlist — an empty slice is the documented
+    /// no-restriction form — and the change is live on already-open
+    /// connections. Unknown token id → `not_found`; unknown body fields →
+    /// `bad_request`.
+    pub async fn update_token(
+        &self,
+        token_id: &str,
+        tables: &[String],
+    ) -> Result<crate::wire::admin::TokenInfo, RtDbError> {
+        let resp = self
+            .patch_json(
+                &format!("/admin/token/{token_id}"),
+                &crate::wire::admin::UpdateTokenRequest { tables },
+            )
+            .await?;
+        crate::http_common::deserialize::<crate::wire::admin::TokenInfo>(resp).await
+    }
+
     /// `POST /admin/enrollment-grants` `{db, name, capability, expiresAt,
     /// tokenExpiresAt?}` → the one-time enrollment grant.
     ///

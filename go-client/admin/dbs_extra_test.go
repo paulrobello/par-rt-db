@@ -57,6 +57,21 @@ func TestRevokeToken(t *testing.T) {
 	}
 }
 
+func TestUpdateToken(t *testing.T) {
+	body := `{"tables":["items"]}`
+	c := &capture{t: t, method: "PATCH", path: "/admin/token/t1", body: &body,
+		status: 200, respBody: `{"id":"t1","name":"ci","createdAt":1,"revoked":false,` +
+			`"expiresAt":null,"readOnly":false,"tables":["items"]}`}
+	client := stub(t, c.handler)
+	got, err := client.UpdateToken(context.Background(), "t1", []string{"items"})
+	if err != nil {
+		t.Fatalf("UpdateToken: %v", err)
+	}
+	if got.ID != "t1" || len(got.Tables) != 1 || got.Tables[0] != "items" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestAllowlist(t *testing.T) {
 	addBody := `{"db":"app","action":"add","email":"a@b.c"}`
 	c := &capture{t: t, method: "POST", path: "/admin/allowlist", body: &addBody,

@@ -312,6 +312,20 @@ export class RtDbAdminClient {
     await this.request("POST", "/admin/revoke-token", { tokenId });
   }
 
+  /** Replaces a machine token's table allowlist in place
+   *  (PATCH /admin/token/{tokenId}). `tables` is a FULL replace of the
+   *  allowlist — this is not a merge — and `[]` is the documented
+   *  no-restriction form. The change is live on open connections (WS
+   *  principals re-read the allowlist per op). Unknown token ids fail with
+   *  404; unknown body fields are rejected server-side. Returns the updated
+   *  record, the same shape {@link listTokens} returns per token. */
+  async updateToken(tokenId: string, tables: string[]): Promise<TokenInfo> {
+    const body = await this.request("PATCH", `/admin/token/${encodeURIComponent(tokenId)}`, {
+      tables,
+    });
+    return body as TokenInfo;
+  }
+
   /** Creates a one-time enrollment grant binding a host capability to `db`
    *  (POST /admin/enrollment-grants). `expiresAt` is the grant's absolute
    *  expiry (ms epoch); the optional `tokenExpiresAt` caps the minted token's

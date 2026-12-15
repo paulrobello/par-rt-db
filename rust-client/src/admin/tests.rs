@@ -164,6 +164,27 @@ async fn revoke_token_posts_token_id() {
 }
 
 #[tokio::test]
+async fn update_token_posts_tables_and_decodes_token_info() {
+    let (server, client) = setup().await;
+    Mock::given(method("PATCH"))
+        .and(path("/admin/token/tid"))
+        .and(body_partial_json(json!({"tables": ["items"]})))
+        .and(header("authorization", BEARER))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "tid", "name": "ci", "createdAt": 1, "revoked": false,
+            "expiresAt": null, "readOnly": false, "tables": ["items"]
+        })))
+        .mount(&server)
+        .await;
+    let updated = client
+        .update_token("tid", &["items".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(updated.id, "tid");
+    assert_eq!(updated.tables, Some(vec!["items".to_string()]));
+}
+
+#[tokio::test]
 async fn allowlist_add_posts_action() {
     let (server, client) = setup().await;
     Mock::given(method("POST"))

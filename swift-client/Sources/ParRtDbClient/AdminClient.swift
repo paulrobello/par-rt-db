@@ -368,6 +368,19 @@ public actor RtDbAdminClient {
         )
     }
 
+    /// `PATCH /admin/token/{tokenId}` `{tables}` → the updated token record
+    /// (the same shape `listTokens` returns per token) — an in-place full
+    /// replace of the table allowlist; an empty array is the documented
+    /// no-restriction form. The change is live on open connections.
+    public func updateToken(
+        _ tokenId: String, tables: [String]
+    ) async throws -> TokenInfo {
+        try await patchJson(
+            "update token", "/admin/token/\(encodePath(tokenId))",
+            UpdateTokenRequest(tables: tables)
+        )
+    }
+
     /// Creates a one-time enrollment grant binding a host capability to `db`
     /// (`POST /admin/enrollment-grants`). `expiresAt` is the grant's absolute
     /// expiry (ms epoch); the optional `tokenExpiresAt` caps the minted
@@ -1422,6 +1435,14 @@ private struct RevokeTokenRequest: Encodable {
 
     enum CodingKeys: String, CodingKey {
         case tokenId
+    }
+}
+
+private struct UpdateTokenRequest: Encodable {
+    let tables: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case tables
     }
 }
 

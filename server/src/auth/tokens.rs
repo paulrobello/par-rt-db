@@ -92,6 +92,24 @@ pub async fn mint_token(
     mint_token_with_capability(pool, db, name, expires_at, read_only, tables, None).await
 }
 
+/// The token PATCH's liveness half (admin in-place scope updates): the
+/// token row's CURRENT `tables` allowlist, read fresh so a PATCH applies to
+/// principals already resolved on open connections — the same per-op
+/// freshness `authorize` gives revocation/expiry. `Ok(None)` = the row is
+/// gone (a racing revoke; `authorize` handles the denial), `Ok(Some(list))`
+/// carries the row's value where an inner `None` is the unrestricted form.
+pub async fn live_tables(
+    pool: &PgPool,
+    token_id: &str,
+) -> Result<Option<Option<Vec<String>>>, RtDbError> {
+    let row: Option<(Option<Vec<String>>,)> =
+        sqlx::query_as("SELECT tables FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked")
+            .bind(token_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(tables,)| tables))
+}
+
 /// Revokes a machine token by id. `NotFound` if `token_id` doesn't exist.
 pub async fn revoke_token(pool: &PgPool, token_id: &str) -> Result<(), RtDbError> {
     let result = sqlx::query("UPDATE rtdb_auth.machine_tokens SET revoked = true WHERE id = $1")

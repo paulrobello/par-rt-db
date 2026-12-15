@@ -169,6 +169,22 @@ class AdminClientTest {
     }
 
     @Test
+    fun `update token replaces tables in place`() = run10 {
+        TestHttpServer().use { srv ->
+            val a = AdminClient(srv.baseUrl, "k")
+            srv.reply(200, """{"id":"t1","name":"svc","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"schemaRead":false,"tables":["a","b"]}""")
+            val tok = a.updateToken("t1", listOf("a", "b"))
+            assertEquals("PATCH", srv.requests.last().method)
+            assertEquals("/admin/token/t1", srv.requests.last().path)
+            assertEquals("""{"tables":["a","b"]}""", srv.requests.last().body)
+            assertEquals(listOf("a", "b"), tok.tables)
+            srv.reply(200, """{"id":"t1","name":"svc","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"schemaRead":false,"tables":[]}""")
+            a.updateToken("t1", emptyList())
+            assertEquals("""{"tables":[]}""", srv.requests.last().body)
+        }
+    }
+
+    @Test
     fun `mint token omits schemaRead unless true`() = run10 {
         TestHttpServer().use { srv ->
             val a = AdminClient(srv.baseUrl, "k")

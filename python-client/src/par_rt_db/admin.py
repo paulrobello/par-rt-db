@@ -113,6 +113,7 @@ from ._admin_ops_auth import (
     _op_revoke_session,
     _op_revoke_token,
     _op_revoke_user_sessions,
+    _op_update_token,
 )
 from ._admin_ops_backup import (
     _op_backup_now,
@@ -1151,6 +1152,19 @@ class RtDbAdminClient:
         """``POST /admin/revoke-token`` ``{tokenId}`` → ``{ok:true}``."""
         self._executor.run(_op_revoke_token(token_id))
 
+    def update_token(self, token_id: str, tables: list[str]) -> TokenInfo:
+        """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo`.
+
+        ``tables`` is an in-place FULL replace of the token's table allowlist
+        (not a merge); ``[]`` is the documented no-restriction form. The
+        change is live on open connections (WS principals re-read the
+        allowlist per op). An unknown ``token_id`` fails with ``not_found``;
+        unknown body fields are rejected (400). The record's ``expiresAt``/
+        ``readOnly``/capability are not editable here — rotate those by
+        re-minting.
+        """
+        return self._executor.run(_op_update_token(token_id, tables))
+
     def list_tokens(self, db: str) -> list[TokenInfo]:
         """``GET /admin/tokens?db=<db>`` → ``[TokenInfo, ...]``.
 
@@ -2044,6 +2058,13 @@ class AsyncRtDbAdminClient:
     async def revoke_token(self, token_id: str) -> None:
         """``POST /admin/revoke-token`` ``{tokenId}`` → ``{ok:true}`` (async)."""
         await self._executor.run(_op_revoke_token(token_id))
+
+    async def update_token(self, token_id: str, tables: list[str]) -> TokenInfo:
+        """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo` (async).
+
+        See :meth:`RtDbAdminClient.update_token` for semantics.
+        """
+        return await self._executor.run(_op_update_token(token_id, tables))
 
     async def list_tokens(self, db: str) -> list[TokenInfo]:
         """``GET /admin/tokens?db=<db>`` → ``[TokenInfo, ...]`` (async)."""

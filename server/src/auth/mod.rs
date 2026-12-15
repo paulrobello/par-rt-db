@@ -586,6 +586,26 @@ pub fn authorize_table(ctx: &PrincipalCtx, table: &str) -> Result<(), RtDbError>
     Ok(())
 }
 
+/// The per-op PrincipalCtx with the machine token's `tables` allowlist read
+/// LIVE (the token PATCH, admin in-place scope updates): `row_ctx` captures
+/// the allowlist once at resolution, which would leave an open WS connection
+/// pinned to the pre-PATCH scope until reconnect. Callers run this after
+/// `authorize` succeeded, so the token is known live; a racing revoke that
+/// removes the row between the two reads simply keeps the captured list for
+/// that one op (the next op's `authorize` denies).
+pub async fn principal_ctx_live(
+    pool: &PgPool,
+    principal: &Principal,
+) -> Result<PrincipalCtx, RtDbError> {
+    let mut ctx = principal.row_ctx();
+    if let Principal::Machine { token_id, .. } = principal
+        && let Some(tables) = tokens::live_tables(pool, token_id).await?
+    {
+        ctx.tables = tables;
+    }
+    Ok(ctx)
+}
+
 /// Idempotently seeds `RTDB_ADMIN_EMAILS` into `rtdb_auth.admins` at startup
 /// (see `main.rs`). Emails are lowercased and trimmed; blanks are skipped.
 /// Seeded rows carry a NULL `github_id` and are matched by email at login.

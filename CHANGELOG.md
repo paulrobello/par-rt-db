@@ -186,6 +186,20 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **`PATCH /admin/token/{tokenId}` replaces a machine token's table scope in
+  place (production ask, the-cube 2026-12-15).** A machine token minted with
+  a `tables` allowlist could not gain a later-created table without minting
+  a replacement and rotating the secret in every consumer — production hit
+  exactly that (a game token scoped before a table existed answered `403
+  FORBIDDEN "token is not scoped for this table"`). The PATCH takes
+  `{ "tables": [...] }` as a full replace (`[]` = the documented
+  no-restriction form), returns the updated record, rejects unknown fields
+  (RT-017 strictness), and is admin-key only. The change is LIVE: WS
+  principals re-read the allowlist per operation (`principal_ctx_live`
+  mirrors the per-op freshness `authorize` already gives revocation), HTTP
+  resolves fresh per request — open connections pick up the new scope
+  without a reconnect. `expiresAt`/`readOnly`/capability edits are out of
+  scope by design. Mirrored in all five admin clients.
 - **`GET /admin/config` carries `hotSources`, per-field provenance for the ten
   hot knobs (IMP-003).** After any `PATCH /admin/config`, the persisted
   `rtdb_config` row is overlaid onto env on every boot — documented, but an

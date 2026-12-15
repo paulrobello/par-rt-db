@@ -141,7 +141,9 @@ async fn stream(
     mut ack_rx: watch::Receiver<i64>,
     req: Subscribe,
 ) -> Result<(), RtDbError> {
-    let ctx = principal.row_ctx();
+    // Token PATCH: read the allowlist live so an in-place scope update
+    // applies to the next subscribe without a reconnect.
+    let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
     // Requested filter intersected with the token's allowlist; a request
     // naming only forbidden tables must not widen to "all tables".
     let tables: Vec<String> = req.tables.clone();

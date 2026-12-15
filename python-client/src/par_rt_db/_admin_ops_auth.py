@@ -54,6 +54,15 @@ def _op_revoke_token(token_id: str) -> _AdminRequest:
     )
 
 
+def _op_update_token(token_id: str, tables: list[str]) -> _AdminRequest:
+    return _AdminRequest(
+        "PATCH",
+        f"/admin/token/{token_id}",
+        {"json": {"tables": list(tables)}},
+        _parse_model(TokenInfo),
+    )
+
+
 # --- enrollment grants (host-machine-auth) ----------------------------------
 #
 # POST /admin/enrollment-grants (create, admin bearer) +

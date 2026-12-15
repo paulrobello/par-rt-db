@@ -27,6 +27,7 @@ import dev.parrtdb.wire.jsonBool
 import dev.parrtdb.wire.jsonNum
 import dev.parrtdb.wire.jsonObj
 import dev.parrtdb.wire.jsonStr
+import dev.parrtdb.wire.jsonStrArr
 import dev.parrtdb.transport.HttpTransport
 import dev.parrtdb.transport.JdkTransport
 import java.io.InputStream
@@ -105,6 +106,14 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
 
     /** Revokes the machine token with id [tokenId]. */
     suspend fun revokeToken(tokenId: String) = ack("POST", "/admin/revoke-token", jsonObj("tokenId" to jsonStr(tokenId)))
+
+    /**
+     * Replaces the machine token's table allowlist in place: [tables] is a full replace and an empty
+     * list is the documented no-restriction form. The change is live on open connections. Returns the
+     * updated record, the same shape [listTokens] lists.
+     */
+    suspend fun updateToken(tokenId: String, tables: List<String>): TokenInfo =
+        TokenInfo.fromJson(core.json("PATCH", "/admin/token/$tokenId", jsonObj("tables" to jsonStrArr(tables))))
 
     /** Adds [email] to the database's login allowlist. */
     suspend fun allowlistAdd(db: String, email: String) = allowlist(db, "add", email)

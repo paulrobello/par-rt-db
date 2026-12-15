@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::http_api::ApiQuery;
+use crate::http_api::{ApiPath, ApiQuery};
 use axum::Json;
 use axum::extract::State;
 
@@ -78,6 +78,85 @@ pub(super) async fn revoke_token(
 ) -> Result<Json<OkResponse>, RtDbError> {
     auth::tokens::revoke_token(&state.pool, &body.token_id).await?;
     Ok(Json(OkResponse { ok: true }))
+}
+
+/// PATCH /admin/token/{tokenId} body: a FULL REPLACE of the token's table
+/// allowlist (the-cube incident 2026-12-15: a token scoped before a new
+/// table existed needed a secret-rotating re-mint to gain it). An empty
+/// array is the documented no-restriction form — the same `Some([])`
+/// contract mint and `authorize_table` already share. Unknown fields are
+/// rejected with the RT-017 strictness; `expiresAt`/`readOnly`/capability
+/// edits are deliberately out of scope (rotate those by re-minting).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct UpdateTokenRequest {
+    tables: Vec<String>,
+}
+
+/// Updates a machine token's `tables` allowlist in place and returns the
+/// updated record (the same shape `GET /admin/tokens` lists). The change is
+/// live per-op: WS principals re-read the allowlist through
+/// `principal_ctx_live`, HTTP resolves fresh per request.
+pub(super) async fn update_token(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+    ApiPath(token_id): ApiPath<String>,
+    ApiJson(body): ApiJson<UpdateTokenRequest>,
+) -> Result<Json<TokenRow>, RtDbError> {
+    let tables = if body.tables.is_empty() {
+        None
+    } else {
+        Some(body.tables)
+    };
+    type TokenRowDb = (
+        String,
+        String,
+        i64,
+        bool,
+        Option<i64>,
+        bool,
+        Option<Vec<String>>,
+        Option<serde_json::Value>,
+        bool,
+    );
+    let row: Option<TokenRowDb> = sqlx::query_as(
+        "UPDATE rtdb_auth.machine_tokens SET tables = $2 WHERE id = $1 \
+         RETURNING id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read",
+    )
+    .bind(&token_id)
+    .bind(&tables)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((
+        id,
+        name,
+        created_at,
+        revoked,
+        expires_at,
+        read_only,
+        tables,
+        capability,
+        schema_read,
+    )) = row
+    else {
+        return Err(RtDbError::not_found("unknown token id"));
+    };
+    // Same fail-closed capability decode as the list route.
+    let host_capability = capability
+        .map(serde_json::from_value::<HostCapability>)
+        .transpose()
+        .map_err(|_| RtDbError::internal("stored machine-token capability is invalid"))?;
+    Ok(Json(TokenRow {
+        id,
+        name,
+        created_at,
+        revoked,
+        expires_at,
+        read_only,
+        schema_read,
+        tables,
+        host_capability,
+    }))
 }
 
 // --- Enrollment grants (host-machine-auth) ---------------------------------

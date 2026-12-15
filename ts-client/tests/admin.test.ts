@@ -113,6 +113,33 @@ describe("RtDbAdminClient", () => {
     });
   });
 
+  it("updateToken PATCHes the tables allowlist and returns the updated record", async () => {
+    const record = {
+      id: "tok1",
+      name: "scraper",
+      createdAt: 1234,
+      revoked: false,
+      expiresAt: null,
+      readOnly: true,
+      tables: ["users"],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(record))
+      .mockResolvedValueOnce(jsonResponse({ ...record, tables: null }));
+    const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });
+
+    await expect(admin.updateToken("tok1", ["users"])).resolves.toEqual(record);
+    await expect(admin.updateToken("tok1", [])).resolves.toEqual({ ...record, tables: null });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://h:8300/admin/token/tok1");
+    expect(init.method).toBe("PATCH");
+    expect(init.headers.Authorization).toBe("Bearer k");
+    expect(JSON.parse(init.body)).toEqual({ tables: ["users"] });
+    // [] is the documented no-restriction form; the server answers with tables:null.
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ tables: [] });
+  });
+
   it("lists databases", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ databases: ["kanban", "demo"] }));
     const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });

@@ -113,6 +113,20 @@ func (c *AdminClient) RevokeToken(ctx context.Context, tokenID string) error {
 	return c.ok(ctx, methodPost, "/admin/revoke-token", map[string]any{"tokenId": tokenID})
 }
 
+// UpdateToken: PATCH /admin/token/{tokenID} {tables} → the updated TokenInfo.
+// Tables is a FULL REPLACE of the token's allowlist — an empty slice is the
+// documented no-restriction form — and the change is live on already-open
+// connections. An unknown tokenID is NOT_FOUND; unknown body fields are
+// rejected BAD_REQUEST.
+func (c *AdminClient) UpdateToken(ctx context.Context, tokenID string, tables []string) (*TokenInfo, error) {
+	var out TokenInfo
+	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
+		map[string]any{"tables": tables}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // AllowlistAdd: POST /admin/allowlist {db, action:"add", email} → {ok:true}.
 func (c *AdminClient) AllowlistAdd(ctx context.Context, db, email string) error {
 	return c.allowlist(ctx, db, "add", email)

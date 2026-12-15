@@ -344,7 +344,11 @@ pub async fn signal_guarded(
     // scoped creator faced at start (workflows_validate_and_scope). Unknown
     // id falls through to deliver_signal's 404; a spec that no longer
     // parses fails closed.
-    if let Some(tables) = principal.row_ctx().tables.as_ref()
+    // Token PATCH: the allowlist is read live (same freshness the WS
+    // executor boundary gets), so an in-place scope update governs the very
+    // next signal without a reconnect.
+    let live_ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    if let Some(tables) = live_ctx.tables.as_ref()
         && !tables.is_empty()
     {
         let schema = crate::ddl::pg_schema(db);
@@ -360,7 +364,7 @@ pub async fn signal_guarded(
                     tracing::error!(error = %err, db, %id, "failed to deserialize workflow spec");
                     RtDbError::internal("failed to read workflow spec")
                 })?;
-            crate::txn::authorize_spec_tables(&principal.row_ctx(), &spec)?;
+            crate::txn::authorize_spec_tables(&live_ctx, &spec)?;
         }
     }
     if crate::db::is_read_only(&state.pool, db).await? {

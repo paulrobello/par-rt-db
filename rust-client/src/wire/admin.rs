@@ -150,6 +150,13 @@ pub(crate) struct RevokeTokenRequest<'a> {
     pub(crate) token_id: &'a str,
 }
 
+/// Borrowed HTTP body for `PATCH /admin/token/{tokenId}`. Mirrors server
+/// `admin::tokens::UpdateTokenRequest` (`deny_unknown_fields`).
+#[derive(Serialize)]
+pub(crate) struct UpdateTokenRequest<'a> {
+    pub(crate) tables: &'a [String],
+}
+
 #[derive(Serialize)]
 pub(crate) struct AllowlistWriteRequest<'a> {
     pub(crate) db: &'a str,

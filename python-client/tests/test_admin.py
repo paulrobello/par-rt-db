@@ -419,6 +419,67 @@ def test_revoke_token_posts_token_id() -> None:
     assert captured["body"] == {"tokenId": "tid"}
 
 
+# --- sync: update_token ---------------------------------------------------
+
+
+def test_update_token_patches_tables_and_parses_record() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "tid",
+                "name": "scraper",
+                "createdAt": 500,
+                "revoked": False,
+                "expiresAt": None,
+                "readOnly": True,
+                "tables": ["users"],
+            },
+        )
+
+    with _sync_client(handler) as c:
+        row = c.update_token("tid", ["users"])
+    assert isinstance(row, TokenInfo)
+    assert row.id == "tid"
+    assert row.tables == ["users"]
+    assert row.read_only is True
+    assert captured["request"].method == "PATCH"
+    assert captured["request"].url.path == "/admin/token/tid"
+    assert captured["request"].headers["authorization"] == ADMIN_BEARER
+    assert captured["request"].headers["x-rtdb-protocol"] == str(PROTOCOL_VERSION)
+    assert captured["body"] == {"tables": ["users"]}
+
+
+def test_update_token_empty_tables_is_the_no_restriction_form() -> None:
+    """``[]`` is the documented no-restriction form; the server stores it as
+    ``tables: null`` on the returned record."""
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "tid",
+                "name": "ci",
+                "createdAt": 600,
+                "revoked": False,
+                "expiresAt": None,
+                "readOnly": False,
+                "tables": None,
+            },
+        )
+
+    with _sync_client(handler) as c:
+        row = c.update_token("tid", [])
+    assert captured["body"] == {"tables": []}
+    assert row.tables is None
+
+
 # --- sync: list_tokens ----------------------------------------------------
 
 
@@ -881,6 +942,36 @@ async def test_async_revoke_token_posts_token_id() -> None:
     async with _async_client(handler) as c:
         await c.revoke_token("tid")
     assert captured["body"] == {"tokenId": "tid"}
+
+
+async def test_async_update_token_patches_tables_and_parses_record() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "tid",
+                "name": "scraper",
+                "createdAt": 500,
+                "revoked": False,
+                "expiresAt": None,
+                "readOnly": True,
+                "tables": ["users"],
+            },
+        )
+
+    async with _async_client(handler) as c:
+        row = await c.update_token("tid", ["users"])
+    assert isinstance(row, TokenInfo)
+    assert row.id == "tid"
+    assert row.tables == ["users"]
+    assert captured["request"].method == "PATCH"
+    assert captured["request"].url.path == "/admin/token/tid"
+    assert captured["request"].headers["authorization"] == ADMIN_BEARER
+    assert captured["body"] == {"tables": ["users"]}
 
 
 async def test_async_create_enrollment_grant_mirrors_sync() -> None:

@@ -14,7 +14,7 @@ use axum::extract::{DefaultBodyLimit, RawPathParams, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use serde::Serialize;
 use subtle::ConstantTimeEq;
 
@@ -478,6 +478,7 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/dbs", get(list_dbs))
         .route("/admin/mint-token", post(mint_token))
         .route("/admin/revoke-token", post(revoke_token))
+        .route("/admin/token/{tokenId}", patch(tokens::update_token))
         .route("/admin/enrollment-grants", post(create_enrollment_grant))
         .route(
             "/admin/revoke-enrollment-grant",

@@ -2121,3 +2121,143 @@ async fn graceful_shutdown_sends_going_away_close_frame() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+// PATCH /admin/token/{tokenId}: in-place table-scope updates (the-cube
+// incident 2026-12-15 — a token scoped before a new table existed needed a
+// secret-rotating re-mint to gain it). Grant + revoke on ONE open WS
+// connection: no re-mint, no reconnect; the response carries the updated
+// record; unknown fields and unknown ids fail per RT-017 strictness / 404.
+#[tokio::test]
+async fn patch_token_tables_updates_scope_in_place() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    // A bare db: the patch test pushes its own two-table schema, which would
+    // be a destructive push against fresh_db's kanban fixture.
+    let db = {
+        let name = format!("t{}", uuid::Uuid::now_v7().simple());
+        rtdb_server::db::create_database(&state.pool, &name).await?;
+        crate::common::wrap_test_db(name)
+    };
+    let db = db.as_str().to_string();
+
+    let schema = serde_json::json!({"tables": {
+        "t1": {"fields": {"name": {"type": "string"}},
+               "indexes": [{"name": "by_name", "fields": ["name"]}]},
+        "t2": {"fields": {"name": {"type": "string"}},
+               "indexes": [{"name": "by_name", "fields": ["name"]}]}
+    }});
+    let resp = admin_post(
+        addr,
+        "/admin/push-schema",
+        serde_json::json!({"db": db, "schema": schema}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "push-schema: {}",
+        resp.text().await.expect("push-schema body")
+    );
+
+    let resp = admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({"db": db, "name": "svc", "tables": ["t1"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let minted: serde_json::Value = resp.json().await.expect("mint response");
+    let token = minted["token"].as_str().expect("token str").to_string();
+    let token_id = minted["tokenId"].as_str().expect("tokenId str").to_string();
+
+    async fn patch_token(
+        addr: SocketAddr,
+        token_id: &str,
+        tables: serde_json::Value,
+    ) -> reqwest::Response {
+        reqwest::Client::new()
+            .patch(format!("http://{addr}/admin/token/{token_id}"))
+            .header("Authorization", "Bearer test-admin-key")
+            .json(&serde_json::json!({ "tables": tables }))
+            .send()
+            .await
+            .expect("send token patch")
+    }
+    let mutate_txn = |table: &str| {
+        serde_json::json!({"type": "mutate", "mutId": "m", "txn": {"steps": [
+            {"op": "insert", "table": table, "doc": {"name": "x"}}
+        ]}})
+    };
+
+    // Open ONE connection and authenticate — the principal is captured here.
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // t1 allowed, t2 out of scope.
+    send_json(&mut ws, mutate_txn("t1")).await;
+    assert_eq!(
+        recv_json(&mut ws).await["type"],
+        serde_json::json!("mutateOk")
+    );
+    send_json(&mut ws, mutate_txn("t2")).await;
+    let denied = recv_json(&mut ws).await;
+    assert_eq!(
+        denied["type"],
+        serde_json::json!("mutateErr"),
+        "got {denied}"
+    );
+    assert_eq!(denied["error"]["code"], serde_json::json!("FORBIDDEN"));
+
+    // PATCH to include t2: the SAME connection's next op is allowed.
+    let resp = patch_token(addr, &token_id, serde_json::json!(["t1", "t2"])).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let record: serde_json::Value = resp.json().await.expect("patch record");
+    assert_eq!(record["id"], serde_json::json!(token_id));
+    assert_eq!(record["tables"], serde_json::json!(["t1", "t2"]));
+    send_json(&mut ws, mutate_txn("t2")).await;
+    assert_eq!(
+        recv_json(&mut ws).await["type"],
+        serde_json::json!("mutateOk")
+    );
+
+    // PATCH back to t1 only: the same connection is denied again.
+    let resp = patch_token(addr, &token_id, serde_json::json!(["t1"])).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    send_json(&mut ws, mutate_txn("t2")).await;
+    let denied = recv_json(&mut ws).await;
+    assert_eq!(
+        denied["type"],
+        serde_json::json!("mutateErr"),
+        "got {denied}"
+    );
+
+    // An empty array is the documented no-restriction form.
+    let resp = patch_token(addr, &token_id, serde_json::json!([])).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let record: serde_json::Value = resp.json().await.expect("patch record");
+    assert!(
+        record["tables"].is_null(),
+        "cleared scope stores null, got {record}"
+    );
+    send_json(&mut ws, mutate_txn("t2")).await;
+    assert_eq!(
+        recv_json(&mut ws).await["type"],
+        serde_json::json!("mutateOk")
+    );
+
+    // Strictness: unknown fields are a 400; an unknown token id is a 404.
+    let resp = reqwest::Client::new()
+        .patch(format!("http://{addr}/admin/token/{token_id}"))
+        .header("Authorization", "Bearer test-admin-key")
+        .json(&serde_json::json!({"tables": ["t1"], "readOnly": true}))
+        .send()
+        .await
+        .expect("send strict patch");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = resp.json().await?;
+    assert_eq!(err["code"], serde_json::json!("BAD_REQUEST"));
+
+    let resp = patch_token(addr, "does-not-exist", serde_json::json!([])).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    Ok(())
+}

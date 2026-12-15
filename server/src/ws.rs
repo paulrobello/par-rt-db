@@ -757,7 +757,12 @@ async fn authorize_op(
         Ok((PrincipalCtx::admin_bypass(), true))
     } else {
         authorize(pool, principal, db).await?;
-        Ok((principal.row_ctx(), false))
+        // Token PATCH: the allowlist is live per op like revocation, so an
+        // in-place scope update reaches open connections on their next op.
+        Ok((
+            crate::auth::principal_ctx_live(pool, principal).await?,
+            false,
+        ))
     }
 }
 
