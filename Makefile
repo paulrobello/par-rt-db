@@ -184,7 +184,11 @@ audit-deps: swift-client-deps
 	cd python-client && uv export --frozen --no-hashes --no-emit-project > ../target/requirements-audit.txt
 	uvx pip-audit@2.10.1 --strict --no-deps --disable-pip -r target/requirements-audit.txt
 	@echo "=== [5/5] go-client: govulncheck (golang.org/x/vuln v1.8.0) ==="
-	cd go-client && go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+	@# GOTOOLCHAIN=auto lets the go.mod toolchain pin (go1.27.5, the first
+	@# stdlib with GO-2026-7049/7051/7052 patched) apply even where the
+	@# environment sets GOTOOLCHAIN=local — CI runners ship older Go and the
+	@# pin was inert there (run 49442870832 measured the failure).
+	cd go-client && GOTOOLCHAIN=auto go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
 
 # ARC-014: one workspace-level `cargo test` instead of four per-crate
 # invocations. --all-features is REQUIRED, not optional: rust-client declares
