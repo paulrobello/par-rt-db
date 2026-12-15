@@ -208,7 +208,7 @@ fn nul_site(body: &[u8]) -> Option<NulSite> {
 
 fn find_nul(value: &serde_json::Value, path: String) -> Option<NulSite> {
     match value {
-        serde_json::Value::String(text) => text.contains('\0').then(|| NulSite {
+        serde_json::Value::String(text) => text.contains('\0').then_some(NulSite {
             path,
             is_key: false,
         }),
