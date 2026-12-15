@@ -21,6 +21,17 @@ alter observable behavior on upgrade.
 
 ### Breaking
 
+- **Multi-instance lease-contested writes answer `503 OVERLOADED`, not
+  `409 CONFLICT` (`963128b`, adversarial round 1 RT-041).** A write that
+  raced the single-writer ownership handoff (a forward timed out and the
+  takeover lost the race, or a submit landed on a demoted replica) used to
+  reply `409 CONFLICT` "database ... is owned by another instance" — a code
+  that invites no retry and reads like a unique-index conflict. It now
+  answers `503 OVERLOADED` with a message saying the write's outcome is
+  unknown and that resubmitting with the same `idempotencyKey` is safe
+  (forwarded mutates already carry a server-minted key, ARC-003). A client
+  that branches on `CONFLICT` for this case must branch on `OVERLOADED`;
+  the WS `mutateErr` envelope carries the same code.
 - **HTTP status and error-code changes from adversarial round 1 (RT-016,
   RT-019, RT-020, RT-035, IMP-007, IMP-012, IMP-013).** A consumer that
   branches on a status or a code sees these differences after upgrade: an
@@ -692,6 +703,23 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **Graceful shutdown closes every open WebSocket with `1001 Going Away`
+  (`a8cc785`, adversarial round 1 RT-038).** Axum's drain cannot complete
+  while an open WebSocket handler holds its connection, so `/sync` sockets
+  and `/admin/stream` op-feed consumers were dropped by the drain-bound
+  abort with an abnormal `1006`. A new shutdown token canceled at signal
+  time makes each loop — the `/sync` select loop, the pre-auth handshake
+  wait, and the admin op-feed loop — answer `Close 1001 "server shutting
+  down"` before tearing down its subscriptions and presence. A socket
+  wedged mid-send still hits `RTDB_SHUTDOWN_DRAIN_MS`. Clients that treat
+  `1006` as "reconnect after backoff" see no change; clients that
+  distinguished abnormal drops can now see the deliberate close.
+- **Lease-contested writes answer OVERLOADED with committed-unknown
+  semantics (`963128b`, adversarial round 1 RT-041).** See the Breaking
+  entry above for the consumer-facing delta. Internally, the ARC-016
+  shadow-classifier and the registry's shadow spawn-plan now classify the
+  backstop by the `single-writer lease` marker phrase instead of the error
+  code, and the test harness's landing retry accepts `OVERLOADED`.
 - **Session verify and revoke tell machine-token callers throttled and
   unavailable apart from not-bound (`970be46`).** `POST /auth/session/verify` and
   `POST /auth/session/revoke` now answer a caller that presents a valid
@@ -1409,6 +1437,11 @@ alter observable behavior on upgrade.
 
 ### Documentation
 
+- **README's clone-db route row now matches the server (`77de418`,
+  adversarial round 1 RT-033).** The admin table said clone-db copies the
+  schema "(no data)"; `clone_db` streams the full snapshot — schema and
+  every document, ids/createdAt/version preserved — into the fresh target.
+  FEATURE_MATRIX and the ENH-009 plan already described the real behavior.
 - **Postgres memory under database churn documented; RT-009 not reproduced
   (adversarial round 1 RT-009).** The finding reported postgres OOM-killed
   under a 1200 MiB cap, once per wire-corpus run, with memory not returned
