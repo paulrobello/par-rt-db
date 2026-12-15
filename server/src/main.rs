@@ -288,8 +288,14 @@ async fn main() {
     let serve_token = CancellationToken::new();
     tokio::spawn({
         let token = serve_token.clone();
+        let shutdown_state = shutdown_state.clone();
         async move {
             shutdown_signal().await;
+            // RT-038: tell every open `/sync` socket to close politely while
+            // the axum drain starts — the drain cannot complete until the
+            // WS handlers return, and `BackgroundTasks::shutdown` (which
+            // cancels `background.token`) runs only after the drain.
+            shutdown_state.ws_shutdown.cancel();
             token.cancel();
         }
     });

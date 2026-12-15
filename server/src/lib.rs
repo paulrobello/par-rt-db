@@ -339,6 +339,14 @@ pub struct AppState {
     /// clone independent of the (often leaked — see `spawn_app`) `AppState`
     /// itself.
     pub background: Arc<BackgroundTasks>,
+    /// RT-038: canceled when a graceful shutdown begins — BEFORE the axum
+    /// drain, which cannot complete while open WebSocket handlers keep their
+    /// connections in flight (`BackgroundTasks::shutdown` runs only after
+    /// the drain, so it cannot be the signal the sockets watch). Each
+    /// `/sync` loop selects on it and answers with a `1001 Going Away`
+    /// close frame instead of letting the drain-bound abort produce an
+    /// abnormal `1006` drop.
+    pub ws_shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl AppState {
@@ -372,6 +380,7 @@ impl AppState {
             auth,
             limits,
             background,
+            ws_shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 }

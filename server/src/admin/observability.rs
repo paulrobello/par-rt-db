@@ -365,6 +365,19 @@ async fn run_admin_stream(
                     break;
                 }
             }
+            // RT-038: graceful shutdown closes the op-feed stream with the
+            // same `1001 Going Away` close frame as `/sync`, so a dashboard
+            // consumer reconnects deliberately instead of seeing an
+            // abnormal drop when the drain bound aborts the socket.
+            () = state.ws_shutdown.cancelled() => {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: crate::ws::CLOSE_SHUTDOWN,
+                        reason: "server shutting down".into(),
+                    })))
+                    .await;
+                break;
+            }
         }
     }
 }

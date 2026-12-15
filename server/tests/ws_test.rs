@@ -2057,3 +2057,67 @@ async fn slow_reader_is_dropped_by_outbound_caps_without_ooming_the_server() -> 
     assert_eq!(msg["type"], json!("queryUpdate"));
     Ok(())
 }
+
+// RT-038: graceful shutdown answers open `/sync` sockets with a proper
+// `1001 Going Away` close frame instead of the abnormal `1006` drop a
+// drain-bound abort produces. The connection tears down cleanly (the
+// stream ends with a Close frame the client can read), and a shutdown
+// initiated before any frame arrives still closes without hanging the
+// handshake.
+#[tokio::test]
+async fn graceful_shutdown_sends_going_away_close_frame() -> anyhow::Result<()> {
+    use tokio_tungstenite::tungstenite::Message;
+
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // Cancel the token main.rs cancels at signal time.
+    state.ws_shutdown.cancel();
+
+    use futures_util::StreamExt as _;
+    let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("close frame arrives in time")
+        .expect("stream not ended before the close frame")
+        .expect("frame read ok");
+    match frame {
+        Message::Close(Some(close)) => {
+            use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+            assert!(
+                matches!(close.code, CloseCode::Away),
+                "expected 1001 Going Away, got {:?}",
+                close.code
+            );
+            assert_eq!(close.reason.as_str(), "server shutting down");
+        }
+        other => panic!("expected a Close frame, got {other:?}"),
+    }
+    // The stream is done — the handler returned after the close frame.
+    assert!(ws.next().await.is_none());
+
+    // An unauthenticated socket sees the same close code.
+    let mut ws2 = ws_connect(addr).await;
+    state.ws_shutdown.cancel(); // idempotent
+    let frame2 = tokio::time::timeout(Duration::from_secs(10), ws2.next())
+        .await
+        .expect("unauthenticated close arrives in time")
+        .expect("stream not ended")
+        .expect("frame read ok");
+    match frame2 {
+        Message::Close(Some(close)) => {
+            use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+            assert!(
+                matches!(close.code, CloseCode::Away),
+                "expected 1001, got {:?}",
+                close.code
+            );
+        }
+        other => panic!("expected a Close frame, got {other:?}"),
+    }
+    Ok(())
+}

@@ -965,7 +965,12 @@ connection crosses one of these:
 `4400` and `4401` are in the WebSocket private-use range. `4401` is kept
 distinct so a client knows not to blind-retry with the same credentials. A
 connection whose outbound backlog exceeds 1024 unsent frames or 16 MB of
-queued payload, or that stalls a single send for 30 s, is dropped. Both caps
+queued payload, or that stalls a single send for 30 s, is dropped. On
+graceful shutdown every open `/sync` socket — including one still in the
+auth handshake — receives a `1001 Going Away` close frame before the
+connection ends, so clients reconnect through their normal backoff instead
+of seeing an abnormal `1006` drop; the drain bound (`RTDB_SHUTDOWN_DRAIN_MS`)
+still aborts a socket wedged mid-send. Both caps
 are enforced at enqueue time — subscription pushes, presence flushes, and
 replies all count — so a slow reader is disconnected before its backlog can
 consume unbounded server memory.

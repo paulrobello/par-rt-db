@@ -153,6 +153,11 @@ const CLOSE_AUTH_FAILED: u16 = 4401;
 /// frame, rate limit exceeded, out-of-order message).
 const CLOSE_PROTOCOL_VIOLATION: u16 = 4400;
 
+/// WS close code for a graceful server shutdown (RT-038): the standard
+/// `1001 Going Away`, so clients distinguish a deliberate restart from an
+/// abnormal drop and reconnect through their normal backoff.
+pub(crate) const CLOSE_SHUTDOWN: u16 = 1001;
+
 /// The realtime sync endpoint, speaking `protocol.rs` messages as JSON text
 /// frames (see module-level docs in `protocol.rs` for the wire vocabulary).
 pub fn ws_routes() -> Router<Arc<AppState>> {
@@ -346,9 +351,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 // receiving subscription/presence fan-out on this open
                 // connection until it happens to send something: re-check
                 // authorization once per ping cycle and close with the auth
-                // close code — `remove_conn` below evicts the connection's
-                // subscriptions and presence sessions, so watchers stop
-                // seeing it and it stops seeing them.
+                // close code — `remove_conn` teardown below evicts the
+                // connection's subscriptions and presence sessions, so
+                // watchers stop seeing it and it stops seeing them.
                 if let Err(error) = authorize_op(&state.pool, &principal, &db).await {
                     fail_and_close(&mut socket, error).await;
                     break;
@@ -356,6 +361,21 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;
                 }
+            }
+            // RT-038: graceful shutdown. The socket answers `1001 Going
+            // Away` and the loop falls through to the same teardown as any
+            // other exit (feed shutdown, liveness unregister, subscription
+            // and presence eviction), so clients see a deliberate close
+            // and reconnect through their normal backoff instead of an
+            // abnormal `1006` when the drain bound aborts the socket.
+            () = state.ws_shutdown.cancelled() => {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CLOSE_SHUTDOWN,
+                        reason: Utf8Bytes::from_static("server shutting down"),
+                    })))
+                    .await;
+                break;
             }
         }
     }
@@ -387,22 +407,37 @@ async fn authenticate(
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let text = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remaining, socket.recv()).await {
-            Ok(Some(Ok(Message::Text(text)))) => break text,
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
-            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-            Ok(Some(Ok(Message::Binary(_)))) => {
-                fail_and_close(
-                    socket,
-                    RtDbError::bad_request("binary frames are not supported"),
-                )
-                .await;
-                return None;
-            }
-            _ => {
-                // Timeout elapsed or the socket errored before a first data
-                // frame was received.
-                fail_and_close(socket, RtDbError::unauthorized("authentication required")).await;
+        tokio::select! {
+            res = tokio::time::timeout(remaining, socket.recv()) => match res {
+                Ok(Some(Ok(Message::Text(text)))) => break text,
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                Ok(Some(Ok(Message::Binary(_)))) => {
+                    fail_and_close(
+                        socket,
+                        RtDbError::bad_request("binary frames are not supported"),
+                    )
+                    .await;
+                    return None;
+                }
+                _ => {
+                    // Timeout elapsed or the socket errored before a first data
+                    // frame was received.
+                    fail_and_close(socket, RtDbError::unauthorized("authentication required"))
+                        .await;
+                    return None;
+                }
+            },
+            // RT-038: a socket parked in the auth handshake also answers the
+            // shutdown with `1001 Going Away` instead of holding the drain
+            // until the handshake timeout or the drain-bound abort.
+            () = state.ws_shutdown.cancelled() => {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CLOSE_SHUTDOWN,
+                        reason: Utf8Bytes::from_static("server shutting down"),
+                    })))
+                    .await;
                 return None;
             }
         }
