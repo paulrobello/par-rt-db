@@ -52,6 +52,7 @@ mod multi_instance_stage4_test;
 mod multi_instance_subs_test;
 mod mutation_dedup_test;
 mod notify_test;
+mod nul_input_test;
 mod oauth_ms_apple_test;
 mod oauth_test;
 mod openapi_drift;

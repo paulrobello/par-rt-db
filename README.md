@@ -761,7 +761,7 @@ mirrored as the HTTP `Retry-After` header); every other code omits it:
 
 | `code`                | HTTP status | Notes |
 | --------------------- | ----------- | --- |
-| `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`). |
+| `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`); also a string containing NUL (`\u0000`), which Postgres cannot store — a JSON body is rejected naming the field (`"txn.steps[0].doc.title": string contains a NUL character…`). |
 | `UNSUPPORTED_PROTOCOL`| 400         | Requested `protocolVersion` (WS `auth` frame or `X-Rtdb-Protocol` HTTP header) is newer than the server's `PROTOCOL_VERSION` (ARC-013). |
 | `UNAUTHORIZED`        | 401         | Missing/invalid/expired token or session. |
 | `FORBIDDEN`           | 403         | Per-row `ownerField`/`authorize` denial; anonymous auth disabled; signed-URL verification failure. |

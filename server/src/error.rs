@@ -257,6 +257,22 @@ fn is_unavailable_sqlstate(code: &str) -> bool {
     code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
 }
 
+/// SQLSTATE raised when a bound string contains U+0000, which Postgres cannot
+/// store: `22021` character_not_in_repertoire (a `text` bind) and `22P05`
+/// untranslatable_character (a `jsonb` `\u0000` escape). Only client input
+/// reaches here — every `String` this server binds is valid UTF-8, so no
+/// other byte can trip `22021`. `54000` (`null character not permitted`) is
+/// deliberately absent: it means a NUL got into the SQL *text*, i.e. a value
+/// was interpolated instead of bound — a server bug that must stay a 500.
+fn is_nul_sqlstate(code: &str) -> bool {
+    matches!(code, "22021" | "22P05")
+}
+
+/// Fixed message for a NUL in a bound string. Static on purpose: it names the
+/// caller's own input, so there is nothing to explain from the driver side.
+pub(crate) const NUL_MESSAGE: &str =
+    "string contains a NUL character (\\u0000), which cannot be stored";
+
 /// True for a sqlx error that means no Postgres connection could serve the
 /// request: the server is unreachable (`Io`, `Tls`), a live connection broke
 /// (`Protocol`, `WorkerCrashed`), or the pool is closed.
@@ -276,6 +292,14 @@ fn is_unavailable(err: &sqlx::Error) -> bool {
 
 impl From<sqlx::Error> for RtDbError {
     fn from(err: sqlx::Error) -> Self {
+        if let Some(db) = err.as_database_error()
+            && db.code().is_some_and(|code| is_nul_sqlstate(&code))
+        {
+            // The caller's own string is unusable, so this is a client error,
+            // not a server fault: no error-level log, nothing from the driver.
+            tracing::debug!(error = %err, "NUL in a bound string");
+            return Self::bad_request(NUL_MESSAGE);
+        }
         if let Some(db) = err.as_database_error()
             && db.code().as_deref() == Some("23505")
         {
@@ -554,6 +578,21 @@ mod tests {
             assert_eq!(mapped.message, "internal error", "sqlstate {code}");
         }
         assert_eq!(from_sqlstate("23505").code, ErrorCode::Conflict);
+    }
+
+    // RT-016: a NUL in a bound string (text → 22021, jsonb → 22P05) is the
+    // caller's own input. It used to answer 500 INTERNAL with an ERROR log
+    // line, so any client could raise server-error alerts at will.
+    #[test]
+    fn nul_sqlstates_map_to_bad_request() {
+        for code in ["22021", "22P05"] {
+            let mapped = from_sqlstate(code);
+            assert_eq!(mapped.code, ErrorCode::BadRequest, "sqlstate {code}");
+            assert_eq!(mapped.status(), StatusCode::BAD_REQUEST, "sqlstate {code}");
+            assert_eq!(mapped.message, NUL_MESSAGE, "sqlstate {code}");
+        }
+        // A NUL that reached the SQL text itself is a server bug, not input.
+        assert_eq!(from_sqlstate("54000").code, ErrorCode::Internal);
     }
 
     /// ARC-017: `{code, httpStatus}` for every `ErrorCode` variant, regenerated

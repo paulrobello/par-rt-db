@@ -905,6 +905,20 @@ alter observable behavior on upgrade.
   on a write does not say whether it committed — the connection can drop
   after the commit was sent — so pass an `idempotencyKey` to make the
   retry safe.
+- **A NUL character in any client string is a 400, not a 500 (adversarial
+  round 1 RT-016; also covers RT-012's document/filter shapes).** Postgres
+  cannot store U+0000 in `text` or `jsonb`, and the driver's rejection went
+  through the `Internal` catch-all: nine routes, `/api/mutate` included,
+  answered 500 `INTERNAL` with an ERROR log line for a `\u0000` in a body
+  string or a `%00` in a query or path parameter. A JSON body is now
+  rejected by the `ApiJson` extractor before the handler runs, naming the
+  field (`"txn.steps[0].doc.title": string contains a NUL character…`; an
+  object key is reported without being echoed). Everything that is not a
+  JSON body — query and path parameters, WebSocket frames — is classified
+  at the database by SQLSTATE (`22021`, `22P05`) and answers the same
+  `BAD_REQUEST`. SQLSTATE `54000` (a NUL in the SQL text itself) stays a
+  500 on purpose: that would mean a value was interpolated instead of
+  bound.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare
