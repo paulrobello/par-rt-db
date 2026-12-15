@@ -25,21 +25,25 @@ use crate::error::RtDbError;
 pub(crate) const PROTOCOL_HEADER: &str = "x-rtdb-protocol";
 
 /// ARC-013: parse the optional `X-Rtdb-Protocol` request header and reject a
-/// version newer than this build's `PROTOCOL_VERSION`. Absent or non-numeric
-/// (never sent by a real client) is treated as version 1 — mirrors the WS
-/// `Auth` frame's `protocolVersion` handling in `ws::authenticate`.
+/// version newer than this build's `PROTOCOL_VERSION`. Absent is treated as
+/// version 1 — mirrors the WS `Auth` frame's `protocolVersion` handling in
+/// `ws::authenticate`. A present header must be a positive integer: silently
+/// treating `4.0` or `abc` as version 1 would hand a skewed client v1
+/// semantics instead of the `UNSUPPORTED_PROTOCOL` that makes skew diagnosable.
 ///
 /// Called from `authed` for the per-db `/api/*` routes and from
 /// `admin::require_admin_mw` for the `/admin/*` control plane, so a version
 /// skew is diagnosable on both surfaces rather than only the data plane.
 pub(crate) fn check_protocol_version(headers: &HeaderMap) -> Result<(), RtDbError> {
-    let Some(requested) = headers
-        .get(PROTOCOL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u32>().ok())
-    else {
+    let Some(raw) = headers.get(PROTOCOL_HEADER) else {
         return Ok(());
     };
+    let requested = raw
+        .to_str()
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| RtDbError::bad_request("X-Rtdb-Protocol must be a positive integer"))?;
     if requested > crate::protocol::PROTOCOL_VERSION {
         return Err(RtDbError::unsupported_protocol(format!(
             "requested protocol version {requested} is newer than this server's {}",
@@ -47,6 +51,63 @@ pub(crate) fn check_protocol_version(headers: &HeaderMap) -> Result<(), RtDbErro
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod protocol_header_tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use axum::http::StatusCode;
+
+    fn headers(value: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(v) = value {
+            h.insert(PROTOCOL_HEADER, v.parse().expect("header value"));
+        }
+        h
+    }
+
+    #[test]
+    fn absent_header_means_version_1() {
+        assert!(check_protocol_version(&headers(None)).is_ok());
+    }
+
+    #[test]
+    fn every_supported_version_is_accepted() {
+        for v in 1..=crate::protocol::PROTOCOL_VERSION {
+            assert!(check_protocol_version(&headers(Some(&v.to_string()))).is_ok());
+        }
+    }
+
+    // IMP-007: a present header that is not a positive integer used to be
+    // silently treated as version 1, so a client declaring "4.0" got v1
+    // semantics instead of a diagnosable rejection.
+    #[test]
+    fn malformed_header_is_bad_request() {
+        for v in [
+            "abc",
+            "-1",
+            "3, 2",
+            "3.0",
+            "0",
+            "",
+            " 3",
+            "v3",
+            "99999999999",
+        ] {
+            let err = check_protocol_version(&headers(Some(v)))
+                .expect_err("malformed header must be rejected");
+            assert_eq!(err.code, ErrorCode::BadRequest, "header {v:?}");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "header {v:?}");
+        }
+    }
+
+    #[test]
+    fn newer_version_is_unsupported_protocol() {
+        let newer = (crate::protocol::PROTOCOL_VERSION + 1).to_string();
+        let err = check_protocol_version(&headers(Some(&newer))).expect_err("newer is rejected");
+        assert_eq!(err.code, ErrorCode::UnsupportedProtocol);
+    }
 }
 
 fn explicit_bearer(headers: &HeaderMap) -> Option<&str> {

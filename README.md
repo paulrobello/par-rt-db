@@ -958,7 +958,9 @@ consume unbounded server memory.
 `auth` and the HTTP API (`X-Rtdb-Protocol` request header, honored on both the
 per-db `/api/*` routes and the `/admin/*` control plane) both accept an
 optional `protocolVersion` (ARC-013) so a client can declare the wire version it
-speaks. Omitting it is backward-compatible (treated as version `1`); a client
+speaks. Omitting it is backward-compatible (treated as version `1`); a header
+that is present but is not a positive integer (`abc`, `3.0`, `0`) is rejected
+with `BAD_REQUEST` (400) rather than silently read as version `1`; a client
 requesting a version *newer* than the server's is
 rejected with `UNSUPPORTED_PROTOCOL` (400) instead of a generic `deny_unknown_fields`
 400, so a version skew is diagnosable. All six SDKs send the header on every

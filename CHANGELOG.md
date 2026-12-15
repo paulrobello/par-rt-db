@@ -875,6 +875,14 @@ alter observable behavior on upgrade.
   `int8`/i64 binds and accept the same value kinds (int64 string or integral
   number); a fractional/exponent number is a kind mismatch on both. Pinned
   by `wire-corpus/semantics/int64-filter-exactness.json`.
+- **A malformed `X-Rtdb-Protocol` header is a 400 (adversarial round 1
+  IMP-007).** A present header that did not parse as a `u32` (`abc`, `-1`,
+  `3, 2`, `3.0`) was silently treated as version 1, so a skewed client
+  declaring `4.0` got v1 semantics instead of the diagnosable
+  `UNSUPPORTED_PROTOCOL`. On `/api/*` and `/admin/*` the header must now be
+  a positive integer; anything else is `BAD_REQUEST` (400). An absent
+  header still means version 1, and every SDK sends a positive integer, so
+  no shipped client is affected.
 
 - **`parMeshV1` refusals name the capability and the permitted surface
   (`8d9fbad`, card `01a25b7e`).** Every host-capability refusal was the bare

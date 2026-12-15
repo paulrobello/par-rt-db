@@ -190,6 +190,49 @@ async fn supported_protocol_header_does_not_block_auth() -> anyhow::Result<()> {
     Ok(())
 }
 
+// IMP-007: a present `X-Rtdb-Protocol` that is not a positive integer is
+// 400 `BAD_REQUEST` on both surfaces. It used to be silently treated as
+// version 1, so a skewed client (`4.0`) never learned its version was unknown.
+#[tokio::test]
+async fn malformed_protocol_header_is_bad_request() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+
+    for value in ["abc", "-1", "3, 2", "3.0", "0"] {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/query"))
+            .header("Authorization", "Bearer bogus-token")
+            .header("X-Rtdb-Protocol", value)
+            .json(&json!({"db": name, "query": {"table": "workItems"}}))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "value {value:?}"
+        );
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "BAD_REQUEST", "value {value:?}");
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/admin/dbs"))
+            .header("Authorization", "Bearer test-admin-key")
+            .header("X-Rtdb-Protocol", value)
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "value {value:?}"
+        );
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "BAD_REQUEST", "value {value:?}");
+    }
+
+    Ok(())
+}
+
 // (c) bogus token -> 401.
 #[tokio::test]
 async fn bogus_token_is_unauthorized() -> anyhow::Result<()> {
