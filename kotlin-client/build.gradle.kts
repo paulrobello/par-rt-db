@@ -8,6 +8,14 @@ plugins {
     id("jacoco")
 }
 
+// Pin the JaCoCo agent to a version published on Maven Central: the Gradle
+// distribution's bundled default (0.8.15 at this wrapper) is no longer
+// resolvable there, which fails every fresh CI checkout at `Task :test` while
+// machines with a warm ~/.gradle cache keep passing. Local coverage leg only.
+jacoco {
+    toolVersion = "0.8.12"
+}
+
 group = "dev.parrtdb"
 version = "0.1.0"
 
