@@ -22,6 +22,12 @@ use crate::error::RtDbError;
 /// `RTDB_MAX_FILE_SIZE` (default 50 MiB) is the policy limit an operator tunes
 /// per deployment; this const is the hard cap a compromised admin token cannot
 /// raise (SEC-008). Raising this is a code change, not a config knob.
+/// RT-025: upper bound for `sessionTtlDays` (patch + env). The session
+/// expiry arithmetic is epoch-ms; an unbounded days value overflows i64 and
+/// wraps every session into "born expired". Ten years is far past any
+/// session policy.
+pub(crate) const MAX_SESSION_TTL_DAYS: i64 = 3650;
+
 pub(crate) const HARD_MAX_FILE_SIZE: usize = 2 * 1024 * 1024 * 1024;
 
 /// Runtime-mutable, hot-reloadable configuration. Held in `AppState` behind an
@@ -66,7 +72,7 @@ impl HotConfig {
             _ => Vec::new(),
         };
         let session_ttl_days = match std::env::var("RTDB_SESSION_TTL_DAYS") {
-            Ok(v) => v.parse::<i64>().unwrap_or(30),
+            Ok(v) => v.parse::<i64>().unwrap_or(30).min(MAX_SESSION_TTL_DAYS),
             Err(_) => 30,
         };
         let max_file_size = match std::env::var("RTDB_MAX_FILE_SIZE") {

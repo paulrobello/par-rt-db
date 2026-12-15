@@ -2782,3 +2782,37 @@ async fn mint_token_rejects_unknown_restriction_fields() -> anyhow::Result<()> {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     Ok(())
 }
+
+// ===== RT-025: PATCH /admin/config rejects an unbounded sessionTtlDays
+// (i64::MAX overflowed the expiry arithmetic and every session was born
+// expired). Ceiling: 3650 days.
+#[tokio::test]
+async fn patch_config_rejects_session_ttl_above_ceiling() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let resp = reqwest::Client::new()
+        .patch(format!("http://{addr}/admin/config"))
+        .header("Authorization", "Bearer test-admin-key")
+        .json(&serde_json::json!({"sessionTtlDays": 9223372036854775807_i64}))
+        .send()
+        .await
+        .expect("patch config");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = resp.json().await?;
+    assert_eq!(err["code"], "BAD_REQUEST");
+    assert!(err["message"].as_str().unwrap().contains("sessionTtlDays"));
+
+    // Control: a sane value still patches, and 3650 itself is accepted.
+    for ttl in [30_i64, 3650] {
+        let resp = reqwest::Client::new()
+            .patch(format!("http://{addr}/admin/config"))
+            .header("Authorization", "Bearer test-admin-key")
+            .json(&serde_json::json!({"sessionTtlDays": ttl}))
+            .send()
+            .await
+            .expect("patch config");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "ttl {ttl}");
+    }
+    Ok(())
+}

@@ -15,7 +15,7 @@ mod multi_instance;
 mod oauth;
 mod storage;
 pub use backup::BackupConfig;
-pub(crate) use hot::HARD_MAX_FILE_SIZE;
+pub(crate) use hot::{HARD_MAX_FILE_SIZE, MAX_SESSION_TTL_DAYS};
 pub use hot::{HotConfig, load_hot, reload_hot_into, save_hot};
 pub use limits::LimitsConfig;
 pub use multi_instance::MultiInstanceConfig;

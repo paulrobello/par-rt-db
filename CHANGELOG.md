@@ -826,6 +826,11 @@ alter observable behavior on upgrade.
   stays pending for a worker scoped for it), finalize authorizes the job's
   txn tables (`FORBIDDEN`), and signal authorizes the run's spec tables —
   the same gate a scoped creator already faced at start.
+- **`PATCH /admin/config` bounds `sessionTtlDays` (adversarial round 1
+  RT-025).** Any value ≥ 1 was accepted; `i64::MAX` overflowed the
+  epoch-ms expiry arithmetic and every admin/OAuth session was born
+  expired. The patch (and the `RTDB_SESSION_TTL_DAYS` env seed) now cap
+  the TTL at 3650 days; above that the patch answers 400.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

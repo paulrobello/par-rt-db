@@ -144,6 +144,15 @@ pub(super) async fn patch_config(
         if ttl < 1 {
             return Err(RtDbError::bad_request("sessionTtlDays must be >= 1"));
         }
+        // RT-025: an unbounded TTL overflows the epoch-ms expiry arithmetic
+        // (i64::MAX days × 86_400_000 wraps negative → every session born
+        // expired). 3650 days is 10 years — far past any session policy.
+        if ttl > crate::config::MAX_SESSION_TTL_DAYS {
+            return Err(RtDbError::bad_request(format!(
+                "sessionTtlDays must be <= {} (10 years)",
+                crate::config::MAX_SESSION_TTL_DAYS
+            )));
+        }
         next.session_ttl_days = ttl;
     }
     if let Some(size) = patch.max_file_size {
