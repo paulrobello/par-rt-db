@@ -916,9 +916,58 @@ pub async fn claim_external(
     now: i64,
     limit: i64,
     lease_ms: i64,
+    tables: Option<&[String]>,
 ) -> Result<Vec<ClaimedExternalJob>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    // RT-018: a table-scoped worker must never see (or lease) jobs whose txn
+    // targets tables outside its allowlist, so candidates are scope-filtered
+    // BEFORE the lease UPDATE — a filtered job stays pending for a worker
+    // scoped for it instead of losing its head-of-line turn to a lease that
+    // would sit until expiry. The scan is bounded (8x the batch, max 256) so
+    // a deep backlog of out-of-scope jobs cannot make the query unbounded;
+    // workers simply poll again.
+    let scan_limit = (limit.saturating_mul(8)).clamp(16, 256);
+    let scoped = tables.is_some_and(|t| !t.is_empty());
+    let mut tx = pool.begin().await?;
+    let candidates: Vec<(String, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT id, txn FROM \"{schema}\".scheduled_txns \
+         WHERE external \
+           AND (
+               (status = 'pending' AND due_at <= $1)
+               OR (status = 'running' AND lease_deadline_ms < $1)
+           )
+         ORDER BY due_at
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED"
+    )))
+    .bind(now)
+    .bind(scan_limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut lease_ids: Vec<String> = Vec::new();
+    for (id, txn_json) in candidates {
+        if scoped {
+            let parsed: Transaction = match serde_json::from_value(txn_json) {
+                Ok(txn) => txn,
+                Err(err) => {
+                    tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
+                    return Err(RtDbError::internal("failed to read scheduled txn"));
+                }
+            };
+            let ctx = crate::auth::PrincipalCtx {
+                tables: tables.map(|t| t.to_vec()),
+                ..crate::auth::PrincipalCtx::default()
+            };
+            if crate::txn::authorize_txn_tables(&ctx, &parsed).is_err() {
+                continue;
+            }
+        }
+        lease_ids.push(id);
+        if lease_ids.len() as i64 >= limit {
+            break;
+        }
+    }
     // Column order matches the RETURNING list below.
     type ClaimRow = (
         String,
@@ -932,31 +981,19 @@ pub async fn claim_external(
         i64,
     );
     let rows: Vec<ClaimRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "WITH candidates AS MATERIALIZED (
-             SELECT id FROM \"{schema}\".scheduled_txns
-             WHERE external
-               AND (
-                   (status = 'pending' AND due_at <= $1)
-                   OR (status = 'running' AND lease_deadline_ms < $1)
-               )
-             ORDER BY due_at
-             LIMIT $2
-             FOR UPDATE SKIP LOCKED
-         )
-         UPDATE \"{schema}\".scheduled_txns AS target
+        "UPDATE \"{schema}\".scheduled_txns AS target
          SET status = 'running',
              claim_generation = claim_generation + 1,
-             lease_deadline_ms = $3
-         FROM candidates
-         WHERE target.id = candidates.id
+             lease_deadline_ms = $1
+         WHERE target.id = ANY($2)
          RETURNING target.id, target.kind, target.due_at, target.txn, target.cron,
                    target.tz, target.every_ms, target.claim_generation, target.lease_deadline_ms"
     )))
-    .bind(now)
-    .bind(limit)
     .bind(now + lease_ms)
-    .fetch_all(pool)
+    .bind(&lease_ids)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     rows.into_iter()
         .map(
             |(
@@ -988,6 +1025,24 @@ pub async fn claim_external(
             },
         )
         .collect()
+}
+
+/// The stored txn of one scheduled job (RT-018 finalize scope checks), or
+/// `None` when the id does not exist (the caller's fence check reports 404).
+pub async fn job_txn(
+    pool: &PgPool,
+    db: &str,
+    id: &str,
+) -> Result<Option<serde_json::Value>, RtDbError> {
+    validate_db_name(db)?;
+    let schema = pg_schema(db);
+    let row: Option<(serde_json::Value,)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT txn FROM \"{schema}\".scheduled_txns WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(txn,)| txn))
 }
 
 /// The outcome of an external finalize call (`complete` / `retry` / `fail`).

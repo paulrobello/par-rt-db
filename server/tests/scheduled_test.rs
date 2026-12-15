@@ -1423,7 +1423,7 @@ async fn external_claim_assigns_monotonic_generation() {
 
     // First claim: exactly one job, generation 1, lease stamped now + leaseMs.
     let now = rtdb_server::db::now_ms();
-    let claimed = scheduler::claim_external(&pool, &db, now, 8, 60_000)
+    let claimed = scheduler::claim_external(&pool, &db, now, 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
@@ -1432,7 +1432,7 @@ async fn external_claim_assigns_monotonic_generation() {
     assert_eq!(claimed[0].lease_deadline_ms, now + 60_000);
 
     // A live lease is not re-claimable.
-    let live = scheduler::claim_external(&pool, &db, now + 1000, 8, 60_000)
+    let live = scheduler::claim_external(&pool, &db, now + 1000, 8, 60_000, None)
         .await
         .unwrap();
     assert!(live.is_empty());
@@ -1440,7 +1440,7 @@ async fn external_claim_assigns_monotonic_generation() {
     // Once the lease expires the job is re-claimable, and the claim bumps the
     // generation — the fencing token only ever increases.
     let deadline = claimed[0].lease_deadline_ms;
-    let reclaimed = scheduler::claim_external(&pool, &db, deadline + 1, 8, 60_000)
+    let reclaimed = scheduler::claim_external(&pool, &db, deadline + 1, 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(reclaimed.len(), 1);
@@ -1483,7 +1483,7 @@ async fn concurrent_external_claims_never_exceed_the_limit() {
         let barrier = Arc::clone(&barrier);
         claimers.push(tokio::spawn(async move {
             barrier.wait().await;
-            scheduler::claim_external(&pool, &db, now, 1, 60_000)
+            scheduler::claim_external(&pool, &db, now, 1, 60_000, None)
                 .await
                 .unwrap()
         }));
@@ -1541,7 +1541,7 @@ async fn external_finalize_rejects_stale_and_unknown() {
     let id = scheduler::insert(&pool, &db, "oneshot", 1, &txn, None, None, None, true, None)
         .await
         .unwrap();
-    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000)
+    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
@@ -1598,7 +1598,7 @@ async fn external_finalize_complete_advance_retry_fail() {
     )
     .await
     .unwrap();
-    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000)
+    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
@@ -1629,7 +1629,7 @@ async fn external_finalize_complete_advance_retry_fail() {
     assert_eq!(lease_deadline, None);
     // The advanced due lands within 5 minutes, so an immediate re-claim
     // finds nothing due.
-    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000)
+    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000, None)
         .await
         .unwrap();
     assert!(claimed.is_empty());
@@ -1641,7 +1641,7 @@ async fn external_finalize_complete_advance_retry_fail() {
     let one_id = scheduler::insert(&pool, &db, "oneshot", 1, &txn, None, None, None, true, None)
         .await
         .unwrap();
-    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000)
+    let claimed = scheduler::claim_external(&pool, &db, rtdb_server::db::now_ms(), 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
@@ -1681,7 +1681,7 @@ async fn external_finalize_complete_advance_retry_fail() {
     assert_eq!(lease_deadline, None);
 
     // Re-claiming after the retry delay bumps the token to 2.
-    let reclaimed = scheduler::claim_external(&pool, &db, t_after + 1100, 8, 60_000)
+    let reclaimed = scheduler::claim_external(&pool, &db, t_after + 1100, 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(reclaimed.len(), 1);
@@ -1709,10 +1709,16 @@ async fn external_finalize_complete_advance_retry_fail() {
     // An errored row is terminal for the claim surface too — no one can
     // re-claim it, at any time. (Far-future `now` minus the max lease so the
     // claim's `now + lease_ms` stays in range.)
-    let claimed =
-        scheduler::claim_external(&pool, &db, i64::MAX - scheduler::LEASE_MAX_MS, 8, 60_000)
-            .await
-            .unwrap();
+    let claimed = scheduler::claim_external(
+        &pool,
+        &db,
+        i64::MAX - scheduler::LEASE_MAX_MS,
+        8,
+        60_000,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(claimed.is_empty());
 }
 
@@ -1738,7 +1744,7 @@ async fn reset_running_preserves_external_leases() {
         .await
         .unwrap();
     assert_eq!(claimed_internal.len(), 1);
-    let claimed_external = scheduler::claim_external(&pool, &db, now, 8, 60_000)
+    let claimed_external = scheduler::claim_external(&pool, &db, now, 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(claimed_external.len(), 1);
@@ -1765,14 +1771,14 @@ async fn reset_running_preserves_external_leases() {
 
     // And with the lease still live, a claim takes NOTHING — the row is
     // untouched by recovery, so the worker's token is still current.
-    let live = scheduler::claim_external(&pool, &db, now + 1000, 8, 60_000)
+    let live = scheduler::claim_external(&pool, &db, now + 1000, 8, 60_000, None)
         .await
         .unwrap();
     assert!(live.is_empty());
 
     // (b) After the lease expires, the job is re-claimable through the claim
     // predicate alone (no recovery needed) and the token bumps to 2.
-    let reclaimed = scheduler::claim_external(&pool, &db, deadline + 1, 8, 60_000)
+    let reclaimed = scheduler::claim_external(&pool, &db, deadline + 1, 8, 60_000, None)
         .await
         .unwrap();
     assert_eq!(reclaimed.len(), 1);

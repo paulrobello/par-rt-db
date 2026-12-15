@@ -338,6 +338,31 @@ pub async fn signal_guarded(
     }
     // SEC-002: only the creator may signal a run.
     check_owner_of(&state.pool, db, id, principal).await?;
+    // RT-018: a table-scoped machine token may not drive a run whose steps
+    // target tables outside its allowlist — the signal would cause
+    // out-of-scope writes through the run's own principal. Same gate a
+    // scoped creator faced at start (workflows_validate_and_scope). Unknown
+    // id falls through to deliver_signal's 404; a spec that no longer
+    // parses fails closed.
+    if let Some(tables) = principal.row_ctx().tables.as_ref()
+        && !tables.is_empty()
+    {
+        let schema = crate::ddl::pg_schema(db);
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT spec FROM \"{schema}\".workflows WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some((spec_json,)) = row {
+            let spec: crate::protocol::WorkflowSpec =
+                serde_json::from_value(spec_json).map_err(|err| {
+                    tracing::error!(error = %err, db, %id, "failed to deserialize workflow spec");
+                    RtDbError::internal("failed to read workflow spec")
+                })?;
+            crate::txn::authorize_spec_tables(&principal.row_ctx(), &spec)?;
+        }
+    }
     if crate::db::is_read_only(&state.pool, db).await? {
         return Err(RtDbError::read_only());
     }

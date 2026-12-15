@@ -817,6 +817,15 @@ alter observable behavior on upgrade.
   minted. The request now fails `deny_unknown_fields` validation with a 400
   naming the unknown field; correctly-spelled mints are unchanged. Noted in
   FEATURE_MATRIX row "One-shot HTTP for machines" (admin-surface strictness).
+- **A table-scoped machine token can no longer drive out-of-scope scheduled
+  or workflow execution (adversarial round 1 RT-018).** A token minted with
+  `tables: [notes]` could claim an external job whose txn writes `tasks`
+  (its body was returned to the worker), finalize such a job with a valid
+  lease, and signal a workflow whose steps write outside the allowlist.
+  Claims now scope-filter candidates before leasing (an out-of-scope job
+  stays pending for a worker scoped for it), finalize authorizes the job's
+  txn tables (`FORBIDDEN`), and signal authorizes the run's spec tables —
+  the same gate a scoped creator already faced at start.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

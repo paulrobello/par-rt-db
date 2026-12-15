@@ -113,7 +113,15 @@ pub(crate) async fn claim_schedules_handler(
         .unwrap_or(scheduler::LEASE_DEFAULT_MS)
         .clamp(scheduler::LEASE_MIN_MS, scheduler::LEASE_MAX_MS);
     let now = now_ms();
-    let claimed = scheduler::claim_external(&state.pool, &body.db, now, limit, lease_ms).await?;
+    let claimed = scheduler::claim_external(
+        &state.pool,
+        &body.db,
+        now,
+        limit,
+        lease_ms,
+        principal.row_ctx().tables.as_deref(),
+    )
+    .await?;
     let jobs = claimed
         .into_iter()
         .map(|job| {
@@ -161,6 +169,19 @@ pub(crate) async fn run_finalize_op(
     }
     check_http_rate_limits(state, &principal, db).await?;
     scheduler::ensure_table_cached(&state.pool, db).await?;
+    // RT-018: a table-scoped token may not finalize a job whose txn targets
+    // tables outside its allowlist, even though the fence check below would
+    // accept its lease. Unknown id falls through to finalize_external's 404.
+    if let Some(tables) = principal.row_ctx().tables.as_ref()
+        && !tables.is_empty()
+        && let Some(txn_json) = scheduler::job_txn(&state.pool, db, id).await?
+    {
+        let txn: crate::dsl::Transaction = serde_json::from_value(txn_json).map_err(|err| {
+            tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
+            RtDbError::internal("failed to read scheduled txn")
+        })?;
+        crate::txn::authorize_txn_tables(&principal.row_ctx(), &txn)?;
+    }
     scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
     Ok(Json(ManageResponse { ok: true }))
 }
