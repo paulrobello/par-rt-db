@@ -594,6 +594,12 @@ pub fn document() -> Value {
         ),
         ("get", "/admin/tokens", "List machine tokens", "Admin"),
         (
+            "patch",
+            "/admin/token/{tokenId}",
+            "Replace a machine token's tables allowlist in place",
+            "Admin",
+        ),
+        (
             "post",
             "/admin/enrollment-grants",
             "Create a host machine-authorization grant",
