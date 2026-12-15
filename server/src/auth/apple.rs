@@ -398,7 +398,7 @@ pub(super) async fn apple_callback(
             if delivery == DELIVERY_BEARER {
                 bearer_callback_close_response()
             } else {
-                callback_close_response(&token, secure)
+                callback_close_response(&state.limits.signed_url_key, &token, secure)
             }
         }
         Err(err) => {

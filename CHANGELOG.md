@@ -843,6 +843,14 @@ alter observable behavior on upgrade.
   bearer returned 204 while the session stayed valid. The bearer session
   row is now deleted too; a bearer holding the admin key itself remains a
   harmless no-op.
+- **The admin CSRF nonce is now a signed double-submit value (adversarial
+  round 1 RT-034).** The old scheme only compared the `rtdb-admin-csrf`
+  cookie to the `X-Rtdb-Csrf` header, so a cookie-tossing attacker who could
+  set BOTH passed trivially. The nonce is now `{nonce}.{HMAC(key,
+  session_token, nonce)}` — forgeable only with the victim's session token.
+  Pre-upgrade bare nonces fail closed and self-heal on the next dashboard
+  poll; the login/OAuth-session/anonymous mint paths sign too. Bearer
+  requests are unaffected (they never relied on the ambient cookie).
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

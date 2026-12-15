@@ -185,6 +185,44 @@ pub(crate) fn set_oauth_state_cookie(value: &str, secure: bool) -> Result<Header
 /// of the session credential, so leaking one does not leak the other.
 pub(crate) const ADMIN_CSRF_COOKIE: &str = "rtdb-admin-csrf";
 
+/// RT-034 (adversarial round 1): the admin CSRF nonce is a SIGNED
+/// double-submit value `{nonce}.{sig}`, `sig = HMAC-SHA256(key,
+/// "{session_token}.{nonce}")` where `session_token` is the raw session
+/// cookie value the request authenticates with. A cookie-tossing attacker
+/// (sibling subdomain, MITM on http) can plant a matching cookie+header
+/// pair, but cannot produce a signature bound to the victim's session
+/// token — a value only the server and the victim's browser know.
+pub(crate) fn admin_csrf_signed_value(
+    key: &ring::hmac::Key,
+    session_token: &str,
+    nonce: &str,
+) -> String {
+    let sig = ring::hmac::sign(key, format!("{session_token}.{nonce}").as_bytes());
+    format!("{nonce}.{}", hex::encode(sig.as_ref()))
+}
+
+/// True when `value` is a well-formed `{nonce}.{sig}` whose signature
+/// verifies over `session_token` with `key` (constant-time compare). Any
+/// other shape — including the pre-RT-034 bare nonce — is invalid, so
+/// pre-upgrade cookies fail closed and heal on the next poll.
+pub(crate) fn admin_csrf_signature_valid(
+    key: &ring::hmac::Key,
+    session_token: &str,
+    value: &str,
+) -> bool {
+    let Some((nonce, sig)) = value.rsplit_once('.') else {
+        return false;
+    };
+    if nonce.is_empty() {
+        return false;
+    }
+    let msg = format!("{session_token}.{nonce}");
+    let Ok(sig_bytes) = hex::decode(sig) else {
+        return false;
+    };
+    ring::hmac::verify(key, msg.as_bytes(), &sig_bytes).is_ok()
+}
+
 /// Reads the `rtdb-admin-csrf` cookie value from the `Cookie:` header, if present.
 pub(crate) fn admin_csrf_cookie(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;

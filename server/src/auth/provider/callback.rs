@@ -82,7 +82,7 @@ pub(super) async fn provider_callback<P: OAuthProvider>(
             if delivery == DELIVERY_BEARER {
                 bearer_callback_close_response()
             } else {
-                callback_close_response(&token, secure)
+                callback_close_response(&state.limits.signed_url_key, &token, secure)
             }
         }
         Err(err) => {
@@ -108,7 +108,11 @@ fn callback_close_html() -> &'static str {
 /// Close response for the historical default and SEC-207 cookie deliveries:
 /// identical popup HTML + CSP, plus the HttpOnly `rtdb_session` cookie, the
 /// SEC-106 admin-CSRF nonce, and the login-CSRF nonce clear.
-pub(crate) fn callback_close_response(token: &str, secure: bool) -> Response {
+pub(crate) fn callback_close_response(
+    key: &ring::hmac::Key,
+    token: &str,
+    secure: bool,
+) -> Response {
     let mut response = Html(callback_close_html()).into_response();
     response.headers_mut().insert(
         HeaderName::from_static("content-security-policy"),
@@ -123,8 +127,13 @@ pub(crate) fn callback_close_response(token: &str, secure: bool) -> Response {
             // cookie. The OAuth user may or may not be a dashboard admin; if
             // they are, the nonce is already in place. Independent random value
             // — leaking one does not leak the other.
-            let csrf_token = crate::db::random_token();
-            if let Ok(csrf) = crate::auth::cookie::set_admin_csrf_cookie(&csrf_token, secure) {
+            // RT-034: signed, bound to the session token.
+            let csrf_value = crate::auth::cookie::admin_csrf_signed_value(
+                key,
+                token,
+                &crate::db::random_token(),
+            );
+            if let Ok(csrf) = crate::auth::cookie::set_admin_csrf_cookie(&csrf_value, secure) {
                 response.headers_mut().append(SET_COOKIE, csrf);
             }
             response

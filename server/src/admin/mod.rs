@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, RawPathParams, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method};
-use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use serde::Serialize;
@@ -209,6 +209,7 @@ pub(super) async fn require_admin_mw(
             // next mutation can echo it. Computed before `req` moves into
             // `next`; appended to whatever response comes back.
             let heal = csrf_heal_cookie(
+                &state.limits.signed_url_key,
                 req.headers(),
                 state.config.cookie_secure,
                 state.config.trusted_proxy,
@@ -258,6 +259,7 @@ pub(super) async fn require_schema_read_mw(
             // authenticated cookie-mode request without the nonce cookie gets
             // one minted on the response.
             let heal = csrf_heal_cookie(
+                &state.limits.signed_url_key,
                 req.headers(),
                 state.config.cookie_secure,
                 state.config.trusted_proxy,
@@ -317,7 +319,11 @@ fn has_explicit_bearer(headers: &HeaderMap) -> bool {
 /// present and equal (constant-time compare). False otherwise (missing either,
 /// or a mismatch). The constant-time compare closes a timing oracle that could
 /// otherwise probe the nonce byte by byte.
-fn admin_csrf_matches(headers: &HeaderMap) -> bool {
+fn admin_csrf_matches_key(
+    key: &ring::hmac::Key,
+    session_token: Option<&str>,
+    headers: &HeaderMap,
+) -> bool {
     let Some(cookie) = auth::cookie::admin_csrf_cookie(headers) else {
         return false;
     };
@@ -327,7 +333,17 @@ fn admin_csrf_matches(headers: &HeaderMap) -> bool {
     if cookie.len() != header.len() {
         return false;
     }
-    bool::from(cookie.as_bytes().ct_eq(header.as_bytes()))
+    if !bool::from(cookie.as_bytes().ct_eq(header.as_bytes())) {
+        return false;
+    }
+    // RT-034: equality alone is forgeable by a cookie-tossing attacker (it
+    // controls both). The nonce must additionally carry a signature bound to
+    // the request's session token, which only the server and the victim's
+    // browser can produce.
+    let Some(session_token) = session_token else {
+        return false;
+    };
+    auth::cookie::admin_csrf_signature_valid(key, session_token, cookie)
 }
 
 /// True when the ambient `rtdb_session` cookie is present on this request —
@@ -351,6 +367,7 @@ fn has_session_cookie(headers: &HeaderMap) -> bool {
 /// defense is unchanged. A MISMATCH (cookie and header both present, different
 /// values) is never healed — that is the attack signal and stays a hard 403.
 fn csrf_heal_cookie(
+    key: &ring::hmac::Key,
     headers: &HeaderMap,
     cookie_secure: bool,
     trusted_proxy: bool,
@@ -358,11 +375,21 @@ fn csrf_heal_cookie(
     if !has_session_cookie(headers) || has_explicit_bearer(headers) {
         return None;
     }
-    if auth::cookie::admin_csrf_cookie(headers).is_some() {
+    // Heal a MISSING nonce (pre-SEC-106 browsers) or one that predates the
+    // RT-034 signature scheme (bare nonce, no dot) — the guard rejects the
+    // mutation, and this re-mint on the next successful poll upgrades the
+    // browser. A present-but-mismatched cookie/header pair is never healed:
+    // that is the attack signal and stays a hard 403.
+    if let Some(cookie) = auth::cookie::admin_csrf_cookie(headers)
+        && let Some(token) = auth::cookie::session_cookie(headers)
+        && auth::cookie::admin_csrf_signature_valid(key, token, cookie)
+    {
         return None;
     }
+    let token = auth::cookie::session_cookie(headers)?;
     let secure = cookie_secure || auth::cookie::request_is_secure(headers, trusted_proxy);
-    auth::cookie::set_admin_csrf_cookie(&crate::db::random_token(), secure).ok()
+    let value = auth::cookie::admin_csrf_signed_value(key, token, &crate::db::random_token());
+    auth::cookie::set_admin_csrf_cookie(&value, secure).ok()
 }
 
 /// Middleware: require the admin CSRF double-submit nonce on mutating
@@ -379,7 +406,11 @@ fn csrf_heal_cookie(
 ///
 /// On a cookie-authenticated mutating request, the nonce header must match the
 /// nonce cookie (constant-time) or the request is rejected with 403.
-pub(super) async fn admin_csrf_guard(req: Request, next: Next) -> Response {
+pub(super) async fn admin_csrf_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let method = req.method();
     let path = req.uri().path();
     let is_mutating = matches!(
@@ -394,7 +425,11 @@ pub(super) async fn admin_csrf_guard(req: Request, next: Next) -> Response {
     {
         return next.run(req).await;
     }
-    if !admin_csrf_matches(req.headers()) {
+    if !admin_csrf_matches_key(
+        &state.limits.signed_url_key,
+        auth::cookie::session_cookie(req.headers()),
+        req.headers(),
+    ) {
         return RtDbError::forbidden("missing or mismatched admin CSRF token").into_response();
     }
     next.run(req).await
@@ -576,7 +611,7 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         // SEC-106: require the admin-CSRF double-submit nonce on cookie-
         // authenticated mutating requests. Login/logout and bearer-authenticated
         // requests skip the check (see `admin_csrf_guard`).
-        .layer(from_fn(admin_csrf_guard))
+        .layer(from_fn_with_state(state.clone(), admin_csrf_guard))
 }
 
 #[cfg(test)]
@@ -620,37 +655,77 @@ mod tests {
         assert!(!has_explicit_bearer(&h));
     }
 
+    // RT-034: the nonce must be a signature bound to the request's session
+    // token; equality of cookie and header alone no longer verifies.
+    fn heal_key() -> ring::hmac::Key {
+        crate::signed_url::derive_key("test-admin-key")
+    }
     #[test]
-    fn csrf_matches_when_cookie_equals_header() {
-        let h = headers_with(Some("rtdb-admin-csrf=deadbeef"), Some("deadbeef"), None);
-        assert!(admin_csrf_matches(&h));
+    fn csrf_matches_signed_value_bound_to_session() {
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let token = "sess-token-1";
+        let value = auth::cookie::admin_csrf_signed_value(&key, token, "nonce-abc");
+        let h = headers_with(
+            Some(&format!("rtdb-admin-csrf={value}")),
+            Some(&value),
+            None,
+        );
+        assert!(admin_csrf_matches_key(&key, Some(token), &h));
+    }
+
+    #[test]
+    fn csrf_rejects_forged_cookie_tossed_pair() {
+        // The RT-034 attack: attacker sets BOTH cookie and header.
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let h = headers_with(Some("rtdb-admin-csrf=aaaa"), Some("aaaa"), None);
+        assert!(!admin_csrf_matches_key(&key, Some("sess-token-1"), &h));
+    }
+
+    #[test]
+    fn csrf_rejects_valid_signature_over_wrong_session() {
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let value = auth::cookie::admin_csrf_signed_value(&key, "other-session", "nonce-abc");
+        let h = headers_with(
+            Some(&format!("rtdb-admin-csrf={value}")),
+            Some(&value),
+            None,
+        );
+        assert!(!admin_csrf_matches_key(&key, Some("sess-token-1"), &h));
     }
 
     #[test]
     fn csrf_rejects_when_header_missing() {
-        let h = headers_with(Some("rtdb-admin-csrf=deadbeef"), None, None);
-        assert!(!admin_csrf_matches(&h));
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let value = auth::cookie::admin_csrf_signed_value(&key, "sess", "n");
+        let h = headers_with(Some(&format!("rtdb-admin-csrf={value}")), None, None);
+        assert!(!admin_csrf_matches_key(&key, Some("sess"), &h));
     }
 
     #[test]
     fn csrf_rejects_when_cookie_missing() {
-        let h = headers_with(None, Some("deadbeef"), None);
-        assert!(!admin_csrf_matches(&h));
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let h = headers_with(None, Some("x.y"), None);
+        assert!(!admin_csrf_matches_key(&key, Some("sess"), &h));
     }
 
     #[test]
     fn csrf_rejects_when_values_differ() {
-        let h = headers_with(Some("rtdb-admin-csrf=deadbeef"), Some("feedface"), None);
-        assert!(!admin_csrf_matches(&h));
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let value = auth::cookie::admin_csrf_signed_value(&key, "sess", "n");
+        let h = headers_with(
+            Some(&format!("rtdb-admin-csrf={value}")),
+            Some(&format!("{value}x")),
+            None,
+        );
+        assert!(!admin_csrf_matches_key(&key, Some("sess"), &h));
     }
 
     #[test]
-    fn csrf_rejects_when_length_differs() {
-        // Different lengths short-circuit before ct_eq (lengths must match for
-        // a constant-time compare). Confirms the guard is sound under unequal
-        // inputs, not leaking timing.
-        let h = headers_with(Some("rtdb-admin-csrf=deadbeef"), Some("deadbee"), None);
-        assert!(!admin_csrf_matches(&h));
+    fn csrf_rejects_pre_rt034_bare_nonce() {
+        // A cookie that predates the signature scheme fails closed.
+        let key = crate::signed_url::derive_key("test-admin-key");
+        let h = headers_with(Some("rtdb-admin-csrf=deadbeef"), Some("deadbeef"), None);
+        assert!(!admin_csrf_matches_key(&key, Some("sess"), &h));
     }
 
     #[test]
@@ -666,7 +741,7 @@ mod tests {
     #[test]
     fn csrf_heal_mints_nonce_for_stale_cookie_browser() {
         let h = headers_with(Some("rtdb_session=abc"), None, None);
-        let cookie = csrf_heal_cookie(&h, false, false)
+        let cookie = csrf_heal_cookie(&heal_key(), &h, false, false)
             .expect("heal mints a nonce when only the session cookie is present");
         let value = cookie.to_str().unwrap();
         assert!(value.starts_with("rtdb-admin-csrf="));
@@ -677,28 +752,46 @@ mod tests {
     }
 
     #[test]
-    fn csrf_heal_skips_when_nonce_cookie_already_present() {
+    fn csrf_heal_skips_when_signed_nonce_cookie_already_present() {
+        let value = auth::cookie::admin_csrf_signed_value(
+            &crate::signed_url::derive_key("test-admin-key"),
+            "abc",
+            "n1",
+        );
+        let h = headers_with(
+            Some(&format!("rtdb_session=abc; rtdb-admin-csrf={value}")),
+            None,
+            None,
+        );
+        assert!(csrf_heal_cookie(&heal_key(), &h, false, false).is_none());
+    }
+
+    #[test]
+    fn csrf_heal_replaces_pre_rt034_unsigned_nonce() {
         let h = headers_with(Some("rtdb_session=abc; rtdb-admin-csrf=xyz"), None, None);
-        assert!(csrf_heal_cookie(&h, false, false).is_none());
+        assert!(
+            csrf_heal_cookie(&heal_key(), &h, false, false).is_some(),
+            "an unsigned pre-upgrade nonce must be re-minted"
+        );
     }
 
     #[test]
     fn csrf_heal_skips_bearer_requests() {
         let h = headers_with(Some("rtdb_session=abc"), None, Some("tok"));
-        assert!(csrf_heal_cookie(&h, false, false).is_none());
+        assert!(csrf_heal_cookie(&heal_key(), &h, false, false).is_none());
     }
 
     #[test]
     fn csrf_heal_skips_when_no_session_cookie() {
         let h = headers_with(None, None, None);
-        assert!(csrf_heal_cookie(&h, false, false).is_none());
+        assert!(csrf_heal_cookie(&heal_key(), &h, false, false).is_none());
     }
 
     #[test]
     fn csrf_heal_adds_secure_attribute_when_proxied_https() {
         let mut h = headers_with(Some("rtdb_session=abc"), None, None);
         h.insert("x-forwarded-proto", "https".parse().unwrap());
-        let cookie = csrf_heal_cookie(&h, false, true).unwrap();
+        let cookie = csrf_heal_cookie(&heal_key(), &h, false, true).unwrap();
         assert!(cookie.to_str().unwrap().contains("Secure"));
     }
 }

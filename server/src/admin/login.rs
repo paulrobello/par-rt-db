@@ -111,7 +111,13 @@ pub(super) async fn admin_login(
     // `X-Rtdb-Csrf` header on mutating admin requests; a cross-site forge
     // cannot read the cookie and so cannot set the header. `append` (not
     // `insert`) so both Set-Cookie values reach the browser.
-    let csrf_cookie = auth::cookie::set_admin_csrf_cookie(&db::random_token(), secure)?;
+    // RT-034: the nonce is signed and bound to the session token.
+    let csrf_value = auth::cookie::admin_csrf_signed_value(
+        &state.limits.signed_url_key,
+        &admin_session_token,
+        &db::random_token(),
+    );
+    let csrf_cookie = auth::cookie::set_admin_csrf_cookie(&csrf_value, secure)?;
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut().append(SET_COOKIE, cookie);
     resp.headers_mut().append(SET_COOKIE, csrf_cookie);

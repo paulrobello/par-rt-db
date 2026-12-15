@@ -2883,3 +2883,66 @@ async fn logout_invalidates_bearer_presented_session() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// ===== RT-034: the admin CSRF nonce is a signed double-submit value bound to
+// the session token — a cookie-tossing attacker who sets BOTH a matching
+// cookie and header fails; a correct echo of the signed value passes
+// (adversarial round 1). =====
+#[tokio::test]
+async fn admin_csrf_rejects_tossed_cookie_header_pair() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    // Log in to mint the session cookie and the signed CSRF cookie.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/admin/login"))
+        .json(&serde_json::json!({"adminKey": "test-admin-key"}))
+        .send()
+        .await?;
+    assert!(resp.status().is_success());
+    let (session, csrf) = {
+        let mut session = None;
+        let mut csrf = None;
+        for v in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            let s = v.to_str().expect("cookie str");
+            if let Some(rest) = s.strip_prefix("rtdb_session=") {
+                session = rest.split(';').next().map(String::from);
+            }
+            if let Some(rest) = s.strip_prefix("rtdb-admin-csrf=") {
+                csrf = rest.split(';').next().map(String::from);
+            }
+        }
+        (session.expect("session cookie"), csrf.expect("csrf cookie"))
+    };
+
+    let send = |cookie: String, csrf: String| async move {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/admin/create-db"))
+            .header("Cookie", cookie)
+            .header("X-Rtdb-Csrf", csrf)
+            .json(&serde_json::json!({"name": "rt034"}))
+            .send()
+            .await
+    };
+    let m = |csrf: String| {
+        let cookie = format!("rtdb_session={session}; rtdb-admin-csrf={csrf}");
+        send(cookie, csrf)
+    };
+
+    // (a) Forged matching pair ('aaaa'/'aaaa') — the RT-034 attack — is 403.
+    let resp = m("aaaa".to_string()).await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // (b) The correct echo of the signed value passes.
+    let resp = m(csrf.clone()).await?;
+    assert!(
+        resp.status().is_success(),
+        "valid signed nonce must pass, got {}",
+        resp.status()
+    );
+
+    // (c) A bare pre-RT-034 nonce fails closed.
+    let resp = m("deadbeef".to_string()).await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    Ok(())
+}

@@ -615,8 +615,13 @@ pub(super) async fn anonymous(
     // `rtdb_auth.admins`), but mint the CSRF nonce for symmetry with the OAuth
     // path — the dashboard JS reads it unconditionally, and the cookie is
     // inert if the bearer is the credential.
-    let csrf_token = crate::db::random_token();
-    if let Ok(csrf) = crate::auth::cookie::set_admin_csrf_cookie(&csrf_token, secure) {
+    // RT-034: signed, bound to the session token.
+    let csrf_value = crate::auth::cookie::admin_csrf_signed_value(
+        &state.limits.signed_url_key,
+        &token,
+        &crate::db::random_token(),
+    );
+    if let Ok(csrf) = crate::auth::cookie::set_admin_csrf_cookie(&csrf_value, secure) {
         response.headers_mut().append(SET_COOKIE, csrf);
     }
     response
