@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -57,13 +58,58 @@ const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
 /// caps above bound the backlog; this bounds a single stalled write.)
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One queued outbound frame: the typed message plus its serialized size,
-/// which the byte ceiling accounts for at enqueue time. The writer loop
-/// serializes when it sends (once — the enqueue pass is for accounting).
+/// One queued outbound frame, already serialized: the queue holds wire text
+/// and nothing else, so what the byte ceiling accounts at enqueue time is
+/// exactly the memory the backlog occupies. (Queueing the typed message cost
+/// several times its serialized size in `serde_json::Value` nodes, and
+/// serialized every frame a second time on the way out.)
 #[derive(Debug)]
-pub struct OutboundFrame {
-    pub msg: ServerMessage,
-    pub size: usize,
+pub enum OutboundFrame {
+    /// Text that cannot change while queued: a reply, an error, a presence or
+    /// feed push, a subscription's initial result.
+    Ready(String),
+    /// A subscription push waiting in its [`OutboundSlot`].
+    Slot(Arc<OutboundSlot>),
+}
+
+impl OutboundFrame {
+    /// Takes the frame's wire text for sending.
+    pub fn into_text(self) -> String {
+        match self {
+            OutboundFrame::Ready(text) => text,
+            OutboundFrame::Slot(slot) => slot.take(),
+        }
+    }
+
+    /// The typed message behind the frame, for code that inspects a queue.
+    pub fn into_msg(self) -> Result<ServerMessage, serde_json::Error> {
+        serde_json::from_str(&self.into_text())
+    }
+}
+
+/// Where one subscription's pending push waits. A connection's queue holds at
+/// most one [`OutboundFrame::Slot`] per subscription: while that frame is
+/// still queued, a newer result for the same subscription replaces the
+/// waiting one in place. A reader that has fallen behind therefore owes one
+/// frame per subscription, not one per change — with a frame queued for
+/// every change, 150 subscribers trailing a write stream grew the server's
+/// memory ~3 MB/s toward the container limit (adversarial round 1 RT-022).
+/// Coalescing loses nothing: every `queryUpdate` carries the whole result,
+/// so only the latest one matters.
+#[derive(Debug, Default)]
+pub struct OutboundSlot(Mutex<String>);
+
+impl OutboundSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Empties the slot and returns what waited there.
+    fn take(&self) -> String {
+        std::mem::take(&mut *self.lock())
+    }
 }
 
 /// Per-connection outbound queue handle. Shared clones live in the
@@ -79,35 +125,99 @@ pub struct Outbound {
     queued_bytes: Arc<AtomicU64>,
 }
 
+const BYTE_CEILING_LOG: &str = "outbound byte ceiling exceeded; dropping slow connection";
+const FRAME_CAP_LOG: &str = "outbound frame cap exceeded; dropping slow connection";
+
 impl Outbound {
     /// Enqueue one outbound frame. Returns false when the connection must be
     /// torn down: the receiver is gone, the frame-count cap or the byte
     /// ceiling is exceeded (slow/hopelessly-behind reader).
     pub fn send(&self, msg: ServerMessage) -> bool {
-        let size = match serde_json::to_vec(&msg) {
-            Ok(bytes) => bytes.len(),
-            Err(err) => {
-                tracing::error!(error = %err, "failed to serialize server message; skipping send");
-                return true;
-            }
+        let Some(text) = serialize(&msg) else {
+            return true;
         };
-        if self.queued_bytes.load(Ordering::Relaxed) as usize + size > MAX_OUT_BYTES {
-            tracing::warn!("outbound byte ceiling exceeded; dropping slow connection");
-            self.close.store(true, Ordering::Relaxed);
-            return false;
-        }
-        match self.tx.try_send(OutboundFrame { msg, size }) {
-            Ok(()) => {
-                self.queued_bytes.fetch_add(size as u64, Ordering::Relaxed);
-                true
+        let size = text.len();
+        self.push(OutboundFrame::Ready(text), size)
+    }
+
+    /// Enqueue `msg` as `slot`'s pending push. When an earlier push for the
+    /// same subscription is still waiting in the queue, the new result takes
+    /// its place instead of queuing behind it (see [`OutboundSlot`]). Returns
+    /// false under the same conditions as [`send`](Self::send).
+    pub fn send_coalesced(&self, slot: &Arc<OutboundSlot>, msg: ServerMessage) -> bool {
+        let Some(text) = serialize(&msg) else {
+            return true;
+        };
+        let size = text.len();
+        // Held across the enqueue: a concurrent push for the same
+        // subscription must not "replace" a result whose frame never made it
+        // into the queue.
+        let mut pending = slot.lock();
+        if !pending.is_empty() {
+            if !self.reserve(pending.len(), size) {
+                return self.over_limit(BYTE_CEILING_LOG);
             }
+            *pending = text;
+            return true;
+        }
+        if !self.reserve(0, size) {
+            return self.over_limit(BYTE_CEILING_LOG);
+        }
+        *pending = text;
+        match self.tx.try_send(OutboundFrame::Slot(slot.clone())) {
+            Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                tracing::warn!("outbound frame cap exceeded; dropping slow connection");
-                self.close.store(true, Ordering::Relaxed);
+                *pending = String::new();
+                self.unreserve(size);
+                self.over_limit(FRAME_CAP_LOG)
+            }
+            Err(TrySendError::Closed(_)) => {
+                *pending = String::new();
+                self.unreserve(size);
                 false
             }
-            Err(TrySendError::Closed(_)) => false,
         }
+    }
+
+    fn push(&self, frame: OutboundFrame, size: usize) -> bool {
+        if !self.reserve(0, size) {
+            return self.over_limit(BYTE_CEILING_LOG);
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.unreserve(size);
+                self.over_limit(FRAME_CAP_LOG)
+            }
+            Err(TrySendError::Closed(_)) => {
+                self.unreserve(size);
+                false
+            }
+        }
+    }
+
+    /// Applies a change to the queued-byte count, refusing one that would
+    /// cross `MAX_OUT_BYTES`. The check and the update are one atomic step,
+    /// so concurrent senders cannot each pass a check the other invalidates.
+    fn reserve(&self, freed: usize, added: usize) -> bool {
+        self.queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                let kept = queued.saturating_sub(freed as u64);
+                let total = kept + added as u64;
+                (total <= MAX_OUT_BYTES as u64).then_some(total)
+            })
+            .is_ok()
+    }
+
+    fn unreserve(&self, size: usize) {
+        self.queued_bytes.fetch_sub(size as u64, Ordering::Relaxed);
+    }
+
+    /// Marks the connection for teardown.
+    fn over_limit(&self, reason: &str) -> bool {
+        tracing::warn!("{reason}");
+        self.close.store(true, Ordering::Relaxed);
+        false
     }
 
     /// Test aid (unit and integration tests): bounded at a small capacity
@@ -133,6 +243,19 @@ impl Outbound {
     }
 }
 
+/// Wire text for `msg`, or `None` (already logged) when it cannot be
+/// serialized. `ServerMessage` has only serializable leaves, so the failure
+/// branch is theoretical.
+fn serialize(msg: &ServerMessage) -> Option<String> {
+    match serde_json::to_string(msg) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to serialize server message; skipping send");
+            None
+        }
+    }
+}
+
 /// Test-side convenience over `Receiver<OutboundFrame>`: reads the typed
 /// message the way the old unbounded-channel tests did. Production code has
 /// no receiver access — only the connection loop owns it.
@@ -142,7 +265,13 @@ pub trait FrameRecvExt {
 
 impl FrameRecvExt for mpsc::Receiver<OutboundFrame> {
     fn try_recv_msg(&mut self) -> Result<ServerMessage, mpsc::error::TryRecvError> {
-        self.try_recv().map(|frame| frame.msg)
+        self.try_recv().and_then(|frame| match frame.into_msg() {
+            Ok(msg) => Ok(msg),
+            // Unreachable for a frame this module enqueued (it was serialized
+            // from a `ServerMessage`); a test then fails at its expectation
+            // instead of waiting on a message that will never come.
+            Err(_) => Err(mpsc::error::TryRecvError::Disconnected),
+        })
     }
 }
 /// WS close code for an auth failure (bad/missing token, forbidden for this
@@ -338,9 +467,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 if outbound.close.load(Ordering::Relaxed) {
                     break;
                 }
-                let sent =
-                    tokio::time::timeout(SEND_TIMEOUT, send_message(&mut socket, &frame.msg)).await;
-                outbound.queued_bytes.fetch_sub(frame.size as u64, Ordering::Relaxed);
+                let text = frame.into_text();
+                outbound.queued_bytes.fetch_sub(text.len() as u64, Ordering::Relaxed);
+                let sent = tokio::time::timeout(
+                    SEND_TIMEOUT,
+                    socket.send(Message::Text(text.into())),
+                )
+                .await;
                 if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
@@ -1363,5 +1496,66 @@ mod conn_rate_limiter_tests {
         assert!(!limiter.hit(at(10_000)));
         assert!(limiter.hit(at(10_000)));
         assert!(!limiter.hit(at(10_001)));
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    fn update(result: &str) -> ServerMessage {
+        ServerMessage::QueryUpdate {
+            query_id: "q".into(),
+            result: serde_json::from_str(result).expect("test result"),
+        }
+    }
+
+    fn text_len(msg: &ServerMessage) -> usize {
+        serialize(msg).expect("test message serializes").len()
+    }
+
+    // RT-022: while a subscription's push is still queued, a newer result
+    // replaces it — the queue holds one frame for the subscription, and the
+    // byte count tracks the replacement exactly.
+    #[test]
+    fn coalesced_pushes_keep_one_frame_and_its_exact_byte_count() {
+        let (outbound, mut rx) = Outbound::channel(2);
+        let slot = Arc::new(OutboundSlot::default());
+        let queued = || outbound.queued_bytes.load(Ordering::Relaxed);
+
+        assert!(outbound.send_coalesced(&slot, update("[1]")));
+        assert_eq!(queued(), text_len(&update("[1]")) as u64);
+        // After two pushes the channel still holds ONE frame — with a frame
+        // per change it would already be one push from its capacity of two.
+        assert!(outbound.send_coalesced(&slot, update("[1,2]")));
+        let latest_text = serialize(&update("[1,2,3]")).expect("test message serializes");
+        assert!(outbound.send_coalesced(&slot, update("[1,2,3]")));
+        assert_eq!(queued(), latest_text.len() as u64);
+        assert_eq!(rx.len(), 1);
+
+        let text = rx.try_recv().expect("one queued frame").into_text();
+        assert_eq!(text, latest_text);
+        assert!(rx.try_recv().is_err());
+
+        // The slot is free again: the next push queues a fresh frame.
+        assert!(outbound.send_coalesced(&slot, update("[4]")));
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_frames_queue_in_order_as_wire_text() {
+        let (outbound, mut rx) = Outbound::channel(8);
+        assert!(outbound.send(ServerMessage::Pong));
+        let err = RtDbError::bad_request("nope");
+        assert!(outbound.send(ServerMessage::AuthErr { error: err.clone() }));
+        let pong = rx.try_recv().expect("pong").into_text();
+        let auth_err = rx.try_recv().expect("authErr").into_text();
+        assert_eq!(pong, serialize(&ServerMessage::Pong).expect("serializes"));
+        let auth_err_text = serialize(&ServerMessage::AuthErr { error: err }).expect("serializes");
+        assert_eq!(auth_err, auth_err_text);
+        // Reading a frame's text does not release its bytes; the writer loop
+        // does that itself once the send completes.
+        let queued = outbound.queued_bytes.load(Ordering::Relaxed);
+        assert_eq!(queued, (pong.len() + auth_err_text.len()) as u64);
     }
 }

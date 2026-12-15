@@ -1261,3 +1261,61 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// RT-022 (adversarial round 1): a subscriber that has fallen behind owes ONE
+// push, not one per change. Pre-fix every change queued its own full result,
+// so 150 subscribers trailing a write stream grew the server's memory ~3 MB/s
+// toward the container limit; a newer result now replaces the one still
+// waiting for the same subscription.
+#[tokio::test]
+async fn pushes_to_a_lagging_subscriber_coalesce_to_the_latest_result() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+    state
+        .realtime
+        .committers
+        .subscribe(
+            &db,
+            next_conn_id(),
+            "q1".to_string(),
+            collect_work_items(),
+            tx,
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let initial = rx.try_recv_msg().expect("initial query update");
+    assert!(matches!(initial, ServerMessage::QueryUpdate { .. }));
+
+    const WRITES: usize = 40;
+    for i in 0..WRITES {
+        state
+            .realtime
+            .committers
+            .mutate(
+                &db,
+                None,
+                insert_work_item("backlog", i as f64),
+                PrincipalCtx::bypass(),
+            )
+            .await?;
+    }
+
+    // `mutate` returns only after the committer's fan-out has queued every
+    // push, so the queue's whole contents is observable here.
+    let frame = rx.try_recv().expect("the one coalesced push");
+    let message = frame.into_msg().expect("queued frame decodes");
+    let ServerMessage::QueryUpdate { result, .. } = message else {
+        panic!("expected a queryUpdate, got {message:?}");
+    };
+    assert_eq!(
+        docs_len(&result),
+        WRITES,
+        "the waiting push must carry the latest result"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a lagging subscriber must not owe one frame per change"
+    );
+    Ok(())
+}

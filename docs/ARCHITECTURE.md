@@ -550,7 +550,27 @@ placement is the point: a post-send backlog check can never fire while the
 fan-out keeps appending multi-MB snapshots behind a blocked writer, which is
 the unbounded-buffering OOM the round-1 adversarial campaign demonstrated
 (RT-001). A single send that stalls TCP for 30 s (`SEND_TIMEOUT`) drops the
-connection the same way.
+connection the same way. The queue holds wire text, not typed messages: a
+queued `serde_json::Value` cost several times its serialized size, so a
+ceiling accounted from serialized bytes bounded less memory than it claimed.
+Each subscription also owns an `OutboundSlot` — while its push is still
+queued, a newer result replaces it in place, so a lagging reader is owed one
+frame per subscription, not one per change (RT-022; every `queryUpdate` is
+the whole result, so only the latest matters). The writer loop serializes
+nothing; each frame is serialized once, at enqueue.
+
+The outbound caps bound what a connection may *queue*, not the memory a
+fan-out pass uses. `subs::fan_out` re-runs every affected subscription and
+holds each result until the whole pass applies, so its working set grows with
+(affected subscriptions × result size) however fast subscribers read, and the
+default glibc allocator's per-thread arenas retain what the pass frees.
+Measured on the RT-022 shape (150 subscribers to one 500-row query, 50
+writers, a 256 MB server, release build): anonymous memory climbs to the
+container limit within about 75 s, the queue change above makes no measurable
+difference (on loopback a subscriber's lag sits in kernel socket buffers,
+never in the server's queue), and `MALLOC_ARENA_MAX=2` cuts the 60 s peak
+from about 250 MB to 118 MB. This was not heap-profiled, and the memory
+growth RT-022 reported is still open on that account.
 
 **Credential-liveness sweep (`ws_liveness.rs`, RT-008)**: a WS connection
 authenticates once at the handshake and re-checks authorization per op

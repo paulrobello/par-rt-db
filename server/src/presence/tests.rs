@@ -665,7 +665,8 @@ async fn multi_instance_flush_task_delivers_each_state_change_without_beat_starv
             .await
             .expect("join snapshot arrives")
             .expect("channel open")
-            .msg;
+            .into_msg()
+            .expect("queued frame decodes");
         if matches!(msg, crate::protocol::ServerMessage::PresenceSnapshot { .. }) {
             break;
         }
@@ -684,7 +685,8 @@ async fn multi_instance_flush_task_delivers_each_state_change_without_beat_starv
             .await
             .expect("each state change delivered within ~flush cadence")
             .expect("channel open")
-            .msg;
+            .into_msg()
+            .expect("queued frame decodes");
         match msg {
             crate::protocol::ServerMessage::PresenceDelta { state_changed, .. } => {
                 for m in state_changed {

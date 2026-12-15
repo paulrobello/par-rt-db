@@ -652,7 +652,7 @@ fn drain_initial(rx: &mut tokio::sync::mpsc::Receiver<OutboundFrame>) {
 async fn expect_update(rx: &mut tokio::sync::mpsc::Receiver<OutboundFrame>, label: &str) {
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
-            Ok(Some(frame)) => match frame.msg {
+            Ok(Some(frame)) => match frame.into_msg().expect("queued frame decodes") {
                 ServerMessage::QueryUpdate { .. } => return,
                 _ => continue,
             },

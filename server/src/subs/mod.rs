@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ws::Outbound;
+use crate::ws::{Outbound, OutboundSlot};
 use futures::StreamExt;
 use serde::Serialize;
 use sqlx::PgPool;
@@ -72,6 +72,9 @@ pub fn next_conn_id() -> ConnId {
 struct SubEntry {
     query: Query,
     tx: Arc<Outbound>,
+    /// Where this subscription's pending push waits on `tx`'s queue; see
+    /// `OutboundSlot`.
+    slot: Arc<OutboundSlot>,
     last: String,
     read_set: ReadSet,
     /// The subscriber's per-row auth context, captured at subscribe time.
@@ -433,6 +436,7 @@ impl SubscriptionManager {
             SubEntry {
                 query,
                 tx,
+                slot: Arc::new(OutboundSlot::default()),
                 last,
                 read_set,
                 principal_ctx,
@@ -722,10 +726,13 @@ impl SubscriptionManager {
                 continue;
             }
             entry.last = canon;
-            let _ = entry.tx.send(ServerMessage::QueryUpdate {
-                query_id: query_id.to_string(),
-                result: value,
-            });
+            let _ = entry.tx.send_coalesced(
+                &entry.slot,
+                ServerMessage::QueryUpdate {
+                    query_id: query_id.to_string(),
+                    result: value,
+                },
+            );
         }
     }
 }

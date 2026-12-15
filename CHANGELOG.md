@@ -1325,6 +1325,23 @@ alter observable behavior on upgrade.
   boundary. The limiter now keeps the arrival time of the last 200 frames
   and refuses any frame that lands within 10 s of 200 earlier ones. A steady
   client is unaffected; only a burst timed across a boundary is.
+- **Subscription pushes no longer stack up for a lagging connection, and the
+  outbound queue stores wire text (adversarial round 1 RT-022 — cause
+  corrected, memory growth still open).** Each subscription now has one
+  slot in its connection's outbound queue: until the writer has sent the
+  previous `queryUpdate`, a newer result replaces it, so a reader that has
+  fallen behind is owed one frame per subscription instead of one per change
+  (every `queryUpdate` carries the whole result, so nothing is lost). The
+  queue also holds the serialized frame rather than the typed message — a
+  queued `serde_json::Value` cost several times its serialized size, so the
+  16 MB per-connection ceiling bounded less memory than it claimed — and
+  each frame is serialized once instead of twice. RT-022 blamed the
+  outbound queue for the server OOM at a 256 MB limit; measured on that
+  workload these changes make no difference to memory, because the growth
+  is the fan-out pass's working set plus allocator arena retention, not
+  queued frames. See `docs/ARCHITECTURE.md` (Outbound slow-client policy)
+  for the measurements. RT-022's memory growth is therefore not fixed by
+  this change.
 
 ### Security
 
