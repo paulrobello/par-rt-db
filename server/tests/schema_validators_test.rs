@@ -431,3 +431,59 @@ async fn unique_index_dup_pre_check_returns_conflict() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// RT-031 (adversarial round 1): int64 constraint bounds outside the i64
+// range were accepted at push (u64-range literals pass `is_f64()`; a
+// negative out-of-range bound arrives as f64) and the runtime bound closure
+// then saturated via `unwrap_or(i64::MAX)` — every row silently clamped to
+// the opposite extreme. Push now rejects both with a message naming the
+// int64 range.
+#[tokio::test]
+async fn int64_constraint_bounds_outside_i64_range_are_rejected() {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let _db = crate::common::wrap_test_db(name.clone());
+
+    // u64-range literal (serde parses it as u64, not f64).
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {"t": {"fields": {"n": {"type": "int64"}},
+                          "constraints": {"n": {"max": 9223372036854775808u64}}}}
+    }))
+    .expect("parse schema");
+    let err = ddl::push_schema(&state.pool, &name, schema)
+        .await
+        .expect_err("u64-range bound must be rejected");
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert!(
+        err.message.contains("within the int64 range"),
+        "message must name the range, got: {err}"
+    );
+
+    // Negative out-of-i64 bound (arrives as f64).
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {"t": {"fields": {"n": {"type": "int64"}},
+                          "constraints": {"n": {"min": -9223372036854775809f64}}}}
+    }))
+    .expect("parse schema");
+    let err = ddl::push_schema(&state.pool, &name, schema)
+        .await
+        .expect_err("negative out-of-range bound must be rejected");
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert!(
+        err.message.contains("within the int64 range"),
+        "message must name the range, got: {err}"
+    );
+
+    // And an in-range bound still passes.
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {"t": {"fields": {"n": {"type": "int64"}},
+                          "constraints": {"n": {"min": -5, "max": 9007199254740993i64}}}}
+    }))
+    .expect("parse schema");
+    ddl::push_schema(&state.pool, &name, schema)
+        .await
+        .expect("in-range bounds accepted");
+}

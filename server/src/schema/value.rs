@@ -230,10 +230,20 @@ pub fn validate_constraints_entry(
                 "constraints on field '{field_name}': '{label}' is legal only on number/int64 fields"
             )));
         }
-        if matches!(base, FieldType::Int64) && bound.is_f64() {
-            return Err(RtDbError::schema(format!(
-                "constraints on field '{field_name}': '{label}' bound must be an integer on an int64 field"
-            )));
+        if matches!(base, FieldType::Int64) {
+            // RT-031: the bound must be an exact i64. `is_f64()` alone let
+            // u64-range literals (e.g. 2^63) through — serde stores them as
+            // u64 — and the runtime bound closure then saturated via
+            // `unwrap_or(i64::MAX)`, silently clamping every row to the
+            // opposite extreme. A negative out-of-i64 bound arrives as f64
+            // and got the misleading "must be an integer" message; name the
+            // range instead.
+            let in_range = bound.as_i64().is_some();
+            if !in_range {
+                return Err(RtDbError::schema(format!(
+                    "constraints on field '{field_name}': '{label}' bound must be an integer within the int64 range"
+                )));
+            }
         }
     }
     let string_ok = matches!(base, FieldType::String);
