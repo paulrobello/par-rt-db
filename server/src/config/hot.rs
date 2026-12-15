@@ -727,7 +727,7 @@ mod tests {
             // The boundary values PATCH accepts boot too.
             unsafe {
                 std::env::set_var("RTDB_SESSION_TTL_DAYS", "1");
-                std::env::set_var("RTDB_MAX_FILE_SIZE", &(HARD_MAX_FILE_SIZE).to_string());
+                std::env::set_var("RTDB_MAX_FILE_SIZE", (HARD_MAX_FILE_SIZE).to_string());
                 std::env::set_var("RTDB_IDEMPOTENCY_TTL_MS", "1");
             }
             let hot = HotConfig::from_env().expect("boundary values are valid");
