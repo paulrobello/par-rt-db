@@ -277,6 +277,17 @@ pub enum ServerMessage<E, C> {
         /// Why.
         error: E,
     },
+    /// A protocol violation on an authenticated connection — a frame that did
+    /// not decode, was out of order, oversized, or over the frame-rate limit.
+    /// Sent once, then the socket closes. Additive: a client that does not
+    /// know this frame ignores it and sees the close. It is NOT an
+    /// authentication failure — a post-auth violation used to be reported as
+    /// [`ServerMessage::AuthErr`], which a client that treats `authErr` as
+    /// terminal read as a rejected credential.
+    ProtocolErr {
+        /// Why.
+        error: E,
+    },
     /// A live query's new result (sent only on change).
     QueryUpdate {
         /// Which subscription.

@@ -7,7 +7,9 @@
 //! WS library (yawc/fastwebsockets). Tracked on the kanban board as card
 //! 019fa9d44c867040a0a76e1c4a928343 (WebSocket permessage-deflate compression).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -37,6 +39,19 @@ use crate::ws_feed::{self, Feeds};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Inbound limit enforced by the WebSocket protocol layer, set above
+/// [`MAX_FRAME_BYTES`] so an oversized frame reaches [`handle_socket`] whole
+/// and is refused with the documented error frame and close code. tungstenite
+/// rejects a larger frame at its header and leaves the payload unread, so a
+/// frame past this limit gets the same answer only as best effort — hence a
+/// small multiple of the cap, not something larger: at most one oversized
+/// frame is ever buffered per connection, including before authentication.
+const MAX_PROTOCOL_FRAME_BYTES: usize = MAX_FRAME_BYTES * 2;
+/// How long a socket is held after refusing a frame the protocol layer
+/// rejected. That frame's payload is still unread, so dropping the socket at
+/// once makes the kernel reset the connection, and a peer that has not read
+/// yet loses the error and close frames it was just sent.
+const OVERSIZE_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const RATE_LIMIT_MAX: u32 = 200;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -56,13 +71,70 @@ const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
 /// caps above bound the backlog; this bounds a single stalled write.)
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One queued outbound frame: the typed message plus its serialized size,
-/// which the byte ceiling accounts for at enqueue time. The writer loop
-/// serializes when it sends (once — the enqueue pass is for accounting).
+/// One queued outbound frame, already serialized: the queue holds wire text
+/// and nothing else, so what the byte ceiling accounts at enqueue time is
+/// exactly the memory the backlog occupies. (Queueing the typed message cost
+/// several times its serialized size in `serde_json::Value` nodes, and
+/// serialized every frame a second time on the way out.)
 #[derive(Debug)]
-pub struct OutboundFrame {
-    pub msg: ServerMessage,
-    pub size: usize,
+pub enum OutboundFrame {
+    /// Text that cannot change while queued: a reply, an error, a presence or
+    /// feed push, a subscription's initial result.
+    Ready(String),
+    /// A subscription push waiting in its [`OutboundSlot`].
+    Slot(Arc<OutboundSlot>),
+    /// The last frame of a connection the server is dropping: it goes out
+    /// after everything queued ahead of it, then the socket closes with `code`.
+    Terminal { text: String, code: u16 },
+}
+
+impl OutboundFrame {
+    /// Takes the frame's wire text for sending.
+    pub fn into_text(self) -> String {
+        match self {
+            OutboundFrame::Ready(text) => text,
+            OutboundFrame::Slot(slot) => slot.take(),
+            OutboundFrame::Terminal { text, .. } => text,
+        }
+    }
+
+    /// The close code carried by a terminal frame.
+    pub fn close_code(&self) -> Option<u16> {
+        match self {
+            OutboundFrame::Terminal { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// The typed message behind the frame, for code that inspects a queue.
+    pub fn into_msg(self) -> Result<ServerMessage, serde_json::Error> {
+        serde_json::from_str(&self.into_text())
+    }
+}
+
+/// Where one subscription's pending push waits. A connection's queue holds at
+/// most one [`OutboundFrame::Slot`] per subscription: while that frame is
+/// still queued, a newer result for the same subscription replaces the
+/// waiting one in place. A reader that has fallen behind therefore owes one
+/// frame per subscription, not one per change — with a frame queued for
+/// every change, 150 subscribers trailing a write stream grew the server's
+/// memory ~3 MB/s toward the container limit (adversarial round 1 RT-022).
+/// Coalescing loses nothing: every `queryUpdate` carries the whole result,
+/// so only the latest one matters.
+#[derive(Debug, Default)]
+pub struct OutboundSlot(Mutex<String>);
+
+impl OutboundSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Empties the slot and returns what waited there.
+    fn take(&self) -> String {
+        std::mem::take(&mut *self.lock())
+    }
 }
 
 /// Per-connection outbound queue handle. Shared clones live in the
@@ -78,35 +150,124 @@ pub struct Outbound {
     queued_bytes: Arc<AtomicU64>,
 }
 
+const BYTE_CEILING_LOG: &str = "outbound byte ceiling exceeded; dropping slow connection";
+const FRAME_CAP_LOG: &str = "outbound frame cap exceeded; dropping slow connection";
+
 impl Outbound {
     /// Enqueue one outbound frame. Returns false when the connection must be
     /// torn down: the receiver is gone, the frame-count cap or the byte
     /// ceiling is exceeded (slow/hopelessly-behind reader).
     pub fn send(&self, msg: ServerMessage) -> bool {
-        let size = match serde_json::to_vec(&msg) {
-            Ok(bytes) => bytes.len(),
-            Err(err) => {
-                tracing::error!(error = %err, "failed to serialize server message; skipping send");
-                return true;
-            }
+        let Some(text) = serialize(&msg) else {
+            return true;
         };
-        if self.queued_bytes.load(Ordering::Relaxed) as usize + size > MAX_OUT_BYTES {
-            tracing::warn!("outbound byte ceiling exceeded; dropping slow connection");
-            self.close.store(true, Ordering::Relaxed);
-            return false;
-        }
-        match self.tx.try_send(OutboundFrame { msg, size }) {
-            Ok(()) => {
-                self.queued_bytes.fetch_add(size as u64, Ordering::Relaxed);
-                true
+        let size = text.len();
+        self.push(OutboundFrame::Ready(text), size)
+    }
+
+    /// Enqueue `msg` as `slot`'s pending push. When an earlier push for the
+    /// same subscription is still waiting in the queue, the new result takes
+    /// its place instead of queuing behind it (see [`OutboundSlot`]). Returns
+    /// false under the same conditions as [`send`](Self::send).
+    pub fn send_coalesced(&self, slot: &Arc<OutboundSlot>, msg: ServerMessage) -> bool {
+        let Some(text) = serialize(&msg) else {
+            return true;
+        };
+        self.send_coalesced_text(slot, text)
+    }
+
+    /// [`send_coalesced`](Self::send_coalesced) for a frame that is already
+    /// wire text.
+    pub fn send_coalesced_text(&self, slot: &Arc<OutboundSlot>, text: String) -> bool {
+        let size = text.len();
+        // Held across the enqueue: a concurrent push for the same
+        // subscription must not "replace" a result whose frame never made it
+        // into the queue.
+        let mut pending = slot.lock();
+        if !pending.is_empty() {
+            if !self.reserve(pending.len(), size) {
+                return self.over_limit(BYTE_CEILING_LOG);
             }
+            *pending = text;
+            return true;
+        }
+        if !self.reserve(0, size) {
+            return self.over_limit(BYTE_CEILING_LOG);
+        }
+        *pending = text;
+        match self.tx.try_send(OutboundFrame::Slot(slot.clone())) {
+            Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                tracing::warn!("outbound frame cap exceeded; dropping slow connection");
-                self.close.store(true, Ordering::Relaxed);
+                *pending = String::new();
+                self.unreserve(size);
+                self.over_limit(FRAME_CAP_LOG)
+            }
+            Err(TrySendError::Closed(_)) => {
+                *pending = String::new();
+                self.unreserve(size);
                 false
             }
-            Err(TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// Queue `msg` as the connection's last frame: whatever is already
+    /// queued — replies to frames the client sent before the one that ended
+    /// the connection — is sent first, then `msg`, then the socket closes
+    /// with `code`. Writing the error straight to the socket skipped that
+    /// queue, so a client that sent valid frames and then a bad one lost the
+    /// replies to the valid ones and could not tell whether they had applied
+    /// (adversarial round 1 IMP-005). Returns false like [`send`](Self::send)
+    /// when the terminal frame could not be queued and the connection is torn
+    /// down without it.
+    pub fn terminate(&self, msg: ServerMessage, code: u16) -> bool {
+        match serialize(&msg) {
+            Some(text) => {
+                let size = text.len();
+                self.push(OutboundFrame::Terminal { text, code }, size)
+            }
+            None => true,
+        }
+    }
+
+    fn push(&self, frame: OutboundFrame, size: usize) -> bool {
+        if !self.reserve(0, size) {
+            return self.over_limit(BYTE_CEILING_LOG);
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.unreserve(size);
+                self.over_limit(FRAME_CAP_LOG)
+            }
+            Err(TrySendError::Closed(_)) => {
+                self.unreserve(size);
+                false
+            }
+        }
+    }
+
+    /// Applies a change to the queued-byte count, refusing one that would
+    /// cross `MAX_OUT_BYTES`. The check and the update are one atomic step,
+    /// so concurrent senders cannot each pass a check the other invalidates.
+    fn reserve(&self, freed: usize, added: usize) -> bool {
+        self.queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                let kept = queued.saturating_sub(freed as u64);
+                let total = kept + added as u64;
+                (total <= MAX_OUT_BYTES as u64).then_some(total)
+            })
+            .is_ok()
+    }
+
+    fn unreserve(&self, size: usize) {
+        self.queued_bytes.fetch_sub(size as u64, Ordering::Relaxed);
+    }
+
+    /// Marks the connection for teardown.
+    fn over_limit(&self, reason: &str) -> bool {
+        tracing::warn!("{reason}");
+        self.close.store(true, Ordering::Relaxed);
+        false
     }
 
     /// Test aid (unit and integration tests): bounded at a small capacity
@@ -132,6 +293,37 @@ impl Outbound {
     }
 }
 
+/// Wire text of the `queryUpdate` that carries `result` for `query_id`, or
+/// `None` (already logged) when the result cannot be serialized.
+pub(crate) fn query_update_text(
+    query_id: &str,
+    result: &crate::query::QueryResult,
+) -> Option<String> {
+    match serde_json::to_value(result) {
+        Ok(result) => serialize(&ServerMessage::QueryUpdate {
+            query_id: query_id.to_string(),
+            result,
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to serialize query result");
+            None
+        }
+    }
+}
+
+/// Wire text for `msg`, or `None` (already logged) when it cannot be
+/// serialized. `ServerMessage` has only serializable leaves, so the failure
+/// branch is theoretical.
+fn serialize(msg: &ServerMessage) -> Option<String> {
+    match serde_json::to_string(msg) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to serialize server message; skipping send");
+            None
+        }
+    }
+}
+
 /// Test-side convenience over `Receiver<OutboundFrame>`: reads the typed
 /// message the way the old unbounded-channel tests did. Production code has
 /// no receiver access — only the connection loop owns it.
@@ -141,7 +333,13 @@ pub trait FrameRecvExt {
 
 impl FrameRecvExt for mpsc::Receiver<OutboundFrame> {
     fn try_recv_msg(&mut self) -> Result<ServerMessage, mpsc::error::TryRecvError> {
-        self.try_recv().map(|frame| frame.msg)
+        self.try_recv().and_then(|frame| match frame.into_msg() {
+            Ok(msg) => Ok(msg),
+            // Unreachable for a frame this module enqueued (it was serialized
+            // from a `ServerMessage`); a test then fails at its expectation
+            // instead of waiting on a message that will never come.
+            Err(_) => Err(mpsc::error::TryRecvError::Disconnected),
+        })
     }
 }
 /// WS close code for an auth failure (bad/missing token, forbidden for this
@@ -185,41 +383,51 @@ async fn ws_upgrade(
     }
     // Enforced at the protocol layer (not just the app-level length checks
     // below) so an unauthenticated `/sync` connection can't run axum's
-    // default 64 MiB max message size as a memory-DoS vector.
-    ws.max_message_size(MAX_FRAME_BYTES)
-        .max_frame_size(MAX_FRAME_BYTES)
+    // default 64 MiB max message size as a memory-DoS vector. The limit sits
+    // at `MAX_PROTOCOL_FRAME_BYTES`, above the application's 64 KB cap, so an
+    // oversized frame reaches the handler whole and is refused with the
+    // documented error frame and close code instead of a bare disconnect.
+    ws.max_message_size(MAX_PROTOCOL_FRAME_BYTES)
+        .max_frame_size(MAX_PROTOCOL_FRAME_BYTES)
         // `headers` are forwarded so SEC-001 phase 2 can authenticate a
         // tokenless Auth message from the `rtdb_session` cookie.
         .on_upgrade(move |socket| handle_socket(socket, state, headers))
 }
 
-/// Tracks a tumbling 10s message-count window per connection: >200 messages
-/// in a window closes the connection (see `handle_text_frame`). Tumbling
-/// (not rolling) means a burst spanning a window boundary can briefly see up
-/// to ~2x the nominal rate before the reset; acceptable at this
-/// connection-level granularity.
+/// Tracks a sliding 10s message-count window per connection: more than 200
+/// messages within ANY 10s span closes the connection (see
+/// `handle_text_frame`). Sliding, not tumbling: a fixed window that resets on
+/// a boundary admitted ~400 messages in under a second when a client burst
+/// on both sides of it (RT-042), twice the rate the README promises.
 struct ConnRateLimiter {
-    window_start: Instant,
-    count: u32,
+    /// Arrival time of each counted message still inside the window, oldest
+    /// first. Bounded by `RATE_LIMIT_MAX`: a message that finds the window
+    /// full is refused without being recorded.
+    arrivals: VecDeque<Instant>,
 }
 
 impl ConnRateLimiter {
     fn new() -> Self {
         Self {
-            window_start: Instant::now(),
-            count: 0,
+            arrivals: VecDeque::new(),
         }
     }
 
-    /// Records one message and returns whether this message pushed the
-    /// connection over the limit.
-    fn hit(&mut self) -> bool {
-        if self.window_start.elapsed() >= RATE_LIMIT_WINDOW {
-            self.window_start = Instant::now();
-            self.count = 0;
+    /// Records one message received at `now` and returns whether it pushed
+    /// the connection over the limit.
+    fn hit(&mut self, now: Instant) -> bool {
+        while self
+            .arrivals
+            .front()
+            .is_some_and(|seen| now.duration_since(*seen) >= RATE_LIMIT_WINDOW)
+        {
+            self.arrivals.pop_front();
         }
-        self.count += 1;
-        self.count > RATE_LIMIT_MAX
+        if self.arrivals.len() >= RATE_LIMIT_MAX as usize {
+            return true;
+        }
+        self.arrivals.push_back(now);
+        false
     }
 }
 
@@ -293,91 +501,115 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     let mut last_activity = Instant::now();
     let mut ping_timer = interval(PING_INTERVAL);
     ping_timer.tick().await; // interval's first tick fires immediately; skip it
+    // Set once a terminal frame is queued: the loop then only drains the
+    // queue, because a reply to any further inbound frame could only land
+    // behind the terminal frame, where it would never be sent.
+    let mut closing = false;
 
     loop {
         tokio::select! {
-            incoming = socket.recv() => {
-                let Some(incoming) = incoming else { break };
-                let Ok(msg) = incoming else { break };
-                last_activity = Instant::now();
-                match msg {
-                    Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => {}
-                    Message::Binary(_) => {
-                        fail_and_close(
-                            &mut socket,
-                            RtDbError::bad_request("binary frames are not supported"),
-                        )
-                        .await;
-                        break;
-                    }
-                    Message::Text(text) => {
-                        let fctx = FrameCtx {
-                            state: &state,
-                            principal: &principal,
-                            db: &db,
-                            conn_id,
-                            protocol_version,
-                            out_tx: &outbound,
-                            feeds: &feeds,
-                        };
-                        let should_close =
-                            handle_text_frame(&mut socket, &fctx, &mut rate_limiter, &text).await;
-                        if should_close {
-                            break;
-                        }
-                    }
-                }
-            }
-            Some(frame) = out_rx.recv() => {
-                // Enqueue-time caps tripped while this frame sat queued (or a
-                // direct enqueue failed): tear down without sending more.
-                if outbound.close.load(Ordering::Relaxed) {
-                    break;
-                }
-                let sent =
-                    tokio::time::timeout(SEND_TIMEOUT, send_message(&mut socket, &frame.msg)).await;
-                outbound.queued_bytes.fetch_sub(frame.size as u64, Ordering::Relaxed);
-                if !matches!(sent, Ok(Ok(()))) {
-                    break;
-                }
-            }
-            _ = ping_timer.tick() => {
-                if last_activity.elapsed() > LIVENESS_TIMEOUT {
-                    break;
-                }
-                // RT-008: credential liveness sweep. A token revoked (or a
-                // session expired) after the handshake must not keep
-                // receiving subscription/presence fan-out on this open
-                // connection until it happens to send something: re-check
-                // authorization once per ping cycle and close with the auth
-                // close code — `remove_conn` teardown below evicts the
-                // connection's subscriptions and presence sessions, so
-                // watchers stop seeing it and it stops seeing them.
-                if let Err(error) = authorize_op(&state.pool, &principal, &db).await {
-                    fail_and_close(&mut socket, error).await;
-                    break;
-                }
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
-                }
-            }
-            // RT-038: graceful shutdown. The socket answers `1001 Going
-            // Away` and the loop falls through to the same teardown as any
-            // other exit (feed shutdown, liveness unregister, subscription
-            // and presence eviction), so clients see a deliberate close
-            // and reconnect through their normal backoff instead of an
-            // abnormal `1006` when the drain bound aborts the socket.
-            () = state.ws_shutdown.cancelled() => {
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CLOSE_SHUTDOWN,
-                        reason: Utf8Bytes::from_static("server shutting down"),
-                    })))
-                    .await;
-                break;
-            }
-        }
+                 incoming = socket.recv(), if !closing => {
+                     let msg = match incoming {
+                         Some(Ok(msg)) => msg,
+                         // Larger than the protocol layer will hand over (RT-030).
+                         Some(Err(err)) if is_oversize(&err) => {
+                             refuse_oversize(&mut socket, true).await;
+                             break;
+                         }
+                         _ => break,
+                     };
+                     last_activity = Instant::now();
+                     match msg {
+                         Message::Close(_) => break,
+                         Message::Ping(_) | Message::Pong(_) => {}
+                         Message::Binary(_) => {
+                             terminate(
+                                 &outbound,
+                                 RtDbError::bad_request("binary frames are not supported"),
+                             );
+                             closing = true;
+                         }
+                         Message::Text(text) => {
+                             let fctx = FrameCtx {
+                                 state: &state,
+                                 principal: &principal,
+                                 db: &db,
+                                 conn_id,
+                                 protocol_version,
+                                 out_tx: &outbound,
+                                 feeds: &feeds,
+                             };
+                             if handle_text_frame(&fctx, &mut rate_limiter, &text).await {
+                                 closing = true;
+                             }
+                         }
+                     }
+                 }
+                 Some(frame) = out_rx.recv() => {
+                     // Enqueue-time caps tripped while this frame sat queued (or a
+                     // direct enqueue failed): tear down without sending more.
+                     if outbound.close.load(Ordering::Relaxed) {
+                         break;
+                     }
+                     let close_code = frame.close_code();
+                     let text = frame.into_text();
+                     outbound.queued_bytes.fetch_sub(text.len() as u64, Ordering::Relaxed);
+                     let sent = tokio::time::timeout(
+                         SEND_TIMEOUT,
+                         socket.send(Message::Text(text.into())),
+                     )
+                     .await;
+                     if !matches!(sent, Ok(Ok(()))) {
+                         break;
+                     }
+                     // The terminal frame is the last thing the client is owed.
+                     if let Some(code) = close_code {
+                         let _ = socket
+                             .send(Message::Close(Some(CloseFrame {
+                                 code,
+                                 reason: Utf8Bytes::from_static(""),
+                             })))
+                             .await;
+                         break;
+                     }
+                 }
+                 _ = ping_timer.tick(), if !closing => {
+                     if last_activity.elapsed() > LIVENESS_TIMEOUT {
+                         break;
+                     }
+                     // RT-008: credential liveness sweep. A token revoked (or a
+                     // session expired) after the handshake must not keep
+                     // receiving subscription/presence fan-out on this open
+                     // connection until it happens to send something: re-check
+                     // authorization once per ping cycle and close with the auth
+        // close code — `remove_conn` below evicts the connection's
+                     // subscriptions and presence sessions, so watchers stop
+                     // seeing it and it stops seeing them.
+                     match authorize_op(&state.pool, &principal, &db).await {
+                         Err(error) => {
+                             terminate(&outbound, error);
+                             closing = true;
+                         }
+                         Ok(_) if socket.send(Message::Ping(Bytes::new())).await.is_err() => break,
+                         Ok(_) => {}
+                     }
+                 }
+                 // RT-038: graceful shutdown. The socket answers `1001 Going
+                 // Away` and the loop falls through to the same teardown as any
+                 // other exit (feed shutdown, liveness unregister, subscription
+                 // and presence eviction), so clients see a deliberate close
+                 // and reconnect through their normal backoff instead of an
+                 // abnormal `1006` when the drain bound aborts the socket.
+                 () = state.ws_shutdown.cancelled() => {
+                     let _ = socket
+                         .send(Message::Close(Some(CloseFrame {
+                             code: CLOSE_SHUTDOWN,
+                             reason: Utf8Bytes::from_static("server shutting down"),
+                         })))
+                         .await;
+                     break;
+                 }
+             }
     }
 
     ws_feed::shutdown(&feeds).await;
@@ -413,17 +645,21 @@ async fn authenticate(
                 Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
                 Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
                 Ok(Some(Ok(Message::Binary(_)))) => {
-                    fail_and_close(
+                    reject_handshake(
                         socket,
                         RtDbError::bad_request("binary frames are not supported"),
                     )
                     .await;
                     return None;
                 }
+                Ok(Some(Err(err))) if is_oversize(&err) => {
+                    refuse_oversize(socket, false).await;
+                    return None;
+                }
                 _ => {
                     // Timeout elapsed or the socket errored before a first data
                     // frame was received.
-                    fail_and_close(socket, RtDbError::unauthorized("authentication required"))
+                    reject_handshake(socket, RtDbError::unauthorized("authentication required"))
                         .await;
                     return None;
                 }
@@ -444,7 +680,7 @@ async fn authenticate(
     };
 
     if text.len() > MAX_FRAME_BYTES {
-        fail_and_close(socket, RtDbError::bad_request("frame too large")).await;
+        reject_handshake(socket, RtDbError::bad_request("frame too large")).await;
         return None;
     }
 
@@ -455,7 +691,7 @@ async fn authenticate(
             protocol_version,
         }) => (token, db, protocol_version),
         _ => {
-            fail_and_close(
+            reject_handshake(
                 socket,
                 RtDbError::unauthorized("first message must be auth"),
             )
@@ -469,7 +705,7 @@ async fn authenticate(
     if let Some(requested) = protocol_version
         && requested > crate::protocol::PROTOCOL_VERSION
     {
-        fail_and_close(
+        reject_handshake(
             socket,
             RtDbError::unsupported_protocol(format!(
                 "requested protocol version {requested} is newer than this server's {}",
@@ -489,7 +725,7 @@ async fn authenticate(
         None => match crate::auth::cookie::session_cookie(headers) {
             Some(c) => c,
             None => {
-                fail_and_close(socket, RtDbError::unauthorized("authentication required")).await;
+                reject_handshake(socket, RtDbError::unauthorized("authentication required")).await;
                 return None;
             }
         },
@@ -497,7 +733,7 @@ async fn authenticate(
     let principal = match resolve_bearer(&state.pool, credential).await {
         Ok(principal) => principal,
         Err(err) => {
-            fail_and_close(socket, err).await;
+            reject_handshake(socket, err).await;
             return None;
         }
     };
@@ -508,7 +744,7 @@ async fn authenticate(
     // principals are never admin.
     let admin = is_admin(&state.pool, &principal).await;
     if !admin && let Err(err) = authorize(&state.pool, &principal, &db).await {
-        fail_and_close(socket, err).await;
+        reject_handshake(socket, err).await;
         return None;
     }
 
@@ -536,10 +772,11 @@ async fn authenticate(
 /// [`handle_text_frame`] dispatches to (QA-107). Bundles the per-connection
 /// reads every interactive frame shares — the app state, the authenticated
 /// principal, the database name, the connection id, and the outbound channel
-/// — so each handler signature stays flat. The socket and connection-level
-/// rate limiter stay in `handle_text_frame`'s preamble (handlers reply over
-/// the outbound channel, never via direct socket writes; the conn-level
-/// limiter is a flood valve checked once per frame before dispatch). Mirrors
+/// — so each handler signature stays flat. The socket never reaches a
+/// handler: they reply over the outbound channel and end the connection by
+/// queueing a terminal frame on it, so nothing they send can overtake the
+/// replies already queued. The conn-level rate limiter is a flood valve
+/// checked once per frame in `handle_text_frame`'s preamble. Mirrors
 /// the `StepCtx`/`SearchCtx` pattern (QA-105) and the `CommitterCtx`
 /// precedent (ARC-002); handlers take `&FrameCtx` and copy out the shared
 /// reference fields at the top of the body.
@@ -559,9 +796,11 @@ struct FrameCtx<'a> {
 }
 
 /// Validates and dispatches one post-auth text frame. Returns whether the
-/// connection should now close (frame too large, connection-level rate limit
-/// exceeded, malformed JSON, or an out-of-order `Auth`); every other message
-/// is handled and the connection stays open.
+/// connection has been terminated — a terminal frame is queued and no
+/// further frame from this client is handled (frame too large,
+/// connection-level rate limit exceeded, a frame that did not decode, or an
+/// out-of-order `Auth`); every other message is handled and the connection
+/// stays open.
 ///
 /// The frame-size and per-connection rate-limit checks live here in the
 /// preamble (no handler needs them); the per-arm work is delegated to one
@@ -578,28 +817,31 @@ struct FrameCtx<'a> {
 /// error), so a transient Postgres outage withholds the bypass, never widens
 /// it.
 async fn handle_text_frame(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     rate_limiter: &mut ConnRateLimiter,
     text: &str,
 ) -> bool {
     if text.len() > MAX_FRAME_BYTES {
-        fail_and_close(socket, RtDbError::bad_request("frame too large")).await;
+        terminate(fctx.out_tx, RtDbError::bad_request("frame too large"));
         return true;
     }
 
-    if rate_limiter.hit() {
-        fail_and_close(socket, RtDbError::bad_request("rate limit exceeded")).await;
+    if rate_limiter.hit(Instant::now()) {
+        terminate(fctx.out_tx, RtDbError::bad_request("rate limit exceeded"));
         return true;
     }
 
-    let client_msg: ClientMessage = match serde_json::from_str(text) {
-        Ok(msg) => msg,
-        Err(_) => {
-            fail_and_close(socket, RtDbError::bad_request("malformed message")).await;
-            return true;
-        }
-    };
+    let client_msg: ClientMessage =
+        match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) {
+            Ok(msg) => msg,
+            Err(err) => {
+                terminate(
+                    fctx.out_tx,
+                    RtDbError::bad_request(decode_failure(text, err)),
+                );
+                return true;
+            }
+        };
 
     if let Some(capability) = &fctx.principal.row_ctx().host_capability
         && !matches!(
@@ -610,23 +852,25 @@ async fn handle_text_frame(
                 | ClientMessage::Ping
         )
     {
-        fail_and_close(
-            socket,
+        terminate(
+            fctx.out_tx,
             crate::auth::host_policy::denied(
                 capability,
                 "this connection may only send subscribe, mutate, unsubscribe and ping frames",
             ),
-        )
-        .await;
+        );
         return true;
     }
     match client_msg {
         ClientMessage::Auth { .. } => {
-            fail_and_close(socket, RtDbError::bad_request("unexpected message type")).await;
+            terminate(
+                fctx.out_tx,
+                RtDbError::bad_request("unexpected message type"),
+            );
             true
         }
         ClientMessage::Subscribe { query_id, query } => {
-            handle_subscribe(socket, fctx, query_id, query).await
+            handle_subscribe(fctx, query_id, query).await
         }
         ClientMessage::Unsubscribe { query_id } => {
             fctx.state
@@ -640,7 +884,7 @@ async fn handle_text_frame(
             mut_id,
             idempotency_key,
             txn,
-        } => handle_mutate(socket, fctx, mut_id, idempotency_key, txn).await,
+        } => handle_mutate(fctx, mut_id, idempotency_key, txn).await,
         ClientMessage::Ping => {
             let _ = fctx.out_tx.send(ServerMessage::Pong);
             false
@@ -696,12 +940,12 @@ async fn handle_text_frame(
         ClientMessage::Presence {
             room,
             state: presence_state,
-        } => handle_presence(socket, fctx, room, presence_state).await,
+        } => handle_presence(fctx, room, presence_state).await,
         ClientMessage::PresenceState {
             room,
             state: presence_state,
             ttl_ms,
-        } => handle_presence_state(socket, fctx, room, presence_state, ttl_ms).await,
+        } => handle_presence_state(fctx, room, presence_state, ttl_ms).await,
         ClientMessage::LeavePresence { room } => {
             // RT-008: gate the leave like every other presence op (it mutates
             // room membership — an unauthorized leave could evict or probe
@@ -769,8 +1013,8 @@ async fn authorize_op(
 /// RT-008: per-op authorize with the revoked-credential closure policy. An
 /// UNAUTHORIZED verdict (revoked/expired token or session) means the client's
 /// credentials died since the handshake — the connection is closed with the
-/// auth close code (`fail_and_close`) and the arm reports `Closed` so the
-/// loop tears the socket down; a live fan-out session must not survive a
+/// auth close code (a terminal `authErr` frame) and the arm reports `Closed`
+/// so the loop stops handling frames; a live fan-out session must not survive a
 /// revocation for longer than the offending op. Other denials (`Forbidden`
 /// for a db the token never had, etc.) answer in place without closing.
 enum AuthzOutcome {
@@ -779,11 +1023,11 @@ enum AuthzOutcome {
     Closed,
 }
 
-async fn authorize_or_close(socket: &mut WebSocket, fctx: &FrameCtx<'_>) -> AuthzOutcome {
+async fn authorize_or_close(fctx: &FrameCtx<'_>) -> AuthzOutcome {
     match authorize_op(&fctx.state.pool, fctx.principal, fctx.db).await {
         Ok((ctx, admin)) => AuthzOutcome::Ok(ctx, admin),
         Err(error) if error.code == ErrorCode::Unauthorized => {
-            fail_and_close(socket, error).await;
+            terminate(fctx.out_tx, error);
             AuthzOutcome::Closed
         }
         Err(error) => AuthzOutcome::Reply(error),
@@ -829,7 +1073,6 @@ async fn check_rate_limit_mutate(
 /// `execute_query` → send initial result → register); subsequent
 /// push-on-change re-runs are `fan_out` work and not included.
 async fn handle_subscribe(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     query_id: String,
     query: Box<crate::query::Query>,
@@ -842,7 +1085,7 @@ async fn handle_subscribe(
     // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
     // connection instead of leaving a fan-out session alive on it.
     let db = fctx.db;
-    let (principal_ctx, _admin) = match authorize_or_close(socket, fctx).await {
+    let (principal_ctx, _admin) = match authorize_or_close(fctx).await {
         AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
         AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
@@ -927,7 +1170,6 @@ async fn handle_feed_subscribe(
 /// the bound is worst-case affected documents, not raw step count (a
 /// by-query step can touch many rows; SEC-104).
 async fn handle_mutate(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     mut_id: String,
     idempotency_key: Option<String>,
@@ -947,7 +1189,7 @@ async fn handle_mutate(
 
     // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
     // connection instead of leaving a fan-out session alive on it.
-    let (principal_ctx, admin) = match authorize_or_close(socket, fctx).await {
+    let (principal_ctx, admin) = match authorize_or_close(fctx).await {
         AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
         AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
@@ -1236,7 +1478,6 @@ async fn handle_list_workflows(
 /// session (admins must hold a live session — revocation applies to every
 /// interactive principal).
 async fn handle_presence(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     room: String,
     presence_state: Option<serde_json::Value>,
@@ -1245,7 +1486,7 @@ async fn handle_presence(
     let conn_id = fctx.conn_id;
     let out_tx = fctx.out_tx;
 
-    if let AuthzOutcome::Closed = authorize_or_close(socket, fctx).await {
+    if let AuthzOutcome::Closed = authorize_or_close(fctx).await {
         return true;
     }
     let principal = fctx.principal;
@@ -1277,7 +1518,6 @@ async fn handle_presence(
 /// NOT re-run `authorize` — membership implies prior auth, and keeping
 /// cursor updates off Postgres is a stated design rule (ENH-015).
 async fn handle_presence_state(
-    socket: &mut WebSocket,
     fctx: &FrameCtx<'_>,
     room: String,
     presence_state: serde_json::Value,
@@ -1293,7 +1533,7 @@ async fn handle_presence_state(
     // credentials) the connection closes right here: a revoked client must
     // not keep a live fan-out session on an open socket. Other denials
     // answer with `PresenceErr` in place.
-    if let AuthzOutcome::Closed = authorize_or_close(socket, fctx).await {
+    if let AuthzOutcome::Closed = authorize_or_close(fctx).await {
         return true;
     }
 
@@ -1311,24 +1551,144 @@ async fn handle_presence_state(
     false
 }
 
-/// Sends `AuthErr { error }` (best-effort) then closes the socket with a
-/// close code derived from `error`'s `ErrorCode`: `Unauthorized`/`Forbidden`
-/// (bad credentials, revoked authz) close with `CLOSE_AUTH_FAILED` so the
-/// client knows not to blind-retry the same token; anything else closes with
-/// `CLOSE_PROTOCOL_VIOLATION`. Used for every protocol violation, pre- and
-/// post-auth alike.
-async fn fail_and_close(socket: &mut WebSocket, error: RtDbError) {
-    let code = match error.code {
+/// Client-facing text for a frame that failed to decode: serde's own
+/// message, which names the offending field or variant. It quotes only the
+/// client's frame back to that client — the same detail the HTTP surface
+/// gives for a bad body.
+///
+/// `serde_path_to_error` supplies the path to the field, except inside an
+/// internally tagged frame: serde buffers such a frame's content before
+/// visiting its fields, which hides them from the path tracker. The two
+/// payloads that carry nested DSL (`subscribe`'s `query`, `mutate`'s `txn`)
+/// are therefore decoded once more on their own to recover it.
+fn decode_failure(text: &str, err: serde_path_to_error::Error<serde_json::Error>) -> String {
+    let mut detail = err.to_string();
+    let frame = serde_json::from_str::<serde_json::Value>(text).ok();
+    if unlocated(&err)
+        && let Some(frame) = &frame
+        && let Some((label, inner)) = payload_failure(frame)
+    {
+        detail = if unlocated(&inner) {
+            format!("{label}: {}", inner.inner())
+        } else {
+            format!("{label}.{inner}")
+        };
+    }
+    match frame.as_ref().and_then(|frame| frame["type"].as_str()) {
+        Some(kind) => format!("malformed {kind} frame: {detail}"),
+        None => format!("malformed message: {detail}"),
+    }
+}
+
+/// The tracked decode failure of a frame's DSL payload, when it has one and
+/// it fails to decode.
+fn payload_failure(
+    frame: &serde_json::Value,
+) -> Option<(&'static str, serde_path_to_error::Error<serde_json::Error>)> {
+    match frame["type"].as_str()? {
+        "subscribe" => tracked::<crate::query::Query>(&frame["query"])
+            .err()
+            .map(|err| ("query", err)),
+        "mutate" => tracked::<crate::txn::Transaction>(&frame["txn"])
+            .err()
+            .map(|err| ("txn", err)),
+        _ => None,
+    }
+}
+
+/// Whether a tracked failure names no element: the error is not inside a
+/// particular field or index.
+fn unlocated(err: &serde_path_to_error::Error<serde_json::Error>) -> bool {
+    use serde_path_to_error::Segment;
+    err.path()
+        .iter()
+        .all(|segment| matches!(segment, Segment::Unknown))
+}
+
+/// Decodes `payload` as `T`, keeping the path of any failure.
+fn tracked<'de, T: serde::Deserialize<'de>>(
+    payload: &'de serde_json::Value,
+) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+    serde_path_to_error::deserialize(payload)
+}
+
+/// The close code for a rejected handshake or a dropped connection:
+/// `Unauthorized`/`Forbidden` (bad credentials, revoked authz) close with
+/// `CLOSE_AUTH_FAILED` so the client knows not to blind-retry the same
+/// token; anything else closes with `CLOSE_PROTOCOL_VIOLATION`.
+fn close_code_for(error: &RtDbError) -> u16 {
+    match error.code {
         ErrorCode::Unauthorized | ErrorCode::Forbidden => CLOSE_AUTH_FAILED,
         _ => CLOSE_PROTOCOL_VIOLATION,
-    };
-    let _ = send_message(socket, &ServerMessage::AuthErr { error }).await;
+    }
+}
+
+/// Sends `frame` (best-effort) then a close frame carrying `code`.
+async fn close_with(socket: &mut WebSocket, frame: ServerMessage, code: u16) {
+    let _ = send_message(socket, &frame).await;
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: Utf8Bytes::from_static(""),
         })))
         .await;
+}
+
+/// Ends a handshake that failed. `AuthErr` is the only error frame a client
+/// has been told to expect before `authOk`, so every pre-auth rejection — a
+/// bad credential, a non-`auth` first frame, an unsupported protocol version
+/// — uses it, whatever its error code.
+async fn reject_handshake(socket: &mut WebSocket, error: RtDbError) {
+    let code = close_code_for(&error);
+    close_with(socket, ServerMessage::AuthErr { error }, code).await;
+}
+
+/// Ends an authenticated connection with `error`. A credential failure
+/// (`Unauthorized`/`Forbidden`: a token or session revoked since the
+/// handshake) is `AuthErr` with the `4401` close, so a client treats it as
+/// terminal for its credentials. Any other failure is a protocol violation
+/// and is reported as `ProtocolErr` with `4400`: reporting it as `authErr`
+/// read as a rejected token to clients that treat that frame as terminal
+/// (adversarial round 1 IMP-010). The error frame is queued behind the
+/// replies already owed to the client (see [`Outbound::terminate`]).
+fn session_failure(error: RtDbError) -> (ServerMessage, u16) {
+    let code = close_code_for(&error);
+    let frame = match error.code {
+        ErrorCode::Unauthorized | ErrorCode::Forbidden => ServerMessage::AuthErr { error },
+        _ => ServerMessage::ProtocolErr { error },
+    };
+    (frame, code)
+}
+
+fn terminate(outbound: &Outbound, error: RtDbError) {
+    let (frame, code) = session_failure(error);
+    outbound.terminate(frame, code);
+}
+
+/// Whether a receive error is the protocol layer refusing an inbound frame
+/// over `MAX_PROTOCOL_FRAME_BYTES`.
+fn is_oversize(err: &axum::Error) -> bool {
+    use std::error::Error as _;
+    matches!(
+        err.source()
+            .and_then(|source| source.downcast_ref::<tungstenite::Error>()),
+        Some(tungstenite::Error::Capacity(_))
+    )
+}
+
+/// Refuses a frame the protocol layer rejected for size (RT-030). The frame
+/// never reached the handler, so nothing is queued to drain: the error frame
+/// and the close go straight to the socket, then the socket is held for
+/// `OVERSIZE_CLOSE_GRACE` before it is dropped.
+async fn refuse_oversize(socket: &mut WebSocket, authenticated: bool) {
+    let error = RtDbError::bad_request("frame too large");
+    if authenticated {
+        let (frame, code) = session_failure(error);
+        close_with(socket, frame, code).await;
+    } else {
+        reject_handshake(socket, error).await;
+    }
+    tokio::time::sleep(OVERSIZE_CLOSE_GRACE).await;
 }
 
 /// Serializes `msg` and sends it as a text frame. `ServerMessage` cannot
@@ -1345,4 +1705,116 @@ async fn send_message(socket: &mut WebSocket, msg: &ServerMessage) -> Result<(),
         }
     };
     socket.send(Message::Text(text.into())).await
+}
+
+#[cfg(test)]
+mod conn_rate_limiter_tests {
+    use super::*;
+
+    /// An instant `offset_ms` from now; `hit` only ever compares instants, so
+    /// synthetic times make the window arithmetic exact.
+    fn at(offset_ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(offset_ms)
+    }
+
+    /// Delivers `count` messages at `offset_ms` and returns how many were
+    /// admitted.
+    fn burst(limiter: &mut ConnRateLimiter, offset_ms: u64, count: u32) -> u32 {
+        (0..count).filter(|_| !limiter.hit(at(offset_ms))).count() as u32
+    }
+
+    #[test]
+    fn admits_the_limit_in_one_window_and_refuses_the_next() {
+        let mut limiter = ConnRateLimiter::new();
+        assert_eq!(burst(&mut limiter, 0, RATE_LIMIT_MAX), RATE_LIMIT_MAX);
+        assert!(limiter.hit(at(1)));
+    }
+
+    // RT-042: the limiter used to reset on a fixed 10 s boundary, so 199
+    // messages just before it and 200 just after it — 399 inside 600 ms —
+    // were all admitted.
+    #[test]
+    fn burst_across_the_old_window_boundary_is_capped_at_the_limit() {
+        let mut limiter = ConnRateLimiter::new();
+        assert_eq!(burst(&mut limiter, 9_700, 199), 199);
+        // 600 ms later the first 199 are still inside the sliding window:
+        // exactly one slot is free, not 200.
+        assert_eq!(burst(&mut limiter, 10_300, 200), 1);
+    }
+
+    #[test]
+    fn slots_return_as_each_arrival_ages_out() {
+        let mut limiter = ConnRateLimiter::new();
+        for i in 0..RATE_LIMIT_MAX {
+            assert!(!limiter.hit(at(u64::from(i))));
+        }
+        // 1 ms short of the first arrival's window nothing has expired.
+        assert!(limiter.hit(at(9_999)));
+        // Exactly one window after the first arrival, exactly one slot has
+        // opened — and no more until the second arrival ages out.
+        assert!(!limiter.hit(at(10_000)));
+        assert!(limiter.hit(at(10_000)));
+        assert!(!limiter.hit(at(10_001)));
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    fn update(result: &str) -> ServerMessage {
+        ServerMessage::QueryUpdate {
+            query_id: "q".into(),
+            result: serde_json::from_str(result).expect("test result"),
+        }
+    }
+
+    fn text_len(msg: &ServerMessage) -> usize {
+        serialize(msg).expect("test message serializes").len()
+    }
+
+    // RT-022: while a subscription's push is still queued, a newer result
+    // replaces it — the queue holds one frame for the subscription, and the
+    // byte count tracks the replacement exactly.
+    #[test]
+    fn coalesced_pushes_keep_one_frame_and_its_exact_byte_count() {
+        let (outbound, mut rx) = Outbound::channel(2);
+        let slot = Arc::new(OutboundSlot::default());
+        let queued = || outbound.queued_bytes.load(Ordering::Relaxed);
+
+        assert!(outbound.send_coalesced(&slot, update("[1]")));
+        assert_eq!(queued(), text_len(&update("[1]")) as u64);
+        // After two pushes the channel still holds ONE frame — with a frame
+        // per change it would already be one push from its capacity of two.
+        assert!(outbound.send_coalesced(&slot, update("[1,2]")));
+        let latest_text = serialize(&update("[1,2,3]")).expect("test message serializes");
+        assert!(outbound.send_coalesced(&slot, update("[1,2,3]")));
+        assert_eq!(queued(), latest_text.len() as u64);
+        assert_eq!(rx.len(), 1);
+
+        let text = rx.try_recv().expect("one queued frame").into_text();
+        assert_eq!(text, latest_text);
+        assert!(rx.try_recv().is_err());
+
+        // The slot is free again: the next push queues a fresh frame.
+        assert!(outbound.send_coalesced(&slot, update("[4]")));
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_frames_queue_in_order_as_wire_text() {
+        let (outbound, mut rx) = Outbound::channel(8);
+        assert!(outbound.send(ServerMessage::Pong));
+        let err = RtDbError::bad_request("nope");
+        assert!(outbound.send(ServerMessage::AuthErr { error: err.clone() }));
+        let pong = rx.try_recv().expect("pong").into_text();
+        let auth_err = rx.try_recv().expect("authErr").into_text();
+        assert_eq!(pong, serialize(&ServerMessage::Pong).expect("serializes"));
+        let auth_err_text = serialize(&ServerMessage::AuthErr { error: err }).expect("serializes");
+        assert_eq!(auth_err, auth_err_text);
+        // Reading a frame's text does not release its bytes; the writer loop
+        // does that itself once the send completes.
+        let queued = outbound.queued_bytes.load(Ordering::Relaxed);
+        assert_eq!(queued, (pong.len() + auth_err_text.len()) as u64);
+    }
 }

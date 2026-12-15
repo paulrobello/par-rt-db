@@ -22,6 +22,7 @@ use rtdb_server::db;
 use rtdb_server::query::Query;
 use rtdb_server::subs::next_conn_id;
 use rtdb_server::txn::{Step, Transaction};
+use rtdb_server::ws::FrameRecvExt;
 
 fn schema_with_n_tables(n: usize) -> serde_json::Value {
     let mut tables = serde_json::Map::new();
@@ -100,7 +101,7 @@ async fn subscribe_over_cap_is_rejected() -> anyhow::Result<()> {
             )
             .await?;
     }
-    let (tx, _rx) = rtdb_server::ws::Outbound::channel(64);
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
     let err = state
         .realtime
         .committers
@@ -115,6 +116,16 @@ async fn subscribe_over_cap_is_rejected() -> anyhow::Result<()> {
         .await
         .expect_err("third subscribe over cap must be rejected");
     assert_eq!(err.code, rtdb_server::error::ErrorCode::QuotaExceeded);
+    // RT-024: the refused subscribe must ship nothing. Pre-fix the initial
+    // `QueryUpdate` was queued before the cap check, so the client saw a
+    // result for a query it was told was rejected.
+    // (The arm drops its sender handle on refusal, so the channel also reads
+    // as disconnected; either way nothing was queued.)
+    let queued = rx.try_recv_msg();
+    assert!(
+        queued.is_err(),
+        "a subscribe refused by maxSubsPerDb must not enqueue a QueryUpdate, got {queued:?}"
+    );
     Ok(())
 }
 

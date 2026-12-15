@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
@@ -569,13 +571,14 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
         send_json(&mut ws, json!({"type": "ping"})).await;
     }
 
-    let mut saw_auth_err = false;
+    let mut saw_protocol_err = false;
     for _ in 0..201 {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => {
                 let value: Value = serde_json::from_str(&text)?;
-                if value["type"] == json!("authErr") {
-                    saw_auth_err = true;
+                if value["type"] == json!("protocolErr") {
+                    saw_protocol_err = true;
+                    assert_eq!(value["error"]["code"], json!("BAD_REQUEST"));
                     break;
                 }
             }
@@ -585,9 +588,339 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
         }
     }
     assert!(
-        saw_auth_err,
-        "expected an authErr for exceeding the rate limit"
+        saw_protocol_err,
+        "expected a protocolErr for exceeding the rate limit"
     );
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// IMP-010 (adversarial round 1): a frame that fails to decode on an
+// authenticated connection is answered with `protocolErr`, not `authErr`.
+// `authErr` reads as a rejected credential to a client that treats that frame
+// as terminal — the ts-client, for one, drops to `unauthenticated` and stops
+// reconnecting — and the old fixed "malformed message" named no field. The
+// message now carries serde's own text with the path to the field, the same
+// detail the HTTP surface gives for a bad body.
+#[tokio::test]
+async fn malformed_post_auth_frame_answers_protocol_err_naming_the_field() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // `limit` is not a query field.
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q", "query": {"table": "workItems", "limit": 1}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    let message = msg["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("malformed subscribe frame: query.limit: unknown field `limit`"),
+        "the message must name the frame, the field and its path, got: {message}"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// IMP-010: the path reaches into nested frames — a bad step op is reported
+// at `txn.steps[0].op`, and a frame that is not JSON at all gets serde's
+// syntax error with no path prefix.
+#[tokio::test]
+async fn malformed_post_auth_frame_message_carries_the_nested_path() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    send_json(
+        &mut ws,
+        json!({"type": "mutate", "mutId": "m", "txn": {"steps": [{"op": "nope", "table": "workItems"}]}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    let message = msg["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("malformed mutate frame: txn.steps[0]")
+            && message.contains("unknown variant `nope`"),
+        "the path must reach the offending step, got: {message}"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    ws.send(Message::Text(r#"{"type":"ping""#.into()))
+        .await
+        .expect("send frame");
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    let message = msg["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("malformed message: EOF while parsing an object at line 1 column 14"),
+        "got: {message}"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// RT-024 (adversarial round 1): a subscribe refused by `maxSubsPerDb` gets
+// only `subscribeErr`. Pre-fix the committer ran the query and queued the
+// initial `QueryUpdate` before the cap check, so the client saw a result and
+// then an error for the same queryId — data that was never kept live — and
+// every refused subscribe still cost a full query.
+#[tokio::test]
+async fn subscribe_over_subs_cap_gets_subscribe_err_without_initial_query_update()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    state
+        .runtime
+        .hot
+        .store(Arc::new(rtdb_server::config::HotConfig {
+            max_subs_per_db: 2,
+            ..crate::common::test_hot()
+        }));
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    for qid in ["q1", "q2"] {
+        send_json(
+            &mut ws,
+            json!({"type": "subscribe", "queryId": qid, "query": {"table": "workItems"}}),
+        )
+        .await;
+        let msg = recv_json(&mut ws).await;
+        assert_eq!(
+            msg["type"],
+            json!("queryUpdate"),
+            "still under the cap of 2"
+        );
+        assert_eq!(msg["queryId"], json!(qid));
+    }
+
+    // The third subscribe is over the cap: the FIRST frame back must be the
+    // refusal — no initial result may precede it.
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q3", "query": {"table": "workItems"}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("subscribeErr"));
+    assert_eq!(msg["queryId"], json!("q3"));
+    assert_eq!(msg["error"]["code"], json!("QUOTA_EXCEEDED"));
+
+    // A write that changes every `workItems` result reaches the two live
+    // subscriptions only — the refused one was never registered.
+    let mut writer = ws_connect(addr).await;
+    auth(&mut writer, &token, &db).await;
+    send_json(
+        &mut writer,
+        json!({"type": "mutate", "mutId": "m1", "txn": insert_work_item_txn()}),
+    )
+    .await;
+    let reply = recv_json(&mut writer).await;
+    assert_eq!(reply["type"], json!("mutateOk"));
+
+    let mut updated = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while updated.len() < 2 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(left, ws.next())
+            .await
+            .expect("both live subscriptions get the update");
+        match frame {
+            Some(Ok(Message::Text(text))) => {
+                let value: Value = serde_json::from_str(&text)?;
+                if value["type"] != json!("queryUpdate") {
+                    continue;
+                }
+                let qid = value["queryId"].as_str().expect("queryId");
+                assert_ne!(qid, "q3", "a refused subscribe must never be pushed to");
+                updated.insert(qid.to_string());
+            }
+            other => panic!("connection dropped while waiting for updates: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// A WS text frame of exactly `bytes` bytes: a `ping` carrying one padded
+/// field (extra fields on a `ping` are ignored).
+fn padded_frame(bytes: usize) -> String {
+    let overhead = r#"{"type":"ping","pad":""}"#.len();
+    format!(
+        r#"{{"type":"ping","pad":"{}"}}"#,
+        "a".repeat(bytes - overhead)
+    )
+}
+
+async fn send_raw(ws: &mut WsStream, frame: String) {
+    ws.send(Message::Text(frame.into()))
+        .await
+        .expect("send frame");
+}
+
+// RT-030 (adversarial round 1): an oversized frame is refused with the
+// documented answer — an error frame naming the reason, then `4400`. Pre-fix
+// the protocol layer rejected the frame at its own limit first, so the socket
+// was dropped with no close frame at all (1006), and before `authOk` the
+// client was told `UNAUTHORIZED`.
+#[tokio::test]
+async fn oversized_frame_is_refused_with_the_documented_error_and_4400() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // The cap is inclusive: 64 KB exactly is a valid frame.
+    send_raw(&mut ws, padded_frame(64 * 1024)).await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
+
+    // One byte over.
+    send_raw(&mut ws, padded_frame(64 * 1024 + 1)).await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    assert_eq!(msg["error"]["message"], json!("frame too large"));
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_frame_before_auth_is_refused_with_4400_not_unauthorized() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let mut ws = ws_connect(addr).await;
+
+    send_raw(&mut ws, padded_frame(70_000)).await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("authErr"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    assert_eq!(msg["error"]["message"], json!("frame too large"));
+    expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+// RT-030: a frame past the protocol layer's own limit is refused too. The
+// server cannot read that frame's payload, so this answer is best effort —
+// the reader runs alongside the send, as any client that reads while it
+// writes would.
+#[tokio::test]
+async fn frame_over_the_protocol_limit_is_refused_best_effort() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    let (mut sink, mut stream) = ws.split();
+    let sender = tokio::spawn(async move {
+        // Fails once the server drops its end; the frames below are the test.
+        let _ = sink.send(Message::Text(padded_frame(200_000).into())).await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let msg = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, stream.next()).await {
+            // The server's protocol-level keepalive may land first.
+            Ok(Some(Ok(Message::Ping(_)))) => continue,
+            Ok(Some(Ok(Message::Text(text)))) => break serde_json::from_str::<Value>(&text)?,
+            Ok(other) => panic!("expected the protocolErr frame, got {other:?}"),
+            Err(_) => panic!("the refusal did not arrive before the deadline"),
+        }
+    };
+    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["error"]["message"], json!("frame too large"));
+    match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+        Ok(Some(Ok(Message::Close(frame)))) => {
+            assert_eq!(frame.map(|frame| u16::from(frame.code)), Some(4400));
+        }
+        other => panic!("expected a close frame with code 4400, got {other:?}"),
+    }
+    sender.abort();
+    Ok(())
+}
+
+// IMP-005 (adversarial round 1): the replies a client is already owed are
+// delivered before the error that ends its connection. Pre-fix the protocol
+// error was written straight to the socket, past the outbound queue, so a
+// client that sent valid frames and then a bad one lost the replies to the
+// valid ones — `mutateOk` for a write that HAD been applied included.
+#[tokio::test]
+async fn queued_replies_are_delivered_before_the_closing_error() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    // All sent back-to-back and none read until the end: a committed write,
+    // 150 pings (under the 200-frames-per-10 s limit), then a frame that does
+    // not decode (`limit` is not a query field).
+    send_json(
+        &mut ws,
+        json!({"type": "mutate", "mutId": "m1", "txn": insert_work_item_txn()}),
+    )
+    .await;
+    for _ in 0..150 {
+        send_json(&mut ws, json!({"type": "ping"})).await;
+    }
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q", "query": {"table": "workItems", "limit": 1}}),
+    )
+    .await;
+
+    let mut saw_mutate_ok = false;
+    let mut pongs = 0;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let value: Value = serde_json::from_str(&text)?;
+                match value["type"].as_str().expect("type") {
+                    "mutateOk" => {
+                        assert_eq!(value["mutId"], json!("m1"));
+                        saw_mutate_ok = true;
+                    }
+                    "pong" => {
+                        pongs += 1;
+                        assert!(pongs <= 150, "more pongs than pings were sent");
+                    }
+                    "protocolErr" => {
+                        assert_eq!(value["error"]["code"], json!("BAD_REQUEST"));
+                        break;
+                    }
+                    other => panic!("unexpected frame before the close: {other}"),
+                }
+            }
+            other => panic!("expected the protocolErr before the socket closed, got {other:?}"),
+        }
+    }
+    assert!(
+        saw_mutate_ok,
+        "the reply to a committed write queued before the bad frame must arrive"
+    );
+    assert_eq!(
+        pongs, 150,
+        "every reply queued before the bad frame arrives first"
+    );
+    expect_close_with_code(&mut ws, 4400).await;
     Ok(())
 }
 

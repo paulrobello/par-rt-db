@@ -53,8 +53,12 @@ pub(super) fn apply_server_message(
             }
         }
         // Pong is handled by the session loop; AuthOk/AuthErr arrive only at the
-        // handshake, never mid-session.
-        ServerMessage::Pong | ServerMessage::AuthOk { .. } | ServerMessage::AuthErr { .. } => {}
+        // handshake, never mid-session. ProtocolErr is terminal: the server
+        // closes the socket right after it, which ends the session loop.
+        ServerMessage::Pong
+        | ServerMessage::AuthOk { .. }
+        | ServerMessage::AuthErr { .. }
+        | ServerMessage::ProtocolErr { .. } => {}
     }
 }
 

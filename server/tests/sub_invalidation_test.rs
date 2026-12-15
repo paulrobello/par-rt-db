@@ -170,8 +170,11 @@ async fn expect_update(
     label: &str,
 ) {
     match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-        Ok(Some(frame)) if matches!(frame.msg, ServerMessage::QueryUpdate { .. }) => {}
-        Ok(other) => panic!("{label}: expected QueryUpdate, got {other:?}"),
+        Ok(Some(frame)) => match frame.into_msg().expect("queued frame decodes") {
+            ServerMessage::QueryUpdate { .. } => {}
+            other => panic!("{label}: expected QueryUpdate, got {other:?}"),
+        },
+        Ok(None) => panic!("{label}: channel closed waiting for push"),
         Err(_) => panic!("{label}: timed out waiting for push"),
     }
 }

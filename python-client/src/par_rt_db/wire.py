@@ -1170,6 +1170,14 @@ class _ServerAuthErr(_Camel):
     error: _ErrorEnvelope
 
 
+class _ServerProtocolErr(_Camel):
+    """A protocol violation on an authenticated connection; the socket then
+    closes with 4400. Not a credential failure."""
+
+    type: Literal["protocolErr"] = "protocolErr"
+    error: _ErrorEnvelope
+
+
 class _ServerQueryUpdate(_Camel):
     type: Literal["queryUpdate"] = "queryUpdate"
     query_id: str
@@ -1338,6 +1346,7 @@ ServerMessage = Annotated[
     (
         _ServerAuthOk
         | _ServerAuthErr
+        | _ServerProtocolErr
         | _ServerQueryUpdate
         | _ServerMutateOk
         | _ServerMutateErr

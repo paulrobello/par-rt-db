@@ -248,7 +248,11 @@ class RtDbWsClient(
                 synchronized(lock) { rooms[msg.room]?.collectors?.toList() }?.forEach { it.close(msg.error.toException()) }
             is ServerMessage.FeedEvents -> feedEvents(msg)
             is ServerMessage.FeedErr -> synchronized(lock) { feeds.remove(msg.feedId) }?.batches?.close(msg.error.toException())
-            is ServerMessage.AuthOk, is ServerMessage.AuthErr, ServerMessage.Pong -> Unit
+            // ProtocolErr is terminal (the server closes right after it).
+            is ServerMessage.AuthOk,
+            is ServerMessage.AuthErr,
+            is ServerMessage.ProtocolErr,
+            ServerMessage.Pong -> Unit
         }
     }
 

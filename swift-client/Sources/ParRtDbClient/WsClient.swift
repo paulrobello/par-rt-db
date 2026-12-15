@@ -745,7 +745,7 @@ public actor RtDbClient {
             switch message {
             case .pong:
                 lastPongMs = scheduler.now()
-            case .authOk, .authErr:
+            case .authOk, .authErr, .protocolErr:
                 break
             default:
                 for hook in messageHooks.values {
@@ -1092,7 +1092,7 @@ public actor RtDbClient {
             onScheduleReply(message)
         case .startWorkflowOk, .startWorkflowErr, .workflowAck, .listWorkflowsOk:
             onWorkflowReply(message)
-        case .authOk, .authErr, .pong:
+        case .authOk, .authErr, .protocolErr, .pong:
             break // lifecycle-owned — the receive loop never dispatches these
         case .presenceSnapshot, .presenceDelta, .presenceErr:
             onPresence(message)

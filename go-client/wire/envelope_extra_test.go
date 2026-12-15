@@ -90,6 +90,7 @@ func TestServerMessageAllVariantsRoundTrip(t *testing.T) {
 	}{
 		{"authOk", ServerAuthOk{User: AuthedUser{Kind: UserKindUser}, ProtocolVersion: &pv}, `"type":"authOk"`},
 		{"authErr", ServerAuthErr{Error: errEnv}, `"type":"authErr"`},
+		{"protocolErr", ServerProtocolErr{Error: errEnv}, `"type":"protocolErr"`},
 		{"queryUpdate", ServerQueryUpdate{QueryID: "q1", Result: Object{"docs": Array{}}}, `"type":"queryUpdate"`},
 		{"mutateOk", ServerMutateOk{MutID: "m1", Results: []JSONValue{Null{}}}, `"type":"mutateOk"`},
 		{"mutateErr", ServerMutateErr{MutID: "m1", Error: errEnv}, `"type":"mutateErr"`},

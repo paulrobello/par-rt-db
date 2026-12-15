@@ -25,12 +25,13 @@ mod read_set;
 mod tests;
 
 use read_set::ReadSet;
+use read_set::SortKey;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ws::Outbound;
+use crate::ws::{Outbound, OutboundSlot};
 use futures::StreamExt;
 use serde::Serialize;
 use sqlx::PgPool;
@@ -41,7 +42,6 @@ use crate::auth::{PrincipalCtx, authorize_table};
 use crate::dsl::QueryTerminalNameExt;
 use crate::error::RtDbError;
 use crate::metrics::Metrics;
-use crate::protocol::ServerMessage;
 use crate::query::{Query, QueryResult, diff_canonical, execute_query};
 use crate::schema::{SchemaDef, TableDef};
 use crate::txn::WriteSet;
@@ -72,6 +72,9 @@ pub fn next_conn_id() -> ConnId {
 struct SubEntry {
     query: Query,
     tx: Arc<Outbound>,
+    /// Where this subscription's pending push waits on `tx`'s queue; see
+    /// `OutboundSlot`.
+    slot: Arc<OutboundSlot>,
     last: String,
     read_set: ReadSet,
     /// The subscriber's per-row auth context, captured at subscribe time.
@@ -124,6 +127,99 @@ pub struct SubscriptionManager {
     /// Monotonic skip counter driving the deterministic 1-in-N sampler. Only
     /// read when `verify_skip_every > 0`.
     skip_seq: AtomicU64,
+}
+
+/// One finished re-run, reduced before the apply pass sees it. The pass
+/// keeps only what it applies — the canonical result, the refreshed
+/// boundary, and the push text when one is owed — so a `QueryResult` lives
+/// just for its own re-run instead of until the slowest subscription
+/// finishes: holding every result until then made the pass's working set
+/// (affected subscriptions × result size) whatever the subscribers' own
+/// reading speed (adversarial round 1 RT-022).
+struct Rerun {
+    /// The canonical form of the computed result, compared against `last`.
+    canon: String,
+    /// The `Ordered` boundary derived from the computed result, if the read
+    /// is `Ordered` and the result fills it.
+    boundary: Option<SortKey>,
+    /// The serialized `queryUpdate`, present exactly when the result differs
+    /// from `last`.
+    push: Option<String>,
+}
+
+/// Reduces one re-run's `result`. The boundary is taken BEFORE the canonical
+/// diff because it describes the most recent COMPUTED result, not the last
+/// pushed one — the baseline the next skip decision reasons against.
+fn reduce_rerun(result: &QueryResult, query_id: &str, entry: &SubEntry) -> Rerun {
+    let boundary = match &entry.read_set {
+        ReadSet::Ordered(ordered) => ordered.boundary_from_result(result),
+        _ => None,
+    };
+    let canon = diff_canonical(result, &entry.query);
+    let push = (canon != entry.last)
+        .then(|| crate::ws::query_update_text(query_id, result))
+        .flatten();
+    Rerun {
+        canon,
+        boundary,
+        push,
+    }
+}
+
+/// The re-run stream for `pending`: every query, at most
+/// `FAN_OUT_CONCURRENCY` at a time.
+///
+/// A free function with one named lifetime, not a closure at the call site:
+/// a closure that takes `&SubEntry` and returns a future borrowing it would
+/// have to be generic over that lifetime, which closures cannot be, so rustc
+/// reports the `Send` of every task that awaits `fan_out` as "not general
+/// enough".
+fn reruns<'a, V>(
+    pending: Vec<((ConnId, String), &'a SubEntry, Option<V>)>,
+    pool: &'a PgPool,
+    db: &'a str,
+    schema: &'a SchemaDef,
+) -> impl futures::Stream<Item = ((ConnId, String), Option<V>, Result<Rerun, RtDbError>)> + Send + 'a
+where
+    V: Send + std::fmt::Debug + 'a,
+{
+    futures::stream::iter(pending)
+        .map(move |(key, entry, verifying)| {
+            // ENH-018: one span per subscription re-run so an expensive
+            // subscription's query is identifiable by table/terminal in a trace.
+            // `read_set_class` names which skip class this would have been when
+            // verifying; `None` for a genuine re-run.
+            let rerun_span = tracing::info_span!(
+                "subs.rerun",
+                db,
+                query_id = key.1.as_str(),
+                table = %entry.query.table,
+                terminal = entry.query.terminal_name(),
+                read_set_class = ?verifying,
+            );
+            execute_rerun(pool, db, schema, key, entry, verifying, rerun_span)
+        })
+        .buffer_unordered(FAN_OUT_CONCURRENCY)
+}
+
+/// One subscription's re-run: the query, then the reduction of its result.
+async fn execute_rerun<'a, V>(
+    pool: &'a PgPool,
+    db: &'a str,
+    schema: &'a SchemaDef,
+    key: (ConnId, String),
+    entry: &'a SubEntry,
+    verifying: Option<V>,
+    span: tracing::Span,
+) -> ((ConnId, String), Option<V>, Result<Rerun, RtDbError>)
+where
+    V: Send,
+{
+    let result = execute_query(pool, db, schema, &entry.query, &entry.principal_ctx, false)
+        .instrument(span)
+        .await;
+    let rerun = result.map(|result| reduce_rerun(&result, &key.1, entry));
+    (key, verifying, rerun)
 }
 
 /// One active subscription, as surfaced by the inspector endpoint
@@ -433,6 +529,7 @@ impl SubscriptionManager {
             SubEntry {
                 query,
                 tx,
+                slot: Arc::new(OutboundSlot::default()),
                 last,
                 read_set,
                 principal_ctx,
@@ -521,12 +618,7 @@ impl SubscriptionManager {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_subs_rerun(db);
                 }
-                pending.push((
-                    key.clone(),
-                    entry.query.clone(),
-                    entry.principal_ctx.clone(),
-                    None,
-                ));
+                pending.push((key.clone(), entry, None));
                 continue;
             };
             // A query with lookups reads its parent table plus every lookup
@@ -574,12 +666,7 @@ impl SubscriptionManager {
                     }
                 }
             };
-            pending.push((
-                key.clone(),
-                entry.query.clone(),
-                entry.principal_ctx.clone(),
-                verifying,
-            ));
+            pending.push((key.clone(), entry, verifying));
         }
 
         // ENH-034 / ARC-006: execute pass. Each re-run is an independent,
@@ -594,33 +681,7 @@ impl SubscriptionManager {
         // (`config/mod.rs`). `db_subs` stays locked and untouched across this
         // pass (no other task can observe or mutate it), so the apply pass
         // below always finds each entry.
-        let results: Vec<_> = futures::stream::iter(pending)
-            .map(|(key, query, principal_ctx, verifying)| {
-                let query_id = key.1.as_str();
-                // ENH-018: one span per subscription re-run so an expensive
-                // subscription's query is identifiable by table/terminal in a
-                // trace. `read_set_class` names which skip class this would
-                // have been when verifying; `None` for a genuine re-run. The
-                // span instruments the `execute_query` future directly (a sync
-                // `enter()` guard would be `!Send` across the `.await`).
-                let rerun_span = tracing::info_span!(
-                    "subs.rerun",
-                    db,
-                    query_id,
-                    table = %query.table,
-                    terminal = query.terminal_name(),
-                    read_set_class = ?verifying,
-                );
-                async move {
-                    let result = execute_query(pool, db, schema, &query, &principal_ctx, false)
-                        .instrument(rerun_span)
-                        .await;
-                    (key, verifying, result)
-                }
-            })
-            .buffer_unordered(FAN_OUT_CONCURRENCY)
-            .collect()
-            .await;
+        let results: Vec<_> = reruns(pending, pool, db, schema).collect().await;
 
         // One bounded-concurrency live lookup per credential, after queries and
         // before publication. No awaited lookups remain in the apply pass.
@@ -641,16 +702,15 @@ impl SubscriptionManager {
         .await;
         apply_session_liveness(&mut db_subs, &session_states);
 
-        // Apply pass: identical bookkeeping to the former sequential loop,
-        // just driven from the collected results instead of an in-place
-        // iteration.
-        for (key, verifying, result) in results {
+        // Apply pass: the same bookkeeping as the former sequential loop,
+        // driven from the reduced re-runs instead of an in-place iteration.
+        for (key, verifying, rerun) in results {
             let query_id = key.1.as_str();
             let Some(entry) = db_subs.get_mut(&key) else {
                 continue;
             };
-            let result = match result {
-                Ok(result) => result,
+            let rerun = match rerun {
+                Ok(rerun) => rerun,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
@@ -663,18 +723,14 @@ impl SubscriptionManager {
             };
 
             // Refresh an `Ordered` read's top-N boundary from the result just
-            // computed, BEFORE the canonical diff: the boundary describes the
-            // most recent COMPUTED result (not the last pushed one), which is
-            // exactly the baseline the next skip decision reasons against. A
-            // diff-suppressed re-run recomputes the same boundary, and a
-            // re-run that errored above left the previous one in place —
+            // computed. A diff-suppressed re-run recomputes the same boundary,
+            // and a re-run that errored above left the previous one in place —
             // still correct, since the previous result is then still current.
             if let ReadSet::Ordered(ordered) = &mut entry.read_set {
-                ordered.boundary = ordered.boundary_from_result(&result);
+                ordered.boundary = rerun.boundary;
             }
 
-            let canon = diff_canonical(&result, &entry.query);
-            if canon == entry.last {
+            if rerun.canon == entry.last {
                 // Unchanged. For a verification pass this is the expected
                 // outcome — the skip was correct, and it cost one round-trip to
                 // prove it.
@@ -703,29 +759,20 @@ impl SubscriptionManager {
                 );
             }
 
-            let value = match serde_json::to_value(&result) {
-                Ok(value) => value,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        db,
-                        query_id,
-                        "failed to serialize query result; skipping"
-                    );
-                    continue;
-                }
-            };
-
             if !principal_may_push(entry, &principal_states)
                 || !session_may_push(entry, &session_states)
             {
                 continue;
             }
-            entry.last = canon;
-            let _ = entry.tx.send(ServerMessage::QueryUpdate {
-                query_id: query_id.to_string(),
-                result: value,
-            });
+            // `push` is present exactly when the canonical result moved
+            // against the same `last` compared above. A result that moved
+            // but did not serialize is skipped without touching `last`, so
+            // the next change retries it.
+            let Some(text) = rerun.push else {
+                continue;
+            };
+            entry.last = rerun.canon;
+            let _ = entry.tx.send_coalesced_text(&entry.slot, text);
         }
     }
 }

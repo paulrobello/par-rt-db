@@ -15,6 +15,31 @@ pub(in crate::committer) async fn handle_subscribe(
     tx: Arc<Outbound>,
     principal_ctx: PrincipalCtx,
 ) -> Result<(), RtDbError> {
+    // ENH-011: enforce the per-db concurrent-subscription cap (RTDB_MAX_SUBS_PER_DB,
+    // hot-reloadable). Uniform — no admin bypass — because `PrincipalCtx` cannot
+    // distinguish an admin from a machine token at the committer (both arrive as
+    // `PrincipalCtx::bypass()`, `user_id == None`); the db-level gate has already
+    // authorized the connection. Checked before anything else in this arm so a
+    // rejected subscribe neither runs the initial query nor ships its result —
+    // the cap must bound the cost a rejected subscribe can incur, and the client
+    // must not see a `QueryUpdate` for a query that was then refused (RT-024).
+    // `count_for_db` is approximate (a concurrent unsubscribe can drop the
+    // count), which is acceptable — the cap is a guard rail, not an exact
+    // budget, and a near-concurrent subscribe still lands within
+    // `cap + (concurrent subscribers)` of the limit.
+    let sub_cap = ctx.hot.load().max_subs_per_db;
+    if sub_cap > 0 {
+        let n = ctx.subs.count_for_db(&ctx.db).await;
+        if n >= sub_cap {
+            ctx.metrics
+                .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Subs);
+            return Err(RtDbError::quota_exceeded(format!(
+                "db '{}' has {} active subscription(s), limit is {sub_cap}",
+                ctx.db, n
+            )));
+        }
+    }
+
     let schema = ctx.schemas.get(&ctx.pool, &ctx.db).await?;
     let result = execute_query(&ctx.pool, &ctx.db, &schema, &query, &principal_ctx, false).await?;
     let last = diff_canonical(&result, &query);
@@ -52,28 +77,6 @@ pub(in crate::committer) async fn handle_subscribe(
     // table has vanished between execute and register is already a transient
     // error path.
     let table_def = schema.table(&query.table)?;
-
-    // ENH-011: enforce the per-db concurrent-subscription cap (RTDB_MAX_SUBS_PER_DB,
-    // hot-reloadable). Uniform — no admin bypass — because `PrincipalCtx` cannot
-    // distinguish an admin from a machine token at the committer (both arrive as
-    // `PrincipalCtx::bypass()`, `user_id == None`); the db-level gate has already
-    // authorized the connection. Runs before registration so a rejected subscribe
-    // never enters the shard. `count_for_db` is approximate (a concurrent
-    // unsubscribe can drop the count), which is acceptable — the cap is a guard
-    // rail, not an exact budget, and a near-concurrent subscribe still lands within
-    // `cap + (concurrent subscribers)` of the limit.
-    let sub_cap = ctx.hot.load().max_subs_per_db;
-    if sub_cap > 0 {
-        let n = ctx.subs.count_for_db(&ctx.db).await;
-        if n >= sub_cap {
-            ctx.metrics
-                .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Subs);
-            return Err(RtDbError::quota_exceeded(format!(
-                "db '{}' has {} active subscription(s), limit is {sub_cap}",
-                ctx.db, n
-            )));
-        }
-    }
 
     ctx.subs
         .register(

@@ -584,7 +584,43 @@ placement is the point: a post-send backlog check can never fire while the
 fan-out keeps appending multi-MB snapshots behind a blocked writer, which is
 the unbounded-buffering OOM the round-1 adversarial campaign demonstrated
 (RT-001). A single send that stalls TCP for 30 s (`SEND_TIMEOUT`) drops the
-connection the same way.
+connection the same way. The queue holds wire text, not typed messages: a
+queued `serde_json::Value` cost several times its serialized size, so a
+ceiling accounted from serialized bytes bounded less memory than it claimed.
+Each subscription also owns an `OutboundSlot` — while its push is still
+queued, a newer result replaces it in place, so a lagging reader is owed one
+frame per subscription, not one per change (RT-022; every `queryUpdate` is
+the whole result, so only the latest matters). The writer loop serializes
+nothing; each frame is serialized once, at enqueue.
+
+The outbound caps bound what a connection may *queue*, not the memory a
+fan-out pass uses, and the latter is the dominant term for a popular query.
+A pass re-runs every affected subscription (`FAN_OUT_CONCURRENCY` at a time)
+and used to hold every `QueryResult` until the whole pass applied — a
+working set of (affected subscriptions × result size), several times the
+serialized size, however fast subscribers read. Each re-run is now reduced
+as soon as it finishes (`subs::Rerun`: the canonical result, the refreshed
+boundary, and the push text when one is owed), so a `QueryResult` lives only
+for its own re-run and at most `FAN_OUT_CONCURRENCY` exist at once; what
+the pass accumulates is two strings per subscription.
+
+Measured on the RT-022 shape (150 subscribers to one 500-row query, 50
+writers, a 256 MB server, release build), peak anonymous memory of the
+server:
+
+| Build                                  | 60 s load | 100 s load |
+| -------------------------------------- | --------- | ---------- |
+| outbound queue coalescing alone        | 254 MB    | 254 MB     |
+| + per-re-run reduction                 | 94 MB     | 118 MB     |
+| + per-re-run reduction, 2 malloc arenas | 82 MB    | —          |
+
+Before the reduction the server climbed to the container limit within about
+75 s and stayed pinned there. The queue change alone made no measurable
+difference: on loopback a subscriber's lag sits in kernel socket buffers and
+never reaches the server's queue. The remaining headroom is allocator
+retention — capping glibc's per-thread arenas (`MALLOC_ARENA_MAX=2`) saves
+another ~12 MB here — which trades memory for malloc contention and is left
+to the operator.
 
 **Credential-liveness sweep (`ws_liveness.rs`, RT-008)**: a WS connection
 authenticates once at the handshake and re-checks authorization per op
@@ -1106,9 +1142,10 @@ a shared instance.
   + `handle_migrate` + `snapshot::import_lines` (import-db and clone-db,
   checked before any DDL) (**not** in `ddl::push_schema`, which the test
   harness's `fresh_db` calls regardless of caps).
-- **Subs**: `SubscriptionManager::count_for_db` checked in
-  `handle_subscribe` before `register` (`SubscribeErr`, connection stays
-  open).
+- **Subs**: `SubscriptionManager::count_for_db` checked at the top of
+  `handle_subscribe` — before the initial query runs, not only before
+  `register` — so a refused subscribe costs no query and ships no result
+  (`SubscribeErr`, connection stays open).
 - **Storage**: a per-db usage cache (`quota::UsageCache`,
   `Arc<RwLock<HashMap>>` on `AppState` + cloned into `CommitterCtx`) measured
   by a `SUM(pg_total_relation_size)` query (heap + indexes + TOAST + the

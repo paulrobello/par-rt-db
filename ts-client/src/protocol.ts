@@ -798,6 +798,13 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: "authOk"; user: AuthedUser; protocolVersion?: number }
   | { type: "authErr"; error: RtDbErrorEnvelope }
+  | {
+      /** A protocol violation on an authenticated connection (undecodable,
+       * out-of-order, oversized, or over-rate frame). Sent once, then the
+       * socket closes with 4400 — not a credential failure. */
+      type: "protocolErr";
+      error: RtDbErrorEnvelope;
+    }
   | { type: "queryUpdate"; queryId: string; result: unknown }
   | { type: "mutateOk"; mutId: string; results: unknown[] }
   | { type: "mutateErr"; mutId: string; error: RtDbErrorEnvelope }

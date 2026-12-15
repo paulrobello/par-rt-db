@@ -528,6 +528,10 @@ public enum ServerMessage: Equatable, Codable, Sendable {
     case authOk(user: AuthedUser, protocolVersion: UInt32?)
     /// Authentication failed; the socket closes.
     case authErr(error: RtDbError)
+    /// A protocol violation on an authenticated connection (undecodable,
+    /// out-of-order, oversized, or over-rate frame). Sent once, then the
+    /// socket closes with 4400 — not a credential failure.
+    case protocolErr(error: RtDbError)
     /// A live query's new full result (sent only on change).
     case queryUpdate(queryId: String, result: JSONValue)
     /// Transaction applied; one entry per step.
@@ -598,6 +602,8 @@ public enum ServerMessage: Equatable, Codable, Sendable {
             )
         case "authErr":
             self = try .authErr(error: container.decode(RtDbError.self, forKey: .error))
+        case "protocolErr":
+            self = try .protocolErr(error: container.decode(RtDbError.self, forKey: .error))
         case "queryUpdate":
             self = try .queryUpdate(
                 queryId: container.decode(String.self, forKey: .queryId),
@@ -712,6 +718,9 @@ public enum ServerMessage: Equatable, Codable, Sendable {
             try container.encodeIfPresent(protocolVersion, forKey: .protocolVersion)
         case let .authErr(error):
             try container.encode("authErr", forKey: .type)
+            try container.encode(error, forKey: .error)
+        case let .protocolErr(error):
+            try container.encode("protocolErr", forKey: .type)
             try container.encode(error, forKey: .error)
         case let .queryUpdate(queryId, result):
             try container.encode("queryUpdate", forKey: .type)

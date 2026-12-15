@@ -451,6 +451,12 @@ sealed interface ServerMessage {
         override fun toJson() = jsonObj("type" to jsonStr("authErr"), "error" to error.toJson())
     }
 
+    /** A protocol violation on an authenticated connection; the socket then closes
+     * with 4400. Not a credential failure. */
+    data class ProtocolErr(val error: ErrorEnvelope) : ServerMessage {
+        override fun toJson() = jsonObj("type" to jsonStr("protocolErr"), "error" to error.toJson())
+    }
+
     data class QueryUpdate(val queryId: String, val result: JsonElement) : ServerMessage {
         override fun toJson() = jsonObj("type" to jsonStr("queryUpdate"), "queryId" to jsonStr(queryId), "result" to result)
     }
@@ -556,6 +562,7 @@ sealed interface ServerMessage {
                 when (tag) {
                     "authOk" -> AuthOk(AuthedUser.fromJson(o.req("user")), o.optInt("protocolVersion"))
                     "authErr" -> AuthErr(ErrorEnvelope.fromJson(o.req("error")))
+                    "protocolErr" -> ProtocolErr(ErrorEnvelope.fromJson(o.req("error")))
                     "queryUpdate" -> QueryUpdate(o.str("queryId"), o.raw("result") ?: wireFail("queryUpdate: missing field `result`"))
                     "mutateOk" -> MutateOk(o.str("mutId"), o.arr("results").toList())
                     "mutateErr" -> MutateErr(o.str("mutId"), ErrorEnvelope.fromJson(o.req("error")))

@@ -49,6 +49,20 @@ alter observable behavior on upgrade.
   error codes were added (`METHOD_NOT_ALLOWED`, `PAYLOAD_TOO_LARGE`), so
   a client that switches exhaustively on the code type needs both cases.
   Each change is detailed under Changed.
+- **WebSocket frame and close changes from adversarial round 1 (RT-024,
+  RT-030, RT-042, IMP-005, IMP-010).** A consumer that branches on frames
+  or close codes sees these differences after upgrade: a protocol violation
+  on an authenticated connection is reported as a new `protocolErr` frame
+  instead of `authErr` (the `4400` close is unchanged; `authErr` is now
+  only a credential failure); a frame over 64 KB is refused with an error
+  frame and `4400` instead of a bare disconnect; replies already owed to
+  the connection arrive before that error frame; a frame-rate burst timed
+  across a 10 s boundary is closed at the 201st frame instead of admitting
+  up to 399; a subscribe refused by `RTDB_MAX_SUBS_PER_DB` sends no
+  `queryUpdate` before its `subscribeErr`. A client that switches
+  exhaustively on server frame types needs the `protocolErr` case; one that
+  does not know it ignores it and sees the close. Each change is detailed
+  under Changed.
 - **Go DSL: `InsertIf` now returns `(Mutation, error)` (QA-008, `6a81591`).**
   A doc the JSON encoder cannot represent used to panic mid-builder; the
   error now returns instead, and the panic is confined to the new
@@ -1434,6 +1448,100 @@ alter observable behavior on upgrade.
   documented it upstream to par-mesh (SEC-005, `cc9ab0c`), and pinned the
   rate-limit clock and the lease-lock poll, fixing two Release-flake sources
   (`0f6a19c`).
+- **A subscribe refused by `RTDB_MAX_SUBS_PER_DB` ships no result
+  (adversarial round 1 RT-024).** The committer's Subscribe arm ran the
+  initial query and queued its `queryUpdate` before checking the per-db
+  subscription cap, so an over-cap client received a full result and then
+  `subscribeErr` `QUOTA_EXCEEDED` for the same `queryId` — data that was
+  never kept live — and every refused subscribe still cost one query. The
+  cap check now runs first: an over-cap subscribe is answered with
+  `subscribeErr` alone and runs no query.
+- **The WebSocket frame-rate limit is a true rolling window (adversarial
+  round 1 RT-042).** README promises `200 frames per rolling 10 s window`,
+  but the per-connection limiter counted frames in a fixed 10 s window that
+  reset on its boundary, so 199 frames just before it and 200 just after it
+  — 399 in 600 ms — were all admitted: twice the documented rate, on every
+  boundary. The limiter now keeps the arrival time of the last 200 frames
+  and refuses any frame that lands within 10 s of 200 earlier ones. A steady
+  client is unaffected; only a burst timed across a boundary is.
+- **Subscription pushes no longer stack up for a lagging connection, and the
+  outbound queue stores wire text (adversarial round 1 RT-022 — suspected
+  cause corrected).** Each subscription now has one
+  slot in its connection's outbound queue: until the writer has sent the
+  previous `queryUpdate`, a newer result replaces it, so a reader that has
+  fallen behind is owed one frame per subscription instead of one per change
+  (every `queryUpdate` carries the whole result, so nothing is lost). The
+  queue also holds the serialized frame rather than the typed message — a
+  queued `serde_json::Value` cost several times its serialized size, so the
+  16 MB per-connection ceiling bounded less memory than it claimed — and
+  each frame is serialized once instead of twice. RT-022 blamed the
+  outbound queue for the server OOM at a 256 MB limit; measured on that
+  workload these changes make no difference to memory, because the growth
+  is the fan-out pass's working set plus allocator arena retention, not
+  queued frames. See `docs/ARCHITECTURE.md` (Outbound slow-client policy)
+  for the measurements; the fan-out change in the next entry is what
+  brings the memory down.
+- **A fan-out pass no longer holds every subscriber's result until the
+  slowest one finishes (adversarial round 1 RT-022).** This is where the
+  memory RT-022 reported was actually going. A write re-runs every affected
+  subscription 16 at a time and kept each `QueryResult` — a document tree
+  several times its serialized size — until the whole pass applied, so the
+  pass's working set was (affected subscriptions × result size) however fast
+  subscribers read, and glibc's per-thread arenas retained what it freed.
+  Each re-run is now reduced the moment it finishes (canonical result,
+  refreshed boundary, and the push text when one is owed), so a result
+  lives only for its own re-run. Measured on the RT-022 workload (150
+  subscribers to one 500-row query, 50 writers, 256 MB server, release
+  build), peak anonymous memory: 254 MB → 94 MB over 60 s, and 254 MB
+  (pinned at the container limit) → 118 MB over 100 s. Write latency and
+  the subscribers' delivered updates were unchanged between the runs. The
+  push protocol and the skip-verification bookkeeping are untouched; the
+  `sub_invalidation_test` matrix pins the boundary refresh.
+- **A protocol violation on an authenticated WebSocket is reported as
+  `protocolErr`, not `authErr` (adversarial round 1 IMP-010).** Every
+  post-auth violation — an undecodable frame, an unknown frame type, an
+  out-of-order `auth`, a binary frame, an oversized frame, the frame-rate
+  limit — was answered with `authErr` before the `4400` close, although the
+  credentials were fine. A client that treats `authErr` as terminal for its
+  credentials misread it: the ts-client, for one, dropped to
+  `unauthenticated` and stopped reconnecting. These are now a new server
+  frame, `{"type":"protocolErr","error":{code,message}}`; the socket still
+  closes with `4400`. The message for a frame that failed to decode now
+  names the frame and carries serde's text with the path to the field
+  (`malformed subscribe frame: query.limit: unknown field `limit`,
+  expected ...`) instead of a fixed "malformed message". **A new server
+  frame type:** the six clients'
+  wire modules all know it (pinned by the `wire-corpus.json`
+  `server_messages` section), and a client that does not recognize it
+  ignores it and sees the close. `authErr` is unchanged where it is
+  literally true: before `authOk`, and for a credential revoked or expired
+  since the handshake.
+- **Replies already owed to a WebSocket client are delivered before the
+  error that closes its connection (adversarial round 1 IMP-005).** When the
+  server dropped a connection for a protocol violation or a revoked
+  credential, it wrote the error frame straight to the socket, past the
+  outbound queue. Everything still queued behind it was discarded: in the
+  campaign's 201-ping test 168 of 200 pongs arrived, and for a client that
+  had sent a mutation and then a bad frame the `mutateOk` of a write that
+  HAD been applied was lost, leaving the client unable to tell whether it
+  committed. The error is now the connection's last queued frame, so the
+  queue drains in order — earlier replies, then the error, then the close —
+  and no further frame from that client is handled once the error is
+  queued. The queue is bounded (1024 frames, 16 MB) and each send keeps its
+  30 s timeout, so the drain cannot hold a stalled connection open.
+- **An oversized `/sync` frame gets the documented `4400`, not a silent
+  disconnect (adversarial round 1 RT-030).** README's connection-limits
+  table promises `4400` for a frame over 64 KB. The WebSocket protocol layer
+  was set to the same 64 KB limit and rejected the frame first, so the
+  application's check never ran: the socket was dropped with no close frame
+  (the client sees `1006`, indistinguishable from a network drop, which
+  invites a reconnect-and-resend loop), and before `authOk` the client was
+  told `UNAUTHORIZED`. An oversized frame is now answered with the error
+  frame and `4400` (`protocolErr` after `authOk`, `authErr` before it),
+  naming `frame too large`. The cap itself is unchanged at 64 KB; the
+  protocol layer's limit moved to 128 KB so the oversized frame reaches the
+  handler whole, and a frame past that is refused the same way as best
+  effort.
 
 ### Security
 

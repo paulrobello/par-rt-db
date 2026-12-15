@@ -419,9 +419,10 @@ async fn drain_initial(rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::Out
         .await
         .expect("initial QueryUpdate should arrive")
         .expect("channel not closed");
+    let msg = frame.into_msg().expect("queued frame decodes");
     assert!(
-        matches!(frame.msg, ServerMessage::QueryUpdate { .. }),
-        "expected initial QueryUpdate, got {frame:?}"
+        matches!(msg, ServerMessage::QueryUpdate { .. }),
+        "expected initial QueryUpdate, got {msg:?}"
     );
 }
 
@@ -515,7 +516,8 @@ async fn fan_out_does_not_push_cross_user_rows() -> anyhow::Result<()> {
         .await
         .expect("bob should receive his new row")
         .expect("bob channel closed")
-        .msg;
+        .into_msg()
+        .expect("queued frame decodes");
     let bob_titles: Vec<String> = match bob_msg {
         // `QueryResult::Docs` is `#[serde(untagged)]` and serializes to a bare
         // JSON array of docs — parse it as such (QueryResult is serialize-only).
@@ -2347,12 +2349,14 @@ async fn collab_fan_out_reaches_owner_and_collaborator() -> anyhow::Result<()> {
         .await
         .expect("alice (owner) should receive the shared row")
         .expect("alice channel closed")
-        .msg;
+        .into_msg()
+        .expect("queued frame decodes");
     let bob_msg = timeout(Duration::from_secs(2), bob_rx.recv())
         .await
         .expect("bob (collaborator) should receive the shared row")
         .expect("bob channel closed")
-        .msg;
+        .into_msg()
+        .expect("queued frame decodes");
     for (who, msg) in [("alice", alice_msg), ("bob", bob_msg)] {
         let titles: Vec<String> = match msg {
             ServerMessage::QueryUpdate { result, .. } => {
