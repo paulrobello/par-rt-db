@@ -831,6 +831,12 @@ alter observable behavior on upgrade.
   epoch-ms expiry arithmetic and every admin/OAuth session was born
   expired. The patch (and the `RTDB_SESSION_TTL_DAYS` env seed) now cap
   the TTL at 3650 days; above that the patch answers 400.
+- **Share-grant signed URLs die with the grant (adversarial round 1
+  RT-028).** `GET /share/{token}/signed-url` kept minting after the granted
+  row was deleted (the doc share already answered the generic rejection),
+  and a minted URL's expiry (up to 7 days) outlived the grant. The mint now
+  re-verifies the granted doc (gone row → generic 401) and clamps the
+  URL's expiry to the grant's own.
 - **NUL (U+0000) is rejected with a 4xx envelope on every surface (adversarial
   round 1 RT-012).** Postgres text/jsonb cannot store U+0000; a NUL in a doc
   string or object key, an index eq or filter value, or search text used to

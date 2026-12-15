@@ -664,3 +664,67 @@ async fn sec302_user_cannot_mint_grant_naming_another_users_blob() -> anyhow::Re
     assert_eq!(resp.status(), 200);
     Ok(())
 }
+
+// ===== RT-028: a signed URL must not be mintable once the granted row is
+// deleted, and a minted URL must not outlive the grant's own expiry
+// (adversarial round 1). =====
+
+#[tokio::test]
+async fn signed_url_mint_dies_with_row_and_is_clamped_to_grant_expiry() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let doc_id = insert_project(addr, &db, &token, "shared").await;
+    let (blob_a, _) = seed_blob(&state, &db, b"rt028-a").await;
+
+    // 60s grant; request a 7-day signed URL.
+    let grant = mint_grant(
+        addr,
+        &db,
+        &token,
+        serde_json::json!({
+            "table": "projects",
+            "id": doc_id,
+            "blobId": blob_a,
+            "ttlSeconds": 60,
+        }),
+    )
+    .await;
+    let share = grant["token"].as_str().expect("token").to_string();
+    let grant_exp = grant["expiresAt"].as_i64().expect("grant exp");
+
+    let resp = reqwest::get(format!(
+        "http://{addr}/share/{share}/signed-url?ttlSeconds=604800"
+    ))
+    .await?;
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await?;
+    let url_exp = body["expiresAt"].as_i64().expect("url exp");
+    assert!(
+        url_exp <= grant_exp,
+        "minted URL expiry {url_exp} outlives grant expiry {grant_exp}"
+    );
+
+    // Delete the granted row; the mint (and the doc share) must die with it.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "db": db,
+            "txn": {"steps": [{"op": "delete", "table": "projects", "id": doc_id}]}
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+
+    let resp = reqwest::get(format!("http://{addr}/share/{share}/signed-url")).await?;
+    assert_eq!(
+        resp.status(),
+        401,
+        "mint after row delete must be the generic rejection"
+    );
+    let resp = reqwest::get(format!("http://{addr}/share/{share}")).await?;
+    assert_eq!(resp.status(), 401, "doc share after row delete stays 401");
+    Ok(())
+}

@@ -115,6 +115,9 @@ struct Grant {
     table_name: String,
     doc_id: String,
     blob_id: Option<String>,
+    /// RT-028: carried so signed-URL mints can clamp the URL's expiry to the
+    /// grant's own lifetime (a minted URL must not outlive its grant).
+    expires_at: i64,
 }
 
 /// Validates `token` against the grants table. Every failure mode collapses to
@@ -158,6 +161,7 @@ async fn resolve_grant(state: &Arc<AppState>, token: &str) -> Result<Grant, RtDb
         table_name,
         doc_id,
         blob_id,
+        expires_at,
     })
 }
 
@@ -416,12 +420,31 @@ pub(crate) async fn share_signed_url_handler(
     if owner != grant.db {
         return Err(grant_rejected());
     }
+    // RT-028: the granted DOC is the grant's anchor — the doc share answers
+    // the generic rejection once the row is deleted, and this mint must
+    // too (a signed URL for a blob whose granting row is gone is exactly
+    // the leak this handler exists to prevent).
+    if read_doc_as(
+        &state,
+        &grant.db,
+        &grant.table_name,
+        &grant.doc_id,
+        &PrincipalCtx::bypass(),
+    )
+    .await?
+    .is_none()
+    {
+        return Err(grant_rejected());
+    }
     let ttl = q
         .get("ttlSeconds")
         .and_then(|v| v.parse::<i64>().ok())
         .map(|v| v.clamp(1, signed_url::MAX_SIGNED_URL_TTL_SECS as i64) as u64)
         .unwrap_or(signed_url::DEFAULT_SIGNED_URL_TTL_SECS);
     let exp = now_ms() + (ttl as i64) * 1000;
+    // RT-028: a minted URL must not outlive the grant — clamp to the
+    // grant's own expiry so revocation/expiry bounds the URL's life.
+    let exp = exp.min(grant.expires_at);
     let sig = signed_url::sign(&state.limits.signed_url_key, &blob_id, exp, "");
     let base = state.config.public_url.trim_end_matches('/');
     Ok(Json(SignedUrlResponse {
