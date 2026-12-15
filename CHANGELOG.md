@@ -692,6 +692,16 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **`RTDB_IMAGE_MAX_PIXELS` caps pixels (adversarial round 1 RT-027).** The
+  transform path bounded a source only by its decode budget of four bytes
+  per pixel, so a 100 MP grayscale PNG (one byte per pixel) and a 32.5 MP
+  RGB PNG both decoded under the default 25 MP cap: up to four times the
+  configured pixel count, from a ~95 KB upload, on an unauthenticated
+  route. The image header is now read first and a source over the pixel
+  count is refused with `400 BAD_REQUEST` ("image exceeds max pixels for
+  transform") before any pixel is decoded, whatever its color type. The
+  byte budget stays as a second guard. A source at or under the cap
+  transforms as before.
 - **An over-cap database accepts delete-only mutations (adversarial round 1
   RT-026).** `maxStorageBytesPerDb` was checked on every mutation before it
   ran, whatever its steps, so a database already over the cap (the cap was

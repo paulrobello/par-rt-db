@@ -1028,7 +1028,10 @@ subscriptions.
   READ-TIME capability on both serve routes
   (`?w=&h=&fit=cover|contain|scale-down&q=&format=jpeg|png|auto`), gated by
   `RTDB_IMAGE_*` boot config (`RTDB_IMAGE_TRANSFORMS_ENABLED` kill switch,
-  `RTDB_IMAGE_MAX_DIM`/`RTDB_IMAGE_MAX_PIXELS` decode caps,
+  `RTDB_IMAGE_MAX_DIM`/`RTDB_IMAGE_MAX_PIXELS` decode caps — the pixel cap
+  is a source pixel count, checked against the image header before any
+  pixel is decoded, so a grayscale source does not decode to four times it
+  (RT-027); the 4-bytes-per-pixel `max_alloc` stays as a second guard;
   `RTDB_IMAGE_CACHE_BYTES`, `RTDB_IMAGE_CONCURRENCY`,
   `RTDB_IMAGE_DEFAULT_QUALITY`); a request with no transform params is a
   zero-overhead passthrough, a transformed response carries
