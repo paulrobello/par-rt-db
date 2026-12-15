@@ -658,6 +658,31 @@ async fn apply_eval_expr(
             );
             bind_execute(&update_sql, &all_binds, tx).await?;
 
+            // RT-011: the UPDATE wrote SQL-evaluated values the Rust side
+            // never saw. Re-read the touched docs and run the same value +
+            // constraint validation the write path enforces on `{set}` — a
+            // violation fails the whole migrate txn (naming the field/doc),
+            // so migrated rows can never sit outside their declared type or
+            // bounds.
+            if let Some(ty) = derived_table.fields.get(set) {
+                let id_list: Vec<String> = ids.clone();
+                let rows = sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(
+                    format!("SELECT id, doc FROM \"{schema_name}\".\"{t}\" WHERE id = ANY($1)"),
+                ))
+                .bind(&id_list)
+                .fetch_all(&mut **tx)
+                .await?;
+                for (id, doc) in rows {
+                    let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
+                    if !crate::schema::validate_value(ty, v) {
+                        return Err(RtDbError::schema(format!(
+                            "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
+                        )));
+                    }
+                    check_constraints_for_field(derived_table, set, v)?;
+                }
+            }
+
             restamp_computed_fields(
                 tx,
                 schema_name,

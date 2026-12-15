@@ -1,0 +1,30 @@
+{
+  "name": "migrate-evalexpr-undeclared-set-rejected",
+  "$comment": "RT-011 (adversarial round 1): migrate evalExpr's 'set' must name a field DECLARED on the table — the old allowance for populating an undeclared key let a migrate write arbitrary keys into docs and bypass the type/constraint validation the declared-field write path enforces. Plan-time rejection (BAD_REQUEST). An op.migrate error case: only the code is asserted, never the message.",
+  "schema": {
+    "tables": {
+      "u": {
+        "fields": {
+          "name": { "type": "string" },
+          "upper": { "type": "optional", "inner": { "type": "string" } }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [{ "name": "ada" }],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "evalExpr",
+          "table": "u",
+          "set": "ghost",
+          "expr": { "op": "literal", "value": 1 }
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": { "error": { "code": "BAD_REQUEST" } }
+}

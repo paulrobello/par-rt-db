@@ -324,13 +324,23 @@ fn plan_eval_expr(
     where_clause: Option<&CondSource>,
 ) -> Result<(), RtDbError> {
     let t = table_mut(schema, table)?; // table must exist
-    // `set` is a field path; the field need not exist (evalExpr may populate a
-    // new key the caller adds via a later additive push), but the name must be
-    // a valid identifier. It is interpolated into the `jsonb_set` key literal,
-    // so a stray quote or backslash would otherwise break the SQL string.
+    // RT-011: `set` must name a field DECLARED on the table (after any
+    // preceding ops of this migrate have been applied to the plan schema — an
+    // addField earlier in the directive list counts). The old allowance for
+    // populating an undeclared key ("add it via a later additive push") let a
+    // migrate write arbitrary undeclared keys into docs and bypassed the
+    // type/constraint validation the declared-field write path enforces; a
+    // populate flow must add the field (e.g. `optional<string>`) first. The
+    // name is interpolated into the `jsonb_set` key literal, so the
+    // identifier check stays.
     if !crate::schema::is_valid_identifier(set, crate::schema::MAX_FIELD_NAME_LEN) {
         return Err(RtDbError::bad_request(format!(
             "evalExpr 'set' must be a valid field name, got '{set}'"
+        )));
+    }
+    if !t.fields.contains_key(set) {
+        return Err(RtDbError::bad_request(format!(
+            "evalExpr 'set' names undeclared field '{set}' on table '{table}' —              add the field (addFields) before migrating into it"
         )));
     }
     // ENH-020 / SEC-107: a typed `ValueExpr` payload is validated here — every
