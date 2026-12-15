@@ -38,6 +38,20 @@ alter observable behavior on upgrade.
   error codes were added (`METHOD_NOT_ALLOWED`, `PAYLOAD_TOO_LARGE`), so
   a client that switches exhaustively on the code type needs both cases.
   Each change is detailed under Changed.
+- **WebSocket frame and close changes from adversarial round 1 (RT-024,
+  RT-030, RT-042, IMP-005, IMP-010).** A consumer that branches on frames
+  or close codes sees these differences after upgrade: a protocol violation
+  on an authenticated connection is reported as a new `protocolErr` frame
+  instead of `authErr` (the `4400` close is unchanged; `authErr` is now
+  only a credential failure); a frame over 64 KB is refused with an error
+  frame and `4400` instead of a bare disconnect; replies already owed to
+  the connection arrive before that error frame; a frame-rate burst timed
+  across a 10 s boundary is closed at the 201st frame instead of admitting
+  up to 399; a subscribe refused by `RTDB_MAX_SUBS_PER_DB` sends no
+  `queryUpdate` before its `subscribeErr`. A client that switches
+  exhaustively on server frame types needs the `protocolErr` case; one that
+  does not know it ignores it and sees the close. Each change is detailed
+  under Changed.
 - **Go DSL: `InsertIf` now returns `(Mutation, error)` (QA-008, `6a81591`).**
   A doc the JSON encoder cannot represent used to panic mid-builder; the
   error now returns instead, and the panic is confined to the new
