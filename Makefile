@@ -29,6 +29,18 @@ SWIFT_SKIP := @echo "Skipping swift-client (non-Darwin host)"
 SWIFT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),$(1),$(SWIFT_SKIP))
 SWIFT_CLIENT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),cd swift-client && $(1),$(SWIFT_SKIP))
 
+# One retry, twice: Maven Central (and plugins.gradle.org, which proxies it)
+# intermittently 429s fresh CI runners fetching pinned artifacts — the jacoco
+# agent (run 49478234170), the kotlin-gradle-plugins-bom (run 49618563418,
+# configure-phase resolution failures included, which no task-level retry
+# catches). The outage window is seconds to minutes, so back off 60s then 120s
+# and retry the whole gradle invocation. Every kotlin-client gradle leg in the
+# composite targets and per-package targets goes through this helper; a bare
+# inline call bypasses the retry.
+define kgradle
+	cd kotlin-client && ./gradlew --console=plain $(1) || (sleep 60 && cd kotlin-client && ./gradlew --console=plain $(1)) || (sleep 120 && cd kotlin-client && ./gradlew --console=plain $(1))
+endef
+
 # Pinned Swift tool versions (the scanner-version convention: cargo-audit 0.22.2,
 # pip-audit 2.10.1, govulncheck v1.8.0 are pinned the same way). A newer
 # swiftformat reformats code the pinned one accepts (0.64.x rewrote six files
@@ -88,7 +100,7 @@ build: ts-client-build go-client-install
 	cd rust-client && cargo build --all-features
 	cd cli && cargo build --all-features
 	cd dashboard && bun run build
-	cd kotlin-client && ./gradlew --console=plain build -x test
+	$(call kgradle,build -x test)
 	$(call SWIFT_IF_DARWIN,swift build)
 
 # Fails when the installed swiftformat/swiftlint differ from the pinned
@@ -123,7 +135,7 @@ lint: swift-tool-versions-check
 	cd python-client && uv run ruff check .
 	cd go-client && go vet ./...
 	cd go-client && go vet -tags live ./...
-	cd kotlin-client && ./gradlew --console=plain compileKotlin compileTestKotlin
+	$(call kgradle,compileKotlin compileTestKotlin)
 	$(call SWIFT_CLIENT_IF_DARWIN,swiftlint --strict)
 
 # ARC-014: workspace-level typecheck. The former `cargo check --workspace
@@ -136,7 +148,7 @@ typecheck: ts-dist-preflight ts-client-build
 	cd dashboard && bun run typecheck
 	cd python-client && uv run pyright
 	cd go-client && go vet ./...
-	cd kotlin-client && ./gradlew --console=plain compileKotlin compileTestKotlin
+	$(call kgradle,compileKotlin compileTestKotlin)
 	$(call SWIFT_IF_DARWIN,swift build)
 
 dev-db-up:
@@ -217,7 +229,7 @@ endif
 	cd dashboard && bun run test
 	cd python-client && uv run pytest -q
 	cd go-client && go test ./...
-	cd kotlin-client && ./gradlew --console=plain test
+	$(call kgradle,test)
 	$(call SWIFT_IF_DARWIN,swift test)
 
 # ENH-050: measured line coverage, report-only — no thresholds, and never part
@@ -293,7 +305,7 @@ coverage-go:
 # test, so the report leg never skips the tests that feed it.
 coverage-kotlin:
 	@mkdir -p target/coverage
-	cd kotlin-client && ./gradlew --console=plain jacocoTestReport
+	$(call kgradle,jacocoTestReport)
 	./scripts/coverage-floor-check.sh kover kotlin-client/build/reports/jacoco/test/jacocoTestReport.xml dev.parrtdb.inmemory $(ENGINE_FLOOR_KOTLIN)
 
 coverage-swift:
@@ -582,17 +594,15 @@ kotlin-client-install:
 	cd kotlin-client && ./gradlew --console=plain --version
 
 kotlin-client-build:
-	cd kotlin-client && ./gradlew --console=plain build -x test
+	$(call kgradle,build -x test)
 
 kotlin-client-lint:
-	cd kotlin-client && ./gradlew --console=plain compileKotlin compileTestKotlin
+	$(call kgradle,compileKotlin compileTestKotlin)
 
 kotlin-client-typecheck: kotlin-client-lint
 
 kotlin-client-test:
-	@# One retry: Maven Central intermittently 429s fresh runners fetching the
-	@# pinned jacoco agent (run 49478234170); the outage window is short.
-	cd kotlin-client && ./gradlew --console=plain test || (sleep 45 && cd kotlin-client && ./gradlew --console=plain test)
+	$(call kgradle,test)
 
 kotlin-client-checkall: kotlin-client-lint kotlin-client-test
 
