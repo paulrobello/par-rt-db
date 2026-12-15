@@ -732,7 +732,10 @@ and swapable via `PATCH /admin/config` without a restart): `allowed_origins`,
 per-database quota caps `max_tables_per_db` / `max_storage_bytes_per_db` /
 `max_subs_per_db` (`0` = unlimited, ENH-011), `change_log_max_rows`
 (durable change-feed retention), and the rate-limit ceilings
-`per_token_rpm` / `per_db_rpm` (`0` = unlimited). **Once any `PATCH /admin/config` has been
+`per_token_rpm` / `per_db_rpm` (`0` = unlimited). Their env knobs are validated
+at boot like every other numeric `RTDB_*` knob: an unparseable value, or one
+`PATCH /admin/config` would reject, fails startup naming the variable (a
+rate-limit typo used to read as `0`, i.e. unlimited). **Once any `PATCH /admin/config` has been
 applied, the persisted row is overlaid onto env on every boot — env edits to
 these ten settings stop taking effect; change them via `PATCH /admin/config`
 or the dashboard Settings page.** The full set of boot-time vars —

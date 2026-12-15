@@ -204,6 +204,8 @@ async fn invalid_patches_are_400_and_change_nothing() -> anyhow::Result<()> {
 
     let cases: Vec<serde_json::Value> = vec![
         serde_json::json!({"sessionTtlDays": 0}),
+        serde_json::json!({"idempotencyTtlMs": 0}),
+        serde_json::json!({"idempotencyTtlMs": -1}),
         serde_json::json!({"maxFileSize": 0}),
         serde_json::json!({"maxFileSize": 2 * 1024 * 1024 * 1024u64 + 1}),
         serde_json::json!({"allowedOrigins": ["https://ok.example", "not-an-origin"]}),
@@ -234,6 +236,19 @@ async fn invalid_patches_are_400_and_change_nothing() -> anyhow::Result<()> {
         hot_after, hot_before,
         "rejected PATCHes must not change any hot value"
     );
+
+    // RT-021: these rules are shared with the env seed (`HotConfig::from_env`),
+    // so the message a PATCH returns is the one a boot with the same value in
+    // `RTDB_IDEMPOTENCY_TTL_MS` exits with.
+    let resp = admin_patch(
+        addr,
+        "/admin/config",
+        serde_json::json!({"idempotencyTtlMs": -1}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = resp.json().await?;
+    assert_eq!(error["message"], "idempotencyTtlMs must be > 0");
     Ok(())
 }
 

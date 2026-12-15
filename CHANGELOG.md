@@ -124,6 +124,23 @@ alter observable behavior on upgrade.
   now be limited on its own. The `rtdb_auth.rate_counters` table schema is
   unchanged (the route folds into `key_text`), so multi-instance deploys need no
   migration.
+- **A malformed hot-config env knob now fails boot (adversarial round 1
+  RT-021).** The ten hot settings' env knobs (`RTDB_ALLOWED_ORIGINS`,
+  `RTDB_SESSION_TTL_DAYS`, `RTDB_MAX_FILE_SIZE`, `RTDB_IDEMPOTENCY_TTL_MS`,
+  `RTDB_MAX_TABLES_PER_DB`, `RTDB_MAX_STORAGE_BYTES_PER_DB`,
+  `RTDB_MAX_SUBS_PER_DB`, `RTDB_CHANGE_LOG_MAX_ROWS`,
+  `RTDB_RATE_LIMIT_PER_TOKEN_RPM`, `RTDB_RATE_LIMIT_PER_DB_RPM`) parsed with
+  `unwrap_or(default)`, so a typo silently became the default — for the two
+  rate limits `0`, i.e. unlimited, while `RTDB_IDEMPOTENCY_TTL_MS=-1` disabled
+  mutation dedup outright. They now go through `env_parsed` like every other
+  numeric knob and are held to the field rules `PATCH /admin/config` applies,
+  which the handler and the env seed now share; boot exits naming the
+  variable. PATCH responses are unchanged. **Migration:** a deployment that
+  boots today on a value PATCH rejects must fix it before upgrading —
+  `RTDB_SESSION_TTL_DAYS` below 1, `RTDB_IDEMPOTENCY_TTL_MS` at or below 0,
+  `RTDB_MAX_FILE_SIZE` at 0 or above the 2 GiB hard ceiling (previously
+  clamped silently), or a malformed `RTDB_ALLOWED_ORIGINS` entry. The error
+  names the variable and the remedy.
 
 ### Added
 

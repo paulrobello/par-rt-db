@@ -1,9 +1,10 @@
 //! Configuration — boot-time `Config` (env-sourced, immutable) and
 //! runtime-mutable `HotConfig` (held on `AppState` as `Arc<ArcSwap<HotConfig>>`,
-//! persisted in a single-row `rtdb_config` table). The eight hot settings —
+//! persisted in a single-row `rtdb_config` table). The ten hot settings —
 //! `allowed_origins`, `session_ttl_days`, `max_file_size`, `idempotency_ttl_ms`,
-//! and the quota/change-log caps `max_tables_per_db`, `max_storage_bytes_per_db`,
-//! `max_subs_per_db`, `change_log_max_rows`
+//! the quota/change-log caps `max_tables_per_db`, `max_storage_bytes_per_db`,
+//! `max_subs_per_db`, `change_log_max_rows`, and the rate-limit ceilings
+//! `per_token_rpm`, `per_db_rpm`
 //! — swap live via `PATCH /admin/config` with no restart; the `CorsLayer` origin
 //! check re-reads `allowed_origins` per request. `GET /admin/config` is
 //! structurally redacted (secrets surface as configured-bools, never values).
@@ -17,6 +18,10 @@ mod storage;
 pub use backup::BackupConfig;
 pub(crate) use hot::HARD_MAX_FILE_SIZE;
 pub use hot::{HotConfig, load_hot, reload_hot_into, save_hot};
+pub(crate) use hot::{
+    check_idempotency_ttl_ms, check_max_file_size, check_session_ttl_days,
+    normalize_change_log_max_rows,
+};
 pub use limits::LimitsConfig;
 pub use multi_instance::MultiInstanceConfig;
 pub use oauth::{

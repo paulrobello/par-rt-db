@@ -1005,7 +1005,10 @@ Common operator symptoms on the live deploy:
 - **Boot fails on a malformed numeric env value.** Every `RTDB_*` knob parsed
   as a number (timeouts, caps, intervals) aborts startup naming the offending
   variable — fix the value in `.env`; the server does not silently fall back
-  to the default.
+  to the default. The ten hot settings' knobs are included and go further:
+  any value `PATCH /admin/config` would reject (a negative
+  `RTDB_IDEMPOTENCY_TTL_MS`, a `0` session TTL, a `maxFileSize` over the
+  2 GiB ceiling) fails startup the same way.
 - **Boot fails with `RTDB_BACKUP_CRON=… is not a usable 5-field cron
   expression`.** The backup cron is checked at startup while
   `RTDB_BACKUP_ENABLED=true`. Fix the expression, or unset it for the default
