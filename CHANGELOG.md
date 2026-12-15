@@ -21,6 +21,23 @@ alter observable behavior on upgrade.
 
 ### Breaking
 
+- **HTTP status and error-code changes from adversarial round 1 (RT-016,
+  RT-019, RT-020, RT-035, IMP-007, IMP-012, IMP-013).** A consumer that
+  branches on a status or a code sees these differences after upgrade: an
+  upload over `RTDB_MAX_FILE_SIZE` is `413 PAYLOAD_TOO_LARGE` (was `400
+  BAD_REQUEST`); a request during a Postgres outage is `503 OVERLOADED`
+  (was `500 INTERNAL`); a NUL character in any string is `400 BAD_REQUEST`
+  (was `500 INTERNAL`); an unknown path under `/api`, `/admin`, `/auth`,
+  `/share` or `/storage/` is `404 NOT_FOUND` (was a 200 dashboard shell
+  when `RTDB_STATIC_DIR` is set); a wrong method is `405
+  METHOD_NOT_ALLOWED` with a JSON body (was an empty 405); a present but
+  malformed `X-Rtdb-Protocol` header and a non-integer `ttlSeconds` are
+  `400 BAD_REQUEST` (were silently read as version 1 and as the default
+  TTL); axum's
+  plain-text extractor rejections are JSON `400 BAD_REQUEST`. Two wire
+  error codes were added (`METHOD_NOT_ALLOWED`, `PAYLOAD_TOO_LARGE`), so
+  a client that switches exhaustively on the code type needs both cases.
+  Each change is detailed under Changed.
 - **Go DSL: `InsertIf` now returns `(Mutation, error)` (QA-008, `6a81591`).**
   A doc the JSON encoder cannot represent used to panic mid-builder; the
   error now returns instead, and the panic is confined to the new
