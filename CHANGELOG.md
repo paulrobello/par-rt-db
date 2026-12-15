@@ -796,6 +796,12 @@ alter observable behavior on upgrade.
   `a_b.c` and `a.b_c` both map to schema-scoped `i_a_b_c` and the second
   CREATE INDEX failed at apply time with an opaque 500. Push validation now
   rejects the collision naming the physical name.
+- **Dependency and CI-audit pins (`c52c1b7`, `940f4cf`, `9977278`,
+  `a5e6bfe`).** ecdsa bumped to 0.17.1 clearing RUSTSEC-2026-0675 and the
+  serde trio moved off yanked 1.0.229; the go toolchain is pinned to
+  go1.27.5 clearing the net/http2 stdlib advisories, govulncheck runs with
+  `GOTOOLCHAIN=auto`, and the kotlin jacoco plugin resolves 0.8.12 from
+  Maven Central.
 - **A revoked WS credential no longer keeps a live presence session
   (adversarial round 1 RT-008).** `presenceState` published with no per-op
   authorization re-check (join had one), and the presence fan-out delivered
