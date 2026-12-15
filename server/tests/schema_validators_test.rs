@@ -535,3 +535,33 @@ async fn non_injective_physical_index_names_are_rejected_at_push() {
         .await
         .expect("injective names accepted");
 }
+
+// RT-015 (adversarial round 1): delete-db drops the db's schema (taking the
+// per-db side tables with it), but the ddl ENSURE_REGISTRY memoized the
+// successful per-pool init — so recreating the SAME name skipped
+// ensure_table and every read/capture hit a missing table (500 on
+// push-schema) until server restart. drop-db now evicts the registry
+// entries for the dropped name.
+#[tokio::test]
+async fn delete_then_recreate_same_name_pushes_cleanly() {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create v1");
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {"items": {"fields": {"k": {"type": "string"}}}}
+    }))
+    .expect("parse schema");
+    // Exercise the schema-history capture path so the registry cell is warm.
+    ddl::push_schema(&state.pool, &name, schema.clone())
+        .await
+        .expect("push v1");
+    db::drop_database(&state.pool, &name).await.expect("drop");
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create v2");
+    ddl::push_schema(&state.pool, &name, schema)
+        .await
+        .expect("push on the recreated db must not hit the dropped schema");
+}

@@ -322,6 +322,10 @@ pub async fn drop_database_if(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // RT-015: the schema (and its per-db side tables) is gone — evict the
+    // warm ensure-registry cells for this name so a recreate starts fresh
+    // instead of skipping ensure_table against the dropped schema.
+    crate::ddl::evict_ensure_registry(name);
     Ok(())
 }
 
