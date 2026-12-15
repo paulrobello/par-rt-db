@@ -938,8 +938,8 @@ struct AdminClientTests {
         #expect(config.hot.perDbRpm == 6000)
         #expect(config.hotSources == HotSources(
             allowedOrigins: "env", sessionTtlDays: "env", maxFileSize: "persisted", idempotencyTtlMs: "env",
-            maxTablesPerDb: "persisted", maxStorageBytesPerDb: "env", maxSubsPerDb: "env", changeLogMaxRows: "persisted",
-            perTokenRpm: "env", perDbRpm: "env"
+            maxTablesPerDb: "persisted", maxStorageBytesPerDb: "env",
+            maxSubsPerDb: "env", changeLogMaxRows: "persisted", perTokenRpm: "env", perDbRpm: "env"
         ))
         #expect(config.admins.isEmpty)
     }
