@@ -1368,8 +1368,10 @@ alter observable behavior on upgrade.
   lives only for its own re-run. Measured on the RT-022 workload (150
   subscribers to one 500-row query, 50 writers, 256 MB server, release
   build), peak anonymous memory: 254 MB → 94 MB over 60 s, and 254 MB
-  (pinned at the container limit) → 118 MB over 100 s. Write latency and
-  the subscribers' delivered updates were unchanged between the runs. The
+  (pinned at the container limit) → 118 MB over 100 s. The before and after
+  runs wrote to the same range (270–470 writes, unbenchmarked, so latency
+  is not compared) and each subscriber was delivered the same range of
+  updates (240–290), so the drop is the working set, not less work. The
   push protocol and the skip-verification bookkeeping are untouched; the
   `sub_invalidation_test` matrix pins the boundary refresh.
 - **A protocol violation on an authenticated WebSocket is reported as
