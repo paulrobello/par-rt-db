@@ -150,6 +150,19 @@ export interface HotConfig {
   perDbRpm?: number;
 }
 
+export interface HotSources {
+  allowedOrigins: "env" | "persisted";
+  sessionTtlDays: "env" | "persisted";
+  maxFileSize: "env" | "persisted";
+  idempotencyTtlMs: "env" | "persisted";
+  maxTablesPerDb: "env" | "persisted";
+  maxStorageBytesPerDb: "env" | "persisted";
+  maxSubsPerDb: "env" | "persisted";
+  changeLogMaxRows: "env" | "persisted";
+  perTokenRpm: "env" | "persisted";
+  perDbRpm: "env" | "persisted";
+}
+
 export interface ConfigResponse {
   port: number;
   publicUrl: string;
@@ -164,6 +177,9 @@ export interface ConfigResponse {
   /** Boot-pinned RTDB_STORAGE_REQUIRE_SIGNED_URLS scope (read-only). */
   storageSignedUrls: { mode: "off" | "all" | "databases"; databases: string[] };
   hot: HotConfig;
+  /** Per-field provenance for `hot` (`"env"` or `"persisted"`); absent on
+   * older servers. */
+  hotSources?: HotSources;
   version: string;
   gitCommit: string;
   admins: AdminMember[];

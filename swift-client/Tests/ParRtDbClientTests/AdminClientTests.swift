@@ -922,6 +922,9 @@ struct AdminClientTests {
             "hot":{"allowedOrigins":[],"sessionTtlDays":7,"maxFileSize":1000,
             "idempotencyTtlMs":10,"maxTablesPerDb":10,"maxStorageBytesPerDb":0,"maxSubsPerDb":0,
             "changeLogMaxRows":100000,"perTokenRpm":600,"perDbRpm":6000},
+            "hotSources":{"allowedOrigins":"env","sessionTtlDays":"env","maxFileSize":"persisted",
+            "idempotencyTtlMs":"env","maxTablesPerDb":"persisted","maxStorageBytesPerDb":"env",
+            "maxSubsPerDb":"env","changeLogMaxRows":"persisted","perTokenRpm":"env","perDbRpm":"env"},
             "version":"1.0.0","gitCommit":"abc","admins":[]}
             """
             return (200, Data(config.utf8))
@@ -933,6 +936,10 @@ struct AdminClientTests {
         #expect(config.hot.sessionTtlDays == 7)
         #expect(config.hot.perTokenRpm == 600)
         #expect(config.hot.perDbRpm == 6000)
+        #expect(config.hotSources == HotSources(
+            allowedOrigins: "env", sessionTtlDays: "env", maxFileSize: "persisted", idempotencyTtlMs: "env",
+            maxTablesPerDb: "persisted", maxStorageBytesPerDb: "env", maxSubsPerDb: "env", changeLogMaxRows: "persisted",
+            perTokenRpm: "env", perDbRpm: "env"))
         #expect(config.admins.isEmpty)
     }
 
@@ -961,6 +968,7 @@ struct AdminClientTests {
         let config = try await makeAdminClient().patchConfig(HotConfigPatch(perDbRpm: 1200))
         #expect(config.hot.perTokenRpm == 0)
         #expect(config.hot.perDbRpm == 1200)
+        #expect(config.hotSources == nil)
     }
 
     @Test func patchConfigSurfaces400Envelope() async throws {

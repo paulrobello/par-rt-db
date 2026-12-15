@@ -30,6 +30,7 @@ pub(super) struct ConfigResponse {
     oidc_configured: bool,
     storage_signed_urls: SignedUrlsView,
     hot: crate::config::HotConfig,
+    hot_sources: HotSourcesView,
     version: &'static str,
     git_commit: &'static str,
     admins: Vec<AdminMember>,
@@ -45,12 +46,56 @@ struct SignedUrlsView {
     databases: Vec<String>,
 }
 
+/// IMP-003: per-field provenance for the ten hot knobs — `"env"` when the
+/// running value is what env alone would seed, `"persisted"` when the
+/// `rtdb_config` row diverges from the env seed (env edits to that knob are
+/// not in effect; change it via `PATCH /admin/config`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HotSourcesView {
+    allowed_origins: &'static str,
+    session_ttl_days: &'static str,
+    max_file_size: &'static str,
+    idempotency_ttl_ms: &'static str,
+    max_tables_per_db: &'static str,
+    max_storage_bytes_per_db: &'static str,
+    max_subs_per_db: &'static str,
+    change_log_max_rows: &'static str,
+    per_token_rpm: &'static str,
+    per_db_rpm: &'static str,
+}
+
+impl From<crate::config::HotFieldSources> for HotSourcesView {
+    fn from(s: crate::config::HotFieldSources) -> Self {
+        Self {
+            allowed_origins: s.allowed_origins,
+            session_ttl_days: s.session_ttl_days,
+            max_file_size: s.max_file_size,
+            idempotency_ttl_ms: s.idempotency_ttl_ms,
+            max_tables_per_db: s.max_tables_per_db,
+            max_storage_bytes_per_db: s.max_storage_bytes_per_db,
+            max_subs_per_db: s.max_subs_per_db,
+            change_log_max_rows: s.change_log_max_rows,
+            per_token_rpm: s.per_token_rpm,
+            per_db_rpm: s.per_db_rpm,
+        }
+    }
+}
+
 /// Builds the redacted config view from current boot + hot state. Secrets never
 /// appear: `admin_key`, OAuth secrets, and `database_url` (which embeds DB
 /// credentials) collapse to configured-bools; hot values are shown in full.
 async fn build_config_response(state: &AppState) -> Result<ConfigResponse, RtDbError> {
     let cfg = &state.config;
     let hot = state.runtime.hot.load();
+    // IMP-003: provenance is the env seed vs the effective overlay. A knob
+    // whose env value is in effect reports "env" whether or not the row
+    // happens to carry the same value; the operator-facing question this
+    // answers is "is my env knob applied", so a differing row value reports
+    // "persisted". Boot already failed any unparseable env knob (RT-021), so
+    // re-seeding here cannot fail in a healthy process.
+    let env_seed = crate::config::HotConfig::from_env().map_err(RtDbError::internal)?;
+    let hot_sources = HotSourcesView::from(crate::config::hot_field_sources(&env_seed, &hot));
     Ok(ConfigResponse {
         port: cfg.port,
         public_url: cfg.public_url.clone(),
@@ -74,6 +119,7 @@ async fn build_config_response(state: &AppState) -> Result<ConfigResponse, RtDbE
             databases: cfg.storage.require_signed_urls.databases(),
         },
         hot: (**hot).clone(),
+        hot_sources,
         version: env!("CARGO_PKG_VERSION"),
         git_commit: env!("BUILD_GIT_COMMIT"),
         admins: admin_members(&state.pool).await?,

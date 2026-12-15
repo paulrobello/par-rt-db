@@ -191,6 +191,31 @@ data class HotConfig(
     }
 }
 
+/** Per-field provenance for the ten hot knobs: `env` when the running value is what env alone would seed, `persisted` when the persisted hot row diverges from the env seed. */
+data class HotSources(
+    val allowedOrigins: String?,
+    val sessionTtlDays: String?,
+    val maxFileSize: String?,
+    val idempotencyTtlMs: String?,
+    val maxTablesPerDb: String?,
+    val maxStorageBytesPerDb: String?,
+    val maxSubsPerDb: String?,
+    val changeLogMaxRows: String?,
+    val perTokenRpm: String?,
+    val perDbRpm: String?,
+) {
+    companion object {
+        fun fromJson(e: JsonElement) =
+            decode(e, "hotSources") {
+                HotSources(
+                    it.optStr("allowedOrigins"), it.optStr("sessionTtlDays"), it.optStr("maxFileSize"), it.optStr("idempotencyTtlMs"),
+                    it.optStr("maxTablesPerDb"), it.optStr("maxStorageBytesPerDb"), it.optStr("maxSubsPerDb"), it.optStr("changeLogMaxRows"),
+                    it.optStr("perTokenRpm"), it.optStr("perDbRpm"),
+                )
+            }
+    }
+}
+
 /** Read-only boot-pinned signed-URL storage scope: [mode] is `off`, `all` or `databases`; [databases] is empty unless `databases`. */
 data class StorageSignedUrls(val mode: String, val databases: List<String>) {
     companion object {
@@ -212,6 +237,7 @@ data class ConfigResponse(
     val oidcConfigured: Boolean,
     val storageSignedUrls: StorageSignedUrls,
     val hot: HotConfig,
+    val hotSources: HotSources?,
     val version: String,
     val gitCommit: String,
     val admins: List<AdminMember>,
@@ -224,6 +250,7 @@ data class ConfigResponse(
                     it.b("databaseUrlConfigured"), it.b("adminKeyConfigured"), it.b("githubConfigured"), it.b("googleConfigured"), it.b("gitlabConfigured"), it.b("oidcConfigured"),
                     it.opt("storageSignedUrls")?.let { s -> StorageSignedUrls.fromJson(s) } ?: StorageSignedUrls("off", emptyList()),
                     it.opt("hot")?.let { h -> HotConfig.fromJson(h) } ?: HotConfig(emptyList(), 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    it.opt("hotSources")?.let { h -> HotSources.fromJson(h) },
                     it.s("version"), it.s("gitCommit"), it.list("admins") { x -> AdminMember.fromJson(x) },
                 )
             }

@@ -186,6 +186,18 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **`GET /admin/config` carries `hotSources`, per-field provenance for the ten
+  hot knobs (IMP-003).** After any `PATCH /admin/config`, the persisted
+  `rtdb_config` row is overlaid onto env on every boot — documented, but an
+  operator editing an env knob and restarting saw no change with no signal.
+  The boot WARN (landed with the ops shard) names the overridden knobs; the
+  GET response now exposes the same information machine-readably:
+  `hotSources.<field>` is `"env"` when the running value is what env alone
+  would seed, `"persisted"` when the row diverges from the env seed (env
+  edits to that knob are not in effect). A row value identical to the env
+  seed is indistinguishable from no overlay and reports `"env"`. Additive
+  sibling of the existing `hot` object, mirrored in all five admin clients
+  (optional, so a newer client parses an older server).
 - **Boot names every hot-config env knob a persisted row overrides
   (adversarial round 1 IMP-003).** Once any `PATCH /admin/config` has been
   applied, the `rtdb_config` row is overlaid on env at every boot —
@@ -703,6 +715,22 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **PATCH /admin/config type errors name the field and range; the session
+  cookie's Max-Age follows the session TTL (IMP-011).** Two ergonomics fixes
+  from adversarial round 1. A wrong-typed PATCH body used to answer serde's
+  Rust-type text (`perTokenRpm: invalid value: integer `-1`, expected u32 at
+  line 1 column 17`, or `invalid length 0, expected struct HotConfigPatch
+  with 10 elements` for `[]`); it now answers `perTokenRpm must be an
+  integer in [0, 4294967295]`, `PATCH /admin/config expects a JSON object
+  with camelCase hot-config field names, got an array`, and an unknown-field
+  message listing every valid field — the camelCase field name is always
+  first in the message, so agents can parse it without knowing Rust types.
+  Value-range rules are unchanged (the `check_*` fns still decide 1..3650
+  and friends). The `rtdb_session` cookie's `Max-Age` was a fixed 30 days
+  even when `sessionTtlDays` said otherwise (the SEC-120 row already
+  followed the knob, so browser and server disagreed); it now mirrors the
+  TTL of the row it was minted with — hot `sessionTtlDays` for admin and
+  OAuth logins, `RTDB_ANONYMOUS_SESSION_TTL_DAYS` for anonymous sessions.
 - **Graceful shutdown closes every open WebSocket with `1001 Going Away`
   (`a8cc785`, adversarial round 1 RT-038).** Axum's drain cannot complete
   while an open WebSocket handler holds its connection, so `/sync` sockets

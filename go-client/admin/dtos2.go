@@ -141,6 +141,22 @@ type HotConfig struct {
 	PerDbRPM             int64    `json:"perDbRpm"`
 }
 
+// HotSources is per-field provenance for the ten hot knobs — "env" when the
+// running value is what env alone would seed, "persisted" when the persisted
+// hot row diverges from the env seed.
+type HotSources struct {
+	AllowedOrigins       string `json:"allowedOrigins"`
+	SessionTTLDays       string `json:"sessionTtlDays"`
+	MaxFileSize          string `json:"maxFileSize"`
+	IdempotencyTTLMs     string `json:"idempotencyTtlMs"`
+	ChangeLogMaxRows     string `json:"changeLogMaxRows"`
+	MaxTablesPerDB       string `json:"maxTablesPerDb"`
+	MaxStorageBytesPerDB string `json:"maxStorageBytesPerDb"`
+	MaxSubsPerDB         string `json:"maxSubsPerDb"`
+	PerTokenRPM          string `json:"perTokenRpm"`
+	PerDbRPM             string `json:"perDbRpm"`
+}
+
 // StorageSignedUrls is the read-only boot-pinned RTDB_STORAGE_REQUIRE_SIGNED_URLS
 // scope. Mode is "off", "all" or "databases"; Databases is empty unless Mode is
 // "databases".
@@ -164,6 +180,7 @@ type ConfigResponse struct {
 	OidcConfigured        bool              `json:"oidcConfigured"`
 	StorageSignedURLs     StorageSignedUrls `json:"storageSignedUrls"`
 	Hot                   HotConfig         `json:"hot"`
+	HotSources            HotSources        `json:"hotSources"`
 	Version               string            `json:"version"`
 	GitCommit             string            `json:"gitCommit"`
 	Admins                []AdminMember     `json:"admins"`

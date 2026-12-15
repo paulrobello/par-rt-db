@@ -363,6 +363,25 @@ export interface HotConfig {
   perDbRpm: number;
 }
 /**
+ * Per-field provenance for the `hot` config block on `GET /admin/config`.
+ * Each value is `"env"` when the running value equals what env alone would
+ * seed, or `"persisted"` when the persisted `rtdb_config` row diverges from
+ * the env seed for that field. Absent on older servers, so `hotSources` is
+ * optional on `ConfigResponse`.
+ */
+export interface HotSources {
+  allowedOrigins: "env" | "persisted";
+  sessionTtlDays: "env" | "persisted";
+  maxFileSize: "env" | "persisted";
+  idempotencyTtlMs: "env" | "persisted";
+  maxTablesPerDb: "env" | "persisted";
+  maxStorageBytesPerDb: "env" | "persisted";
+  maxSubsPerDb: "env" | "persisted";
+  changeLogMaxRows: "env" | "persisted";
+  perTokenRpm: "env" | "persisted";
+  perDbRpm: "env" | "persisted";
+}
+/**
  * Read-only view of the server's `RTDB_STORAGE_REQUIRE_SIGNED_URLS` scope:
  * which databases require signed storage URLs (SEC-113).
  */
@@ -388,6 +407,9 @@ export interface ConfigResponse {
   gitlabConfigured: boolean;
   oidcConfigured: boolean;
   hot: HotConfig;
+  /** Per-field provenance for `hot` (`"env"` or `"persisted"`); omitted by
+   * older servers. */
+  hotSources?: HotSources;
   version: string;
   gitCommit: string;
   admins: AdminMember[];

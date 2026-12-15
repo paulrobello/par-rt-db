@@ -21,8 +21,8 @@ pub(crate) use hot::{
     normalize_change_log_max_rows,
 };
 pub use hot::{
-    HotConfig, OverriddenEnvKnob, load_hot, overridden_env_knobs, reload_hot_into, save_hot,
-    warn_env_overridden,
+    HotConfig, HotFieldSources, OverriddenEnvKnob, hot_field_sources, load_hot,
+    overridden_env_knobs, reload_hot_into, save_hot, warn_env_overridden,
 };
 pub use limits::LimitsConfig;
 pub use multi_instance::MultiInstanceConfig;

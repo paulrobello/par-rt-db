@@ -445,6 +445,57 @@ pub fn overridden_env_knobs(env_seed: &HotConfig, effective: &HotConfig) -> Vec<
     overridden
 }
 
+/// IMP-003: which source is effective for each hot field — `"env"` when the
+/// running value equals what env alone would seed (unset knob at its default,
+/// or a persisted row that happens to carry the same value), `"persisted"`
+/// when the `rtdb_config` row diverges from the env seed, i.e. env edits to
+/// that knob are not in effect. `GET /admin/config` exposes this as the
+/// per-field `hotSources` map. Value-diff semantics: the row carries all ten
+/// fields once any PATCH has been applied, so a row value identical to the
+/// env seed is indistinguishable from "no overlay" and is reported as `"env"`.
+pub const HOT_SOURCE_ENV: &str = "env";
+pub const HOT_SOURCE_PERSISTED: &str = "persisted";
+
+/// Per-field provenance for the ten hot knobs; each value is
+/// [`HOT_SOURCE_ENV`] or [`HOT_SOURCE_PERSISTED`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotFieldSources {
+    pub allowed_origins: &'static str,
+    pub session_ttl_days: &'static str,
+    pub max_file_size: &'static str,
+    pub idempotency_ttl_ms: &'static str,
+    pub max_tables_per_db: &'static str,
+    pub max_storage_bytes_per_db: &'static str,
+    pub max_subs_per_db: &'static str,
+    pub change_log_max_rows: &'static str,
+    pub per_token_rpm: &'static str,
+    pub per_db_rpm: &'static str,
+}
+
+pub fn hot_field_sources(env_seed: &HotConfig, effective: &HotConfig) -> HotFieldSources {
+    macro_rules! src {
+        ($field:ident) => {
+            if env_seed.$field == effective.$field {
+                HOT_SOURCE_ENV
+            } else {
+                HOT_SOURCE_PERSISTED
+            }
+        };
+    }
+    HotFieldSources {
+        allowed_origins: src!(allowed_origins),
+        session_ttl_days: src!(session_ttl_days),
+        max_file_size: src!(max_file_size),
+        idempotency_ttl_ms: src!(idempotency_ttl_ms),
+        max_tables_per_db: src!(max_tables_per_db),
+        max_storage_bytes_per_db: src!(max_storage_bytes_per_db),
+        max_subs_per_db: src!(max_subs_per_db),
+        change_log_max_rows: src!(change_log_max_rows),
+        per_token_rpm: src!(per_token_rpm),
+        per_db_rpm: src!(per_db_rpm),
+    }
+}
+
 /// IMP-003: one WARN per env knob the persisted row overrides at boot. The
 /// overlay itself is documented ("hot config beats env"), but it used to
 /// happen with no log line at all, which left operators chasing a stale value

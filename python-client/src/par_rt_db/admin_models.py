@@ -345,6 +345,28 @@ class HotConfig(_Wire):
     per_db_rpm: int = 0
 
 
+class HotSources(_Wire):
+    """Per-field provenance for the ``hot`` block of ``GET /admin/config`` —
+    mirrors the server's ``HotSourcesView``. Each value is ``"env"`` when the
+    running value equals what the environment alone would seed, or
+    ``"persisted"`` when the persisted ``rtdb_config`` row diverges from the
+    env seed for that field. The server always sends all ten keys; older
+    servers omit the object entirely, so
+    :attr:`ConfigResponse.hot_sources` defaults to ``None`` there.
+    """
+
+    allowed_origins: str
+    session_ttl_days: str
+    max_file_size: str
+    idempotency_ttl_ms: str
+    max_tables_per_db: str
+    max_storage_bytes_per_db: str
+    max_subs_per_db: str
+    change_log_max_rows: str
+    per_token_rpm: str
+    per_db_rpm: str
+
+
 class StorageSignedUrls(_Wire):
     """Boot-pinned ``RTDB_STORAGE_REQUIRE_SIGNED_URLS`` scope (read-only).
 
@@ -356,7 +378,8 @@ class StorageSignedUrls(_Wire):
 
 
 class ConfigResponse(_Wire):
-    """``GET /admin/config`` response — redacted boot config + hot config + build
+    """``GET /admin/config`` response — redacted boot config + hot config (plus
+    its per-field ``hotSources`` provenance, absent on older servers) + build
     identity + admin allowlist. Secrets surface as configured-bools, never values."""
 
     port: int
@@ -371,6 +394,9 @@ class ConfigResponse(_Wire):
     oidc_configured: bool
     storage_signed_urls: StorageSignedUrls
     hot: HotConfig
+    # Defaulted so a client built against this model still parses an older
+    # server's response, which omits ``hotSources`` entirely.
+    hot_sources: HotSources | None = None
     version: str
     git_commit: str
     admins: list[AdminMember]

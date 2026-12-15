@@ -743,6 +743,38 @@ pub struct StorageSignedUrls {
     pub databases: Vec<String>,
 }
 
+/// Per-field provenance for the ten hot knobs (IMP-003): each value is
+/// `"env"` when the running value is what env alone would seed, or
+/// `"persisted"` when the `rtdb_config` row diverges from the env seed (env
+/// edits to that knob are not in effect). Absent on servers that predate the
+/// field, hence `Option` on [`ConfigResponse`]. Mirrors
+/// `server/src/admin::HotSourcesView`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct HotSources {
+    /// `"env"` or `"persisted"` for `allowedOrigins`.
+    pub allowed_origins: String,
+    /// `"env"` or `"persisted"` for `sessionTtlDays`.
+    pub session_ttl_days: String,
+    /// `"env"` or `"persisted"` for `maxFileSize`.
+    pub max_file_size: String,
+    /// `"env"` or `"persisted"` for `idempotencyTtlMs`.
+    pub idempotency_ttl_ms: String,
+    /// `"env"` or `"persisted"` for `maxTablesPerDb`.
+    pub max_tables_per_db: String,
+    /// `"env"` or `"persisted"` for `maxStorageBytesPerDb`.
+    pub max_storage_bytes_per_db: String,
+    /// `"env"` or `"persisted"` for `maxSubsPerDb`.
+    pub max_subs_per_db: String,
+    /// `"env"` or `"persisted"` for `changeLogMaxRows`.
+    pub change_log_max_rows: String,
+    /// `"env"` or `"persisted"` for `perTokenRpm`.
+    pub per_token_rpm: String,
+    /// `"env"` or `"persisted"` for `perDbRpm`.
+    pub per_db_rpm: String,
+}
+
 /// `GET /admin/config` response — redacted boot config + hot config + build
 /// identity + admin allowlist. Mirrors `server/src/admin::ConfigResponse`.
 #[derive(Debug, Clone, Deserialize)]
@@ -773,6 +805,10 @@ pub struct ConfigResponse {
     pub storage_signed_urls: StorageSignedUrls,
     /// The runtime-mutable subset.
     pub hot: HotConfig,
+    /// Per-field hot-knob provenance (IMP-003); absent on servers that
+    /// predate the field.
+    #[serde(default)]
+    pub hot_sources: Option<HotSources>,
     /// Crate version.
     pub version: String,
     /// Build commit label.

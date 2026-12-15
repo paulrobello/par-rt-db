@@ -1136,6 +1136,62 @@ public struct HotConfig: Equatable, Codable, Sendable {
     }
 }
 
+/// Per-field provenance for the ten hot knobs: `env` when the running value is
+/// what env alone would seed, `persisted` when the persisted hot row diverges
+/// from the env seed.
+public struct HotSources: Equatable, Codable, Sendable {
+    /// Provenance of `hot.allowedOrigins`.
+    public var allowedOrigins: String
+    /// Provenance of `hot.sessionTtlDays`.
+    public var sessionTtlDays: String
+    /// Provenance of `hot.maxFileSize`.
+    public var maxFileSize: String
+    /// Provenance of `hot.idempotencyTtlMs`.
+    public var idempotencyTtlMs: String
+    /// Provenance of `hot.maxTablesPerDb`.
+    public var maxTablesPerDb: String
+    /// Provenance of `hot.maxStorageBytesPerDb`.
+    public var maxStorageBytesPerDb: String
+    /// Provenance of `hot.maxSubsPerDb`.
+    public var maxSubsPerDb: String
+    /// Provenance of `hot.changeLogMaxRows`.
+    public var changeLogMaxRows: String
+    /// Provenance of `hot.perTokenRpm`.
+    public var perTokenRpm: String
+    /// Provenance of `hot.perDbRpm`.
+    public var perDbRpm: String
+
+    public init(
+        allowedOrigins: String,
+        sessionTtlDays: String,
+        maxFileSize: String,
+        idempotencyTtlMs: String,
+        maxTablesPerDb: String,
+        maxStorageBytesPerDb: String,
+        maxSubsPerDb: String,
+        changeLogMaxRows: String,
+        perTokenRpm: String,
+        perDbRpm: String
+    ) {
+        self.allowedOrigins = allowedOrigins
+        self.sessionTtlDays = sessionTtlDays
+        self.maxFileSize = maxFileSize
+        self.idempotencyTtlMs = idempotencyTtlMs
+        self.maxTablesPerDb = maxTablesPerDb
+        self.maxStorageBytesPerDb = maxStorageBytesPerDb
+        self.maxSubsPerDb = maxSubsPerDb
+        self.changeLogMaxRows = changeLogMaxRows
+        self.perTokenRpm = perTokenRpm
+        self.perDbRpm = perDbRpm
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case allowedOrigins, sessionTtlDays, maxFileSize, idempotencyTtlMs
+        case maxTablesPerDb, maxStorageBytesPerDb, maxSubsPerDb, changeLogMaxRows
+        case perTokenRpm, perDbRpm
+    }
+}
+
 /// Read-only boot-pinned `RTDB_STORAGE_REQUIRE_SIGNED_URLS` scope inside
 /// ``ConfigResponse``. `mode` is `off`, `all`, or `databases`; `databases` is
 /// empty unless `mode` is `databases`.
@@ -1178,6 +1234,8 @@ public struct ConfigResponse: Equatable, Codable, Sendable {
     public var storageSignedUrls: StorageSignedUrls
     /// The runtime-mutable subset.
     public var hot: HotConfig
+    /// Per-knob provenance for `hot` (`env`/`persisted`); nil when the server predates the field.
+    public var hotSources: HotSources?
     /// Crate version.
     public var version: String
     /// Build commit label.
@@ -1198,6 +1256,7 @@ public struct ConfigResponse: Equatable, Codable, Sendable {
         oidcConfigured: Bool,
         storageSignedUrls: StorageSignedUrls,
         hot: HotConfig,
+        hotSources: HotSources? = nil,
         version: String,
         gitCommit: String,
         admins: [AdminMember]
@@ -1214,6 +1273,7 @@ public struct ConfigResponse: Equatable, Codable, Sendable {
         self.oidcConfigured = oidcConfigured
         self.storageSignedUrls = storageSignedUrls
         self.hot = hot
+        self.hotSources = hotSources
         self.version = version
         self.gitCommit = gitCommit
         self.admins = admins
@@ -1222,7 +1282,7 @@ public struct ConfigResponse: Equatable, Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case port, publicUrl, githubBaseUrl, githubApiUrl, databaseUrlConfigured
         case adminKeyConfigured, githubConfigured, googleConfigured, gitlabConfigured
-        case oidcConfigured, storageSignedUrls, hot, version, gitCommit, admins
+        case oidcConfigured, storageSignedUrls, hot, hotSources, version, gitCommit, admins
     }
 }
 

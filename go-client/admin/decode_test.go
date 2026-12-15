@@ -248,13 +248,38 @@ var decodeHappyTable = []struct {
 			`"storageSignedUrls":{"mode":"databases","databases":["app"]},` +
 			`"hot":{"allowedOrigins":[],"sessionTtlDays":30,"maxFileSize":1000,"idempotencyTtlMs":10,` +
 			`"changeLogMaxRows":100000,"maxTablesPerDb":0,"maxStorageBytesPerDb":0,"maxSubsPerDb":0,` +
-			`"perTokenRpm":1,"perDbRpm":2},"version":"1.0.0","gitCommit":"abc","admins":[{"email":"a@b.c","githubId":null}]}`,
+			`"perTokenRpm":1,"perDbRpm":2},` +
+			`"hotSources":{"allowedOrigins":"env","sessionTtlDays":"env","maxFileSize":"persisted","idempotencyTtlMs":"env",` +
+			`"changeLogMaxRows":"persisted","maxTablesPerDb":"env","maxStorageBytesPerDb":"env","maxSubsPerDb":"env",` +
+			`"perTokenRpm":"env","perDbRpm":"env"},` +
+			`"version":"1.0.0","gitCommit":"abc","admins":[{"email":"a@b.c","githubId":null}]}`,
 		target: func() any { return &ConfigResponse{} },
 		check: func(t *testing.T, v any) {
 			got := v.(*ConfigResponse)
 			if got.Port != 8300 || got.StorageSignedURLs.Mode != "databases" || got.Hot.PerDbRPM != 2 ||
 				len(got.Admins) != 1 || got.Admins[0].GithubID != nil {
 				t.Fatalf("got %+v", got)
+			}
+			if got.HotSources.MaxFileSize != "persisted" || got.HotSources.ChangeLogMaxRows != "persisted" ||
+				got.HotSources.AllowedOrigins != "env" || got.HotSources.PerDbRPM != "env" {
+				t.Fatalf("got %+v", got.HotSources)
+			}
+		},
+	},
+	{
+		name: "ConfigResponse_hotSourcesAbsent",
+		body: `{"port":8300,"publicUrl":"http://x","githubBaseUrl":"","githubApiUrl":"",` +
+			`"databaseUrlConfigured":true,"adminKeyConfigured":true,"githubConfigured":false,` +
+			`"googleConfigured":false,"gitlabConfigured":false,"oidcConfigured":false,` +
+			`"storageSignedUrls":{"mode":"databases","databases":["app"]},` +
+			`"hot":{"allowedOrigins":[],"sessionTtlDays":30,"maxFileSize":1000,"idempotencyTtlMs":10,` +
+			`"changeLogMaxRows":100000,"maxTablesPerDb":0,"maxStorageBytesPerDb":0,"maxSubsPerDb":0,` +
+			`"perTokenRpm":1,"perDbRpm":2},"version":"1.0.0","gitCommit":"abc","admins":[{"email":"a@b.c","githubId":null}]}`,
+		target: func() any { return &ConfigResponse{} },
+		check: func(t *testing.T, v any) {
+			got := v.(*ConfigResponse)
+			if got.HotSources != (HotSources{}) {
+				t.Fatalf("got %+v", got.HotSources)
 			}
 		},
 	},

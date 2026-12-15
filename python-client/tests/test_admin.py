@@ -1319,6 +1319,103 @@ def test_patch_config_sends_camel_case_and_parses_response() -> None:
     assert cfg.hot.session_ttl_days == 60
 
 
+def test_get_config_parses_hot_sources() -> None:
+    with _sync_client(
+        _handler_map(
+            {
+                ("GET", "/admin/config", ""): httpx.Response(
+                    200,
+                    json={
+                        "port": 8300,
+                        "publicUrl": "https://rtdb.example",
+                        "githubBaseUrl": "https://github.com",
+                        "githubApiUrl": "https://api.github.com",
+                        "databaseUrlConfigured": True,
+                        "adminKeyConfigured": True,
+                        "githubConfigured": False,
+                        "googleConfigured": False,
+                        "gitlabConfigured": False,
+                        "oidcConfigured": False,
+                        "hot": {
+                            "allowedOrigins": ["https://rtdb.example"],
+                            "sessionTtlDays": 30,
+                            "maxFileSize": 10485760,
+                            "idempotencyTtlMs": 86400000,
+                        },
+                        "hotSources": {
+                            "allowedOrigins": "env",
+                            "sessionTtlDays": "persisted",
+                            "maxFileSize": "env",
+                            "idempotencyTtlMs": "persisted",
+                            "maxTablesPerDb": "env",
+                            "maxStorageBytesPerDb": "persisted",
+                            "maxSubsPerDb": "env",
+                            "changeLogMaxRows": "persisted",
+                            "perTokenRpm": "env",
+                            "perDbRpm": "persisted",
+                        },
+                        "storageSignedUrls": {"mode": "off", "databases": []},
+                        "version": "0.1.0",
+                        "gitCommit": "abc1234",
+                        "admins": [{"email": "admin@example.com"}],
+                    },
+                )
+            }
+        )
+    ) as c:
+        cfg = c.get_config()
+    assert isinstance(cfg, ConfigResponse)
+    assert cfg.hot_sources is not None
+    assert cfg.hot_sources.allowed_origins == "env"
+    assert cfg.hot_sources.session_ttl_days == "persisted"
+    assert cfg.hot_sources.max_file_size == "env"
+    assert cfg.hot_sources.idempotency_ttl_ms == "persisted"
+    assert cfg.hot_sources.max_tables_per_db == "env"
+    assert cfg.hot_sources.max_storage_bytes_per_db == "persisted"
+    assert cfg.hot_sources.max_subs_per_db == "env"
+    assert cfg.hot_sources.change_log_max_rows == "persisted"
+    assert cfg.hot_sources.per_token_rpm == "env"
+    assert cfg.hot_sources.per_db_rpm == "persisted"
+
+
+def test_get_config_tolerates_missing_hot_sources() -> None:
+    # Older servers omit hotSources entirely; extra="forbid" must not reject.
+    with _sync_client(
+        _handler_map(
+            {
+                ("GET", "/admin/config", ""): httpx.Response(
+                    200,
+                    json={
+                        "port": 8300,
+                        "publicUrl": "https://rtdb.example",
+                        "githubBaseUrl": "https://github.com",
+                        "githubApiUrl": "https://api.github.com",
+                        "databaseUrlConfigured": True,
+                        "adminKeyConfigured": True,
+                        "githubConfigured": False,
+                        "googleConfigured": False,
+                        "gitlabConfigured": False,
+                        "oidcConfigured": False,
+                        "hot": {
+                            "allowedOrigins": ["https://rtdb.example"],
+                            "sessionTtlDays": 30,
+                            "maxFileSize": 10485760,
+                            "idempotencyTtlMs": 86400000,
+                        },
+                        "storageSignedUrls": {"mode": "off", "databases": []},
+                        "version": "0.1.0",
+                        "gitCommit": "abc1234",
+                        "admins": [],
+                    },
+                )
+            }
+        )
+    ) as c:
+        cfg = c.get_config()
+    assert isinstance(cfg, ConfigResponse)
+    assert cfg.hot_sources is None
+
+
 def test_backup_now_posts_empty_body() -> None:
     captured: dict[str, Any] = {}
 

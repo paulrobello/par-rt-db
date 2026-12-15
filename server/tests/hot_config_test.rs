@@ -300,3 +300,149 @@ async fn rate_limit_patch_accepts_unsigned_bounds() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+// IMP-003: `hotSources` names the effective source per hot field — "env"
+// while the running value equals the env seed, "persisted" once the
+// `rtdb_config` row diverges from it (env edits to that knob no longer
+// apply). The contract is checked as the invariant itself (source == env
+// iff seed == effective) rather than hardcoded values, because the test
+// process legitimately carries env (e.g. RTDB_ALLOWED_ORIGINS) that the
+// fresh in-memory state may not mirror.
+#[tokio::test]
+async fn get_config_reports_per_field_hot_sources() -> anyhow::Result<()> {
+    // The persisted hot row is GLOBAL across the shared dev Postgres: hold
+    // the row guard for the whole body so a parallel PATCH test cannot write
+    // the row between this test's reads (same discipline as the patch tests
+    // above).
+    let _row = crate::common::cluster::config_row_guard().await;
+    let state = test_state().await;
+    let addr = spawn_app(state).await;
+
+    let env_seed = rtdb_server::config::HotConfig::from_env().expect("env valid");
+    let get = || async {
+        let resp = admin_get(addr, "/admin/config").await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.expect("config json");
+        body
+    };
+    let expected_for = |seed: u64, effective: u64| {
+        if seed == effective {
+            "env"
+        } else {
+            "persisted"
+        }
+    };
+
+    let body = get().await;
+    let src = body["hotSources"].clone();
+    let keys = [
+        "allowedOrigins",
+        "sessionTtlDays",
+        "maxFileSize",
+        "idempotencyTtlMs",
+        "maxTablesPerDb",
+        "maxStorageBytesPerDb",
+        "maxSubsPerDb",
+        "changeLogMaxRows",
+        "perTokenRpm",
+        "perDbRpm",
+    ];
+    for key in keys {
+        let v = src[key].as_str().expect("source is a string");
+        assert!(
+            v == "env" || v == "persisted",
+            "{key} source must be env|persisted, got {v}"
+        );
+    }
+    // Spot-check the invariant on the numeric knobs (string/list fields are
+    // covered by the same code path via the macro).
+    assert_eq!(
+        src["perTokenRpm"],
+        expected_for(
+            env_seed.per_token_rpm as u64,
+            body["hot"]["perTokenRpm"].as_u64().expect("num")
+        )
+    );
+    assert_eq!(
+        src["perDbRpm"],
+        expected_for(
+            env_seed.per_db_rpm as u64,
+            body["hot"]["perDbRpm"].as_u64().expect("num")
+        )
+    );
+
+    // PATCH one field: only that field's source flips to "persisted"; every
+    // untouched field keeps its prior source. Raw request on purpose —
+    // `admin_patch` re-takes the non-reentrant config_row_guard this test
+    // already holds, which would deadlock.
+    let patched = reqwest::Client::new()
+        .patch(format!("http://{addr}/admin/config"))
+        .header("Authorization", "Bearer test-admin-key")
+        .json(&serde_json::json!({"perTokenRpm": 7777}))
+        .send()
+        .await
+        .expect("send patch")
+        .json::<serde_json::Value>()
+        .await
+        .expect("patch response json");
+    assert_eq!(patched["hotSources"]["perTokenRpm"], "persisted");
+    let body = get().await;
+    assert_eq!(body["hotSources"]["perTokenRpm"], "persisted");
+    Ok(())
+}
+
+// IMP-011(a): wrong-typed PATCH bodies answer agent-friendly messages that
+// name the field and its accepted range — not serde's Rust-type text
+// ("invalid value: integer `-1`, expected u32 at line 1 column 17").
+#[tokio::test]
+async fn patch_config_type_errors_name_the_field_and_range() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state).await;
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (
+            serde_json::json!({"perTokenRpm": -1}),
+            "perTokenRpm must be an integer in [0, 4294967295]",
+        ),
+        (
+            serde_json::json!({"perTokenRpm": 1.5}),
+            "perTokenRpm must be an integer in [0, 4294967295]",
+        ),
+        (
+            serde_json::json!({"perTokenRpm": 4294967296u64}),
+            "perTokenRpm must be an integer in [0, 4294967295]",
+        ),
+        (
+            serde_json::json!({"maxFileSize": "abc"}),
+            "maxFileSize must be a non-negative integer",
+        ),
+        (
+            serde_json::json!({"sessionTtlDays": "soon"}),
+            "sessionTtlDays must be an integer",
+        ),
+        (
+            serde_json::json!({"allowedOrigins": "nope"}),
+            "allowedOrigins must be an array of strings",
+        ),
+        (
+            serde_json::json!([]),
+            "PATCH /admin/config expects a JSON object with camelCase hot-config field names",
+        ),
+        (
+            serde_json::json!({"bogusField": 1}),
+            "unknown field `bogusField`; valid fields:",
+        ),
+    ];
+    for (body, needle) in cases {
+        let resp = admin_patch(addr, "/admin/config", body).await;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "body {needle}"
+        );
+        let err: serde_json::Value = resp.json().await.expect("error envelope");
+        assert_eq!(err["code"], "BAD_REQUEST", "needle {needle}");
+        let msg = err["message"].as_str().expect("message str");
+        assert!(msg.contains(needle), "needle `{needle}`, got `{msg}`");
+    }
+    Ok(())
+}

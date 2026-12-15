@@ -121,12 +121,12 @@ pub use ws::{
 pub use wire::admin::{
     AdminMember, AdminStreamFrame, AuditEntry, AuditQuery, BackupsListResponse, CastFailure,
     ConfigResponse, CreateWebhookOptions, DbStats, Directive, DirectiveReport, EnrollmentGrant,
-    EnrollmentGrantOptions, HotConfig, HotConfigPatch, LatencyStats, ListDeliveriesOptions,
-    MergeConflict, MergeDbResult, MergeReport, MetricsSnapshot, MigrateRequest,
-    MigrateRequestOwned, MigrateResult, MintTokenOptions, MintedToken, OpEvent, SampleChange,
-    SchemaPreviewColumnAdd, SchemaPreviewDiff, SchemaPreviewIndexAdd, SchemaPreviewRejection,
-    SchemaPreviewTableAdd, SessionInfo, SessionListOptions, TableStat, TokenInfo, Webhook,
-    WebhookDelivery, WebhookEditOptions, WorkflowListOptions,
+    EnrollmentGrantOptions, HotConfig, HotConfigPatch, HotSources, LatencyStats,
+    ListDeliveriesOptions, MergeConflict, MergeDbResult, MergeReport, MetricsSnapshot,
+    MigrateRequest, MigrateRequestOwned, MigrateResult, MintTokenOptions, MintedToken, OpEvent,
+    SampleChange, SchemaPreviewColumnAdd, SchemaPreviewDiff, SchemaPreviewIndexAdd,
+    SchemaPreviewRejection, SchemaPreviewTableAdd, SessionInfo, SessionListOptions, TableStat,
+    TokenInfo, Webhook, WebhookDelivery, WebhookEditOptions, WorkflowListOptions,
 };
 // `Cast` (like `ValueExpr`/`CaseWhen`) is re-exported unconditionally from
 // `value_expr` above — the same type `wire::admin` re-exports — so the root

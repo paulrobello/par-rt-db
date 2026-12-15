@@ -82,6 +82,7 @@ export type {
   HostCapability,
   HotConfig,
   HotConfigPatch,
+  HotSources,
   LatencyStats,
   ListDeliveriesOptions,
   MergeConflict,
