@@ -456,8 +456,9 @@ pub fn overridden_env_knobs(env_seed: &HotConfig, effective: &HotConfig) -> Vec<
 pub const HOT_SOURCE_ENV: &str = "env";
 pub const HOT_SOURCE_PERSISTED: &str = "persisted";
 
-/// Per-field provenance for the ten hot knobs; each value is
-/// [`HOT_SOURCE_ENV`] or [`HOT_SOURCE_PERSISTED`].
+/// Per-field provenance for the ten hot knobs; each value is the wire
+/// string `HOT_SOURCE_ENV` ("env") or `HOT_SOURCE_PERSISTED`
+/// ("persisted").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotFieldSources {
     pub allowed_origins: &'static str,
