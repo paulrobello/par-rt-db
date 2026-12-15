@@ -28,6 +28,9 @@ name: CI
 # (skipped loudly here) and gated by the macOS `swift` job instead.
 on:
   push:
+    # Fix-shard and topic branches are gated by the supervisor at merge time;
+    # push CI runs on main only. PRs and manual dispatches keep their triggers.
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:

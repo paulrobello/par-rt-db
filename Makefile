@@ -590,7 +590,9 @@ kotlin-client-lint:
 kotlin-client-typecheck: kotlin-client-lint
 
 kotlin-client-test:
-	cd kotlin-client && ./gradlew --console=plain test
+	@# One retry: Maven Central intermittently 429s fresh runners fetching the
+	@# pinned jacoco agent (run 49478234170); the outage window is short.
+	cd kotlin-client && ./gradlew --console=plain test || (sleep 45 && cd kotlin-client && ./gradlew --console=plain test)
 
 kotlin-client-checkall: kotlin-client-lint kotlin-client-test
 
