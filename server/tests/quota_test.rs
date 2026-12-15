@@ -244,6 +244,165 @@ async fn mutate_over_storage_cap_is_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn work_item_rows(pool: &sqlx::PgPool, db: &str) -> anyhow::Result<i64> {
+    let schema = format!("db_{db}");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM \"{schema}\".\"t_workitems\""
+    )))
+    .fetch_one(pool)
+    .await?)
+}
+
+fn delete_work_item(id: &str) -> Step {
+    Step::Delete {
+        table: "workItems".to_string(),
+        id: id.to_string(),
+    }
+}
+
+fn insert_work_item_step(status: &str, order: f64) -> Step {
+    Step::Insert {
+        table: "workItems".to_string(),
+        doc: work_item_doc(status, order),
+    }
+}
+
+/// Seed one `workItems` row and lower the storage cap under the db's
+/// footprint, so the next growing write is refused.
+async fn over_cap_db_with_one_row(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+) -> anyhow::Result<(crate::common::TestDb, String)> {
+    let db = crate::common::fresh_db(state).await;
+    let outcome = state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![insert_work_item_step("backlog", 1.0)],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let id = outcome.results[0]["id"]
+        .as_str()
+        .expect("inserted id")
+        .to_string();
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: 1,
+        ..crate::common::test_hot()
+    }));
+    Ok((db, id))
+}
+
+// RT-026: the storage cap gates growth. An app already over the cap (the cap
+// was lowered under it) must still be able to delete its way back under: a
+// delete-only `/api/mutate` is admitted and deletes, an insert is still 507.
+#[tokio::test]
+async fn over_cap_db_admits_a_delete_only_mutate_but_still_refuses_an_insert() -> anyhow::Result<()>
+{
+    let state = crate::common::test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let (db, id) = over_cap_db_with_one_row(&state).await?;
+    let token = mint_token(addr, db.as_str()).await;
+
+    let delete = serde_json::json!({
+        "db": db.as_str(),
+        "txn": {"steps": [{"op": "delete", "table": "workItems", "id": id}]}
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .bearer_auth(&token)
+        .json(&delete)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(work_item_rows(&state.pool, db.as_str()).await?, 0);
+
+    let insert = serde_json::json!({
+        "db": db.as_str(),
+        "txn": {"steps": [{
+            "op": "insert",
+            "table": "workItems",
+            "doc": work_item_doc("backlog", 2.0)
+        }]}
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .bearer_auth(&token)
+        .json(&insert)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "QUOTA_EXCEEDED");
+    assert_eq!(work_item_rows(&state.pool, db.as_str()).await?, 0);
+    Ok(())
+}
+
+// The admission is by step kind. A delete guarded by a read-only precondition
+// passes; pairing the delete with a document write, or a replace of the row,
+// is growth and is refused before any step runs.
+#[tokio::test]
+async fn over_cap_db_refuses_any_txn_that_writes_a_document() -> anyhow::Result<()> {
+    let state = crate::common::test_state().await;
+    let (db, id) = over_cap_db_with_one_row(&state).await?;
+
+    let refused = [
+        (
+            "delete + insert",
+            Transaction {
+                steps: vec![delete_work_item(&id), insert_work_item_step("backlog", 2.0)],
+            },
+        ),
+        (
+            "replace",
+            Transaction {
+                steps: vec![Step::Replace {
+                    table: "workItems".to_string(),
+                    id: id.clone(),
+                    doc: work_item_doc("backlog", 2.0),
+                }],
+            },
+        ),
+    ];
+    for (label, txn) in refused {
+        let err = state
+            .realtime
+            .committers
+            .mutate(&db, None, txn, PrincipalCtx::bypass())
+            .await
+            .expect_err(label);
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::QuotaExceeded,
+            "{label}"
+        );
+    }
+    assert_eq!(
+        work_item_rows(&state.pool, db.as_str()).await?,
+        1,
+        "a refused txn deletes and replaces nothing"
+    );
+
+    let guarded = Transaction {
+        steps: vec![
+            Step::ExpectBefore {
+                deadline_ms: rtdb_server::db::now_ms() + 60_000,
+            },
+            delete_work_item(&id),
+        ],
+    };
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, guarded, PrincipalCtx::bypass())
+        .await?;
+    assert_eq!(work_item_rows(&state.pool, db.as_str()).await?, 0);
+    Ok(())
+}
+
 // Task 7: `maxStorageBytesPerDb` enforcement at the HTTP upload route. The
 // `mint_token` helper and the upload request are copied inline from
 // `server/tests/storage_test.rs:134`/`:148` because the upload helpers are NOT

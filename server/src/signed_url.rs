@@ -50,6 +50,13 @@ pub fn ttl_from_param(raw: Option<&str>) -> Result<u64, RtDbError> {
     Ok(secs.clamp(1, MAX_SIGNED_URL_TTL_SECS as i64) as u64)
 }
 
+/// Whole seconds a cache may keep a response served under a signature that
+/// expires at `exp_ms`: the time left, rounded DOWN so a cached copy is never
+/// fresh past `exp`. Zero once less than a second remains.
+pub fn cache_max_age_secs(exp_ms: i64, now_ms: i64) -> u64 {
+    exp_ms.saturating_sub(now_ms).max(0) as u64 / 1000
+}
+
 /// Derives the storage signing key from `admin_key`. Two-level HKDF-style
 /// derivation: the label is HMAC'd under the raw admin key, and the result
 /// becomes the HMAC key for signing URLs. `ring::hmac::Key` is `Send + Sync`,
@@ -131,6 +138,18 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    // RT-029: a signed response may be cached only for as long as its
+    // signature is valid, and the bound rounds down — a signature with 999 ms
+    // left must not be advertised as a full second of freshness.
+    #[test]
+    fn cache_max_age_is_the_time_left_rounded_down() {
+        assert_eq!(cache_max_age_secs(EXP, EXP - 60_000), 60);
+        assert_eq!(cache_max_age_secs(EXP, EXP - 59_999), 59);
+        assert_eq!(cache_max_age_secs(EXP, EXP - 999), 0);
+        assert_eq!(cache_max_age_secs(EXP, EXP), 0);
+        assert_eq!(cache_max_age_secs(EXP, EXP + 5_000), 0);
     }
 
     #[test]

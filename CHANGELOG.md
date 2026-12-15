@@ -763,6 +763,48 @@ alter observable behavior on upgrade.
   shadow-classifier and the registry's shadow spawn-plan now classify the
   backstop by the `single-writer lease` marker phrase instead of the error
   code, and the test harness's landing retry accepts `OVERLOADED`.
+- **`RTDB_IMAGE_MAX_PIXELS` caps pixels (adversarial round 1 RT-027).** The
+  transform path bounded a source only by its decode budget of four bytes
+  per pixel, so a 100 MP grayscale PNG (one byte per pixel) and a 32.5 MP
+  RGB PNG both decoded under the default 25 MP cap: up to four times the
+  configured pixel count, from a ~95 KB upload, on an unauthenticated
+  route. The image header is now read first and a source over the pixel
+  count is refused with `400 BAD_REQUEST` ("image exceeds max pixels for
+  transform") before any pixel is decoded, whatever its color type. The
+  byte budget stays as a second guard. A source at or under the cap
+  transforms as before.
+- **An over-cap database accepts delete-only mutations (adversarial round 1
+  RT-026).** `maxStorageBytesPerDb` was checked on every mutation before it
+  ran, whatever its steps, so a database already over the cap (the cap was
+  lowered under it, or an upload race pushed it past) answered `507
+  QUOTA_EXCEEDED` to the very delete that would free space — on the per-row
+  path, while `/api/bulk/delete` and storage deletes went through. A
+  transaction whose every step is a `delete`, a `deleteByQuery` or a
+  read-only precondition (`expectVersion`, `expectFields`, `expectBefore`,
+  `expectAbsent`, `expectNoMatch`) is now admitted over cap. Any
+  transaction that writes a document — including one that pairs a delete
+  with an insert — is checked exactly as before. Scheduled jobs and
+  workflow steps are unchanged: their cap check still runs on every
+  transaction.
+- **`import-db` and `clone-db` are held to the per-database table and storage
+  caps (adversarial round 1 RT-023).** Both replay a snapshot through
+  `ddl::push_schema` and a direct document write, and neither checks a cap,
+  so an admin could import or clone a database past `maxTablesPerDb` and
+  `maxStorageBytesPerDb` that `push-schema` and a mutate refuse (6 tables and
+  4 MB of documents under caps of 3 and 1 MiB, in the finding's
+  reproduction), leaving the database over cap, where every later write
+  answered 507. The table cap is now checked on the snapshot's schema before
+  any DDL, so a rejected import creates no table. The storage cap is
+  measured on the open import transaction — the same disk-size basis every
+  other cap check uses — at each stamp boundary (1,000 rows / 8 MiB) and
+  once more before commit, so an import headed over the cap stops after one
+  batch and commits nothing. A rejected import or clone answers `507
+  QUOTA_EXCEEDED` and is counted on `rtdb_quota_rejections_total`. As
+  before, a schema pushed by a rejected import stays, and `clone-db` still
+  creates its destination before the replay, so a rejected clone leaves an
+  empty destination to delete. In the Rust library,
+  `snapshot::import_lines` and `snapshot::import_database` take a
+  `snapshot::ImportQuotas` argument.
 - **Session verify and revoke tell machine-token callers throttled and
   unavailable apart from not-bound (`970be46`).** `POST /auth/session/verify` and
   `POST /auth/session/revoke` now answer a caller that presents a valid
@@ -1383,6 +1425,21 @@ alter observable behavior on upgrade.
 
 ### Security
 
+- **Storage `Cache-Control` follows how the request was authorized
+  (adversarial round 1 RT-029).** Every storage serve — a signed URL, the
+  bearer-authenticated `GET /api/storage/{db}/{id}`, and the unsigned
+  opaque `GET /storage/{id}` — sent `Cache-Control: public,
+  max-age=31536000, immutable`. A signed URL minted for one second
+  therefore stayed fresh in a CDN or browser for a year, past its `exp` and
+  past a later delete, and the `public` directive let a shared cache store
+  a response that was authorized by an `Authorization` header and replay it
+  without the header (RFC 9111 §3.5). A signed URL now answers `public,
+  max-age=<seconds left on the signature>`, rounded down. An authenticated
+  serve answers `private, max-age=60`. The unsigned opaque URL keeps the
+  one-year `immutable` header. The header is the same on the plain serve,
+  on `Range` replies and on transformed renders. A cache that fronted
+  authenticated storage serves for longer than a minute per request now
+  fetches from the origin more often.
 - **Live subscriptions are re-authorized on the push path (SEC-301,
   `2d2a2a1`).**
   `fan_out` used to re-check only host-capability tokens and session

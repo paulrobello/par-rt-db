@@ -1032,15 +1032,27 @@ subscriptions.
   READ-TIME capability on both serve routes
   (`?w=&h=&fit=cover|contain|scale-down&q=&format=jpeg|png|auto`), gated by
   `RTDB_IMAGE_*` boot config (`RTDB_IMAGE_TRANSFORMS_ENABLED` kill switch,
-  `RTDB_IMAGE_MAX_DIM`/`RTDB_IMAGE_MAX_PIXELS` decode caps,
+  `RTDB_IMAGE_MAX_DIM`/`RTDB_IMAGE_MAX_PIXELS` decode caps — the pixel cap
+  is a source pixel count, checked against the image header before any
+  pixel is decoded, so a grayscale source does not decode to four times it
+  (RT-027); the 4-bytes-per-pixel `max_alloc` stays as a second guard;
   `RTDB_IMAGE_CACHE_BYTES`, `RTDB_IMAGE_CONCURRENCY`,
   `RTDB_IMAGE_DEFAULT_QUALITY`); a request with no transform params is a
-  zero-overhead passthrough, a transformed response carries
-  `Cache-Control: public, max-age=31536000, immutable`.
+  zero-overhead passthrough. Every storage response's `Cache-Control` is
+  set by how the request was authorized (`public_cache_control` /
+  `AUTHED_PRIVATE` in `http_api/storage.rs`): the unsigned opaque URL is
+  `public, max-age=31536000, immutable`; a signed URL is `public,
+  max-age=<seconds left on its signature>`, rounded down; the
+  bearer-authed serve is `private, max-age=60`. The same header lands on
+  the plain serve, on `Range` replies and on transformed renders. The old
+  one-year header on every serve kept a signed URL fresh in caches for a
+  year after `exp`, and `public` on an `Authorization`-bearing response
+  let a shared cache replay it without the token (RT-029).
 - **Signed, time-limited URLs** (ENH-017) are an additive capability on that
   public route: when `?exp=&sig=` are present the route HMAC-verifies (key
   derived from `admin_key`) and enforces expiry (403 on failure); absent,
-  behavior is unchanged. A bearer-authorized
+  behavior is unchanged. A cache may keep the response only until `exp`. A
+  bearer-authorized
   `GET /api/storage/{db}/{id}/signed-url` mints them.
 - **HTTP `Range` requests** (ENH-016, `serve_bytes` in `http_api/storage.rs`):
   `Range: bytes=...` → `206 Partial Content` with `Content-Range`/
@@ -1057,8 +1069,9 @@ unlimited, default off) — enforced **hard** so one db cannot crowd the rest on
 a shared instance.
 
 - **Tables**: `SchemaDef::check_table_quota` at the admin push-schema handler
-  + `handle_migrate` (**not** in `ddl::push_schema`, which the test harness's
-  `fresh_db` calls regardless of caps).
+  + `handle_migrate` + `snapshot::import_lines` (import-db and clone-db,
+  checked before any DDL) (**not** in `ddl::push_schema`, which the test
+  harness's `fresh_db` calls regardless of caps).
 - **Subs**: `SubscriptionManager::count_for_db` checked in
   `handle_subscribe` before `register` (`SubscribeErr`, connection stays
   open).
@@ -1083,7 +1096,22 @@ a shared instance.
   configured (default off). The `upload_handler` path uses `current_usage`
   (TTL-bounded, measure-on-miss) for the exact `used + blob > cap` figure
   since it is per-HTTP-request, not the serialized committer. `delete-db`
-  evicts the entry.
+  evicts the entry. `handle_mutate` skips the check for a transaction whose
+  every step is a `delete`, a `deleteByQuery` or a read-only precondition
+  (`expect*`): it cannot grow the db, and refusing it left an over-cap db no
+  per-row way back under the cap (RT-026). The scheduled and workflow arms
+  still check every transaction.
+- **Snapshot import** (`import-db`, `clone-db`): `snapshot::import_lines`
+  takes the caps as an `ImportQuotas`, read once from hot config by the
+  handler. Tables are checked on the snapshot's schema before the schema
+  push. Storage can use neither the cache nor the stale-read: the import
+  writes document tables directly, and relation sizes are physical, so only
+  the connection doing the writing sees its uncommitted rows. The target is
+  measured inside the open import transaction (`UsageCache::measure_in`) at
+  every stamp boundary (1,000 rows / 8 MiB) and once more before commit; at
+  or over the cap the transaction rolls back, so an over-cap import is cut
+  off after one batch. A passing import seeds the usage cache with that final
+  reading, since no committer tap refreshes it.
 
 The counter is **disk truth, not logical bytes**: `pg_total_relation_size`
 counts heap rows, every index, TOAST, and page bloat for the user tables, so

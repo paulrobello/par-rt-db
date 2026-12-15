@@ -10,7 +10,7 @@ use crate::common::{admin_post, spawn_app, test_state, wrap_test_db};
 use std::net::SocketAddr;
 
 use axum::http::StatusCode;
-use image::{GenericImageView, ImageBuffer, Rgba};
+use image::{GenericImageView, ImageBuffer, Luma, Rgba};
 use serde_json::json;
 
 /// Mint a machine token for `db` via the admin route and return the bare token
@@ -39,6 +39,24 @@ async fn upload_png(addr: &SocketAddr, db: &str, token: &str, w: u32, h: u32) ->
             image::ImageFormat::Png,
         )
         .expect("encode png");
+    upload_png_bytes(addr, db, token, body).await
+}
+
+/// Upload an 8-bit grayscale PNG of `w`x`h`: one decoded byte per pixel, so
+/// `w`x`h` pixels cost a quarter of the 4-bytes-per-pixel decode budget.
+async fn upload_gray_png(addr: &SocketAddr, db: &str, token: &str, w: u32, h: u32) -> String {
+    let img: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::new(w, h);
+    let mut body = Vec::new();
+    image::DynamicImage::ImageLuma8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut body),
+            image::ImageFormat::Png,
+        )
+        .expect("encode grayscale png");
+    upload_png_bytes(addr, db, token, body).await
+}
+
+async fn upload_png_bytes(addr: &SocketAddr, db: &str, token: &str, body: Vec<u8>) -> String {
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/api/storage/{db}"))
         .bearer_auth(token)
@@ -161,5 +179,33 @@ async fn authed_serve_also_transforms() -> anyhow::Result<()> {
         .await?;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers().get("content-type").unwrap(), "image/jpeg");
+    Ok(())
+}
+
+/// RT-027: `RTDB_IMAGE_MAX_PIXELS` (25 MP in the test config) is a pixel cap,
+/// but only the decode budget of four bytes per pixel bounded a source, so a
+/// 36 MP grayscale PNG fit the 100 MB budget and decoded. It is refused by
+/// pixel count now; a grayscale source just under the cap still transforms.
+#[tokio::test]
+async fn source_over_max_pixels_is_refused_whatever_its_color_type() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = bare_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let over = upload_gray_png(&addr, &db, &token, 6_000, 6_000).await;
+    let r = reqwest::get(format!("http://{addr}/storage/{over}?w=31")).await?;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = r.json().await?;
+    assert_eq!(body["code"], "BAD_REQUEST");
+    assert_eq!(body["message"], "image exceeds max pixels for transform");
+
+    // 4,999 x 5,000 = 24,995,000 pixels, under the cap.
+    let under = upload_gray_png(&addr, &db, &token, 4_999, 5_000).await;
+    let r = reqwest::get(format!("http://{addr}/storage/{under}?w=31")).await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers().get("content-type").unwrap(), "image/png");
+    let out = r.bytes().await?;
+    assert_eq!(image::load_from_memory(&out)?.dimensions(), (31, 31));
     Ok(())
 }

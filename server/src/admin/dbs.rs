@@ -184,6 +184,10 @@ pub(super) struct ImportDbParams {
 /// serialization. Every legitimate caller (clone-db, backup restore, a CLI
 /// round-trip) already targets a fresh database; a non-empty target is rejected
 /// with CONFLICT up front.
+///
+/// RT-023: the import is held to the per-db table and storage caps
+/// (`snapshot::ImportQuotas`), as a push-schema or a mutate is. A rejected
+/// import answers `507 QUOTA_EXCEEDED`.
 pub(super) async fn import_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
@@ -191,8 +195,9 @@ pub(super) async fn import_db(
     body: Body,
 ) -> Result<Json<OkResponse>, RtDbError> {
     snapshot::ensure_target_empty(&state.pool, &params.db).await?;
+    let quotas = import_quotas(&state);
     let mut lines = snapshot::jsonl_lines(body.into_data_stream());
-    match snapshot::import_lines(&state.pool, &params.db, &mut lines).await {
+    match snapshot::import_lines(&state.pool, &params.db, &mut lines, &quotas).await {
         Ok(applied) => {
             state.schemas.put(&params.db, applied).await;
             Ok(Json(OkResponse { ok: true }))
@@ -218,6 +223,11 @@ pub(super) struct CloneDbParams {
 /// copied. On an import failure after `to` is created, the empty `to` database
 /// is left in place for the operator to delete (consistent with `import-db`'s
 /// no-cleanup behavior) and its cache entry is dropped. See ENH-009.
+///
+/// RT-023: like any other import, a clone is held to the per-db table and
+/// storage caps, so a source that is over the cap (it grew under a higher cap)
+/// is not duplicated past it: `507 QUOTA_EXCEEDED`, and `to` is left as the
+/// empty database this route created.
 pub(super) async fn clone_db(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
@@ -240,7 +250,8 @@ pub(super) async fn clone_db(
     let schema = state.schemas.get(&state.pool, &params.from).await?;
     let jsonl = snapshot::export_database(&state.pool, &params.from, &schema).await?;
     db::create_database(&state.pool, &params.to).await?;
-    match snapshot::import_database(&state.pool, &params.to, &jsonl).await {
+    let quotas = import_quotas(&state);
+    match snapshot::import_database(&state.pool, &params.to, &jsonl, &quotas).await {
         Ok(applied) => {
             state.schemas.put(&params.to, applied).await;
             Ok(Json(OkResponse { ok: true }))
@@ -250,6 +261,15 @@ pub(super) async fn clone_db(
             Err(err)
         }
     }
+}
+
+/// The live per-db caps an import is held to (RT-023).
+fn import_quotas(state: &AppState) -> snapshot::ImportQuotas {
+    snapshot::ImportQuotas::from_hot(
+        &state.runtime.hot.load(),
+        state.limits.quotas.clone(),
+        state.runtime.metrics.clone(),
+    )
 }
 
 #[derive(Serialize)]

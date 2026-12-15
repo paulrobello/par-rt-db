@@ -220,15 +220,33 @@ pub fn apply(
         _ => return Err(TransformError::NotImage),
     };
 
-    let mut reader = ImageReader::new(Cursor::new(bytes));
-    reader.set_format(src_format);
-    // Cap decode cost: refuse sources over the pixel budget. `max_image_width`
-    // and `max_image_height` are absolute guards; `max_alloc` ≈ 4 bytes/px.
+    // `max_image_width` and `max_image_height` are absolute guards; `max_alloc`
+    // stays a secondary bound on the decode buffer.
     // The `image` 0.25 API uses field assignment + the non-Result `limits()` setter.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(cfg.max_pixels.saturating_mul(4));
+    // `max_pixels` is a pixel cap, but `max_alloc` is a byte budget: it
+    // admitted up to 4x the pixel count, because a grayscale source decodes to
+    // a quarter of the budget (100 MP of gray fit a 25 MP cap's 100 MB). Read
+    // the header and refuse by pixel count before any pixel is decoded.
+    let mut header = ImageReader::new(Cursor::new(bytes));
+    header.set_format(src_format);
+    header.limits(limits.clone());
+    let (width, height) = match header.into_dimensions() {
+        Ok(dimensions) => dimensions,
+        Err(image::ImageError::Limits(_)) => return Err(TransformError::TooLarge),
+        Err(image::ImageError::Decoding(_) | image::ImageError::Unsupported(_)) => {
+            return Err(TransformError::NotImage);
+        }
+        Err(e) => return Err(TransformError::Internal(e.to_string())),
+    };
+    if u64::from(width) * u64::from(height) > cfg.max_pixels {
+        return Err(TransformError::TooLarge);
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes));
+    reader.set_format(src_format);
     reader.limits(limits);
     let img = match reader.decode() {
         Ok(img) => img,
@@ -478,7 +496,7 @@ impl TransformCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgba};
+    use image::{ImageBuffer, Luma, Rgb, Rgba};
 
     fn cfg() -> TransformConfig {
         TransformConfig {
@@ -650,6 +668,77 @@ mod tests {
             apply(&src, Some("image/png"), &p, &c),
             Err(TransformError::TooLarge)
         ));
+    }
+
+    // RT-027: `max_pixels` is a pixel cap. Only `max_alloc` (max_pixels × 4
+    // bytes) bounded the decode, so a source with fewer than four bytes per
+    // pixel decoded past it: 4x the cap for grayscale, 1.33x for RGB. Each
+    // source below is over the 20,000-pixel cap but under its 80,000-byte
+    // budget, so it decoded before the header check.
+    fn gray_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::new(w, h);
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    fn rgb_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w, h);
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    fn pixel_cap() -> TransformConfig {
+        TransformConfig {
+            max_pixels: 20_000,
+            ..cfg()
+        }
+    }
+
+    fn shrink_to(width: u32) -> TransformParams {
+        TransformParams {
+            w: Some(width),
+            h: None,
+            fit: Fit::Contain,
+            q: None,
+            format: OutFormat::Auto,
+        }
+    }
+
+    #[test]
+    fn apply_refuses_grayscale_source_over_the_pixel_cap() {
+        // 30,000 px = 30,000 decoded bytes.
+        let src = gray_png_bytes(200, 150);
+        assert!(matches!(
+            apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
+            Err(TransformError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn apply_refuses_rgb_source_over_the_pixel_cap() {
+        // 22,500 px = 67,500 decoded bytes.
+        let src = rgb_png_bytes(150, 150);
+        assert!(matches!(
+            apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
+            Err(TransformError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn apply_keeps_a_grayscale_source_at_or_under_the_pixel_cap() {
+        // 19,881 px.
+        let src = gray_png_bytes(141, 141);
+        let (out, _) = apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()).unwrap();
+        assert_eq!(
+            image::load_from_memory(&out).unwrap().dimensions(),
+            (10, 10)
+        );
     }
 
     /// SEC-002 (CWE-209): the `image` crate's error text must never reach the

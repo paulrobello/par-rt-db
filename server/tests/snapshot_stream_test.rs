@@ -172,7 +172,7 @@ async fn import_lines_rolls_back_malformed_line_and_preserves_id_fields() -> any
             .chunks(7)
             .map(Ok::<_, std::convert::Infallible>),
     ));
-    let err = snapshot::import_lines(&state.pool, &target, &mut reader)
+    let err = snapshot::import_lines(&state.pool, &target, &mut reader, &Default::default())
         .await
         .expect_err("malformed doc line must abort the import");
     assert_eq!(err.status(), reqwest::StatusCode::BAD_REQUEST);
@@ -199,7 +199,8 @@ async fn import_lines_rolls_back_malformed_line_and_preserves_id_fields() -> any
             .chunks(5)
             .map(Ok::<_, std::convert::Infallible>),
     ));
-    let applied = snapshot::import_lines(&state.pool, &target, &mut reader).await?;
+    let applied =
+        snapshot::import_lines(&state.pool, &target, &mut reader, &Default::default()).await?;
     assert_eq!(applied.tables.len(), kanban_schema().tables.len());
 
     assert_eq!(projects_row_count(&state.pool, &target).await?, 2);
@@ -242,11 +243,95 @@ async fn import_lines_rejects_line_over_the_bounded_cap() -> anyhow::Result<()> 
             .chunks(64 * 1024)
             .map(Ok::<_, std::convert::Infallible>),
     ));
-    let err = snapshot::import_lines(&state.pool, &target, &mut reader)
+    let err = snapshot::import_lines(&state.pool, &target, &mut reader, &Default::default())
         .await
         .expect_err("over-cap line must abort the import");
     assert_eq!(err.status(), reqwest::StatusCode::BAD_REQUEST);
     assert_eq!(projects_row_count(&state.pool, &target).await?, 0);
+    Ok(())
+}
+
+// RT-023: an import is held to the per-db storage cap, re-measured on the
+// open import transaction at every stamp boundary. An import headed over the
+// cap therefore stops after one batch instead of consuming the whole body,
+// and nothing it wrote commits.
+#[tokio::test]
+async fn storage_capped_import_stops_at_the_first_stamp_boundary() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let target = fresh_db(&state).await;
+    let mut jsonl = schema_line_json();
+    for i in 0..2_500 {
+        jsonl.push_str(&doc_line(
+            "projects",
+            &format!("row-{i}"),
+            project_doc("one", "d1"),
+        ));
+    }
+    // One line-ending per chunk, so the chunks pulled count the lines read.
+    let lines: Vec<&str> = jsonl.lines().collect();
+    let pulled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = pulled.clone();
+    let mut reader = snapshot::jsonl_lines(stream::iter(lines.iter().map(move |line| {
+        counter.set(counter.get() + 1);
+        Ok::<_, std::convert::Infallible>(format!("{line}\n").into_bytes())
+    })));
+
+    let quotas = snapshot::ImportQuotas {
+        max_storage_bytes_per_db: 1,
+        ..Default::default()
+    };
+    let err = snapshot::import_lines(&state.pool, &target, &mut reader, &quotas)
+        .await
+        .expect_err("an import under a 1-byte storage cap must be rejected");
+    assert_eq!(err.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::QuotaExceeded);
+
+    // The schema line and the first 1,000 doc lines: the first stamp
+    // boundary. The remaining 1,500 lines were never read.
+    assert_eq!(
+        pulled.get(),
+        1_001,
+        "the body past the first batch is not read"
+    );
+
+    assert_eq!(
+        projects_row_count(&state.pool, &target).await?,
+        0,
+        "a quota-rejected import commits nothing"
+    );
+    let head = change_log::head(&state.pool, &target).await?;
+    assert_eq!(head.seq, 0, "rollback must not leave change-feed stamps");
+    Ok(())
+}
+
+// A storage-capped import that passes seeds the usage cache with the size it
+// measured before committing, so the next write's cap check does not run on
+// the target's pre-import reading.
+#[tokio::test]
+async fn storage_capped_import_seeds_the_usage_cache() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let target = create_bare_target(&state).await;
+    let mut jsonl = schema_line_json();
+    jsonl.push_str(&doc_line("projects", "seeded-1", project_doc("one", "d1")));
+    let mut reader = snapshot::jsonl_lines(stream::iter(
+        jsonl
+            .as_bytes()
+            .chunks(64)
+            .map(Ok::<_, std::convert::Infallible>),
+    ));
+    let quotas = snapshot::ImportQuotas {
+        max_storage_bytes_per_db: u64::MAX,
+        usage: Some(state.limits.quotas.clone()),
+        ..Default::default()
+    };
+    snapshot::import_lines(&state.pool, &target, &mut reader, &quotas).await?;
+
+    let measured = rtdb_server::quota::UsageCache::measure(&state.pool, &target).await?;
+    assert!(
+        measured > 0,
+        "an imported db has a non-zero footprint: {measured}"
+    );
+    assert_eq!(state.limits.quotas.cached_usage(&target), Some(measured));
     Ok(())
 }
 

@@ -6,6 +6,7 @@
 //! backup/restore in `backup` / `admin/backups`.
 
 use std::fmt::Display;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
@@ -14,8 +15,43 @@ use sqlx::{AssertSqlSafe, PgPool};
 use crate::db::validate_db_name;
 use crate::ddl::{pg_schema, pg_table, push_schema, reposition_sequence};
 use crate::error::RtDbError;
+use crate::metrics::{Metrics, QuotaKind};
+use crate::quota::UsageCache;
 use crate::schema::{SchemaDef, SchemaDefExt};
 use crate::txn::insert_snapshot_row;
+
+/// What a snapshot import is held to, read by the handler from the live
+/// `HotConfig`. `Default` is both caps off.
+#[derive(Clone, Default)]
+pub struct ImportQuotas {
+    /// `HotConfig::max_tables_per_db`; `0` = unlimited.
+    pub max_tables_per_db: usize,
+    /// `HotConfig::max_storage_bytes_per_db`; `0` = unlimited.
+    pub max_storage_bytes_per_db: u64,
+    /// Per-db usage cache. When given, a storage-capped import seeds it with
+    /// the imported db's size after commit, so the next write's cap check
+    /// starts from the true figure rather than the pre-import reading.
+    pub usage: Option<Arc<UsageCache>>,
+    /// Registry a rejected import is counted on (`rtdb_quota_rejections_total`).
+    pub metrics: Arc<Metrics>,
+}
+
+impl ImportQuotas {
+    /// The caps are read once, so a `PATCH /admin/config` mid-import cannot
+    /// move a cap under an import that has already passed it.
+    pub fn from_hot(
+        hot: &crate::config::HotConfig,
+        usage: Arc<UsageCache>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            max_tables_per_db: hot.max_tables_per_db,
+            max_storage_bytes_per_db: hot.max_storage_bytes_per_db,
+            usage: Some(usage),
+            metrics,
+        }
+    }
+}
 
 /// Hard per-line memory bound for streamed imports ([`JsonlLineReader`]). A
 /// line carries one document plus its envelope; anything larger is a corrupt
@@ -316,13 +352,14 @@ where
 /// `STAMP_FLUSH_ROWS` rows or `STAMP_FLUSH_BYTES` bytes of raw line input
 /// have accumulated, whichever comes first. All doc writes and stamps run on
 /// ONE transaction: any error — malformed JSON, unknown table, oversized line,
-/// transport failure — aborts and rolls back every inserted row. The schema
-/// push (DDL) commits before the transaction opens, matching the buffered
-/// path's long-standing behavior.
+/// transport failure, a quota rejection — aborts and rolls back every inserted
+/// row. The schema push (DDL) commits before the transaction opens, matching
+/// the buffered path's long-standing behavior.
 pub async fn import_lines<S, B, E>(
     pool: &PgPool,
     db: &str,
     reader: &mut JsonlLineReader<S, B, E>,
+    quotas: &ImportQuotas,
 ) -> Result<SchemaDef, RtDbError>
 where
     S: Stream<Item = Result<B, E>> + Unpin,
@@ -353,6 +390,15 @@ where
             )));
         }
     };
+
+    // The snapshot's schema enters through `ddl::push_schema`, which checks no
+    // cap (the test harness relies on that), so import and clone built
+    // databases that push-schema refuses. Checked here, before any DDL.
+    schema
+        .check_table_quota(quotas.max_tables_per_db)
+        .inspect_err(|_| {
+            quotas.metrics.record_quota_rejection(db, QuotaKind::Tables);
+        })?;
 
     // Import replays into a freshly-created database (no subscribers, no
     // concurrent writers), so the backfill-affected set is always empty here.
@@ -407,6 +453,10 @@ where
         stamp_bytes += line.len();
         saw_any_doc = true;
         if stamp_rows >= STAMP_FLUSH_ROWS || stamp_bytes >= STAMP_FLUSH_BYTES {
+            // Measured again at every stamp boundary, so an import headed over
+            // the storage cap is cut off within one batch instead of after
+            // the whole body has been written only to roll back.
+            check_import_storage(&mut tx, db, quotas).await?;
             crate::change_log::append(&mut tx, &pg_schema_name, &stamps).await?;
             stamps = crate::txn::WriteSet::default();
             stamp_rows = 0;
@@ -416,6 +466,10 @@ where
     if saw_any_doc && stamp_rows > 0 {
         crate::change_log::append(&mut tx, &pg_schema_name, &stamps).await?;
     }
+
+    // The complete import against the cap. A passing reading is the db's size
+    // once it commits.
+    let imported_usage = check_import_storage(&mut tx, db, quotas).await?;
 
     // Imported rows replay counter values verbatim; reposition each declared
     // table's sequence past the imported max (forward-only — see
@@ -428,7 +482,35 @@ where
     }
 
     tx.commit().await?;
+    if let (Some(usage), Some(bytes)) = (&quotas.usage, imported_usage) {
+        usage.store(db, bytes);
+    }
     Ok(applied)
+}
+
+/// Storage half of an import's quotas: the target's measured size including
+/// the rows written so far, taken on the open import transaction so it sees
+/// them. `Ok(None)` when no storage cap is set, else the measured size; over
+/// the cap is a `QUOTA_EXCEEDED` that rolls the import back.
+async fn check_import_storage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    quotas: &ImportQuotas,
+) -> Result<Option<u64>, RtDbError> {
+    let cap = quotas.max_storage_bytes_per_db;
+    if cap == 0 {
+        return Ok(None);
+    }
+    let usage = UsageCache::measure_in(tx, db).await?;
+    if usage >= cap {
+        quotas
+            .metrics
+            .record_quota_rejection(db, QuotaKind::Storage);
+        return Err(RtDbError::quota_exceeded(format!(
+            "import would put db '{db}' at {usage} bytes, over the limit of {cap}"
+        )));
+    }
+    Ok(Some(usage))
 }
 
 /// `true` when a line is empty or all-ASCII-whitespace — the buffered path's
@@ -446,7 +528,12 @@ fn is_blank(line: &[u8]) -> bool {
 /// JSON or a doc line before the schema line is a `BadRequest`; a doc naming a
 /// table absent from the schema is a `NotFound`. Returns the applied schema so
 /// the caller can refresh its schema cache.
-pub async fn import_database(pool: &PgPool, db: &str, jsonl: &str) -> Result<SchemaDef, RtDbError> {
+pub async fn import_database(
+    pool: &PgPool,
+    db: &str,
+    jsonl: &str,
+    quotas: &ImportQuotas,
+) -> Result<SchemaDef, RtDbError> {
     validate_db_name(db)?;
     // Feed bounded byte chunks (NOT `str::lines()` items — the reader splits on
     // `'\n'` bytes, and terminator-less items would concatenate into one line).
@@ -456,5 +543,5 @@ pub async fn import_database(pool: &PgPool, db: &str, jsonl: &str) -> Result<Sch
             .chunks(64 * 1024)
             .map(Ok::<_, std::convert::Infallible>),
     ));
-    import_lines(pool, db, &mut reader).await
+    import_lines(pool, db, &mut reader, quotas).await
 }

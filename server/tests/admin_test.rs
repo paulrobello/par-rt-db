@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use crate::common::{
     admin_delete, admin_get, admin_post, admin_post_raw, fresh_db, kanban_schema_json, spawn_app,
@@ -6,6 +7,7 @@ use crate::common::{
 };
 use rtdb_server::AppState;
 use rtdb_server::auth::PrincipalCtx;
+use rtdb_server::config::HotConfig;
 use rtdb_server::db;
 use rtdb_server::txn::test_support::execute_txn;
 use rtdb_server::txn::{Step, Transaction};
@@ -975,6 +977,227 @@ async fn import_into_non_empty_db_is_conflict() -> anyhow::Result<()> {
     let body: serde_json::Value = resp.json().await?;
     assert_eq!(body["code"], "CONFLICT");
 
+    Ok(())
+}
+
+/// A snapshot with `tables` tables (`t0..`, each holding a `name: string`
+/// field) followed by `docs` rows in `t0` whose `name` is about `doc_bytes`
+/// long. The text is random hex: the storage cap measures bytes on disk, and
+/// TOAST compression would shrink a repeated filler to almost nothing.
+fn snapshot_jsonl(tables: usize, docs: usize, doc_bytes: usize) -> String {
+    let mut schema_tables = serde_json::Map::new();
+    for i in 0..tables {
+        schema_tables.insert(
+            format!("t{i}"),
+            serde_json::json!({ "fields": { "name": { "type": "string" } } }),
+        );
+    }
+    let mut out = serde_json::json!({
+        "kind": "schema",
+        "schema": { "tables": schema_tables }
+    })
+    .to_string();
+    out.push('\n');
+    for i in 0..docs {
+        let mut name = String::with_capacity(doc_bytes + 32);
+        while name.len() < doc_bytes {
+            name.push_str(&uuid::Uuid::now_v7().simple().to_string());
+        }
+        out.push_str(
+            &serde_json::json!({
+                "kind": "doc",
+                "table": "t0",
+                "id": format!("{i:032x}"),
+                "doc": { "name": name },
+                "createdAt": i,
+                "version": 1
+            })
+            .to_string(),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+async fn create_bare_db(state: &AppState) -> crate::common::TestDb {
+    let name = fresh_name();
+    db::create_database(&state.pool, name.as_str())
+        .await
+        .expect("create database");
+    name
+}
+
+async fn snapshot_row_count(pool: &sqlx::PgPool, db_name: &str) -> anyhow::Result<i64> {
+    let schema = format!("db_{db_name}");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM \"{schema}\".\"t_t0\""
+    )))
+    .fetch_one(pool)
+    .await?)
+}
+
+// RT-023: a snapshot's schema enters through `ddl::push_schema`, which checks
+// no table cap, so import-db built a database that push-schema refuses. The
+// check now runs in the import, before any DDL.
+#[tokio::test]
+async fn import_db_over_the_table_cap_is_rejected_before_any_ddl() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let target = create_bare_db(&state).await;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_tables_per_db: 3,
+        ..crate::common::test_hot()
+    }));
+
+    let path = format!("/admin/import-db?db={target}");
+    let resp = admin_post_raw(addr, &path, snapshot_jsonl(6, 0, 0)).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "QUOTA_EXCEEDED");
+    assert_eq!(body["message"], "db has 6 table(s), limit is 3");
+    assert!(
+        db::load_schema(&state.pool, target.as_str())
+            .await?
+            .is_none(),
+        "the table check runs before the schema push, so no table is created"
+    );
+
+    // Within the cap the same route imports.
+    let resp = admin_post_raw(addr, &path, snapshot_jsonl(3, 2, 16)).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        db::load_schema(&state.pool, target.as_str())
+            .await?
+            .expect("schema applied")
+            .tables
+            .len(),
+        3
+    );
+    assert_eq!(snapshot_row_count(&state.pool, target.as_str()).await?, 2);
+    Ok(())
+}
+
+// RT-023: the document replay wrote without a storage check, so 40 documents
+// of ~100 KB landed in a database capped at 1 MiB and wedged it over cap.
+#[tokio::test]
+async fn import_db_over_the_storage_cap_is_rejected_and_commits_no_docs() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let target = create_bare_db(&state).await;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: 1024 * 1024,
+        ..crate::common::test_hot()
+    }));
+
+    let path = format!("/admin/import-db?db={target}");
+    let resp = admin_post_raw(addr, &path, snapshot_jsonl(1, 40, 100_000)).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "QUOTA_EXCEEDED");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("over the limit of 1048576"),
+        "{body}"
+    );
+    assert_eq!(
+        snapshot_row_count(&state.pool, target.as_str()).await?,
+        0,
+        "a rejected import commits no document"
+    );
+
+    // With the cap lifted the same snapshot imports: the 507 was the cap.
+    state.runtime.hot.store(Arc::new(crate::common::test_hot()));
+    let resp = admin_post_raw(addr, &path, snapshot_jsonl(1, 40, 100_000)).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(snapshot_row_count(&state.pool, target.as_str()).await?, 40);
+    Ok(())
+}
+
+// RT-023: clone-db replays its export through the same import, so a source
+// that grew past the cap (under an earlier, higher one) is not duplicated
+// past it either — by table count or by storage.
+#[tokio::test]
+async fn clone_db_of_an_over_cap_source_is_rejected() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    // `true` where the rejection comes after the schema push has committed.
+    let over_cap = [
+        (
+            "tables",
+            snapshot_jsonl(4, 0, 0),
+            HotConfig {
+                max_tables_per_db: 3,
+                ..crate::common::test_hot()
+            },
+            false,
+        ),
+        (
+            "storage",
+            snapshot_jsonl(1, 40, 100_000),
+            HotConfig {
+                max_storage_bytes_per_db: 1024 * 1024,
+                ..crate::common::test_hot()
+            },
+            true,
+        ),
+    ];
+    for (label, jsonl, cap, schema_committed) in over_cap {
+        // The source is built while the cap that will refuse it is not set.
+        let source = create_bare_db(&state).await;
+        let resp = admin_post_raw(addr, &format!("/admin/import-db?db={source}"), jsonl).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{label}");
+
+        state.runtime.hot.store(Arc::new(cap));
+        let dest = fresh_name();
+        let resp = admin_post(
+            addr,
+            &format!("/admin/clone-db?from={source}&to={dest}"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::INSUFFICIENT_STORAGE,
+            "{label}"
+        );
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "QUOTA_EXCEEDED", "{label}");
+        // The destination is created before the replay and left as any other
+        // failed clone leaves it: nothing at all when the table check refused
+        // the schema, the schema with no documents when the replay did.
+        let schema = db::load_schema(&state.pool, dest.as_str()).await?;
+        assert_eq!(schema.is_some(), schema_committed, "{label}");
+        if let Some(schema) = schema {
+            assert_eq!(schema.tables.len(), 1, "{label}");
+            assert_eq!(
+                snapshot_row_count(&state.pool, dest.as_str()).await?,
+                0,
+                "{label}: no document was copied"
+            );
+        }
+    }
+
+    // A source within the storage cap clones under that same cap.
+    let source = create_bare_db(&state).await;
+    let resp = admin_post_raw(
+        addr,
+        &format!("/admin/import-db?db={source}"),
+        snapshot_jsonl(1, 2, 16),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let dest = fresh_name();
+    let resp = admin_post(
+        addr,
+        &format!("/admin/clone-db?from={source}&to={dest}"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(snapshot_row_count(&state.pool, dest.as_str()).await?, 2);
     Ok(())
 }
 
