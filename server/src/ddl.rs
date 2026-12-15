@@ -104,6 +104,21 @@ pub async fn ensure_side_table(
     .await
 }
 
+/// RT-015: evict every `ENSURE_REGISTRY` entry for `db` after its schema is
+/// dropped. The registry memoizes a successful per-pool side-table init in a
+/// process-wide cell keyed by `(guard, db, pool-options)`; delete-db drops
+/// the schema (taking `schema_history` etc. with it), so a warm cell for the
+/// dropped name would make the RECREATED db skip `ensure_table` and read a
+/// missing table (500 on push-schema) until server restart. Called from the
+/// drop-db lifecycle after the drop transaction commits.
+pub fn evict_ensure_registry(db: &str) {
+    let mut registry = ENSURE_REGISTRY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    registry.retain(|(_, db_name, _), _| db_name != db);
+}
+
 async fn ensure_side_table_with(
     guard: SideTableGuard,
     pool: &PgPool,

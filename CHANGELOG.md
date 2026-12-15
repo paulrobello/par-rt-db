@@ -773,6 +773,29 @@ alter observable behavior on upgrade.
   `RTDB_PRESENCE_BEAT_INTERVAL_MS`. The cooperative `broadcast interval 0`
   mode now runs `expire_peers` too (it never did).
 
+- **Int64 constraint bounds outside the i64 range are rejected at push
+  (`7918641`, adversarial round 1 RT-031).** A u64-range literal passed the
+  `is_f64()` gate and the runtime bound closure saturated via
+  `unwrap_or(i64::MAX)`, silently clamping every row; a negative
+  out-of-range bound arrived as f64 and got the misleading "must be an
+  integer" message. Push now rejects any int64 bound outside i64 and names
+  the range.
+- **Migrate evalExpr writes are validated (adversarial round 1 RT-011,
+  `fca909f`).** 'set' must name a declared field at plan time, and the apply
+  layer re-reads touched docs running the write path's type + constraint
+  checks — the SQL-evaluated result can no longer land outside the declared
+  schema. Wire-visible: a populate-then-add flow must add the field first.
+- **Delete + recreate of the same db name no longer breaks schema history
+  (adversarial round 1 RT-015, `d4907ef`).** The ddl ensure-registry
+  memoized the per-pool side-table init; drop-db now evicts the entries for
+  the dropped name so the recreated db re-runs ensure_table instead of
+  reading a missing table (opaque 500 on push) until restart.
+- **Non-injective physical index names are rejected at push (adversarial
+  round 1 RT-010).** The generated name `i_{table}_{index}` (and the trigram
+  `tg_…`) uses `_` as both separator and a legal name character, so
+  `a_b.c` and `a.b_c` both map to schema-scoped `i_a_b_c` and the second
+  CREATE INDEX failed at apply time with an opaque 500. Push validation now
+  rejects the collision naming the physical name.
 - **A revoked WS credential no longer keeps a live presence session
   (adversarial round 1 RT-008).** `presenceState` published with no per-op
   authorization re-check (join had one), and the presence fan-out delivered

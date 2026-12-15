@@ -855,7 +855,7 @@ async fn eval_expr_typed_rejects_legacy_where_mix() {
     .await;
     let err = migrate_err(
         &db,
-        r#"{"directives":[{"op":"evalExpr","table":"u","set":"x","expr":{"op":"literal","value":1},"where":"true"}]}"#,
+        r#"{"directives":[{"op":"evalExpr","table":"u","set":"name","expr":{"op":"literal","value":1},"where":"true"}]}"#,
     )
     .await;
     assert!(
@@ -1832,7 +1832,7 @@ async fn sec107_evalexpr_rejected_for_oauth_allowlist_admin() {
 #[tokio::test]
 async fn sec107_evalexpr_allowed_for_root_admin_key() {
     let db = setup_db_with_schema(
-        r#"{"tables":{"u":{"fields":{"name":{"type":"string"}},"indexes":[]}}}"#,
+        r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"upper":{"type":"optional","inner":{"type":"string"}}},"indexes":[]}}}"#,
     )
     .await;
     let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
@@ -2003,5 +2003,60 @@ async fn sec124_rename_table_rejects_invalid_target_identifier() {
         "should name the table-identifier rejection: {}",
         err.message
     );
+    drop_db(&db).await;
+}
+
+// RT-011 regression (adversarial round 1): the typed evalExpr path wrote
+// SQL-evaluated values the Rust side never saw — constraint-violating or
+// wrongly-typed writes landed in docs and then rejected every later patch.
+// Two layers now: (a) `set` must name a declared field at plan time; (b) the
+// apply layer re-reads the touched docs and runs the same validate_value +
+// check_constraints the write path enforces — a violation fails the whole
+// migrate txn naming the field.
+#[tokio::test]
+async fn eval_expr_rejects_undeclared_set_at_plan() {
+    let db = setup_db_with_schema(
+        r#"{"tables":{"u":{"fields":{"name":{"type":"string"}},"indexes":[]}}}"#,
+    )
+    .await;
+    // Plan-time: `set` must name a declared field.
+    let request: MigrateRequest = serde_json::from_str(
+        r#"{"directives":[{"op":"evalExpr","table":"u","set":"ghost","expr":{"op":"literal","value":1}}]}"#,
+    )
+    .expect("parse");
+    let err = plan_migration(&db.schema, &request.directives).expect_err("plan rejects");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::BadRequest);
+    assert!(
+        err.message.contains("undeclared field"),
+        "got: {}",
+        err.message
+    );
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn eval_expr_rejects_constraint_violating_result() {
+    let db = setup_db_with_schema(
+        r#"{"tables":{"u":{"fields":{"n":{"type":"number"},"name":{"type":"string"}},
+                           "constraints":{"n":{"max":10}},"indexes":[]}}}"#,
+    )
+    .await;
+    let id = insert_doc(&db, "u", r#"{"n":1,"name":"a"}"#).await;
+    // A typed expression whose RESULT (50) violates n.max=10 — the SQL-side
+    // evaluation is opaque to the Rust side, so only the post-write
+    // re-validation can catch it.
+    let err = migrate_err(
+        &db,
+        r#"{"directives":[{"op":"evalExpr","table":"u","set":"n","expr":{"op":"literal","value":50}}]}"#,
+    )
+    .await;
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::SchemaViolation);
+    assert!(
+        err.message.contains("violates") || err.message.contains("evalExpr"),
+        "got: {}",
+        err.message
+    );
+    // And the migrate rolled back: the doc keeps n=1.
+    assert_eq!(get_doc(&db, "u", &id).await["n"], 1);
     drop_db(&db).await;
 }

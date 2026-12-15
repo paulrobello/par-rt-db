@@ -6,7 +6,7 @@
 //! lives in `schema::value`; filter-expression validation in `schema::filter`;
 //! computed-expression validation in `schema::computed`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::RtDbError;
 
@@ -740,6 +740,34 @@ impl SchemaDefExt for SchemaDef {
                 )));
             }
             table_def.validate_structure(table_name)?;
+        }
+        // RT-010: physical index names are SCHEMA-scoped in Postgres, and the
+        // generated name `i_{table}_{index}` (plus the trigram `tg_…`) uses
+        // `_` as both separator and a legal name character, so the mapping is
+        // not injective: tables `a_b`+index `c` and `a`+index `b_c` both
+        // produce `i_a_b_c`, and the second CREATE INDEX fails at apply time
+        // with an opaque 500. Reject the collision at push validation with a
+        // message naming the colliding physical name.
+        let mut physical: HashMap<String, String> = HashMap::new();
+        for (table_name, table_def) in &self.tables {
+            for index in &table_def.indexes {
+                let lower = table_name.to_lowercase();
+                for (prefix, kind) in [("i_", "index"), ("tg_", "trigram index")] {
+                    if kind == "trigram index" && !(index.search && index.trgm) {
+                        continue;
+                    }
+                    let phys = format!("{prefix}{}_{}", lower, index.name.to_lowercase());
+                    if let Some(first) = physical.get(&phys) {
+                        return Err(RtDbError::schema(format!(
+                            "physical {kind} name '{phys}' collides: '{first}' and \
+                             '{}.{}' map to the same schema-scoped name \
+                             (underscore is both the separator and a legal name character)",
+                            table_name, index.name
+                        )));
+                    }
+                    physical.insert(phys, format!("{table_name}.{}", index.name));
+                }
+            }
         }
         // FM-33 second pass (needs whole-schema access): every top-level
         // `onDelete` id field must reference a table declared in this schema.
