@@ -21,6 +21,18 @@ alter observable behavior on upgrade.
 
 ### Breaking
 
+- **Writes denied by per-row `ownerField`/`authorize` answer `404 NOT_FOUND`,
+  not `403 FORBIDDEN` (IMP-008).** The old split — a missing doc `404`, an
+  existing-but-denied doc `403` — was a presence oracle: any caller could
+  probe which document ids exist by diffing the two answers, undermining the
+  read path's silent filter and the `expectVersion`/`expectAbsent`
+  visibility gates. A denied write now returns the identical envelope a
+  missing row returns (`404 NOT_FOUND`, `document '<id>' not found`), on
+  every write path and transport; the transaction still aborts atomically.
+  `403 FORBIDDEN` remains the TABLE-level denial (token not scoped,
+  `insertOnly`, schedule/workflow scope). A client that branched on `403`
+  for this case must branch on `404`; the behavior change is pinned by the
+  updated `per_row_auth_test` suite.
 - **Multi-instance lease-contested writes answer `503 OVERLOADED`, not
   `409 CONFLICT` (`963128b`, adversarial round 1 RT-041).** A write that
   raced the single-writer ownership handoff (a forward timed out and the

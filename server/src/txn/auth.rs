@@ -39,12 +39,19 @@ pub(crate) fn authorize_step(
 // re-exported so every `crate::txn::` path (and the integration tests'
 // `rtdb_server::txn::` paths) keep resolving unchanged.
 /// Ownership + authorize pre-check for patch/replace/delete: fetches the doc
-/// and rejects `Forbidden` when a user caller fails EITHER gate the table
+/// and rejects `NotFound` when a user caller fails EITHER gate the table
 /// declares — `ownerField`/`collaboratorsField` (OR-enforced by `row_visible_to`)
 /// OR the `authorize` predicate (`filter_matches`). A table may declare both;
 /// both must pass. A missing doc returns `Ok` (the subsequent do_* step reports
 /// `NotFound`). Bypass caller (`ctx.user_id` None — machine/admin/scheduled) and
 /// tables declaring neither gate: no-op.
+///
+/// IMP-008: a denied row answers the SAME `NotFound` a missing row answers —
+/// existence-hiding, matching the read path's filter semantics and the
+/// precondition gates ("a Forbidden would itself be a louder oracle"). A row
+/// that is invisible under the host-capability gate already answered
+/// `NotFound` here for the same reason. `403 FORBIDDEN` remains the
+/// TABLE-level denial (token not scoped, insertOnly, schedule scope).
 pub(crate) async fn check_owner(
     conn: &mut PgConnection,
     pg_schema_name: &str,
@@ -92,17 +99,13 @@ pub(crate) async fn check_owner(
             uid,
         )
     {
-        return Err(RtDbError::forbidden(format!(
-            "document '{id}' is not accessible to the caller"
-        )));
+        return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
     if let Some(authorize) = authorize
         && user_is_some
         && !filter_matches(&doc, authorize, ctx)
     {
-        return Err(RtDbError::forbidden(format!(
-            "document '{id}' is not accessible to the caller"
-        )));
+        return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
     Ok(())
 }
@@ -110,7 +113,8 @@ pub(crate) async fn check_owner(
 /// Ownership + authorize check on a doc already in hand (upsert update branch).
 /// Same composition as `check_owner`: a user caller must pass both the
 /// `ownerField`/`collaboratorsField` gate and the `authorize` predicate when
-/// the table declares them. Bypass/no-gate: no-op.
+/// the table declares them — denied rows answer the same `NotFound` as a
+/// missing row (IMP-008). Bypass/no-gate: no-op.
 pub(crate) fn check_owner_doc(
     table_def: &TableDef,
     doc: &serde_json::Map<String, serde_json::Value>,
@@ -132,17 +136,13 @@ pub(crate) fn check_owner_doc(
             uid,
         )
     {
-        return Err(RtDbError::forbidden(format!(
-            "document '{id}' is not accessible to the caller"
-        )));
+        return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
     if let Some(authorize) = authorize
         && user_is_some
         && !filter_matches(&doc_value, authorize, ctx)
     {
-        return Err(RtDbError::forbidden(format!(
-            "document '{id}' is not accessible to the caller"
-        )));
+        return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
     Ok(())
 }

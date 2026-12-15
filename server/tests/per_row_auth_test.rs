@@ -996,19 +996,20 @@ async fn insert_cannot_forge_another_users_owner() -> anyhow::Result<()> {
     Ok(())
 }
 
-// (10) Patching a doc you don't own is Forbidden, AND the whole transaction
-// rolls back — including a preceding step that would have succeeded on its
-// own (here: alice inserting her own note, which the server stamps). This is
-// the security guarantee: the ownership check runs inside the sqlx txn, so a
-// `Forbidden` from any step returns via `?` before `tx.commit()` and reverts
-// every prior effect. No partial write, no TOCTOU window.
+// (10) Patching a doc you don't own answers the same `NotFound` a missing
+// doc answers (IMP-008 existence-hiding), AND the whole transaction rolls
+// back — including a preceding step that would have succeeded on its own
+// (here: alice inserting her own note, which the server stamps). This is
+// the security guarantee: the per-row check runs inside the sqlx txn, so the
+// rejection returns via `?` before `tx.commit()` and reverts every prior
+// effect. No partial write, no TOCTOU window.
 #[tokio::test]
-async fn patch_on_unowned_doc_is_forbidden_and_atomic() -> anyhow::Result<()> {
+async fn patch_on_unowned_doc_is_not_found_and_atomic() -> anyhow::Result<()> {
     let (pool, db, schema) = setup().await;
     let bob_id = seed_note(&pool, &db, &schema, "bob's note", "bob").await;
 
     // Step 1 would succeed on its own (alice inserts her own note; stamped).
-    // Step 2 is a Forbidden patch of bob's note. The combined txn must fail
+    // Step 2 is a denied patch of bob's note. The combined txn must fail
     // AND roll back step 1.
     let mut alice_insert_doc = serde_json::Map::new();
     alice_insert_doc.insert("title".into(), "alice temp".into());
@@ -1041,13 +1042,16 @@ async fn patch_on_unowned_doc_is_forbidden_and_atomic() -> anyhow::Result<()> {
     .await
     .expect_err("patch on unowned doc must fail");
 
+    // IMP-008: same code and message shape as a missing doc — the caller
+    // cannot distinguish existing-but-denied from absent.
     assert_eq!(
         err.code,
-        ErrorCode::Forbidden,
-        "expected FORBIDDEN, got {:?}: {}",
+        ErrorCode::NotFound,
+        "expected NOT_FOUND, got {:?}: {}",
         err.code,
         err.message
     );
+    assert_eq!(err.message, format!("document '{bob_id}' not found"));
 
     // Atomicity: bob's note is unchanged...
     let bob_doc = fetch_doc(&pool, &db, &schema, &bob_id)
@@ -1070,7 +1074,7 @@ async fn patch_on_unowned_doc_is_forbidden_and_atomic() -> anyhow::Result<()> {
 // (11) Delete and Replace on a doc you don't own are Forbidden, and the
 // target survives untouched.
 #[tokio::test]
-async fn delete_and_replace_on_unowned_doc_are_forbidden() -> anyhow::Result<()> {
+async fn delete_and_replace_on_unowned_doc_are_not_found() -> anyhow::Result<()> {
     let (pool, db, schema) = setup().await;
     let bob_id = seed_note(&pool, &db, &schema, "bob's note", "bob").await;
 
@@ -1094,7 +1098,7 @@ async fn delete_and_replace_on_unowned_doc_are_forbidden() -> anyhow::Result<()>
     )
     .await
     .expect_err("delete on unowned doc must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // Bob's note survived the delete attempt.
     let bob_doc = fetch_doc(&pool, &db, &schema, &bob_id)
@@ -1126,7 +1130,7 @@ async fn delete_and_replace_on_unowned_doc_are_forbidden() -> anyhow::Result<()>
     )
     .await
     .expect_err("replace on unowned doc must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // Bob's note survived the replace attempt too.
     let bob_doc = fetch_doc(&pool, &db, &schema, &bob_id)
@@ -1209,7 +1213,7 @@ async fn upsert_insert_branch_stamps_and_update_branch_checks_owner() -> anyhow:
     )
     .await
     .expect_err("upsert update on unowned doc must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // Bob's note is unchanged.
     let bob_doc = fetch_doc(&pool, &db, &schema, &bob_id)
@@ -1664,7 +1668,7 @@ async fn http_query_filters_by_owner_over_the_wire() -> anyhow::Result<()> {
 // returns 403 FORBIDDEN — the write enforcement tested in (10) now reachable
 // through the HTTP transport with a real `Principal::User` session.
 #[tokio::test]
-async fn http_mutate_forbidden_on_unowned_doc() -> anyhow::Result<()> {
+async fn http_mutate_not_found_on_unowned_doc() -> anyhow::Result<()> {
     let state = test_state().await;
     let (addr, db_name, alice_token, _) = wire_setup_two_users().await;
 
@@ -1687,9 +1691,15 @@ async fn http_mutate_forbidden_on_unowned_doc() -> anyhow::Result<()> {
         ]}}),
     )
     .await;
-    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    // IMP-008: same 404/NOT_FOUND shape as a missing doc — the HTTP status
+    // must agree with the committer-level contract, not leak existence.
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
     let body: serde_json::Value = resp.json().await?;
-    assert_eq!(body["code"], json!("FORBIDDEN"));
+    assert_eq!(body["code"], json!("NOT_FOUND"));
+    assert_eq!(
+        body["message"],
+        json!(format!("document '{bob_id}' not found"))
+    );
     Ok(())
 }
 
@@ -2072,7 +2082,7 @@ async fn collab_point_read_filters_non_collaborator() -> anyhow::Result<()> {
 // listed in; a non-collaborator (carol) gets Forbidden. The ownership pre-check
 // runs inside the sqlx txn so a Forbidden from any step rolls back the rest.
 #[tokio::test]
-async fn collab_collaborator_can_write_non_collaborator_forbidden() -> anyhow::Result<()> {
+async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
     let (pool, db, schema) = setup_collab().await;
     let id = seed_collab_note(&pool, &db, &schema, "shared", "alice", &["bob"]).await;
 
@@ -2099,7 +2109,7 @@ async fn collab_collaborator_can_write_non_collaborator_forbidden() -> anyhow::R
     )
     .await
     .expect_err("non-collaborator patch must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // Bob (collaborator) patch -> Ok. The patch's stamp_owner re-stamps userId
     // to "bob" on a patch (the field map carries userId for owner_field), so
@@ -2156,7 +2166,7 @@ async fn collab_collaborator_can_write_non_collaborator_forbidden() -> anyhow::R
     )
     .await
     .expect_err("non-collaborator delete must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // Bob (still a collaborator on the now-bob-owned doc) delete -> Ok.
     execute_txn(
@@ -2215,7 +2225,7 @@ async fn collab_upsert_update_branch_checks_collaborator() -> anyhow::Result<()>
     )
     .await
     .expect_err("non-collaborator upsert-update must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // Bob (collaborator) -> upsert-update Ok.
     let outcome = execute_txn(
@@ -2872,7 +2882,7 @@ async fn fetch_post(
 // The predicate makes B-private invisible to A (A neither owns it nor is it
 // public), so the write pre-check rejects before `do_patch` runs.
 #[tokio::test]
-async fn authorize_patch_on_unauthorized_doc_is_forbidden_and_atomic() -> anyhow::Result<()> {
+async fn authorize_patch_on_unauthorized_doc_is_not_found_and_atomic() -> anyhow::Result<()> {
     let (pool, db, schema) = setup_authorize().await;
     let b_priv_id = seed_post(&pool, &db, &schema, "b-priv", "bob", "private").await;
 
@@ -2913,7 +2923,7 @@ async fn authorize_patch_on_unauthorized_doc_is_forbidden_and_atomic() -> anyhow
     .expect_err("patch on unauthorized doc must fail");
     assert_eq!(
         err.code,
-        ErrorCode::Forbidden,
+        ErrorCode::NotFound,
         "expected FORBIDDEN, got {:?}: {}",
         err.code,
         err.message
@@ -3005,7 +3015,7 @@ async fn authorize_patch_own_and_delete_other_public_succeed() -> anyhow::Result
 // are both Forbidden, and the target survives untouched. Mirrors the ownerField
 // test (test 11) for the authorize path.
 #[tokio::test]
-async fn authorize_replace_and_delete_on_unauthorized_doc_are_forbidden() -> anyhow::Result<()> {
+async fn authorize_replace_and_delete_on_unauthorized_doc_are_not_found() -> anyhow::Result<()> {
     let (pool, db, schema) = setup_authorize().await;
     let b_priv_id = seed_post(&pool, &db, &schema, "b-priv", "bob", "private").await;
 
@@ -3029,7 +3039,7 @@ async fn authorize_replace_and_delete_on_unauthorized_doc_are_forbidden() -> any
     )
     .await
     .expect_err("delete on unauthorized doc must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // B-private survived the delete attempt.
     let b_doc = fetch_post(&pool, &db, &schema, &b_priv_id)
@@ -3062,7 +3072,7 @@ async fn authorize_replace_and_delete_on_unauthorized_doc_are_forbidden() -> any
     )
     .await
     .expect_err("replace on unauthorized doc must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // B-private survived the replace attempt too.
     let b_doc = fetch_post(&pool, &db, &schema, &b_priv_id)
@@ -3078,7 +3088,7 @@ async fn authorize_replace_and_delete_on_unauthorized_doc_are_forbidden() -> any
 // evaluates the predicate on the in-hand doc. The insert branch (no match) is
 // unaffected (insert enforcement is T9).
 #[tokio::test]
-async fn authorize_upsert_update_on_unauthorized_doc_is_forbidden() -> anyhow::Result<()> {
+async fn authorize_upsert_update_on_unauthorized_doc_is_not_found() -> anyhow::Result<()> {
     let (pool, db, schema) = setup_authorize().await;
     let b_priv_id = seed_post(&pool, &db, &schema, "b-priv", "bob", "private").await;
 
@@ -3113,7 +3123,7 @@ async fn authorize_upsert_update_on_unauthorized_doc_is_forbidden() -> anyhow::R
     )
     .await
     .expect_err("upsert update on unauthorized doc must fail");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // B-private survived untouched.
     let b_doc = fetch_post(&pool, &db, &schema, &b_priv_id)
@@ -4212,7 +4222,7 @@ async fn owner_and_authorize_both_gates_must_pass() -> anyhow::Result<()> {
     )
     .await
     .expect_err("patch on owner-pass/auth-fail must be forbidden");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     // (6) Patch: a public row is not enough when the caller doesn't own it.
     let mut patch = serde_json::Map::new();
@@ -4233,7 +4243,7 @@ async fn owner_and_authorize_both_gates_must_pass() -> anyhow::Result<()> {
     )
     .await
     .expect_err("patch on auth-pass/owner-fail must be forbidden");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
 
     Ok(())
 }

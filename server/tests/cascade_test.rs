@@ -959,7 +959,8 @@ async fn cascade_child_lookup_bypasses_per_row_owner_auth() {
     )
     .await
     .expect_err("bob cannot patch alice's child");
-    assert_eq!(err.code, rtdb_server::error::ErrorCode::Forbidden);
+    // IMP-008: a denied row answers the same NotFound a missing row answers.
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::NotFound);
 
     // But bob's parent delete cascades the child anyway.
     let outcome = execute_txn(
