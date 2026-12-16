@@ -224,6 +224,18 @@ alter observable behavior on upgrade.
 
 ### Added
 
+- **Operator console: social share card + new-version check with reload
+  chip.** The dashboard SPA ships the launch-kit social surface (`1981c2e`:
+  og-image, OG/Twitter/JSON-LD meta, robots) and a version check against
+  `/version.json`: builds stamp `__APP_VERSION__` (short sha + UTC time) and
+  emit `version.json` at the site root; a stale tab checks once at startup
+  (a mismatch navigates once per remote version, loop-guarded via
+  sessionStorage) and then every 5 minutes plus on tab re-focus, offering a
+  dismissible "New version available · Reload" chip instead of silently
+  running old JS. Dev builds and vitest skip the check. Server responses
+  are unchanged; the SPA fallback already serves `version.json` as a static
+  file with `Cache-Control: immutable`, which the poll's `no-store` fetch
+  ignores.
 - **Idempotency-key payload mismatch detection — new `IDEMPOTENCY_MISMATCH`
   wire code (IMP-004).** An idempotency key reused with a DIFFERENT payload
   used to silently replay the first mutation's result: the dedup table
