@@ -1,0 +1,3 @@
+# par-rt-db console is a login-gated operator tool; keep it out of search indexes.
+User-agent: *
+Disallow: /
