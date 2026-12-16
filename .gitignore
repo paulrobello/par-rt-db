@@ -84,3 +84,4 @@ bench/results/
 # rsync --delete, which honors gitignore rules.
 docker-compose.override.yml
 .adversarial-rounds/
+__pycache__/
