@@ -795,6 +795,14 @@ alter observable behavior on upgrade.
 
 ### Changed
 
+- **Operator console `version.json` carries the commit prefix in deployed
+  images (`582c7932`).** The image build's dashboard stage never received
+  the `RTDB_BUILD_COMMIT` arg the runtime stage bakes into `/healthz`, so
+  the version check's build stamp fell to the timestamp-only tier. The
+  stage now declares the arg and the vite config prefers it
+  (hex-validated: the `unknown` default and absent git still fall back to
+  the timestamp, never a junk version).
+
 - **WebSocket transport robustness from adversarial round 1 (RT-022, RT-024,
   RT-030, RT-042, IMP-005, IMP-010; `4e8e216`, `99918ea`, `9387578`,
   `74191e7`, `328da0b`, `993ef45`, `dbdbdf5`).** Subscription fan-out

@@ -7,8 +7,12 @@ import { defineConfig, type Plugin } from "vite";
 // cookie and /sync + /admin/stream WebSockets behave as same-origin.
 const backend = process.env.RTDB_BACKEND ?? "http://127.0.0.1:8300";
 
-/** Short git sha (CI's GITHUB_SHA first, then `git`), or null when neither is available. */
+/** Short commit sha for the build stamp: the docker build arg RTDB_BUILD_COMMIT first
+ * (the same arg /healthz bakes in; hex-validated so the "unknown" default degrades to
+ * the timestamp fallback), then CI's GITHUB_SHA, then `git`. */
 function gitSha(): string | null {
+  const fromArg = process.env.RTDB_BUILD_COMMIT;
+  if (fromArg && /^[0-9a-f]{7,40}$/i.test(fromArg)) return fromArg.slice(0, 7);
   if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA.slice(0, 7);
   try {
     return execSync("git rev-parse --short HEAD", {

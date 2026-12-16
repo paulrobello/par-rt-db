@@ -101,6 +101,10 @@ COPY dashboard/package.json dashboard/package.json
 RUN bun install --frozen-lockfile --ignore-scripts
 COPY ts-client ./ts-client
 COPY dashboard ./dashboard
+# Same build arg the runtime stage bakes into /healthz; the vite config reads
+# it so the console's version.json carries the commit prefix too (unknown →
+# the timestamp-only fallback in dashboard/vite.config.ts).
+ARG RTDB_BUILD_COMMIT=unknown
 RUN cd dashboard && bun run build
 
 # ── Runtime stage ────────────────────────────────────────────────────────────
