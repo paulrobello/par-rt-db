@@ -1,4 +1,4 @@
-import type { RtDbClient } from "@par-rt-db/client";
+import type { RtDbClient } from "@parcom/par-rt-db";
 
 /** `http(s)://` → `ws(s)://` for a server base URL, mirroring
  * `ts-client/src/client.ts`'s private `httpToWs` (not exported, so this is a

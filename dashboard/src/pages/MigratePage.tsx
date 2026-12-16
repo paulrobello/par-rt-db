@@ -4,7 +4,7 @@ import type {
   DirectiveReportJson,
   MigrateRequestJson,
   MigrateResultJson,
-} from "@par-rt-db/client";
+} from "@parcom/par-rt-db";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Button, Placard, Spinner } from "../components/ui";

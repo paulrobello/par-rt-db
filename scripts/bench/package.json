@@ -9,7 +9,7 @@
     "compare": "bun run compare.ts"
   },
   "dependencies": {
-    "@par-rt-db/client": "workspace:*"
+    "@parcom/par-rt-db": "workspace:*"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

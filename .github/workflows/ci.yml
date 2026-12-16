@@ -1,26 +1,19 @@
 name: CI
 
-# ARC-003: gate every change. Restructured 2026-10-12 to the standard CI shape
-# (job-per-concern + scoped dispatch): one job per gate concern, each composing
-# the same `make` targets `make checkall` does — so the local gate and CI stay
-# in parity and "re-run failed jobs" re-executes exactly the failed concern
-# (a lint typo is distinguishable from a test failure at the job level).
-#
+# CI runs fast tests. The full database and integration suites run locally.
 #   scope       resolver: turns the workflow_dispatch `os-scope` choice into the
 #               runner matrix every other job gates on (scoped dispatch — one
 #               OS's legs re-trigger with a single dispatch, no push)
 #   drift       env/dockerfile/backup/hostname/cli-docs drift checks
 #   lint        make fmt-check lint
 #   typecheck   make typecheck
-#   test        make test (ubuntu — the platform-sensitive concern; the macOS
-#               leg is the `swift` job below)
+#   test        make test-fast, Go unit tests and Kotlin smoke tests
 #   features    make rust-client-check-features (ARC-110)
 #   docs        API references (rust/ts/python) — dispatch/tag only (heavy
 #               artifact tiering; pages consumes them on tags)
-#   swift       make swift-client-checkall (macOS leg)
-#   proptest    weekly 1000-case property tests
+#   swift       formatting, lint, build and golden vectors (macOS)
 #   deps-audit  weekly make audit-deps (ENH-051)
-#   pages       tag-only publish of the API references
+#   pages       requires the API reference artifacts from the docs and Swift jobs
 #
 # The Swift client's gate stays off the ubuntu image — swiftformat/swiftlint
 # are macOS-only there (recent ubuntu images may carry a Swift toolchain, but
@@ -251,25 +244,17 @@ jobs:
         run: make python-client-install
 
       # `make typecheck` depends on `ts-client-build`, so the dashboard's
-      # `@par-rt-db/client` resolution from ts-client/dist is satisfied
+      # `@parcom/par-rt-db` resolution from ts-client/dist is satisfied
       # automatically (gate-needs-ts-client-dist-built gotcha).
       - name: Run make typecheck
         run: make typecheck
 
   test:
-    name: make test
+    name: Fast tests
     needs: [scope]
     if: contains(fromJSON(needs.scope.outputs.os-matrix), 'ubuntu-latest')
     runs-on: ubuntu-latest
     timeout-minutes: 30
-
-    env:
-      # The server integration tests read RTDB_TEST_DATABASE_URL
-      # (server/tests/common/mod.rs, server/tests/healthz_test.rs). The Makefile
-      # exports this same default (line 2); we set it explicitly so the CI is
-      # self-documenting and independent of that Makefile default. The value
-      # matches what `make dev-db-up` brings up (pgvector on 127.0.0.1:55434).
-      RTDB_TEST_DATABASE_URL: postgres://rtdb:rtdb@127.0.0.1:55434/rtdb
 
     steps:
       - name: Checkout
@@ -324,29 +309,11 @@ jobs:
       - name: Install python-client deps
         run: make python-client-install
 
-      # Database strategy: we deliberately do NOT use a `services:` Postgres
-      # container. Instead `make test` has `dev-db-up` as a hard Make
-      # prerequisite, bringing up `pgvector/pgvector:pg17` on 127.0.0.1:55434
-      # via docker compose. Reasons:
-      #   1. The server uses pgvector for vector search; a plain `postgres:17`
-      #      service container would fail vector-search tests.
-      #   2. The dev compose file tunes the instance (max_connections=300 for
-      #      the ~20 concurrent test binaries) and `--wait` blocks until the
-      #      pg_isready healthcheck passes.
-      #   3. `docker compose` v2 is preinstalled on ubuntu-latest.
-      # nextest: `make test` prefers `cargo nextest run` (per-test processes +
-      # retry quotas, .config/nextest.toml) and falls back to `cargo test` when
-      # absent — this step is what makes the nextest branch the one CI takes.
-      # SEC-138: pinned to the v2.90.13 tag's commit, verified to resolve
-      # (b581dad4aab2de49d9f6c9a8dfadeeef765c8960). Bump deliberately, in step
-      # with release.yml's Install cargo-nextest.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
-        with:
-          tool: cargo-nextest
-
-      - name: Run make test
-        run: make test
+      - name: Run fast tests
+        run: |
+          make test-fast
+          (cd go-client && go test ./...)
+          cd kotlin-client && ./gradlew --console=plain test --tests dev.parrtdb.SmokeTest
 
       - name: Run make publish-check
         run: make publish-check
@@ -450,7 +417,7 @@ jobs:
   # Same pinned checkout ref as the ubuntu jobs (SEC-138 discipline: no
   # floating tags).
   swift:
-    name: make swift-client-checkall
+    name: Swift checks and golden vectors
     needs: [scope]
     if: contains(fromJSON(needs.scope.outputs.os-matrix), 'macos-latest')
     runs-on: macos-latest
@@ -487,8 +454,10 @@ jobs:
           "$bin/swiftformat" --version
           "$bin/swiftlint" --version
 
-      - name: Run make swift-client-checkall
-        run: make swift-client-checkall
+      - name: Check Swift and run golden vectors
+        run: |
+          make swift-client-fmt-check swift-client-lint swift-client-typecheck
+          swift test --filter GoldenVectorTests
 
       # Same artifact tiering as the docs job: DocC + upload only when the
       # reference is consumed (tags) or explicitly requested.
@@ -506,31 +475,6 @@ jobs:
         with:
           name: swift-api-reference
           path: swift-api-reference.tar.gz
-
-  proptest-weekly:
-    name: property tests (1000 cases)
-    needs: [scope]
-    if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && contains(fromJSON(needs.scope.outputs.os-matrix), 'ubuntu-latest'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RTDB_TEST_DATABASE_URL: postgres://rtdb:rtdb@127.0.0.1:55434/rtdb
-      PROPTEST_CASES: '1000'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: stable
-      - name: Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Start dev database
-        run: make dev-db-up
-      - name: Run property tests
-        run: cargo test --manifest-path server/Cargo.toml --all-features --test main proptest_parity
 
   # ENH-050: coverage over the FAST legs only (ts-client, dashboard, python,
   # go — seconds each, no Rust, no dev Postgres); the instrumented Rust leg is

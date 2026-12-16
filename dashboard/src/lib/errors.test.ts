@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RtDbError } from "@par-rt-db/client";
+import { RtDbError } from "@parcom/par-rt-db";
 import { formatWriteError, toErrorMessage } from "./errors";
 
 // toErrorMessage must preserve the inline idiom it replaced

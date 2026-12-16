@@ -1,11 +1,12 @@
 {
-  "name": "@par-rt-db/client",
-  "version": "0.1.0",
+  "name": "@parcom/par-rt-db",
+  "version": "1.0.0-rc.1",
   "type": "module",
   "license": "MIT",
   "description": "TypeScript client for par-rt-db over HTTP and reactive WebSocket",
   "repository": {
     "type": "git",
+    "directory": "ts-client",
     "url": "git+https://github.com/paulrobello/par-rt-db.git"
   },
   "publishConfig": {

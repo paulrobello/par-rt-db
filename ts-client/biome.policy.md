@@ -7,7 +7,7 @@ package. This is a deliberate policy decision, not a relaxation for convenience.
 
 ### Rationale
 
-The `@par-rt-db/client` SDK models the par-rt-db **JSON wire contract**: tag
+The `@parcom/par-rt-db` SDK models the par-rt-db **JSON wire contract**: tag
 unions, `serde_json::Value` shapes, and the TypeScript mirror of
 `server/src/protocol.rs`. The explicit `any` usages (≈17 today) describe JSON
 values that the runtime validates structurally and that would lose flexibility

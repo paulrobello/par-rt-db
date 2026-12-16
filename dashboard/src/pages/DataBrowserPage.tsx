@@ -1,6 +1,6 @@
 /** Live data browser — subscribe to a table, paginate via cursor, and render each row's cells. */
 
-import type { SchemaJson } from "@par-rt-db/client";
+import type { SchemaJson } from "@parcom/par-rt-db";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Button, LiveValue, Placard, Spinner, StatusLamp } from "../components/ui";

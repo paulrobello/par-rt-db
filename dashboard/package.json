@@ -1,7 +1,7 @@
 {
   "name": "@par-rt-db/dashboard",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0-rc.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -19,7 +19,7 @@
     "coverage": "vitest run --coverage --coverage.reporter=lcov --coverage.reporter=text-summary --passWithNoTests"
   },
   "dependencies": {
-    "@par-rt-db/client": "workspace:*",
+    "@parcom/par-rt-db": "workspace:*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.7"

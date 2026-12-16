@@ -85,7 +85,7 @@ COPY server/src ./server/src
 RUN cargo build --release --locked --features otel --manifest-path server/Cargo.toml --bin rtdb-server
 
 # ── Dashboard build stage ────────────────────────────────────────────────────
-# Bundles the operator console SPA (Vite + React + TS) and the @par-rt-db/client
+# Bundles the operator console SPA (Vite + React + TS) and the @parcom/par-rt-db
 # SDK it vendors via the bun workspace. Output: dashboard/dist, served
 # same-origin by the server from RTDB_STATIC_DIR (Phase 6 static hosting).
 FROM oven/bun:1-debian AS dashboard

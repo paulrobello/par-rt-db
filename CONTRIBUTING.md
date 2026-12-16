@@ -29,7 +29,7 @@ par-rt-db is a monorepo with **ten packages** built from one root `Makefile`:
 | --- | --- | --- |
 | Core | `core/` | Rust (`par-rt-db-core`) — the wire vocabulary the server and Rust client share |
 | Server | `server/` | Rust (axum/tokio + Postgres 17) |
-| TypeScript client | `ts-client/` | TS (`@par-rt-db/client`, bun) |
+| TypeScript client | `ts-client/` | TS (`@parcom/par-rt-db`, bun) |
 | Rust client | `rust-client/` | Rust (`par-rt-db-client`) |
 | Python client | `python-client/` | Python (`par-rt-db`, uv) |
 | Swift client | `swift-client/` | Swift (`ParRtDbClient`/`ParRtDbUI`, swift) |
@@ -78,7 +78,7 @@ make checkall
 ```
 
 If `make typecheck` fails on a fresh checkout because the dashboard can't
-resolve `@par-rt-db/client`, run `make ts-client-build` (or `make build`)
+resolve `@parcom/par-rt-db`, run `make ts-client-build` (or `make build`)
 first — the dashboard resolves the SDK from `ts-client/dist`, which is
 gitignored and rebuilt on demand.
 
@@ -370,7 +370,7 @@ Common contributor symptoms:
   rather than starting a second one. `docker ps` shows whether it is up; the
   integration tests hit it directly, never an exclusive instance.
 - **`make typecheck` fails on a fresh checkout because the dashboard can't
-  resolve `@par-rt-db/client`.** The dashboard links the SDK from
+  resolve `@parcom/par-rt-db`.** The dashboard links the SDK from
   `ts-client/dist`, which is gitignored and rebuilt on demand. Run
   `make ts-client-build` (or `make build`) first to populate `dist`.
 - **`uv run pyright` reports missing stubs/dependencies in `python-client/`.**

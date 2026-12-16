@@ -1,5 +1,5 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
-import type { OpEvent } from "@par-rt-db/client";
+import type { OpEvent } from "@parcom/par-rt-db";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,7 +19,7 @@ vi.mock("../session", () => ({
   useSession: () => ({ method: shared.method }),
 }));
 
-vi.mock("@par-rt-db/client", () => {
+vi.mock("@parcom/par-rt-db", () => {
   class RtDbAdminClient {
     listDbs = shared.listDbs;
     metrics = shared.metrics;

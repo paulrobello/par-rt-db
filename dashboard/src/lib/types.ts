@@ -1,11 +1,11 @@
 // Dashboard type hub.
 //
-// Wire-contract types are re-exported from `@par-rt-db/client` so the dashboard
+// Wire-contract types are re-exported from `@parcom/par-rt-db` so the dashboard
 // cannot drift from the SDK — the fifth-copy bug this file used to be (ARC-107).
 // Only genuinely dashboard-local view shapes are declared here. The SDK
 // (`ts-client/src/index.ts`) is the single source of truth for the wire contract.
 
-import type { AdminStreamFrame, DbSubCounters, ScheduleInfo } from "@par-rt-db/client";
+import type { AdminStreamFrame, DbSubCounters, ScheduleInfo } from "@parcom/par-rt-db";
 
 // ---------------------------------------------------------------------------
 // Wire-contract types: re-exported from the SDK (single source of truth).
@@ -40,7 +40,7 @@ export type {
   WorkflowSpec,
   WorkflowStatus,
   WorkflowStepSpec,
-} from "@par-rt-db/client";
+} from "@parcom/par-rt-db";
 
 // ---------------------------------------------------------------------------
 // Op feed — derived from the SDK's exported `AdminStreamFrame`.

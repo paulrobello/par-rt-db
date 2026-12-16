@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SchemaJson } from "@par-rt-db/client";
+import type { SchemaJson } from "@parcom/par-rt-db";
 
 // Gap coverage for DataBrowserPage beyond DataBrowserPage.test.tsx: the
 // toolbar (order/take/show-deleted feeding useLiveTable), CSV/JSON export

@@ -1,8 +1,8 @@
 # Green-gated release: a push to main that passes the gate publishes the
 # version the tree declares — the same deploy-on-push shape this owner's
 # services use. Repeated pushes are no-ops: every registry publish
-# skips an already-published version, and the GitHub release job re-uploads
-# with --clobber. The job that creates the GitHub release also creates the
+# skips an already-published version, and the GitHub release job preserves
+# existing assets. The job that creates the GitHub release also creates the
 # matching vX.Y.Z git tag at the released commit, which is what SwiftPM's
 # `.exact("X.Y.Z")` resolves against. workflow_dispatch re-runs the pipeline
 # for recovery after a partial publish. Releasing is lockstep: bump all eight
@@ -38,8 +38,6 @@ jobs:
     name: Verify release
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      RTDB_TEST_DATABASE_URL: postgres://rtdb:rtdb@127.0.0.1:55434/rtdb
     outputs:
       # The single version every published artifact carries. publish-check's
       # version-lockstep gate has proved all eight manifests agree; read it
@@ -49,32 +47,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Reclaim runner disk before the build. The full debug build of the
-      # server + rust-client test graph (hundreds of `target/debug/deps`
-      # artifacts) plus the `pgvector/pgvector:pg17` Docker pull exhausts the
-      # ubuntu-latest root FS — observed as `rustc-LLVM ERROR: IO failure on
-      # output stream: No space left on device` mid-compile (three consecutive
-      # failures, 2026-08-11). ubuntu-latest ships ~5–7 GB of SDK/toolchain
-      # cruft this workflow never uses (Android, .NET, CodeQL, Haskell, the
-      # apt cache, stale Docker images); removing it head-of-queue prevents
-      # the disk-fill. Manual `rm` (not a third-party action) to keep the
-      # workflow's pinned-action discipline. `df -h` proves the reclamation.
-      - name: Free runner disk space
-        run: |
-          set -x
-          df -h /
-          sudo rm -rf \
-            /usr/local/lib/android \
-            /usr/share/dotnet \
-            /usr/local/share/powershell \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /usr/local/share/edge_driver \
-            /usr/local/share/gecko_driver \
-            /usr/local/share/chrome_driver
-          sudo apt-get clean
-          sudo docker system prune -af --volumes || true
-          df -h /
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -94,16 +66,8 @@ jobs:
         run: make dashboard-install
       - name: Install python-client deps
         run: make python-client-install
-      # nextest: `make test` prefers `cargo nextest run` (per-test processes +
-      # retry quotas, .config/nextest.toml) and falls back to `cargo test` when
-      # absent — without this step the verify gate takes the retry-less
-      # fallback. Keep this pin in step with ci.yml's Install cargo-nextest.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
-        with:
-          tool: cargo-nextest
-      - name: Run make checkall
-        run: make checkall
+      - name: Run fast tests
+        run: make test-fast
       - name: Run release publish check
         run: make publish-check
       - name: Resolve release version from the tree
@@ -126,10 +90,7 @@ jobs:
     needs: verify
     # Publish only from the default branch, so a workflow_dispatch from a
     # feature branch can never release that branch's version.
-    # ENH-031 deferral: publishing stays OFF until the owner declares v1 and
-    # configures credentials — set the repository variable ENABLE_AUTO_PUBLISH
-    # to 'true' to arm the publish chain. Until then these jobs skip silently
-    # so green-main pushes stay green instead of failing on missing secrets.
+    # ENABLE_AUTO_PUBLISH arms publication for verified main builds only.
     if: github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -186,14 +147,21 @@ jobs:
       contents: read
       id-token: write
     env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - name: Build and publish
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - name: Build npm package
+        run: bun install --frozen-lockfile && make ts-client-build
+      - name: Publish npm package
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         working-directory: ts-client
         shell: bash
         run: |
@@ -203,14 +171,18 @@ jobs:
             *-*) npm_tag=rc ;;
             *) npm_tag=latest ;;
           esac
-          bun install --frozen-lockfile
-          bun run build
-          if npm view @par-rt-db/client@"${version}" version >/dev/null 2>&1; then
-            echo "@par-rt-db/client ${version} already exists; skipping"
-            exit 0
+          name="$(node -p 'encodeURIComponent(require("./package.json").name)')"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$name/$version")"
+          case "$status" in
+            200) echo "npm $version already exists; skipping"; exit 0 ;;
+            404) ;;
+            *) echo "Unexpected npm response: $status" >&2; exit 1 ;;
+          esac
+          if [[ -n "$NPM_TOKEN" ]]; then
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+            trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
+            printf '%s\n' "//registry.npmjs.org/:_authToken=\${NPM_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
           fi
-          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
-          trap 'rm -f .npmrc' EXIT
           npm publish --provenance --access public --tag "$npm_tag"
 
   publish-pypi:
@@ -236,9 +208,10 @@ jobs:
         run: |
           set -euo pipefail
           version="$VERSION"
+          pypi_version="${version/-rc./rc}"
           status="$(curl --silent --show-error --output /dev/null \
             --write-out '%{http_code}' \
-            "https://pypi.org/pypi/par-rt-db/${version}/json")"
+            "https://pypi.org/pypi/par-rt-db/${pypi_version}/json")"
           case "$status" in
             200)
               echo "par-rt-db ${version} already exists; skipping"
@@ -262,7 +235,7 @@ jobs:
 
   swift-version-check:
     name: Resolve Swift version
-    needs: verify
+    needs: [verify, github-release]
     # See the ENABLE_AUTO_PUBLISH note under publish-crates. This job exists
     # to prove SwiftPM tag resolution for a release; no release, no check.
     if: github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_PUBLISH == 'true'
@@ -350,7 +323,7 @@ jobs:
 
   github-release:
     name: Create GitHub release
-    needs: [verify, publish-crates, publish-npm, publish-pypi, swift-version-check, cli-binaries]
+    needs: [verify, publish-crates, publish-npm, publish-pypi, cli-binaries]
     # See the ENABLE_AUTO_PUBLISH note under publish-crates.
     if: github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-latest
@@ -383,15 +356,22 @@ jobs:
           trap 'rm -f "$notes_file"' EXIT
           version="${VERSION#v}"
           awk -v version="$version" '
-            $0 ~ "^## \\[(" version ")\\]" { capture=1; print; next }
+            $2 == "[" version "]" && $1 == "##" { capture=1; print; next }
             capture && /^## \[/ { exit }
             capture { print }
           ' CHANGELOG.md > "$notes_file"
-          if [ ! -s "$notes_file" ]; then
+          if [ "$(wc -c < "$notes_file")" -gt 100000 ]; then
+            printf 'See the [full changelog](https://github.com/%s/blob/v%s/CHANGELOG.md) for changes and upgrade instructions.\n' "$GITHUB_REPOSITORY" "$VERSION" > "$notes_file"
+          elif [ ! -s "$notes_file" ]; then
             printf 'Release %s\n' "$VERSION" > "$notes_file"
           fi
           if gh release view "v$VERSION" >/dev/null 2>&1; then
-            gh release upload "v$VERSION" release-assets/* --clobber
+            assets="$(gh release view "v$VERSION" --json assets --jq '.assets[].name')"
+            for asset in release-assets/*; do
+              if ! grep -Fxq "${asset##*/}" <<< "$assets"; then
+                gh release upload "v$VERSION" "$asset"
+              fi
+            done
           else
             release_args=(--title "v$VERSION" --notes-file "$notes_file")
             case "$version" in

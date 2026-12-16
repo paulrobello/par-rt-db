@@ -5,7 +5,7 @@
  * renders and this hook owns every mutation flow.
  */
 
-import type { RtDbAdminClient, TransactionJson } from "@par-rt-db/client";
+import type { RtDbAdminClient, TransactionJson } from "@parcom/par-rt-db";
 import { useState } from "react";
 import { formatWriteError } from "./errors";
 

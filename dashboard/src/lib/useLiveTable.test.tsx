@@ -33,7 +33,7 @@ const mocks = vi.hoisted(() => {
   return { unsubSpy, closeSpy, connectSpy, adminQuery, rtDbClientInstance, adminClient, box };
 });
 
-vi.mock("@par-rt-db/client", () => ({
+vi.mock("@parcom/par-rt-db", () => ({
   // vitest 4 forbids arrow functions as mock constructors; a regular function
   // body is constructable and returns the shared instance when invoked with new.
   RtDbClient: vi.fn(function rtDbClientCtor() {

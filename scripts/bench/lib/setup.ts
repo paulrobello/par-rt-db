@@ -3,7 +3,7 @@
  * create-db on an existing name is treated as already-there), so this is safe
  * to call once per server URL on every run. */
 
-import { RtDbAdminClient, defineSchema, defineTable, t } from "@par-rt-db/client";
+import { RtDbAdminClient, defineSchema, defineTable, t } from "@parcom/par-rt-db";
 
 export const benchSchema = defineSchema({
   items: defineTable({

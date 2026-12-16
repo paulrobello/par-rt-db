@@ -16,7 +16,7 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { RtDbAdminClient } from "@par-rt-db/client";
+import { RtDbAdminClient } from "@parcom/par-rt-db";
 import { parseArgs, type Scenario } from "./lib/args.js";
 import { ensureBenchDb } from "./lib/setup.js";
 import { runScenarioA, type ScenarioAResult } from "./lib/scenarioA.js";

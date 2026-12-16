@@ -1,7 +1,7 @@
 /** Webhook page sub-panels (QA-201) — the create form, inline edit panel, and
  *  deliveries drill-down extracted from WebhooksPage so each owns its form
  *  state; the page keeps the db selector, list table, and row actions. */
-import type { RtDbAdminClient } from "@par-rt-db/client";
+import type { RtDbAdminClient } from "@parcom/par-rt-db";
 import { useState } from "react";
 import { toErrorMessage } from "../lib/errors";
 import type { Webhook, WebhookDelivery } from "../lib/types";

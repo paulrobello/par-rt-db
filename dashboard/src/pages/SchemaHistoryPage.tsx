@@ -1,5 +1,5 @@
 /** Schema history — browse past pushed schemas and diff them against the current one. */
-import type { SchemaHistoryEntrySummary } from "@par-rt-db/client";
+import type { SchemaHistoryEntrySummary } from "@parcom/par-rt-db";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { SchemaHistoryList, SchemaVersionDetail } from "../components/schema-history";

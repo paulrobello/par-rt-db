@@ -95,7 +95,7 @@ if [ "${#drifting[@]}" -gt 0 ]; then
   exit 1
 fi
 
-newest_tag=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+newest_tag=$(git -c versionsort.suffix=-rc. tag --list 'v*' --sort=-v:refname | sed -n '1p')
 if [ -z "$newest_tag" ]; then
   if [ "$require_tag" -eq 1 ]; then
     echo "version-lockstep: --require-tag set but no v* tag exists" >&2

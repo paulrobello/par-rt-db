@@ -1,5 +1,5 @@
 /** Schema viewer and push-schema editor with an additive-only diff preview before apply. */
-import type { SchemaJson } from "@par-rt-db/client";
+import type { SchemaJson } from "@parcom/par-rt-db";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Button, Placard, Spinner } from "../components/ui";

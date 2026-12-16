@@ -1,4 +1,4 @@
-import type { RtDbAdminClient } from "@par-rt-db/client";
+import type { RtDbAdminClient } from "@parcom/par-rt-db";
 /** Webhook management — register webhooks and inspect the delivery outbox with retry state. */
 import { useEffect, useState } from "react";
 import { Button, Placard, Spinner } from "../components/ui";

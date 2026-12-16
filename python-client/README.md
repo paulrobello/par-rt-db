@@ -74,11 +74,12 @@ has a builder method that produces a wire-identical payload. Pydantic v2
 
 ## Install
 
-Not yet published to PyPI (see [`../docs/RELEASING.md`](../docs/RELEASING.md)) —
-install directly from the repository. With [uv](https://docs.astral.sh/uv/):
+Install the release candidate from PyPI with `par-rt-db==1.0.0rc1`. For a
+checkout or unreleased change, install directly from the repository. With
+[uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "par-rt-db @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
+uv add "par-rt-db==1.0.0rc1"
 ```
 
 Or against a local checkout:
@@ -90,7 +91,7 @@ uv add --editable ./python-client
 `pip` works the same way:
 
 ```bash
-pip install "par-rt-db @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
+pip install "par-rt-db==1.0.0rc1"
 pip install -e ./python-client
 ```
 
@@ -100,8 +101,8 @@ package spec when an extra is appended, since zsh treats unquoted `[...]` as a
 glob:
 
 ```bash
-uv add "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"  # sync HTTP client + admin control plane + storage
-uv add "par-rt-db[ws] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"    # reactive WebSocket client (live queries, WS mutations)
+uv add "par-rt-db[http]==1.0.0rc1"  # sync HTTP client + admin control plane + storage
+uv add "par-rt-db[ws]==1.0.0rc1"    # reactive WebSocket client (live queries, WS mutations)
 ```
 
 `[aio]` is an alias for `[http]` — the async HTTP/admin/storage client

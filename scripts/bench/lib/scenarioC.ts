@@ -16,7 +16,7 @@
  * processes (a later Makefile phase) can supply; without it this scenario
  * reports forward round-trip latency only. */
 
-import { mutation, RtDbHttpClient } from "@par-rt-db/client";
+import { mutation, RtDbHttpClient } from "@parcom/par-rt-db";
 import { makePayload, sleep, summarize, type LatencySummary } from "./stats.js";
 import type { BenchTarget } from "./setup.js";
 

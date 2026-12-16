@@ -5,7 +5,7 @@ cd "$repo_root"
 
 fail() {
     printf '%s\n' "ts-dist-preflight: $1" \
-        "The dashboard resolves @par-rt-db/client from gitignored ts-client/dist." \
+        "The dashboard resolves @parcom/par-rt-db from gitignored ts-client/dist." \
         "Run 'make ts-client-build' and retry." >&2
     exit 1
 }

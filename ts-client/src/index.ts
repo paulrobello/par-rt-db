@@ -1,5 +1,5 @@
 /**
- * `@par-rt-db/client` — TypeScript client for [par-rt-db](https://github.com/paulrobello/par-rt-db).
+ * `@parcom/par-rt-db` — TypeScript client for [par-rt-db](https://github.com/paulrobello/par-rt-db).
  *
  * Speaks the server's declarative query/transaction protocol over WebSocket
  * (reactive — `RtDbClient`) and HTTP (one-shot — `RtDbHttpClient`); ships an
@@ -19,7 +19,7 @@
  *
  * @example
  * ```typescript
- * import { RtDbClient, createApi, defineSchema, defineTable, t } from "@par-rt-db/client";
+ * import { RtDbClient, createApi, defineSchema, defineTable, t } from "@parcom/par-rt-db";
  *
  * const schema = defineSchema({
  *   items: defineTable({ title: t.string() }).index("by_title", ["title"]),
@@ -29,7 +29,7 @@
  * ```
  */
 
-export const VERSION = "0.1.0";
+export const VERSION = "1.0.0-rc.1";
 
 export type {
   AdminMember,

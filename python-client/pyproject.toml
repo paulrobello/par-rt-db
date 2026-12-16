@@ -1,6 +1,6 @@
 [project]
 name = "par-rt-db"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 description = "Python client for par-rt-db (self-hosted realtime document database)"
 readme = "README.md"
 requires-python = ">=3.12"

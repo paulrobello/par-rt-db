@@ -12,8 +12,8 @@
  * the turn hold (882.6ms here; 3418.6ms in the documented pre-ENH-034
  * baseline).
  */
-import { mutation, RtDbClient, RtDbHttpClient } from "@par-rt-db/client";
-import type { FilterExpr, RtQuery } from "@par-rt-db/client";
+import { mutation, RtDbClient, RtDbHttpClient } from "@parcom/par-rt-db";
+import type { FilterExpr, RtQuery } from "@parcom/par-rt-db";
 import { httpToWs, waitAuthenticated } from "./ws.js";
 import { makePayload, sleep, summarize, type LatencySummary } from "./stats.js";
 import type { BenchTarget } from "./setup.js";

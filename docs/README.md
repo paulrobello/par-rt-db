@@ -60,7 +60,7 @@ covering install, usage, and development (`core` is an internal wire-types crate
 with no consumer-facing surface of its own):
 
 - [`../server/README.md`](../server/README.md) — Rust axum/tokio server (the committer, transports, auth, storage, admin API).
-- [`../ts-client/README.md`](../ts-client/README.md) — `@par-rt-db/client` (browser/Node): schema builder, reactive WebSocket client, React bindings, HTTP/admin clients, in-memory test harness.
+- [`../ts-client/README.md`](../ts-client/README.md) — `@parcom/par-rt-db` (browser/Node): schema builder, reactive WebSocket client, React bindings, HTTP/admin clients, in-memory test harness.
 - [`../rust-client/README.md`](../rust-client/README.md) — `par-rt-db-client` (Rust): `http` + reactive `ws` + `admin` features, `.filter()`/`.search()`/`.vector_search()`/`.hybrid_search()` builders.
 - [`../python-client/README.md`](../python-client/README.md) — `par-rt-db` (Python): wire contract + schema/mutation/query DSL + sync HTTP/admin/storage + async HTTP twin + reactive WS + in-memory harness.
 - [`../swift-client/README.md`](../swift-client/README.md) — `ParRtDbClient` / `ParRtDbUI` (Swift): wire contract + schema/mutation/query DSL + HTTP/admin/storage clients + reactive WS + in-memory harness + SwiftUI `LiveQuery` bindings.

@@ -3,8 +3,8 @@
  * (fan-out latency), p50/p99. Timed from send rather than from the HTTP
  * mutate's ack — see the in-loop comment for why. */
 
-import { mutation, RtDbClient, RtDbHttpClient } from "@par-rt-db/client";
-import type { RtQuery } from "@par-rt-db/client";
+import { mutation, RtDbClient, RtDbHttpClient } from "@parcom/par-rt-db";
+import type { RtQuery } from "@parcom/par-rt-db";
 import { httpToWs, waitAuthenticated } from "./ws.js";
 import { makePayload, summarize, type LatencySummary } from "./stats.js";
 import type { BenchTarget } from "./setup.js";

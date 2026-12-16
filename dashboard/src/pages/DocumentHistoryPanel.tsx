@@ -6,7 +6,7 @@
  * of clobbered. Extracted from DataBrowserPage (QA-007).
  */
 
-import type { ChangeOp, TransactionJson } from "@par-rt-db/client";
+import type { ChangeOp, TransactionJson } from "@parcom/par-rt-db";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DocumentHistory,

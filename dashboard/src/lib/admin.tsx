@@ -1,5 +1,5 @@
-import type { BackupFile, RestoreResult } from "@par-rt-db/client";
-import { RtDbAdminClient, RtDbError } from "@par-rt-db/client";
+import type { BackupFile, RestoreResult } from "@parcom/par-rt-db";
+import { RtDbAdminClient, RtDbError } from "@parcom/par-rt-db";
 import {
   createContext,
   type ReactNode,

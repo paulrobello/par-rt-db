@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { RtDbError } from "@par-rt-db/client";
+import { RtDbError } from "@parcom/par-rt-db";
 import { useDocMutations } from "./useDocMutations";
 
 // The data browser's mutation surface (extracted from DataBrowserPage in QA-007):

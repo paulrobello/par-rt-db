@@ -966,7 +966,7 @@ pub fn document() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "par-rt-db",
-            "version": "0.1.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "description": "Self-hosted realtime document database. The full HTTP surface is documented here; \
                             the WebSocket transport at /sync shares the same vocabulary (see README.md). \
                             Every error response uses the RtDbError envelope {code, message}."

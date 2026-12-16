@@ -1,6 +1,6 @@
 /** File storage browser — list blobs, inspect metadata, and preview on-the-fly image transforms. */
 
-import type { TransformOpts } from "@par-rt-db/client";
+import type { TransformOpts } from "@parcom/par-rt-db";
 import { useEffect, useRef, useState } from "react";
 import { Button, Placard, Spinner } from "../components/ui";
 import { useAdmin } from "../lib/admin";

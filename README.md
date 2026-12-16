@@ -109,7 +109,7 @@ Related documentation: [`CHANGELOG.md`](CHANGELOG.md), [`DESIGN.md`](DESIGN.md),
 | --- | --- | --- | --- |
 | **Core** | [`core/`](core) | Rust (`par-rt-db-core`) | Internal crate — the wire vocabulary shared by the server and the Rust client, so a drift between them is a compile error rather than a corpus failure; no consumer-facing surface of its own |
 | **Server** | [`server/`](server) | Rust (axum/tokio + Postgres 17) | The realtime database binary |
-| **TypeScript client** | [`ts-client/`](ts-client) | TS (`@par-rt-db/client`, bun) | Browser/Node/React Native SDK + React bindings + in-memory test harness |
+| **TypeScript client** | [`ts-client/`](ts-client) | TS (`@parcom/par-rt-db`, bun) | Browser/Node/React Native SDK + React bindings + in-memory test harness |
 | **Rust client** | [`rust-client/`](rust-client) | Rust (`par-rt-db-client`) | Rust SDK: http + reactive ws + admin + `.filter()`/`.search()`/`.vector_search()` builders |
 | **Python client** | [`python-client/`](python-client) | Python (`par-rt-db`, uv) | Python SDK: wire + schema/mutation/query DSL + sync HTTP/admin/storage + reactive WS |
 | **Swift client** | [`swift-client/`](swift-client) | Swift 6 (`ParRtDbClient`/`ParRtDbUI`, SPM) | iOS 17+/macOS 14 SDK: wire + query/mutation/schema DSL + HTTP + reactive WS + SwiftUI `LiveQuery` (Darwin only) |
@@ -1172,12 +1172,12 @@ curl -s -X POST http://localhost:8300/api/query \
 ### TypeScript client
 
 The `TableQuery.paginate(cursor, numItems)` builder terminal produces a paginated
-query, and the `usePaginatedQuery` hook (from `@par-rt-db/client/react`) manages
+query, and the `usePaginatedQuery` hook (from `@parcom/par-rt-db/react`) manages
 page state and live subscriptions across pages. See
 [`ts-client/README.md`](ts-client/README.md) for the full SDK surface.
 
 ```ts
-import { createApi } from "@par-rt-db/client";
+import { createApi } from "@parcom/par-rt-db";
 import { schema } from "./schema";
 
 const api = createApi(schema);
@@ -1188,7 +1188,7 @@ const page = await http.query(
 ```
 
 ```tsx
-import { usePaginatedQuery } from "@par-rt-db/client/react";
+import { usePaginatedQuery } from "@parcom/par-rt-db/react";
 
 function ItemList() {
   // The factory returns the base query JSON (no `paginate`); the hook injects
@@ -1246,8 +1246,10 @@ HTTP client runs the built query against `POST /api/query` and returns the
 brackets:
 
 ```bash
-uv add "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
-# or: pip install "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
+uv add "par-rt-db[http]==1.0.0rc1"
+# or: pip install "par-rt-db[http]==1.0.0rc1"
+# For a checkout instead:
+# uv add "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
 ```
 
 See [`python-client/`](python-client).
@@ -1439,8 +1441,8 @@ Workflows page (which shows waiting runs and can send the signal). Spec:
 ### TypeScript client
 
 ```ts
-import type { WorkflowSpec } from "@par-rt-db/client";
-import { awaitSignal } from "@par-rt-db/client";
+import type { WorkflowSpec } from "@parcom/par-rt-db";
+import { awaitSignal } from "@parcom/par-rt-db";
 
 const spec: WorkflowSpec = {
   name: "onboard",
@@ -1814,7 +1816,7 @@ count, and update rate. See FEATURE_MATRIX #25 and
 [`docs/superpowers/specs/2026-08-06-presence-design.md`](docs/superpowers/specs/2026-08-06-presence-design.md).
 
 ```ts
-import { usePresence } from "@par-rt-db/client/react";
+import { usePresence } from "@parcom/par-rt-db/react";
 
 function Cursors({ roomId }: { roomId: string }) {
   // Joins on mount, re-renders on every presenceSnapshot, leaves on unmount.
@@ -1887,7 +1889,7 @@ build.
 
 | Target | What runs in each package |
 | --- | --- |
-| `make build` | core/server/rust-client/cli `cargo build` (rust-client and cli with `--all-features`) · go-client `go mod download` · dashboard `bun run build` · swift-client `swift build` (Darwin). Runs `ts-client-build` first, because the dashboard resolves `@par-rt-db/client` from the gitignored `ts-client/dist`. |
+| `make build` | core/server/rust-client/cli `cargo build` (rust-client and cli with `--all-features`) · go-client `go mod download` · dashboard `bun run build` · swift-client `swift build` (Darwin). Runs `ts-client-build` first, because the dashboard resolves `@parcom/par-rt-db` from the gitignored `ts-client/dist`. |
 | `make fmt` | workspace `cargo fmt --all` (core/server/rust-client/cli) · ts-client/dashboard `bun run fmt` · python-client `uv run ruff format .` · go-client `gofmt -w .` · swift-client `swiftformat .` |
 | `make fmt-check` | the same commands in check mode (`--check`, `gofmt -l`, `swiftformat --lint`). |
 | `make lint` | workspace `cargo clippy --all-targets --all-features -- -D warnings` (core/server/rust-client/cli) · ts-client/dashboard `bun run lint` · python-client `uv run ruff check .` · go-client `go vet ./...` (also `-tags live`) · swift-client `swiftlint --strict` |
@@ -1895,6 +1897,8 @@ build.
 | `make test` | workspace `cargo nextest run --workspace --all-features` when `cargo-nextest` is installed, else `cargo test --workspace --all-features` (core/server/rust-client/cli — the flag is required, or cargo silently skips rust-client's feature-gated test targets) · ts-client/dashboard `bun run test` · python-client `uv run pytest -q` · go-client `go test ./...` · swift-client `swift test`. Runs `dev-db-up` first. |
 
 ### Verification gates
+
+CI and Release run `make test-fast` for Rust core, TypeScript, dashboard and Python smoke tests. CI also runs Go unit tests, Kotlin smoke tests, Swift golden vectors and the fast coverage jobs. Database integration and extended property tests run locally.
 
 `make checkall` is the **definition of done**: it must pass before every
 commit. It runs these stages in order, and a failure in any stage stops the
@@ -2098,7 +2102,7 @@ Design and as-built notes:
 par-rt-db ships six client SDKs that each mirror the server's wire contract,
 plus an operator SPA and a CLI built on top of them:
 
-- [`ts-client/`](ts-client/README.md) — `@par-rt-db/client` (browser/Node/React Native): schema builder, reactive WebSocket client, React bindings, HTTP/admin clients, in-memory test harness.
+- [`ts-client/`](ts-client/README.md) — `@parcom/par-rt-db` (browser/Node/React Native): schema builder, reactive WebSocket client, React bindings, HTTP/admin clients, in-memory test harness.
 - [`rust-client/`](rust-client/README.md) — `par-rt-db-client` (Rust): http + reactive ws + admin, `.filter()`/`.search()`/`.vector_search()` builders.
 - [`python-client/`](python-client/README.md) — `par-rt-db` (Python): wire contract + schema/mutation/query DSL + sync HTTP/admin/storage + reactive WS.
 - [`swift-client/`](swift-client/README.md) — `ParRtDbClient`/`ParRtDbUI` (Swift 6, iOS 17+/macOS 14): wire + query/mutation/schema DSL + HTTP + reactive WS + SwiftUI `LiveQuery`, plus the admin client, presence, optimistic updates, and the in-memory engine (see its README's coverage table).
@@ -2117,7 +2121,7 @@ plus an operator SPA and a CLI built on top of them:
 * Q: Can I use it over plain HTTP?
   * A: Yes — one-shot `POST /api/query` / `POST /api/mutate` cover reads and writes. The WebSocket (`/sync`) is only needed for live subscriptions and presence.
 * Q: Which languages have client SDKs?
-  * A: TypeScript (`@par-rt-db/client`, with React bindings), Rust (`par-rt-db-client`), Python (`par-rt-db`), Swift (`ParRtDbClient`, iOS 17+/macOS 14), Go (`go-client`), and Kotlin (`kotlin-client`, JVM + Android), plus the `rtdb` CLI and the operator dashboard.
+  * A: TypeScript (`@parcom/par-rt-db`, with React bindings), Rust (`par-rt-db-client`), Python (`par-rt-db`), Swift (`ParRtDbClient`, iOS 17+/macOS 14), Go (`go-client`), and Kotlin (`kotlin-client`, JVM + Android), plus the `rtdb` CLI and the operator dashboard.
 * Q: Is auth required?
   * A: Machine tokens are the baseline. Each of the six OAuth providers is independently optional (blank env ⇒ its routes return 503), and anonymous access is opt-in (off by default).
 * Q: Can I run multiple replicas behind a load balancer?
@@ -2138,8 +2142,10 @@ plus an operator SPA and a CLI built on top of them:
 
 ## What's new
 
-`0.1.0` is tagged; everything since lives under `[Unreleased]` in
-[`CHANGELOG.md`](CHANGELOG.md). Highlights: the Swift client (the fourth SDK;
+`1.0.0-rc.1` is the current release candidate. Install the SDKs with
+`npm install @parcom/par-rt-db@rc`, `pip install "par-rt-db==1.0.0rc1"`, or
+`par-rt-db-client = "=1.0.0-rc.1"` in Cargo. Everything since `0.1.0` lives
+under `[1.0.0-rc.1]` in [`CHANGELOG.md`](CHANGELOG.md). Highlights: the Swift client (the fourth SDK;
 the wire contract now has seven implementations), multi-instance write forwarding
 with cross-replica subscription invalidation, computed fields, auto-increment
 counters, `awaitSignal` workflow approval gates, query field projection, and

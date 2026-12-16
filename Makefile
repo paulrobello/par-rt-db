@@ -84,7 +84,7 @@ SWIFTLINT_VERSION = 0.65.1
 	grind-start-omp grind-stop grind-clean-logs
 
 
-# The dashboard's typecheck/build resolve `@par-rt-db/client` from ts-client's
+# The dashboard's typecheck/build resolve `@parcom/par-rt-db` from ts-client's
 # gitignored `dist/` (workspace link + exports.types). Build it first so the
 # gate never fails on a fresh or stale checkout.
 ts-client-build:
@@ -214,11 +214,16 @@ audit-deps: swift-client-deps
 # nextest runs each test in its own process with per-test retry quotas, so a
 # known-flaky test doesn't force a full gate rerun (retries configured in
 # .config/nextest.toml). Falls back to `cargo test` when the binary is absent
-# (CI installs it in both workflows; see the Install cargo-nextest steps in
-# ci.yml and release.yml). Doctests are skipped by nextest, but the
-# workspace's doc tests are all `ignore`-marked (7 ignored, 0 run under
+# locally. Doctests are skipped by nextest, but the workspace's doc tests are all `ignore`-marked (7 ignored, 0 run under
 # `cargo test --doc`), so nothing is lost.
 NEXTEST := $(shell command -v cargo-nextest >/dev/null 2>&1 && echo yes)
+.PHONY: test-fast
+test-fast:
+	cargo test --locked -p par-rt-db-core --lib
+	cd ts-client && bun run test tests/smoke.test.ts tests/golden-vector.test.ts
+	cd dashboard && bunx vitest run src/lib/format.test.ts src/lib/errors.test.ts
+	cd python-client && uv run pytest -q tests/test_public_exports.py tests/test_golden_vector.py
+
 test: dev-db-up
 ifeq ($(NEXTEST),yes)
 	cargo nextest run --workspace --all-features
@@ -761,7 +766,7 @@ hostname-leak-check:
 	fi
 
 # ARC-003: preflight for the dashboard's gitignored SDK dependency. The
-# dashboard resolves @par-rt-db/client from ts-client/dist; when it is missing
+# dashboard resolves @parcom/par-rt-db from ts-client/dist; when it is missing
 # (fresh checkout/worktree) or stale, the gate used to fail deep inside
 # dashboard typecheck with a missing-module error that reads like a code
 # defect. This fails first, naming the actual cause and fix. Cheap (stat only)
@@ -781,7 +786,7 @@ checkall: ts-dist-preflight env-drift-check changelog-check changelog-check-self
 # (rust-client-check-features), docs (docs-api), and swift (the swift-client
 # legs inside fmt-check/lint/typecheck/test) — so the CI-parity gate is
 # `checkall` itself (plus local-only extras CI does not run: changelog-check,
-# doc-path-check). The weekly jobs (proptest-weekly, coverage-weekly,
+# doc-path-check). The weekly jobs (coverage-weekly,
 # deps-audit-weekly) are excluded by design. On a non-Darwin host the Swift
 # legs skip loudly and CI's macOS `swift` job is the only coverage.
 checkall-ci: checkall

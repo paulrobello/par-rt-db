@@ -1,4 +1,4 @@
-import type { AuthedUser } from "@par-rt-db/client";
+import type { AuthedUser } from "@parcom/par-rt-db";
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 
 export type AuthMethod = "oauth" | "adminkey";

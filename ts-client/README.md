@@ -1,4 +1,4 @@
-# @par-rt-db/client
+# @parcom/par-rt-db
 
 TypeScript client for [par-rt-db](../README.md). Speaks the server's declarative
 query/transaction protocol over WebSocket (reactive) and HTTP (one-shot). No codegen —
@@ -32,16 +32,20 @@ inferred types.
 
 ## Install
 
-`@par-rt-db/client` is not yet published to npm — see
-[`docs/RELEASING.md`](../docs/RELEASING.md). Until it is, consume it as a
-file dependency built from source.
+Install the release candidate from npm:
+
+```sh
+npm install @parcom/par-rt-db@rc
+```
+
+For a checkout or unreleased change, consume it as a file dependency built from source.
 
 Add it to your app's `package.json`:
 
 ```json
 {
   "dependencies": {
-    "@par-rt-db/client": "file:../ts-client"
+    "@parcom/par-rt-db": "file:../ts-client"
   }
 }
 ```
@@ -54,13 +58,13 @@ cd .. && bun install
 ```
 
 Inside this repo, packages that depend on the client (for example the
-dashboard) use a bun workspace dependency instead — `"@par-rt-db/client":
+dashboard) use a bun workspace dependency instead — `"@parcom/par-rt-db":
 "workspace:*"` — resolved to `ts-client/dist` by the root `bun install`.
 
 ## Define a schema (once, shared by app + admin)
 
 ```ts
-import { defineSchema, defineTable, t } from "@par-rt-db/client";
+import { defineSchema, defineTable, t } from "@parcom/par-rt-db";
 
 export const schema = defineSchema({
   items: defineTable({
@@ -133,7 +137,7 @@ with `to` one of `"toString" | "toNumber" | "toInt64" | "toBoolean"`,
 the same `FilterExpr` DSL `.filter()` queries use.
 
 ```ts
-import { defineSchema, defineTable, t, ve } from "@par-rt-db/client";
+import { defineSchema, defineTable, t, ve } from "@parcom/par-rt-db";
 
 export const schema = defineSchema({
   users: defineTable({
@@ -152,7 +156,7 @@ export const schema = defineSchema({
 Push it with the admin client (admin key required):
 
 ```ts
-import { RtDbAdminClient } from "@par-rt-db/client";
+import { RtDbAdminClient } from "@parcom/par-rt-db";
 const admin = new RtDbAdminClient({ url: "https://rtdb.example.com", adminKey: process.env.RTDB_ADMIN_KEY! });
 await admin.createDb("kanban");
 await admin.pushSchema("kanban", schema);
@@ -161,9 +165,9 @@ await admin.pushSchema("kanban", schema);
 ## React
 
 ```tsx
-import { RtDbClient } from "@par-rt-db/client";
-import { RtDbProvider, useQuery, useMutation } from "@par-rt-db/client/react";
-import { createApi } from "@par-rt-db/client";
+import { RtDbClient } from "@parcom/par-rt-db";
+import { RtDbProvider, useQuery, useMutation } from "@parcom/par-rt-db/react";
+import { createApi } from "@parcom/par-rt-db";
 import { schema } from "./schema";
 
 const client = new RtDbClient({ url: "wss://rtdb.example.com", db: "kanban", getToken: () => localStorage.getItem("rtdb-session-token") });
@@ -237,7 +241,7 @@ for you).
 The sign-in helpers resolve the session token only. When your app also needs
 to revoke the session later — server-side logout, unbind, or a "sign out
 everywhere" control — begin the flow with `signInWithOAuthSession(baseUrl,
-provider)` (from `@par-rt-db/client/react`): it uses the server's bearer
+provider)` (from `@parcom/par-rt-db/react`): it uses the server's bearer
 delivery (`mode=bearer`, the server sets no cookie) and resolves an
 `OAuthSessionCapability`:
 
@@ -273,7 +277,7 @@ signal, not a stop — and any completed handshake, a `4401`, or a fresh
 ## Node / CLI
 
 ```ts
-import { RtDbHttpClient, createApi, mutation } from "@par-rt-db/client";
+import { RtDbHttpClient, createApi, mutation } from "@parcom/par-rt-db";
 import { schema } from "./schema";
 
 const db = new RtDbHttpClient({ url: "https://rtdb.example.com", db: "kanban", token: process.env.RTDB_TOKEN! });
@@ -352,7 +356,7 @@ Expo iOS app (connect → subscribe → mutate → live push) against a local se
 
 ```tsx
 import * as SecureStore from "expo-secure-store";
-import { RtDbClient } from "@par-rt-db/client";
+import { RtDbClient } from "@parcom/par-rt-db";
 
 const client = new RtDbClient({
   url: "wss://rtdb.example.com",
@@ -484,8 +488,8 @@ expose the trio, and a txn can start (or cancel) a run as a step, atomic with
 its writes:
 
 ```ts
-import { RtDbHttpClient, createApi, mutation } from "@par-rt-db/client";
-import type { WorkflowSpec } from "@par-rt-db/client";
+import { RtDbHttpClient, createApi, mutation } from "@parcom/par-rt-db";
+import type { WorkflowSpec } from "@parcom/par-rt-db";
 
 const db = new RtDbHttpClient({ url: "https://rtdb.example.com", db: "kanban", token: process.env.RTDB_TOKEN! });
 
@@ -534,7 +538,7 @@ full timeout again, no backoff); omit it to wait forever — cancel is the
 escape. The harness models the parked state on `tick()` too.
 
 ```ts
-import { awaitSignal } from "@par-rt-db/client";
+import { awaitSignal } from "@parcom/par-rt-db";
 
 const spec: WorkflowSpec = {
   name: "gate",
@@ -612,7 +616,7 @@ React hook `usePresence(room)` joins on mount, re-renders on every snapshot, and
 leaves on unmount:
 
 ```tsx
-import { usePresence } from "@par-rt-db/client/react";
+import { usePresence } from "@parcom/par-rt-db/react";
 
 function Cursors({ roomId }: { roomId: string }) {
   const { members, updatePresence, leavePresence } = usePresence(roomId);
@@ -641,7 +645,7 @@ client — `POST /admin/db/{db}/migrate` runs the directives transactionally ins
 the committer, so live queries, the op feed, audit, and webhooks all fire.
 
 ```ts
-import { Migration } from "@par-rt-db/client";
+import { Migration } from "@parcom/par-rt-db";
 
 const result = await admin.migrate("kanban", new Migration()
   .renameField("items", "title", "summary")
@@ -715,7 +719,7 @@ Every failure, over WebSocket, HTTP or the in-memory client, is thrown as an
 status when the error came from an HTTP response.
 
 ```ts
-import { RtDbError } from "@par-rt-db/client";
+import { RtDbError } from "@parcom/par-rt-db";
 
 try {
   await db.mutate(mutation().delete("items", "i1").build());

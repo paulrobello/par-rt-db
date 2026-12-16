@@ -1,4 +1,4 @@
-import type { RtDbAdminClient } from "@par-rt-db/client";
+import type { RtDbAdminClient } from "@parcom/par-rt-db";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";

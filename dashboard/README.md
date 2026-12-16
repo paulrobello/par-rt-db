@@ -18,11 +18,11 @@ The SPA talks to a par-rt-db backend. In dev, Vite proxies `/api`, `/admin`,
 cookie and the `/sync` + `/admin/stream` WebSockets behave same-origin.
 
 ```bash
-make install          # bun install + build the linked @par-rt-db/client SDK
+make install          # bun install + build the linked @parcom/par-rt-db SDK
 make dev              # vite on http://127.0.0.1:8310
 ```
 
-The dashboard imports `@par-rt-db/client` from the ts-client's build output
+The dashboard imports `@parcom/par-rt-db` from the ts-client's build output
 (`ts-client/dist`, gitignored). `make install`'s `bun install` runs this
 package's `prepare` hook, which builds the SDK first; if `dist/` is ever
 missing or stale at gate time, the repo's `ts-dist-preflight` leg fails loudly

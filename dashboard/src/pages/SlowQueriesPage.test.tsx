@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SlowQueriesResponse } from "@par-rt-db/client";
+import type { SlowQueriesResponse } from "@parcom/par-rt-db";
 
 // Slow-query log + inline explain panel: list renders rows with a duration
 // warning threshold at 1s, the db filter refetches, and the explain panel
@@ -13,7 +13,7 @@ const adminClientMock = vi.hoisted(() => ({
 }));
 
 vi.mock("../lib/admin", async () => {
-  const { RtDbError } = await import("@par-rt-db/client");
+  const { RtDbError } = await import("@parcom/par-rt-db");
   return {
     useAdmin: () => ({
       client: adminClientMock,
@@ -23,7 +23,7 @@ vi.mock("../lib/admin", async () => {
   };
 });
 
-import { RtDbError } from "@par-rt-db/client";
+import { RtDbError } from "@parcom/par-rt-db";
 import { SlowQueriesPage } from "./SlowQueriesPage";
 
 function row(

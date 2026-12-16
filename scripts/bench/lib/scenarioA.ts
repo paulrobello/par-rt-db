@@ -1,7 +1,7 @@
 /** Scenario a: N concurrent writers inserting ~1 KB docs for a fixed
  * duration against a single server. Reports commits/s and commit latency. */
 
-import { mutation, RtDbHttpClient } from "@par-rt-db/client";
+import { mutation, RtDbHttpClient } from "@parcom/par-rt-db";
 import { makePayload, summarize, type LatencySummary } from "./stats.js";
 import type { BenchTarget } from "./setup.js";
 

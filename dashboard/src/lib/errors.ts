@@ -1,4 +1,4 @@
-import { RtDbError } from "@par-rt-db/client";
+import { RtDbError } from "@parcom/par-rt-db";
 
 /**
  * Coerce a caught value (the `e` in `catch (e)`) into a human-readable string.

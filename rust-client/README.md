@@ -120,9 +120,9 @@ network.
 
 ## Install
 
-`par-rt-db-client` is not published to crates.io — see
-[`../docs/RELEASING.md`](../docs/RELEASING.md). Depend on it from a path (inside
-this repo) or from git.
+Install the release candidate from crates.io with `par-rt-db-client = "=1.0.0-rc.1"`.
+For a checkout or unreleased change, depend on it from a path (inside this repo)
+or from git.
 
 Path dependency, for a crate that lives in the `par-rt-db` workspace:
 
@@ -139,8 +139,8 @@ tag (tags are cut per [`../docs/RELEASING.md`](../docs/RELEASING.md)):
 ```toml
 [dependencies]
 par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", branch = "main", features = ["http"] }
-# Or pin to a release tag once one exists:
-# par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", tag = "v0.x.y", features = ["http"] }
+# Or pin to the release candidate tag:
+# par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", tag = "v1.0.0-rc.1", features = ["http"] }
 ```
 
 ## Quick start (HTTP)

@@ -2,7 +2,7 @@
  *  Surfaces the server's bounded ring buffer of queries that exceeded
  *  RTDB_SLOW_QUERY_MS, and an inline explain panel that compiles a Query JSON
  *  DSL to its SQL plan + bind values + compile-time warnings. */
-import type { ExplainResult, QueryJson, SlowQueriesResponse } from "@par-rt-db/client";
+import type { ExplainResult, QueryJson, SlowQueriesResponse } from "@parcom/par-rt-db";
 import { useEffect, useState } from "react";
 import { Button, Placard, Spinner } from "../components/ui";
 import { RtDbRequestError, useAdmin } from "../lib/admin";

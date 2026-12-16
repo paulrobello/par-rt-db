@@ -1,6 +1,6 @@
 /** Scheduled jobs — create, list, and manage one-shot, cron, and interval transactions. */
 
-import type { TransactionJson } from "@par-rt-db/client";
+import type { TransactionJson } from "@parcom/par-rt-db";
 import { useEffect, useState } from "react";
 import { Button, Placard, Spinner } from "../components/ui";
 import { useAdmin } from "../lib/admin";

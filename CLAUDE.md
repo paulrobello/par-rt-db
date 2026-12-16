@@ -8,13 +8,13 @@ Authoritative sources: [README.md](README.md) for the HTTP/WS surface, the DSL, 
 
 ## Workspace & commands
 
-Ten packages run from the root `Makefile` (swift-client's lines are Darwin-guarded; a macOS CI job runs `make swift-client-checkall`; kotlin-client's gradle legs run wherever a JDK 17+ is present):
+Ten packages run from the root `Makefile` (swift-client's lines are Darwin-guarded; macOS CI checks formatting, lint, build and Swift golden vectors; kotlin-client's gradle legs run wherever a JDK 17+ is present):
 
 | Package | Path | Tool |
 | --- | --- | --- |
 | Core — `par-rt-db-core`, the shared wire vocabulary | `core/` | cargo |
 | Server — the realtime DB binary | `server/` | cargo |
-| TypeScript client — `@par-rt-db/client` | `ts-client/` | bun |
+| TypeScript client — `@parcom/par-rt-db` | `ts-client/` | bun |
 | Rust client — `par-rt-db-client` | `rust-client/` | cargo |
 | Python client — `par-rt-db` | `python-client/` | uv |
 | Swift client — `ParRtDbClient`/`ParRtDbUI` | `swift-client/` | swift |
@@ -27,7 +27,7 @@ Ten packages run from the root `Makefile` (swift-client's lines are Darwin-guard
 - `make dev-db-up` / `dev-db-down` — the dev Postgres on `127.0.0.1:55434`. **Required for any test run.** `make dev-db-clean` drops leaked test artifacts (safe, pattern-scoped).
 - `make test` — dev-db-up then the whole suite. First-time setup, on a fresh checkout **or worktree**: `make ts-client-install`, `make dashboard-install`, `make python-client-install`, `make go-client-install`, `make kotlin-client-install`; Swift needs no install step (toolchain-provided). These targets are required even after a root `bun install`: the root install covers only the workspaces (`ts-client`, `dashboard`, `scripts/bench`), while `ts-client-install` additionally installs `ts-client/docs-toolchain` — skip it and the gate's `ts-client-doc` leg dies with `typedoc: command not found`.
 - Single test: `cargo test --all-features --test main <file_stem>::<test_name>` from `server/` (`--all-features` is required: the tests import `txn::test_support`) (all integration tests are one binary, `tests/main.rs` — a new test file needs a `mod` line there); `bunx vitest run` in `ts-client/`; `uv run pytest` in `python-client/`.
-- `build` and `typecheck` pull `ts-client-build` first — the dashboard resolves `@par-rt-db/client` from `ts-client/dist` (gitignored); build it on a fresh or stale checkout or the gate fails at dashboard typecheck.
+- `build` and `typecheck` pull `ts-client-build` first — the dashboard resolves `@parcom/par-rt-db` from `ts-client/dist` (gitignored); build it on a fresh or stale checkout or the gate fails at dashboard typecheck.
 - Live-server tests are opt-in (`#[ignore]`, need `RTDB_TEST_SERVER_URL` + `RTDB_TEST_ADMIN_KEY`).
 
 Tests share one Postgres, isolating via uniquely-named databases per test. Never assume exclusive access, and never drop a database or schema you didn't create.

@@ -11,24 +11,19 @@ covers and where its detailed documentation lives.
 
 | SDK | Package | Path | Detailed docs |
 | --- | --- | --- | --- |
-| TypeScript | `@par-rt-db/client` | [`ts-client/`](../ts-client) | [`ts-client/README.md`](../ts-client/README.md) |
+| TypeScript | `@parcom/par-rt-db` | [`ts-client/`](../ts-client) | [`ts-client/README.md`](../ts-client/README.md) |
 | Rust | `par-rt-db-client` | [`rust-client/`](../rust-client) | [`rust-client/README.md`](../rust-client/README.md) |
 | Python | `par-rt-db` | [`python-client/`](../python-client) | [`python-client/README.md`](../python-client/README.md) |
 | Swift | `ParRtDbClient` / `ParRtDbUI` | [`swift-client/`](../swift-client) | [`swift-client/README.md`](../swift-client/README.md) |
 | Go | `github.com/paulrobello/par-rt-db/go-client` | [`go-client/`](../go-client) | [`go-client/README.md`](../go-client/README.md) |
 | Kotlin | `dev.parrtdb:par-rt-db-kotlin-client` | [`kotlin-client/`](../kotlin-client) | [`kotlin-client/README.md`](../kotlin-client/README.md) |
 
-No package has been published to a registry yet; consume
-each SDK from this repo — see its README for workspace setup. Registry
-publication runs on a green push to `main` via
-[`release.yml`](../.github/workflows/release.yml) — the same run verifies the
-full gate first, publishes the version the tree declares, and creates the
-matching `vX.Y.Z` tag and GitHub release (armed by the `ENABLE_AUTO_PUBLISH`
-repository variable). Swift is the exception to local
-consumption: the repo's root `Package.swift` lets a Swift consumer add the
-package as a remote git dependency with `exact:` semantics — the declared
-semantic version (no `v` prefix) resolves against the `vX.Y.Z` tag the
-release job creates.
+The TypeScript, Rust and Python READMEs include registry and checkout
+instructions. The [release workflow](../.github/workflows/release.yml)
+publishes to npm, crates.io and PyPI after verification on `main` when
+`ENABLE_AUTO_PUBLISH` is enabled. SwiftPM resolves the root `Package.swift`
+against the resulting GitHub release tag. Use `exact:` without the `v` prefix.
+See the Go and Kotlin READMEs for their source-based setup.
 
 ## Surface comparison
 
@@ -42,7 +37,7 @@ release job creates.
 | Query DSL builders (`.filter()` / `.search()` / `.vector_search()`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | In-memory test harness | ✅ | ✅ (`in_memory` feature) | ✅ (`par_rt_db.in_memory`) | ✅ | ✅ | ✅ |
 | Optimistic updates | ✅ | ✅ | ✅ | ✅ | ✅ (manual `optimistic.Layer` composition) | — |
-| React bindings (`@par-rt-db/client/react`) | ✅ | — | — | — | — | — |
+| React bindings (`@parcom/par-rt-db/react`) | ✅ | — | — | — | — | — |
 | SwiftUI bindings (`ParRtDbUI`) | — | — | — | ✅ | — | — |
 
 Feature-level parity (which clients mirror which server capability) is
@@ -75,6 +70,6 @@ corpus asserts.
 ## Built on the clients
 
 - [`dashboard/`](../dashboard) — the operator console SPA, consumes
-  `@par-rt-db/client`.
+  `@parcom/par-rt-db`.
 - [`cli/`](../cli) — the `rtdb` operator/CI binary, wraps
   `par-rt-db-client` (its README reference is generated and drift-gated).

@@ -18,7 +18,7 @@ registry credentials below are in place.
 | Artifact | Destination | Release behavior |
 | --- | --- | --- |
 | `par-rt-db-core`, then `par-rt-db-client` | crates.io | Core is published first because the client has a path dependency on it. |
-| `@par-rt-db/client` | npm | Built from `ts-client`, published with npm provenance. Stable versions carry the `latest` dist-tag; prereleases carry `rc`. |
+| `@parcom/par-rt-db` | npm | Built from `ts-client`, published with npm provenance. Stable versions carry the `latest` dist-tag; prereleases carry `rc`. |
 | `par-rt-db` | PyPI | Built with uv and published through a PyPI trusted publisher. |
 | `rtdb` CLI | GitHub Release assets | Binary-only archives: `linux-x86_64` and `darwin-arm64`. |
 | `ParRtDbClient`, `ParRtDbUI` | Git tags via SwiftPM | Not a registry package. The repository root `Package.swift` is the package manifest. |
@@ -43,15 +43,19 @@ separate registry publication step.
 
 Perform these steps once, before the first real release:
 
-1. Create/claim `@par-rt-db/client` on npm and create a narrowly scoped
-   automation token. Store it in the repository Actions secrets as `NPM_TOKEN`.
+1. For the first npm upload, use a short-lived granular token with package
+   read/write access limited to `@parcom`, bypass 2FA for CI and no organization
+   permissions. Store it as the repository Actions secret `NPM_TOKEN`.
+   After creation, configure the package's GitHub Actions trusted publisher
+   for `paulrobello/par-rt-db`, workflow filename `release.yml`, no environment,
+   with direct publish permission. The workflow supports OIDC without a token.
 2. Create a crates.io API token with publish permission and store it as the
    repository Actions secret `CARGO_REGISTRY_TOKEN`. The workflow sends a
    descriptive User-Agent when querying crates.io.
 3. On PyPI, before the first upload creates `par-rt-db`, open the account's
    **Publishing** settings and add a **pending publisher** for owner
    `paulrobello`, repository `par-rt-db`, and workflow
-   `.github/workflows/release.yml`. Leave the GitHub **Environment** field
+   `release.yml` (filename only). Leave the GitHub **Environment** field
    blank: `publish-pypi` declares no environment, so configuring one would
    make the OIDC subject mismatch. No PyPI API secret is needed; the publish
    job requests the GitHub OIDC identity token.
@@ -69,7 +73,8 @@ All eight versioned manifests must agree before releasing:
 - `python-client/pyproject.toml`
 - `kotlin-client/build.gradle.kts` (lockstep-only — see above)
 
-1. Bump those manifests to the next version in one commit. Swift has no
+1. Bump those manifests, the workspace core dependency in `Cargo.toml`, and
+   `VERSION` in `ts-client/src/index.ts` to the next version in one commit. Swift has no
    manifest version; its version is represented by the tag. Regenerate the
    lockfiles after bumping (`cargo build` for `Cargo.lock`; `bun install` from
    the repo root for the bun workspace lockfile, which records the workspace
@@ -82,7 +87,8 @@ All eight versioned manifests must agree before releasing:
    user-visible commit since the previous tag carries a SHA citation or a
    `Changelog:` trailer. The new `vX.Y.Z` tag becomes the check's base once it
    exists, so the next cycle starts from zero; until then
-   `scripts/changelog-baseline.sha` is the base.
+   update `scripts/changelog-baseline.sha` to the verified pre-cut HEAD after
+   confirming coverage and before moving the entries.
 3. Run `make checkall` (which includes `make publish-check`) and fix every
    failure. The publish check dry-runs crates, validates the npm tarball, and
    checks the Python distributions.
@@ -94,16 +100,14 @@ All eight versioned manifests must agree before releasing:
    owner's explicit confirmation per the standing push policy, and it now
    doubles as release approval (it publishes whatever version the tree
    declares, if that version is not already out). The pipeline creates the
-   `vX.Y.Z` tag itself when it creates the GitHub release; manual tags are no
-   longer needed (a manual `v*` tag still backfills Pages via CI's `pages`
-   job but triggers no publish).
+   `vX.Y.Z` tag itself when it creates the GitHub release. No manual tag is needed.
 
 An `-rc` version such as `X.Y.Z-rc.1` follows the same path and is
 recommended for the first real publication. Prerelease handling is derived
 from the version string:
 
 - **npm** publishes a prerelease under the `rc` dist-tag, never `latest`
-  (install it with `npm install @par-rt-db/client@rc`); a stable version
+  (install it with `npm install @parcom/par-rt-db@rc`); a stable version
   publishes under `latest`.
 - **GitHub** marks the release `--prerelease` for `-rc` tags.
 - **crates.io / PyPI** need no special handling: consumers must request a
@@ -114,26 +118,21 @@ from the version string:
 The workflow is bounded by job timeouts and runs in this order:
 
 1. `verify` checks out `main`, installs the normal Rust/Bun/uv dependencies,
-   runs `make checkall`, runs `make publish-check`, and resolves the release
-   version from the tree (version-lockstep proved the manifests agree).
-2. After verification, `publish-crates`, `publish-npm`, `publish-pypi`, and
-   `swift-version-check` run independently. The Swift job resolves the exact
-   semantic version from a fresh scratch package, proving a main-push release
-   is remotely consumable via SwiftPM once the pipeline creates the tag.
+   runs `make test-fast` and `make publish-check`, and resolves the release
+   version from the tree. The full `make checkall-ci` runs locally before push.
+2. After verification, `publish-crates`, `publish-npm` and `publish-pypi` run independently.
 3. `cli-binaries` builds the two platform archives in parallel.
 4. `github-release` waits for the publish jobs and both binary builds,
    extracts the matching CHANGELOG section, then creates or updates the
    GitHub release and its `vX.Y.Z` tag at the released commit.
-5. CI's `pages` job publishes the API references on every main push, so the
-   docs site updates with each release push without depending on the
-   pipeline-created tag firing a workflow.
+5. `swift-version-check` waits for `github-release` to create the tag, then
+   resolves the exact version from a fresh Swift package.
 
 ## Idempotency and partial-publish recovery
 
 Every publish operation checks for the exact tree version before uploading. A
 successful rerun therefore skips an existing crate/npm/PyPI version. GitHub
-release uploads use `--clobber`; release creation is preceded by `gh release
-view`, so an existing release is updated rather than recreated.
+release reruns upload only missing CLI archives and preserve existing files.
 
 If a job fails after a partial publish, do not bump the version merely to work
 around the failure:
@@ -142,7 +141,7 @@ around the failure:
   the client then publishes after the guard. If crates.io is still processing a
   package, wait until its version is visible before rerunning.
 - **npm:** fix the token, package metadata, or build issue and rerun. The exact
-  `npm view` guard skips an already published version (its dist-tag is left
+  npm registry HTTP guard skips an already published version (its dist-tag is left
   untouched).
 - **PyPI:** fix trusted-publisher/OIDC or distribution metadata configuration and
   rerun. The guard probes the per-version endpoint
@@ -155,8 +154,7 @@ around the failure:
   created tag must not be moved — use a new version if its contents need
   correction.
 - **CLI/GitHub release:** rerun after fixing the build or permissions. The
-  binary artifacts are rebuilt, and `gh release upload --clobber` replaces
-  same-named assets while preserving the release and CHANGELOG notes.
+  binary artifacts are rebuilt. Only missing assets are uploaded.
 
 Never delete or move a pushed tag. If a published artifact is genuinely bad,
 follow the registry's yank/deprecation process and release the next lockstep
@@ -170,18 +168,9 @@ the operator's instance. The deployed binary's version label comes from
 deployed commit sha only on an admin-authenticated request; unauthenticated
 responses omit both); there is no deploy-script version to update.
 
-## Post-first-publish README restoration
+## Registry verification
 
-The client READMEs intentionally retain their pre-publication wording until a
-first release has successfully published. After confirming the first tag in
-all three registries:
-
-- restore the npm install command in `ts-client/README.md`;
-- restore the crates.io dependency in `rust-client/README.md`;
-- restore the `pip install par-rt-db` instructions in `python-client/README.md`;
-- update any corresponding pre-publication note in `docs/clients.md`.
-
-Keep `swift-client/README.md`'s git-tag installation instructions: Swift
-continues to consume the root package by exact semantic version (without `v`),
-not a registry artifact. The tag itself is created by the release pipeline
-when it creates the GitHub release.
+Check both crates, npm's dist-tag and PyPI's wheel and source archive before
+promoting an RC. PyPI normalizes `1.0.0-rc.1` to `1.0.0rc1`. Rerun the same
+release and compare registry checksums and GitHub asset IDs. Update client
+installation examples from RC pins to stable versions on promotion.

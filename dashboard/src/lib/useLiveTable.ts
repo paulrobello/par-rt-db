@@ -1,4 +1,4 @@
-import { RtDbClient } from "@par-rt-db/client";
+import { RtDbClient } from "@parcom/par-rt-db";
 import { useEffect, useRef, useState } from "react";
 import { useAdmin } from "./admin";
 import { toErrorMessage } from "./errors";

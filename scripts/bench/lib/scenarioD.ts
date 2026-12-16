@@ -16,8 +16,8 @@
  * steps in ONE transaction — still one serialized committer turn, matching
  * what the plan is measuring. */
 
-import { mutation, RtDbClient, RtDbHttpClient } from "@par-rt-db/client";
-import type { RtQuery } from "@par-rt-db/client";
+import { mutation, RtDbClient, RtDbHttpClient } from "@parcom/par-rt-db";
+import type { RtQuery } from "@parcom/par-rt-db";
 import { httpToWs, waitAuthenticated } from "./ws.js";
 import { makePayload, summarize, type LatencySummary } from "./stats.js";
 import type { BenchTarget } from "./setup.js";

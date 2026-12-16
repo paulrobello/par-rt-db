@@ -7,7 +7,7 @@ import type {
   SchemaHistoryEntry,
   SchemaHistoryEntrySummary,
   SchemaJson,
-} from "@par-rt-db/client";
+} from "@parcom/par-rt-db";
 import { useEffect, useState } from "react";
 import { RtDbRequestError } from "../lib/admin";
 import { toErrorMessage } from "../lib/errors";

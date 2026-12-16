@@ -1,5 +1,5 @@
-import type { ChangeOp, RtDbAdminClient } from "@par-rt-db/client";
-import { RtDbError } from "@par-rt-db/client";
+import type { ChangeOp, RtDbAdminClient } from "@parcom/par-rt-db";
+import { RtDbError } from "@parcom/par-rt-db";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";

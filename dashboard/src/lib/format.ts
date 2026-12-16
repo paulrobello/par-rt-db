@@ -1,4 +1,4 @@
-import type { FieldTypeJson } from "@par-rt-db/client";
+import type { FieldTypeJson } from "@parcom/par-rt-db";
 
 /** Renders a field type as a compact, mono-friendly string. */
 export function formatFieldType(f: FieldTypeJson): string {

@@ -1,4 +1,4 @@
-import type { ChangeFeedResponse, ChangeOp, RtDbAdminClient } from "@par-rt-db/client";
+import type { ChangeFeedResponse, ChangeOp, RtDbAdminClient } from "@parcom/par-rt-db";
 
 export const HISTORY_SCAN_LIMIT = 5000;
 const PAGE_SIZE = 500;

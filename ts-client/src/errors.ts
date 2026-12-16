@@ -1,5 +1,5 @@
 /**
- * Error envelope for `@par-rt-db/client`. Every failure — over WebSocket,
+ * Error envelope for `@parcom/par-rt-db`. Every failure — over WebSocket,
  * HTTP, or the in-memory test harness — surfaces as an {@link RtDbError}
  * carrying a stable {@link RtDbErrorCode} (generated into `errors_gen.ts`
  * from wire-corpus/error-codes.json), plus a

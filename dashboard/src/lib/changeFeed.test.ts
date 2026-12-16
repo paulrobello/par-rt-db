@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ChangeFeedResponse, ChangeOp, RtDbAdminClient } from "@par-rt-db/client";
+import type { ChangeFeedResponse, ChangeOp, RtDbAdminClient } from "@parcom/par-rt-db";
 import { HISTORY_SCAN_LIMIT, documentBody, diffDocuments, loadDocumentHistory } from "./changeFeed";
 
 // Document-history scan (DocumentHistoryPanel): pages the change feed, filters
