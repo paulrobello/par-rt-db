@@ -5,7 +5,7 @@ All notable changes to par-rt-db will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 All packages version in lockstep (see [`docs/RELEASING.md`](docs/RELEASING.md)):
-one version for the whole protocol surface, currently `1.0.0`. `swift-client`
+one version for the whole protocol surface, currently `1.0.1`. `swift-client`
 carries no manifest version — the repo's release tag is its version.
 
 Feature entries cross-reference the rows in
@@ -14,6 +14,8 @@ contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
+
+## [1.0.1] - 2026-12-16
 
 ### Added
 
@@ -2359,7 +2361,8 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/paulrobello/par-rt-db/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.0-rc.1...v1.0.0
 [1.0.0-rc.1]: https://github.com/paulrobello/par-rt-db/compare/v0.1.0...v1.0.0-rc.1
 [0.1.0]: https://github.com/paulrobello/par-rt-db/releases/tag/v0.1.0

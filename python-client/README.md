@@ -74,12 +74,12 @@ has a builder method that produces a wire-identical payload. Pydantic v2
 
 ## Install
 
-Install the stable release from PyPI with `par-rt-db==1.0.0`. For a
+Install the stable release from PyPI with `par-rt-db==1.0.1`. For a
 checkout or unreleased change, install directly from the repository. With
 [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "par-rt-db==1.0.0"
+uv add "par-rt-db==1.0.1"
 ```
 
 Or against a local checkout:
@@ -91,7 +91,7 @@ uv add --editable ./python-client
 `pip` works the same way:
 
 ```bash
-pip install "par-rt-db==1.0.0"
+pip install "par-rt-db==1.0.1"
 pip install -e ./python-client
 ```
 
@@ -101,8 +101,8 @@ package spec when an extra is appended, since zsh treats unquoted `[...]` as a
 glob:
 
 ```bash
-uv add "par-rt-db[http]==1.0.0"  # sync HTTP client + admin control plane + storage
-uv add "par-rt-db[ws]==1.0.0"    # reactive WebSocket client (live queries, WS mutations)
+uv add "par-rt-db[http]==1.0.1"  # sync HTTP client + admin control plane + storage
+uv add "par-rt-db[ws]==1.0.1"    # reactive WebSocket client (live queries, WS mutations)
 ```
 
 `[aio]` is an alias for `[http]` — the async HTTP/admin/storage client

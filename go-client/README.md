@@ -43,10 +43,10 @@ way).
 
 ## Install
 
-Pin a release tag (latest: `v1.0.0`):
+The nested Go module uses the `go-client/v1.0.1` tag. Install it with
 
 ```bash
-go get github.com/paulrobello/par-rt-db/go-client@v1.0.0
+go get github.com/paulrobello/par-rt-db/go-client@v1.0.1
 ```
 
 For local development against a checkout, use a replace directive:

@@ -33,6 +33,7 @@ registry credentials below are in place.
 | `par-rt-db` | PyPI | Built with uv and published through a PyPI trusted publisher. |
 | `rtdb` CLI | GitHub Release assets | Binary-only archives: `linux-x86_64` and `darwin-arm64`. |
 | `ParRtDbClient`, `ParRtDbUI` | Git tags via SwiftPM | Not a registry package. The repository root `Package.swift` is the package manifest. |
+| Go client | Git tag for the nested module | `go-client/vX.Y.Z` points to the same commit as `vX.Y.Z` starting with 1.0.1. |
 
 `server` and `rtdb-cli` are not registry packages (`publish = false`). The CLI
 is distributed only as the GitHub Release binaries above. `kotlin-client` is

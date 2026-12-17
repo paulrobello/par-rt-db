@@ -372,3 +372,18 @@ jobs:
             esac
             gh release create "v$VERSION" release-assets/* --target "${{ github.sha }}" "${release_args[@]}"
           fi
+      - name: Tag the nested Go module at the released commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          tag="go-client/v$VERSION"
+          sha="$(gh api "$repo/commits/v$VERSION" --jq '.sha')"
+          current="$(gh api "$repo/git/matching-refs/tags/$tag" \
+            --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")"
+          if [[ -z "$current" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$sha"
+          elif [[ "$current" != "$sha" ]]; then
+            echo "$tag already points at a different commit" >&2
+            exit 1
+          fi

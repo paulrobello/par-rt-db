@@ -58,8 +58,8 @@ targets: [
 ],
 ```
 
-Replace `X.Y.Z` with the release version you want, for example `1.0.0`;
-SwiftPM resolves it against the corresponding `v1.0.0` tag. In an Xcode app
+Replace `X.Y.Z` with the release version you want, for example `1.0.1`;
+SwiftPM resolves it against the corresponding `v1.0.1` tag. In an Xcode app
 project, choose File → Add Package Dependencies…, paste
 `https://github.com/paulrobello/par-rt-db`, and select the exact release tag.
 

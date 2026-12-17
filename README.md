@@ -1248,8 +1248,8 @@ HTTP client runs the built query against `POST /api/query` and returns the
 brackets:
 
 ```bash
-uv add "par-rt-db[http]==1.0.0"
-# or: pip install "par-rt-db[http]==1.0.0"
+uv add "par-rt-db[http]==1.0.1"
+# or: pip install "par-rt-db[http]==1.0.1"
 # For a checkout instead:
 # uv add "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
 ```
@@ -2155,9 +2155,9 @@ plus an operator SPA and a CLI built on top of them:
 
 ## What's new
 
-`1.0.0` is the first stable release. Install the SDKs with
-`npm install @parcom/par-rt-db`, `pip install "par-rt-db==1.0.0"`, or
-`par-rt-db-client = "=1.0.0"` in Cargo. The upgrade notes are
+`1.0.1` adds cross-client APIs and fixes npm development imports. Install the SDKs with
+`npm install @parcom/par-rt-db`, `pip install "par-rt-db==1.0.1"`, or
+`par-rt-db-client = "=1.0.1"` in Cargo. The upgrade notes are
 in [`CHANGELOG.md`](CHANGELOG.md). The npm package is `@parcom/par-rt-db`, so update
 imports from the old `@par-rt-db/client` name (including the `/react` subpath).
 Highlights: the Swift client (the fourth SDK;

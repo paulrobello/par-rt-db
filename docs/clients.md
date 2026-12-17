@@ -27,11 +27,9 @@ See the Go and Kotlin READMEs for their source-based setup.
 
 ## Surface comparison
 
-This table describes the source tree. The published 1.0.0 packages predate
-the cross-client additions below. Installing 1.0.0 does not enable those
-new methods. The npm 1.0.0 development condition also points to missing
-source files. Bun consumers pinned to 1.0.0 can remove those two conditions
-with a package patch so development and production both use the compiled SDK.
+This table describes version 1.0.1. When upgrading from npm 1.0.0, remove
+the Bun patch for the missing development exports. Both entry points now
+resolve to compiled files in the package.
 
 | Capability | TypeScript | Rust | Python | Swift | Go | Kotlin |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -46,7 +44,7 @@ with a package patch so development and production both use the compiled SDK.
 | React bindings (`@parcom/par-rt-db/react`) | ✅ | — | — | — | — | — |
 | SwiftUI bindings (`ParRtDbUI`) | — | — | — | ✅ | — | — |
 
-### Additions since 1.0.0
+### Additions in 1.0.1
 
 All six SDKs expose machine-token schema reads, row share grants, and
 generation-fenced write admission. Use the HTTP client for schema and
