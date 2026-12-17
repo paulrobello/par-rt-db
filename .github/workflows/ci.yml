@@ -479,7 +479,8 @@ jobs:
   # ENH-050: coverage over the FAST legs only (ts-client, dashboard, python,
   # go — seconds each, no Rust, no dev Postgres); the instrumented Rust leg is
   # local-only by policy: CI carries no long-running suites (Paul,
-  # 2026-10-12). No thresholds, never part of `make checkall`. Reports are
+  # 2026-10-12). The python and go legs enforce their engine coverage floors
+  # (ENH-054); never part of `make checkall`. Reports are
   # uploaded to codecov with the CODECOV_TOKEN secret (codecov rejects
   # tokenless uploads outright, and demands a token for protected branches) so
   # the README badge

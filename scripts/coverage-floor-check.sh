@@ -9,8 +9,8 @@
 # Usage: coverage-floor-check.sh <format> <profile> <pattern> <floor>
 #   lcov   — lcov .info trace file;    pattern = substring of the SF path
 #   go     — go coverprofile;          pattern = substring of the file path
-#   kover  — Kover XML report;         pattern = fully-qualified class prefix
-#   xccov  — xccov --export-format json; pattern = regex on file name/path
+#   kover  — Kover/JaCoCo XML report;  pattern = fully-qualified class prefix
+#   llvmcov — llvm-cov export JSON;    pattern = substring of the file name/path
 #
 # Percentages are line-based (statements for go), aggregated across every
 # matching file: sum(hit)/sum(found). Matching files report 0% when the
@@ -108,7 +108,7 @@ EOF
     kind="lines"
     ;;
   *)
-    echo "coverage-floor-check: unknown format '$format' (lcov|go|kover|xccov)" >&2
+    echo "coverage-floor-check: unknown format '$format' (lcov|go|kover|llvmcov)" >&2
     exit 1
     ;;
 esac

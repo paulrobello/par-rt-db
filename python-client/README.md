@@ -42,7 +42,7 @@ Package name: `par-rt-db` → in Python, `import par_rt_db`.
 | Core wire types (`ClientMessage`, `ServerMessage`, `ScheduleWhen`, `FilterExpr`, …) | shipped | `par_rt_db.wire` |
 | Schema DSL (`SchemaDef`, `TableDef`, `t` field constructors, `SchemaBuilder`) | shipped | `par_rt_db.schema` |
 | Query DSL (`Query`, `TableQuery` builder, `Paginated`, `parse_result`) | shipped | `par_rt_db.query` |
-| Mutation DSL (`Mutation` builder, `Transaction`, `StepResult`, 17 step ops incl. `adjust_counter` and `expect_fields`) | shipped | `par_rt_db.mutation` |
+| Mutation DSL (`Mutation` builder, `Transaction`, `StepResult`, 20 step ops incl. `adjust_counter` and `expect_fields`) | shipped | `par_rt_db.mutation` |
 | Cursor codec (`encode_cursor` / `decode_cursor`) | shipped | `par_rt_db.cursor` |
 | Error model (`RtDbError`, `ErrorCode`, `retry_on_precondition`) | shipped | `par_rt_db.errors` |
 | HTTP / admin / storage client (`RtDbHttpClient`, sync `httpx`) | shipped | `par_rt_db.http_client` (`[http]` extra) |

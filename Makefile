@@ -55,7 +55,7 @@ endef
 SWIFTFORMAT_VERSION = 0.64.8
 SWIFTLINT_VERSION = 0.65.1
 
-.PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-ci checkall-cacheddev-db-up dev-db-down dev-db-clean dev-db-clean-check \
+.PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-ci checkall-cached dev-db-up dev-db-down dev-db-clean dev-db-clean-check \
 	pre-commit pre-commit-update ts-dist-preflight ts-client-build ts-client-install dashboard-install \
 	dashboard-test \
 	python-client-install python-client-test python-client-lint python-client-fmt \
@@ -73,6 +73,11 @@ SWIFTLINT_VERSION = 0.65.1
 	gen-spec-validation gen-spec-validation-check \
 	gen-spec-cursor-encoding gen-spec-cursor-encoding-check \
 	gen-spec-patch-semantics gen-spec-patch-semantics-check \
+	gen-spec-aggregate-terminals gen-spec-aggregate-terminals-check \
+	gen-spec-search-modes gen-spec-search-modes-check \
+	gen-spec-filter-operators gen-spec-filter-operators-check \
+	gen-spec-counter-ops gen-spec-counter-ops-check \
+	hostname-leak-check \
 	kotlin-client-install kotlin-client-build kotlin-client-lint kotlin-client-typecheck \
 	kotlin-client-test kotlin-client-checkall \
 	swift-client-build swift-client-test swift-client-lint swift-client-fmt \
@@ -237,8 +242,9 @@ endif
 	$(call kgradle,test)
 	$(call SWIFT_IF_DARWIN,swift test)
 
-# ENH-050: measured line coverage, report-only — no thresholds, and never part
-# of `checkall`. `make coverage` runs every package's suite under its coverage
+# ENH-050: measured line coverage; never part of `checkall`. The
+# coverage-python/go/kotlin/swift/rust legs additionally enforce their engine
+# floors (ENH-054). `make coverage` runs every package's suite under its coverage
 # tool and leaves machine-readable reports at:
 #   target/coverage/rust.lcov  target/coverage/python.lcov  target/coverage/go.out
 #   ts-client/coverage/lcov.info  dashboard/coverage/lcov.info
@@ -254,7 +260,8 @@ coverage: coverage-rust coverage-ts coverage-dashboard coverage-python coverage-
 coverage-fast: coverage-ts coverage-dashboard coverage-python coverage-go
 
 # ENH-054: engine coverage floors (docs/coverage-floors.md) — measured line
-# coverage over each client-mirror in-memory engine directory at floor setup
+# coverage (statements for the go leg) over each client-mirror in-memory
+# engine directory at floor setup
 # (2026-11-14), minus a small ratchet step. Ratchet-only: never lower a floor
 # to get a leg green; raising one after genuine test improvements is the point.
 ENGINE_FLOOR_GO := 78.0

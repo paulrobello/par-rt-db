@@ -551,14 +551,13 @@ fixture can never disagree with the code that owns the semantics.
   true), and the cursor arity/kind rejections (BAD_REQUEST). Cursor values
   are carried RAW and each runner encodes them through its own codec;
   tiebreaker extremes (created_at 0 / 4e12, id '' / 'zzzz') keep every
-  expected page engine-neutral. Deliberately excluded: cursors carrying a
-  JSON-null index value (the engines skip the kind check for nulls while the
-  server's typed bind rejects them — a server-side resume gap past a NULL
-  sort group, pinned nowhere), cursors over the ranked terminals
+  expected page engine-neutral. Deliberately excluded: cursors over the ranked terminals
   (search/vectorSearch rank keys are engine-minted stand-ins, covered by the
   semantics corpus), the numItems > 4096 clamp (a fixture would need 4097
   docs), and malformed-base64 cursors (semantics corpus
-  `error-paginate-malformed-cursor`).
+  `error-paginate-malformed-cursor`). Cursors carrying a JSON-null index
+  value are pinned by the `paginate-null-group-asc`/`paginate-null-group-desc`
+  semantics cases.
 
 - [`spec/validation.json`](spec/validation.json) — the push-schema
   validation decision table shared by the server and all six client

@@ -586,7 +586,7 @@ async fn evaluate_db(state: &AppState, db: &str) -> RateDecision {
 /// submitted within the current minute skips the per-token bucket — the
 /// committer dedups it to a no-op, so charging it again only punishes a
 /// recovering client for retrying (the measured co-op-journal recovery burst
-/// peaks near the 600/min default; see docs/ARCHITECTURE.md). The per-db
+/// peaks near 600/min, half the 1200/min per-token default; see docs/ARCHITECTURE.md). The per-db
 /// aggregate still charges every replay, so a replay flood stays bounded by
 /// the shared ceiling. Marking happens before the checks: even a denied fresh
 /// submit marks its key, so the client's Retry-After-conformant retry of that

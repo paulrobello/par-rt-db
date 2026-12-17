@@ -43,7 +43,13 @@ way).
 
 ## Install
 
-No release tag exists yet, so consume it as a local replace directive:
+Pin a release tag (latest: `v1.0.0`):
+
+```bash
+go get github.com/paulrobello/par-rt-db/go-client@v1.0.0
+```
+
+For local development against a checkout, use a replace directive:
 
 ```bash
 go mod edit -replace github.com/paulrobello/par-rt-db/go-client=../par-rt-db/go-client

@@ -58,8 +58,8 @@ targets: [
 ],
 ```
 
-Replace `X.Y.Z` with the release version you want, for example `0.1.0`;
-SwiftPM resolves it against the corresponding `v0.1.0` tag. In an Xcode app
+Replace `X.Y.Z` with the release version you want, for example `1.0.0`;
+SwiftPM resolves it against the corresponding `v1.0.0` tag. In an Xcode app
 project, choose File → Add Package Dependencies…, paste
 `https://github.com/paulrobello/par-rt-db`, and select the exact release tag.
 
@@ -303,8 +303,8 @@ let enriched = try TableQuery("posts")
 
 ### Mutation DSL (`MutationBuilder`)
 
-All 17 step ops: `insert`, `patch`, `replace`, `delete`, `undelete`,
-`expectVersion`, `expectFields`, `expectBefore`, `expectAbsent`, `upsert`, `adjustCounter` (atomic bounded
+All 20 step ops: `insert`, `insertMany`, `patch`, `replace`, `delete`, `undelete`,
+`expectVersion`, `expectFields`, `expectBefore`, `expectAbsent`, `expectNoMatch`, `upsert`, `upsertMany`, `adjustCounter` (atomic bounded
 counter update — see
 [`../docs/atomic-counter.md`](../docs/atomic-counter.md)), `patchByQuery`,
 `deleteByQuery`, `schedule`, `cancelSchedule`, `startWorkflow`,
@@ -594,7 +594,7 @@ Published reference: https://paulrobello.github.io/par-rt-db/swift/
 | --- | --- |
 | Wire types — fifth implementation of the contract | ✅ (+ `wire-corpus.json` parity runner, ARC-008) |
 | Query DSL — every terminal incl. `search`/`vectorSearch`/`hybridSearch`/`paginate`/`aggregate`/`distinct` | ✅ |
-| Mutation DSL — all 17 step ops (incl. `adjustCounter`), recursive step-cap enforcement | ✅ |
+| Mutation DSL — all 20 step ops (incl. `adjustCounter`), recursive step-cap enforcement | ✅ |
 | Schema DSL — 15 field types, btree/search/vector/unique/partial indexes, `ownerField`/`collaboratorsField`/`authorize`, `ttl`, `updatedAtField`, `autoIncrementField`, `defaults`, `computed`, `softDelete`, `onDelete` | ✅ |
 | HTTP client — query/query-batch/mutate (+ idempotency key, retry helper), schedule ops, workflow ops, change feed (`changes(since:table:limit:)`), full storage surface, `pushSchema`/`previewSchema`, `authMe` | ✅ |
 | WS client — auth/reconnect/heartbeat, shared subscriptions with replay, mutate-over-WS, schedule + workflow ops | ✅ |

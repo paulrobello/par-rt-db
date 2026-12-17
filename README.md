@@ -2151,7 +2151,7 @@ plus an operator SPA and a CLI built on top of them:
 * [`FEATURE_MATRIX.md`](FEATURE_MATRIX.md) is the authoritative Convex-parity contract
 
 ### Where we're going
-* Releases are push-to-main: a green push runs [`release.yml`](.github/workflows/release.yml), which verifies the gate, publishes the version the tree declares to crates.io / npm / PyPI (npm and PyPI through trusted publishing with no stored token, npm with provenance; crates.io through a registry token), and creates the matching `vX.Y.Z` tag and GitHub release. Publishing is armed by the `ENABLE_AUTO_PUBLISH` repository variable; the lockstep bump procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md).
+* Releases are push-to-main: a push to main touching deploy-relevant paths runs [`release.yml`](.github/workflows/release.yml), which runs the fast test leg and the publish-check (the full gate runs locally before push), and publishes the version the tree declares to crates.io / npm / PyPI (npm and PyPI through trusted publishing with no stored token, npm with provenance; crates.io through a registry token), and creates the matching `vX.Y.Z` tag and GitHub release. Publishing is armed by the `ENABLE_AUTO_PUBLISH` repository variable; the lockstep bump procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## What's new
 
