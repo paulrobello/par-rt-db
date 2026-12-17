@@ -6,6 +6,17 @@ coverage leg instead of shipping unpinned. Floors were set on 2026-11-14 from
 measured coverage on the current tree minus a small ratchet step. They apply to
 the engine directories only, never the packages as a whole.
 
+## Table of Contents
+
+- [The floors](#the-floors)
+- [Where floors are enforced](#where-floors-are-enforced)
+- [Ratchet policy](#ratchet-policy)
+- [How to run each leg](#how-to-run-each-leg)
+- [The floor-check script](#the-floor-check-script)
+- [Rust floor (active)](#rust-floor-active)
+- [History](#history)
+- [Related documentation](#related-documentation)
+
 ## The floors
 
 | Engine directory | Measured | Floor | Where enforced |
@@ -50,7 +61,7 @@ make coverage-python  # pytest-cov lcov + floor check (fast, CI-enforced)
 make coverage-ts      # vitest --coverage (fast, CI-enforced; threshold in vitest.config.ts)
 make coverage-dashboard   # report-only, unchanged
 make coverage-kotlin  # gradle jacocoTestReport + floor check (local-only)
-make coverage-swift   # swift test --enable-code-coverage + llvm-cov + floor check (local-only)
+make coverage-swift   # swift test --enable-code-coverage + llvm-cov + floor check (local-only, macOS)
 make coverage-rust    # llvm-cov workspace run + rust floor check (local-only)
 ```
 
@@ -71,8 +82,8 @@ passing an empty match.
 
 ## Rust floor (active)
 
-The rust floor activated on 2026-11-14, the day after the other engines: the
-first measured `make coverage-rust` run gave `rust-client/src/in_memory/` **89.5%
+The rust floor activated on 2026-11-14, the same day the other engine floors
+were created: the first measured `make coverage-rust` run gave `rust-client/src/in_memory/` **89.5%
 lines (4662/5208)**, so `ENGINE_FLOOR_RUST := 87.0` and the `coverage-rust`
 recipe now ends with the floor-check line parsing `target/coverage/rust.lcov`
 (the same lcov llvm-cov already writes — no second pass). With this, every
@@ -84,3 +95,8 @@ mirror engine directory carries a ratchet floor.
   (3635/4522), python 91.3% lines (3308/3622), ts 92.7% lines (2360/2547),
   kotlin 92.7% lines (2662/2872), swift 85.7% (5117/5970). Rust activation
   same day: measured 89.5% lines (4662/5208), floor set to 87.0.
+
+## Related documentation
+
+- [`README.md`](../README.md) - the Makefile target table that lists `make coverage` and `make coverage-fast`
+- [`CONTRIBUTING.md`](../CONTRIBUTING.md) - how coverage measurement fits the contributor workflow

@@ -60,4 +60,4 @@ Full detail and reasoning: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The one
 
 ## Deployment
 
-Production runs as plain `docker compose` on a standalone Docker host behind a Cloudflare tunnel (runbook: `deploy/README.md`). **Build on the x86_64 host, not from an arm64 Mac.** Secrets come from a mode-600 `.env` (`.env.example` is the template). A new `RTDB_*` env var must be added to both `.env.example` and `docker-compose.yml`'s environment block, or `make checkall` fails at env-drift-check.
+Production runs as plain `docker compose` on a standalone Docker host behind a Cloudflare tunnel (runbook: `deploy/README.md`). **Default is CD: a push to `main` builds the image on the CI runner and the host pulls the commit-pinned image; on-host builds are the `make deploy` fallback, and must run on the x86_64 host, never from an arm64 Mac.** Secrets come from a mode-600 `.env` (`.env.example` is the template). A new `RTDB_*` env var must be added to both `.env.example` and `docker-compose.yml`'s environment block, or `make checkall` fails at env-drift-check.

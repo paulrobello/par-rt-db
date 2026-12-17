@@ -79,7 +79,7 @@ Related documentation: [`CHANGELOG.md`](CHANGELOG.md), [`DESIGN.md`](DESIGN.md),
 - **Two transports, one vocabulary**: mutations route through the same committer path over WebSocket (`/sync`) or one-shot HTTP, so subscriptions fire regardless of which transport wrote
 - **Many databases per instance**: one generic server hosts many named databases for every app
 - **Typed schemas**: pushed schemas compile to additive Postgres DDL — one typed column per indexed field plus the `doc` jsonb body
-- **First-class SDKs**: TypeScript (with React bindings), Rust, Python, Swift (iOS/macOS), and Go clients that mirror the wire contract directly, plus the `rtdb` CLI and an operator dashboard
+- **First-class SDKs**: TypeScript (with React bindings), Rust, Python, Swift (iOS/macOS), Go, and Kotlin (JVM/Android) clients that mirror the wire contract directly, plus the `rtdb` CLI and an operator dashboard
 
 ### Advanced Features
 - **Full-text search**: websearch-syntax `search` ranked by `ts_rank` with optional snippets, plus a `trgm` mode for substring/autocomplete matching
@@ -115,7 +115,7 @@ Related documentation: [`CHANGELOG.md`](CHANGELOG.md), [`DESIGN.md`](DESIGN.md),
 | **Swift client** | [`swift-client/`](swift-client) | Swift 6 (`ParRtDbClient`/`ParRtDbUI`, SPM) | iOS 17+/macOS 14 SDK: wire + query/mutation/schema DSL + HTTP + reactive WS + SwiftUI `LiveQuery` (Darwin only) |
 | **Go client** | [`go-client/`](go-client) | Go 1.27+ (`github.com/paulrobello/par-rt-db/go-client`) | Go SDK: wire + schema DSL + typed HTTP queries + reactive WS + admin client + in-memory engine |
 | **Kotlin client** | [`kotlin-client/`](kotlin-client) | Kotlin 2.x (exact pin in `kotlin-client/build.gradle.kts`; JVM 17+ bytecode, Gradle) | JVM + Android (minSdk 26, via the OkHttp transport) SDK: wire + query/mutation/schema DSL + HTTP + reactive WS (`Flow`) + admin client + in-memory engine |
-| **Dashboard** | [`dashboard/`](dashboard) | Vite + React 19 + TS (bun) | Operator console SPA served same-origin at `RTDB_STATIC_DIR` |
+| **Dashboard** | [`dashboard/`](dashboard) | Vite + React 19 + TS (bun) | Operator console SPA served same-origin at `RTDB_STATIC_DIR`; a stale tab offers a "New version available · Reload" chip (checks `/version.json`) |
 | **`rtdb` CLI** | [`cli/`](cli) | Rust (`rtdb` binary, cargo) | Operator/CI wrapper around `par-rt-db-client`: list/create dbs, push schema, query/mutate, mint/revoke tokens |
 
 The server is the source of truth; the six SDKs (ts/rust/python/swift/go/kotlin) each mirror
@@ -729,6 +729,7 @@ behind a proxy or runs as more than one replica.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RTDB_TRUSTED_PROXY` | `false` | When true, the server trusts `CF-Connecting-IP` / `X-Forwarded-For` for per-IP rate-limit keys and `X-Forwarded-Proto` for cookie `Secure` and HSTS. Leave it `false` on a directly reachable deploy, or a caller can rotate its own rate-limit bucket with a spoofed header. **Set it `true` behind the Cloudflare tunnel**, where every request arrives from the tunnel's address. |
+| `RTDB_TRUSTED_PROXY_CIDRS` | empty | Comma-separated CIDR ranges allowed to be the TCP peer when `RTDB_TRUSTED_PROXY=true`. Empty trusts the forwarding headers from any peer (correct for the Cloudflare-tunnel deploy, where the connection always arrives from the local `cloudflared`); non-empty scopes that trust so a directly reachable port cannot have its per-IP buckets rotated by spoofed headers. |
 | `RTDB_COOKIE_SECURE` | `true` | Sets the `Secure` attribute on the session cookie. Only turn it off for plain-HTTP local development. |
 | `RTDB_MULTI_INSTANCE` | `false` | Master switch for cross-replica coordination — see [Multi-instance](#multi-instance). |
 | `RTDB_INSTANCE_ID` | auto-generated | Stable replica id. Set it when you want log lines and notify payloads to name a replica you recognize. |
@@ -760,8 +761,8 @@ webhooks, OTLP tracing, and more — is annotated in [`.env.example`](.env.examp
 exact-match CORS allowlist for `/api/*` and `/auth/*` (GET, POST, OPTIONS;
 `authorization` and `content-type` headers). Each OAuth provider is only active
 when both its client id and secret are set; a half-configured pair is treated
-the same as neither, and `GET /auth/<provider>/begin` returns `503` with an
-`INTERNAL` error envelope.
+the same as neither, and `GET /auth/<provider>/begin` returns `503` with a
+`NOT_CONFIGURED` error envelope.
 
 ## Error envelope
 
@@ -804,6 +805,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `QUOTA_EXCEEDED`      | 507         | Per-database resource cap hit (tables / storage bytes / concurrent subscriptions — ENH-011). |
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`); client-plane document writes are rejected until it is unfrozen. |
 | `IDEMPOTENCY_MISMATCH` | 409        | An `idempotencyKey` was reused with a DIFFERENT payload: the dedup row's request fingerprint does not match this request, so replaying would answer the wrong mutation. The message names the key. The fix is a NEW key (or re-checking what was sent under the old one), not a retry. |
+| `NOT_CONFIGURED`      | 503         | An optional integration is configured off — today an OAuth provider with no credentials (`GET /auth/{provider}/begin`). A server-state condition, not a fault: configure the provider, or do not offer that login. |
 | `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`). The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. |
 
 ## Wire protocol
@@ -1889,12 +1891,12 @@ build.
 
 | Target | What runs in each package |
 | --- | --- |
-| `make build` | core/server/rust-client/cli `cargo build` (rust-client and cli with `--all-features`) · go-client `go mod download` · dashboard `bun run build` · swift-client `swift build` (Darwin). Runs `ts-client-build` first, because the dashboard resolves `@parcom/par-rt-db` from the gitignored `ts-client/dist`. |
+| `make build` | core/server/rust-client/cli `cargo build` (rust-client and cli with `--all-features`) · go-client `go mod download` · dashboard `bun run build` · kotlin-client `gradlew build -x test` · swift-client `swift build` (Darwin). Runs `ts-client-build` first, because the dashboard resolves `@parcom/par-rt-db` from the gitignored `ts-client/dist`. |
 | `make fmt` | workspace `cargo fmt --all` (core/server/rust-client/cli) · ts-client/dashboard `bun run fmt` · python-client `uv run ruff format .` · go-client `gofmt -w .` · swift-client `swiftformat .` |
 | `make fmt-check` | the same commands in check mode (`--check`, `gofmt -l`, `swiftformat --lint`). |
-| `make lint` | workspace `cargo clippy --all-targets --all-features -- -D warnings` (core/server/rust-client/cli) · ts-client/dashboard `bun run lint` · python-client `uv run ruff check .` · go-client `go vet ./...` (also `-tags live`) · swift-client `swiftlint --strict` |
-| `make typecheck` | ts-client/dashboard `bun run typecheck` · python-client `uv run pyright` · go-client `go vet ./...` · swift-client `swift build`. The Rust crates are covered by `make lint`'s clippy run, which already fails on everything `cargo check` would. Runs `ts-client-build` first. |
-| `make test` | workspace `cargo nextest run --workspace --all-features` when `cargo-nextest` is installed, else `cargo test --workspace --all-features` (core/server/rust-client/cli — the flag is required, or cargo silently skips rust-client's feature-gated test targets) · ts-client/dashboard `bun run test` · python-client `uv run pytest -q` · go-client `go test ./...` · swift-client `swift test`. Runs `dev-db-up` first. |
+| `make lint` | workspace `cargo clippy --all-targets --all-features -- -D warnings` (core/server/rust-client/cli) · ts-client/dashboard `bun run lint` · python-client `uv run ruff check .` · go-client `go vet ./...` (also `-tags live`) · kotlin-client `compileKotlin compileTestKotlin` · swift-client `swiftlint --strict` |
+| `make typecheck` | ts-client/dashboard `bun run typecheck` · python-client `uv run pyright` · go-client `go vet ./...` · kotlin-client `compileKotlin compileTestKotlin` · swift-client `swift build`. The Rust crates are covered by `make lint`'s clippy run, which already fails on everything `cargo check` would. Runs `ts-client-build` first. |
+| `make test` | workspace `cargo nextest run --workspace --all-features` when `cargo-nextest` is installed, else `cargo test --workspace --all-features` (core/server/rust-client/cli — the flag is required, or cargo silently skips rust-client's feature-gated test targets) · ts-client/dashboard `bun run test` · python-client `uv run pytest -q` · go-client `go test ./...` · kotlin-client `gradlew test` · swift-client `swift test`. Runs `dev-db-up` first. |
 
 ### Verification gates
 
@@ -1908,18 +1910,24 @@ run.
 | --- | --- | --- |
 | 1. `ts-dist-preflight` | `ts-client/dist` (gitignored) exists and is not stale, so the gate fails up front naming the fix (`make ts-client-build`) instead of failing later at dashboard typecheck with a missing-module error that reads like a code defect. | `make ts-dist-preflight` |
 | 2. `env-drift-check` | Every `RTDB_*` var read by the server or documented in `.env.example` is forwarded to the container by `docker-compose.yml`'s `environment:` block. The block is an explicit allowlist, so a `.env`-only key silently does nothing. | `make env-drift-check` |
-| 3. `dockerfile-stub-check` | Every `[[test]]` declared by a non-server workspace member has a matching placeholder in the Dockerfile's dependency-caching layer. Without it `make deploy` fails at cargo's manifest parse — a break the rest of `checkall` cannot see. | `make dockerfile-stub-check` |
-| 4. `backup-persistence-check` | The rendered `docker-compose.yml` mounts a persistent volume at `/backups` for the server, so scheduled dumps survive a container restart. | `make backup-persistence-check` |
-| 5. `hostname-leak-check` | Runs when a local, gitignored `.hostname-leak-patterns` file exists (skips silently in CI, where it doesn't): no tracked file may match the compiled hostname patterns, so a scrubbed hostname cannot quietly reappear in a doc or commit. | `make hostname-leak-check` |
-| 6. `cli-docs-check` | `cli/README.md` matches what `gen-cli-docs` regenerates, so the CLI reference cannot drift from the CLI. | `make cli-docs-check` |
-| 7. `docs-api` | API docs regenerate cleanly for every SDK (`rust-client-doc`, `ts-client-doc`, `python-client-doc`, `swift-client-doc`), with warnings denied, so doc comments cannot rot. | `make docs-api` |
-| 8. `fmt-check` | Formatting across all ten packages. | `make fmt-check` |
-| 9. `lint` | Clippy under `-D warnings`, biome, ruff, `go vet`, swiftlint `--strict`. | `make lint` |
-| 10. `typecheck` | `tsc`, pyright, `go vet`, `swift build`. | `make typecheck` |
-| 11. `test` | The full suite across all ten packages, against the dev Postgres. | `make test` |
-| 12. `rust-client-check-features` | The rust-client library **and** its test targets compile under every meaningful feature combination, not just `--all-features`. | `make rust-client-check-features` |
-| 13. `publish-check` | Release artifacts validate in dry-run — crates.io packaging, the npm tarball, the Python distributions — and the versioned manifests agree (the lockstep check). The release workflow's verify job reruns it on `main` before any publish. | `make publish-check` |
-| 14. `dev-db-clean-check` | Proves `dev-db-clean.sql`'s merge-fixture section on the live dev Postgres: seeds throwaway pattern-matching rows plus a non-matching sentinel, runs the real clean, asserts zero fixtures remain and the sentinel survives. Runs after `test`, so the dev db is guaranteed up. | `make dev-db-clean-check` |
+| 3. `changelog-check` | Every user-visible commit (feat/fix/perf/security/deps) since the last release is cited by short SHA in `CHANGELOG.md` `[Unreleased]` or marked `Changelog: skip`/`Changelog: <section>`. Local-only: it reads git history, so CI's shallow checkout does not run it. | `make changelog-check` |
+| 4. `changelog-check-selftest` | The changelog checker's own fixture tests. | `make changelog-check-selftest` |
+| 5. `dockerfile-stub-check` | Every `[[test]]` declared by a non-server workspace member has a matching placeholder in the Dockerfile's dependency-caching layer. Without it `make deploy` fails at cargo's manifest parse — a break the rest of `checkall` cannot see. | `make dockerfile-stub-check` |
+| 6. `backup-persistence-check` | The rendered `docker-compose.yml` mounts a persistent volume at `/backups` for the server, so scheduled dumps survive a container restart. | `make backup-persistence-check` |
+| 7. `hostname-leak-check` | Runs when a local, gitignored `.hostname-leak-patterns` file exists (skips silently in CI, where it doesn't): no tracked file may match the compiled hostname patterns, so a scrubbed hostname cannot quietly reappear in a doc or commit. | `make hostname-leak-check` |
+| 8. `cli-docs-check` | `cli/README.md` matches what `gen-cli-docs` regenerates, so the CLI reference cannot drift from the CLI. | `make cli-docs-check` |
+| 9. `doc-path-check` | Every backticked source path (or `path:LINE` past end of file) cited in a living markdown doc exists. Deliberate examples carry `<!-- doc-path: example -->` or an entry in `scripts/doc-path-allow.txt`. | `make doc-path-check` |
+| 10. `doc-path-check-selftest` | The path checker's own fixture tests. | `make doc-path-check-selftest` |
+| 11. `gen-error-codes-ts-check`, `gen-error-codes-rust-check` | The generated error-code tables (`ts-client/src/errors_gen.ts`, `rust-client/src/error_codes_gen.rs`) match what the generators produce from the server's `ErrorCode`. Regenerate with `make gen-error-codes-ts` / `make gen-error-codes-rust`. | `make gen-error-codes-ts-check` / `make gen-error-codes-rust-check` |
+| 12. `gen-spec-*-check` | Each generated `wire-corpus/spec/*.json` decision table (`index-column-types`, `computed-stamping`, `aggregate-terminals`, `pagination`, `validation`, `cursor-encoding`, `patch-semantics`, `search-modes`, `counter-ops`, `filter-operators`) matches a fresh generation from the server. Regenerate with the matching `make gen-spec-<name>`. | `make gen-spec-<name>-check` |
+| 13. `docs-api` | API docs regenerate cleanly for every SDK (`rust-client-doc`, `ts-client-doc`, `python-client-doc`, `swift-client-doc`, plus `server-doc`), with warnings denied, so doc comments cannot rot. | `make docs-api` |
+| 14. `fmt-check` | Formatting across all ten packages. | `make fmt-check` |
+| 15. `lint` | Clippy under `-D warnings`, biome, ruff, `go vet`, Kotlin compile (warnings are errors), swiftlint `--strict`. | `make lint` |
+| 16. `typecheck` | `tsc`, pyright, `go vet`, Kotlin compile, `swift build`. | `make typecheck` |
+| 17. `test` | The full suite across all ten packages, against the dev Postgres. | `make test` |
+| 18. `rust-client-check-features` | The rust-client library **and** its test targets compile under every meaningful feature combination, not just `--all-features`. | `make rust-client-check-features` |
+| 19. `publish-check` | Release artifacts validate in dry-run — crates.io packaging, the npm tarball, the Python distributions — and the versioned manifests agree (the lockstep check). The release workflow's verify job reruns it on `main` before any publish. | `make publish-check` |
+| 20. `dev-db-clean-check` | Proves `dev-db-clean.sql`'s merge-fixture section on the live dev Postgres: seeds throwaway pattern-matching rows plus a non-matching sentinel, runs the real clean, asserts zero fixtures remain and the sentinel survives. Runs after `test`, so the dev db is guaranteed up. | `make dev-db-clean-check` |
 
 Never `--no-verify` past the gate. If you do, fix the gate before anything
 else.
@@ -1931,6 +1939,10 @@ else.
 | `make ts-client-build` | Builds `ts-client/dist` (gitignored). Required on a fresh or stale checkout before `typecheck`/`build`; both pull it first. |
 | `make dev-db-up` / `dev-db-down` | Start/stop the dev Postgres on `127.0.0.1:55434` via `docker-compose.dev.yml`, waiting for health. `make test` depends on `dev-db-up`. |
 | `make dev-db-clean` | Drops leaked test artifacts from the dev `rtdb` DB — per-test databases (`db_t<uuid-v7>`; `TestDb` teardown queues cleanup and each test thread waits for it at exit, so a full run leaves none behind, apart from anything a killed run left) and the semantics-corpus runner's per-case databases (`sc_<case>_<hex>`). Each `DROP` runs in psql autocommit so a large sweep does not accumulate catalog locks. Scoped to those patterns; it never touches `rtdb`, `rtdb_auth`, or real databases. |
+| `make checkall-ci` / `checkall-cached` | `checkall-ci` is the CI-parity gate and is an alias of `checkall`, which on Darwin already runs every leg of the push-triggered CI jobs plus the local-only extras. `checkall-cached` reuses the last green verdict when the committed tree hash matches `target/.gate-tree`, and `make deploy` goes through it. |
+| `make test-fast` | The CI smoke subset: core lib tests, ts-client smoke and golden vector, dashboard format/error unit tests, python-client exports and golden vector. |
+| `make coverage` / `coverage-fast` | Report-only line coverage with per-engine floors (see `docs/coverage-floors.md`). Never part of `checkall`; `coverage-fast` is the lean set CI's weekly job runs. |
+| `make audit-deps` | Supply-chain audit across the Rust, ts-client, dashboard, python-client and go-client ecosystems plus a SwiftPM dependency listing. Needs the network, so it is outside `checkall`. |
 | `make cli-docs` | Regenerates the CLI reference in `cli/README.md` in place. |
 | `make rtdb-cli` | Builds the `rtdb` CLI release binary (`cli/`, wraps `par-rt-db-client`). |
 | `make dashboard-test` | Runs the dashboard's Vitest + React Testing Library suite standalone. |
@@ -1946,6 +1958,7 @@ else.
 | swift-client | `swift-client-fmt`, `swift-client-fmt-check`, `swift-client-lint`, `swift-client-typecheck`, `swift-client-build`, `swift-client-test`, `swift-client-checkall` (Darwin only) |
 | rust-client | `rust-client-check-features` |
 | go-client | `go-client-install`, `go-client-fmt`, `go-client-fmt-check`, `go-client-lint`, `go-client-typecheck`, `go-client-test`, `go-client-checkall` |
+| kotlin-client | `kotlin-client-install`, `kotlin-client-build`, `kotlin-client-lint`, `kotlin-client-typecheck`, `kotlin-client-test`, `kotlin-client-checkall` |
 | ts-client | `ts-client-install`, `ts-client-build` |
 | dashboard | `dashboard-install`, `dashboard-test` |
 
@@ -2026,8 +2039,8 @@ key is given a server-minted one, so if a late reply races the timeout and the
 takeover resubmits, the shared dedup table replays the owner's first outcome
 instead of writing twice. The ordinary timeout ambiguity still applies to what
 the *client* observes: the write may have committed even though the caller saw
-`CONFLICT`. A client that must tell the two apart should send its own
-idempotency key and retry with it.
+`503 OVERLOADED` (the lease-contested answer). A client that must tell the two
+apart should send its own idempotency key and retry with it.
 
 **Live queries stay correct on every replica.** Every durable write also
 publishes its write set on `rtdb_write_sets`, and each replica re-runs the
@@ -2138,14 +2151,16 @@ plus an operator SPA and a CLI built on top of them:
 * [`FEATURE_MATRIX.md`](FEATURE_MATRIX.md) is the authoritative Convex-parity contract
 
 ### Where we're going
-* Releases are push-to-main: a green push runs [`release.yml`](.github/workflows/release.yml), which verifies the gate, publishes the version the tree declares to crates.io / npm / PyPI, and creates the matching `vX.Y.Z` tag and GitHub release. Publishing is armed by the `ENABLE_AUTO_PUBLISH` repository variable; the lockstep bump procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md).
+* Releases are push-to-main: a green push runs [`release.yml`](.github/workflows/release.yml), which verifies the gate, publishes the version the tree declares to crates.io / npm / PyPI (npm and PyPI through trusted publishing with no stored token, npm with provenance; crates.io through a registry token), and creates the matching `vX.Y.Z` tag and GitHub release. Publishing is armed by the `ENABLE_AUTO_PUBLISH` repository variable; the lockstep bump procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## What's new
 
 `1.0.0` is the first stable release. Install the SDKs with
 `npm install @parcom/par-rt-db`, `pip install "par-rt-db==1.0.0"`, or
 `par-rt-db-client = "=1.0.0"` in Cargo. The upgrade notes are
-in [`CHANGELOG.md`](CHANGELOG.md). Highlights: the Swift client (the fourth SDK;
+in [`CHANGELOG.md`](CHANGELOG.md). The npm package is `@parcom/par-rt-db`, so update
+imports from the old `@par-rt-db/client` name (including the `/react` subpath).
+Highlights: the Swift client (the fourth SDK;
 the wire contract now has seven implementations), multi-instance write forwarding
 with cross-replica subscription invalidation, computed fields, auto-increment
 counters, `awaitSignal` workflow approval gates, query field projection, and

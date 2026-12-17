@@ -1,10 +1,21 @@
 # Releasing par-rt-db
 
-Releases are lockstep, push-to-main publishes. A push to `main` that passes
-the gate starts `.github/workflows/release.yml`, which publishes the version
-the tree declares and creates the matching `vX.Y.Z` tag and GitHub release.
+Releases are lockstep, push-to-main publishes. A push to `main` starts
+`.github/workflows/release.yml`, which verifies the tree, publishes the version
+the tree declares, and creates the matching `vX.Y.Z` tag and GitHub release.
 This mirrors the owner's deploy-on-push services (green CI on `main` is the
 ship event).
+
+## Table of Contents
+
+- [What is published](#what-is-published)
+- [One-time registry setup](#one-time-registry-setup)
+- [Normal release flow](#normal-release-flow)
+- [CI job order](#ci-job-order)
+- [Idempotency and partial-publish recovery](#idempotency-and-partial-publish-recovery)
+- [Deploy after release](#deploy-after-release)
+- [Registry verification](#registry-verification)
+- [Related documentation](#related-documentation)
 
 **The publish chain is armed by the repository variable `ENABLE_AUTO_PUBLISH`.**
 Until it is set to `true` (Settings → Secrets and variables → Actions →
@@ -41,7 +52,9 @@ separate registry publication step.
 
 ## One-time registry setup
 
-Perform these steps once, before the first real release:
+Perform these steps once, before the first real release. They were completed
+for `v1.0.0`; repeat one only when a credential or publisher is lost or
+reconfigured:
 
 1. The first npm upload used a short-lived granular token. For subsequent
    releases, configure the GitHub Actions trusted publisher on
@@ -100,6 +113,11 @@ All eight versioned manifests must agree before releasing:
    doubles as release approval (it publishes whatever version the tree
    declares, if that version is not already out). The pipeline creates the
    `vX.Y.Z` tag itself when it creates the GitHub release. No manual tag is needed.
+
+The workflow's `paths-ignore` skips pushes that change only `**/*.md`,
+`.github/**`, or `.cargo/audit.toml`, so a docs-only or CI-only push never
+starts a release. `workflow_dispatch` ignores that filter and is the recovery
+trigger for a partial publish (see below).
 
 An `-rc` version such as `X.Y.Z-rc.1` follows the same path and is
 recommended for the first real publication. Prerelease handling is derived
@@ -174,3 +192,11 @@ Check both crates, npm's dist-tag and PyPI's wheel and source archive before
 promoting an RC. PyPI normalizes `1.0.0-rc.1` to `1.0.0rc1`. Rerun the same
 release and compare registry checksums and GitHub asset IDs. Update client
 installation examples from RC pins to stable versions on promotion.
+
+## Related documentation
+
+- [`CHANGELOG.md`](../CHANGELOG.md) for the release notes the GitHub release
+  job extracts.
+- [`deploy/README.md`](../deploy/README.md) for deploying a release.
+- [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the pull request checklist,
+  including the changelog convention.

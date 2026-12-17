@@ -76,7 +76,7 @@ Taps and fan-out both happen *before* the next message is dequeued. That
 ordering is why a subscriber can never observe a write out of order with
 respect to a later one.
 
-### The read-only freeze gates the Mutate arm, and only the Mutate arm
+### The read-only freeze gates the client-plane write arms
 
 The per-database read-only freeze (`GET|PATCH /admin/db/{db}/readonly`, a
 persisted `read_only` column on `rtdb_auth.databases`) is checked **fresh per
@@ -89,7 +89,11 @@ mutate, and forwarded-owner writes all enter through that arm, and the check
 is principal-agnostic — machine tokens, OAuth users, and admins are all
 rejected while frozen.
 
-What stays open is decided by which arm a request rides, not by who sent it:
+The `Mutate` arm is the main gate. The admin purge arm (`handle_purge`) and the
+bulk-delete arms (`handle_bulk_delete_start`/`handle_bulk_delete_chunk`) re-read
+the same `read_only` flag inside their own guarded transaction, so a freeze that
+lands behind their off-turn admission check still rejects them. What stays open
+is decided by which arm a request rides, not by who sent it:
 
 - **Exempt by construction — system arms**: scheduled fires
   (`RunScheduled`), workflow advances (`RunWorkflowAdvance`), and TTL reaping
@@ -97,7 +101,9 @@ What stays open is decided by which arm a request rides, not by who sent it:
   in-flight workflows and stop TTL expiry, and the schema-surgery use case
   needs the freeze to pause the *app*, not strand the *database*. Idempotent
   replays also sit before the gate: a retry of an already-committed write
-  returns its cached result rather than an error.
+  returns its cached result rather than an error. The separate per-database
+  quiesce fence (`POST /admin/db/{db}/quiesce`, single-instance only) is the
+  cutover barrier and does stop system arms too.
 - **Gated at the transport — future-write triggers**: new scheduled jobs
   (`POST /api/schedule`, WS `Schedule`), workflow starts (`POST /api/workflows`,
   WS `StartWorkflow`), and signal delivery (`POST /api/workflows/{id}/signal`,
@@ -105,7 +111,8 @@ What stays open is decided by which arm a request rides, not by who sent it:
   `db::is_read_only` check directly. They create *future* writes, so a frozen
   database refuses them; in-flight runs that are not waiting keep advancing.
 - **Admin plane**: schema push/migrate/restore, backups, import/export/clone,
-  and the toggle itself stay usable while frozen — "pause writes during schema
+  and the toggle itself stay usable while frozen (the admin document purge is
+  the exception, since it deletes documents) — "pause writes during schema
   surgery" is a stated use case, and unfreezing is always the operator's
   repair path.
 
@@ -126,7 +133,7 @@ graph TD
     WS -->|"CommitterRequest::Mutate"| CO
     HTTP -->|"Committers::mutate (same arm)"| CO
 
-    subgraph arms["Eight handle_* arms — every durable-write path"]
+    subgraph arms["Ten handle_* arms — every durable-write path"]
         A1["handle_mutate"]
         A2["handle_scheduled"]
         A3["handle_migrate"]
@@ -135,6 +142,8 @@ graph TD
         A6["handle_restore_schema"]
         A7["handle_merge_users"]
         A8["handle_workflow_advance"]
+        A9["handle_purge"]
+        A10["handle_bulk_delete_chunk"]
     end
 
     CO --> arms
@@ -164,7 +173,7 @@ graph TD
     classDef task fill:#1E1E1E,stroke:#F44336,stroke-width:2px,color:#E6E6E6
     classDef plain fill:#1E1E1E,stroke:#78909c,stroke-width:1px,color:#E6E6E6
     class CO,SUBS core
-    class A1,A2,A3,A4,A5,A6,A7,A8 arm
+    class A1,A2,A3,A4,A5,A6,A7,A8,A9,A10 arm
     class PT,OP,AU,WH,NT tap
     class SC,RE,WF task
     class WS,HTTP plain
@@ -223,11 +232,11 @@ a correctness defect, not a tuning signal.
 ### Schema migrate rides the same queue
 
 Schema migrate is its own committer request arm (`CommitterRequest::RunMigrate`,
-handled by `handle_migrate`), one of the eight that publish taps:
+handled by `handle_migrate`), one of the ten that publish taps:
 `POST /admin/db/{db}/migrate` enqueues an ordered `Directive` list and the
 committer executes the DDL + DML in its serialized turn, then `fan_out`s and
 publishes at the same tap sites — so the op-feed/audit/webhook "every durable
-write publishes here" guarantee extends to migrate (see `migrate.rs` and the
+write publishes here" guarantee extends to migrate (see `migrate/` and the
 2026-07-31 spec).
 
 ### The two `evalExpr` arms and their boundaries
@@ -403,7 +412,7 @@ graph LR
 
     subgraph global["Server-wide schemas"]
         direction TB
-        AUTH["rtdb_auth.* — databases, users, sessions, admin_sessions,<br />allowlist, machine_tokens, admins, oauth_states"]
+        AUTH["rtdb_auth.* — databases, users, sessions, admin_sessions,<br />allowlist, machine_tokens, admins, oauth_states,<br />enrollment_grants, bootstrap_meta"]
         RATE["rtdb_auth.rate_counters — fleet-wide rate budgets<br />(one ceiling per route/token/db/ip)"]
         FWD["rtdb_auth.forward_queue — spooled forward requests + replies<br />(the NOTIFY carries only a row id)"]
         SIDX["rtdb.storage_index — storage id → owning db"]
@@ -703,8 +712,8 @@ never calls `execute_txn`. Two ARC-004/ARC-005 mechanics make the shadow path
 sound:
 
 - **Cross-replica schema NOTIFY (ARC-004)** — a schema push on the owner
-  publishes `publish_schema_changed` (`notify.rs`) on the shared
-  `rtdb_ops` NOTIFY channel; every other replica's listener invalidates its
+  publishes `publish_schema_changed` (`notify.rs`) on the
+  `rtdb_schema` NOTIFY channel; every other replica's listener invalidates its
   in-memory `SchemaCache` entry for that db, so the next read reloads the new
   schema instead of compiling queries against a stale one. A replica that
   *receives* a forwarded `PushSchema` write puts the schema change on its own
@@ -849,6 +858,8 @@ Two details shape what the receiving replica can do with the payload:
 | `rtdb_ops` | Op-feed events, so `/admin/stream` on any replica shows every replica's writes | `notify.rs` (`publish_ops` / `run_listener`) |
 | `rtdb_presence` | Per-room member snapshots (gated on presence also being enabled) | `notify.rs` (`run_presence_listener`) |
 | `rtdb_write_sets` | Subscription invalidation | `notify.rs` |
+| `rtdb_schema` | Schema-cache invalidation after a push, migrate, or restore | `notify.rs` (`publish_schema_changed`) |
+| `rtdb_config` | Hot-config reload after `PATCH /admin/config` | `notify.rs` (`run_config_listener`) |
 | `rtdb_write_fwd` / `rtdb_write_replies` | Forward request and reply row ids | `forward.rs` |
 | `rtdb_auth.rate_counters` | One rate-limit ceiling per route/token/db/ip across the fleet, rather than one per process | `rate_limit.rs` |
 | `rtdb_auth.forward_queue` | Forward request and reply bodies | `forward.rs`, `db/bootstrap.rs` |
@@ -877,7 +888,7 @@ hand-building replica pairs.
 
 The ownership lease is observable on the Prometheus `/metrics` scrape
 (ENH-049). The series render from the live `Metrics` counters, not the
-`/admin/metrics` JSON snapshot, so the admin wire — mirrored in all five
+`/admin/metrics` JSON snapshot, so the admin wire — mirrored in all six
 clients — is untouched. Per-database detail lives in the tracing logs (each
 lease event carries `db` and `instance_id`), not in metric labels.
 
@@ -1148,10 +1159,13 @@ a shared instance.
   (`SubscribeErr`, connection stays open).
 - **Storage**: a per-db usage cache (`quota::UsageCache`,
   `Arc<RwLock<HashMap>>` on `AppState` + cloned into `CommitterCtx`) measured
-  by a `SUM(pg_total_relation_size)` query (heap + indexes + TOAST + the
-  `storage` blob table; framework side-tables `meta`/`mutation_cache_v2`/legacy `mutations`/
-  `scheduled_txns`/`schema_history` excluded; `RTDB_QUOTA_CACHE_TTL_SECS`
-  default 60 doubles as the warmer interval). Enforced at
+  by `UsageCache::measure`: document tables count their on-disk size
+  (`SUM(pg_total_relation_size)`: heap + indexes + TOAST) and blobs count their
+  logical bytes (`SUM(size)` over the `storage` table, RT-005). Framework
+  bookkeeping tables (`meta`/`mutation_cache_v2`/legacy `mutations`/
+  `scheduled_txns`/`schema_history`/`workflows`/`changes`/`change_head`) and the
+  blob tables' physical size are excluded. `RTDB_QUOTA_CACHE_TTL_SECS`
+  default 60 doubles as the warmer interval. Enforced at
   `handle_mutate`/`handle_scheduled`/`handle_migrate`/`handle_workflow_advance`
   entry before
   `execute_txn` (so an over-cap write commits nothing partial) as a **cheap
@@ -1166,7 +1180,10 @@ a shared instance.
   document write); the warmer skips its tick entirely when no storage cap is
   configured (default off). The `upload_handler` path uses `current_usage`
   (TTL-bounded, measure-on-miss) for the exact `used + blob > cap` figure
-  since it is per-HTTP-request, not the serialized committer. `delete-db`
+  since it is per-HTTP-request, not the serialized committer. Quota-tracked
+  uploads serialize on a per-db lock (`UsageCache::upload_lock`) held across the
+  streamed body, so each upload samples a baseline that includes every byte an
+  earlier upload committed (RT-005). `delete-db`
   evicts the entry. `handle_mutate` skips the check for a transaction whose
   every step is a `delete`, a `deleteByQuery` or a read-only precondition
   (`expect*`): it cannot grow the db, and refusing it left an over-cap db no
@@ -1184,30 +1201,29 @@ a shared instance.
   off after one batch. A passing import seeds the usage cache with that final
   reading, since no committer tap refreshes it.
 
-The counter is **disk truth, not logical bytes**: `pg_total_relation_size`
-counts heap rows, every index, TOAST, and page bloat for the user tables, so
-it runs above the logical sum of blob `size` columns (the
-`GET /api/storage/{db}` listing) — on a long-lived db the two can differ by
-tens of MB (measured 2026-12-08 on prod `artifacts`: counter 2,147,459,072
-vs listing 2,065,974,247 across 145 blobs; the same measurement on a fresh
-dev db put a 5 MiB blob's disk footprint ~5.5% over its logical size, so
-TOAST compression on compressible blobs pulls the other way). Deleting a
-blob frees logical bytes immediately, but how fast the **counter** follows
-depends on the table: on a small db the dead tail truncates and the counter
-dropped within one cache-TTL window of the delete (measured: 5,570,560 ->
-172,032 inside 70s); on a large interleaved table autovacuum reuses dead
-pages in place without shrinking the files, so reclamation there is slow
-(`VACUUM FULL`-class rewrite territory). Size the cap for steady-state
-disk, not the post-prune logical sum, and do not expect a prune on a big
-long-lived db to move the counter promptly.
+The counter mixes two bases on purpose. Blobs count logical bytes, the same
+basis the `GET /api/storage/{db}` listing reports: the on-disk size
+undercounts TOAST-compressed chunks (a compressible 400 KB blob occupies about
+140 KB), which let sequential uploads pass the cap. Document tables count disk
+truth, because there is no per-row logical size column, so
+`pg_total_relation_size` counts heap rows, every index, TOAST, and page bloat.
+Deleting a blob lowers the counter as soon as the next measurement runs. For
+document tables how fast the counter follows a delete depends on the table: on
+a small db the dead tail truncates and the counter drops within one cache-TTL
+window, while on a large interleaved table autovacuum reuses dead pages in
+place without shrinking the files, so reclamation there is slow
+(`VACUUM FULL`-class rewrite territory). Size the cap for steady-state disk,
+and do not expect a prune on a big long-lived table to move the counter
+promptly.
 
-The dev/test Postgres image (`pgvector/pgvector:pg17` in
+The production Postgres image (`pgvector/pgvector:pg17` in
 `docker-compose.yml`) is pinned **by digest**, deliberately: upstream
 refreshed the floating tag on 2026-12-08 to a pgvector 1.0.0/Postgres
 Trixie build whose vector and plan semantics differ (hybrid union lost
 zero-vector rows; a scalar-query parity counterexample diverged), so the
-digest holds every environment on the verified 0.8.5 build until the
-1.0.0 migration is evaluated and landed on purpose.
+digest holds the deployed stack on the verified 0.8.5 build until the
+1.0.0 migration is evaluated and landed on purpose. The dev database in
+`docker-compose.dev.yml` (`make dev-db-up`) still tracks the floating tag.
 
 **No admin bypass** — `PrincipalCtx` cannot distinguish admin from a machine
 token at the committer (both arrive as `PrincipalCtx::bypass()`,
@@ -1359,7 +1375,16 @@ exactly one rule, keeping cascade ordering out of the picture. Every client
 engine's `pushSchema` path asserts the same accept/reject outcome with the
 same code, which is how the family caught the rust engine shipping no
 push-time `onDelete` validation at all while the other five mirrors
-implemented the FM-33 rules.
+implemented the FM-33 rules. Five further families follow the same
+generate-and-diff pattern, each with its own `gen-spec-<name>` target and a
+`checkall` leg: `wire-corpus/spec/cursor-encoding.json` (the production
+`pagination::encode_cursor`/`decode_cursor` codec),
+`wire-corpus/spec/patch-semantics.json` (`txn::apply_patch`),
+`wire-corpus/spec/search-modes.json` (search-query admission through the
+production query compiler), `wire-corpus/spec/counter-ops.json` (the
+`adjustCounter` helpers), and `wire-corpus/spec/filter-operators.json`
+(`query::compile_query` filter admission). `wire-corpus/README.md` ("Spec-table
+corpus") carries each family's row inventory.
 
 ## Admin surface and the op-feed tap
 
@@ -1367,7 +1392,7 @@ implemented the FM-33 rules.
 
 Durable document mutations publish through the committer's single enforcement
 point — the `publish_taps` helper (`committer/taps.rs`) — called from
-**nine** `handle_*` arms:
+**ten** `handle_*` arms:
 
 | Arm | `source` | Emits DocOps | Notes |
 | --- | --- | --- | --- |
@@ -1376,7 +1401,8 @@ point — the `publish_taps` helper (`committer/taps.rs`) — called from
 | `handle_workflow_advance` | `"workflow"` | yes | Durable workflow step commits. Audit + webhook taps in-txn |
 | `handle_migrate` | `"migrate"` | yes | Schema migrate DDL + DML — best-effort post-commit taps |
 | `handle_reaper` | `"ttl"` | yes | TTL deletes are durable writes, `owner = None` — best-effort post-commit taps |
-| `handle_purge` | `"purge"` | yes | Admin purge of insertOnly rows (`POST /admin/db/{db}/purge`, confirm-token handshake) — durable writes, `owner = None`, forwardable to the lease owner, best-effort post-commit taps |
+| `handle_purge` | `"purge"` | yes | Admin purge of insertOnly rows (`POST /admin/db/{db}/purge`, confirm-token handshake) — durable writes, `owner = None`, forwardable to the lease owner. The audit row is committed IN the txn and is unconditional (written even when `RTDB_AUDIT_LOG_ENABLED` is off), the webhook tap is best-effort post-commit |
+| `handle_bulk_delete_chunk` | `"bulk"` | yes | One 500-row slice of a background bulk delete (`POST /api/bulk/delete`, ARC-005) — `owner` is the submitting principal's user id (`None` for a machine token), best-effort post-commit taps. `handle_bulk_delete_start` is a read-only id freeze and publishes nothing |
 | `handle_merge_users` | `"merge"` | yes | The anon→real merge's committed doc restamps — best-effort post-commit taps |
 | `handle_push_schema` | `"push"` | no | `docop_taps = false`: fan-out + cross-replica invalidation only — DDL/backfills emit no DocOps, so no op-feed/audit/webhook taps |
 | `handle_restore_schema` | `"restore"` | no | Same shape as push, for schema-history restore |
@@ -1466,8 +1492,10 @@ enforced structurally: each arm lives in `committer/arms/<name>.rs`,
 `publish_taps` is `pub(in crate::committer)` in `committer/taps.rs`, and `execute_txn` is
 called only from inside `arms/`. The rest of the module is `mod.rs` (the
 `Committers` handle, `CommitterRequest`, `CommitterCtx`, `run_committer`),
+`registry.rs` (the per-db channel registry and the `channel_for` spawn path),
 `lease.rs` (the ownership lease), `forwarding.rs` (Stage 4c origin-side glue),
-and `supervisor.rs` (idle reclamation + quota warmer). The split was a pure
+`quiesce.rs` (the per-db quiesce barrier), and `supervisor.rs` (idle
+reclamation + quota warmer). The split was a pure
 move — no behavior changed.
 
 - **`/admin/stream` auth**: the WS upgrade gate accepts the admin bearer from
@@ -1616,9 +1644,22 @@ routes. Same-origin ⇒ the dashboard needs no `allowed_origins` entry. In the
 docker deploy the SPA is **baked into the image** (the `dashboard` build stage
 in `Dockerfile` runs the bun/vite build and copies `dist/` to
 `/app/dashboard-dist`, which `RTDB_STATIC_DIR` points at) — so a frontend
-change ships via the standard `BUILDX_BUILDER=par-rt-db-builder docker
-compose up -d --build` (image rebuild + server container recreate); it is not
+change ships like any server change, through an image rebuild and a
+server container recreate (CD image deploy, or `make deploy`'s on-host
+`BUILDX_BUILDER=par-rt-db-builder docker compose up -d --build`); it is not
 a live-mounted volume.
+
+The dashboard build also writes a `version.json` next to `index.html`
+(`dashboard/vite.config.ts`). Its version is `<short sha>-<UTC stamp>`, where
+the sha comes from the `RTDB_BUILD_COMMIT` build arg that the `dashboard` stage
+shares with the `/healthz` commit (a non-hex value such as the `unknown`
+default falls through to `GITHUB_SHA`, then `git`, then a timestamp-only
+version). In production builds the
+console fetches `/version.json` once at startup and every five minutes, and on
+a mismatch shows a dismissible "New version available · Reload" chip
+(`dashboard/src/lib/versionWatch.ts`). `version.json` is not `text/html`, so the
+cache middleware marks it `immutable` like every other asset. The check
+therefore fetches it with `cache: "no-store"` and a `?t=` stamp.
 
 ## Performance characteristics
 

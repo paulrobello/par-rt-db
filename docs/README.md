@@ -23,7 +23,8 @@ contribution.
 The four SDK reference sites are generated from source and checked by
 `make docs-api`. The local outputs are `target/doc/par_rt_db_client`,
 `ts-client/docs-api`, `python-client/docs-api`, and `swift-client/docs-api`.
-Tagged releases publish the same sites together on GitHub Pages.
+A green push to `main` publishes the same sites together on GitHub Pages (tag
+pushes still work for backfill).
 
 - [TypeScript API reference](https://paulrobello.github.io/par-rt-db/ts/)
 - [Rust API reference](https://paulrobello.github.io/par-rt-db/rust/par_rt_db_client/)

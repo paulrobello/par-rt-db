@@ -12,6 +12,16 @@ Everything below is **read-only** (log greps, curl, docker logs). No restarts,
 no deploys, no SQL against prod — the episode drains by itself in 2-7 minutes
 and a restart destroys the very evidence you are there to take.
 
+## Table of Contents
+
+- [The class in one paragraph](#the-class-in-one-paragraph)
+- [Signal 1 — postgres checkpoint write phases (the root-cause fingerprint)](#signal-1--postgres-checkpoint-write-phases-the-root-cause-fingerprint)
+- [Signal 2 — server migration-notice bursts (DDL execution fingerprint)](#signal-2--server-migration-notice-bursts-ddl-execution-fingerprint)
+- [Signal 3 — the live pool signals (landed 2026-11-18)](#signal-3--the-live-pool-signals-landed-2026-11-18)
+- [Reading the combination](#reading-the-combination)
+- [Capture checklist (do this DURING the next flap)](#capture-checklist-do-this-during-the-next-flap)
+- [Related Documentation](#related-documentation)
+
 ## The class in one paragraph
 
 Episodic host I/O degradation on the VPS stalls postgres. Checkpoint write
@@ -29,7 +39,7 @@ write-phase duration:
 ```sh
 # on the docker host (read-only)
 docker logs <pg-container> --since 6h 2>&1 | grep "checkpoint complete" \
-  | awk '{for(i=1;i<=NF;i++) if($i=="write=") print $1, $2, $(i+1)}'
+  | awk '{for(i=1;i<=NF;i++) if($i ~ /^write=/) print $1, $2, $i}'
 ```
 
 Reading: a healthy baseline on this host is `write=60-95s` against the
@@ -79,10 +89,12 @@ alone do not prove zero DDL.
 
 Since the pool-watch increment, the silence during an episode is closed:
 
-- **Server logs**: `pool watchdog: slow probe` / `pool watchdog: probe FAILED`
-  WARNs (target `rtdb::pool`) with `wait_ms` + pool size/idle/open, one per
-  probe second during a stall, plus `pool watchdog: stall flag set/cleared`
-  on the flag transitions.
+- **Server logs**: `pool watchdog: slow probe` (1s or more),
+  `pool watchdog: stall-grade probe` (2s or more) and
+  `pool watchdog: probe FAILED` (5s timeout or error) WARNs (target
+  `rtdb::pool`) with `wait_ms` + pool size/idle, one per probe second during a
+  stall, plus `pool watchdog: stall flag set/cleared` on the flag transitions.
+  The flag sets after 3 consecutive stall-grade or failed probes.
 - **`/healthz`** (unauthenticated): `pool_probe_wait_us` (last probe,
   microseconds) and `degraded_reason: "pool_stalled"` — distinct from the
   committer watchdog's `"committer_queue_sustained_wait"`, so a DB-stall can
@@ -127,3 +139,8 @@ If checkpoint spikes persist **after** the compose tuning lands (spikes still
 at/above the 15-min cadence), the IOPS ceiling binds before the checkpoint
 pattern does — that is a host-plan decision (bigger disk tier / pin the
 volume elsewhere), not more tuning knobs; record it and stop there.
+
+## Related Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md#degradation-watchdogs) - the pool and committer watchdog rules and thresholds
+- [deploy/README.md](../deploy/README.md) - the prod stack, `/healthz` and scrape alerting guidance

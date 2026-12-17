@@ -5,10 +5,17 @@ How to register OAuth apps and wire them into par-rt-db. Each provider is
 (its `/auth/...` routes return `503`); machine tokens and the admin key keep
 working with zero providers configured.
 
-> **Source of truth:** the provider implementations in `server/src/auth/`
-> (`provider/` — `mod.rs` for the shared trait/plumbing, `begin.rs`/`callback.rs`/`revoke.rs`/`session.rs` for the route arms, then `github.rs`, `google.rs`,
-> `gitlab.rs`, `microsoft.rs`, `apple.rs`, `oidc.rs`). This guide mirrors those
-> files — if the code and this doc disagree, the code wins; fix this doc.
+par-rt-db has no local email/password or magic-link login. User sign-in is
+OAuth/OIDC, or an optional anonymous session (`RTDB_AUTH_ANONYMOUS_ENABLED`).
+Machine tokens and the admin key are separate credentials.
+
+> **Source of truth:** `server/src/auth/`. The shared trait and route plumbing
+> live in `provider/` (`mod.rs`; `begin.rs`, `callback.rs`, `revoke.rs` and
+> `session.rs` for the route arms), and each provider is its own module beside
+> it: `github.rs`, `google.rs`, `gitlab.rs`, `microsoft.rs`, `apple.rs`,
+> `oidc.rs`. Provider env vars are read in `server/src/config/oauth.rs`. This
+> guide mirrors those files — if the code and this doc disagree, the code wins;
+> fix this doc.
 
 ## Table of contents
 
@@ -28,6 +35,7 @@ working with zero providers configured.
 - [Hardening](#hardening)
 - [Troubleshooting](#troubleshooting)
 - [Adding a new provider (e.g. a future IdP)](#adding-a-new-provider-eg-a-future-idp)
+- [Related Documentation](#related-documentation)
 
 ## How it works
 
@@ -485,6 +493,10 @@ controlled by two env vars (`server/src/config/`):
   quickly instead of accumulating as permanent users/sessions. Boot-only
   (`server/src/config/mod.rs`), not hot-reloadable.
 
+Expiry is enforced server-side: the `authorize` check re-runs on every
+Subscribe and Mutate, so an expired or revoked session is rejected on its next
+operation, including on an open WebSocket.
+
 Sessions ride an HttpOnly cookie; **`RTDB_COOKIE_SECURE`** (default `true`)
 sets the `Secure` attribute on that cookie unconditionally. Only set it
 `false` for local HTTP development — never on a public deploy.
@@ -509,8 +521,13 @@ curl -s https://rtdb.example.com/auth/me -H "Authorization: Bearer <session-toke
 
 ## Hardening
 
-Three security properties of the login flow are worth knowing when you operate
+These security properties of the login flow are worth knowing when you operate
 or integrate with par-rt-db:
+
+- **`/begin` is bounded.** Each begin is rate-limited per client IP by
+  `RTDB_RATE_LIMIT_OAUTH_BEGIN_PER_IP_RPM` (code default `0`, disabled; the
+  shipped `.env.example` and `docker-compose.yml` set `30`). A pending login
+  state lives 10 minutes, and the server caps live pending states at 10,000.
 
 - **Login-CSRF (double-submit nonce).** `/auth/{provider}/begin` sets a
   `SameSite=None;HttpOnly` cookie named `rtdb-oauth-csrf` whose value is the
@@ -630,10 +647,14 @@ Each new provider is a small, self-contained implementation behind the
   *first* login with the provider, and keying on it forks a new account
   whenever the provider-side address changes. Reject a provider response that
   carries no subject rather than falling back to the email.
-- Add the `Config` fields — at minimum `RTDB_<PROVIDER>_CLIENT_ID` /
-  `_SECRET`, plus a base/API URL field when the provider is self-hostable
-  (`gitlab.rs`/`github.rs`) — and the provider's route pair (`/auth/<provider>/begin`
-  + `/auth/<provider>/callback`) in `auth_routes()`.
+- Add the `Config` fields in `server/src/config/oauth.rs` — at minimum
+  `RTDB_<PROVIDER>_CLIENT_ID` / `_SECRET`, plus a base/API URL field when the
+  provider is self-hostable (`gitlab.rs`/`github.rs`) — and the provider's route
+  pair (`/auth/<provider>/begin` + `/auth/<provider>/callback`) in
+  `auth_routes()`. Also add the provider's arm to the name match in
+  `login_bootstrap` (`server/src/auth/provider/begin.rs`), or the CLI `/auth/login` bootstrap
+  answers `400 "provider not configured"` for it, and to the provider list in
+  `server/src/openapi.rs`.
 - **Wire the env vars into the deploy** — add each new var to the server
   service's `environment:` block in `docker-compose.yml` (mirroring the
   GitHub/Google/OIDC entries) and to `.env.example`. Without the compose line the
@@ -649,3 +670,10 @@ HttpOnly cookie sessions, `/auth/me`, `/auth/logout`, per-Subscribe/Mutate
 `authorize`, subject-keyed identity resolution with cross-provider email
 linking) is provider-agnostic and reused
 unchanged; only the authorize-URL and code-exchange dance is provider-specific.
+
+## Related Documentation
+
+- [README.md](../README.md#endpoints) - the `/auth/*` endpoint reference and the configuration table
+- [ARCHITECTURE.md](ARCHITECTURE.md#auth) - how authentication and authorization fit into the server
+- [deploy/README.md](../deploy/README.md) - production secrets and the deploy runbook
+- [.env.example](../.env.example) - every `RTDB_*` variable with its default

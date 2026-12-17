@@ -93,6 +93,7 @@ produces no document writes.
 | Python | `.expect_fields(table, id, expected)` | `FieldExpectation` |
 | Go | `.ExpectFields(table, id, expected...)` | `wire.FieldExpectation` or root alias |
 | Swift | `.expectFields(table, id, expected)` | `FieldExpectation` |
+| Kotlin | `.expectFields(table, id, vararg expected)` | `FieldExpectation` |
 
 The wire shape and in-memory implementations match the server contract.
 Shared semantics fixtures cover bounds, typed/nested paths, exact values,
