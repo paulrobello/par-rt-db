@@ -149,6 +149,7 @@ from ._admin_ops_db import (
     _op_presence_rooms,
     _op_purge_confirm,
     _op_purge_preview,
+    _op_quiesce,
     _op_set_anonymous_access,
     _op_set_read_only,
 )
@@ -277,6 +278,7 @@ from .admin_models import (
     PresenceRoomsResponse,
     PurgePreviewResult,
     PurgeResult,
+    QuiesceState,
     SchemaHistoryEntry,
     SchemaHistorySummary,
     SchemaPreviewDiff,
@@ -1095,6 +1097,18 @@ class RtDbAdminClient:
         self._executor.run(_op_set_anonymous_access(db, enabled))
 
     # --- per-db read-only freeze ---
+
+    def get_quiesce(self, db: str) -> QuiesceState:
+        """GET the database write fence and return its generation."""
+        return self._executor.run(_op_quiesce(db, "GET"))
+
+    def quiesce(self, db: str) -> QuiesceState:
+        """POST the database write fence and return its generation."""
+        return self._executor.run(_op_quiesce(db, "POST"))
+
+    def unquiesce(self, db: str, generation: int) -> QuiesceState:
+        """DELETE the database write fence and return its generation."""
+        return self._executor.run(_op_quiesce(db, "DELETE", generation))
 
     def get_read_only(self, db: str) -> bool:
         """``GET /admin/db/{db}/readonly`` → whether the database is frozen.
@@ -2010,6 +2024,18 @@ class AsyncRtDbAdminClient:
         return await self._executor.run(_op_get_anonymous_access(db))
 
     # --- per-db read-only freeze ---
+
+    async def get_quiesce(self, db: str) -> QuiesceState:
+        """GET the database write fence and return its generation."""
+        return await self._executor.run(_op_quiesce(db, "GET"))
+
+    async def quiesce(self, db: str) -> QuiesceState:
+        """POST the database write fence and return its generation."""
+        return await self._executor.run(_op_quiesce(db, "POST"))
+
+    async def unquiesce(self, db: str, generation: int) -> QuiesceState:
+        """DELETE the database write fence and return its generation."""
+        return await self._executor.run(_op_quiesce(db, "DELETE", generation))
 
     async def get_read_only(self, db: str) -> bool:
         """``GET /admin/db/{db}/readonly`` → whether the database is frozen."""

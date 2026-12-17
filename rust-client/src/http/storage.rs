@@ -299,3 +299,111 @@ impl RtDbHttpClient {
         }
     }
 }
+
+/// A time-limited document capability. Both the token and URL are private.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareGrant {
+    /// Opaque credential returned once at creation.
+    pub token: String,
+    /// Public read URL.
+    pub url: String,
+    /// Expiry in epoch milliseconds.
+    pub expires_at: i64,
+}
+
+fn grant_segment(token: &str) -> Result<String, RtDbError> {
+    if matches!(token, "" | "." | "..") {
+        return Err(RtDbError::new(
+            crate::error::ErrorCode::BadRequest,
+            "invalid share token",
+        ));
+    }
+    Ok(super::url::encode_uri_component(token))
+}
+
+impl RtDbHttpClient {
+    /// Issue a grant for one document and an optional stored blob.
+    pub async fn mint_share_grant(
+        &self,
+        table: &str,
+        id: &str,
+        blob_id: Option<&str>,
+        ttl_seconds: Option<u64>,
+    ) -> Result<ShareGrant, RtDbError> {
+        let mut body = serde_json::json!({"table": table, "id": id});
+        if let Some(blob) = blob_id {
+            body["blobId"] = blob.into();
+        }
+        if let Some(ttl) = ttl_seconds {
+            body["ttlSeconds"] = ttl.into();
+        }
+        let resp = self
+            .client
+            .post(format!("{}/api/db/{}/share-grants", self.url, self.db))
+            .authed(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| RtDbError::internal(format!("mint share grant failed: {e}")))?;
+        crate::http_common::deserialize(resp).await
+    }
+
+    /// Revoke a previously issued grant.
+    pub async fn revoke_share_grant(&self, token: &str) -> Result<(), RtDbError> {
+        let resp = self
+            .client
+            .delete(format!(
+                "{}/api/db/{}/share-grants/{}",
+                self.url,
+                self.db,
+                grant_segment(token)?
+            ))
+            .authed(&self.token)
+            .send()
+            .await
+            .map_err(|e| {
+                RtDbError::internal(format!("revoke share grant failed: {}", e.without_url()))
+            })?;
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            ok: bool,
+        }
+        if !crate::http_common::deserialize::<Revoked>(resp).await?.ok {
+            return Err(RtDbError::internal("revoke share grant returned ok=false"));
+        }
+        Ok(())
+    }
+
+    /// Read a shared document without sending the machine token.
+    pub async fn read_share(&self, token: &str) -> Result<serde_json::Value, RtDbError> {
+        let resp = self
+            .client
+            .get(format!("{}/share/{}", self.url, grant_segment(token)?))
+            .send()
+            .await
+            .map_err(|e| RtDbError::internal(format!("share read failed: {}", e.without_url())))?;
+        crate::http_common::deserialize(resp).await
+    }
+
+    /// Request a signed URL for the blob bound to this grant.
+    pub async fn get_share_signed_url(
+        &self,
+        token: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<SignedUrl, RtDbError> {
+        let mut req = self.client.get(format!(
+            "{}/share/{}/signed-url",
+            self.url,
+            grant_segment(token)?
+        ));
+        if let Some(ttl) = ttl_seconds {
+            req = req.query(&[("ttlSeconds", ttl)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| RtDbError::internal(format!("share URL failed: {}", e.without_url())))?;
+        crate::http_common::deserialize(resp).await
+    }
+}

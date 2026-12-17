@@ -267,6 +267,21 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
     /** Freezes (or unfreezes) the database; client-plane writes are rejected with READ_ONLY while frozen. */
     suspend fun setReadOnly(db: String, readOnly: Boolean) = ack("PATCH", "/admin/db/$db/readonly", jsonObj("readOnly" to jsonBool(readOnly)))
 
+    /** Returns the persisted quiesce fence and generation. */
+    suspend fun getQuiesce(db: String): QuiesceState =
+        QuiesceState.fromJson(get("/admin/db/${pathEscape(db)}/quiesce"))
+
+    /** Closes new client-write admission and waits for the server barrier. */
+    suspend fun quiesce(db: String): QuiesceState =
+        QuiesceState.fromJson(core.json("POST", "/admin/db/${pathEscape(db)}/quiesce"))
+
+    /** Reopens client-write admission using the generation returned by [quiesce]. */
+    suspend fun unquiesce(db: String, generation: Long): QuiesceState {
+        val response = core.execute("DELETE", "/admin/db/${pathEscape(db)}/quiesce", null, null, extraHeaders = mapOf("X-Rtdb-Quiesce-Generation" to generation.toString()))
+        if (response.status >= 400) throw dev.parrtdb.http.envelopeError(response.status, response.body)
+        return QuiesceState.fromJson(dev.parrtdb.wire.WireJson.parse(String(response.body, Charsets.UTF_8)))
+    }
+
     // ---- backups, webhooks, audit, sessions ---------------------------------------------------
 
     /** Triggers a manual `pg_dump` backup. */

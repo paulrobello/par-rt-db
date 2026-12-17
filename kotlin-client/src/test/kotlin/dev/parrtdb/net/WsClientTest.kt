@@ -18,6 +18,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.take
@@ -25,6 +28,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 private fun <T> run10(block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T =
     runBlocking(kotlinx.coroutines.Dispatchers.Default) { withTimeout(10_000) { block() } }
@@ -87,6 +91,30 @@ class WsClientTest {
             val unsub = obj(srv.next())
             assertEquals("unsubscribe", unsub["type"]!!.jsonPrimitive.content)
             assertEquals(qid, unsub["queryId"]!!.jsonPrimitive.content)
+            c.close()
+        }
+    }
+
+    @Test
+    fun `optimistic mutation overlays then rolls back on rejection`() = run10 {
+        FakeWsServer().use { srv ->
+            val c = connected(srv, WsOptions(heartbeatMs = 600_000, optimisticUpdates = true))
+            c.connectAuthed(srv)
+            val updates = Channel<kotlinx.serialization.json.JsonElement>(10)
+            val collector = launch { c.subscribe(Query("items")).collect { updates.send(it) } }
+            val sub = obj(srv.next())
+            val qid = sub["queryId"]!!.jsonPrimitive.content
+            srv.send("{\"type\":\"queryUpdate\",\"queryId\":\"$qid\",\"result\":[{\"_id\":\"a\",\"name\":\"old\"}]}")
+            assertEquals("old", (updates.receive() as kotlinx.serialization.json.JsonArray)[0].jsonObject["name"]!!.jsonPrimitive.content)
+            val pending = kotlinx.coroutines.CompletableDeferred<Result<List<dev.parrtdb.wire.StepResult>>>()
+            launch { pending.complete(runCatching { c.mutate(Transaction(listOf(Step.Patch("items", "a", WireJson.parse("{\"name\":\"new\"}"))))) }) }
+            val mut = obj(srv.next())
+            assertEquals("mutate", mut["type"]!!.jsonPrimitive.content)
+            srv.send("{\"type\":\"mutateErr\",\"mutId\":\"${mut["mutId"]!!.jsonPrimitive.content}\",\"error\":{\"code\":\"CONFLICT\",\"message\":\"rejected\"}}")
+            assertTrue(pending.await().isFailure)
+            assertEquals("new", (updates.receive() as kotlinx.serialization.json.JsonArray)[0].jsonObject["name"]!!.jsonPrimitive.content)
+            assertEquals("old", (updates.receive() as kotlinx.serialization.json.JsonArray)[0].jsonObject["name"]!!.jsonPrimitive.content)
+            collector.cancel()
             c.close()
         }
     }

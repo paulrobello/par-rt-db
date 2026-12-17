@@ -9,6 +9,24 @@ being copy-pasted across the pair.
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import quote
+
+
+def grant_segment(token: str) -> str:
+    if token in ("", ".", ".."):
+        raise ValueError("Invalid share token")
+    return quote(token, safe="")
+
+
+def grant_body(
+    table: str, id: str, blob_id: str | None, ttl_seconds: int | None
+) -> dict[str, str | int]:
+    body: dict[str, str | int] = {"table": table, "id": id}
+    if blob_id is not None:
+        body["blobId"] = blob_id
+    if ttl_seconds is not None:
+        body["ttlSeconds"] = ttl_seconds
+    return body
 
 
 def build_transform_url(

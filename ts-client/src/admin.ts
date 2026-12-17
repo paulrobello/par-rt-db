@@ -415,6 +415,33 @@ export class RtDbAdminClient {
     });
   }
 
+  /** Read the active write fence and its generation. */
+  async getQuiesce(db: string): Promise<{ quiesced: boolean; generation: number }> {
+    return (await this.request("GET", `/admin/db/${encodeURIComponent(db)}/quiesce`)) as {
+      quiesced: boolean;
+      generation: number;
+    };
+  }
+
+  /** Drain writes and return the generation required to reopen the database. */
+  async quiesce(db: string): Promise<{ quiesced: boolean; generation: number }> {
+    return (await this.request("POST", `/admin/db/${encodeURIComponent(db)}/quiesce`)) as {
+      quiesced: boolean;
+      generation: number;
+    };
+  }
+
+  /** Reopen writes only for the specified generation. */
+  async unquiesce(
+    db: string,
+    generation: number,
+  ): Promise<{ quiesced: boolean; generation: number }> {
+    if (!Number.isSafeInteger(generation)) throw new RangeError("Invalid quiesce generation");
+    return (await this.request("DELETE", `/admin/db/${encodeURIComponent(db)}/quiesce`, undefined, {
+      "x-rtdb-quiesce-generation": String(generation),
+    })) as { quiesced: boolean; generation: number };
+  }
+
   /** Cookie-session login (POST /admin/login). Sets the server's HttpOnly `rtdb_session`
    *  cookie on 204. A browser auto-attaches the cookie thereafter; a Node caller must wire
    *  its own cookie jar onto the injected `fetch` to reuse the session. */
@@ -1260,11 +1287,13 @@ export class RtDbAdminClient {
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     payload?: unknown,
+    headers?: Record<string, string>,
   ): Promise<unknown> {
     const response = await this.doFetch(`${this.url}${path}`, {
       method,
       headers: {
         ...this.authHeaders(),
+        ...headers,
         ...(payload === undefined ? {} : { "content-type": "application/json" }),
       },
       ...this.creds,

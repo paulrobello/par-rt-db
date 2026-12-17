@@ -61,6 +61,13 @@ func (c *Client) Call(ctx context.Context, method, path string, body, out any) e
 	return c.do(ctx, method, path, body, out)
 }
 
+// CallWithHeaders is Call with additional request headers. It preserves the
+// client's bearer and protocol headers and is used for generation-fenced admin
+// operations.
+func (c *Client) CallWithHeaders(ctx context.Context, method, path string, body, out any, headers map[string]string) error {
+	return c.doWithHeaders(ctx, method, path, body, out, &c.token, headers)
+}
+
 // RawCall is Call's raw-body seam: same auth headers and error-envelope
 // decode, but the body goes on the wire verbatim (contentType overrides the
 // JSON default; empty omits the header) and the 2xx response bytes are
@@ -126,7 +133,7 @@ func (c *Client) RawStream(ctx context.Context, method, path, contentType string
 
 // do performs one request through the auth seam and decodes the response.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
-	return c.doWithAuth(ctx, method, path, body, out, c.token)
+	return c.doWithHeaders(ctx, method, path, body, out, &c.token, nil)
 }
 
 // doWithAuth is do() with a caller-supplied bearer — for AuthValidate, whose
@@ -137,6 +144,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 // caller's to reject locally (see AuthValidate): there is no honest wire
 // form for an empty bearer over Go's OWS-trimming HTTP layer.
 func (c *Client) doWithAuth(ctx context.Context, method, path string, body, out any, token string) error {
+	return c.doWithHeaders(ctx, method, path, body, out, &token, nil)
+}
+
+func (c *Client) doWithHeaders(ctx context.Context, method, path string, body, out any, token *string, headers map[string]string) error {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -149,7 +160,12 @@ func (c *Client) doWithAuth(ctx context.Context, method, path string, body, out 
 	if err != nil {
 		return fmt.Errorf("httpclient: build request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	if token != nil {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
 	req.Header.Set("X-Rtdb-Protocol", strconv.FormatUint(uint64(wire.PROTOCOL_VERSION), 10))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

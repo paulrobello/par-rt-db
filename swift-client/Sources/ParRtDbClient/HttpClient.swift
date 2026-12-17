@@ -25,6 +25,12 @@ public enum OutFormat: String, Codable, Sendable {
     case png
 }
 
+public struct ShareGrant: Codable, Sendable, Equatable {
+    public let token: String
+    public let url: String
+    public let expiresAt: Int64
+}
+
 // MARK: - BatchQueryOutcome
 
 /// Mirrors rust-client/src/wire.rs::BatchQueryOutcome (itself the mirror of
@@ -507,6 +513,45 @@ public actor RtDbHttpClient {
         }
     }
 
+    /// Read the pushed schema using this client's machine credential.
+    public func fetchSchema() async throws -> SchemaDef {
+        try await getJson("fetch schema", "/api/db/\(encodePath(db))/schema")
+    }
+
+    /// Issue a time-limited grant for one document and optional blob.
+    public func mintShareGrant(
+        table: String, id: String, blobId: String? = nil, ttlSeconds: Int64? = nil
+    ) async throws -> ShareGrant {
+        try await postJson(
+            "mint share grant", "/api/db/\(encodePath(db))/share-grants",
+            MintShareGrantRequest(table: table, id: id, blobId: blobId, ttlSeconds: ttlSeconds)
+        )
+    }
+
+    /// Revoke a grant in this client's configured database.
+    public func revokeShareGrant(_ token: String) async throws {
+        let segment = try shareSegment(token)
+        let response: OkResponse = try await request(
+            "revoke share grant", method: "DELETE",
+            path: "/api/db/\(encodePath(db))/share-grants/\(segment)"
+        )
+        guard response.ok else {
+            throw RtDbError(code: .internal, message: "revoke share grant returned ok=false")
+        }
+    }
+
+    /// Read the granted document without sending this client's credential.
+    public func readShare(_ token: String) async throws -> JSONValue {
+        try await publicShare(token, suffix: "")
+    }
+
+    /// Sign the blob bound to a grant without authentication.
+    public func getShareSignedUrl(_ token: String, ttlSeconds: Int64? = nil) async throws -> SignedUrl {
+        var suffix = "/signed-url"
+        if let ttlSeconds { suffix += "?ttlSeconds=\(ttlSeconds)" }
+        return try await publicShare(token, suffix: suffix)
+    }
+
     /// Validate a pending schema and diff it against the applied one WITHOUT
     /// applying (`POST /admin/db/{db}/schema/preview` `{schema}`); returns the
     /// raw `{added, rejected}` diff object. Pure/advisory — `pushSchema`
@@ -695,6 +740,20 @@ extension RtDbHttpClient {
         segment.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) ?? segment
     }
 
+    private func shareSegment(_ token: String) throws -> String {
+        guard !token.isEmpty, token != ".", token != ".." else {
+            throw RtDbError(code: .badRequest, message: "invalid share token")
+        }
+        return encodePath(token)
+    }
+
+    private func publicShare<T: Decodable>(_ token: String, suffix: String) async throws -> T {
+        let segment = try shareSegment(token)
+        return try await request(
+            "read share", method: "GET", path: "/share/\(segment)\(suffix)", authenticated: false
+        )
+    }
+
     /// POST a JSON-encoded body and decode the JSON response.
     private func postJson<Res: Decodable>(
         _ what: String, _ path: String, _ body: some Encodable
@@ -730,11 +789,13 @@ extension RtDbHttpClient {
         body: Data? = nil,
         contentType: String? = nil,
         query: [URLQueryItem] = [],
-        overrideAuth: String? = nil
+        overrideAuth: String? = nil,
+        authenticated: Bool = true
     ) async throws -> Res {
         let (status, data) = try await execute(
             what, method: method, path: path, body: body,
-            contentType: contentType, query: query, overrideAuth: overrideAuth
+            contentType: contentType, query: query, overrideAuth: overrideAuth,
+            authenticated: authenticated
         )
         return try decode(status, data, as: Res.self)
     }
@@ -881,6 +942,13 @@ private struct PushSchemaRequest: Encodable {
 
 private struct PreviewSchemaRequest: Encodable {
     let schema: SchemaDef
+}
+
+private struct MintShareGrantRequest: Encodable {
+    let table: String
+    let id: String
+    let blobId: String?
+    let ttlSeconds: Int64?
 }
 
 // MARK: - Response envelopes (private)

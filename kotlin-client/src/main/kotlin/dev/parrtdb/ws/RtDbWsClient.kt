@@ -52,6 +52,8 @@ data class WsOptions(
     val authTimeoutMs: Long = 10_000,
     /** Observes connection-loss and reconnect-failure reasons. */
     val onError: ((Throwable) -> Unit)? = null,
+    /** Enables conservative local overlays for already-delivered subscriptions. */
+    val optimisticUpdates: Boolean = false,
 )
 
 internal fun newCorrelationId(): String = UUID.randomUUID().toString().replace("-", "")
@@ -84,7 +86,11 @@ class RtDbWsClient(
     constructor(wsUrl: String, db: String, tokens: suspend () -> String, options: WsOptions, http: HttpClient) :
         this(wsUrl, db, tokens, options, JdkTransport(http))
 
-    private class Sub(val id: String, val query: Query, val updates: Channel<JsonElement>)
+    private class Sub(val id: String, val query: Query, val updates: Channel<JsonElement>) {
+        var serverLast: JsonElement? = null
+        var optimisticLast: JsonElement? = null
+        val overlays = linkedMapOf<String, Transaction>()
+    }
 
     private class Room(val name: String, var state: JsonElement?) {
         val fold = PresenceFold()
@@ -230,9 +236,21 @@ class RtDbWsClient(
 
     private suspend fun dispatch(msg: ServerMessage) {
         when (msg) {
-            is ServerMessage.QueryUpdate -> synchronized(lock) { subs[msg.queryId] }?.updates?.trySend(msg.result)
+            is ServerMessage.QueryUpdate -> synchronized(lock) {
+                subs[msg.queryId]?.let { sub ->
+                    sub.serverLast = msg.result
+                    sub.optimisticLast = null
+                    sub.overlays.clear()
+                    sub.updates.trySend(msg.result)
+                }
+            }
             is ServerMessage.SubscribeErr -> synchronized(lock) { subs[msg.queryId] }?.updates?.close(msg.error.toException())
-            is ServerMessage.MutateOk -> reply(msg.mutId, msg)
+            is ServerMessage.MutateOk -> {
+                if (options.optimisticUpdates) synchronized(lock) {
+                    for (sub in subs.values) sub.overlays.remove(msg.mutId)
+                }
+                reply(msg.mutId, msg)
+            }
             is ServerMessage.MutateErr -> reply(msg.mutId, msg)
             is ServerMessage.ScheduleOk -> reply(msg.scheduleId, msg)
             is ServerMessage.ScheduleErr -> reply(msg.scheduleId, msg)
@@ -399,10 +417,41 @@ class RtDbWsClient(
     /** Runs a transaction over the socket; correlates `mutateOk` / `mutateErr` by mutId. */
     suspend fun mutate(txn: Transaction, idempotencyKey: String? = null): List<StepResult> {
         val id = newCorrelationId()
-        return when (val m = request(id, ClientMessage.Mutate(id, txn, idempotencyKey?.takeIf { it.isNotEmpty() }))) {
-            is ServerMessage.MutateOk -> m.results.map { StepResult.fromJson(it) }
-            is ServerMessage.MutateErr -> throw m.error.toException()
-            else -> throw unexpected("mutate")
+        if (options.optimisticUpdates) applyOptimistic(id, txn)
+        return try {
+            when (val m = request(id, ClientMessage.Mutate(id, txn, idempotencyKey?.takeIf { it.isNotEmpty() }))) {
+                is ServerMessage.MutateOk -> m.results.map { StepResult.fromJson(it) }
+                is ServerMessage.MutateErr -> throw m.error.toException()
+                else -> throw unexpected("mutate")
+            }
+        } catch (e: Throwable) {
+            if (options.optimisticUpdates) rollbackOptimistic(id)
+            throw e
+        }
+    }
+
+    private fun applyOptimistic(mutId: String, txn: Transaction) = synchronized(lock) {
+        for (sub in subs.values) {
+            val base = sub.optimisticLast ?: sub.serverLast ?: continue
+            val projection = projectOptimisticUpdate(sub.query, base, txn)
+            if (projection.overlaid && projection.value != null) {
+                sub.overlays[mutId] = txn
+                sub.optimisticLast = projection.value
+                sub.updates.trySend(projection.value)
+            }
+        }
+    }
+
+    private fun rollbackOptimistic(mutId: String) = synchronized(lock) {
+        for (sub in subs.values) {
+            if (sub.overlays.remove(mutId) == null) continue
+            var value = sub.serverLast ?: continue
+            for (txn in sub.overlays.values) {
+                val projection = projectOptimisticUpdate(sub.query, value, txn)
+                if (projection.overlaid && projection.value != null) value = projection.value
+            }
+            sub.optimisticLast = value.takeUnless { it == sub.serverLast }
+            sub.updates.trySend(value)
         }
     }
 

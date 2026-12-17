@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
@@ -41,7 +42,7 @@ function versionStamp(version: string): Plugin {
   };
 }
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
   const stamp = new Date()
     .toISOString()
     .replace(/[-:]/g, "")
@@ -50,6 +51,20 @@ export default defineConfig(() => {
   const version = sha ? `${sha}-${stamp}` : stamp;
   return {
     plugins: [react(), versionStamp(version)],
+    // Only the source workspace has these files. npm consumers use the compiled exports.
+    resolve:
+      command === "serve"
+        ? {
+            alias: {
+              "@parcom/par-rt-db/react": fileURLToPath(
+                new URL("../ts-client/src/react.tsx", import.meta.url),
+              ),
+              "@parcom/par-rt-db": fileURLToPath(
+                new URL("../ts-client/src/index.ts", import.meta.url),
+              ),
+            },
+          }
+        : {},
     server: {
       port: 8310,
       strictPort: true,

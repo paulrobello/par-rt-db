@@ -4,6 +4,15 @@ import dev.parrtdb.wire.StrictObj
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 
+data class QuiesceState(val quiesced: Boolean, val generation: Long) {
+    companion object {
+        fun fromJson(e: JsonElement): QuiesceState {
+            val o = StrictObj.of(e, "quiesce")
+            return QuiesceState(o.b("quiesced"), o.long("generation")).also { o.finish() }
+        }
+    }
+}
+
 private inline fun <T> decode(e: JsonElement, what: String, f: (StrictObj) -> T): T {
     val o = StrictObj.of(e, what)
     return f(o).also { o.finish() }

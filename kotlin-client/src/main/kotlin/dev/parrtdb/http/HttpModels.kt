@@ -179,3 +179,13 @@ data class MutateBatchSlot(
     val results: List<dev.parrtdb.wire.StepResult>? = null,
     val error: dev.parrtdb.errors.RtDbException? = null,
 )
+
+data class ShareGrant(val token: String, val url: String, val expiresAt: Long) {
+    override fun toString(): String = "ShareGrant(token=<redacted>, url=<redacted>, expiresAt=$expiresAt)"
+    companion object {
+        fun fromJson(e: JsonElement): ShareGrant {
+            val o = StrictObj.of(e, "shareGrant")
+            return ShareGrant(o.str("token"), o.str("url"), o.long("expiresAt")).also { o.finish() }
+        }
+    }
+}

@@ -14,12 +14,10 @@
   },
   "exports": {
     ".": {
-      "development": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
     "./react": {
-      "development": "./src/react.tsx",
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js"
     }

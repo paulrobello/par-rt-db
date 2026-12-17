@@ -1738,4 +1738,29 @@ struct AdminClientTests {
             #expect(error.message.contains("re-run the preview"))
         }
     }
+
+    @Test func v1QuiesceRoutesSendGenerationHeader() async throws {
+        StubProtocol.handler = { request in
+            try adminAuth(request)
+            try demand(request.url?.path == "/admin/db/app/quiesce", "quiesce path mismatch")
+            switch request.httpMethod {
+            case "GET": return (200, Data(#"{"quiesced":false,"generation":16}"#.utf8))
+            case "POST": return (200, Data(#"{"quiesced":true,"generation":17}"#.utf8))
+            case "DELETE":
+                try demand(request.value(forHTTPHeaderField: "x-rtdb-quiesce-generation") == "17", "wrong generation")
+                return (200, Data(#"{"quiesced":false,"generation":17}"#.utf8))
+            default: throw StubFailure("unexpected quiesce method")
+            }
+        }
+        let client = makeAdminClient()
+        #expect(try await client.getQuiesce("app").generation == 16)
+        #expect(try await client.quiesce("app").generation == 17)
+        #expect(try await client.unquiesce("app", generation: 17).generation == 17)
+        do {
+            _ = try await client.unquiesce("app", generation: -1)
+            Issue.record("negative generation should fail locally")
+        } catch let error as RtDbError {
+            #expect(error.code == .badRequest)
+        }
+    }
 }

@@ -92,16 +92,25 @@ echo "publish-check: building npm package"
   cd ts-client
   bun run build
 )
-npm_output=$(cd ts-client && npm pack --dry-run 2>&1)
-printf '%s\n' "$npm_output"
-if ! printf '%s\n' "$npm_output" | grep -Eq '[[:space:]]dist/'; then
-  echo "publish-check: npm dry-run contains no dist/ files" >&2
-  exit 1
-fi
-if printf '%s\n' "$npm_output" | grep -Eq '[[:space:]](src|tests)/'; then
-  echo "publish-check: npm dry-run unexpectedly contains src/ or tests/ files" >&2
-  exit 1
-fi
+(
+  cd ts-client
+  npm pack --dry-run --json | bun -e '
+    const [pack] = await Bun.stdin.json();
+    const files = new Set(pack.files.map(file => file.path));
+    const { exports } = await Bun.file("package.json").json();
+    for (const [entry, conditions] of Object.entries(exports)) {
+      for (const [condition, target] of Object.entries(conditions)) {
+        if (!files.has(target.slice(2))) {
+          throw new Error(`Missing packed export ${entry} (${condition}): ${target}`);
+        }
+      }
+    }
+    if (pack.files.some(file => /^(src|tests)\//.test(file.path))) {
+      throw new Error("npm package unexpectedly contains src/ or tests/ files");
+    }
+    console.log(`publish-check: verified ${pack.name}@${pack.version} exports in ${files.size} packed files`);
+  '
+)
 
 if ! cmp -s wire-corpus/query-combinations.json python-client/src/par_rt_db/_data/query-combinations.json; then
   echo "publish-check: Python package corpus differs from canonical wire-corpus" >&2

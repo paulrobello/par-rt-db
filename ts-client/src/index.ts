@@ -105,6 +105,7 @@ export type {
   FileMetadata,
   RtDbHttpClientOptions,
   RtDbHttpTransportOptions,
+  ShareGrant,
   SignedUrl,
   TransformOpts,
   UploadInput,

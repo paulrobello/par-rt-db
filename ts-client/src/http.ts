@@ -13,6 +13,7 @@ import type {
   QueryJson,
   ScheduleInfo,
   ScheduleWhen,
+  SchemaJson,
   TransactionJson,
   WorkflowInfo,
   WorkflowSpec,
@@ -129,6 +130,16 @@ export interface FileMetadata {
 export interface SignedUrl {
   url: string;
   expiresAt: number;
+}
+
+/** A grant is a bearer capability. Keep its token and URL private. */
+export interface ShareGrant extends SignedUrl {
+  token: string;
+}
+
+function grantSegment(token: string): string {
+  if (!token || token === "." || token === "..") throw new TypeError("Invalid share token");
+  return encodeURIComponent(token);
 }
 
 /** Image-transform query params appended to a storage serve URL (ENH-014). */
@@ -607,6 +618,61 @@ export class RtDbHttpClient {
       body: body as BodyInit,
     });
     return (await this.parse(response, path)) as UploadResult;
+  }
+
+  /** Read the pushed schema using the database credential. */
+  async fetchSchema(): Promise<SchemaJson> {
+    return (await this.get(
+      `/api/db/${encodeURIComponent(this.db)}/schema`,
+      this.token,
+    )) as SchemaJson;
+  }
+
+  /** Issue a time-limited grant for a single document and optional blob. */
+  async mintShareGrant(options: {
+    table: string;
+    id: string;
+    blobId?: string;
+    ttlSeconds?: number;
+  }): Promise<ShareGrant> {
+    return (await this.post(
+      `/api/db/${encodeURIComponent(this.db)}/share-grants`,
+      options,
+    )) as ShareGrant;
+  }
+
+  /** Revoke a grant in the configured database. */
+  async revokeShareGrant(token: string): Promise<void> {
+    const response = await this.doFetch(
+      `${this.url}/api/db/${encodeURIComponent(this.db)}/share-grants/${grantSegment(token)}`,
+      {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "X-Rtdb-Protocol": String(PROTOCOL_VERSION),
+        },
+      },
+    );
+    await this.requireOk(response);
+  }
+
+  /** Read the granted document without sending the machine credential. */
+  async readShare(token: string): Promise<Record<string, unknown>> {
+    return (await this.publicShare(token, "")) as Record<string, unknown>;
+  }
+
+  /** Sign the blob bound to a grant. */
+  async getShareSignedUrl(token: string, ttlSeconds?: number): Promise<SignedUrl> {
+    const query = ttlSeconds === undefined ? "" : `?ttlSeconds=${ttlSeconds}`;
+    return (await this.publicShare(token, `/signed-url${query}`)) as SignedUrl;
+  }
+
+  private async publicShare(token: string, suffix: string): Promise<unknown> {
+    const response = await this.doFetch(`${this.url}/share/${grantSegment(token)}${suffix}`, {
+      method: "GET",
+      credentials: "omit",
+    });
+    return this.parse(response, "/share/{token}");
   }
 
   /**

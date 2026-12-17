@@ -27,6 +27,12 @@ See the Go and Kotlin READMEs for their source-based setup.
 
 ## Surface comparison
 
+This table describes the source tree. The published 1.0.0 packages predate
+the cross-client additions below. Installing 1.0.0 does not enable those
+new methods. The npm 1.0.0 development condition also points to missing
+source files. Bun consumers pinned to 1.0.0 can remove those two conditions
+with a package patch so development and production both use the compiled SDK.
+
 | Capability | TypeScript | Rust | Python | Swift | Go | Kotlin |
 | --- | --- | --- | --- | --- | --- | --- |
 | Schema builder (no codegen) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -36,9 +42,35 @@ See the Go and Kotlin READMEs for their source-based setup.
 | File storage (upload, delete, serve/signed URLs) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Query DSL builders (`.filter()` / `.search()` / `.vector_search()`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | In-memory test harness | ✅ | ✅ (`in_memory` feature) | ✅ (`par_rt_db.in_memory`) | ✅ | ✅ | ✅ |
-| Optimistic updates | ✅ | ✅ | ✅ | ✅ | ✅ (manual `optimistic.Layer` composition) | — |
+| Optimistic updates | ✅ | ✅ | ✅ | ✅ | ✅ (manual `optimistic.Layer` composition) | ✅ (opt in with `WsOptions.optimisticUpdates`) |
 | React bindings (`@parcom/par-rt-db/react`) | ✅ | — | — | — | — | — |
 | SwiftUI bindings (`ParRtDbUI`) | — | — | — | ✅ | — | — |
+
+### Additions since 1.0.0
+
+All six SDKs expose machine-token schema reads, row share grants, and
+generation-fenced write admission. Use the HTTP client for schema and
+grant operations and the admin client for quiescence.
+
+| Operation | TypeScript, Kotlin, Swift | Rust, Python | Go |
+| --- | --- | --- | --- |
+| Read schema | `fetchSchema` | `fetch_schema` | `FetchSchema` |
+| Issue grant | `mintShareGrant` | `mint_share_grant` | `MintShareGrant` |
+| Revoke grant | `revokeShareGrant` | `revoke_share_grant` | `RevokeShareGrant` |
+| Read shared row | `readShare` | `read_share` | `ReadShare` |
+| Sign granted blob | `getShareSignedUrl` | `get_share_signed_url` | `GetShareSignedURL` |
+| Read fence | `getQuiesce` | `get_quiesce` | `GetQuiesce` |
+| Drain writes | `quiesce` | `quiesce` | `Quiesce` |
+| Reopen writes | `unquiesce` | `unquiesce` | `Unquiesce` |
+
+Keep the grant token and URL private. Public share reads and signing use
+the grant alone. Pass the generation returned by the drain operation back
+to the server when reopening writes. A stale generation cannot release a
+newer fence.
+
+Kotlin also exposes the HTTP change feed via `streamChanges` and the
+admin WebSocket feed via the `dev.parrtdb.admin.streamAdmin` extension.
+The latter requires a transport that implements `WsTransport`.
 
 Feature-level parity (which clients mirror which server capability) is
 tracked per row in [`FEATURE_MATRIX.md`](../FEATURE_MATRIX.md).

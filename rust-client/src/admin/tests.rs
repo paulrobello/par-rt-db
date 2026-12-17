@@ -3349,3 +3349,33 @@ async fn purge_surfaces_stale_token_envelope() {
     assert_eq!(err.code, ErrorCode::PreconditionFailed);
     assert!(err.message.contains("confirm token does not match"));
 }
+
+#[tokio::test]
+async fn quiesce_generation_guards_reopening() {
+    let (server, client) = setup().await;
+    for verb in ["GET", "POST", "DELETE"] {
+        let mut request = Mock::given(method(verb))
+            .and(path("/admin/db/demo/quiesce"))
+            .and(header("authorization", BEARER));
+        if verb == "DELETE" {
+            request = request.and(header("x-rtdb-quiesce-generation", "17"));
+        }
+        request
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"quiesced":verb=="POST","generation":17})),
+            )
+            .mount(&server)
+            .await;
+    }
+    assert!(!client.get_quiesce("demo").await.unwrap().quiesced);
+    let state = client.quiesce("demo").await.unwrap();
+    assert!(state.quiesced);
+    assert!(
+        !client
+            .unquiesce("demo", state.generation)
+            .await
+            .unwrap()
+            .quiesced
+    );
+}

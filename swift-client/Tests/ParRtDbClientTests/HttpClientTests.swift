@@ -858,4 +858,49 @@ struct HttpClientTests {
         #expect(client.transformUrl("f1", format: .png) == "http://rtdb.test/storage/f1?format=png")
         #expect(client.transformUrl("f1") == "http://rtdb.test/storage/f1")
     }
+
+    @Test func v1SchemaAndShareRoutesUseExpectedAuth() async throws {
+        StubProtocol.handler = { request in
+            try demand(request.value(forHTTPHeaderField: "X-Rtdb-Protocol") == String(WireProtocol.version), "protocol")
+            switch (request.httpMethod ?? "", request.url?.path ?? "") {
+            case ("GET", "/api/db/app/schema"):
+                try demand(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok", "schema auth missing")
+                return (200, Data(#"{"tables":{}}"#.utf8))
+            case ("POST", "/api/db/app/share-grants"):
+                try demand(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok", "grant auth missing")
+                let body = try jsonObjectBody(request)
+                try demand(body["table"] as? String == "docs", "table mismatch")
+                try demand(body["id"] as? String == "a", "id mismatch")
+                try demand(body["blobId"] as? String == "b", "blobId mismatch")
+                try demand(body["ttlSeconds"] as? Int == 60, "ttl mismatch")
+                return (200, Data(#"{"token":"grant","url":"u","expiresAt":9}"#.utf8))
+            case ("DELETE", "/api/db/app/share-grants/grant"):
+                try demand(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok", "revoke auth missing")
+                return (200, Data(#"{"ok":true}"#.utf8))
+            case ("GET", "/share/grant"):
+                try demand(request.value(forHTTPHeaderField: "Authorization") == nil, "public share leaked auth")
+                return (200, Data(#"{"doc":1}"#.utf8))
+            case ("GET", "/share/grant/signed-url"):
+                try demand(request.value(forHTTPHeaderField: "Authorization") == nil, "public signed URL leaked auth")
+                try demand(request.url?.query == "ttlSeconds=30", "signed URL query mismatch")
+                return (200, Data(#"{"url":"u","expiresAt":9}"#.utf8))
+            default:
+                throw StubFailure("unexpected route \(request.httpMethod ?? "nil") \(request.url?.path ?? "nil")")
+            }
+        }
+        let client = makeClient()
+        _ = try await client.fetchSchema()
+        let grant = try await client.mintShareGrant(table: "docs", id: "a", blobId: "b", ttlSeconds: 60)
+        #expect(grant.token == "grant")
+        try await client.revokeShareGrant("grant")
+        _ = try await client.readShare("grant")
+        let signed = try await client.getShareSignedUrl("grant", ttlSeconds: 30)
+        #expect(signed.url == "u")
+        do {
+            _ = try await client.readShare("..")
+            Issue.record("invalid share token should fail locally")
+        } catch let error as RtDbError {
+            #expect(error.code == .badRequest)
+        }
+    }
 }

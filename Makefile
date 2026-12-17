@@ -38,7 +38,9 @@ SWIFT_CLIENT_IF_DARWIN = $(if $(filter Darwin,$(SWIFT_OS)),cd swift-client && $(
 # composite targets and per-package targets goes through this helper; a bare
 # inline call bypasses the retry.
 define kgradle
-	cd kotlin-client && ./gradlew --console=plain $(1) || (sleep 60 && cd kotlin-client && ./gradlew --console=plain $(1)) || (sleep 120 && cd kotlin-client && ./gradlew --console=plain $(1))
+	cd kotlin-client && { ./gradlew --no-watch-fs --console=plain $(1) || \
+	  (sleep 60 && ./gradlew --no-watch-fs --console=plain $(1)) || \
+	  (sleep 120 && ./gradlew --no-watch-fs --console=plain $(1)); }
 endef
 
 # Pinned Swift tool versions (the scanner-version convention: cargo-audit 0.22.2,

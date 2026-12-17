@@ -22,7 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
  * every status >= 400 response decodes the `{code,message,retryAfter}` envelope into an
  * [RtDbException].
  */
-internal class HttpCore(baseUrl: String, private val token: String, private val http: HttpTransport) {
+internal class HttpCore(baseUrl: String, internal val token: String, internal val transport: HttpTransport) {
     val baseUrl: String = baseUrl.trimEnd('/')
 
     suspend fun execute(
@@ -31,12 +31,14 @@ internal class HttpCore(baseUrl: String, private val token: String, private val 
         body: ByteArray?,
         contentType: String?,
         bearer: String? = token,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): TransportResponse {
         val headers = LinkedHashMap<String, String>()
         if (bearer != null) headers["Authorization"] = "Bearer $bearer"
         headers["X-Rtdb-Protocol"] = PROTOCOL_VERSION.toString()
         if (contentType != null) headers["Content-Type"] = contentType
-        return http.send(TransportRequest(method, baseUrl + path, headers, body))
+        headers.putAll(extraHeaders)
+        return transport.send(TransportRequest(method, baseUrl + path, headers, body))
     }
 
     /** Sends and returns the 2xx body bytes undecoded. */
@@ -63,7 +65,7 @@ internal class HttpCore(baseUrl: String, private val token: String, private val 
         body: InputStream? = null,
         contentType: String? = null,
     ): InputStream {
-        val streaming = http as? StreamingHttpTransport ?: throw UnsupportedOperationException("transport does not support streaming bodies")
+        val streaming = transport as? StreamingHttpTransport ?: throw UnsupportedOperationException("transport does not support streaming bodies")
         val headers = LinkedHashMap<String, String>()
         headers["Authorization"] = "Bearer $token"
         headers["X-Rtdb-Protocol"] = PROTOCOL_VERSION.toString()

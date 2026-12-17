@@ -22,9 +22,10 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import IO, TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from ._admin_ops_work import _op_bulk_delete, _op_bulk_status
-from ._http_common import _HttpClientBase
+from ._http_common import _HttpClientBase, grant_body, grant_segment
 from .admin import (
     _AsyncAdminExecutor,
     _op_admin_mutate,
@@ -62,6 +63,7 @@ from .admin import (
     _op_update_token,
     _require_json_object,
 )
+from .admin_models import ShareGrant
 from .errors import ErrorCode, RtDbError
 from .migration import Directive, MigrateRequest
 from .mutation import StepResult, Transaction
@@ -656,6 +658,54 @@ class RtDbAsyncHttpClient(_HttpClientBase):
         params = {"ttlSeconds": ttl_seconds} if ttl_seconds is not None else None
         resp = await self._send("GET", f"/api/storage/{self._db}/{id}/signed-url", params=params)
         return SignedUrl.model_validate(resp.json())
+
+    async def fetch_schema(self) -> SchemaDef:
+        """Fetch the pushed schema using the machine credential."""
+        resp = await self._send("GET", f"/api/db/{quote(self._db, safe='')}/schema")
+        return SchemaDef.model_validate(resp.json())
+
+    async def mint_share_grant(
+        self, table: str, id: str, *, blob_id: str | None = None, ttl_seconds: int | None = None
+    ) -> ShareGrant:
+        """Issue a time-limited grant for one document and optional blob."""
+        resp = await self._send(
+            "POST",
+            f"/api/db/{quote(self._db, safe='')}/share-grants",
+            json=grant_body(table, id, blob_id, ttl_seconds),
+        )
+        return ShareGrant.model_validate(resp.json())
+
+    async def revoke_share_grant(self, token: str) -> None:
+        """Revoke the specified document grant."""
+        await self._send(
+            "DELETE", f"/api/db/{quote(self._db, safe='')}/share-grants/{grant_segment(token)}"
+        )
+
+    async def read_share(self, token: str) -> dict[str, Any]:
+        """Read the shared row without forwarding the machine credential."""
+        return dict((await self._public_share(token, "")).json())
+
+    async def get_share_signed_url(
+        self, token: str, *, ttl_seconds: int | None = None
+    ) -> SignedUrl:
+        """Fetch a signed URL for the granted blob."""
+        params = {"ttlSeconds": ttl_seconds} if ttl_seconds is not None else None
+        resp = await self._public_share(token, "/signed-url", params)
+        return SignedUrl.model_validate(resp.json())
+
+    async def _public_share(
+        self, token: str, suffix: str, params: dict[str, int] | None = None
+    ) -> httpx.Response:
+        req = self._client.build_request(
+            "GET", f"/share/{grant_segment(token)}{suffix}", params=params
+        )
+        req.headers.pop("Authorization", None)
+        req.headers.pop("Cookie", None)
+        resp = await self._client.send(req)
+        if not resp.is_success:
+            raise RtDbError.from_http(resp.status_code, resp.content)
+        _require_json_object(resp, "/share/{token}")
+        return resp
 
     def get_url(self, id: str) -> str:
         """The public serve URL (``GET /storage/{id}``) — no request is made."""

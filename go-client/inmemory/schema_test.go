@@ -118,6 +118,47 @@ func TestPushSchemaRejectsNarrowingALiteralUnion(t *testing.T) {
 	}
 }
 
+func TestLiteralUnionWideningPreservesRowsAndIdempotency(t *testing.T) {
+	narrow := buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("items", func(tb *dsl.TableBuilder) {
+			tb.Field("status", dsl.Union(dsl.FieldLiteral(wire.String("backlog")), dsl.FieldLiteral(wire.String("done"))))
+		})
+	})
+	s := NewStore()
+	if err := s.PushSchema(narrow); err != nil {
+		t.Fatalf("first push: %v", err)
+	}
+	txn := wire.Transaction{Steps: []wire.Step{
+		wire.StepInsert{Table: "items", Doc: wire.Object{"status": wire.String("backlog")}},
+	}}
+	first, err := ApplyTxn(s, txn, "schema-widening-idem")
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("items", func(tb *dsl.TableBuilder) {
+			tb.Field("status", dsl.Union(
+				dsl.FieldLiteral(wire.String("backlog")),
+				dsl.FieldLiteral(wire.String("done")),
+				dsl.FieldLiteral(wire.String("archived")),
+			))
+		})
+	})); err != nil {
+		t.Fatalf("widening push: %v", err)
+	}
+	replay, err := ApplyTxn(s, txn, "schema-widening-idem")
+	if err != nil {
+		t.Fatalf("idempotent replay: %v", err)
+	}
+	if len(first) != len(replay) || len(first) == 0 || first[0].ID == nil || replay[0].ID == nil || *first[0].ID != *replay[0].ID {
+		t.Fatalf("idempotency changed across widening: first=%#v replay=%#v", first, replay)
+	}
+	row := s.Get("items", *first[0].ID)
+	if row == nil || row["status"] != wire.String("backlog") {
+		t.Fatalf("existing row not preserved: %#v", row)
+	}
+}
+
 // versionsSchema builds the artifacts fixture: `versions` is array<object>
 // with a required `tag`; `size` is optional only after the widening — the
 // par-artifacts consumer shape. Mirrors the server integration test.

@@ -99,11 +99,11 @@ pub use wire::{
 #[cfg(feature = "http")]
 pub use http::{
     ChangeFeedStream, ChangeFeedStreamOptions, FileMetadata, Fit, OutFormat, RtDbHttpClient,
-    SignedUrl, TransformOpts, UploadResult,
+    ShareGrant, SignedUrl, TransformOpts, UploadResult,
 };
 
 #[cfg(feature = "admin")]
-pub use admin::RtDbAdminClient;
+pub use admin::{QuiesceState, RtDbAdminClient};
 
 #[cfg(all(feature = "admin", feature = "ws"))]
 pub use admin::AdminStream;

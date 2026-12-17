@@ -1736,6 +1736,47 @@ impl RtDbAdminClient {
     }
 }
 
+/// The database write fence and its generation.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub struct QuiesceState {
+    /// True while writes are fenced.
+    pub quiesced: bool,
+    /// Pass this generation to unquiesce.
+    pub generation: i64,
+}
+
+impl RtDbAdminClient {
+    /// Read the current database write fence.
+    pub async fn get_quiesce(&self, db: &str) -> Result<QuiesceState, RtDbError> {
+        self.get_json(&format!("/admin/db/{db}/quiesce"), &[]).await
+    }
+
+    /// Close write admission and wait for writes to drain.
+    pub async fn quiesce(&self, db: &str) -> Result<QuiesceState, RtDbError> {
+        let resp = self
+            .client
+            .post(format!("{}/admin/db/{db}/quiesce", self.url))
+            .authed(&self.token)
+            .send()
+            .await
+            .map_err(|e| RtDbError::internal(format!("quiesce failed: {e}")))?;
+        crate::http_common::deserialize(resp).await
+    }
+
+    /// Resume writes only if the specified generation is still current.
+    pub async fn unquiesce(&self, db: &str, generation: i64) -> Result<QuiesceState, RtDbError> {
+        let resp = self
+            .client
+            .delete(format!("{}/admin/db/{db}/quiesce", self.url))
+            .authed(&self.token)
+            .header("x-rtdb-quiesce-generation", generation.to_string())
+            .send()
+            .await
+            .map_err(|e| RtDbError::internal(format!("unquiesce failed: {e}")))?;
+        crate::http_common::deserialize(resp).await
+    }
+}
+
 /// `/admin/stream` op-feed consumer. Gated on `ws` (the rest of the admin
 /// surface is HTTP-only), so an `admin`-without-`ws` build compiles unchanged.
 #[cfg(feature = "ws")]

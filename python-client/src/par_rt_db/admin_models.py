@@ -744,6 +744,19 @@ class SignedUrl(_Wire):
     expires_at: int
 
 
+class ShareGrant(SignedUrl):
+    """The newly issued document grant and its public URL."""
+
+    token: str
+
+
+class QuiesceState(_Wire):
+    """Write admission state and generation for a database."""
+
+    quiesced: bool
+    generation: int
+
+
 class PurgePreviewResult(_Wire):
     """``POST /admin/db/{db}/purge`` preview response (no ``confirm`` sent):
     the matching-row count, the ``confirmToken`` to hand back for the delete,

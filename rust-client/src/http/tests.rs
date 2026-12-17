@@ -1456,3 +1456,60 @@ fn transform_url_png_omits_unset_params() {
     );
     assert_eq!(url, "https://rtdb.example/storage/f1?format=png");
 }
+
+#[tokio::test]
+async fn share_routes_keep_the_machine_token_private() {
+    let server = MockServer::start().await;
+    let client = RtDbHttpClient::new(&server.uri(), "demo", "machine-token");
+    Mock::given(method("POST"))
+        .and(path("/api/db/demo/share-grants"))
+        .and(header("authorization", "Bearer machine-token"))
+        .and(body_partial_json(
+            json!({"table":"docs","id":"a","blobId":"b","ttlSeconds":60}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"token":"grant","url":"shared","expiresAt":99})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/db/demo/share-grants/grant"))
+        .and(header("authorization", "Bearer machine-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/share/grant"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"_id":"a"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/share/grant/signed-url"))
+        .and(query_param("ttlSeconds", "30"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"url":"blob","expiresAt":99})),
+        )
+        .mount(&server)
+        .await;
+    let grant = client
+        .mint_share_grant("docs", "a", Some("b"), Some(60))
+        .await
+        .unwrap();
+    assert_eq!(client.read_share(&grant.token).await.unwrap()["_id"], "a");
+    assert_eq!(
+        client
+            .get_share_signed_url(&grant.token, Some(30))
+            .await
+            .unwrap()
+            .url,
+        "blob"
+    );
+    client.revoke_share_grant(&grant.token).await.unwrap();
+    assert!(client.read_share("..").await.is_err());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    for req in &requests[1..3] {
+        assert!(!req.headers.contains_key("authorization"));
+    }
+}

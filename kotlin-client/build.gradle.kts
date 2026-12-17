@@ -42,6 +42,10 @@ kotlin {
 java { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 
 tasks.test {
+    // JDK platform classes may use newer bytecode than the SDK's Java 17 target.
+    extensions.configure<org.gradle.testing.jacoco.plugins.JacocoTaskExtension> {
+        excludes = listOf("sun.*")
+    }
     inputs.dir(rootProject.file("../wire-corpus/spec"))
     useJUnitPlatform()
     testLogging { events("failed", "skipped"); showStandardStreams = false }

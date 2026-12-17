@@ -15,6 +15,14 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Added
+
+- All six SDKs now expose machine-token schema reads, document share grants and generation-fenced write admission. Kotlin also supports optimistic subscriptions, HTTP change-feed iteration and the admin WebSocket stream.
+
+### Fixed
+
+- Both npm entry points now resolve to packaged files in development builds. Dashboard development still follows the local SDK sources.
+
 ## [1.0.0] - 2026-12-16
 
 First stable release. Install the TypeScript SDK with `npm install @parcom/par-rt-db`,

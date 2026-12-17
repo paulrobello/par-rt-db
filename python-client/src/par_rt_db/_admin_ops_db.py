@@ -29,6 +29,7 @@ from .admin_models import (
     PresenceRoomsResponse,
     PurgePreviewResult,
     PurgeResult,
+    QuiesceState,
 )
 from .mutation import Transaction
 from .query import Query, TableQuery, _terminal_of, parse_result
@@ -270,6 +271,15 @@ def _op_set_anonymous_access(db: str, enabled: bool) -> _AdminRequest:
 
 
 # --- per-db read-only freeze ---
+
+
+def _op_quiesce(db: str, method: str, generation: int | None = None) -> _AdminRequest:
+    kwargs = (
+        {} if generation is None else {"headers": {"x-rtdb-quiesce-generation": str(generation)}}
+    )
+    return _AdminRequest(
+        method, f"/admin/db/{quote(db, safe='')}/quiesce", kwargs, _parse_model(QuiesceState)
+    )
 
 
 def _op_get_read_only(db: str) -> _AdminRequest:

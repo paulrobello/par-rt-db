@@ -27,6 +27,7 @@ import java.net.http.HttpClient
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.coroutines.delay
 
 /**
  * One-shot HTTP client for a single par-rt-db database. Failures with status >= 400 throw
@@ -269,6 +270,43 @@ class RtDbHttpClient(
             if (limit > 0) add("limit" to limit.toString())
         }
         return ChangeFeedResponse.fromJson(core.json("GET", withQuery("/api/db/${pathEscape(db)}/changes", params)))
+    }
+
+    /** Reads the durable feed one operation at a time, polling while caught up. */
+    fun streamChanges(since: Long = 0, table: String? = null, limit: Int = 0, options: ChangeFeedStreamOptions = ChangeFeedStreamOptions()): ChangeFeedIterator =
+        ChangeFeedIterator(this, since, table, limit, options)
+
+    /** GET /api/db/{db}/schema: schema metadata authorized by the data-plane token. */
+    suspend fun fetchSchema(): JsonElement = core.json("GET", "/api/db/${pathEscape(db)}/schema")
+
+    /** Mints a public, row-scoped share grant. */
+    suspend fun mintShareGrant(table: String, id: String, blobId: String? = null, ttlSeconds: Long? = null): ShareGrant =
+        ShareGrant.fromJson(core.json("POST", "/api/db/${pathEscape(db)}/share-grants", jsonObj(
+            "table" to jsonStr(table), "id" to jsonStr(id), "blobId" to blobId?.let { jsonStr(it) }, "ttlSeconds" to ttlSeconds?.let { jsonNum(it) },
+        )))
+
+    private fun grantSegment(token: String): String {
+        if (token.isEmpty() || token == "." || token == "..") {
+            throw RtDbException(ErrorCode.BAD_REQUEST, "invalid share token")
+        }
+        return pathEscape(token)
+    }
+
+    /** Revocation is idempotent even after the grant has expired. */
+    suspend fun revokeShareGrant(token: String) {
+        val body = core.json("DELETE", "/api/db/${pathEscape(db)}/share-grants/${grantSegment(token)}")
+        if (!okOf(body, "revoke share grant")) throw RtDbException(ErrorCode.INTERNAL, "revoke share grant returned ok=false")
+    }
+
+    /** Read a shared document without the client's machine credential. */
+    suspend fun readShare(token: String): JsonElement =
+        core.json("GET", "/share/${grantSegment(token)}", bearer = null)
+
+    /** Sign only the blob attached to this grant. */
+    suspend fun getShareSignedUrl(token: String, ttlSeconds: Long? = null): SignedUrl {
+        val params = listOfNotNull(ttlSeconds?.let { "ttlSeconds" to it.toString() })
+        val path = withQuery("/share/${grantSegment(token)}/signed-url", params)
+        return SignedUrl.fromJson(core.json("GET", path, bearer = null))
     }
 
     /** GET /auth/me: the principal behind this client's credential (user sessions only). */

@@ -1,5 +1,10 @@
 import Foundation
 
+public struct QuiesceState: Codable, Sendable, Equatable {
+    public let quiesced: Bool
+    public let generation: Int64
+}
+
 // MARK: - RtDbAdminClient
 
 /// Admin control-plane client for par-rt-db (`/admin/*`) — the Swift mirror
@@ -1082,6 +1087,29 @@ public actor RtDbAdminClient {
         )
     }
 
+    // MARK: Quiescence fence
+
+    /// Read the active write fence and its generation.
+    public func getQuiesce(_ db: String) async throws -> QuiesceState {
+        try await getJson("get quiesce", "/admin/db/\(encodePath(db))/quiesce")
+    }
+
+    /// Drain writes and return the generation required to reopen the database.
+    public func quiesce(_ db: String) async throws -> QuiesceState {
+        try await request("quiesce", method: "POST", path: "/admin/db/\(encodePath(db))/quiesce")
+    }
+
+    /// Reopen writes only for the specified generation.
+    public func unquiesce(_ db: String, generation: Int64) async throws -> QuiesceState {
+        guard generation >= 0 else {
+            throw RtDbError(code: .badRequest, message: "invalid quiesce generation")
+        }
+        return try await request(
+            "unquiesce", method: "DELETE", path: "/admin/db/\(encodePath(db))/quiesce",
+            headers: ["x-rtdb-quiesce-generation": String(generation)]
+        )
+    }
+
     // MARK: Purge (insertOnly reclamation)
 
     /// `POST /admin/db/{db}/purge` without `confirm` — phase one of the
@@ -1247,11 +1275,12 @@ extension RtDbAdminClient {
         path: String,
         body: Data? = nil,
         contentType: String? = nil,
-        query: [URLQueryItem] = []
+        query: [URLQueryItem] = [],
+        headers: [String: String] = [:]
     ) async throws -> Res {
         let (status, data) = try await execute(
             what, method: method, path: path, body: body,
-            contentType: contentType, query: query
+            contentType: contentType, query: query, headers: headers
         )
         guard (200 ..< 300).contains(status) else {
             throw RtDbError.decodeEnvelope(from: data)
@@ -1328,7 +1357,8 @@ extension RtDbAdminClient {
         path: String,
         body: Data? = nil,
         contentType: String? = nil,
-        query: [URLQueryItem] = []
+        query: [URLQueryItem] = [],
+        headers: [String: String] = [:]
     ) throws -> URLRequest {
         var components = URLComponents(string: baseUrl + path)
         if !query.isEmpty {
@@ -1346,6 +1376,9 @@ extension RtDbAdminClient {
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         request.httpBody = body
         return request
     }
@@ -1358,10 +1391,12 @@ extension RtDbAdminClient {
         path: String,
         body: Data? = nil,
         contentType: String? = nil,
-        query: [URLQueryItem] = []
+        query: [URLQueryItem] = [],
+        headers: [String: String] = [:]
     ) async throws -> (status: Int, data: Data) {
         let request = try makeRequest(
-            what, method: method, path: path, body: body, contentType: contentType, query: query
+            what, method: method, path: path, body: body, contentType: contentType,
+            query: query, headers: headers
         )
         do {
             let (data, response) = try await session.data(for: request)
