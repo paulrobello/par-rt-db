@@ -159,9 +159,7 @@ jobs:
           package-manager-cache: false
       - name: Build npm package
         run: bun install --frozen-lockfile && make ts-client-build
-      - name: Publish npm package
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish npm package with trusted publishing
         working-directory: ts-client
         shell: bash
         run: |
@@ -178,11 +176,6 @@ jobs:
             404) ;;
             *) echo "Unexpected npm response: $status" >&2; exit 1 ;;
           esac
-          if [[ -n "$NPM_TOKEN" ]]; then
-            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
-            trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
-            printf '%s\n' "//registry.npmjs.org/:_authToken=\${NPM_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
-          fi
           npm publish --provenance --access public --tag "$npm_tag"
 
   publish-pypi:

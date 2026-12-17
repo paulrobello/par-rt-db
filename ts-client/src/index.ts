@@ -29,7 +29,7 @@
  * ```
  */
 
-export const VERSION = "1.0.0-rc.1";
+export const VERSION = "1.0.0";
 
 export type {
   AdminMember,

@@ -1246,8 +1246,8 @@ HTTP client runs the built query against `POST /api/query` and returns the
 brackets:
 
 ```bash
-uv add "par-rt-db[http]==1.0.0rc1"
-# or: pip install "par-rt-db[http]==1.0.0rc1"
+uv add "par-rt-db[http]==1.0.0"
+# or: pip install "par-rt-db[http]==1.0.0"
 # For a checkout instead:
 # uv add "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
 ```
@@ -2142,10 +2142,10 @@ plus an operator SPA and a CLI built on top of them:
 
 ## What's new
 
-`1.0.0-rc.1` is the current release candidate. Install the SDKs with
-`npm install @parcom/par-rt-db@rc`, `pip install "par-rt-db==1.0.0rc1"`, or
-`par-rt-db-client = "=1.0.0-rc.1"` in Cargo. Everything since `0.1.0` lives
-under `[1.0.0-rc.1]` in [`CHANGELOG.md`](CHANGELOG.md). Highlights: the Swift client (the fourth SDK;
+`1.0.0` is the first stable release. Install the SDKs with
+`npm install @parcom/par-rt-db`, `pip install "par-rt-db==1.0.0"`, or
+`par-rt-db-client = "=1.0.0"` in Cargo. The upgrade notes are
+in [`CHANGELOG.md`](CHANGELOG.md). Highlights: the Swift client (the fourth SDK;
 the wire contract now has seven implementations), multi-instance write forwarding
 with cross-replica subscription invalidation, computed fields, auto-increment
 counters, `awaitSignal` workflow approval gates, query field projection, and

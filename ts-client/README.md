@@ -32,10 +32,10 @@ inferred types.
 
 ## Install
 
-Install the release candidate from npm:
+Install the stable release from npm:
 
 ```sh
-npm install @parcom/par-rt-db@rc
+npm install @parcom/par-rt-db
 ```
 
 For a checkout or unreleased change, consume it as a file dependency built from source.

@@ -43,12 +43,11 @@ separate registry publication step.
 
 Perform these steps once, before the first real release:
 
-1. For the first npm upload, use a short-lived granular token with package
-   read/write access limited to `@parcom`, bypass 2FA for CI and no organization
-   permissions. Store it as the repository Actions secret `NPM_TOKEN`.
-   After creation, configure the package's GitHub Actions trusted publisher
-   for `paulrobello/par-rt-db`, workflow filename `release.yml`, no environment,
-   with direct publish permission. The workflow supports OIDC without a token.
+1. The first npm upload used a short-lived granular token. For subsequent
+   releases, configure the GitHub Actions trusted publisher on
+   `@parcom/par-rt-db` for `paulrobello/par-rt-db`, workflow filename
+   `release.yml`, no environment, with direct publish permission.
+   The workflow uses OIDC and does not read `NPM_TOKEN`.
 2. Create a crates.io API token with publish permission and store it as the
    repository Actions secret `CARGO_REGISTRY_TOKEN`. The workflow sends a
    descriptive User-Agent when querying crates.io.
@@ -106,9 +105,10 @@ An `-rc` version such as `X.Y.Z-rc.1` follows the same path and is
 recommended for the first real publication. Prerelease handling is derived
 from the version string:
 
-- **npm** publishes a prerelease under the `rc` dist-tag, never `latest`
-  (install it with `npm install @parcom/par-rt-db@rc`); a stable version
-  publishes under `latest`.
+- **npm** uses `--tag rc` for prereleases and `--tag latest` for stable
+  versions. On the first public upload npm assigned both tags to the RC.
+  Check `npm view @parcom/par-rt-db dist-tags` after promotion to confirm
+  that `latest` points at the stable version.
 - **GitHub** marks the release `--prerelease` for `-rc` tags.
 - **crates.io / PyPI** need no special handling: consumers must request a
   prerelease version explicitly, so nothing resolves to it implicitly.
@@ -140,7 +140,7 @@ around the failure:
 - **Crates:** rerun the workflow. The core guard skips core if it succeeded;
   the client then publishes after the guard. If crates.io is still processing a
   package, wait until its version is visible before rerunning.
-- **npm:** fix the token, package metadata, or build issue and rerun. The exact
+- **npm:** fix the trusted publisher, package metadata, or build issue and rerun. The exact
   npm registry HTTP guard skips an already published version (its dist-tag is left
   untouched).
 - **PyPI:** fix trusted-publisher/OIDC or distribution metadata configuration and
