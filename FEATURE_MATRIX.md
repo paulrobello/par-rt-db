@@ -365,7 +365,9 @@ they can't be bypassed by a forgotten check.
 **Convex** offers a managed dashboard (logs, function traces, metrics), log streams/integrations,
 and streaming export. **par-rt-db** exposes Prometheus text on `/metrics` + JSON on
 `/admin/metrics` (throughput, p50/p95/p99, pool/WS/subscription gauges, `rtdb_build_info`), a
-realtime op feed + audit log + webhooks, self-checking invalidation counters
+realtime op feed + audit log + webhooks (at-least-once delivery; every POST carries
+`X-Rtdb-Delivery-Id`, one webhook's deliveries keep their order while different
+webhooks drain concurrently), self-checking invalidation counters
 (`rtdb_subs_skips_total` / `reruns` / `missed_pushes`, #21), and an operator dashboard.
 
 **Tradeoff:** Convex's cloud observability is richer and managed; par-rt-db gives standard

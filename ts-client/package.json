@@ -1,6 +1,6 @@
 {
   "name": "@parcom/par-rt-db",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "license": "MIT",
   "description": "TypeScript client for par-rt-db over HTTP and reactive WebSocket",

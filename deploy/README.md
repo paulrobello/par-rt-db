@@ -305,6 +305,14 @@ fleet is safe behind one load balancer:
 | Rate-limit counters | ✅ Fixed (ENH-022 Stage 4): counters live in `rtdb_auth.rate_counters`; one shared ceiling per token/db/ip regardless of replica count. |
 | Write ownership | ✅ Fixed (ENH-022 Stage 4 + 4c): one replica per database holds a Postgres advisory-lock lease and runs its committer; other replicas serve reads/subscriptions and FORWARD writes to the owner over NOTIFY (or take the lease on owner death — kill -9 releases the lock at the TCP session). |
 
+Without the flag the server enforces the single-process default itself. It
+takes one Postgres advisory lock per process, keyed on the database name and
+`RTDB_PUBLIC_URL`, and holds that connection for the life of the process. A
+second process on the same deployment exits with status 1 at boot and logs
+`another server process already serves this deployment`; a process that loses
+the lock shuts down instead of serving. The lock uses one connection outside
+the pool (`docs/ARCHITECTURE.md`, "The single-instance boot guard").
+
 The single-writer invariant is intact and must stay so: each database has
 exactly one lease-holding committer, and correctness depends on that serialized
 write path. Multi-instance means multiple *readers/connection-holders* plus
@@ -848,18 +856,26 @@ operator-critical subset.
   peer address — collapsing per-IP rate limits onto one bucket and breaking
   `Secure`-cookie detection. Leave it `false` only for a deploy directly
   reachable without a trusted proxy in front (SEC-201).
+- `RTDB_TRUSTED_PROXY_CIDRS` (default empty; boot-only) — comma-separated CIDR
+  ranges allowed to be the TCP peer when the forwarding headers are honored.
+  Empty keeps the headers trusted from every peer, which is right for the
+  Cloudflare-tunnel deploy where every connection arrives from the local
+  `cloudflared` process. Set it to the proxy's address range when the port is
+  also reachable without the proxy; the server logs a `WARN` at boot while it
+  is empty.
 - `RTDB_COOKIE_SECURE` (default `true`) — sets the `Secure` attribute on every
   session/CSRF cookie unconditionally. Only set it `false` for local HTTP
   development (e.g. `http://localhost`); never disable it on a public deploy.
 
 ## Rate limiting behind the tunnel
 
-Per-IP rate limiting (admin login, anonymous token mint, public storage serve)
+Per-IP rate limiting (admin login, anonymous token mint, OAuth login begin,
+public storage serve)
 keys off `CF-Connecting-IP` / `X-Forwarded-For` **only when
 `RTDB_TRUSTED_PROXY=true`**; otherwise the connection peer address is the key
 (see the `RTDB_TRUSTED_PROXY` bullet under
 [Secrets](#secrets-dockerpar-rt-dbenv-not-committed)). Two failure modes bound
-this design, and only one is detectable from inside the server:
+this design, and the server logs a `WARN` at boot for either:
 
 - **Shared-bucket lockout** — proxy in front, `RTDB_TRUSTED_PROXY` unset:
   every request arrives from the proxy hop's peer address, so all clients
@@ -873,6 +889,11 @@ this design, and only one is detectable from inside the server:
   a client can rotate its own bucket by varying `X-Forwarded-For`. This is why
   the flag stays boot-only and defaults `false` (SEC-201): the safe default is
   ignoring the headers unless the operator asserts a trusted hop exists.
+  For `GET /auth/{provider}/begin` a second bucket keyed on the connection's
+  peer address, ten times `RTDB_RATE_LIMIT_OAUTH_BEGIN_PER_IP_RPM`, bounds a
+  caller that rotates the headers; behind a tunnel every user shares the
+  tunnel's peer address, so that bucket is an aggregate ceiling. The server
+  warns at boot while `RTDB_TRUSTED_PROXY_CIDRS` is empty.
 
 ## Dashboard / SPA
 
@@ -1143,6 +1164,13 @@ Common operator symptoms on the live deploy:
   16 characters, and a denylist of copy-paste placeholders
   (`changeme`, `admin`, `test-key`, …). Set a real random key (e.g. 64 hex
   chars) in the deploy `.env`.
+- **Boot exits with `another server process already serves this deployment`.**
+  Without `RTDB_MULTI_INSTANCE=true` one process serves a deployment: the
+  server takes the single-instance lock at boot and exits with status 1 while
+  another process holds it. Find the second process (`docker compose ps`, a
+  stray `docker run`, a second replica) and stop it, or set
+  `RTDB_MULTI_INSTANCE=true` on every replica. Until then
+  `restart: unless-stopped` keeps restarting the container.
 - **Boot fails on a malformed numeric env value.** Every `RTDB_*` knob parsed
   as a number (timeouts, caps, intervals) aborts startup naming the offending
   variable — fix the value in `.env`; the server does not silently fall back

@@ -508,7 +508,9 @@ returns `200` with the JSON body `{ authorizeUrl, state }`; an unconfigured one
 `503`s; a disallowed origin `403`s:
 
 ```sh
-# expect 200 (JSON body with authorizeUrl + state). 503 = secrets not applied; 403 = origin not allowed.
+# expect 200 (JSON body with authorizeUrl + state).
+# 503 NOT_CONFIGURED = secrets not applied; 403 = origin not allowed.
+# 503 OVERLOADED = the server is at its pending-login cap; retry with backoff.
 curl -s -o /dev/null -w "%{http_code}\n" \
   "https://rtdb.example.com/auth/google/begin?origin=https://projects.example.com"
 ```
@@ -634,6 +636,7 @@ or integrate with par-rt-db:
 | `403 "no verified email"` (OIDC/Microsoft/Apple: `"email is not verified"`) | The account's email isn't verified at the provider. Verify it, or (Google) ensure the account is a *Test user* while the consent screen is in Testing. |
 | Google login works only for one account | Consent screen still in *Testing*. **Publish app** → *In production*. |
 | `403 "userinfo missing sub"` (OIDC/Google) or `403 "user response missing id"` (GitLab) | The provider returned no stable subject. par-rt-db keys identity on it, so it will not fall back to email. For a generic OIDC IdP this means a non-compliant userinfo endpoint — OIDC Core requires `sub`; fix the IdP. |
+| `503 OVERLOADED` from `/auth/{provider}/begin` | The server is at its cap of 10,000 live pending login states. Retry with backoff; a burst of begins is the usual cause. |
 | `503 OVERLOADED` from `/auth/{provider}/callback` | The IdP was unreachable, timed out, or answered 5xx. Retry the login. An IdP 4xx rejection of the code exchange answers `400`. |
 | `400` "sign-in was cancelled or denied by the provider" | The IdP redirected back with `error` and no `code` (the user denied consent, or the provider reported an error). The state settles and `GET /auth/state` reports `{ status: "error" }`. The provider's own error text is never echoed. |
 

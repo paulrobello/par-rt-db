@@ -27,7 +27,7 @@ See the Go and Kotlin READMEs for their source-based setup.
 
 ## Surface comparison
 
-This table describes version 1.0.1. When upgrading from npm 1.0.0, remove
+This table describes version 1.0.2. When upgrading from npm 1.0.0, remove
 the Bun patch for the missing development exports. Both entry points now
 resolve to compiled files in the package.
 
@@ -69,6 +69,26 @@ newer fence.
 Kotlin also exposes the HTTP change feed via `streamChanges` and the
 admin WebSocket feed via the `dev.parrtdb.admin.streamAdmin` extension.
 The latter requires a transport that implements `WsTransport`.
+
+### Changes in 1.0.2
+
+1.0.2 adds no API. It makes every SDK's in-memory engine apply two rules
+the server already applied, so code that passes against an engine also
+passes against the server:
+
+- An `int64` value must be the canonical decimal spelling of its number.
+  All six engines reject forms such as `+5`, `005` and `-0` on document
+  writes and `eq` binds, and, per engine, on cursors, the `toInt64`
+  migration cast and constraint comparisons.
+- A schema push rejects unknown keys on scalar field types, such as
+  `optional` on an `int64` field, on the server and in the TypeScript and
+  Kotlin engines.
+
+A 1.0.2 server also sends an error frame and a close code before it drops
+a WebSocket connection: `protocolErr` and `4400` for a protocol fault, an
+oversized frame or invalid UTF-8, and `authErr` and `4401` for a revoked
+token. Reconnect logic that waited for an abnormal `1006` close sees the
+close code instead.
 
 Feature-level parity (which clients mirror which server capability) is
 tracked per row in [`FEATURE_MATRIX.md`](../FEATURE_MATRIX.md).

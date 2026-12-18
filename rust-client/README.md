@@ -120,7 +120,7 @@ network.
 
 ## Install
 
-Install the stable release from crates.io with `par-rt-db-client = "=1.0.1"`.
+Install the stable release from crates.io with `par-rt-db-client = "=1.0.2"`.
 For a checkout or unreleased change, depend on it from a path (inside this repo)
 or from git.
 
@@ -140,7 +140,7 @@ tag (tags are cut per [`../docs/RELEASING.md`](../docs/RELEASING.md)):
 [dependencies]
 par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", branch = "main", features = ["http"] }
 # Or pin to the stable release tag:
-# par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", tag = "v1.0.1", features = ["http"] }
+# par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", tag = "v1.0.2", features = ["http"] }
 ```
 
 ## Quick start (HTTP)

@@ -470,7 +470,7 @@ loss is `DROP TABLE` for tables absent from the target snapshot, and migrate dat
 | `POST /admin/db/{db}/storage` | Bearer admin key | Uploads a blob (admin-scoped; same shape as `POST /api/storage/{db}`). |
 | `DELETE /admin/db/{db}/storage/{id}` | Bearer admin key | Deletes a blob (admin-scoped). |
 | `GET /admin/db/{db}/webhooks` | Bearer admin key | Lists webhooks configured for a database. |
-| `POST /admin/db/{db}/webhooks` | Bearer admin key | Creates a webhook (target URL + event filter). Enabled when `RTDB_WEBHOOKS_ENABLED=true`. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. |
+| `POST /admin/db/{db}/webhooks` | Bearer admin key | Creates a webhook (target URL + event filter). Enabled when `RTDB_WEBHOOKS_ENABLED=true`. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. Delivery is at-least-once: every POST carries `X-Rtdb-Delivery-Id`, constant across the retries of one delivery; rows of one webhook keep their order while different webhooks drain concurrently; and the URL must still pass the `RTDB_WEBHOOK_ALLOW_HTTP` policy at delivery time, or the attempt fails with `delivery blocked`. |
 | `PUT /admin/db/{db}/webhooks/{id}` | Bearer admin key | Edits a webhook. `enabled:false` pauses delivery: queued rows stay pending until it is re-enabled. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. |
 | `DELETE /admin/db/{db}/webhooks/{id}` | Bearer admin key | Deletes a webhook. |
 | `GET /admin/db/{db}/webhooks/{id}/deliveries` | Bearer admin key | Lists recent delivery attempts (outbox drain) for a webhook. |
@@ -810,7 +810,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`); client-plane document writes are rejected until it is unfrozen. |
 | `IDEMPOTENCY_MISMATCH` | 409        | An `idempotencyKey` was reused with a DIFFERENT payload: the dedup row's request fingerprint does not match this request, so replaying would answer the wrong mutation. The message names the key (escaped, truncated to 64 characters) and carries no token identity. Numerically equal JSON numbers (`1` and `1.0`) count as the same payload. The fix is a NEW key (or re-checking what was sent under the old one), not a retry. |
 | `NOT_CONFIGURED`      | 503         | An optional integration is configured off — today an OAuth provider with no credentials (`GET /auth/{provider}/begin`). A server-state condition, not a fault: configure the provider, or do not offer that login. |
-| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`). The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. |
+| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`). Two login answers use it where nothing was written: `GET /auth/{provider}/begin` when the server is at its cap of live pending login states, and the login callback when the identity provider is unreachable, times out, or answers 5xx. The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. |
 
 ## Wire protocol
 
@@ -1258,8 +1258,8 @@ HTTP client runs the built query against `POST /api/query` and returns the
 brackets:
 
 ```bash
-uv add "par-rt-db[http]==1.0.1"
-# or: pip install "par-rt-db[http]==1.0.1"
+uv add "par-rt-db[http]==1.0.2"
+# or: pip install "par-rt-db[http]==1.0.2"
 # For a checkout instead:
 # uv add "par-rt-db[http] @ git+https://github.com/paulrobello/par-rt-db#subdirectory=python-client"
 ```
@@ -2192,9 +2192,9 @@ plus an operator SPA and a CLI built on top of them:
 
 ## What's new
 
-`1.0.1` adds cross-client APIs and fixes npm development imports. Install the SDKs with
-`npm install @parcom/par-rt-db`, `pip install "par-rt-db==1.0.1"`, or
-`par-rt-db-client = "=1.0.1"` in Cargo. The upgrade notes are
+`1.0.2` closes the 32 defects that adversarial round 3 found in `1.0.1`. Install the SDKs with
+`npm install @parcom/par-rt-db`, `pip install "par-rt-db==1.0.2"`, or
+`par-rt-db-client = "=1.0.2"` in Cargo. The upgrade notes are
 in [`CHANGELOG.md`](CHANGELOG.md). The npm package is `@parcom/par-rt-db`, so update
 imports from the old `@par-rt-db/client` name (including the `/react` subpath).
 Highlights: the Swift client (the fourth SDK;
