@@ -17,7 +17,12 @@ references in server entries are relative to `server/src/`.
 
 ### Changed
 
-- A `subscribe` whose initial result would take a connection's live query results past the 16 MB outbound cap is answered with `subscribeErr` (`PAYLOAD_TOO_LARGE`) and the connection stays open with its existing subscriptions. Before, the subscribe was accepted and the first write that fanned out to every subscription closed a reader that was keeping up with `protocolErr` and `4400`. A single result over the cap, which used to close the connection, is refused the same way (`ws.rs`, `subs/`, `committer/arms/subscribe.rs`).
+- A `subscribe` whose initial result would take a connection's live query results past the 16 MB outbound cap is answered with `subscribeErr` (`PAYLOAD_TOO_LARGE`) and the connection stays open with its existing subscriptions. Before, the subscribe was accepted and the first write that fanned out to every subscription closed a reader that was keeping up with `protocolErr` and `4400`. A single result over the cap, which used to close the connection, is refused the same way (`ws.rs`, `subs/`, `committer/arms/subscribe.rs`, `bf44b39`).
+
+### Added
+
+- `GET /healthz` carries `hot_overridden`, the names of the `RTDB_*` hot-config knobs a persisted `rtdb_config` row (or a live `PATCH /admin/config`) pins away from their env values. Names only, never values, and the field is omitted when nothing is overridden (`health.rs`, `config/hot.rs`, `8effb02`).
+- A wrong Postgres password fails boot with a plain-language message naming `RTDB_DATABASE_URL` (SQLSTATEs `28P01`/`28000`) instead of sqlx's protocol text; any other connect failure keeps the underlying text (`db/connect.rs`, `main.rs`, `8effb02`).
 
 ## [1.0.2] - 2026-12-18
 
