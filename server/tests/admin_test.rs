@@ -1933,6 +1933,7 @@ async fn mint_and_list_token_with_capabilities() -> anyhow::Result<()> {
     let state = test_state().await;
     let addr = spawn_app(state.clone()).await;
     let db = fresh_db(&state).await;
+    let far_future = rtdb_server::db::now_ms() + 86_400_000;
 
     // Mint with all three capabilities set.
     let minted: serde_json::Value = admin_post(
@@ -1942,8 +1943,8 @@ async fn mint_and_list_token_with_capabilities() -> anyhow::Result<()> {
             "db": db,
             "name": "scraper",
             "readOnly": true,
-            "tables": ["users"],
-            "expiresAt": 1_700_000_000_000_i64,
+            "tables": ["projects"],
+            "expiresAt": far_future,
         }),
     )
     .await
@@ -1977,11 +1978,8 @@ async fn mint_and_list_token_with_capabilities() -> anyhow::Result<()> {
         .find(|r| r["id"].as_str() == Some(token_id.as_str()))
         .expect("scraper row present");
     assert_eq!(scraper["readOnly"], serde_json::json!(true));
-    assert_eq!(scraper["tables"], serde_json::json!(["users"]));
-    assert_eq!(
-        scraper["expiresAt"],
-        serde_json::json!(1_700_000_000_000_i64)
-    );
+    assert_eq!(scraper["tables"], serde_json::json!(["projects"]));
+    assert_eq!(scraper["expiresAt"], serde_json::json!(far_future));
     // Sanity: the always-present fields are still there.
     assert_eq!(scraper["name"], serde_json::json!("scraper"));
     assert_eq!(scraper["revoked"], serde_json::json!(false));
@@ -2024,7 +2022,7 @@ async fn list_tokens_never_expires_filter() -> anyhow::Result<()> {
     let expiring: serde_json::Value = admin_post(
         addr,
         "/admin/mint-token",
-        serde_json::json!({"db": db, "name": "expiring", "expiresAt": 1_700_000_000_000_i64}),
+        serde_json::json!({"db": db, "name": "expiring", "expiresAt": rtdb_server::db::now_ms() + 86_400_000}),
     )
     .await
     .json()

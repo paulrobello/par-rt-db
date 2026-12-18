@@ -42,14 +42,32 @@ async fn main() {
     // coordinate across replicas. Remaining limitation (Stage 4c): a
     // non-owner replica replies CONFLICT to writes until it takes the lease —
     // writes must reach the owning replica; automatic forwarding is the
-    // follow-up. INFO (not WARN): the constraint is loud (CONFLICT errors, not
-    // silent corruption) and a single instance needs no action.
+    // follow-up. Without the flag every process is its own writer for every
+    // database, so the boot guard below (RT-073) keeps it to one process per
+    // deployment.
+    let lost_single_instance = CancellationToken::new();
+    let guard_shutdown = CancellationToken::new();
+    let mut guard_task: Option<JoinHandle<()>> = None;
     if !config.multi_instance.enabled {
         tracing::info!(
             "single-instance topology: multi-instance coordination (login \
              state, op-feed, presence, shared rate budgets, per-db write \
-             ownership) activates with RTDB_MULTI_INSTANCE=true (ENH-022)"
+             ownership) activates with RTDB_MULTI_INSTANCE=true (ENH-022). A \
+             second server process on this Postgres without the flag fails \
+             boot (RT-073)"
         );
+        let guard = acquire_single_instance_guard(&config).await;
+        guard_task = Some(tokio::spawn(rtdb_server::single_instance::supervise(
+            guard,
+            rtdb_server::single_instance::LIVENESS_INTERVAL,
+            guard_shutdown.clone(),
+            lost_single_instance.clone(),
+        )));
+    }
+    if let Some(warning) =
+        trusted_proxy_without_cidrs_warning(config.trusted_proxy, &config.trusted_proxy_cidrs)
+    {
+        tracing::warn!("{warning}");
     }
 
     let pool = PgPoolOptions::new()
@@ -150,7 +168,8 @@ async fn main() {
             .unwrap_or_else(|err| {
                 tracing::warn!(error = %err, "failed to backfill webhook secrets");
             });
-        let fut = rtdb_server::webhook::run_delivery_worker(pool.clone());
+        let fut =
+            rtdb_server::webhook::run_delivery_worker_with(pool.clone(), config.webhook_allow_http);
         let token = main_shutdown_token.clone();
         main_bg_handles.push(tokio::spawn(async move {
             tokio::select! {
@@ -289,8 +308,12 @@ async fn main() {
     tokio::spawn({
         let token = serve_token.clone();
         let shutdown_state = shutdown_state.clone();
+        let lost_single_instance = lost_single_instance.clone();
         async move {
-            shutdown_signal().await;
+            tokio::select! {
+                () = shutdown_signal() => {}
+                () = lost_single_instance.cancelled() => {}
+            }
             // RT-038: tell every open `/sync` socket to close politely while
             // the axum drain starts — the drain cannot complete until the
             // WS handlers return, and `BackgroundTasks::shutdown` (which
@@ -345,7 +368,63 @@ async fn main() {
         ),
     }
     shutdown_state.background.shutdown(shutdown_timeout).await;
+    guard_shutdown.cancel();
+    if let Some(task) = guard_task {
+        let _ = tokio::time::timeout(shutdown_timeout, task).await;
+    }
     tracing::info!("shutdown complete");
+    if lost_single_instance.is_cancelled() {
+        std::process::exit(1);
+    }
+}
+
+/// RT-073: takes the single-instance lock or exits the process. Called only
+/// with `RTDB_MULTI_INSTANCE` off, before the pool opens or any DDL runs, so a
+/// second process on the same deployment never serves and never touches the
+/// schema.
+async fn acquire_single_instance_guard(
+    config: &Config,
+) -> rtdb_server::single_instance::SingleInstanceGuard {
+    use rtdb_server::single_instance as guard;
+    let options = guard::parse_options(&config.database_url).unwrap_or_else(|err| {
+        eprintln!("failed to parse RTDB_DATABASE_URL: {err}");
+        std::process::exit(1);
+    });
+    let key = guard::lock_key(&options, &config.public_url);
+    match guard::SingleInstanceGuard::acquire(&options, key).await {
+        Ok(Some(held)) => held,
+        Ok(None) => {
+            eprintln!("{}", already_serving_message());
+            tracing::error!("{}", already_serving_message());
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("failed to take the single-instance lock: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn already_serving_message() -> &'static str {
+    "another server process already serves this deployment (same Postgres database and \
+     RTDB_PUBLIC_URL): running two servers without RTDB_MULTI_INSTANCE=true splits writes \
+     and realtime pushes, so this process is exiting. Set RTDB_MULTI_INSTANCE=true on every \
+     replica to run more than one, or stop the other process"
+}
+
+/// RT-049: with `RTDB_TRUSTED_PROXY=true` and no `RTDB_TRUSTED_PROXY_CIDRS`,
+/// forwarding headers are believed from every peer, so any client that can
+/// reach the port directly can spoof its IP and session-binding headers.
+fn trusted_proxy_without_cidrs_warning(
+    trusted_proxy: bool,
+    cidrs: &[(std::net::IpAddr, u8)],
+) -> Option<&'static str> {
+    (trusted_proxy && cidrs.is_empty()).then_some(
+        "RTDB_TRUSTED_PROXY=true with RTDB_TRUSTED_PROXY_CIDRS unset: forwarding \
+         headers are trusted from every peer, so a client that reaches this port \
+         directly can forge its IP; set RTDB_TRUSTED_PROXY_CIDRS to the proxy's \
+         address range",
+    )
 }
 
 /// Resolves on SIGINT or SIGTERM, whichever arrives first. If a signal
@@ -378,4 +457,68 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{already_serving_message, trusted_proxy_without_cidrs_warning};
+
+    #[test]
+    fn already_serving_message_names_the_flag() {
+        assert!(already_serving_message().contains("RTDB_MULTI_INSTANCE"));
+    }
+
+    #[test]
+    fn warns_only_when_trusted_proxy_has_no_cidrs() {
+        let cidr = (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)),
+            8,
+        );
+        let warning = trusted_proxy_without_cidrs_warning(true, &[]).unwrap_or_default();
+        assert!(warning.contains("RTDB_TRUSTED_PROXY_CIDRS"));
+        assert!(trusted_proxy_without_cidrs_warning(true, &[cidr]).is_none());
+        assert!(trusted_proxy_without_cidrs_warning(false, &[]).is_none());
+        assert!(trusted_proxy_without_cidrs_warning(false, &[cidr]).is_none());
+    }
+
+    /// Both long-lived services of the shipped compose file must cap their
+    /// container logs: an unbounded `json-file` log grows by megabytes per
+    /// second under a write flood (RT-072).
+    #[test]
+    fn shipped_compose_rotates_container_logs() {
+        let compose = include_str!("../../docker-compose.yml");
+        for service in ["postgres", "server"] {
+            let block = service_block(compose, service)
+                .unwrap_or_else(|| panic!("{service} service missing from docker-compose.yml"));
+            assert!(
+                block.contains("logging:"),
+                "{service} has no logging section"
+            );
+            assert!(
+                block.contains("max-size:"),
+                "{service} log size is not capped"
+            );
+            assert!(
+                block.contains("max-file:"),
+                "{service} log file count is not capped"
+            );
+        }
+    }
+
+    /// The body of one top-level compose service: every line up to the next
+    /// service or top-level key.
+    fn service_block(compose: &str, service: &str) -> Option<String> {
+        let mut lines = compose.lines();
+        lines.find(|line| *line == format!("  {service}:"))?;
+        Some(
+            lines
+                .take_while(|line| {
+                    line.is_empty()
+                        || line.starts_with("    ")
+                        || (line.starts_with("  ") && line.trim_start().starts_with('#'))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
 }

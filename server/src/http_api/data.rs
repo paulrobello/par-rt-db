@@ -336,6 +336,9 @@ pub(crate) async fn mutate_handler(
     if principal.is_read_only() {
         return Err(RtDbError::forbidden("read-only token cannot mutate"));
     }
+    if let Some(key) = body.idempotency_key.as_deref() {
+        crate::txn::validate_idempotency_key(key)?;
+    }
     check_http_rate_limits_mutate(
         &state,
         &principal,

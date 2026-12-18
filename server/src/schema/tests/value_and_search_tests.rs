@@ -445,6 +445,26 @@ fn int64_field_validates_decimal_string_in_i64_range() {
     assert!(!validate_value(&ty, &serde_json::json!(42))); // must be a string, not a JSON number
 }
 
+// RT-052: an int64 has exactly one wire spelling — the canonical decimal form.
+#[test]
+fn int64_field_rejects_non_canonical_spellings() {
+    let ty = FieldType::Int64;
+    for bad in [
+        "+5", "+0", "005", "00", "-0", "-00", "-05", "", "-", " 5", "5 ",
+    ] {
+        assert!(
+            !validate_value(&ty, &serde_json::json!(bad)),
+            "{bad:?} must be rejected"
+        );
+    }
+    for good in ["0", "5", "-5", "10", "100"] {
+        assert!(
+            validate_value(&ty, &serde_json::json!(good)),
+            "{good:?} must be accepted"
+        );
+    }
+}
+
 #[test]
 fn indexed_column_type_rejects_new_non_indexable_types() {
     assert!(indexed_column_type(&FieldType::Bytes).is_err());

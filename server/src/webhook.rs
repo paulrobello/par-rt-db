@@ -11,8 +11,9 @@
 //! at-least-once to the registered URL with exponential backoff (capped) and a
 //! hard attempt ceiling.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::Rng;
@@ -20,6 +21,8 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::Serialize;
 use sqlx::PgPool;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 
 use crate::db::now_ms;
 use crate::error::RtDbError;
@@ -34,9 +37,13 @@ const MAX_ATTEMPTS: i32 = 6;
 /// endpoint does not park a row for the lifetime of the process.
 const BACKOFF_CAP_MS: i64 = 5 * 60 * 1000;
 
-/// Per-delivery HTTP timeout. Bounded so a slow endpoint cannot stall the
-/// worker's single-threaded drain loop indefinitely.
+/// Per-delivery HTTP timeout. Bounded so a hung endpoint releases its
+/// webhook's delivery task instead of holding it indefinitely.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum webhooks delivering at once. Each webhook delivers its own rows
+/// sequentially, so one hung receiver cannot delay another webhook's rows.
+const DELIVERY_CONCURRENCY: usize = 32;
 
 /// Poll interval for the delivery worker. Short enough that a freshly-enqueued
 /// row is picked up promptly; long enough that an idle worker does not spin.
@@ -65,9 +72,10 @@ fn op_kind_name(kind: OpKind) -> &'static str {
 }
 
 /// The JSON body POSTed to each registered webhook URL. Shape matches
-/// `op_feed::OpEvent` (`{db, table, docId, kind, ts, owner, seq, feedEpoch}`, camelCase) with a
+/// `op_feed::OpEvent` (`{db, table, docId, kind, ts, owner}`, camelCase) plus a
 /// `source` tag indicating which committer tap produced it (`"mutate"` or
-/// `"scheduled"`).
+/// `"scheduled"`). The body carries no `seq`/`feedEpoch`; the stable per-delivery
+/// identifier is the `X-Rtdb-Delivery-Id` request header (the outbox row id).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebhookPayload {
@@ -315,6 +323,20 @@ impl reqwest::dns::Resolve for WebhookDnsResolver {
     }
 }
 
+/// Trims `raw`, rejects control characters (CR/LF/NUL/tab inside the string are
+/// stripped or reinterpreted by the WHATWG parser, so the stored text would
+/// differ from the URL requests actually go to), and returns the parsed,
+/// normalized form to store and validate.
+pub fn normalize_webhook_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.chars().any(char::is_control) {
+        return Err("URL must not contain control characters".into());
+    }
+    url::Url::parse(raw)
+        .map(String::from)
+        .map_err(|e| format!("invalid URL: {e}"))
+}
+
 /// Validates a webhook target URL against the SSRF policy (SEC-001). When
 /// `allow_http` is true (dev flag `RTDB_WEBHOOK_ALLOW_HTTP`) the scheme check
 /// and the IP-range denylist are both relaxed so a developer may point a
@@ -331,6 +353,31 @@ impl reqwest::dns::Resolve for WebhookDnsResolver {
 ///     connection on a blocked IP (SEC-114); the worker's
 ///     `redirect(Policy::none())` closes the redirect bypass.
 pub async fn validate_webhook_url(url: &str, allow_http: bool) -> Result<(), String> {
+    let Some((host, port)) = check_webhook_url(url, allow_http)? else {
+        return Ok(());
+    };
+    // Hostname: resolve and reject if any address lands in a blocked range.
+    let resolved = tokio::net::lookup_host(format!("{host}:{port}"))
+        .await
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+    for addr in resolved {
+        if is_blocked_ip(addr.ip()) {
+            return Err(format!(
+                "'{host}' resolves to blocked IP {} (private/loopback/metadata)",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The synchronous half of [`validate_webhook_url`]: everything that needs no
+/// DNS. Shared with the delivery worker, which re-runs it on the stored URL for
+/// every POST so tightening `RTDB_WEBHOOK_ALLOW_HTTP` also governs webhooks
+/// registered while it was on (the connect-time resolver never sees IP-literal
+/// hosts). Returns `Some((host, port))` when the host is a name that still needs
+/// resolving, `None` when the URL is fully vetted.
+fn check_webhook_url(url: &str, allow_http: bool) -> Result<Option<(String, u16)>, String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URL must not contain embedded credentials".into());
@@ -358,7 +405,7 @@ pub async fn validate_webhook_url(url: &str, allow_http: bool) -> Result<(), Str
     // Dev escape hatch: skip the IP-range denylist entirely. Lets the
     // integration tests point at `http://127.0.0.1:<port>/...` receivers.
     if allow_http {
-        return Ok(());
+        return Ok(None);
     }
     // IP literal? Check directly with no DNS round-trip.
     let ip_literal = match parsed.host() {
@@ -372,25 +419,13 @@ pub async fn validate_webhook_url(url: &str, allow_http: bool) -> Result<(), Str
                 "host IP {ip} is in a blocked range (private/loopback/metadata)"
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
-    // Hostname: resolve and reject if any address lands in a blocked range.
     // Only https reaches here (the allow_http branch returned above), so the
     // default is always known; the port merely completes the DNS lookup key and
     // never affects which addresses resolve.
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let resolved = tokio::net::lookup_host(format!("{host}:{port}"))
-        .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    for addr in resolved {
-        if is_blocked_ip(addr.ip()) {
-            return Err(format!(
-                "'{host}' resolves to blocked IP {} (private/loopback/metadata)",
-                addr.ip()
-            ));
-        }
-    }
-    Ok(())
+    Ok(Some((host.to_string(), port)))
 }
 
 /// Enqueues one `webhook_deliveries` row per webhook matching any of `ops` on
@@ -495,92 +530,229 @@ pub async fn enqueue_for_ops(
     enqueue_for_ops_on(&mut conn, db, owner, source, ops).await
 }
 
-/// Selects up to [`DRAIN_BATCH`] due deliveries joined with their webhook URL
-/// and signing secret, POSTs each payload via reqwest with an
-/// `X-Rtdb-Signature` header (SEC-115), and updates the row to `delivered`
-/// (2xx) or bumps `attempts`/`last_error` and sets either `retrying` (under
-/// [`MAX_ATTEMPTS`]) or `failed` (at the ceiling). Returns the count processed.
-/// Best-effort per row: a single delivery's update failure is logged and the
-/// loop continues to the next row so one bad row cannot stall the outbox.
+/// One due delivery as selected by [`Dispatcher::dispatch`].
+type DueRow = (i64, i64, String, Option<String>, serde_json::Value, i32);
+
+/// Releases a webhook's in-flight mark and concurrency slot when its delivery
+/// task ends, including on panic.
+struct InFlightGuard {
+    webhooks: Arc<Mutex<HashSet<i64>>>,
+    webhook_id: i64,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.webhooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.webhook_id);
+    }
+}
+
+/// Selects due deliveries and POSTs them with one task per webhook. A task
+/// delivers its webhook's rows one after another in `next_attempt` order, so a
+/// webhook sees its events in order exactly as before, while webhooks run
+/// concurrently (bounded by [`DELIVERY_CONCURRENCY`]). A tick never waits on a
+/// delivery: a hung receiver holds only its own webhook's task, and a webhook
+/// with a task still running is skipped until that task finishes.
+struct Dispatcher {
+    pool: PgPool,
+    client: reqwest::Client,
+    allow_http: bool,
+    in_flight: Arc<Mutex<HashSet<i64>>>,
+    permits: Arc<Semaphore>,
+}
+
+impl Dispatcher {
+    fn new(pool: PgPool, client: reqwest::Client, allow_http: bool) -> Self {
+        Self {
+            pool,
+            client,
+            allow_http,
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            permits: Arc::new(Semaphore::new(DELIVERY_CONCURRENCY)),
+        }
+    }
+
+    /// Spawns one task per webhook that has due rows (up to [`DRAIN_BATCH`]
+    /// rows in total) and returns the task handles. Rows of a paused webhook
+    /// are not selected, so they stay pending until it is re-enabled.
+    async fn dispatch(&self) -> Result<Vec<JoinHandle<()>>, RtDbError> {
+        let busy: Vec<i64> = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        let rows: Vec<DueRow> = sqlx::query_as(
+            "SELECT d.id, d.webhook_id, w.url, w.secret, d.payload, d.attempts \
+             FROM rtdb.webhook_deliveries d \
+             JOIN rtdb.webhooks w ON w.id = d.webhook_id \
+             WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1 \
+               AND w.enabled AND d.webhook_id <> ALL($3) \
+             ORDER BY d.next_attempt, d.id \
+             LIMIT $2",
+        )
+        .bind(now_ms())
+        .bind(DRAIN_BATCH)
+        .bind(&busy)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut by_webhook: Vec<(i64, Vec<DueRow>)> = Vec::new();
+        for row in rows {
+            match by_webhook.iter().position(|(id, _)| *id == row.1) {
+                Some(i) => by_webhook[i].1.push(row),
+                None => by_webhook.push((row.1, vec![row])),
+            }
+        }
+
+        let mut handles = Vec::with_capacity(by_webhook.len());
+        for (webhook_id, group) in by_webhook {
+            let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+                break;
+            };
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(webhook_id);
+            let guard = InFlightGuard {
+                webhooks: self.in_flight.clone(),
+                webhook_id,
+                _permit: permit,
+            };
+            let pool = self.pool.clone();
+            let client = self.client.clone();
+            let allow_http = self.allow_http;
+            handles.push(tokio::spawn(async move {
+                let _guard = guard;
+                for (n, row) in group.into_iter().enumerate() {
+                    // Rows after the first were selected before earlier ones
+                    // finished; pausing the webhook must stop those too.
+                    if n > 0 && !webhook_enabled(&pool, row.1).await {
+                        break;
+                    }
+                    deliver_one(&pool, &client, allow_http, row).await;
+                }
+            }));
+        }
+        Ok(handles)
+    }
+}
+
+/// Whether webhook `id` still exists and is enabled. A read error counts as
+/// enabled so a database blip never silently drops queued deliveries.
+async fn webhook_enabled(pool: &PgPool, id: i64) -> bool {
+    match sqlx::query_scalar::<_, bool>("SELECT enabled FROM rtdb.webhooks WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(enabled) => enabled.unwrap_or(false),
+        Err(_) => true,
+    }
+}
+
+/// POSTs one delivery with an `X-Rtdb-Signature` header (SEC-115) and a stable
+/// `X-Rtdb-Delivery-Id` header (the outbox row id, constant across retries so a
+/// receiver can dedupe), then updates the row to `delivered` (2xx) or bumps
+/// `attempts`/`last_error` and sets either `retrying` (under [`MAX_ATTEMPTS`])
+/// or `failed` (at the ceiling). Best-effort: an update failure is logged so one
+/// bad row cannot stall the outbox.
+///
+/// The stored URL is re-checked against the SSRF policy first: turning
+/// `RTDB_WEBHOOK_ALLOW_HTTP` off must also stop webhooks registered while it
+/// was on, and the connect-time resolver never sees IP-literal hosts. A URL that
+/// fails the check is marked `failed` without any request being made.
 ///
 /// The body is serialized ONCE and the same bytes are both POSTed and
 /// HMAC'd, so the receiver can recompute the tag over exactly the bytes it
 /// received with no normalization ambiguity.
-async fn drain_once_with_client(
-    pool: &PgPool,
-    client: &reqwest::Client,
-) -> Result<usize, RtDbError> {
-    type DueRow = (i64, String, Option<String>, serde_json::Value, i32);
-    let rows: Vec<DueRow> = sqlx::query_as(
-        "SELECT d.id, w.url, w.secret, d.payload, d.attempts \
-         FROM rtdb.webhook_deliveries d \
-         JOIN rtdb.webhooks w ON w.id = d.webhook_id \
-         WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1 \
-         ORDER BY d.next_attempt \
-         LIMIT $2",
-    )
-    .bind(now_ms())
-    .bind(DRAIN_BATCH)
-    .fetch_all(pool)
-    .await?;
-
-    let count = rows.len();
-    for (id, url, secret, payload, attempts) in rows {
-        // Serialize once; these exact bytes are both sent and signed.
-        let body_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(err) => {
-                let msg = truncate_error(&format!("encode payload: {err}"));
-                mark_retry(pool, id, attempts, msg).await;
-                continue;
-            }
-        };
-        let ts = now_ms();
-        let mut req = client
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_bytes.clone());
-        match secret.as_deref() {
-            Some(s) if !s.is_empty() => {
-                req = req.header(
-                    "X-Rtdb-Signature",
-                    format!("t={ts},v1={}", compute_signature(s, ts, &body_bytes)),
-                );
-            }
-            // Should not happen after boot backfill, but degrade gracefully:
-            // deliver unsigned rather than drop the event. Receivers that
-            // require a signature will reject; the row retries and surfaces.
-            _ => tracing::warn!(
-                delivery_id = id,
-                "webhook delivery skipped signature: webhook has no secret"
-            ),
+async fn deliver_one(pool: &PgPool, client: &reqwest::Client, allow_http: bool, row: DueRow) {
+    let (id, _webhook_id, url, secret, payload, attempts) = row;
+    if let Err(reason) = check_webhook_url(&url, allow_http) {
+        mark_failed(
+            pool,
+            id,
+            attempts,
+            truncate_error(&format!("delivery blocked: {reason}")),
+        )
+        .await;
+        return;
+    }
+    // Serialize once; these exact bytes are both sent and signed.
+    let body_bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = truncate_error(&format!("encode payload: {err}"));
+            mark_retry(pool, id, attempts, msg).await;
+            return;
         }
-        let result = req.send().await;
-        let outcome = match result {
-            Ok(resp) if resp.status().is_success() => Ok(()),
-            Ok(resp) => Err(format!("HTTP {}", resp.status().as_u16())),
-            Err(err) => Err(format!("request error: {err}")),
-        };
-        match outcome {
-            Ok(()) => {
-                if let Err(err) = sqlx::query(
-                    "UPDATE rtdb.webhook_deliveries \
-                     SET status = 'delivered', last_error = NULL \
-                     WHERE id = $1",
-                )
-                .bind(id)
-                .execute(pool)
-                .await
-                {
-                    tracing::warn!(delivery_id = id, error = %err, "webhook: mark delivered failed");
-                }
+    };
+    let ts = now_ms();
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("X-Rtdb-Delivery-Id", id.to_string())
+        .body(body_bytes.clone());
+    match secret.as_deref() {
+        Some(s) if !s.is_empty() => {
+            req = req.header(
+                "X-Rtdb-Signature",
+                format!("t={ts},v1={}", compute_signature(s, ts, &body_bytes)),
+            );
+        }
+        // Should not happen after boot backfill, but degrade gracefully:
+        // deliver unsigned rather than drop the event. Receivers that
+        // require a signature will reject; the row retries and surfaces.
+        _ => tracing::warn!(
+            delivery_id = id,
+            "webhook delivery skipped signature: webhook has no secret"
+        ),
+    }
+    let outcome = match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => Err(format!("HTTP {}", resp.status().as_u16())),
+        Err(err) => Err(format!("request error: {err}")),
+    };
+    match outcome {
+        Ok(()) => {
+            if let Err(err) = sqlx::query(
+                "UPDATE rtdb.webhook_deliveries \
+                 SET status = 'delivered', last_error = NULL \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            {
+                tracing::warn!(delivery_id = id, error = %err, "webhook: mark delivered failed");
             }
-            Err(msg) => {
-                mark_retry(pool, id, attempts, truncate_error(&msg)).await;
-            }
+        }
+        Err(msg) => {
+            mark_retry(pool, id, attempts, truncate_error(&msg)).await;
         }
     }
-    Ok(count)
+}
+
+/// Marks a delivery `failed` immediately (no retry: the target can never become
+/// valid without an operator edit, after which `redeliver` re-pends the row).
+async fn mark_failed(pool: &PgPool, id: i64, attempts: i32, last_error: String) {
+    if let Err(err) = sqlx::query(
+        "UPDATE rtdb.webhook_deliveries \
+         SET attempts = $2, status = 'failed', last_error = $3 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(attempts + 1)
+    .bind(&last_error)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(delivery_id = id, error = %err, "webhook: mark failed failed");
+    }
 }
 
 /// Bumps `attempts`, computes backoff, and sets the row to `retrying` (under
@@ -613,16 +785,46 @@ async fn mark_retry(pool: &PgPool, id: i64, attempts: i32, last_error: String) {
     }
 }
 
-/// One drain pass with a freshly-built HTTP client. Exposed for tests so the
-/// full enqueue → drain → receiver round-trip can be exercised without running
-/// the infinite worker loop. The worker itself reuses one client across ticks
-/// via `drain_once_with_client` to avoid reconnect churn. The client is built
-/// with `redirect(Policy::none())` so a 3xx response is surfaced as the
+/// One drain pass with a freshly-built HTTP client: dispatches every due
+/// delivery and waits for them all. Exposed for tests so the full enqueue →
+/// drain → receiver round-trip can be exercised without running the infinite
+/// worker loop. `allow_http` mirrors `Config::webhook_allow_http`. The client is
+/// built with `redirect(Policy::none())` so a 3xx response is surfaced as the
 /// delivery's terminal status instead of being followed — a redirect to an
 /// internal host is the SSRF bypass vector (SEC-001).
-pub async fn drain_once(pool: &PgPool) -> Result<usize, RtDbError> {
-    let client = build_delivery_client()?;
-    drain_once_with_client(pool, &client).await
+pub async fn drain_once(pool: &PgPool, allow_http: bool) -> Result<usize, RtDbError> {
+    let dispatcher = Dispatcher::new(pool.clone(), build_delivery_client()?, allow_http);
+    let handles = dispatcher.dispatch().await?;
+    let count = handles.len();
+    for handle in handles {
+        if let Err(err) = handle.await {
+            tracing::warn!(error = %err, "webhook delivery task failed");
+        }
+    }
+    Ok(count)
+}
+
+/// Test support: runs the delivery path for one row without the due-row
+/// selection of [`drain_once`]. Every test process drains the shared outbox,
+/// so a test of the delivery-time URL policy needs a row that no other process
+/// selects and a direct call into the single-row delivery.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn deliver_row_for_test(
+    pool: &PgPool,
+    allow_http: bool,
+    delivery_id: i64,
+) -> Result<(), RtDbError> {
+    let row: DueRow = sqlx::query_as(
+        "SELECT d.id, d.webhook_id, w.url, w.secret, d.payload, d.attempts \
+         FROM rtdb.webhook_deliveries d \
+         JOIN rtdb.webhooks w ON w.id = d.webhook_id \
+         WHERE d.id = $1",
+    )
+    .bind(delivery_id)
+    .fetch_one(pool)
+    .await?;
+    deliver_one(pool, &build_delivery_client()?, allow_http, row).await;
+    Ok(())
 }
 
 /// Builds the webhook-delivery `reqwest::Client`: bounded timeout, **no
@@ -647,12 +849,13 @@ fn build_delivery_client() -> Result<reqwest::Client, RtDbError> {
         })
 }
 
-/// The delivery worker loop: drain, sleep `WORKER_POLL_INTERVAL`, repeat.
-/// Never panics — every drain error is logged and the loop continues, so a
-/// transient DB or network blip does not kill the worker. Runs until the
-/// process exits (the task is `tokio::spawn`ed at boot when webhooks are
-/// enabled).
-pub async fn run_delivery_worker(pool: PgPool) {
+/// The delivery worker loop: dispatch due deliveries, sleep
+/// `WORKER_POLL_INTERVAL`, repeat. Deliveries run in spawned tasks, so a tick
+/// never waits on a slow receiver. Never panics — every dispatch error is logged
+/// and the loop continues, so a transient DB or network blip does not kill the
+/// worker. Runs until the process exits (the task is `tokio::spawn`ed at boot
+/// when webhooks are enabled). `allow_http` is `Config::webhook_allow_http`.
+pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
     let client = match build_delivery_client() {
         Ok(c) => c,
         Err(err) => {
@@ -660,13 +863,23 @@ pub async fn run_delivery_worker(pool: PgPool) {
             return;
         }
     };
-    let pool = Arc::new(pool);
+    let dispatcher = Dispatcher::new(pool, client, allow_http);
     loop {
-        if let Err(err) = drain_once_with_client(&pool, &client).await {
+        if let Err(err) = dispatcher.dispatch().await {
             tracing::warn!(error = %err, "webhook delivery drain failed");
         }
         tokio::time::sleep(WORKER_POLL_INTERVAL).await;
     }
+}
+
+/// [`run_delivery_worker_with`] reading `RTDB_WEBHOOK_ALLOW_HTTP` from the
+/// environment with `Config::from_env`'s spellings (`true`/`1`/`yes`); anything
+/// else, including unset, is the strict production posture.
+pub async fn run_delivery_worker(pool: PgPool) {
+    let allow_http = std::env::var("RTDB_WEBHOOK_ALLOW_HTTP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false);
+    run_delivery_worker_with(pool, allow_http).await;
 }
 
 /// Lists webhooks registered for `db`, ordered by id. Called by
@@ -1376,6 +1589,39 @@ mod tests {
         validate_webhook_url("https://203.0.113.10/hook", false)
             .await
             .expect("public IP literal with https is allowed");
+    }
+
+    #[test]
+    fn delivery_time_check_applies_the_ssrf_policy_without_dns() {
+        // allow_http off: http and IP-literal private targets are refused.
+        assert!(check_webhook_url("http://example.com/hook", false).is_err());
+        assert!(check_webhook_url("https://172.18.0.1:9092/hook", false).is_err());
+        assert!(check_webhook_url("https://[::1]/hook", false).is_err());
+        // A public https hostname still needs resolving; a public literal does not.
+        assert_eq!(
+            check_webhook_url("https://example.com/hook", false),
+            Ok(Some(("example.com".to_string(), 443)))
+        );
+        assert_eq!(
+            check_webhook_url("https://203.0.113.10/hook", false),
+            Ok(None)
+        );
+        // allow_http on: the dev hatch accepts the same private http target.
+        assert_eq!(
+            check_webhook_url("http://172.18.0.1:9092/hook", true),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn normalize_webhook_url_rejects_control_characters_and_normalizes() {
+        assert!(normalize_webhook_url("http://h/f\r\nX: y").is_err());
+        assert!(normalize_webhook_url("http://h/\0").is_err());
+        assert!(normalize_webhook_url("http://h/a\tb").is_err());
+        assert_eq!(
+            normalize_webhook_url("  HTTP://Example.COM  ").as_deref(),
+            Ok("http://example.com/")
+        );
     }
 
     // ===================== SEC-115 delivery signing =====================

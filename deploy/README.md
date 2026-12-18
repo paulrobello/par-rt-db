@@ -22,6 +22,7 @@ VPS and no reverse proxy is needed — TLS is terminated at Cloudflare's edge.
 - [Database role privilege](#database-role-privilege)
 - [Collation](#collation)
 - [Subscription-invalidation observability](#subscription-invalidation-observability)
+- [Container logs](#container-logs)
 - [Monitoring](#monitoring)
 - [Tracing (OpenTelemetry / OTLP, ENH-018)](#tracing-opentelemetry--otlp-enh-018)
 - [Secrets (`/docker/par-rt-db/.env`, not committed)](#secrets-dockerpar-rt-dbenv-not-committed)
@@ -614,6 +615,14 @@ anything above 0.5 in amber. Remediation levers, in order of effectiveness:
   many subscriptions a database can hold, capping the worst-case fan-out per
   committer turn.
 
+## Container logs
+
+`docker-compose.yml` caps the `server` and `postgres` containers' `json-file`
+logs at 5 files of 50 MB each (RT-072). `RUST_LOG=debug` or `trace` logs every
+SQL statement (sqlx `db.statement`) and can write megabytes per second under
+load, so a raised level fills that window within minutes and drops older lines.
+Keep `RUST_LOG=info` (the default) and lower it again after a diagnosis.
+
 ## Monitoring
 
 `GET /metrics` is the Prometheus scrape endpoint — plain text exposition,
@@ -1060,6 +1069,14 @@ Restore produces a verified `rtdb_restored_<stamp>` database alongside the live
 
 Credentials for `createdb`/`pg_restore` travel via the `PG*` env vars, never on
 the argv.
+
+The dump carries the source deployment's `rtdb_config` row (allowed origins,
+quotas, rate-limit ceilings), which would override the target's env on every
+boot. The restore therefore replaces the restored database's row with the live
+database's own (and leaves none if the live database has none), so a cutover
+never silently changes CORS origins or limits. The dump still carries the
+source's Postgres role password and `rtdb_auth` rows; `POSTGRES_PASSWORD` must
+match the role inside the data directory you restore a volume snapshot from.
 
 ## Troubleshooting
 

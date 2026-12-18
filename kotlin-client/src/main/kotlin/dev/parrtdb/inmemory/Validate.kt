@@ -18,8 +18,8 @@ fun isHexId(v: JsonElement): Boolean {
     return s.length == 32 && s.all { it in '0'..'9' || it in 'a'..'f' }
 }
 
-/** True for a strict `-?digits` decimal string within the i64 range (the canonical int64 wire form). */
-fun isInt64String(v: JsonElement): Boolean = strOf(v)?.let { parseI64(it) != null } ?: false
+/** True for the canonical decimal spelling of an i64 (RT-052): `+5`, `005`, `-0` and padded values are rejected. */
+fun isInt64String(v: JsonElement): Boolean = strOf(v)?.let { parseCanonicalI64(it) != null } ?: false
 
 /** True for base64 alphabet with 0-2 trailing `=` and a length that is a multiple of 4. */
 fun isBase64String(v: JsonElement): Boolean {
@@ -166,7 +166,7 @@ fun checkConstraintsForField(table: TableDef, field: String, value: JsonElement)
             if (fc.max != null && v > jsonNumberF64(fc.max)) violate("max")
         }
         "int64" -> {
-            val v = strOf(value)?.let { parseI64(it) } ?: return
+            val v = strOf(value)?.let { parseCanonicalI64(it) } ?: return
             if (fc.min != null) runCatching { jsonNumberI64(fc.min) }.getOrNull()?.let { if (v < it) violate("min") }
             if (fc.max != null) runCatching { jsonNumberI64(fc.max) }.getOrNull()?.let { if (v > it) violate("max") }
         }

@@ -3,12 +3,14 @@
 //! batch, dead credentials drop their subscriptions, transient failures retain
 //! but suppress this pass's pushes (fail-closed).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use futures::StreamExt;
+use sqlx::PgPool;
 
-use super::{DbSubs, FAN_OUT_CONCURRENCY, SubEntry};
+use super::{ConnId, DbSubs, FAN_OUT_CONCURRENCY, SubEntry};
 use crate::error::RtDbError;
+use crate::protocol::ServerMessage;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostLive {
@@ -151,4 +153,106 @@ pub(super) fn session_may_push(entry: &SubEntry, states: &HashMap<String, HostLi
         None => true,
         Some(hash) => states.get(hash) == Some(&HostLive::Live),
     }
+}
+
+/// The machine-token id behind a subscription, `None` for user, admin and
+/// internal subscriptions.
+fn machine_token_id(entry: &SubEntry) -> Option<&str> {
+    match entry.live_principal.as_ref()? {
+        crate::auth::Principal::Machine { token_id, .. } => Some(token_id),
+        crate::auth::Principal::User { .. } => None,
+    }
+}
+
+/// Whether a token's CURRENT allowlist (empty or absent = unrestricted) leaves
+/// `table` readable.
+pub(super) fn table_in_scope(tables: Option<&[String]>, table: &str) -> bool {
+    tables.is_none_or(|list| list.is_empty() || list.iter().any(|t| t == table))
+}
+
+/// Outcome of re-reading the machine tokens' live allowlists for one fan-out
+/// pass (RT-043): the allowlist is captured on the subscription at subscribe
+/// time, so a `PATCH /admin/token/{id}` narrowing it would otherwise leave the
+/// subscription pushing rows of a table the token no longer reads.
+#[derive(Default)]
+pub(super) struct TokenScope {
+    denied: HashSet<(ConnId, String)>,
+    /// The allowlist lookup failed: machine-token pushes are suppressed this
+    /// pass (fail closed) while the subscriptions are retained.
+    unknown: bool,
+}
+
+pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
+    let ids: Vec<String> = entries
+        .values()
+        .filter_map(machine_token_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        return TokenScope::default();
+    }
+    let live = match crate::auth::tokens::live_tables_many(pool, &ids).await {
+        Ok(live) => live,
+        Err(error) => {
+            tracing::warn!(error = %error, "token scope lookup failed; suppressing machine-token pushes this pass");
+            return TokenScope {
+                denied: HashSet::new(),
+                unknown: true,
+            };
+        }
+    };
+    let denied = entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let tables = live.get(machine_token_id(entry)?)?;
+            (!table_in_scope(tables.as_deref(), &entry.query.table)).then(|| key.clone())
+        })
+        .collect();
+    TokenScope {
+        denied,
+        unknown: false,
+    }
+}
+
+/// Ends a subscription whose table left its token's allowlist, with the same
+/// `subscribeErr` FORBIDDEN a fresh subscribe on that table gets. The error
+/// takes the subscription's outbound slot, so a push still waiting in the
+/// connection's queue is replaced by it rather than delivered.
+pub(super) fn end_out_of_scope(entries: &mut DbSubs, key: &(ConnId, String)) {
+    if let Some(entry) = entries.remove(key) {
+        let _ = entry.tx.send_coalesced(
+            &entry.slot,
+            ServerMessage::SubscribeErr {
+                query_id: key.1.clone(),
+                error: RtDbError::forbidden("token is not scoped for this table"),
+            },
+        );
+    }
+}
+
+pub(super) fn apply_token_scope(entries: &mut DbSubs, scope: &TokenScope) {
+    for key in &scope.denied {
+        end_out_of_scope(entries, key);
+    }
+}
+
+pub(super) fn token_may_push(entry: &SubEntry, scope: &TokenScope) -> bool {
+    !scope.unknown || machine_token_id(entry).is_none()
+}
+
+/// Every subscription of `token_id` whose table is outside `tables`.
+pub(super) fn out_of_scope_keys(
+    entries: &DbSubs,
+    token_id: &str,
+    tables: Option<&[String]>,
+) -> Vec<(ConnId, String)> {
+    entries
+        .iter()
+        .filter(|(_, entry)| {
+            machine_token_id(entry) == Some(token_id) && !table_in_scope(tables, &entry.query.table)
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
 }

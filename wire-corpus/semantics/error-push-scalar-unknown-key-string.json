@@ -1,0 +1,30 @@
+{
+  "name": "error-push-scalar-unknown-key-string",
+  "$comment": "RT-066: the unknown-key rule covers every scalar tag, not only int64: {\"type\":\"string\",\"optional\":true} fails the push with BAD_REQUEST (code-only assertion).",
+  "schema": {
+    "tables": {
+      "things": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string",
+            "optional": true
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "pushError": {
+    "code": "BAD_REQUEST"
+  }
+}

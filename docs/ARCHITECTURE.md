@@ -673,6 +673,31 @@ service, and no second writer. Everything below is inert in a single-instance
 deploy: the publish taps skip the NOTIFY calls and the listener tasks are never
 spawned.
 
+### The single-instance boot guard
+
+In a single-instance deploy the one-writer-per-database invariant rests on
+there being one process, so the binary enforces that itself
+(`single_instance.rs`, called from `main` before the pool, the state or the
+listener exist). Before serving, the process opens one dedicated connection
+and takes a session-level `pg_try_advisory_lock` whose key is the low 8 bytes
+of SHA-256 over the database name and `RTDB_PUBLIC_URL`: the same deployment
+derives the same key, two deployments sharing one Postgres derive different
+keys, and no credential feeds the hash because advisory lock keys are visible
+in `pg_locks`. A process that finds the lock held logs an error naming
+`RTDB_MULTI_INSTANCE` and exits non-zero without serving.
+
+The lock lives and dies with its connection, so a supervisor task probes it
+every five seconds with a `pg_locks` check for that backend. When the probe
+fails, the guard retries on a fresh connection (four attempts, 500 ms apart,
+because Postgres can release a session's locks a moment after the backend
+dies). If another process holds the lock by then, the guard cancels a token
+that `main` merges into its shutdown signal: the normal graceful drain runs
+and the process exits non-zero. It never keeps serving without the lock.
+
+The guard lives in the binary, not in `AppState`, so the test harness (many
+in-process states against one Postgres) and deployments that run several
+independent instances on one Postgres are unaffected.
+
 ### The ownership lease
 
 `committer/lease.rs`. `db_ownership_key(db)` derives a stable `i64` from the
@@ -828,6 +853,13 @@ idempotent by construction.
 What the *client* observes is still ambiguous in the timeout window — the write
 may have committed even though the caller saw `CONFLICT`. A caller that must
 distinguish the two sends its own idempotency key and retries with it.
+
+The request fingerprint hashes the transaction with integral floats rewritten
+as integers (`1` and `1.0` are the same payload) and serializes object keys in sorted order.
+A keyed retry that straddles a deploy of that format inside the dedup TTL
+answers `IDEMPOTENCY_MISMATCH` instead of replaying, and never applies the
+write twice. A caller key is limited to 256 bytes (`BAD_REQUEST` beyond it)
+and the mismatch message echoes at most 64 escaped characters of it.
 
 ### Cross-replica subscription invalidation
 
@@ -1520,6 +1552,13 @@ move — no behavior changed.
   paths (ENH-047; the other arms best-effort post-commit), and a boot worker
   drains the outbox via reqwest POSTs with exponential
   backoff (at-least-once); admin CRUD at `/admin/db/{db}/webhooks`.
+  Deliveries to different webhooks run concurrently (one task per webhook, up
+  to 32 at a time) while one webhook's rows stay in order. A webhook with
+  `enabled=false` is skipped, so its queued rows stay pending until it is
+  re-enabled. Each POST carries `X-Rtdb-Delivery-Id` (the outbox row id),
+  stable across retries, as the receiver's dedupe key. Delivery re-applies the
+  URL policy, so with `RTDB_WEBHOOK_ALLOW_HTTP=false` an existing http or
+  private-IP webhook fails with "delivery blocked" instead of being called.
 
 ### Admin CSRF
 
@@ -1581,6 +1620,12 @@ requires a typed `confirm == name`. **`CREATEDB` privilege** is required on
 the DB role (new — the server previously only ran `CREATE SCHEMA`/
 `CREATE EXTENSION`). Credentials travel via `PG*` env, never argv.
 
+The dump carries the source deployment's `rtdb_config` hot-config row, which
+would override the target's env on every boot. Restore therefore replaces the
+restored database's `rtdb_config` row with the live database's row, or removes
+it when the live database has none, so a restored deployment keeps its own hot
+config (`deploy/README.md` has the operator-facing text).
+
 ## Hot config and dynamic CORS
 
 `config/` (hot config defined in `config/hot.rs`, constructed into `AppState` by `state.rs`). Ten settings — `allowed_origins`, `session_ttl_days`,
@@ -1637,10 +1682,18 @@ exposition — SEC-205 scopes the export (it carries `rtdb_build_info`) like
 `/admin/metrics` — see `prometheus_metrics_handler`). Unset/empty/non-existent
 dir ⇒ API-only.
 
-A `from_fn` middleware sets `Cache-Control` from the response `Content-Type`
-(text/html → no-cache so a new deploy's index.html is always fetched;
-everything else → immutable) and wraps only the `ServeDir`, never the API
-routes. Same-origin ⇒ the dashboard needs no `allowed_origins` entry. In the
+Whether a path belongs to an API namespace (`/api`, `/admin`, `/auth`,
+`/share`, `/storage/`) is decided on a normalized form: percent-decoded once,
+lowercased, with empty and dot segments resolved, so `/API/query`,
+`/api%2fquery`, `//api/query` and `/x/../api/query` get the JSON `NOT_FOUND`
+rather than the SPA. The static service only reads, so any method other than
+GET and HEAD on a non-API path answers the JSON `METHOD_NOT_ALLOWED` envelope
+with `Allow: GET, HEAD`.
+
+A `from_fn` middleware sets `Cache-Control` from the response and wraps only
+the `ServeDir`, never the API routes: `text/html` responses (so a new deploy's
+index.html is always fetched), `/version.json` and any non-success response
+are `no-cache`, and every other successful asset is `immutable`. Same-origin ⇒ the dashboard needs no `allowed_origins` entry. In the
 docker deploy the SPA is **baked into the image** (the `dashboard` build stage
 in `Dockerfile` runs the bun/vite build and copies `dist/` to
 `/app/dashboard-dist`, which `RTDB_STATIC_DIR` points at) — so a frontend
@@ -1657,9 +1710,9 @@ default falls through to `GITHUB_SHA`, then `git`, then a timestamp-only
 version). In production builds the
 console fetches `/version.json` once at startup and every five minutes, and on
 a mismatch shows a dismissible "New version available · Reload" chip
-(`dashboard/src/lib/versionWatch.ts`). `version.json` is not `text/html`, so the
-cache middleware marks it `immutable` like every other asset. The check
-therefore fetches it with `cache: "no-store"` and a `?t=` stamp.
+(`dashboard/src/lib/versionWatch.ts`). `version.json` is
+served `no-cache` by the cache middleware, and the check still fetches it with
+`cache: "no-store"` and a `?t=` stamp.
 
 ## Performance characteristics
 

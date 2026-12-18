@@ -17,12 +17,12 @@ use subtle::ConstantTimeEq;
 
 use crate::AppState;
 use crate::auth::jwks;
-use crate::auth::provider::OAuthProvider;
 use crate::auth::provider::callback::{bearer_callback_close_response, callback_close_response};
 use crate::auth::provider::{
     DELIVERY_BEARER, claim_pending, merge_anon_into_real, set_outcome, stamp_session_capability,
     unconfigured_response,
 };
+use crate::auth::provider::{IDP_BODY_CAP, OAuthProvider, send_idp_json};
 use crate::auth::{self, ConflictStyle, ProviderIdentity, session};
 use crate::config::Config;
 use crate::error::RtDbError;
@@ -124,27 +124,18 @@ impl OAuthProvider for AppleProvider {
         // `verify_id_token`, so its authenticity no longer rests on the
         // transport. A future endpoint that accepts a client-supplied id_token
         // would therefore be safe to add on this path.
-        let token_resp: serde_json::Value = client
-            .post(Self::TOKEN_URL)
-            .form(&TokenExchangeRequest {
+        let token_resp: serde_json::Value = send_idp_json(
+            client.post(Self::TOKEN_URL).form(&TokenExchangeRequest {
                 client_id: &self.client_id,
                 client_secret: &client_secret,
                 code,
                 redirect_uri: &redirect_uri,
                 grant_type: "authorization_code",
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "apple token exchange request failed");
-                RtDbError::internal("apple token exchange failed")
-            })?
-            .json()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "apple token exchange response decode failed");
-                RtDbError::internal("apple token exchange failed")
-            })?;
+            }),
+            "apple token exchange failed",
+            IDP_BODY_CAP,
+        )
+        .await?;
 
         let id_token = token_resp
             .get("id_token")
@@ -158,7 +149,7 @@ impl OAuthProvider for AppleProvider {
                     .map(|m| m.keys().map(String::as_str).collect())
                     .unwrap_or_default();
                 tracing::warn!(present_keys = ?keys, "apple token exchange returned no id_token");
-                RtDbError::internal("apple token exchange failed")
+                RtDbError::bad_request("apple token exchange failed")
             })?;
 
         let claims = verify_id_token(&client, id_token, &self.client_id).await?;
@@ -344,7 +335,8 @@ fn parse_identity(value: serde_json::Value) -> Result<AppleIdentity, RtDbError> 
 /// (`response_mode=form_post`).
 #[derive(Deserialize)]
 pub(super) struct AppleCallbackForm {
-    code: String,
+    code: Option<String>,
+    error: Option<String>,
     state: String,
 }
 
@@ -380,9 +372,17 @@ pub(super) async fn apple_callback(
         return unconfigured_response(AppleProvider::name());
     };
 
+    let code = match form.code.as_deref() {
+        Some(code) if form.error.is_none() => code,
+        _ => {
+            set_outcome(&state, &form.state, None).await;
+            return crate::auth::provider::callback::login_denied_error().into_response();
+        }
+    };
+
     let secure = state.config.cookie_secure
         || crate::auth::cookie::request_is_secure(&headers, state.config.trusted_proxy);
-    match provider.complete_login(&state, &form.code).await {
+    match provider.complete_login(&state, code).await {
         Ok(token) => {
             // FM-27: merge the anon footprint into the real account before the
             // terminal outcome is recorded (see merge_anon_into_real).

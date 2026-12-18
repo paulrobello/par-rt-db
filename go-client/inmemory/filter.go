@@ -239,7 +239,7 @@ func validateJSONBComparisonValue(field string, ty *FieldType, value wire.JSONVa
 		// server binds exact ::int8/i64; the old ::float8 cast rounded past
 		// 2^53). Non-numeric strings and fractions stay rejected.
 		if s, isStr := value.(wire.String); isStr {
-			_, ok = parseI64(string(s))
+			_, ok = parseCanonicalI64(string(s))
 		} else if n, isNum := value.(wire.Number); isNum {
 			if _, parsed := parseI64(jsonNumberText(n)); parsed {
 				ok = true

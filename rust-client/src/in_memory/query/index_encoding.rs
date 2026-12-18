@@ -167,7 +167,7 @@ pub fn coerce_index_value(
             // only validate that it parses as `i64` (mirrors `is_int64_string`).
             // RT-002: an integral JSON number is accepted too, matching the
             // server's `eq_bind_for` and the unindexed jsonb path.
-            let ok = value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some()
+            let ok = value.as_str().and_then(parse_canonical_i64).is_some()
                 || value.as_i64().is_some()
                 || value
                     .as_f64()

@@ -94,11 +94,15 @@ fn is_valid_id(value: &serde_json::Value) -> bool {
     }
 }
 
+/// An int64 is the canonical decimal spelling of an `i64`: the string must
+/// equal its own parsed value's `to_string()` (RT-052), so `+5`, `005`, `-0`
+/// are rejected and every value has exactly one wire form.
+pub(crate) fn parse_canonical_int64(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok().filter(|n| n.to_string() == s)
+}
+
 fn is_valid_int64(value: &serde_json::Value) -> bool {
-    match value.as_str() {
-        Some(s) => s.parse::<i64>().is_ok(),
-        None => false,
-    }
+    value.as_str().and_then(parse_canonical_int64).is_some()
 }
 
 fn is_valid_base64(value: &serde_json::Value) -> bool {

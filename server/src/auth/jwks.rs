@@ -23,6 +23,7 @@ use base64::Engine;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use moka::future::Cache;
 
+use crate::auth::provider::{JWKS_BODY_CAP, send_idp_json};
 use crate::error::RtDbError;
 
 static JWKS_CACHE: LazyLock<Cache<String, Arc<serde_json::Value>>> = LazyLock::new(|| {
@@ -52,20 +53,8 @@ pub async fn fetch(
     if let Some(cached) = JWKS_CACHE.get(url).await {
         return Ok(cached);
     }
-    let jwks: serde_json::Value = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(url = %url, error = %err, "JWKS fetch request failed");
-            RtDbError::internal(generic_message)
-        })?
-        .json()
-        .await
-        .map_err(|err| {
-            tracing::warn!(url = %url, error = %err, "JWKS decode failed");
-            RtDbError::internal(generic_message)
-        })?;
+    let jwks: serde_json::Value =
+        send_idp_json(http.get(url), generic_message, JWKS_BODY_CAP).await?;
     let jwks = Arc::new(jwks);
     JWKS_CACHE.insert(url.to_string(), Arc::clone(&jwks)).await;
     Ok(jwks)

@@ -295,7 +295,7 @@ pub(super) async fn bind_execute(
     sql: &str,
     binds: &[MigrateBind],
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), RtDbError> {
+) -> Result<(), sqlx::Error> {
     let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
     for b in binds {
         q = match b {
@@ -343,10 +343,9 @@ pub(super) fn coerce_value(cast: Cast, v: &serde_json::Value) -> Option<serde_js
         (Cast::ToNumber, Value::Number(_)) => Some(v.clone()),
         (Cast::ToNumber, Value::Bool(b)) => Some(serde_json::json!(if *b { 1.0 } else { 0.0 })),
         (Cast::ToNumber, _) => None,
-        (Cast::ToInt64, Value::String(s)) => s
-            .parse::<i64>()
-            .ok()
-            .map(|i| serde_json::json!(i.to_string())),
+        (Cast::ToInt64, Value::String(s)) => {
+            crate::schema::parse_canonical_int64(s).map(|i| serde_json::json!(i.to_string()))
+        }
         (Cast::ToInt64, Value::Number(n)) => n.as_i64().map(|i| serde_json::json!(i.to_string())),
         (Cast::ToInt64, _) => None,
         (Cast::ToBoolean, Value::String(s)) => match s.as_str() {

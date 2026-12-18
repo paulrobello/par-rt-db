@@ -290,7 +290,7 @@ private fun isInt64Field(ty: FieldType?): Boolean =
 /** The exact i64 reading of a stored int64-field value: the canonical
  *  decimal string (parsed exactly) or a JSON integer. null on anything else. */
 private fun i64DocValue(v: JsonElement): Long? {
-    strOf(v)?.let { return parseI64(it) }
+    strOf(v)?.let { return parseCanonicalI64(it) }
     val n = numOf(v) ?: return null
     // A JSON integer literal keeps its exact text, so i64-exact even past 2^53.
     return parseI64(n.content)
@@ -300,7 +300,7 @@ private fun i64DocValue(v: JsonElement): Long? {
  *  JSON integer, or an integral JSON double (null on fractional/overflow -
  *  the server rejects those at bind time). */
 private fun i64FilterValue(v: JsonElement): Long? {
-    strOf(v)?.let { return parseI64(it) }
+    strOf(v)?.let { return parseCanonicalI64(it) }
     return integralNumberValue(v)
 }
 

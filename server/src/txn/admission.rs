@@ -21,8 +21,8 @@ use crate::dsl::{Step, Transaction};
 use crate::error::RtDbError;
 
 use super::{
-    MAX_AFFECTED_ROWS_PER_TXN, MAX_BY_QUERY_STEPS_PER_TXN, MAX_STEPS, MutatePreamble,
-    STATEMENT_TIMEOUT_MS, count_steps, worst_case_affected,
+    MAX_AFFECTED_ROWS_PER_TXN, MAX_BY_QUERY_STEPS_PER_TXN, MAX_IDEMPOTENCY_KEY_BYTES, MAX_STEPS,
+    MutatePreamble, STATEMENT_TIMEOUT_MS, count_steps, worst_case_affected,
 };
 
 /// The admission verdict for one write turn (QA-001). `execute_txn_with_side`
@@ -47,6 +47,19 @@ pub(crate) enum TxnAdmission {
     /// [`run_mutate_preamble`] (a mismatch converts to `ReadOnly`), so
     /// nothing downstream of admission reads it.
     Admitted,
+}
+
+/// RT-058: rejects a caller idempotency key longer than
+/// [`MAX_IDEMPOTENCY_KEY_BYTES`] as a client error. Every transport reaches
+/// the committer's mutate arm, which calls this before the key is scoped,
+/// hashed, or bound into the dedup table.
+pub(crate) fn validate_idempotency_key(key: &str) -> Result<(), RtDbError> {
+    if key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(RtDbError::bad_request(format!(
+            "idempotencyKey exceeds the maximum of {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// The pure pre-transaction admission guards: database-name validation, the

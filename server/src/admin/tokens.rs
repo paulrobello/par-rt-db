@@ -51,13 +51,22 @@ pub(super) async fn mint_token(
     if !db::database_exists(&state.pool, &body.db).await? {
         return Err(RtDbError::bad_request("unknown database"));
     }
+    let tables = body.tables.filter(|tables| !tables.is_empty());
+    auth::tokens::validate_token_restrictions(
+        &state.pool,
+        &body.db,
+        Some(&body.name),
+        body.expires_at,
+        tables.as_deref(),
+    )
+    .await?;
     let (token_id, token) = auth::tokens::mint_token_with_schema_read(
         &state.pool,
         &body.db,
         &body.name,
         body.expires_at,
         body.read_only,
-        body.tables.as_deref(),
+        tables.as_deref(),
         body.host_capability.as_ref(),
         body.schema_read,
     )
@@ -90,7 +99,10 @@ pub(super) async fn revoke_token(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct UpdateTokenRequest {
-    tables: Vec<String>,
+    /// Required, but `null` and `[]` both mean no restriction (the same
+    /// reading mint-token gives them).
+    #[serde(deserialize_with = "Option::deserialize")]
+    tables: Option<Vec<String>>,
 }
 
 /// Updates a machine token's `tables` allowlist in place and returns the
@@ -103,11 +115,17 @@ pub(super) async fn update_token(
     ApiPath(token_id): ApiPath<String>,
     ApiJson(body): ApiJson<UpdateTokenRequest>,
 ) -> Result<Json<TokenRow>, RtDbError> {
-    let tables = if body.tables.is_empty() {
-        None
-    } else {
-        Some(body.tables)
+    let tables = body.tables.filter(|tables| !tables.is_empty());
+    let db_name: Option<(String,)> =
+        sqlx::query_as("SELECT db_name FROM rtdb_auth.machine_tokens WHERE id = $1")
+            .bind(&token_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((db_name,)) = db_name else {
+        return Err(RtDbError::not_found("unknown token id"));
     };
+    auth::tokens::validate_token_restrictions(&state.pool, &db_name, None, None, tables.as_deref())
+        .await?;
     type TokenRowDb = (
         String,
         String,
@@ -141,6 +159,11 @@ pub(super) async fn update_token(
     else {
         return Err(RtDbError::not_found("unknown token id"));
     };
+    state
+        .realtime
+        .subs
+        .revoke_out_of_scope(&db_name, &id, tables.as_deref())
+        .await;
     // Same fail-closed capability decode as the list route.
     let host_capability = capability
         .map(serde_json::from_value::<HostCapability>)

@@ -106,6 +106,16 @@ impl PresenceManager {
             .clone()
     }
 
+    /// `room` cut to `max_room_bytes` at a char boundary: what an error frame
+    /// may echo back, so an oversize name is never reflected whole.
+    pub fn clip_room(&self, room: &str) -> String {
+        let mut end = room.len().min(self.config.max_room_bytes);
+        while !room.is_char_boundary(end) {
+            end -= 1;
+        }
+        room[..end].to_string()
+    }
+
     fn validate_room(room: &str, cfg: &PresenceConfig) -> Result<(), RtDbError> {
         if room.is_empty() || room.len() > cfg.max_room_bytes {
             return Err(RtDbError::bad_request("invalid room name"));

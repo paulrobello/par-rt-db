@@ -48,8 +48,9 @@ use crate::txn::WriteSet;
 
 use decide::{Decision, decide};
 use liveness::{
-    apply_principal_liveness, apply_session_liveness, principal_liveness, principal_may_push,
-    session_liveness, session_may_push,
+    apply_principal_liveness, apply_session_liveness, apply_token_scope, end_out_of_scope,
+    out_of_scope_keys, principal_liveness, principal_may_push, session_liveness, session_may_push,
+    token_may_push, token_scope,
 };
 
 pub type ConnId = u64;
@@ -348,6 +349,25 @@ impl SubscriptionManager {
         db_subs.remove(&(conn, query_id.to_string()));
         // Empty shard is retained (lazy) — see the struct doc. Evicting here
         // would orphan a concurrently-registered subscription.
+    }
+
+    /// RT-043: after a token's allowlist changes, ends every subscription of
+    /// `token_id` on `db` whose table is no longer on it, each with a
+    /// `subscribeErr` FORBIDDEN. The fan-out path re-checks the live allowlist
+    /// as well, so a replica this call never reaches stops pushing too.
+    pub(crate) async fn revoke_out_of_scope(
+        &self,
+        db: &str,
+        token_id: &str,
+        tables: Option<&[String]>,
+    ) {
+        let Some(shard) = self.shard_get(db).await else {
+            return;
+        };
+        let mut db_subs = shard.lock().await;
+        for key in out_of_scope_keys(&db_subs, token_id, tables) {
+            end_out_of_scope(&mut db_subs, &key);
+        }
     }
 
     pub(crate) async fn authorize_host_push(
@@ -702,6 +722,9 @@ impl SubscriptionManager {
         .await;
         apply_session_liveness(&mut db_subs, &session_states);
 
+        let token_scopes = token_scope(pool, &db_subs).await;
+        apply_token_scope(&mut db_subs, &token_scopes);
+
         // Apply pass: the same bookkeeping as the former sequential loop,
         // driven from the reduced re-runs instead of an in-place iteration.
         for (key, verifying, rerun) in results {
@@ -761,6 +784,7 @@ impl SubscriptionManager {
 
             if !principal_may_push(entry, &principal_states)
                 || !session_may_push(entry, &session_states)
+                || !token_may_push(entry, &token_scopes)
             {
                 continue;
             }

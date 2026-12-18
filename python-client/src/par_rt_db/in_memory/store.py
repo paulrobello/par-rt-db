@@ -777,19 +777,17 @@ def is_hex_id(value: Any) -> bool:
     return all(c in "0123456789abcdef" for c in value)
 
 
+_CANONICAL_INT64_RE = re.compile(r"0|-?[1-9][0-9]*")
+
+
 def is_int64_string(value: Any) -> bool:
-    """``True`` iff ``value`` is a syntactically-valid integer string within
-    ``i64`` range (the wire form of an ``int64`` field)."""
-    if not isinstance(value, str):
+    """``True`` iff ``value`` is the canonical decimal spelling of an ``i64``
+    (the wire form of an ``int64`` field, server ``is_valid_int64``, RT-052):
+    ``^(0|-?[1-9][0-9]*)$`` within the i64 range, so ``+5``, ``005``, ``-0``
+    and padded values are rejected."""
+    if not isinstance(value, str) or _CANONICAL_INT64_RE.fullmatch(value) is None:
         return False
-    digits = value[1:] if value.startswith("-") else value
-    if not digits or not all("0" <= c <= "9" for c in digits):
-        return False
-    try:
-        int(value)
-        return True
-    except ValueError:
-        return False
+    return -(2**63) <= int(value) <= 2**63 - 1
 
 
 def is_base64_string(value: Any) -> bool:
@@ -1018,10 +1016,7 @@ def _check_constraints_for_field(table: TableDef, field: str, value: Any) -> Non
         if fc.max is not None and v > fc.max:
             raise violate("max")
     elif isinstance(base, _FInt64):
-        try:
-            v = int(value) if isinstance(value, str) else None
-        except ValueError:
-            v = None
+        v = int(value) if is_int64_string(value) else None
         if v is not None:
             if fc.min is not None and v < fc.min:
                 raise violate("min")

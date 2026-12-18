@@ -273,6 +273,65 @@ pub(crate) struct ManageResponse {
     ok: bool,
 }
 
+/// RT-061: a tables-restricted machine token may not manage (cancel, pause,
+/// resume) a job whose txn targets a table outside its allowlist. The
+/// allowlist is read live so a token PATCH governs the very next call. An
+/// unknown id falls through to the manage op's own no-op/404, and a stored
+/// txn that no longer parses fails closed.
+pub(crate) async fn authorize_job_scope(
+    state: &AppState,
+    principal: &crate::auth::Principal,
+    db: &str,
+    id: &str,
+) -> Result<(), RtDbError> {
+    let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
+        return Ok(());
+    }
+    scheduler::ensure_table_cached(&state.pool, db).await?;
+    if let Some(txn_json) = scheduler::job_txn(&state.pool, db, id).await? {
+        let txn: crate::dsl::Transaction = serde_json::from_value(txn_json).map_err(|err| {
+            tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
+            RtDbError::internal("failed to read scheduled txn")
+        })?;
+        crate::txn::authorize_txn_tables(&ctx, &txn)?;
+    }
+    Ok(())
+}
+
+/// RT-061: the schedules a principal may see. A tables-restricted machine
+/// token sees only jobs whose every step targets a table on its allowlist;
+/// every other principal sees them all. A stored txn that no longer parses is
+/// hidden from a restricted token (fail closed).
+pub(crate) async fn list_schedules_scoped(
+    state: &AppState,
+    principal: &crate::auth::Principal,
+    db: &str,
+) -> Result<Vec<ScheduleInfo>, RtDbError> {
+    let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    let mut schedules = scheduler::list_guarded(state, db).await?;
+    if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
+        return Ok(schedules);
+    }
+    crate::db::validate_db_name(db)?;
+    let schema = crate::ddl::pg_schema(db);
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, txn FROM \"{schema}\".scheduled_txns"
+    )))
+    .fetch_all(&state.pool)
+    .await?;
+    let visible: std::collections::HashSet<String> = rows
+        .into_iter()
+        .filter(|(_, txn_json)| {
+            serde_json::from_value::<crate::dsl::Transaction>(txn_json.clone())
+                .is_ok_and(|txn| crate::txn::authorize_txn_tables(&ctx, &txn).is_ok())
+        })
+        .map(|(id, _)| id)
+        .collect();
+    schedules.retain(|info| visible.contains(&info.id));
+    Ok(schedules)
+}
+
 /// Shared authorize-then-op body for the three boolean manage handlers: the
 /// bearer gate and RPM limiter here, then the transport-neutral
 /// [`scheduler::manage`] guard chain (ARC-303).
@@ -285,6 +344,7 @@ async fn run_manage_op(
 ) -> Result<Json<ManageResponse>, RtDbError> {
     let principal = authed(state, headers, db).await?;
     check_http_rate_limits(state, &principal, db).await?;
+    authorize_job_scope(state, &principal, db, id).await?;
     let ok = scheduler::manage(state, &principal, db, id, op).await?;
     Ok(Json(ManageResponse { ok }))
 }
@@ -334,6 +394,6 @@ pub(crate) async fn list_schedules_handler(
 ) -> Result<Json<ListResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
-    let schedules = scheduler::list_guarded(&state, &body.db).await?;
+    let schedules = list_schedules_scoped(&state, &principal, &body.db).await?;
     Ok(Json(ListResponse { schedules }))
 }

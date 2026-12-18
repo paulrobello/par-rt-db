@@ -1,0 +1,46 @@
+{
+  "name": "error-insert-int64-leading-zeros",
+  "$comment": "RT-052: an int64 has exactly one wire spelling, the canonical decimal form of its i64 (it parses as an i64 AND equals that value's to_string()). The zero-padded string \"005\" is a non-canonical spelling, so the insert fails with SCHEMA_VIOLATION. Other non-canonical spellings (+0, 00, -00, -05, trailing space) follow the same rule; int64-canonical-spellings-accepted pins the accepted neighbors.",
+  "schema": {
+    "tables": {
+      "counters": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "total": {
+            "type": "int64"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "txn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "counters",
+          "doc": {
+            "name": "a",
+            "total": "005"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "SCHEMA_VIOLATION"
+    }
+  }
+}

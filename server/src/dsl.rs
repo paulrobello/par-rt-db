@@ -305,7 +305,7 @@ pub(crate) fn eq_bind_for(ty: &FieldType, value: &serde_json::Value) -> Result<E
             .ok_or_else(|| RtDbError::bad_request("eq value must be a number")),
         "bigint" => value
             .as_str()
-            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(crate::schema::parse_canonical_int64)
             .or_else(|| value.as_i64())
             .or_else(|| integral_f64_to_i64(value))
             .map(EqBind::I64)

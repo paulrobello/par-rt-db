@@ -35,16 +35,20 @@ public func isHexId(_ value: JSONValue) -> Bool {
     return string.allSatisfy(isASCIILowerHex)
 }
 
-/// Mirrors validate.ts `isInt64String` — a strict `-?digits` decimal string
-/// within the i64 range (the canonical int64 wire form; a leading `+` is
-/// rejected exactly like Rust's `i64::from_str`).
+/// Mirrors validate.ts `isInt64String` (server `is_valid_int64`, RT-052) — the
+/// canonical decimal spelling of an i64: `^(0|-?[1-9][0-9]*)$` within the i64
+/// range. `+5`, `005`, `-0`, padded or signed zeros and whitespace-padded
+/// strings are rejected so every value has exactly one wire form.
 public func isInt64String(_ value: JSONValue) -> Bool {
     guard case let .string(string) = value else { return false }
     var digits = Substring(string)
     if digits.hasPrefix("-") {
         digits = digits.dropFirst()
     }
-    guard !digits.isEmpty, digits.allSatisfy(isASCIIDigit) else { return false }
+    guard let first = digits.first, digits.allSatisfy(isASCIIDigit) else { return false }
+    if first == "0" {
+        return string == "0"
+    }
     return Int64(string) != nil
 }
 
@@ -790,7 +794,7 @@ func checkConstraintsForField(_ table: TableDef, _ field: String, _ value: JSONV
     case .int64:
         // Server parses the decimal-string wire form to i64 and compares
         // exactly (bounds are integer-valued by push validation).
-        guard case let .string(text) = value, let parsed = Int64(text) else { return }
+        guard isInt64String(value), case let .string(text) = value, let parsed = Int64(text) else { return }
         let bound: (Double) -> Int64 = { raw in
             if raw >= Double(Int64.max) {
                 return Int64.max

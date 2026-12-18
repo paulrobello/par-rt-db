@@ -174,7 +174,7 @@ pub(super) async fn allowlist_write(
     if !db::database_exists(&state.pool, &body.db).await? {
         return Err(RtDbError::bad_request("unknown database"));
     }
-    let email = body.email.to_lowercase();
+    let email = crate::auth::normalize_operator_email(&body.email)?;
 
     match body.action.as_str() {
         "add" => {
@@ -278,10 +278,7 @@ pub(super) async fn add_admin(
     _headers: HeaderMap,
     ApiJson(body): ApiJson<AddAdminRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
-    let email = body.email.trim().to_lowercase();
-    if email.is_empty() {
-        return Err(RtDbError::bad_request("email is required"));
-    }
+    let email = crate::auth::normalize_operator_email(&body.email)?;
     // ON CONFLICT merge: keep any existing github_id if the new one is absent.
     sqlx::query(
         "INSERT INTO rtdb_auth.admins (email, github_id, added_at) VALUES ($1, $2, $3) \

@@ -86,7 +86,7 @@ pub(crate) fn compile_value_expr(
             };
             let l = compile_value_expr(left, table, start_pos, binds)?;
             let r = compile_value_expr(right, table, start_pos, binds)?;
-            format!("(({})::numeric {op} ({}))::numeric", l, r)
+            format!("(({})::numeric {op} ({})::numeric)::numeric", l, r)
         }
         ValueExpr::Coalesce { parts } => {
             let compiled: Vec<String> = parts

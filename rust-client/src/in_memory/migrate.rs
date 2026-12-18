@@ -548,7 +548,7 @@ fn coerce_value(cast: crate::wire::admin::Cast, v: &Value) -> Option<Value> {
         (Cast::ToNumber, Value::Number(_)) => Some(v.clone()),
         (Cast::ToNumber, Value::Bool(b)) => Some(json!(if *b { 1.0 } else { 0.0 })),
         (Cast::ToNumber, _) => None,
-        (Cast::ToInt64, Value::String(s)) => s.parse::<i64>().ok().map(|i| json!(i.to_string())),
+        (Cast::ToInt64, Value::String(s)) => parse_canonical_i64(s).map(|i| json!(i.to_string())),
         (Cast::ToInt64, Value::Number(n)) => n.as_i64().map(|i| json!(i.to_string())),
         (Cast::ToInt64, _) => None,
         (Cast::ToBoolean, Value::String(s)) => match s.as_str() {

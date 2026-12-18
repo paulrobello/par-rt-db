@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::auth::provider::OAuthProvider;
+use crate::auth::provider::{IDP_BODY_CAP, OAuthProvider, send_idp_json};
 use crate::auth::{self, ConflictStyle, ProviderIdentity, session};
 use crate::config::Config;
 use crate::error::RtDbError;
@@ -61,69 +61,48 @@ impl OAuthProvider for GithubProvider {
         let client = state.auth.http.clone();
         let redirect_uri = self.redirect_uri(&state.config.public_url);
 
-        let token_resp: serde_json::Value = client
-            .post(format!("{}/login/oauth/access_token", self.base_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(&TokenExchangeRequest {
-                client_id: &self.client_id,
-                client_secret: &self.client_secret,
-                code,
-                redirect_uri: &redirect_uri,
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github token exchange request failed");
-                RtDbError::internal("github token exchange failed")
-            })?
-            .json()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github token exchange response decode failed");
-                RtDbError::internal("github token exchange failed")
-            })?;
+        let token_resp: serde_json::Value = send_idp_json(
+            client
+                .post(format!("{}/login/oauth/access_token", self.base_url))
+                .header(reqwest::header::ACCEPT, "application/json")
+                .form(&TokenExchangeRequest {
+                    client_id: &self.client_id,
+                    client_secret: &self.client_secret,
+                    code,
+                    redirect_uri: &redirect_uri,
+                }),
+            "github token exchange failed",
+            IDP_BODY_CAP,
+        )
+        .await?;
 
         let access_token = parse_token_response(token_resp)?;
 
-        let user: GithubUser = client
-            .get(format!("{}/user", self.api_url))
-            .header(reqwest::header::USER_AGENT, "par-rt-db")
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {access_token}"),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github user fetch request failed");
-                RtDbError::internal("github user fetch failed")
-            })?
-            .json()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github user fetch response decode failed");
-                RtDbError::internal("github user fetch failed")
-            })?;
+        let user: GithubUser = send_idp_json(
+            client
+                .get(format!("{}/user", self.api_url))
+                .header(reqwest::header::USER_AGENT, "par-rt-db")
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {access_token}"),
+                ),
+            "github user fetch failed",
+            IDP_BODY_CAP,
+        )
+        .await?;
 
-        let emails: Vec<GithubEmail> = client
-            .get(format!("{}/user/emails", self.api_url))
-            .header(reqwest::header::USER_AGENT, "par-rt-db")
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {access_token}"),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github email fetch request failed");
-                RtDbError::internal("github email fetch failed")
-            })?
-            .json()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github email fetch response decode failed");
-                RtDbError::internal("github email fetch failed")
-            })?;
+        let emails: Vec<GithubEmail> = send_idp_json(
+            client
+                .get(format!("{}/user/emails", self.api_url))
+                .header(reqwest::header::USER_AGENT, "par-rt-db")
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {access_token}"),
+                ),
+            "github email fetch failed",
+            IDP_BODY_CAP,
+        )
+        .await?;
 
         let email = select_email(&emails)
             .ok_or_else(|| RtDbError::forbidden("no verified email"))?
@@ -191,8 +170,8 @@ struct GithubEmail {
 /// Extracts the access token from GitHub's token-exchange response. Happy
 /// path: `{"access_token": "...", ...}`. Error path: GitHub returns
 /// `{"error": "...", "error_description": "..."}` with no `access_token` —
-/// surfaced as a generic internal error so the OAuth error text never reaches
-/// the response body.
+/// surfaced as a generic 400 so the OAuth error text never reaches the
+/// response body.
 fn parse_token_response(value: serde_json::Value) -> Result<String, RtDbError> {
     match value.get("access_token").and_then(|v| v.as_str()) {
         Some(token) => Ok(token.to_string()),
@@ -205,7 +184,7 @@ fn parse_token_response(value: serde_json::Value) -> Result<String, RtDbError> {
                 .map(|m| m.keys().map(String::as_str).collect())
                 .unwrap_or_default();
             tracing::warn!(present_keys = ?keys, "github token exchange returned no access_token");
-            Err(RtDbError::internal("github token exchange failed"))
+            Err(RtDbError::bad_request("github token exchange failed"))
         }
     }
 }

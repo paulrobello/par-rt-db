@@ -164,6 +164,11 @@ struct SemanticsCase: Sendable, CustomStringConvertible {
 
     let stem: String
     let schema: SchemaDef
+    /// Set only on a `pushError` case whose schema JSON fails typed decoding
+    /// (RT-066: a scalar field type with an unknown key). The typed `SchemaDef`
+    /// is this client's schema parse, so a decode failure IS the push failing
+    /// with BAD_REQUEST — the engine is never reached.
+    var schemaDecodeError: String?
     let seed: [JSONValue]
     /// The error code a `pushError` case pins for the schema push itself —
     /// push is the whole case (seed/op/then/expect are authoring errors).
@@ -237,9 +242,16 @@ private func loadCase(stem: String) throws -> SemanticsCase {
             "\(stem): case `name` ('\(name)') must equal the filename stem ('\(stem)')"
         )
     }
-    let schema = try decodeWire(
-        SchemaDef.self, required(object, "schema", stem), "\(stem): schema"
-    )
+    let schemaJson = try required(object, "schema", stem)
+    var schemaDecodeError: String?
+    let schema: SchemaDef
+    do {
+        schema = try decodeWire(SchemaDef.self, schemaJson, "\(stem): schema")
+    } catch let failure as CorpusFailure where object["pushError"] != nil
+        && failure.message.contains("decode failure") {
+        schema = SchemaDef()
+        schemaDecodeError = failure.message
+    }
     // A `pushError` case asserts the schema PUSH itself fails (the value
     // carries the same `{code}` object `expect.error` does; only the code is
     // asserted, never the message). Push is the whole case — a stray
@@ -255,7 +267,8 @@ private func loadCase(stem: String) throws -> SemanticsCase {
             throw CorpusFailure("\(stem): pushError.code must be a string")
         }
         return try SemanticsCase(
-            stem: stem, schema: schema, seed: [], pushErrorCode: code,
+            stem: stem, schema: schema, schemaDecodeError: schemaDecodeError,
+            seed: [], pushErrorCode: code,
             opQuery: nil, opTxn: nil, opMigrate: nil, expect: nil,
             unordered: false, normalize: nil, expectNextCursor: nil,
             thenBlock: nil, skipReason: skipReason(object, stem),
@@ -687,28 +700,45 @@ private func armFreezeIfCase(_ client: InMemoryRtDbClient, _ corpusCase: Semanti
     client.readOnly = true
 }
 
+/// A pushError case asserts the push itself fails with the pinned code
+/// (only the code, never the message) — nothing else executes. A schema that
+/// fails typed decoding (RT-066) is this client's push-time BAD_REQUEST.
+private func runPushErrorCase(
+    _ corpusCase: SemanticsCase, wantCode: String, client: InMemoryRtDbClient
+) throws {
+    let caseName = corpusCase.stem
+    guard let want = ErrorCode(rawValue: wantCode) else {
+        throw CorpusFailure("\(caseName): pushError.code does not parse: \(wantCode)")
+    }
+    if corpusCase.schemaDecodeError != nil {
+        guard want == .badRequest else {
+            throw CorpusFailure(
+                "\(caseName): schema failed typed decoding (BAD_REQUEST), want \(wantCode)"
+            )
+        }
+        return
+    }
+    do {
+        try client.pushSchema(corpusCase.schema)
+    } catch let error as RtDbError {
+        guard error.code == want else {
+            throw CorpusFailure(
+                "\(caseName): push error code mismatch — got \(error.code.rawValue), "
+                    + "want \(wantCode) (engine message: \(error.message))"
+            )
+        }
+        return
+    }
+    throw CorpusFailure("\(caseName): pushError case — the push must fail")
+}
+
 private func runCase(_ corpusCase: SemanticsCase) throws {
     let caseName = corpusCase.stem
     let client = makeClient()
 
-    // A pushError case asserts the push itself fails with the pinned code
-    // (only the code, never the message) — nothing else executes.
     if let wantCode = corpusCase.pushErrorCode {
-        guard let want = ErrorCode(rawValue: wantCode) else {
-            throw CorpusFailure("\(caseName): pushError.code does not parse: \(wantCode)")
-        }
-        do {
-            try client.pushSchema(corpusCase.schema)
-        } catch let error as RtDbError {
-            guard error.code == want else {
-                throw CorpusFailure(
-                    "\(caseName): push error code mismatch — got \(error.code.rawValue), "
-                        + "want \(wantCode) (engine message: \(error.message))"
-                )
-            }
-            return
-        }
-        throw CorpusFailure("\(caseName): pushError case — the push must fail")
+        try runPushErrorCase(corpusCase, wantCode: wantCode, client: client)
+        return
     }
 
     try client.pushSchema(corpusCase.schema)

@@ -127,13 +127,12 @@ def _coerce_value(cast: Cast, v: Any) -> Any:
                 return None
             return str(iv)
         if isinstance(v, str):
-            try:
-                iv = int(v)
-            except ValueError:
-                return None
-            if not i64_min <= iv <= i64_max:
-                return None
-            return str(iv)
+            # RT-052: only a canonical spelling coerces, and passes through
+            # unchanged (mirrors the ts engine's ``toInt64`` string arm).
+            # Deferred import: store imports this module at load time.
+            from .store import is_int64_string
+
+            return v if is_int64_string(v) else None
         return None
     if cast == Cast.TO_BOOLEAN:
         if isinstance(v, str):

@@ -25,7 +25,10 @@ use super::{
 
 #[derive(Deserialize)]
 pub(super) struct CallbackParams {
-    code: String,
+    /// Absent on an IdP denial redirect (RFC 6749 4.1.2.1), which carries
+    /// `error` instead.
+    code: Option<String>,
+    error: Option<String>,
     state: String,
 }
 
@@ -63,9 +66,17 @@ pub(super) async fn provider_callback<P: OAuthProvider>(
         return unconfigured_response(P::name());
     };
 
+    let code = match params.code.as_deref() {
+        Some(code) if params.error.is_none() => code,
+        _ => {
+            set_outcome(&state, &params.state, None).await;
+            return login_denied_error().into_response();
+        }
+    };
+
     let secure = state.config.cookie_secure
         || crate::auth::cookie::request_is_secure(&headers, state.config.trusted_proxy);
-    match provider.complete_login(&state, &params.code).await {
+    match provider.complete_login(&state, code).await {
         Ok(token) => {
             // FM-27: merge the anon footprint into the real account before the
             // terminal outcome is recorded (see merge_anon_into_real).
@@ -97,6 +108,13 @@ pub(super) async fn provider_callback<P: OAuthProvider>(
             err.into_response()
         }
     }
+}
+
+/// The answer for a callback the IdP sent without a usable `code` (the user
+/// denied consent, or the provider reported an error). The provider's
+/// `error`/`error_description` text is never echoed.
+pub(crate) fn login_denied_error() -> RtDbError {
+    RtDbError::bad_request("sign-in was cancelled or denied by the provider")
 }
 
 /// The popup-closing HTML shared by every delivery mode. Nothing is

@@ -650,6 +650,10 @@ impl Config {
         // ephemeral rows minted by the unauthenticated anon route expire
         // quickly rather than living for the standard 30-day TTL. Default 1.
         let anonymous_session_ttl_days = env_parsed("RTDB_ANONYMOUS_SESSION_TTL_DAYS", 1i64)?;
+        check_session_ttl_days(
+            "RTDB_ANONYMOUS_SESSION_TTL_DAYS",
+            anonymous_session_ttl_days,
+        )?;
 
         // Quota counter cache TTL (ENH-011): the warmer's tick period and the
         // storage-bytes staleness bound. Clamped to at least 1 so a 0 (or
@@ -1034,6 +1038,51 @@ mod tests {
             match saved_pool {
                 Some(v) => std::env::set_var("RTDB_POOL_MAX_CONNECTIONS", v),
                 None => std::env::remove_var("RTDB_POOL_MAX_CONNECTIONS"),
+            }
+            match saved_db {
+                Some(v) => std::env::set_var("RTDB_DATABASE_URL", v),
+                None => std::env::remove_var("RTDB_DATABASE_URL"),
+            }
+            match saved_key {
+                Some(v) => std::env::set_var("RTDB_ADMIN_KEY", v),
+                None => std::env::remove_var("RTDB_ADMIN_KEY"),
+            }
+        }
+    }
+
+    /// RT-056: a non-positive or absurd `RTDB_ANONYMOUS_SESSION_TTL_DAYS` used
+    /// to boot and mint sessions that were dead on arrival (with a wrapped
+    /// cookie Max-Age). It now fails boot naming the variable.
+    #[test]
+    #[serial_test::serial]
+    fn anonymous_session_ttl_days_out_of_range_fails_boot() {
+        unsafe {
+            let saved_db = std::env::var("RTDB_DATABASE_URL").ok();
+            let saved_key = std::env::var("RTDB_ADMIN_KEY").ok();
+            let saved_ttl = std::env::var("RTDB_ANONYMOUS_SESSION_TTL_DAYS").ok();
+            std::env::set_var("RTDB_DATABASE_URL", "postgres://test");
+            std::env::set_var("RTDB_ADMIN_KEY", "test-admin-key-0123");
+
+            std::env::remove_var("RTDB_ANONYMOUS_SESSION_TTL_DAYS");
+            let c = Config::from_env().expect("from_env with required vars set");
+            assert_eq!(c.anonymous_session_ttl_days, 1, "unset keeps the default");
+
+            for value in ["-5", "0", "-9223372036854775808", "9223372036854775807"] {
+                std::env::set_var("RTDB_ANONYMOUS_SESSION_TTL_DAYS", value);
+                let err = Config::from_env().expect_err("out-of-range TTL must fail boot");
+                assert!(
+                    err.contains("RTDB_ANONYMOUS_SESSION_TTL_DAYS"),
+                    "error names the var: {err}"
+                );
+            }
+
+            std::env::set_var("RTDB_ANONYMOUS_SESSION_TTL_DAYS", "7");
+            let c = Config::from_env().expect("a positive TTL is accepted");
+            assert_eq!(c.anonymous_session_ttl_days, 7);
+
+            match saved_ttl {
+                Some(v) => std::env::set_var("RTDB_ANONYMOUS_SESSION_TTL_DAYS", v),
+                None => std::env::remove_var("RTDB_ANONYMOUS_SESSION_TTL_DAYS"),
             }
             match saved_db {
                 Some(v) => std::env::set_var("RTDB_DATABASE_URL", v),

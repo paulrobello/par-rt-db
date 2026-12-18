@@ -36,16 +36,15 @@ export function isHexId(value: unknown): value is string {
   return typeof value === "string" && value.length === 32 && /^[0-9a-f]+$/.test(value);
 }
 
+/** Canonical decimal spelling of an i64 (server `is_valid_int64`, RT-052): the
+ *  string must equal its parsed value's decimal form, so `+5`, `005`, `-0`, and
+ *  padded or signed zeros are rejected and every value has one wire form. */
 export function isInt64String(value: unknown): boolean {
-  if (typeof value !== "string" || !/^-?\d+$/.test(value)) {
+  if (typeof value !== "string" || !/^(0|-?[1-9][0-9]*)$/.test(value)) {
     return false;
   }
-  try {
-    const n = BigInt(value);
-    return n >= -(2n ** 63n) && n <= 2n ** 63n - 1n;
-  } catch {
-    return false;
-  }
+  const n = BigInt(value);
+  return n >= -(2n ** 63n) && n <= 2n ** 63n - 1n;
 }
 
 export function isBase64String(value: unknown): boolean {

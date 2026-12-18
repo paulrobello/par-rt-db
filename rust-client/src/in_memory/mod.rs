@@ -2709,7 +2709,9 @@ mod value_expr;
 // Cross-module helpers (private to this module's descendants).
 use migrate::{InMemorySchemaValidateExt, detect_destructive_changes};
 use query::{collect_index_key, diff_canonical, require_index};
-use validate::{apply_defaults, matches_filter, stamp_ttl_default, stamp_updated_at};
+use validate::{
+    apply_defaults, matches_filter, parse_canonical_i64, stamp_ttl_default, stamp_updated_at,
+};
 
 // Public API re-exports (preserves `par_rt_db_client::in_memory::*`).
 pub use presence::{PresenceHandle, PresenceRooms};

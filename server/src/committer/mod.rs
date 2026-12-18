@@ -667,13 +667,6 @@ impl Committers {
     /// original request. Owner acquired → the write executes locally; lease
     /// still held elsewhere → the respawned shadow replies CONFLICT.
     async fn takeover_submit(&self, db: &str, req: CommitterRequest) -> Result<(), RtDbError> {
-        // ENH-049: the takeover attempt is the failover moment operators alert
-        // on — say which replica is attempting it.
-        tracing::warn!(
-            db = %db,
-            instance_id = %self.instance_id,
-            "attempting ownership-lease takeover after no owner answered a forward"
-        );
         // ARC-001: `channel_for(upgrade)` can fail (drain deadline exceeded
         // while the retiring shadow exits, or the db disappeared). Replying
         // with the ownership CONFLICT here — instead of dropping `req` —

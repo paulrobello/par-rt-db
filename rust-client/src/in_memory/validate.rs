@@ -36,21 +36,18 @@ pub fn is_hex_id(value: &Value) -> bool {
     }
 }
 
-/// `true` iff `value` is a syntactically-valid integer string within `i64`
-/// range (the wire form of an `int64` field). Mirrors the BigInt range check in
-/// the TS source.
+/// Parses `s` as an `i64` only when it is the value's canonical decimal
+/// spelling (RT-052): `+5`, `005`, `-0`, and padded or signed zeros are
+/// rejected, so every value has exactly one wire form. Mirrors server
+/// `schema::is_valid_int64` (`s.parse::<i64>()` and `n.to_string() == s`).
+pub fn parse_canonical_i64(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok().filter(|n| n.to_string() == s)
+}
+
+/// `true` iff `value` is a string holding the canonical decimal spelling of an
+/// `i64` (the wire form of an `int64` field). Mirrors the TS `isInt64String`.
 pub fn is_int64_string(value: &Value) -> bool {
-    let s = match value.as_str() {
-        Some(s) => s,
-        None => return false,
-    };
-    // Strict `^-?\d+$`: an optional leading '-' then one or more ASCII digits.
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    // i64 parse handles both sign and range.
-    s.parse::<i64>().is_ok()
+    value.as_str().and_then(parse_canonical_i64).is_some()
 }
 
 /// `true` iff `value` is a base64-shaped string: length a multiple of 4, body in
@@ -296,7 +293,7 @@ pub(super) fn check_constraints_for_field(
             }
         }
         Some(FieldType::Int64) => {
-            let v = value.as_str().and_then(|s| s.parse::<i64>().ok());
+            let v = value.as_str().and_then(parse_canonical_i64);
             let Some(v) = v else {
                 return Ok(());
             };
@@ -937,7 +934,7 @@ fn validate_jsonb_comparison_value(
         // bind time on the server (`::int8` cast input), so the port rejects
         // it here too.
         FieldType::Int64 => {
-            value.as_str().and_then(|s| s.parse::<i64>().ok()).is_some() || value.is_i64() || {
+            value.as_str().and_then(parse_canonical_i64).is_some() || value.is_i64() || {
                 let f = value.as_f64();
                 f.map(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
                     .unwrap_or(false)

@@ -72,6 +72,13 @@ services:
     # the server's image-decode path, hardened on the `server` service below.
     security_opt:
       - no-new-privileges:true
+    # RT-072: bound the container log. Docker's default json-file driver has
+    # no size cap, so an unbounded log is the only limit on the host disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
   server:
     # Pinned-image CD (hardening card 01a1dad76dd9): CD pulls the CI-built,
@@ -322,7 +329,17 @@ services:
       RTDB_BACKUP_CRON: ${RTDB_BACKUP_CRON:-0 3 * * *}
       RTDB_BACKUP_DIR: ${RTDB_BACKUP_DIR:-/backups}
       RTDB_BACKUP_RETENTION: ${RTDB_BACKUP_RETENTION:-7}
+      # Default `info`. RUST_LOG=debug/trace logs every SQL statement and
+      # grows the log by megabytes per second under load; the `logging:`
+      # rotation below is the only bound, so pair a raised level with it and
+      # lower it again after the diagnosis.
       RUST_LOG: ${RUST_LOG:-info}
+    # RT-072: same cap as the postgres service (250 MB per container).
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     # SEC-136: container hardening for the RCE surface (the image-decode path).
     # read_only rootfs — the server's only runtime disk writes are temp files
     # (/tmp tmpfs) and persistent backup dumps (/backups named volume). Everything

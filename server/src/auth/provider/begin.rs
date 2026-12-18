@@ -29,6 +29,18 @@ use super::{
     unconfigured_response,
 };
 
+/// Multiplier applied to `oauth_begin_per_ip_rpm` for the per-peer-address
+/// bucket (RT-049). With the 10-minute state TTL, a peer can hold at most
+/// `limit * multiplier * 10` live states, which the multiplier keeps well under
+/// `MAX_PENDING_STATES` for any limit up to the shipped default.
+const PEER_BEGIN_RPM_MULTIPLIER: u32 = 10;
+
+/// The answer when the pending-state table is at its cap: a retryable 503, not
+/// a server fault (RT-049).
+fn pending_cap_error() -> RtDbError {
+    RtDbError::overloaded()
+}
+
 #[derive(Deserialize)]
 pub(super) struct BeginParams {
     /// RT-036: optional so the provider-configured check runs FIRST — an
@@ -122,6 +134,30 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
             }
             crate::rate_limit::RateDecision::Allowed => {}
         }
+        // RT-049: the forwarded-header key above is caller-chosen whenever the
+        // TCP peer is not a trusted proxy (empty `RTDB_TRUSTED_PROXY_CIDRS`
+        // trusts every peer), so a rotating header mints a fresh bucket per
+        // request. A second bucket on the direct peer address ignores the
+        // headers, bounding what any one peer can mint. Behind a tunnel every
+        // user shares the tunnel's peer address, so this ceiling is an
+        // aggregate: `PEER_BEGIN_RPM_MULTIPLIER` times the per-IP limit.
+        if state.config.trusted_proxy {
+            let peer_limit = limit.saturating_mul(PEER_BEGIN_RPM_MULTIPLIER);
+            if let crate::rate_limit::RateDecision::Denied { retry_after_secs } = state
+                .limits
+                .rate_limiter
+                .check(
+                    crate::rate_limit::RateKey::Ip {
+                        route: "oauth_begin_peer",
+                        ip: addr.ip().to_string(),
+                    },
+                    peer_limit,
+                )
+                .await
+            {
+                return RtDbError::rate_limited(retry_after_secs).into_response();
+            }
+        }
     }
 
     if !state
@@ -166,7 +202,7 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
     .await
     .unwrap_or(0);
     if pending >= MAX_PENDING_STATES {
-        return RtDbError::internal("too many pending login states; retry").into_response();
+        return pending_cap_error().into_response();
     }
     // FM-27: if the caller holds an anonymous session, record its user id so the
     // callback can merge the anon footprint into the real account after login.
@@ -355,4 +391,17 @@ pub(super) async fn login_bootstrap(
         response.headers_mut().append(SET_COOKIE, state_cookie);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+
+    #[test]
+    fn pending_state_cap_is_a_retryable_503_not_a_500() {
+        let err = pending_cap_error();
+        assert_eq!(err.code, ErrorCode::Overloaded);
+        assert_eq!(err.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

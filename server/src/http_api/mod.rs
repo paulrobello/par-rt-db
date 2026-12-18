@@ -862,7 +862,7 @@ mod data;
 pub(crate) mod schedule;
 mod share;
 mod storage;
-mod workflow;
+pub(crate) mod workflow;
 
 pub(crate) use bulk::{bulk_delete_handler, bulk_status_handler};
 pub(crate) use changes::changes_handler;

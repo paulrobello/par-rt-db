@@ -342,9 +342,6 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
         .unwrap_or_else(|e| panic!("{case_name}: create database: {e:?}"));
     let _guard = wrap_test_db(db_name.clone());
 
-    let mut schema: SchemaDef = serde_json::from_value(case["schema"].clone())
-        .unwrap_or_else(|e| panic!("{case_name}: schema does not parse: {e}"));
-
     // A `pushError` case asserts the schema PUSH itself fails (README format:
     // the value carries the same `{code}` object `expect.error` does; only the
     // code is asserted, never the message). Push is the whole case — a
@@ -358,9 +355,16 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
         }
         let want: ErrorCode = serde_json::from_value(push_err["code"].clone())
             .unwrap_or_else(|e| panic!("{case_name}: pushError.code does not parse: {e}"));
-        let err = ddl::push_schema(pool, &db_name, schema)
-            .await
-            .err()
+        // A schema that does not decode never reaches the push: the HTTP layer
+        // answers that parse failure as BAD_REQUEST, so it is the failed push.
+        let push_error = match serde_json::from_value::<SchemaDef>(case["schema"].clone()) {
+            Ok(schema) => ddl::push_schema(pool, &db_name, schema)
+                .await
+                .map(|_| ())
+                .err(),
+            Err(_) => Some(RtDbError::bad_request(String::new())),
+        };
+        let err = push_error
             .unwrap_or_else(|| panic!("{case_name}: pushError case — the push must fail"));
         assert_eq!(
             err.code, want,
@@ -369,6 +373,9 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
         );
         return;
     }
+
+    let mut schema: SchemaDef = serde_json::from_value(case["schema"].clone())
+        .unwrap_or_else(|e| panic!("{case_name}: schema does not parse: {e}"));
 
     ddl::push_schema(pool, &db_name, schema.clone())
         .await

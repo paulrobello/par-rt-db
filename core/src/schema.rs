@@ -32,7 +32,7 @@ pub enum OnDeleteAction {
 /// A field's declared type — the wire shape shared with the server (tagged
 /// `{"type": "..."}`, camelCase).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "camelCase", from = "FieldTypeWire")]
 pub enum FieldType {
     /// JSON string.
     String,
@@ -142,6 +142,73 @@ impl FieldType {
     /// An embedding vector type of `dimensions`.
     pub fn vector(dimensions: u32) -> Self {
         FieldType::Vector { dimensions }
+    }
+}
+
+/// Deserialization shadow of [`FieldType`]. serde enforces `deny_unknown_fields`
+/// on an internally tagged enum only for struct variants, so the scalar unit
+/// variants of `FieldType` would silently drop extra keys (RT-066: an
+/// `{"type":"int64","optional":true}` stored as a required int64). Here every
+/// scalar is an empty struct variant, which serde does check, and `FieldType`
+/// deserializes through this type via `#[serde(from)]`. Keep the variants and
+/// their attributes in lockstep with `FieldType`.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum FieldTypeWire {
+    String {},
+    Number {},
+    Boolean {},
+    Null {},
+    Id {
+        table: String,
+        #[serde(default, rename = "onDelete")]
+        on_delete: Option<OnDeleteAction>,
+    },
+    Literal {
+        value: serde_json::Value,
+    },
+    Optional {
+        inner: Box<FieldType>,
+    },
+    Union {
+        variants: Vec<FieldType>,
+    },
+    Array {
+        element: Box<FieldType>,
+    },
+    Object {
+        fields: BTreeMap<String, FieldType>,
+    },
+    Int64 {},
+    Bytes {},
+    Any {},
+    Record {
+        value: Box<FieldType>,
+    },
+    Vector {
+        dimensions: u32,
+    },
+}
+
+impl From<FieldTypeWire> for FieldType {
+    fn from(wire: FieldTypeWire) -> Self {
+        match wire {
+            FieldTypeWire::String {} => FieldType::String,
+            FieldTypeWire::Number {} => FieldType::Number,
+            FieldTypeWire::Boolean {} => FieldType::Boolean,
+            FieldTypeWire::Null {} => FieldType::Null,
+            FieldTypeWire::Id { table, on_delete } => FieldType::Id { table, on_delete },
+            FieldTypeWire::Literal { value } => FieldType::Literal { value },
+            FieldTypeWire::Optional { inner } => FieldType::Optional { inner },
+            FieldTypeWire::Union { variants } => FieldType::Union { variants },
+            FieldTypeWire::Array { element } => FieldType::Array { element },
+            FieldTypeWire::Object { fields } => FieldType::Object { fields },
+            FieldTypeWire::Int64 {} => FieldType::Int64,
+            FieldTypeWire::Bytes {} => FieldType::Bytes,
+            FieldTypeWire::Any {} => FieldType::Any,
+            FieldTypeWire::Record { value } => FieldType::Record { value },
+            FieldTypeWire::Vector { dimensions } => FieldType::Vector { dimensions },
+        }
     }
 }
 
@@ -609,6 +676,73 @@ pub fn literal_set(ty: &FieldType) -> Option<Vec<&serde_json::Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RT-066: every scalar tag rejects an unknown key (serde does not enforce
+    /// `deny_unknown_fields` for the unit variants of an internally tagged
+    /// enum), names the offending key, and still parses bare and nested.
+    #[test]
+    fn scalar_field_types_reject_unknown_keys() {
+        let scalars = [
+            ("string", FieldType::String),
+            ("number", FieldType::Number),
+            ("boolean", FieldType::Boolean),
+            ("null", FieldType::Null),
+            ("int64", FieldType::Int64),
+            ("bytes", FieldType::Bytes),
+            ("any", FieldType::Any),
+        ];
+        for (tag, expected) in scalars {
+            let bare: FieldType = serde_json::from_value(serde_json::json!({ "type": tag }))
+                .unwrap_or_else(|e| panic!("bare {tag} must parse: {e}"));
+            assert_eq!(bare, expected);
+            assert_eq!(
+                serde_json::to_value(&bare).unwrap(),
+                serde_json::json!({ "type": tag })
+            );
+
+            let err = serde_json::from_value::<FieldType>(
+                serde_json::json!({ "type": tag, "optional": true }),
+            )
+            .expect_err(&format!("{tag} with an extra key must be rejected"));
+            assert!(err.to_string().contains("optional"), "{tag}: {err}");
+
+            let nested = serde_json::json!({
+                "type": "optional",
+                "inner": { "type": tag, "bogus": 1 }
+            });
+            let err = serde_json::from_value::<FieldType>(nested)
+                .expect_err(&format!("nested {tag} with an extra key must be rejected"));
+            assert!(err.to_string().contains("bogus"), "nested {tag}: {err}");
+        }
+    }
+
+    /// RT-066: the table-level parse (the shape push-schema receives) rejects
+    /// a scalar field carrying an unknown key, while the compound shapes keep
+    /// round-tripping (`onDelete` on an id, `optional` wrapping an id).
+    #[test]
+    fn table_def_rejects_scalar_unknown_key_and_keeps_compound_shapes() {
+        let err = serde_json::from_value::<TableDef>(serde_json::json!({
+            "fields": { "n": { "type": "int64", "optional": true } }
+        }))
+        .expect_err("unknown key on a scalar field must be rejected");
+        assert!(err.to_string().contains("optional"), "{err}");
+
+        let ok: TableDef = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "owner": { "type": "id", "table": "users", "onDelete": "cascade" },
+                "maybe": { "type": "optional", "inner": { "type": "int64" } },
+                "tags": { "type": "array", "element": { "type": "string" } }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            ok.fields["owner"],
+            FieldType::id("users").on_delete(OnDeleteAction::Cascade)
+        );
+        let json = serde_json::to_value(&ok).unwrap();
+        let again: TableDef = serde_json::from_value(json).unwrap();
+        assert_eq!(again, ok);
+    }
 
     /// Pins the wire contract of `TableDef::description` /
     /// `fieldDescriptions`: a description-less table serializes WITHOUT both

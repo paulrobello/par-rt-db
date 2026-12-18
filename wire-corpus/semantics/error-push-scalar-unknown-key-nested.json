@@ -1,0 +1,33 @@
+{
+  "name": "error-push-scalar-unknown-key-nested",
+  "$comment": "RT-066: the unknown-key rule applies to a scalar nested inside a compound shape: an array element {\"type\":\"number\",\"min\":1} fails the push with BAD_REQUEST even though the array itself is well formed.",
+  "schema": {
+    "tables": {
+      "things": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "scores": {
+            "type": "array",
+            "element": {
+              "type": "number",
+              "min": 1
+            }
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "pushError": {
+    "code": "BAD_REQUEST"
+  }
+}

@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,6 +31,8 @@ use crate::auth::{
 };
 use crate::db::now_ms;
 use crate::error::{ErrorCode, RtDbError};
+use crate::http_api::schedule::{authorize_job_scope, list_schedules_scoped};
+use crate::http_api::workflow::{authorize_run_scope, list_workflows_scoped};
 use crate::protocol::{ClientMessage, ScheduleWhen, ServerMessage, WorkflowSpec, WorkflowStatus};
 use crate::rate_limit::{RateDecision, evaluate, evaluate_mutate};
 use crate::scheduler;
@@ -70,6 +73,10 @@ const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
 /// connection is dropped, same as any other send failure. (The enqueue-time
 /// caps above bound the backlog; this bounds a single stalled write.)
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the last error frame and close of a dropped connection may take
+/// to reach the socket. The reader may be exactly why the connection is being
+/// dropped, so this is much shorter than `SEND_TIMEOUT`.
+const FINAL_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One queued outbound frame, already serialized: the queue holds wire text
 /// and nothing else, so what the byte ceiling accounts at enqueue time is
@@ -147,11 +154,19 @@ impl OutboundSlot {
 pub struct Outbound {
     tx: mpsc::Sender<OutboundFrame>,
     close: Arc<AtomicBool>,
+    /// The error frame (wire text) and close code the writer loop sends when
+    /// `close` is set: the first reason recorded wins. Written straight to the
+    /// socket because the queue is what is over its cap.
+    terminal: OnceLock<(String, u16)>,
     queued_bytes: Arc<AtomicU64>,
 }
 
 const BYTE_CEILING_LOG: &str = "outbound byte ceiling exceeded; dropping slow connection";
 const FRAME_CAP_LOG: &str = "outbound frame cap exceeded; dropping slow connection";
+const BYTE_CEILING_MESSAGE: &str =
+    "outbound backlog exceeded 16 MB of queued payload; subscribe to less data or read faster";
+const FRAME_CAP_MESSAGE: &str =
+    "outbound backlog exceeded 1024 unsent frames; read faster or subscribe to less data";
 
 impl Outbound {
     /// Enqueue one outbound frame. Returns false when the connection must be
@@ -186,13 +201,13 @@ impl Outbound {
         let mut pending = slot.lock();
         if !pending.is_empty() {
             if !self.reserve(pending.len(), size) {
-                return self.over_limit(BYTE_CEILING_LOG);
+                return self.over_limit(BYTE_CEILING_LOG, BYTE_CEILING_MESSAGE);
             }
             *pending = text;
             return true;
         }
         if !self.reserve(0, size) {
-            return self.over_limit(BYTE_CEILING_LOG);
+            return self.over_limit(BYTE_CEILING_LOG, BYTE_CEILING_MESSAGE);
         }
         *pending = text;
         match self.tx.try_send(OutboundFrame::Slot(slot.clone())) {
@@ -200,7 +215,7 @@ impl Outbound {
             Err(TrySendError::Full(_)) => {
                 *pending = String::new();
                 self.unreserve(size);
-                self.over_limit(FRAME_CAP_LOG)
+                self.over_limit(FRAME_CAP_LOG, FRAME_CAP_MESSAGE)
             }
             Err(TrySendError::Closed(_)) => {
                 *pending = String::new();
@@ -231,13 +246,13 @@ impl Outbound {
 
     fn push(&self, frame: OutboundFrame, size: usize) -> bool {
         if !self.reserve(0, size) {
-            return self.over_limit(BYTE_CEILING_LOG);
+            return self.over_limit(BYTE_CEILING_LOG, BYTE_CEILING_MESSAGE);
         }
         match self.tx.try_send(frame) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 self.unreserve(size);
-                self.over_limit(FRAME_CAP_LOG)
+                self.over_limit(FRAME_CAP_LOG, FRAME_CAP_MESSAGE)
             }
             Err(TrySendError::Closed(_)) => {
                 self.unreserve(size);
@@ -264,10 +279,33 @@ impl Outbound {
     }
 
     /// Marks the connection for teardown.
-    fn over_limit(&self, reason: &str) -> bool {
+    fn over_limit(&self, reason: &str, message: &str) -> bool {
         tracing::warn!("{reason}");
-        self.close.store(true, Ordering::Relaxed);
+        self.close_with_reason(RtDbError::payload_too_large(message));
         false
+    }
+
+    /// Marks the connection for teardown and records the error frame and
+    /// close code its writer loop sends first. The writer is woken so it
+    /// gets there even when the queue is empty (RT-074).
+    fn close_with_reason(&self, error: RtDbError) {
+        let (frame, code) = session_failure(error);
+        if let Some(text) = serialize(&frame) {
+            let _ = self.terminal.set((text, code));
+        }
+        self.close.store(true, Ordering::Relaxed);
+        self.wake_writer();
+    }
+
+    /// Enqueues a frame the writer never sends: it only ends the writer's
+    /// wait, and the writer checks `close` before it sends anything. The
+    /// frame spends no byte budget, because the ceiling may be what caused
+    /// the close. A full queue needs no wake: it holds frames the writer
+    /// will drain.
+    fn wake_writer(&self) {
+        if let Some(pong) = serialize(&ServerMessage::Pong) {
+            let _ = self.tx.try_send(OutboundFrame::Ready(pong));
+        }
     }
 
     /// Test aid (unit and integration tests): bounded at a small capacity
@@ -286,6 +324,7 @@ impl Outbound {
             Arc::new(Self {
                 tx,
                 close: Arc::new(AtomicBool::new(false)),
+                terminal: OnceLock::new(),
                 queued_bytes: Arc::new(AtomicU64::new(0)),
             }),
             rx,
@@ -446,6 +485,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     let outbound = Arc::new(Outbound {
         tx: out_tx,
         close: Arc::new(AtomicBool::new(false)),
+        terminal: OnceLock::new(),
         queued_bytes: Arc::new(AtomicU64::new(0)),
     });
 
@@ -464,7 +504,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
         let principal = principal.clone();
         let db = db.clone();
         let outbound = outbound.clone();
-        let close = outbound.close.clone();
         crate::ws_liveness::register(
             conn_id,
             db.clone(),
@@ -472,22 +511,16 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 let pool = pool.clone();
                 let principal = principal.clone();
                 let db = db.clone();
-                let close = close.clone();
-                // A Pong wakes the writer loop if it is parked on an empty
-                // queue — it checks the close flag before sending, so the
-                // teardown happens without delivering anything the client
-                // must react to.
+                // Closing wakes the writer loop even if it is parked on an
+                // empty queue — it checks the close flag before sending, so
+                // frames already queued never reach the revoked client.
                 let kick = outbound.clone();
                 Box::pin(async move {
                     match authorize_op(&pool, &principal, &db).await {
                         Ok(_) => true,
                         Err(error) => {
                             tracing::debug!(conn = conn_id, error = %error, "liveness check failed; closing");
-                            close.store(true, Ordering::Relaxed);
-                            // A Pong wakes the writer loop if it is parked on
-                            // an empty queue — the loop checks the close flag
-                            // before sending, so nothing reaches the client.
-                            let _ = kick.send(ServerMessage::Pong);
+                            kick.close_with_reason(error);
                             false
                         }
                     }
@@ -515,6 +548,16 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                          Some(Err(err)) if is_oversize(&err) => {
                              refuse_oversize(&mut socket, true).await;
                              break;
+                         }
+                         // The payload was read whole, so the queue can still
+                         // deliver the replies already owed before the error.
+                         Some(Err(err)) if is_invalid_utf8(&err) => {
+                             terminate(
+                                 &outbound,
+                                 RtDbError::bad_request("invalid UTF-8 in text frame"),
+                             );
+                             closing = true;
+                             continue;
                          }
                          _ => break,
                      };
@@ -549,6 +592,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                      // Enqueue-time caps tripped while this frame sat queued (or a
                      // direct enqueue failed): tear down without sending more.
                      if outbound.close.load(Ordering::Relaxed) {
+                         if let Some((text, code)) = outbound.terminal.get() {
+                             send_final(&mut socket, text.clone(), *code).await;
+                         }
                          break;
                      }
                      let close_code = frame.close_code();
@@ -952,6 +998,7 @@ async fn handle_text_frame(
             // another connection's session); the ping-cycle liveness sweep
             // closes revoked connections regardless.
             if let Err(error) = authorize_op(&fctx.state.pool, fctx.principal, fctx.db).await {
+                let room = fctx.state.realtime.presence.clip_room(&room);
                 let _ = fctx.out_tx.send(ServerMessage::PresenceErr { room, error });
                 return false;
             }
@@ -1206,6 +1253,12 @@ async fn handle_mutate(
                 });
                 return false;
             }
+            if let Some(key) = idempotency_key.as_deref()
+                && let Err(error) = crate::txn::validate_idempotency_key(key)
+            {
+                let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
+                return false;
+            }
             if let Err(retry_after_secs) =
                 check_rate_limit_mutate(state, principal, db, idempotency_key.as_deref()).await
             {
@@ -1304,12 +1357,13 @@ async fn handle_schedule(
     false
 }
 
-/// `ListSchedules` arm: [`authorize_rated`], then `scheduler::list_guarded`.
+/// `ListSchedules` arm: [`authorize_rated`], then `list_schedules_scoped` (RT-061:
+/// a table-scoped token sees only jobs targeting its tables).
 async fn handle_list_schedules(fctx: &FrameCtx<'_>, schedule_id: String) -> bool {
     let state = fctx.state;
 
     let reply = match authorize_rated(state, fctx.principal, fctx.db).await {
-        Ok(()) => match scheduler::list_guarded(state, fctx.db).await {
+        Ok(()) => match list_schedules_scoped(state, fctx.principal, fctx.db).await {
             Ok(schedules) => ServerMessage::ListSchedulesOk {
                 schedule_id,
                 schedules,
@@ -1335,7 +1389,10 @@ async fn handle_manage_schedule(
     let state = fctx.state;
 
     let result = match authorize_rated(state, fctx.principal, fctx.db).await {
-        Ok(()) => scheduler::manage(state, fctx.principal, fctx.db, id, op).await,
+        Ok(()) => match authorize_job_scope(state, fctx.principal, fctx.db, id).await {
+            Ok(()) => scheduler::manage(state, fctx.principal, fctx.db, id, op).await,
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
     let (ok, error) = match result {
@@ -1399,7 +1456,10 @@ async fn handle_cancel_workflow(fctx: &FrameCtx<'_>, workflow_id: String, id: St
     let state = fctx.state;
 
     let result = match authorize_rated(state, fctx.principal, fctx.db).await {
-        Ok(()) => workflows::cancel_guarded(state, fctx.principal, fctx.db, &id).await,
+        Ok(()) => match authorize_run_scope(state, fctx.principal, fctx.db, &id).await {
+            Ok(()) => workflows::cancel_guarded(state, fctx.principal, fctx.db, &id).await,
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
     let (ok, error) = match result {
@@ -1445,8 +1505,8 @@ async fn handle_signal_workflow(
     false
 }
 
-/// `ListWorkflows` arm: [`authorize_rated`], then `workflows::list_guarded`
-/// (optional status filter, capped at 100). Errors reuse the
+/// `ListWorkflows` arm: [`authorize_rated`], then `list_workflows_scoped`
+/// (RT-061 table scope, optional status filter, capped at 100). Errors reuse the
 /// `StartWorkflowErr` frame (ARC-312 tracks a dedicated one).
 async fn handle_list_workflows(
     fctx: &FrameCtx<'_>,
@@ -1456,13 +1516,15 @@ async fn handle_list_workflows(
     let state = fctx.state;
 
     let reply = match authorize_rated(state, fctx.principal, fctx.db).await {
-        Ok(()) => match workflows::list_guarded(state, fctx.db, status.as_ref()).await {
-            Ok(workflows) => ServerMessage::ListWorkflowsOk {
-                workflow_id,
-                workflows,
-            },
-            Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
-        },
+        Ok(()) => {
+            match list_workflows_scoped(state, fctx.principal, fctx.db, status.as_ref()).await {
+                Ok(workflows) => ServerMessage::ListWorkflowsOk {
+                    workflow_id,
+                    workflows,
+                },
+                Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
+            }
+        }
         Err(error) => ServerMessage::StartWorkflowErr { workflow_id, error },
     };
     let _ = fctx.out_tx.send(reply);
@@ -1508,6 +1570,7 @@ async fn handle_presence(
     {
         Ok(()) => state.runtime.metrics.record_presence_update(),
         Err(error) => {
+            let room = state.realtime.presence.clip_room(&room);
             let _ = out_tx.send(ServerMessage::PresenceErr { room, error });
         }
     }
@@ -1545,6 +1608,7 @@ async fn handle_presence_state(
     {
         Ok(()) => state.runtime.metrics.record_presence_update(),
         Err(error) => {
+            let room = state.realtime.presence.clip_room(&room);
             let _ = out_tx.send(ServerMessage::PresenceErr { room, error });
         }
     }
@@ -1674,6 +1738,32 @@ fn is_oversize(err: &axum::Error) -> bool {
             .and_then(|source| source.downcast_ref::<tungstenite::Error>()),
         Some(tungstenite::Error::Capacity(_))
     )
+}
+
+/// Whether a receive error is the protocol layer refusing a text frame whose
+/// payload is not valid UTF-8.
+fn is_invalid_utf8(err: &axum::Error) -> bool {
+    use std::error::Error as _;
+    matches!(
+        err.source()
+            .and_then(|source| source.downcast_ref::<tungstenite::Error>()),
+        Some(tungstenite::Error::Utf8(_))
+    )
+}
+
+/// Sends a dropped connection's last error frame and its close frame,
+/// best effort within `FINAL_FRAME_TIMEOUT`.
+async fn send_final(socket: &mut WebSocket, text: String, code: u16) {
+    let _ = tokio::time::timeout(FINAL_FRAME_TIMEOUT, async {
+        let _ = socket.send(Message::Text(text.into())).await;
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: Utf8Bytes::from_static(""),
+            })))
+            .await;
+    })
+    .await;
 }
 
 /// Refuses a frame the protocol layer rejected for size (RT-030). The frame
@@ -1816,5 +1906,23 @@ mod outbound_tests {
         // does that itself once the send completes.
         let queued = outbound.queued_bytes.load(Ordering::Relaxed);
         assert_eq!(queued, (pong.len() + auth_err_text.len()) as u64);
+    }
+
+    // RT-074: a frame over the byte ceiling enqueues nothing, so with the
+    // queue empty nothing wakes the writer to send the terminal frame.
+    #[test]
+    fn over_limit_on_an_empty_queue_wakes_the_writer() {
+        let (outbound, mut rx) = Outbound::channel(8);
+        let size = MAX_OUT_BYTES + 1;
+        let too_big = "x".repeat(size);
+
+        assert!(!outbound.push(OutboundFrame::Ready(too_big), size));
+        assert!(outbound.close.load(Ordering::Relaxed));
+        assert!(outbound.terminal.get().is_some());
+        assert_eq!(outbound.queued_bytes.load(Ordering::Relaxed), 0);
+        assert!(
+            rx.try_recv().is_ok(),
+            "the writer must be woken to deliver the terminal frame"
+        );
     }
 }

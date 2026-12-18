@@ -51,6 +51,7 @@ pub mod schema_gate;
 pub mod schema_history;
 pub mod shutdown;
 pub mod signed_url;
+pub mod single_instance;
 pub mod snapshot;
 pub mod spec_corpus;
 mod state;
@@ -450,17 +451,21 @@ fn cors_layer(hot: Arc<ArcSwap<HotConfig>>) -> CorsLayer {
 
 /// Sets `Cache-Control` on static responses from their Content-Type: the SPA
 /// shell (text/html — including the index served for unknown paths by the SPA
-/// fallback) is `no-cache` so a new deploy's index.html is always fetched (and
-/// then references the newest hashed assets); every other static asset is
-/// `immutable`. Wraps only the static `ServeDir`, never the API/admin/WS/auth
-/// routes.
+/// fallback), the `/version.json` update manifest and any error response are
+/// `no-cache` so a new deploy's index.html and version are always fetched (and
+/// the index then references the newest hashed assets); every other successful
+/// static asset is `immutable`. Wraps only the static `ServeDir`, never the
+/// API/admin/WS/auth routes.
 async fn set_static_cache_headers(req: Request, next: Next) -> Response {
+    let is_version_manifest = normalized_path(req.uri().path()) == "/version.json";
     let mut resp = next.run(req).await;
-    let no_cache = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("text/html"));
+    let no_cache = is_version_manifest
+        || !(resp.status().is_success() || resp.status().is_redirection())
+        || resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/html"));
     let cc = if no_cache {
         "no-cache, no-store, must-revalidate"
     } else {
@@ -626,10 +631,38 @@ async fn prometheus_metrics_handler(
 /// SPA shell, in their bare form or with anything after a slash.
 const API_ROOTS: [&str; 4] = ["/api", "/admin", "/auth", "/share"];
 
-/// True for a path under an API namespace. `/storage` is the one name the API
-/// shares with a dashboard client route, so only `/storage/…` (the blob and
-/// transform routes) is an API path — the bare form deep-links to the SPA.
+/// The request path as a client could have meant it: percent-decoded once (so
+/// `/api%2fquery` and `/%61pi/query` read as `/api/query`), lowercased (so
+/// `/API/query` is not an escape hatch), and with empty and dot segments
+/// resolved (so `//api/query` and `/./api/query` are not either). A trailing
+/// slash survives.
+fn normalized_path(path: &str) -> String {
+    let decoded = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .to_lowercase();
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if decoded.ends_with('/') && !segments.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// True for a path under an API namespace, in any case and any percent-encoding
+/// of the name. `/storage` is the one name the API shares with a dashboard
+/// client route, so only `/storage/…` (the blob and transform routes) is an API
+/// path — the bare form deep-links to the SPA.
 fn is_api_path(path: &str) -> bool {
+    let path = normalized_path(path);
     path.starts_with("/storage/")
         || API_ROOTS.iter().any(|root| {
             path.strip_prefix(root)
@@ -655,9 +688,18 @@ async fn method_not_allowed() -> RtDbError {
 /// fallback is an unknown route and gets the envelope, never the HTML shell.
 /// Outermost on purpose — the static cache-header layer below would otherwise
 /// stamp the JSON 404 with the SPA's `immutable` asset caching.
+///
+/// The static service only reads, so any other method on a non-API path gets the
+/// `METHOD_NOT_ALLOWED` envelope here instead of `ServeDir`'s empty-bodied 405.
 async fn spa_excludes_api_namespaces(req: Request, next: Next) -> Response {
     if is_api_path(req.uri().path()) {
         return route_not_found().await.into_response();
+    }
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        let mut resp = method_not_allowed().await.into_response();
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return resp;
     }
     next.run(req).await
 }
@@ -842,17 +884,31 @@ mod lib_tests {
             "/share/token/signed-url",
             "/storage/",
             "/storage/blob-id",
+            "/API/query",
+            "/Api/nonexistent",
+            "/api%2fquery",
+            "/%61pi/query",
+            "/admin%2fdbs",
+            "/%41dmin",
+            "/Storage/blob-id",
+            "//api/query",
+            "/./api/query",
+            "/x/../api/query",
+            "/%2e/admin",
+            "/../api",
         ] {
             assert!(is_api_path(path), "{path}");
         }
         for path in [
             "/",
             "/storage",
+            "/STORAGE",
             "/dbs/db/tables/t",
             "/apix",
             "/admins-page",
             "/healthz",
             "/HEALTHZ",
+            "/api/../console",
         ] {
             assert!(!is_api_path(path), "{path}");
         }

@@ -1,0 +1,31 @@
+{
+  "name": "int64-canonical-spellings-accepted",
+  "$comment": "RT-052 accepted neighbors: the canonical decimal spelling of each i64 inserts and reads back unchanged, including \"0\", a negative, and both i64 extremes (9223372036854775807 and -9223372036854775808). Non-canonical spellings (+5, 005, -0, \" 5\") are rejected by the error-insert-int64-* cases.",
+  "schema": {
+    "tables": {
+      "counters": {
+        "fields": {
+          "name": { "type": "string" },
+          "total": { "type": "int64" }
+        },
+        "indexes": [{ "name": "by_name", "fields": ["name"] }]
+      }
+    }
+  },
+  "seed": [
+    { "name": "zero", "total": "0" },
+    { "name": "five", "total": "5" },
+    { "name": "neg", "total": "-5" },
+    { "name": "max", "total": "9223372036854775807" },
+    { "name": "min", "total": "-9223372036854775808" }
+  ],
+  "op": { "query": { "table": "counters" } },
+  "expect": [
+    { "name": "zero", "total": "0" },
+    { "name": "five", "total": "5" },
+    { "name": "neg", "total": "-5" },
+    { "name": "max", "total": "9223372036854775807" },
+    { "name": "min", "total": "-9223372036854775808" }
+  ],
+  "unordered": true
+}

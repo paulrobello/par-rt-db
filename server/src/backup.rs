@@ -416,7 +416,69 @@ pub(crate) async fn restore_to_new_db(
         let _ = drop_restore_target(&pg, &target).await; // clean up the partial target
         return Err(RtDbError::internal("pg_restore failed; see server logs"));
     }
+
+    // The dump carries the source deployment's hot-config row (allowed
+    // origins, quotas, rate limits). Replace it with this deployment's own so
+    // cutting over cannot silently change them.
+    if let Err(err) = carry_live_hot_config(database_url, &target).await {
+        let _ = drop_restore_target(&pg, &target).await;
+        return Err(err);
+    }
     Ok(target)
+}
+
+/// Makes the restored `target` database's `rtdb_config` row equal to the live
+/// database's: a row the live database holds is copied over the dump's, and no
+/// live row removes the dump's, so the cutover boot seeds from env exactly as
+/// the live deployment would. Without this, the persisted row in the dump
+/// overrides this deployment's env on every boot.
+async fn carry_live_hot_config(database_url: &str, target: &str) -> Result<(), RtDbError> {
+    use sqlx::Connection;
+    use sqlx::postgres::{PgConnectOptions, PgConnection};
+    use std::str::FromStr;
+
+    let fail = |what: &'static str| {
+        move |e: sqlx::Error| {
+            tracing::error!(error = %e, target, "restore: {what}");
+            RtDbError::internal("restore failed to carry the live hot config; see server logs")
+        }
+    };
+    let live_opts = PgConnectOptions::from_str(database_url)
+        .map_err(|_| RtDbError::internal("invalid database_url"))?;
+    let target_opts = live_opts.clone().database(target);
+
+    let mut live = PgConnection::connect_with(&live_opts)
+        .await
+        .map_err(fail("connect to the live database"))?;
+    let live_row: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT hot FROM rtdb_config WHERE id = 1")
+            .fetch_optional(&mut live)
+            .await
+            .map_err(fail("read the live rtdb_config row"))?;
+    let _ = live.close().await;
+
+    let mut conn = PgConnection::connect_with(&target_opts)
+        .await
+        .map_err(fail("connect to the restored database"))?;
+    let has_table: bool = sqlx::query_scalar("SELECT to_regclass('rtdb_config') IS NOT NULL")
+        .fetch_one(&mut conn)
+        .await
+        .map_err(fail("probe the restored rtdb_config table"))?;
+    if has_table {
+        sqlx::query("DELETE FROM rtdb_config")
+            .execute(&mut conn)
+            .await
+            .map_err(fail("clear the restored rtdb_config row"))?;
+        if let Some((hot,)) = live_row {
+            sqlx::query("INSERT INTO rtdb_config (id, hot) VALUES (1, $1)")
+                .bind(hot)
+                .execute(&mut conn)
+                .await
+                .map_err(fail("write the live rtdb_config row"))?;
+        }
+    }
+    let _ = conn.close().await;
+    Ok(())
 }
 
 /// Deletes all but the newest `retention` `rtdb-*.dump` files in `dir`. Files
@@ -1080,6 +1142,75 @@ mod tests {
             "seeded value must survive verbatim"
         );
         tpool.close().await;
+
+        // IMP-020: the dump's rtdb_config row belongs to the source
+        // deployment. The restored db must carry the LIVE deployment's row
+        // instead (here: the row as it stands after the dump), and no row at
+        // all when the live deployment has none.
+        let live_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&src_url)
+            .await
+            .expect("connect live source db");
+        sqlx::query("INSERT INTO rtdb_config (id, hot) VALUES (1, $1)")
+            .bind(serde_json::json!({"allowedOrigins": ["https://dump-origin.example"]}))
+            .execute(&live_pool)
+            .await
+            .expect("seed the row the dump will carry");
+        live_pool.close().await;
+        let dumped2 = perform_backup(&src_url, &dir_path)
+            .await
+            .expect("second backup ok");
+        let name2 = dumped2.file_name().unwrap().to_string_lossy().into_owned();
+        let live_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&src_url)
+            .await
+            .expect("reconnect live source db");
+        sqlx::query("UPDATE rtdb_config SET hot = $1 WHERE id = 1")
+            .bind(serde_json::json!({"allowedOrigins": ["https://live-origin.example"]}))
+            .execute(&live_pool)
+            .await
+            .expect("diverge the live row from the dump");
+        let hot_target = restore_to_new_db(&src_url, &dir_path, &name2)
+            .await
+            .expect("restore of the second dump ok");
+        dbs.names.push(hot_target.clone());
+        let hpool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url_with_db(&base_url, &hot_target))
+            .await
+            .expect("connect restored db with hot row");
+        let (hot,): (serde_json::Value,) =
+            sqlx::query_as("SELECT hot FROM rtdb_config WHERE id = 1")
+                .fetch_one(&hpool)
+                .await
+                .expect("restored db must carry the live rtdb_config row");
+        assert_eq!(
+            hot,
+            serde_json::json!({"allowedOrigins": ["https://live-origin.example"]}),
+            "the dump's hot config must not override the live deployment's"
+        );
+        hpool.close().await;
+        sqlx::query("DELETE FROM rtdb_config")
+            .execute(&live_pool)
+            .await
+            .expect("remove the live row");
+        live_pool.close().await;
+        let hot_target = restore_to_new_db(&src_url, &dir_path, &name2)
+            .await
+            .expect("restore with no live row ok");
+        let hpool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url_with_db(&base_url, &hot_target))
+            .await
+            .expect("reconnect restored db");
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM rtdb_config")
+            .fetch_one(&hpool)
+            .await
+            .expect("count restored rtdb_config rows");
+        assert_eq!(rows, 0, "no live row means no carried row either");
+        hpool.close().await;
 
         // Retry with the same dump: the existing target is pre-dropped and the
         // restore is an idempotent drop-and-recreate into the same target name.

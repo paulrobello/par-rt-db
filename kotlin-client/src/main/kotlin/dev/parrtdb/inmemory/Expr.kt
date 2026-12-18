@@ -111,6 +111,11 @@ fun parseI64(text: String): Long? {
     return if (neg) (0UL - acc).toLong() else acc.toLong()
 }
 
+private val CANONICAL_INT64 = Regex("^(0|-?[1-9][0-9]*)$")
+
+/** RT-052: an int64 wire value is valid only in its canonical decimal spelling, within the i64 range. */
+fun parseCanonicalI64(text: String): Long? = if (CANONICAL_INT64.matches(text)) parseI64(text) else null
+
 /** Go `strconv.FormatFloat(f, 'g', -1, 64)`: shortest digits, exponent form when exp < -4 or >= 21 digits rule (eprec 6). */
 private fun goFormatG(f: Double): String {
     if (f.isNaN()) return "NaN"

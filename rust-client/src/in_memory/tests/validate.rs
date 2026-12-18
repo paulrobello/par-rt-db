@@ -112,6 +112,157 @@ fn is_int64_string_accepts_i64_range_only() {
 }
 
 #[test]
+fn is_int64_string_rejects_non_canonical_spellings() {
+    // RT-052: only the canonical decimal spelling is a valid int64 wire value.
+    for bad in [
+        "+5", "+0", "005", "00", "-0", "-00", "-05", " 5", "5 ", "\t5", "5\n",
+    ] {
+        assert!(!is_int64_string(&json!(bad)), "{bad:?} must be rejected");
+    }
+    for good in [
+        "0",
+        "5",
+        "-5",
+        "9223372036854775807",
+        "-9223372036854775808",
+    ] {
+        assert!(is_int64_string(&json!(good)), "{good:?} must be accepted");
+    }
+}
+
+#[test]
+fn validate_value_int64_is_strict_inside_compound_shapes() {
+    let ty = FieldType::optional(FieldType::array(FieldType::Int64));
+    assert!(validate_value(&ty, &json!(["0", "-5"])));
+    assert!(!validate_value(&ty, &json!(["+5"])));
+    assert!(!validate_value(&ty, &json!(["-0"])));
+}
+
+#[tokio::test]
+async fn int64_writes_reject_non_canonical_and_keep_canonical_unchanged() {
+    let schema = Schema::builder()
+        .table(
+            "counters",
+            Table::new()
+                .field("n", FieldType::Int64)
+                .index("by_n", &["n"]),
+        )
+        .build();
+    let counter = Arc::new(Mutex::new(1_700_000_000_000_i64));
+    let mut c = InMemoryRtDbClient::new(
+        InMemoryRtDbClientOptions::default()
+            .now(move || {
+                let mut g = counter.lock().expect("counter not poisoned");
+                let v = *g;
+                *g += 1;
+                v
+            })
+            .random(|| 0.0),
+    );
+    c.push_schema(&schema).unwrap();
+    for bad in ["+5", "005", "-0", " 5"] {
+        let err = c
+            .mutate(
+                &Mutation::new()
+                    .insert("counters", json!({"n": bad}))
+                    .build(),
+                None,
+            )
+            .await
+            .expect_err("non-canonical int64 insert must fail");
+        assert_eq!(err.code, ErrorCode::SchemaViolation, "{bad:?}");
+    }
+    for good in [
+        "0",
+        "5",
+        "-5",
+        "9223372036854775807",
+        "-9223372036854775808",
+    ] {
+        c.mutate(
+            &Mutation::new()
+                .insert("counters", json!({"n": good}))
+                .build(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{good:?} must be accepted: {e:?}"));
+    }
+    let mut stored: Vec<String> = c
+        .collect_all("counters")
+        .iter()
+        .map(|d| d["n"].as_str().expect("n is a string").to_string())
+        .collect();
+    stored.sort();
+    let mut want = vec![
+        "0".to_string(),
+        "5".to_string(),
+        "-5".to_string(),
+        "9223372036854775807".to_string(),
+        "-9223372036854775808".to_string(),
+    ];
+    want.sort();
+    assert_eq!(stored, want);
+}
+
+// ---- RT-066: unknown keys on scalar field types --------------------
+
+#[test]
+fn scalar_field_types_reject_unknown_keys() {
+    for tag in [
+        "string", "number", "boolean", "null", "int64", "bytes", "any",
+    ] {
+        let err = serde_json::from_value::<FieldType>(json!({"type": tag, "optional": true}))
+            .expect_err("scalar with an extra key must not parse");
+        assert!(
+            err.to_string().contains("optional"),
+            "{tag}: error must name the key: {err}"
+        );
+        serde_json::from_value::<FieldType>(json!({"type": tag}))
+            .unwrap_or_else(|e| panic!("bare {tag} must parse: {e}"));
+    }
+}
+
+#[test]
+fn scalar_unknown_key_is_rejected_inside_compound_shapes() {
+    let bad = json!({"type": "int64", "min": 1});
+    for wrapped in [
+        json!({"type": "optional", "inner": bad}),
+        json!({"type": "array", "element": bad}),
+        json!({"type": "record", "value": bad}),
+        json!({"type": "union", "variants": [{"type": "string"}, bad]}),
+        json!({"type": "object", "fields": {"x": bad}}),
+    ] {
+        assert!(
+            serde_json::from_value::<FieldType>(wrapped.clone()).is_err(),
+            "{wrapped} must be rejected"
+        );
+    }
+    // Compound shapes keep their own keys.
+    for ok in [
+        json!({"type": "optional", "inner": {"type": "int64"}}),
+        json!({"type": "array", "element": {"type": "string"}}),
+        json!({"type": "id", "table": "t", "onDelete": "cascade"}),
+        json!({"type": "literal", "value": "a"}),
+        json!({"type": "vector", "dimensions": 3}),
+        json!({"type": "union", "variants": [{"type": "string"}, {"type": "null"}]}),
+        json!({"type": "object", "fields": {"x": {"type": "number"}}}),
+    ] {
+        serde_json::from_value::<FieldType>(ok.clone())
+            .unwrap_or_else(|e| panic!("{ok} must still parse: {e}"));
+    }
+}
+
+#[test]
+fn schema_with_a_scalar_unknown_key_does_not_parse() {
+    let err = serde_json::from_value::<SchemaDef>(json!({
+        "tables": {"t": {"fields": {"n": {"type": "int64", "optional": true}}, "indexes": []}}
+    }))
+    .expect_err("a pushed schema carrying a scalar unknown key must be rejected");
+    assert!(err.to_string().contains("optional"), "{err}");
+}
+
+#[test]
 fn is_base64_string_matches_the_ts_regex() {
     assert!(is_base64_string(&json!("")));
     assert!(is_base64_string(&json!("ABCD")));

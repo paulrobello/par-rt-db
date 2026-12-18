@@ -189,11 +189,16 @@ async fn expired_token_is_denied() -> anyhow::Result<()> {
     let addr = spawn_app(state.clone()).await;
     let db = bare_db(&state).await;
 
-    let (_, token) = mint(
+    // Minting refuses a past `expiresAt`, so the token is aged in place.
+    let (token_id, token) = mint(
         addr,
-        json!({ "db": db.as_str(), "name": "stale", "schemaRead": true, "expiresAt": 1 }),
+        json!({ "db": db.as_str(), "name": "stale", "schemaRead": true }),
     )
     .await;
+    sqlx::query("UPDATE rtdb_auth.machine_tokens SET expires_at = 1 WHERE id = $1")
+        .bind(&token_id)
+        .execute(&state.pool)
+        .await?;
 
     let resp = get_as(addr, &token, &format!("/admin/dbs/{db}/schema")).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

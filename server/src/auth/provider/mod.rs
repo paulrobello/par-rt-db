@@ -186,6 +186,72 @@ struct AuthorizationCodeRequest<'a> {
     grant_type: &'a str,
 }
 
+/// Byte cap on an IdP token or userinfo response body (RT-051).
+pub(crate) const IDP_BODY_CAP: usize = 64 * 1024;
+/// Byte cap on a JWKS document, which legitimately carries several keys.
+pub(crate) const JWKS_BODY_CAP: usize = 256 * 1024;
+
+/// Sends an outbound IdP request and decodes its JSON body, bounded to `cap`
+/// bytes. `what` is the generic failure phrase placed in client-facing
+/// bodies (for example "github token exchange failed"); the underlying
+/// error is only logged. A transport error, timeout, 5xx answer, undecodable
+/// 2xx body or truncated body is a provider outage and answers the retryable
+/// 503 `OVERLOADED` (RT-048). A 4xx answer, or a body over `cap`, is a
+/// rejected exchange and answers 400.
+pub(crate) async fn send_idp_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    what: &str,
+    cap: usize,
+) -> Result<T, RtDbError> {
+    let unavailable = || {
+        RtDbError::new(
+            crate::error::ErrorCode::Overloaded,
+            format!("{what}; provider unavailable, retry"),
+        )
+    };
+    let mut response = request.send().await.map_err(|err| {
+        tracing::warn!(error = %err, "{what}: request failed");
+        unavailable()
+    })?;
+    let status = response.status();
+    if status.is_server_error() {
+        tracing::warn!(%status, "{what}: provider answered a server error");
+        return Err(unavailable());
+    }
+    if !status.is_success() {
+        tracing::warn!(%status, "{what}: provider rejected the request");
+        return Err(RtDbError::bad_request(what));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > cap as u64)
+    {
+        tracing::warn!(cap, "{what}: response body over the cap");
+        return Err(RtDbError::bad_request(what));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > cap {
+                    tracing::warn!(cap, "{what}: response body over the cap");
+                    return Err(RtDbError::bad_request(what));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(error = %err, "{what}: response body read failed");
+                return Err(unavailable());
+            }
+        }
+    }
+    serde_json::from_slice(&body).map_err(|err| {
+        tracing::warn!(error = %err, "{what}: response decode failed");
+        unavailable()
+    })
+}
+
 /// Extracts the `access_token` from a token-exchange response. Success ⇒ the
 /// token; an error/empty body ⇒ `{slug} token exchange failed` (generic, never
 /// leaking the OAuth error text). Shared by the three OIDC-shape providers.
@@ -204,7 +270,9 @@ fn extract_access_token(
                 .map(|m| m.keys().map(String::as_str).collect())
                 .unwrap_or_default();
             tracing::warn!(present_keys = ?keys, "{slug} token exchange returned no access_token");
-            Err(RtDbError::internal(format!("{slug} token exchange failed")))
+            Err(RtDbError::bad_request(format!(
+                "{slug} token exchange failed"
+            )))
         }
     }
 }
@@ -242,48 +310,30 @@ pub(crate) async fn oidc_exchange_and_fetch_userinfo(
         code,
         redirect_uri,
     } = req;
-    let token_resp: serde_json::Value = http
-        .post(token_url)
-        .form(&AuthorizationCodeRequest {
+    let token_resp: serde_json::Value = send_idp_json(
+        http.post(token_url).form(&AuthorizationCodeRequest {
             client_id,
             client_secret,
             code,
             redirect_uri,
             grant_type: "authorization_code",
-        })
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "{slug} token exchange request failed");
-            RtDbError::internal(format!("{slug} token exchange failed"))
-        })?
-        .json()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "{slug} token exchange response decode failed");
-            RtDbError::internal(format!("{slug} token exchange failed"))
-        })?;
+        }),
+        &format!("{slug} token exchange failed"),
+        IDP_BODY_CAP,
+    )
+    .await?;
 
     let access_token = extract_access_token(slug, &token_resp)?;
 
-    let userinfo: serde_json::Value = http
-        .get(userinfo_url)
-        .header(
+    let userinfo: serde_json::Value = send_idp_json(
+        http.get(userinfo_url).header(
             reqwest::header::AUTHORIZATION,
             format!("Bearer {access_token}"),
-        )
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "{slug} userinfo fetch request failed");
-            RtDbError::internal(format!("{slug} userinfo fetch failed"))
-        })?
-        .json()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "{slug} userinfo fetch response decode failed");
-            RtDbError::internal(format!("{slug} userinfo fetch failed"))
-        })?;
+        ),
+        &format!("{slug} userinfo fetch failed"),
+        IDP_BODY_CAP,
+    )
+    .await?;
 
     Ok(userinfo)
 }

@@ -67,14 +67,14 @@ func isHexID(v wire.JSONValue) bool {
 	return true
 }
 
-// isInt64String reports a strict `-?digits` decimal string within the i64
-// range (the canonical int64 wire form).
+// isInt64String reports the canonical decimal spelling of an i64 (RT-052):
+// `^(0|-?[1-9][0-9]*)$` within the i64 range.
 func isInt64String(v wire.JSONValue) bool {
 	s, ok := v.(wire.String)
 	if !ok {
 		return false
 	}
-	_, valid := parseI64(string(s))
+	_, valid := parseCanonicalI64(string(s))
 	return valid
 }
 
@@ -287,7 +287,7 @@ func checkConstraintsForField(table *TableDef, field string, value wire.JSONValu
 		if !ok {
 			return nil
 		}
-		v, ok := parseI64(string(vs))
+		v, ok := parseCanonicalI64(string(vs))
 		if !ok {
 			return nil
 		}

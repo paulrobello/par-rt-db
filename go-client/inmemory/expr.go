@@ -132,6 +132,20 @@ func parseI64(text string) (int64, bool) {
 	return int64(acc), true
 }
 
+// parseCanonicalI64 accepts only the canonical decimal spelling of an i64
+// (server is_valid_int64, RT-052): `^(0|-?[1-9][0-9]*)$` within the i64
+// range, so `+5`, `005`, `-0` and padded forms are rejected.
+func parseCanonicalI64(text string) (int64, bool) {
+	digits := strings.TrimPrefix(text, "-")
+	if digits == "" || digits[0] < '0' || digits[0] > '9' {
+		return 0, false
+	}
+	if digits[0] == '0' && (len(digits) > 1 || len(digits) != len(text)) {
+		return 0, false
+	}
+	return parseI64(text)
+}
+
 // jsNumberString renders a finite double the way JS String(number) does:
 // integral values print without a fraction.
 func jsNumberString(f float64) string {

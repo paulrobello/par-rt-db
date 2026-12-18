@@ -276,7 +276,7 @@ async fn filtered_short_page_jumps_nextseq_to_head() -> anyhow::Result<()> {
     let _guard = crate::common::background_guard(&state);
     // Scoped to a table nothing writes: every page is empty but must still
     // advance the cursor (the livelock the full-page rule exists for).
-    let scoped = mint_machine_token(addr, &db.0, Some(vec!["tasks".to_string()])).await;
+    let scoped = mint_machine_token(addr, &db.0, Some(vec!["workItems".to_string()])).await;
 
     insert_project(&state.pool, &db.0, "p1").await?;
 

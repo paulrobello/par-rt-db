@@ -14,6 +14,16 @@
 mod common;
 
 mod admin_test;
+mod adv_r3_data;
+mod adv_r3_multi;
+mod adv_r3_oauth;
+mod adv_r3_router;
+mod adv_r3_schema;
+mod adv_r3_scope;
+mod adv_r3_storage;
+mod adv_r3_token_scope;
+mod adv_r3_webhook;
+mod adv_r3_ws;
 mod aggregate_having_test;
 mod anonymous_auth_test;
 mod app_state_test;

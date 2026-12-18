@@ -636,7 +636,9 @@ async fn apply_eval_expr(
             };
             let cond_migrate_binds: Vec<MigrateBind> =
                 cond_binds.iter().cloned().map(Into::into).collect();
-            let ids = ids_where(tx, schema_name, &t, &cond_sql, &cond_migrate_binds).await?;
+            let ids = ids_where(tx, schema_name, &t, &cond_sql, &cond_migrate_binds)
+                .await
+                .map_err(|e| typed_expr_rejected(e, table, set))?;
 
             // Compile `expr` ($1..), then re-compile `where` to continue
             // numbering ($m+1..) for the UPDATE statement.
@@ -656,7 +658,9 @@ async fn apply_eval_expr(
                  SET doc = jsonb_set(doc, '{{\"{set}\"}}', to_jsonb(({expr_sql})), true) \
                  WHERE {cond_sql2}"
             );
-            bind_execute(&update_sql, &all_binds, tx).await?;
+            bind_execute(&update_sql, &all_binds, tx)
+                .await
+                .map_err(|e| typed_expr_rejected(e, table, set))?;
 
             // RT-011: the UPDATE wrote SQL-evaluated values the Rust side
             // never saw. Re-read the touched docs and run the same value +
@@ -671,7 +675,8 @@ async fn apply_eval_expr(
                 ))
                 .bind(&id_list)
                 .fetch_all(&mut **tx)
-                .await?;
+                .await
+                .map_err(|e| typed_expr_rejected(e, table, set))?;
                 for (id, doc) in rows {
                     let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
                     if !crate::schema::validate_value(ty, v) {
@@ -759,6 +764,37 @@ async fn apply_eval_expr(
             Ok(report(table, ids, fx))
         }
     }
+}
+
+/// Maps a failure of the typed `evalExpr` statements. A data exception (class
+/// 22: division by zero, numeric overflow, bad text-to-number cast), a NULL
+/// result nulling the doc (23502) or a syntax or type-rule failure (class 42)
+/// is the caller's expression, so it is
+/// a 400 naming the directive, as is a stored result too large for a double
+/// to decode (a numeric past f64 range, read back by the type re-check).
+/// Anything else keeps the default mapping. The driver's text is never
+/// returned.
+fn typed_expr_rejected(err: sqlx::Error, table: &str, set: &str) -> RtDbError {
+    let rejected = err
+        .as_database_error()
+        .and_then(|db| db.code())
+        .filter(|code| code.starts_with("22") || code.starts_with("42") || code == "23502");
+    if let Some(code) = rejected {
+        tracing::warn!(error = %err, "typed evalExpr rejected by Postgres");
+        return RtDbError::bad_request(format!(
+            "evalExpr on '{table}.{set}' was rejected by Postgres (SQLSTATE {code})"
+        ));
+    }
+    if matches!(
+        err,
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)
+    ) {
+        tracing::warn!(error = %err, "typed evalExpr produced an undecodable value");
+        return RtDbError::bad_request(format!(
+            "evalExpr on '{table}.{set}' produced a value outside the representable range"
+        ));
+    }
+    RtDbError::from(err)
 }
 
 /// Client-facing text when the legacy raw-SQL arm is refused because the role

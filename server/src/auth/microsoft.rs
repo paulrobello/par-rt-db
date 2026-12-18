@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::AppState;
 use crate::auth::jwks;
-use crate::auth::provider::OAuthProvider;
+use crate::auth::provider::{IDP_BODY_CAP, OAuthProvider, send_idp_json};
 use crate::auth::{self, ConflictStyle, ProviderIdentity, session};
 use crate::config::Config;
 use crate::error::RtDbError;
@@ -121,28 +121,20 @@ impl OAuthProvider for MicrosoftProvider {
         let http = state.auth.http.clone();
         let redirect_uri = self.redirect_uri(&state.config.public_url);
 
-        let token_resp: serde_json::Value = http
-            .post(self.token_endpoint())
-            .form(&TokenExchangeRequest {
-                client_id: &self.client_id,
-                client_secret: &self.client_secret,
-                code,
-                redirect_uri: &redirect_uri,
-                grant_type: "authorization_code",
-                scope: "openid email profile",
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "microsoft token exchange request failed");
-                RtDbError::internal("microsoft token exchange failed")
-            })?
-            .json()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "microsoft token exchange response decode failed");
-                RtDbError::internal("microsoft token exchange failed")
-            })?;
+        let token_resp: serde_json::Value = send_idp_json(
+            http.post(self.token_endpoint())
+                .form(&TokenExchangeRequest {
+                    client_id: &self.client_id,
+                    client_secret: &self.client_secret,
+                    code,
+                    redirect_uri: &redirect_uri,
+                    grant_type: "authorization_code",
+                    scope: "openid email profile",
+                }),
+            "microsoft token exchange failed",
+            IDP_BODY_CAP,
+        )
+        .await?;
 
         let access_token = parse_token_response(&token_resp)?;
         let id_token = token_resp
@@ -150,7 +142,7 @@ impl OAuthProvider for MicrosoftProvider {
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
                 tracing::warn!("microsoft token exchange returned no id_token");
-                RtDbError::internal("microsoft token exchange failed")
+                RtDbError::bad_request("microsoft token exchange failed")
             })?;
 
         // SEC-102: verify the id_token signature against Microsoft's published
@@ -161,24 +153,15 @@ impl OAuthProvider for MicrosoftProvider {
         // of an unverified token.
         let claims = verify_id_token(&http, id_token, &self.client_id, &self.tenant).await?;
 
-        let userinfo: serde_json::Value = http
-            .get(Self::USERINFO_ENDPOINT)
-            .header(
+        let userinfo: serde_json::Value = send_idp_json(
+            http.get(Self::USERINFO_ENDPOINT).header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {access_token}"),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "microsoft userinfo fetch request failed");
-                RtDbError::internal("microsoft userinfo fetch failed")
-            })?
-            .json()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "microsoft userinfo fetch response decode failed");
-                RtDbError::internal("microsoft userinfo fetch failed")
-            })?;
+            ),
+            "microsoft userinfo fetch failed",
+            IDP_BODY_CAP,
+        )
+        .await?;
 
         let identity = parse_identity(&claims, &userinfo)?;
         let email = identity.contact_email.to_lowercase();
@@ -241,7 +224,7 @@ fn parse_token_response(value: &serde_json::Value) -> Result<String, RtDbError> 
                 .map(|m| m.keys().map(String::as_str).collect())
                 .unwrap_or_default();
             tracing::warn!(present_keys = ?keys, "microsoft token exchange returned no access_token");
-            Err(RtDbError::internal("microsoft token exchange failed"))
+            Err(RtDbError::bad_request("microsoft token exchange failed"))
         }
     }
 }
@@ -753,16 +736,17 @@ mod tests {
     // Apple ES256 tests.
 
     #[test]
-    fn parse_token_response_failures_are_generic_internal_errors() {
+    fn parse_token_response_failures_are_generic_bad_requests() {
         // SEC-130: the OAuth error text never reaches the caller, and a
         // non-object body (an HTML error page, a bare string) has no
-        // access_token either — both are generic internal errors.
+        // access_token either — both are generic 400s (RT-048: a rejected
+        // exchange is the caller's, a provider outage is the 503 upstream).
         let err = parse_token_response(&json!({"error": "invalid_grant"})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Internal);
+        assert_eq!(err.code, ErrorCode::BadRequest);
         assert_eq!(err.message, "microsoft token exchange failed");
 
         let err = parse_token_response(&json!("<html>bad gateway</html>")).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Internal);
+        assert_eq!(err.code, ErrorCode::BadRequest);
         assert_eq!(err.message, "microsoft token exchange failed");
     }
 

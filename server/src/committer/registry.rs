@@ -368,6 +368,15 @@ impl Committers {
                 // Retire the shadow (its exit clears the entry) and loop —
                 // the spawn path then takes the ownership lease. Register on
                 // `drained` before dropping the lock, as in the draining arm.
+                // ENH-049: logged here, once per retired shadow, because this
+                // is the failover moment operators alert on; a stale forward
+                // that times out after the takeover finds an owner and never
+                // reaches this arm.
+                tracing::warn!(
+                    db = %db,
+                    instance_id = %self.instance_id,
+                    "attempting ownership-lease takeover after no owner answered a forward"
+                );
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();

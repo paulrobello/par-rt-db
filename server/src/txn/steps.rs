@@ -635,7 +635,15 @@ async fn upsert_one(
                     return Err(RtDbError::internal("stored doc is not a JSON object"));
                 }
             };
-            check_owner_doc(table_def, &doc, &id, sctx.ctx)?;
+            // RT-059: the matched row's id came from the index lookup, not
+            // the caller, so a denial must not name it.
+            check_owner_doc(table_def, &doc, &id, sctx.ctx).map_err(|err| {
+                if err.code == ErrorCode::NotFound {
+                    RtDbError::not_found("document not found")
+                } else {
+                    err
+                }
+            })?;
             let patch = stamp_owner(table_def, patch.clone(), sctx.owner);
             let patch = stamp_authorize(table_def, patch, sctx.ctx);
             let patch = stamp_updated_at(table_def, patch, now_ms());

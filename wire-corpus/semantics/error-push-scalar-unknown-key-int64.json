@@ -1,0 +1,30 @@
+{
+  "name": "error-push-scalar-unknown-key-int64",
+  "$comment": "RT-066: a scalar field type object (string, number, boolean, null, int64, bytes, any) may carry only \"type\". {\"type\":\"int64\",\"optional\":true} previously stored as a required int64 with the extra key silently dropped; the push now fails with BAD_REQUEST naming the unknown key (code-only assertion).",
+  "schema": {
+    "tables": {
+      "things": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "total": {
+            "type": "int64",
+            "optional": true
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "pushError": {
+    "code": "BAD_REQUEST"
+  }
+}

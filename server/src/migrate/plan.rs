@@ -7,7 +7,8 @@
 use crate::error::RtDbError;
 use crate::schema::{
     FieldType, MAX_FIELD_NAME_LEN, MAX_INDEX_NAME_LEN, MAX_TABLE_NAME_LEN, SchemaDef, TableDef,
-    TableDefExt, is_valid_identifier, validate_constraints_entry,
+    TableDefExt, check_constraints_for_field, is_valid_identifier, validate_constraints_entry,
+    validate_value,
 };
 
 use crate::value_expr::{Cast, ValueExpr};
@@ -59,7 +60,11 @@ pub(super) fn validate_one(schema: &mut SchemaDef, d: &Directive) -> Result<(), 
         Directive::DropField { table, field } => plan_drop_field(schema, table, field),
         Directive::DropTable { name } => plan_drop_table(schema, name),
         Directive::DropIndex { table, name } => plan_drop_index(schema, table, name),
-        Directive::SetDefault { table, field, .. } => plan_set_default(schema, table, field),
+        Directive::SetDefault {
+            table,
+            field,
+            value,
+        } => plan_set_default(schema, table, field, value),
         Directive::EvalExpr {
             table,
             set,
@@ -306,13 +311,27 @@ fn plan_drop_index(schema: &mut SchemaDef, table: &str, name: &str) -> Result<()
     Ok(())
 }
 
-fn plan_set_default(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(), RtDbError> {
+fn plan_set_default(
+    schema: &mut SchemaDef,
+    table: &str,
+    field: &str,
+    value: &serde_json::Value,
+) -> Result<(), RtDbError> {
     let t = table_mut(schema, table)?;
-    if !t.fields.contains_key(field) {
+    let Some(ty) = t.fields.get(field) else {
         return Err(RtDbError::bad_request(format!(
             "setDefault target '{table}.{field}' does not exist"
         )));
+    };
+    // RT-060: the backfilled value is written straight into `doc`, so it must
+    // satisfy the same type and constraint rules a client write does — checked
+    // here, before any row is touched.
+    if !validate_value(ty, value) {
+        return Err(RtDbError::schema(format!(
+            "setDefault value for '{table}.{field}' does not match the field's declared type"
+        )));
     }
+    check_constraints_for_field(t, field, value)?;
     // data-only; schema unchanged
     Ok(())
 }
@@ -358,7 +377,10 @@ fn plan_eval_expr(
     // root key does not imply that). Retained for one deprecation cycle under
     // the dual-accept rollout.
     match expr {
-        ExprSource::Typed(ve) => validate_value_expr_fields(ve, t)?,
+        ExprSource::Typed(ve) => {
+            validate_value_expr_fields(ve, t)?;
+            check_arithmetic_operands(ve, t, table, set)?;
+        }
         ExprSource::Legacy(_) => {}
     }
     if let Some(CondSource::Typed(f)) = where_clause {
@@ -464,6 +486,117 @@ pub(super) fn require_index_ident(name: &str) -> Result<(), RtDbError> {
     }
     Ok(())
 }
+/// What a typed `evalExpr` operand is statically known to be, for the
+/// arithmetic nodes: `Numeric` and `Unknown` are admitted (an unknown operand
+/// stays a runtime concern), `NonNumeric` is rejected at plan time.
+enum OperandKind {
+    Numeric,
+    NonNumeric,
+    Unknown,
+}
+
+fn field_operand_kind(ty: &FieldType) -> OperandKind {
+    match ty {
+        FieldType::Number | FieldType::Int64 => OperandKind::Numeric,
+        FieldType::Optional { inner } => field_operand_kind(inner),
+        FieldType::Literal { value } => literal_operand_kind(value),
+        FieldType::Any | FieldType::Union { .. } => OperandKind::Unknown,
+        _ => OperandKind::NonNumeric,
+    }
+}
+
+fn literal_operand_kind(value: &serde_json::Value) -> OperandKind {
+    match value {
+        serde_json::Value::Number(_) => OperandKind::Numeric,
+        serde_json::Value::Null => OperandKind::Unknown,
+        serde_json::Value::String(text) => match text.trim().parse::<f64>() {
+            Ok(n) if n.is_finite() => OperandKind::Numeric,
+            _ => OperandKind::NonNumeric,
+        },
+        serde_json::Value::Bool(_) | serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+            OperandKind::NonNumeric
+        }
+    }
+}
+
+fn operand_kind(ve: &ValueExpr, table: &TableDef) -> OperandKind {
+    match ve {
+        ValueExpr::Field { field } => table
+            .fields
+            .get(field)
+            .map_or(OperandKind::Unknown, field_operand_kind),
+        ValueExpr::Literal { value } => literal_operand_kind(value),
+        ValueExpr::Now
+        | ValueExpr::Add { .. }
+        | ValueExpr::Sub { .. }
+        | ValueExpr::Mul { .. }
+        | ValueExpr::Div { .. }
+        | ValueExpr::Cast {
+            to: Cast::ToNumber | Cast::ToInt64,
+            ..
+        } => OperandKind::Numeric,
+        ValueExpr::Cast {
+            to: Cast::ToBoolean,
+            ..
+        } => OperandKind::NonNumeric,
+        _ => OperandKind::Unknown,
+    }
+}
+
+/// RT-064: rejects, before any row is touched, the arithmetic a typed
+/// `evalExpr` can be proven to get wrong from its shape alone: an operand that
+/// is definitely not a number (a boolean, object or array literal, a
+/// non-numeric string, a field declared as a non-numeric type) and a literal
+/// zero divisor. Errors name the directive. Whatever the shape cannot prove
+/// (a divisor computed from a field, float overflow) is rejected at apply time
+/// through `typed_expr_rejected`.
+fn check_arithmetic_operands(
+    ve: &ValueExpr,
+    table: &TableDef,
+    table_name: &str,
+    set: &str,
+) -> Result<(), RtDbError> {
+    let reject =
+        |what: &str| RtDbError::bad_request(format!("evalExpr on '{table_name}.{set}': {what}"));
+    match ve {
+        ValueExpr::Add { left, right }
+        | ValueExpr::Sub { left, right }
+        | ValueExpr::Mul { left, right }
+        | ValueExpr::Div { left, right } => {
+            for operand in [left, right] {
+                if matches!(operand_kind(operand, table), OperandKind::NonNumeric) {
+                    return Err(reject("arithmetic operand is not a number"));
+                }
+            }
+            if let ValueExpr::Div { right, .. } = ve
+                && let ValueExpr::Literal { value } = right.as_ref()
+                && value.as_f64() == Some(0.0)
+            {
+                return Err(reject("division by zero"));
+            }
+            check_arithmetic_operands(left, table, table_name, set)?;
+            check_arithmetic_operands(right, table, table_name, set)
+        }
+        ValueExpr::Concat { parts } | ValueExpr::Coalesce { parts } => {
+            for p in parts {
+                check_arithmetic_operands(p, table, table_name, set)?;
+            }
+            Ok(())
+        }
+        ValueExpr::Lower { value } | ValueExpr::Upper { value } | ValueExpr::Trim { value } => {
+            check_arithmetic_operands(value, table, table_name, set)
+        }
+        ValueExpr::Cast { value, .. } => check_arithmetic_operands(value, table, table_name, set),
+        ValueExpr::Case { whens, otherwise } => {
+            for cw in whens {
+                check_arithmetic_operands(&cw.then, table, table_name, set)?;
+            }
+            check_arithmetic_operands(otherwise, table, table_name, set)
+        }
+        ValueExpr::Field { .. } | ValueExpr::Literal { .. } | ValueExpr::Now => Ok(()),
+    }
+}
+
 /// Walks a `ValueExpr` validating that every `Field` names a declared field on
 /// `table` (the same chokepoint `FilterExpr` uses — `check_field_declared`).
 /// Pure; called from `validate_one` so an unknown field fails the migration

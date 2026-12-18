@@ -14,7 +14,7 @@ use super::{FieldConstraints, FieldType, SchemaDef, TableDef};
 
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 const ID_PATTERN: &str = "^[0-9a-f]{32}$";
-const INT64_PATTERN: &str = "^-?[0-9]+$";
+const INT64_PATTERN: &str = "^(0|-?[1-9][0-9]*)$";
 const BASE64_PATTERN: &str = "^[A-Za-z0-9+/]*={0,2}$";
 
 /// Compiles the whole schema into one JSON Schema document.

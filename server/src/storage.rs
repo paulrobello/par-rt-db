@@ -383,6 +383,7 @@ where
     let mut total: u64 = 0;
     let mut seq: i32 = 0;
     let mut quota_check = quota_check;
+    let mut quota_denied: Option<(RtDbError, i64)> = None;
     // Drive the request body stream. `futures::StreamExt` keeps this agnostic
     // to axum/hyper internals; the body's `into_data_stream()` yields
     // `Result<Bytes, BoxError>` which we surface as io::Error for a single
@@ -409,9 +410,42 @@ where
         }
         // Quota check: caller's closure re-evaluates `used + total > cap`
         // against the live cache (cheap; no `pg_total_relation_size` scan on
-        // this path).
-        quota_check(total).await?;
+        // this path). RT-057: a quota denial is held until the hash is known,
+        // because a same-owner dedup hit stores nothing and is never charged.
+        // Once denied, the rest of the body is only hashed (bounded by
+        // `limit`), never buffered or written.
+        match &quota_denied {
+            Some((denied, largest)) if total as i64 > *largest => return Err(denied.clone()),
+            Some(_) => {}
+            None => {
+                if let Err(e) = quota_check(total).await {
+                    if e.code != crate::error::ErrorCode::QuotaExceeded {
+                        return Err(e);
+                    }
+                    // Only a same-owner row at least as large as the whole
+                    // body can still turn out to be a dedup hit; without one,
+                    // abort as before.
+                    let largest: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT max(size) FROM \"{schema}\".storage \
+                         WHERE coalesce(owner_id::text, '') = coalesce($1::text, '')"
+                    )))
+                    .bind(owner_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    match largest {
+                        Some(largest) if total as i64 <= largest => {
+                            quota_denied = Some((e, largest));
+                            buf.clear();
+                        }
+                        _ => return Err(e),
+                    }
+                }
+            }
+        }
         hasher.update(&chunk);
+        if quota_denied.is_some() {
+            continue;
+        }
         buf.extend_from_slice(&chunk);
         // Flush full chunks as they form.
         while buf.len() >= STORAGE_CHUNK_BYTES {
@@ -444,6 +478,28 @@ where
     }
     let sha256 = hex::encode(hasher.finalize());
     let size = total as i64;
+    if let Some((denied, _)) = quota_denied {
+        let existing: Option<(String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, content_type FROM \"{schema}\".storage WHERE sha256 = $1 \
+             AND coalesce(owner_id::text, '') = coalesce($2::text, '')"
+        )))
+        .bind(&sha256)
+        .bind(owner_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // The transaction drops uncommitted either way: the provisional
+        // chunks written before the denial never persist.
+        return match existing {
+            Some((id, content_type)) => Ok(StreamPutResult {
+                id,
+                sha256,
+                size,
+                content_type,
+                deduped: true,
+            }),
+            None => Err(denied),
+        };
+    }
     // Dedup via metadata insert. `ON CONFLICT (sha256) DO NOTHING` needs the
     // unique index built by `ensure_table` / `create_database`; when the index
     // is absent the insert always lands and dedup is simply off (no target).
@@ -463,14 +519,14 @@ where
     .bind(owner_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let id = match inserted {
+    let (id, stored_content_type) = match inserted {
         Some((row_id,)) => {
             sqlx::query("INSERT INTO rtdb.storage_index (id, db_name) VALUES ($1, $2)")
                 .bind(&row_id)
                 .bind(db)
                 .execute(&mut *tx)
                 .await?;
-            row_id
+            (row_id, content_type.map(str::to_string))
         }
         None => {
             // Dedup hit: a blob with this (sha256, owner) pair already
@@ -483,15 +539,17 @@ where
             .bind(&provisional_id)
             .execute(&mut *tx)
             .await?;
-            let (existing,): (String,) = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT id FROM \"{schema}\".storage WHERE sha256 = $1 \
+            // RT-055: the response describes the stored row, so the dedup hit
+            // reports the content type the row keeps and serves, not the one
+            // this request sent.
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT id, content_type FROM \"{schema}\".storage WHERE sha256 = $1 \
                  AND coalesce(owner_id::text, '') = coalesce($2::text, '')"
             )))
             .bind(&sha256)
             .bind(owner_id)
             .fetch_one(&mut *tx)
-            .await?;
-            existing
+            .await?
         }
     };
     tx.commit().await?;
@@ -500,17 +558,20 @@ where
         id,
         sha256,
         size,
+        content_type: stored_content_type,
         deduped,
     })
 }
 
 /// Result of a streaming upload: the resolved id (existing on a dedup hit, new
-/// otherwise), the computed sha256, the byte count, and whether dedup fired.
+/// otherwise), the computed sha256, the byte count, the content type the row
+/// stores, and whether dedup fired.
 #[derive(Debug, Clone)]
 pub struct StreamPutResult {
     pub id: String,
     pub sha256: String,
     pub size: i64,
+    pub content_type: Option<String>,
     pub deduped: bool,
 }
 

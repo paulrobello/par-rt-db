@@ -226,3 +226,57 @@ async fn migrate_drop_field_affected_rows_counts_only_carriers() {
     assert!(after.iter().all(|d| d.get("note").is_none()));
     assert!(!result.schema.tables["items"].fields.contains_key("note"));
 }
+
+#[cfg(feature = "admin")]
+#[test]
+fn migrate_change_type_target_with_a_scalar_unknown_key_does_not_parse() {
+    // RT-066: a `changeType` directive's `to` type goes through the same
+    // `FieldType` parse as a pushed schema, so the extra key is rejected
+    // before the engine sees the directive.
+    let err = serde_json::from_value::<crate::wire::admin::Directive>(json!({
+        "op": "changeType",
+        "table": "items",
+        "field": "order",
+        "to": {"type": "int64", "optional": true},
+        "cast": "toInt64",
+    }))
+    .expect_err("changeType with an extra key on a scalar target must be rejected");
+    assert!(err.to_string().contains("optional"), "{err}");
+}
+
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn migrate_to_int64_cast_accepts_only_canonical_strings() {
+    let schema = Schema::builder()
+        .table("t", Table::new().field("s", FieldType::String))
+        .build();
+    let change = vec![crate::wire::admin::Directive::ChangeType {
+        table: "t".into(),
+        field: "s".into(),
+        to: FieldType::Int64,
+        cast: crate::wire::admin::Cast::ToInt64,
+        default: None,
+    }];
+    for bad in ["+5", "005", "-0"] {
+        let mut c = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+        c.push_schema(&schema).unwrap();
+        c.mutate(
+            &Mutation::new().insert("t", json!({"s": bad})).build(),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = c.migrate_schema(&change, false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest, "{bad:?}");
+    }
+    let mut c = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+    c.push_schema(&schema).unwrap();
+    c.mutate(
+        &Mutation::new().insert("t", json!({"s": "-5"})).build(),
+        None,
+    )
+    .await
+    .unwrap();
+    c.migrate_schema(&change, false).unwrap();
+    assert_eq!(c.collect_all("t")[0]["s"], json!("-5"));
+}

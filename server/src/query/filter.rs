@@ -516,7 +516,7 @@ fn jsonb_lhs_and_bind(
     // always parses exactly.
     if matches!(ty, FieldType::Int64) {
         let v = match value {
-            serde_json::Value::String(s) => s.parse::<i64>().ok(),
+            serde_json::Value::String(s) => crate::schema::parse_canonical_int64(s),
             serde_json::Value::Number(_) => value
                 .as_i64()
                 .or_else(|| crate::dsl::integral_f64_to_i64(value)),

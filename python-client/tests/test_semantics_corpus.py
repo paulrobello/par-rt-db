@@ -297,7 +297,14 @@ def _run_case(case: dict[str, Any]) -> None:
         )
         want = ErrorCode(push_error["code"])  # raises loudly on an unknown fixture code
         with pytest.raises(RtDbError) as ei:
-            client.push_schema(SchemaDef.model_validate(schema_json))
+            # RT-066: a scalar field type carrying an unknown key fails at the
+            # model parse (every schema model forbids extras) — the same
+            # BAD_REQUEST the server returns for its push parse failure.
+            try:
+                parsed_schema = SchemaDef.model_validate(schema_json)
+            except ValidationError as err:
+                raise RtDbError(ErrorCode.BAD_REQUEST, str(err)) from err
+            client.push_schema(parsed_schema)
         assert ei.value.code == want, (
             f"{name}: push error code mismatch (got {ei.value.code.value}, want"
             f" {want.value}) — engine message: {ei.value.message}"

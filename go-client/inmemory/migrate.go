@@ -592,6 +592,10 @@ func strconvParseFloatStrict(s string) (float64, error) {
 }
 
 func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType) (admin.DirectiveReport, string, error) {
+	newTy, err := parseFieldType(t.To)
+	if err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
 	if err := requireMigrateTable(*planned, t.Table); err != nil {
 		return admin.DirectiveReport{}, "", err
 	}
@@ -604,10 +608,6 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 	if !castValidFor(t.Cast, oldTy) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cast "+string(t.Cast)+" is not valid for "+t.Table+"."+t.Field)
-	}
-	newTy, err := parseFieldType(t.To)
-	if err != nil {
-		return admin.DirectiveReport{}, "", err
 	}
 	var rows []rowKey
 	for key := range s.docs {

@@ -108,16 +108,13 @@ pub(crate) async fn upload_handler(
         0
     };
     let quota_db = db.clone();
-    let quota_metrics = state.runtime.metrics.clone();
     let quota_check = move |running: u64| {
         let db = quota_db.clone();
-        let metrics = quota_metrics.clone();
         async move {
             if storage_cap == 0 {
                 return Ok(());
             }
             if baseline_used + running > storage_cap {
-                metrics.record_quota_rejection(&db, crate::metrics::QuotaKind::Storage);
                 return Err(RtDbError::quota_exceeded(format!(
                     "upload would exceed storage quota for db '{db}' ({baseline_used} used, \
                      +{running} in flight, limit {storage_cap})"
@@ -138,6 +135,16 @@ pub(crate) async fn upload_handler(
         Some(admission_epoch.0),
     )
     .await;
+    // RT-057: the quota denial is only final once dedup has had its say, so
+    // the rejection is counted here rather than where the check fires.
+    if let Err(e) = &result
+        && e.code == crate::error::ErrorCode::QuotaExceeded
+    {
+        state
+            .runtime
+            .metrics
+            .record_quota_rejection(&db, crate::metrics::QuotaKind::Storage);
+    }
     let result = result?;
     // ENH-011: post-upload refresh of the storage cache so the next check
     // sees fresh bytes. RT-005: awaited while still holding the per-db
@@ -157,7 +164,7 @@ pub(crate) async fn upload_handler(
         id: result.id,
         sha256: result.sha256,
         size: result.size,
-        content_type,
+        content_type: result.content_type,
     }))
 }
 

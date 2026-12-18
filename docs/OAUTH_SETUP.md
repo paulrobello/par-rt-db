@@ -527,7 +527,17 @@ or integrate with par-rt-db:
 - **`/begin` is bounded.** Each begin is rate-limited per client IP by
   `RTDB_RATE_LIMIT_OAUTH_BEGIN_PER_IP_RPM` (code default `0`, disabled; the
   shipped `.env.example` and `docker-compose.yml` set `30`). A pending login
-  state lives 10 minutes, and the server caps live pending states at 10,000.
+  state lives 10 minutes, and the server caps live pending states at 10,000;
+  a begin that finds the table at the cap answers `503 OVERLOADED` (retry with
+  backoff), not `500`. With `RTDB_TRUSTED_PROXY=true`, a second bucket keyed on
+  the direct peer address (ten times the per-IP limit) bounds a caller that
+  rotates `X-Forwarded-For` or `CF-Connecting-IP`; behind a tunnel every user
+  shares the tunnel's peer address, so that bucket is an aggregate ceiling.
+- **IdP responses are bounded.** The server reads at most 64 KB of an IdP's
+  token or userinfo response and 256 KB of a JWKS document, and answers
+  `400` for an oversize body. Profile logins and display names are
+  stripped of control characters and truncated to 256 characters before they
+  are stored.
 
 - **Login-CSRF (double-submit nonce).** `/auth/{provider}/begin` sets a
   `SameSite=None;HttpOnly` cookie named `rtdb-oauth-csrf` whose value is the
@@ -624,6 +634,8 @@ or integrate with par-rt-db:
 | `403 "no verified email"` (OIDC/Microsoft/Apple: `"email is not verified"`) | The account's email isn't verified at the provider. Verify it, or (Google) ensure the account is a *Test user* while the consent screen is in Testing. |
 | Google login works only for one account | Consent screen still in *Testing*. **Publish app** → *In production*. |
 | `403 "userinfo missing sub"` (OIDC/Google) or `403 "user response missing id"` (GitLab) | The provider returned no stable subject. par-rt-db keys identity on it, so it will not fall back to email. For a generic OIDC IdP this means a non-compliant userinfo endpoint — OIDC Core requires `sub`; fix the IdP. |
+| `503 OVERLOADED` from `/auth/{provider}/callback` | The IdP was unreachable, timed out, or answered 5xx. Retry the login. An IdP 4xx rejection of the code exchange answers `400`. |
+| `400` "sign-in was cancelled or denied by the provider" | The IdP redirected back with `error` and no `code` (the user denied consent, or the provider reported an error). The state settles and `GET /auth/state` reports `{ status: "error" }`. The provider's own error text is never echoed. |
 
 ## Adding a new provider (e.g. a future IdP)
 

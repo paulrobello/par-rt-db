@@ -166,7 +166,7 @@ pub(super) fn validate_cursor_values(
                         _ => false,
                     };
                     if is_int64 {
-                        if value.as_str().and_then(|s| s.parse::<i64>().ok()).is_none() {
+                        if value.as_str().and_then(parse_canonical_i64).is_none() {
                             return Err(RtDbError::new(
                                 ErrorCode::BadRequest,
                                 "cursor value must be an int64 string",

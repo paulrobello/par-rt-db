@@ -407,7 +407,7 @@ async fn webhook_delivery_end_to_end_posts_payload() -> anyhow::Result<()> {
     // contend, and this test cares about CORRECTNESS (exactly one matching POST),
     // not speed.
     wait_until(Duration::from_secs(30), || async {
-        rtdb_server::webhook::drain_once(&pool)
+        rtdb_server::webhook::drain_once(&pool, true)
             .await
             .expect("drain_once");
         sqlx::query_scalar(
@@ -925,7 +925,7 @@ async fn webhook_redelivery_requeues_exhausted_and_rejects_active() -> anyhow::R
         assert_eq!(resp.json::<Value>().await?["code"], "CONFLICT");
     }
     wait_until(Duration::from_secs(30), || async {
-        rtdb_server::webhook::drain_once(&pool)
+        rtdb_server::webhook::drain_once(&pool, true)
             .await
             .expect("drain");
         sqlx::query_scalar::<_, bool>(
@@ -1197,7 +1197,7 @@ async fn webhook_delivery_carries_verifiable_signature() -> anyhow::Result<()> {
     // parallel test load because the shared outbox is drained in bounded
     // batches ordered by `next_attempt`).
     wait_until(Duration::from_secs(10), || async {
-        rtdb_server::webhook::drain_once(&pool)
+        rtdb_server::webhook::drain_once(&pool, true)
             .await
             .expect("drain_once");
         sqlx::query_scalar(

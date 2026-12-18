@@ -237,7 +237,11 @@ pub fn apply(
     let (width, height) = match header.into_dimensions() {
         Ok(dimensions) => dimensions,
         Err(image::ImageError::Limits(_)) => return Err(TransformError::TooLarge),
-        Err(image::ImageError::Decoding(_) | image::ImageError::Unsupported(_)) => {
+        Err(
+            image::ImageError::Decoding(_)
+            | image::ImageError::Unsupported(_)
+            | image::ImageError::IoError(_),
+        ) => {
             return Err(TransformError::NotImage);
         }
         Err(e) => return Err(TransformError::Internal(e.to_string())),
@@ -251,7 +255,11 @@ pub fn apply(
     let img = match reader.decode() {
         Ok(img) => img,
         Err(image::ImageError::Limits(_)) => return Err(TransformError::TooLarge),
-        Err(image::ImageError::Decoding(_)) | Err(image::ImageError::Unsupported(_)) => {
+        Err(
+            image::ImageError::Decoding(_)
+            | image::ImageError::Unsupported(_)
+            | image::ImageError::IoError(_),
+        ) => {
             return Err(TransformError::NotImage);
         }
         Err(e) => return Err(TransformError::Internal(e.to_string())),
@@ -780,6 +788,35 @@ mod tests {
             "panic payload leaked into the client envelope: {}",
             err.message
         );
+    }
+
+    /// RT-071: a truncated PNG or WebP surfaces `ImageError::IoError`
+    /// (unexpected end of file) from the reader. Like GIF and JPEG, it is a
+    /// stored-bytes problem classified as `NotImage`, never `Internal`.
+    #[test]
+    fn apply_on_truncated_png_and_webp_is_not_image() {
+        let c = cfg();
+        let p = shrink_to(8);
+        let png = png_bytes(32, 32);
+        for cut in [1, 8, png.len() / 2] {
+            assert!(
+                matches!(
+                    apply(&png[..cut], Some("image/png"), &p, &c),
+                    Err(TransformError::NotImage)
+                ),
+                "png cut at {cut} must be NotImage"
+            );
+        }
+        let webp: &[u8] = b"RIFF\x1a\x00\x00\x00WEBPVP8L";
+        for cut in [1, 8, webp.len()] {
+            assert!(
+                matches!(
+                    apply(&webp[..cut], Some("image/webp"), &p, &c),
+                    Err(TransformError::NotImage)
+                ),
+                "webp cut at {cut} must be NotImage"
+            );
+        }
     }
 
     /// A corrupt image body is classified as `NotImage` (served raw), not as an

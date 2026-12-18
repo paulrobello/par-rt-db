@@ -15,6 +15,10 @@ pub(in crate::committer) async fn handle_mutate(
     // An empty string is not a meaningful key (it would be one shared dedup
     // slot for the whole db) — treat it the same as no key at all.
     let idempotency_key = idempotency_key.filter(|key| !key.is_empty());
+    if let Some(key) = idempotency_key.as_deref() {
+        crate::txn::validate_idempotency_key(key)?;
+    }
+    let caller_key = idempotency_key.clone();
     if principal_ctx.host_capability.is_some() {
         crate::txn::authorize_txn_tables(&principal_ctx, &txn)?;
     }
@@ -122,11 +126,8 @@ pub(in crate::committer) async fn handle_mutate(
                     });
                 }
                 mutation_log::IdemLookup::Mismatch => {
-                    return Err(RtDbError::new(
-                        crate::error::ErrorCode::IdempotencyMismatch,
-                        format!(
-                            "idempotency key '{key}' was already used with a different payload"
-                        ),
+                    return Err(crate::txn::idempotency_mismatch_error(
+                        caller_key.as_deref(),
                     ));
                 }
                 mutation_log::IdemLookup::Absent => {
@@ -138,6 +139,11 @@ pub(in crate::committer) async fn handle_mutate(
                     return Err(RtDbError::internal("failed to read cached mutation result"));
                 }
             }
+        }
+        Err(err) if err.code == crate::error::ErrorCode::IdempotencyMismatch => {
+            return Err(crate::txn::idempotency_mismatch_error(
+                caller_key.as_deref(),
+            ));
         }
         Err(err) => return Err(err),
     };

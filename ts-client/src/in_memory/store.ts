@@ -67,6 +67,7 @@ import {
   detectDestructiveChanges,
   grandfatherTrgm,
   onDeleteRef,
+  validateFieldTypeKeys,
   validateOnDelete,
   validateSchema,
 } from "./migrate.js";
@@ -371,6 +372,7 @@ export class InMemoryRtDbClient {
     // back the builder's own index objects — a shared `defineSchema(...)`
     // fixture must not pick up one client's grandfathered flag.
     const next = clone(toSchemaJson(schema));
+    validateFieldTypeKeys(next);
     validateSchema(next);
     validateOnDelete(next);
     validateComputed(next);

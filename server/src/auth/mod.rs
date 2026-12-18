@@ -796,6 +796,70 @@ pub fn normalize_display_name(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|name| !name.is_empty())
 }
 
+/// Longest `login` / display name stored from an IdP (RT-051), in characters.
+const MAX_PROFILE_TEXT_CHARS: usize = 256;
+/// Longest email accepted (RFC 5321 path limit).
+const MAX_EMAIL_BYTES: usize = 320;
+
+/// Zero-width, bidi-control and other invisible format characters that make two
+/// visually identical emails distinct strings. `char::is_whitespace` does not
+/// match them.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Validates an email and returns it lowercased (IMP-014). Rejects, rather than
+/// repairs, an empty value, anything over 320 bytes, any whitespace, control or
+/// invisible format character, and anything but exactly one `@` with text on
+/// both sides. IdP emails go through this untrimmed on purpose: trimming a
+/// verified `" victim@x.io"` would email-link the IdP user onto the real
+/// `victim@x.io` account.
+pub fn validate_email(raw: &str) -> Result<String, RtDbError> {
+    let invalid = || RtDbError::bad_request("email is not valid");
+    if raw.is_empty() || raw.len() > MAX_EMAIL_BYTES {
+        return Err(invalid());
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || is_invisible_format_char(c))
+    {
+        return Err(invalid());
+    }
+    match raw.split_once('@') {
+        Some((local, domain))
+            if !local.is_empty() && !domain.is_empty() && !domain.contains('@') =>
+        {
+            Ok(raw.to_lowercase())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Operator-typed email (admin allowlist, admin members): surrounding
+/// whitespace is trimmed (a typo, not an identity), then [`validate_email`].
+pub fn normalize_operator_email(raw: &str) -> Result<String, RtDbError> {
+    validate_email(raw.trim())
+}
+
+/// Bounds IdP-supplied free text before it is stored (RT-051): strips control
+/// characters, trims, and truncates to `MAX_PROFILE_TEXT_CHARS` characters
+/// (never a byte slice, which can split a UTF-8 sequence).
+fn sanitize_profile_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PROFILE_TEXT_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// The identity a provider extracted from its token exchange / claims,
 /// normalized for `resolve_user`.
 pub struct ProviderIdentity<'a> {
@@ -857,6 +921,28 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
     } else {
         ""
     };
+    // RT-047: `users.login` doubles as the GitHub handle (`github_login`
+    // pairs it with `github_id`), so only GitHub may rewrite it on an account
+    // that has GitHub linked.
+    let login_set = |param: &str| {
+        if id.provider_id_column == PROVIDER_COL_GITHUB_ID {
+            format!("login = {param}")
+        } else {
+            format!("login = CASE WHEN github_id IS NULL THEN {param} ELSE login END")
+        }
+    };
+
+    let email = validate_email(id.email)?;
+    let email = email.as_str();
+    let login = Some(sanitize_profile_text(id.login))
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| email.to_string());
+    let login = login.as_str();
+    let display_name = id
+        .display_name
+        .map(sanitize_profile_text)
+        .filter(|n| !n.is_empty());
+    let display_name = display_name.as_deref();
 
     let mut tx = pool.begin().await?;
 
@@ -870,18 +956,20 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
         .fetch_optional(&mut *tx)
         .await?
     {
-        sqlx::query(
+        let update_sql = format!(
             "UPDATE rtdb_auth.users \
-             SET login = $1, email = $2, name = COALESCE($3::text, name) \
+             SET {login_set}, email = $2, name = COALESCE($3::text, name) \
              WHERE id = $4",
-        )
-        .bind(id.login)
-        .bind(id.email)
-        .bind(id.display_name)
-        .bind(&row_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_conflict(e, id.conflict_style))?;
+            login_set = login_set("$1"),
+        );
+        sqlx::query(sqlx::AssertSqlSafe(update_sql))
+            .bind(login)
+            .bind(email)
+            .bind(display_name)
+            .bind(&row_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_conflict(e, id.conflict_style))?;
         tx.commit().await?;
         return Ok(row_id);
     }
@@ -890,16 +978,17 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
     if id.allow_email_link {
         let link_sql = format!(
             "UPDATE rtdb_auth.users \
-             SET {col} = $1{cast}, login = $2, name = COALESCE($3::text, name) \
+             SET {col} = $1{cast}, {login_set}, name = COALESCE($3::text, name) \
              WHERE email = $4 AND {col} IS NULL \
              RETURNING id",
             col = id.provider_id_column,
+            login_set = login_set("$2"),
         );
         if let Some((row_id,)) = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(link_sql))
             .bind(id.provider_id)
-            .bind(id.login)
-            .bind(id.display_name)
-            .bind(id.email)
+            .bind(login)
+            .bind(display_name)
+            .bind(email)
             .fetch_optional(&mut *tx)
             .await?
         {
@@ -919,9 +1008,9 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
     sqlx::query(sqlx::AssertSqlSafe(insert_sql))
         .bind(&row_id)
         .bind(id.provider_id)
-        .bind(id.login)
-        .bind(id.email)
-        .bind(id.display_name)
+        .bind(login)
+        .bind(email)
+        .bind(display_name)
         .bind(now)
         .execute(&mut *tx)
         .await

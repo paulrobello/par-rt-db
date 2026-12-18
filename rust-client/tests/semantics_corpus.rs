@@ -301,21 +301,44 @@ fn execute_query(
 /// Execute one corpus case end to end through the engine's public surface.
 /// Every failure names the case.
 async fn run_case(case_name: &str, case: &Value) {
-    let schema: SchemaDef = serde_json::from_value(case["schema"].clone())
-        .unwrap_or_else(|e| panic!("{case_name}: schema does not parse: {e}"));
-    let mut client = new_client();
-
-    // A `pushError` case asserts the schema PUSH itself fails (the value
-    // carries the same `{code}` object `expect.error` does; only the code is
-    // asserted, never the message). Push is the whole case — a stray
-    // seed/op/then/expect is an authoring error.
-    if let Some(push_err) = case.get("pushError") {
+    // The schema reaches the engine as a typed `SchemaDef`, so the server's
+    // push-time parse rejection (RT-066: an unknown key on a scalar field
+    // type) happens HERE, in `FieldType`'s deserializer. A `pushError` case
+    // counts that parse failure as the failed push and maps it to
+    // `BAD_REQUEST`, the code the server's push handler answers with.
+    let push_err = case.get("pushError");
+    if push_err.is_some() {
+        // Push is the whole case — a stray seed/op/then/expect is an
+        // authoring error.
         for stray in ["seed", "op", "then", "expect"] {
             assert!(
                 case.get(stray).is_none(),
                 "{case_name}: a pushError case must not carry `{stray}` — push is the whole case"
             );
         }
+    }
+    let schema: SchemaDef = match serde_json::from_value(case["schema"].clone()) {
+        Ok(schema) => schema,
+        Err(e) => {
+            let Some(push_err) = push_err else {
+                panic!("{case_name}: schema does not parse: {e}");
+            };
+            let want: ErrorCode = serde_json::from_value(push_err["code"].clone())
+                .unwrap_or_else(|e| panic!("{case_name}: pushError.code does not parse: {e}"));
+            assert_eq!(
+                want,
+                ErrorCode::BadRequest,
+                "{case_name}: a schema that fails to parse is BAD_REQUEST, case expects {want:?}: {e}"
+            );
+            return;
+        }
+    };
+    let mut client = new_client();
+
+    // A `pushError` case asserts the schema PUSH itself fails (the value
+    // carries the same `{code}` object `expect.error` does; only the code is
+    // asserted, never the message).
+    if let Some(push_err) = push_err {
         let want: ErrorCode = serde_json::from_value(push_err["code"].clone())
             .unwrap_or_else(|e| panic!("{case_name}: pushError.code does not parse: {e}"));
         let err = client

@@ -44,7 +44,7 @@ pub(super) async fn admin_list_webhooks(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AdminCreateWebhookRequest {
     url: String,
     #[serde(default)]
@@ -72,6 +72,20 @@ fn is_valid_event(name: &str) -> bool {
     )
 }
 
+/// Rejects a table filter that names no table of `db`'s pushed schema: such a
+/// webhook would register with a 200 and never fire. A database with no schema
+/// pushed yet has no tables to check against, so the filter is accepted.
+async fn validate_table_filter(state: &AppState, db: &str, table: &str) -> Result<(), RtDbError> {
+    match state.schemas.get(&state.pool, db).await {
+        Ok(schema) if !schema.tables.contains_key(table) => Err(RtDbError::bad_request(format!(
+            "unknown table '{table}' for this database"
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.code == crate::error::ErrorCode::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// `POST /admin/db/{db}/webhooks` — register a webhook URL for delivery on
 /// matching document changes. `table` omitted/null = all tables; `events`
 /// omitted defaults to `["*"]` (all events). Rejected with a 400 when webhooks
@@ -90,10 +104,11 @@ pub(super) async fn admin_create_webhook(
             "webhooks are disabled on this server (set RTDB_WEBHOOKS_ENABLED=true at boot)",
         ));
     }
-    let url = body.url.trim();
-    if url.is_empty() {
+    if body.url.trim().is_empty() {
         return Err(RtDbError::bad_request("url is required"));
     }
+    let url = crate::webhook::normalize_webhook_url(&body.url).map_err(RtDbError::bad_request)?;
+    let url = url.as_str();
     // SSRF guard (SEC-001): https-only by default, plus a private/loopback/
     // metadata IP-range denylist + DNS resolution check. The dev flag
     // `RTDB_WEBHOOK_ALLOW_HTTP` opts back into http + private targets so the
@@ -108,6 +123,9 @@ pub(super) async fn admin_create_webhook(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(t) = table {
+        validate_table_filter(&state, &db, t).await?;
+    }
     let events = body.events.unwrap_or_else(|| vec!["*".to_string()]);
     if events.is_empty() {
         return Err(RtDbError::bad_request("events must not be empty"));
@@ -175,7 +193,7 @@ where
 /// generates a fresh server-side signing secret (SEC-115); the secret value
 /// itself is never accepted from the client.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AdminEditWebhookRequest {
     #[serde(default)]
     url: Option<String>,
@@ -211,12 +229,18 @@ pub(super) async fn admin_edit_webhook(
             "webhooks are disabled on this server (set RTDB_WEBHOOKS_ENABLED=true at boot)",
         ));
     }
-    let url = body.url.as_deref().map(str::trim);
-    if let Some(u) = url
-        && u.is_empty()
+    if let Some(u) = body.url.as_deref()
+        && u.trim().is_empty()
     {
         return Err(RtDbError::bad_request("url must not be empty"));
     }
+    let url: Option<String> = body
+        .url
+        .as_deref()
+        .map(crate::webhook::normalize_webhook_url)
+        .transpose()
+        .map_err(RtDbError::bad_request)?;
+    let url = url.as_deref();
     // SSRF guard (SEC-001): when a new URL is supplied it must clear the same
     // validator the create path uses (https-only + private/loopback/metadata
     // denylist), so a `PUT` can't bypass registration-time validation.
@@ -239,6 +263,9 @@ pub(super) async fn admin_edit_webhook(
             }
         })
     });
+    if let Some(Some(t)) = &tbl {
+        validate_table_filter(&state, &db, t).await?;
+    }
     let tbl_ref = tbl.as_ref().map(|i| i.as_deref());
     let events = if let Some(ev) = body.events {
         if ev.is_empty() {

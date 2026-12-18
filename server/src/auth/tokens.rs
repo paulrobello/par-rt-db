@@ -78,6 +78,60 @@ pub async fn mint_token_with_schema_read(
     Ok((id, token))
 }
 
+/// Longest accepted machine-token name, in characters.
+const MAX_TOKEN_NAME_CHARS: usize = 128;
+
+/// The one validator for token restrictions, shared by `POST /admin/mint-token`
+/// and `PATCH /admin/token/{id}` (IMP-015): `name` is 1..=128 characters with
+/// no control characters (rejected, never truncated), `expires_at` must lie in
+/// the future, and every `tables` entry must be declared in `db`'s pushed
+/// schema. `None` skips the corresponding check, and an empty `tables` slice
+/// means no restriction exactly like `None`.
+pub async fn validate_token_restrictions(
+    pool: &PgPool,
+    db: &str,
+    name: Option<&str>,
+    expires_at: Option<i64>,
+    tables: Option<&[String]>,
+) -> Result<(), RtDbError> {
+    if let Some(name) = name {
+        if name.trim().is_empty() {
+            return Err(RtDbError::bad_request("token name must not be empty"));
+        }
+        if name.chars().count() > MAX_TOKEN_NAME_CHARS {
+            return Err(RtDbError::bad_request(format!(
+                "token name must be at most {MAX_TOKEN_NAME_CHARS} characters"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(RtDbError::bad_request(
+                "token name must not contain control characters",
+            ));
+        }
+    }
+    if let Some(expires_at) = expires_at
+        && expires_at <= now_ms()
+    {
+        return Err(RtDbError::bad_request("expiresAt must be in the future"));
+    }
+    if let Some(tables) = tables
+        && !tables.is_empty()
+    {
+        let schema = crate::db::load_schema(pool, db).await?;
+        for table in tables {
+            if !schema
+                .as_ref()
+                .is_some_and(|s| s.tables.contains_key(table))
+            {
+                return Err(RtDbError::bad_request(format!(
+                    "unknown table {table:?}: not declared in the database schema"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The legacy mint, preserved byte-identically for existing callers: no
 /// capability is attached, so the stored row and the resolved
 /// `Principal::Machine` are exactly as before this feature.
@@ -108,6 +162,22 @@ pub async fn live_tables(
             .fetch_optional(pool)
             .await?;
     Ok(row.map(|(tables,)| tables))
+}
+
+/// [`live_tables`] for a batch of tokens in one round trip: the CURRENT
+/// allowlist of every non-revoked token in `token_ids`. A token that is
+/// revoked or gone is absent from the map.
+pub async fn live_tables_many(
+    pool: &PgPool,
+    token_ids: &[String],
+) -> Result<std::collections::HashMap<String, Option<Vec<String>>>, RtDbError> {
+    let rows: Vec<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT id, tables FROM rtdb_auth.machine_tokens WHERE id = ANY($1) AND NOT revoked",
+    )
+    .bind(token_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Revokes a machine token by id. `NotFound` if `token_id` doesn't exist.

@@ -63,6 +63,73 @@ pub(crate) struct ListWorkflowsResponse {
     workflows: Vec<WorkflowInfo>,
 }
 
+/// RT-061: a tables-restricted machine token may not act on a run whose spec
+/// targets a table outside its allowlist. The allowlist is read live; an
+/// unknown id falls through to the op's own no-op/404 and a spec that no
+/// longer parses fails closed.
+pub(crate) async fn authorize_run_scope(
+    state: &AppState,
+    principal: &crate::auth::Principal,
+    db: &str,
+    id: &str,
+) -> Result<(), RtDbError> {
+    let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
+        return Ok(());
+    }
+    workflows::ensure_table_cached(&state.pool, db).await?;
+    crate::db::validate_db_name(db)?;
+    let schema = crate::ddl::pg_schema(db);
+    let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT spec FROM \"{schema}\".workflows WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some((spec_json,)) = row {
+        let spec: WorkflowSpec = serde_json::from_value(spec_json).map_err(|err| {
+            tracing::error!(error = %err, db, %id, "failed to deserialize workflow spec");
+            RtDbError::internal("failed to read workflow spec")
+        })?;
+        crate::txn::authorize_spec_tables(&ctx, &spec)?;
+    }
+    Ok(())
+}
+
+/// RT-061: the runs a principal may see. A tables-restricted machine token
+/// sees only runs whose every step targets a table on its allowlist; every
+/// other principal sees them all. An unparsable stored spec is hidden from a
+/// restricted token (fail closed).
+pub(crate) async fn list_workflows_scoped(
+    state: &AppState,
+    principal: &crate::auth::Principal,
+    db: &str,
+    status: Option<&WorkflowStatus>,
+) -> Result<Vec<WorkflowInfo>, RtDbError> {
+    let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    let mut runs = workflows::list_guarded(state, db, status).await?;
+    if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
+        return Ok(runs);
+    }
+    crate::db::validate_db_name(db)?;
+    let schema = crate::ddl::pg_schema(db);
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, spec FROM \"{schema}\".workflows"
+    )))
+    .fetch_all(&state.pool)
+    .await?;
+    let visible: std::collections::HashSet<String> = rows
+        .into_iter()
+        .filter(|(_, spec_json)| {
+            serde_json::from_value::<WorkflowSpec>(spec_json.clone())
+                .is_ok_and(|spec| crate::txn::authorize_spec_tables(&ctx, &spec).is_ok())
+        })
+        .map(|(id, _)| id)
+        .collect();
+    runs.retain(|info| visible.contains(&info.id));
+    Ok(runs)
+}
+
 /// `POST /api/workflows/list`: the db's runs, newest first (optional status
 /// filter; capped at 100 like the WS arm).
 pub(crate) async fn list_workflows_handler(
@@ -72,7 +139,8 @@ pub(crate) async fn list_workflows_handler(
 ) -> Result<Json<ListWorkflowsResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
-    let workflows = workflows::list_guarded(&state, &body.db, body.status.as_ref()).await?;
+    let workflows =
+        list_workflows_scoped(&state, &principal, &body.db, body.status.as_ref()).await?;
     Ok(Json(ListWorkflowsResponse { workflows }))
 }
 
@@ -91,6 +159,7 @@ pub(crate) async fn cancel_workflow_handler(
 ) -> Result<Json<CancelWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
     check_http_rate_limits(&state, &principal, &body.db).await?;
+    authorize_run_scope(&state, &principal, &body.db, &id).await?;
     let cancelled = workflows::cancel_guarded(&state, &principal, &body.db, &id).await?;
     Ok(Json(CancelWorkflowResponse { cancelled }))
 }

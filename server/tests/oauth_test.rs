@@ -828,7 +828,7 @@ async fn state_poll_returns_error_after_failed_login() -> anyhow::Result<()> {
     let client = no_redirect_client();
     let state_token = begin_login(&client, addr, "http://localhost:5173").await;
     let resp = callback_with(&client, addr, &state_token, "bad").await;
-    assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let poll = client
         .get(format!("http://{addr}/auth/state?state={state_token}"))

@@ -206,6 +206,61 @@ export function grandfatherTrgm(old: SchemaJson | undefined, next: SchemaJson): 
   }
 }
 
+const SCALAR_FIELD_TYPE_TAGS: ReadonlySet<string> = new Set([
+  "string",
+  "number",
+  "boolean",
+  "null",
+  "int64",
+  "bytes",
+  "any",
+]);
+
+/** Mirrors server `FieldType` deserialization (RT-066): a scalar type object
+ *  (`string`, `number`, `boolean`, `null`, `int64`, `bytes`, `any`) may carry
+ *  only `type`; any other key is BAD_REQUEST naming it. Recurses through the
+ *  compound shapes so a nested scalar is checked too. */
+export function assertKnownFieldTypeKeys(ty: FieldTypeJson): void {
+  const tag = (ty as { type: string }).type;
+  if (SCALAR_FIELD_TYPE_TAGS.has(tag)) {
+    const unknownKey = Object.keys(ty).find((key) => key !== "type");
+    if (unknownKey !== undefined) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `unknown field \`${unknownKey}\` on scalar field type '${tag}'`,
+      );
+    }
+    return;
+  }
+  switch (ty.type) {
+    case "optional":
+      assertKnownFieldTypeKeys(ty.inner);
+      break;
+    case "array":
+      assertKnownFieldTypeKeys(ty.element);
+      break;
+    case "record":
+      assertKnownFieldTypeKeys(ty.value);
+      break;
+    case "union":
+      ty.variants.forEach(assertKnownFieldTypeKeys);
+      break;
+    case "object":
+      Object.values(ty.fields).forEach(assertKnownFieldTypeKeys);
+      break;
+    default:
+      break;
+  }
+}
+
+/** Runs `assertKnownFieldTypeKeys` over every declared field of every table:
+ *  the parse-time rejection the server applies before any other push check. */
+export function validateFieldTypeKeys(schema: SchemaJson): void {
+  for (const table of Object.values(schema.tables)) {
+    Object.values(table.fields).forEach(assertKnownFieldTypeKeys);
+  }
+}
+
 /** Push-time schema validation — the TTL, updatedAtField, autoIncrementField,
  *  and index-field rules of server `schema::validate` (`schema::validate_indexes`
  *  + `validate_ttl` + `validate_updated_at` + `validate_auto_increment`),
@@ -806,6 +861,7 @@ function applyChangeTypeDirective(
   d: ChangeTypeDirective,
   store: MigrationStore,
 ): { report: DirectiveReportJson; table?: string } {
+  assertKnownFieldTypeKeys(d.to);
   const t = migrateTable(planned, d.table);
   const oldTy = t.fields[d.field];
   if (!oldTy) {

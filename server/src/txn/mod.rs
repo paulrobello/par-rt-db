@@ -42,6 +42,12 @@ pub(crate) use crate::dsl::{eq_bind_for, eq_binds};
 /// Raise further only if a measured workload genuinely needs >1024 atomic steps.
 pub const MAX_STEPS: usize = 1024;
 
+/// RT-058: longest accepted caller `idempotencyKey`, in bytes. The dedup
+/// table's primary-key btree cannot index an entry past about 2.7 KB, so an
+/// unbounded key surfaced as a 500 from Postgres. The stored key also carries
+/// the principal scope, which this bound leaves ample headroom for.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+
 /// Recursive step count; the total tree must stay within `MAX_STEPS`. Thin
 /// wrapper over [`par_rt_db_core::engine::count_steps`] (ARC-004 follow-up) —
 /// see its doc comment for the full recursion semantics.
@@ -327,12 +333,61 @@ pub fn is_idempotency_replay(err: &RtDbError) -> bool {
 /// A key reused with a DIFFERENT fingerprint is `IDEMPOTENCY_MISMATCH`,
 /// never a stale replay.
 pub(crate) fn idempotency_payload_hash(txn: &Transaction) -> Result<String, RtDbError> {
-    let canonical = serde_json::to_string(txn).map_err(|err| {
+    let mut canonical = serde_json::to_value(txn).map_err(|err| {
         tracing::error!(error = %err, "failed to serialize transaction for fingerprinting");
         RtDbError::internal("failed to fingerprint transaction")
     })?;
-    Ok(crate::db::sha256_hex(&canonical))
+    canonicalize_numbers(&mut canonical);
+    Ok(crate::db::sha256_hex(&canonical.to_string()))
 }
+
+/// IMP-016: rewrites every integral float (`1.0`, `1e0`) as the integer it
+/// equals, so numerically equal JSON numbers fingerprint identically. Floats
+/// past 2^53 keep their float form, because they no longer map to one
+/// integer.
+fn canonicalize_numbers(value: &mut serde_json::Value) {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+    match value {
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && n.is_f64()
+                && f.fract() == 0.0
+                && f.abs() < MAX_EXACT
+            {
+                *n = serde_json::Number::from(f as i64);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(canonicalize_numbers),
+        serde_json::Value::Object(map) => map.values_mut().for_each(canonicalize_numbers),
+        _ => {}
+    }
+}
+
+/// The `IDEMPOTENCY_MISMATCH` envelope (IMP-004). `raw_key` is the caller's
+/// own key, never the principal-scoped cache identity (which holds token
+/// ids). It is escaped and cut to [`MISMATCH_KEY_DISPLAY_CHARS`] characters,
+/// so the message stays short whatever the key holds. `None` omits the key.
+pub(crate) fn idempotency_mismatch_error(raw_key: Option<&str>) -> RtDbError {
+    let named = raw_key.map_or_else(String::new, |key| {
+        let shown: String = key
+            .chars()
+            .take(MISMATCH_KEY_DISPLAY_CHARS)
+            .flat_map(char::escape_debug)
+            .collect();
+        let ellipsis = if key.chars().count() > MISMATCH_KEY_DISPLAY_CHARS {
+            "..."
+        } else {
+            ""
+        };
+        format!(" '{shown}{ellipsis}'")
+    });
+    RtDbError::new(
+        ErrorCode::IdempotencyMismatch,
+        format!("idempotency key{named} was already used with a different payload"),
+    )
+}
+
+const MISMATCH_KEY_DISPLAY_CHARS: usize = 64;
 
 /// ENH-047: which post-commit taps `execute_txn_with_side` has already
 /// satisfied IN the write's transaction. When `audit`/`webhooks` are set, the
@@ -469,11 +524,7 @@ pub(crate) async fn execute_txn_with_side(
             // a 409 that names the key.
             TxnAdmission::Mismatch => {
                 tx.rollback().await?;
-                let key = idem.map(|(key, _)| key).unwrap_or_default();
-                return Err(RtDbError::new(
-                    ErrorCode::IdempotencyMismatch,
-                    format!("idempotency key '{key}' was already used with a different payload"),
-                ));
+                return Err(idempotency_mismatch_error(None));
             }
             // Fenced off (read-only freeze / quiesce / generation change):
             // rolled back, nothing commits.
@@ -627,6 +678,7 @@ mod stamp;
 mod steps;
 
 use admission::TxnAdmission;
+pub(crate) use admission::validate_idempotency_key;
 
 pub(crate) use auth::{
     authorize_spec_tables, authorize_step, authorize_txn_tables, check_owner, check_owner_doc,
@@ -642,3 +694,46 @@ pub(crate) use stamp::{
     stamp_ttl_default, stamp_updated_at, verify_authorize_doc,
 };
 pub(crate) use steps::{StepCtx, counter_next, counter_value};
+
+#[cfg(test)]
+mod idempotency_tests {
+    use super::*;
+
+    fn insert_with(order: serde_json::Value) -> Transaction {
+        serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "insert", "table": "t", "doc": {"order": order, "n": [1.0, {"x": 2e0}]}}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn numerically_equal_payloads_share_a_fingerprint() {
+        let a = idempotency_payload_hash(&insert_with(serde_json::json!(1.0))).unwrap();
+        let b = idempotency_payload_hash(&insert_with(serde_json::json!(1))).unwrap();
+        let c = idempotency_payload_hash(&insert_with(serde_json::json!(1.5))).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn mismatch_message_is_short_escaped_and_tuple_free() {
+        let key = format!("\u{1b}{}", "k".repeat(500));
+        let err = idempotency_mismatch_error(Some(&key));
+        assert_eq!(err.code, ErrorCode::IdempotencyMismatch);
+        assert!(err.message.len() < 160, "{}", err.message);
+        assert!(err.message.contains("\\u{1b}kkk"), "{}", err.message);
+        assert!(err.message.contains("..."), "{}", err.message);
+        assert!(!err.message.contains('['), "{}", err.message);
+        assert!(
+            !idempotency_mismatch_error(None).message.contains('\''),
+            "no key, no quotes"
+        );
+    }
+
+    #[test]
+    fn key_bound_is_inclusive() {
+        assert!(validate_idempotency_key(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES)).is_ok());
+        let err = validate_idempotency_key(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+}
