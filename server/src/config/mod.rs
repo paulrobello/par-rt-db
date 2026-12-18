@@ -22,7 +22,8 @@ pub(crate) use hot::{
 };
 pub use hot::{
     HotConfig, HotFieldSources, OverriddenEnvKnob, hot_field_sources, load_hot,
-    overridden_env_knobs, reload_hot_into, save_hot, warn_env_overridden,
+    overridden_env_knob_names, overridden_env_knobs, reload_hot_into, save_hot,
+    warn_env_overridden,
 };
 pub use limits::LimitsConfig;
 pub use multi_instance::MultiInstanceConfig;

@@ -107,6 +107,14 @@ pub struct HealthReport {
     /// `degraded_reasons`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listeners: Option<BTreeMap<String, ListenerHealthView>>,
+    /// `RTDB_*` names of the hot knobs that are set in env yet not in effect
+    /// because the persisted `rtdb_config` row (or a live `PATCH
+    /// /admin/config`) pins a different value: the same detection as the
+    /// boot WARN (IMP-003). Names only, never values, because this body is
+    /// unauthenticated and some env values are secrets. Omitted when no knob
+    /// is overridden, so the common body is unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hot_overridden: Vec<&'static str>,
 }
 
 /// `GET /healthz`: 200 + `{status:"ok"}` when Postgres is reachable, 503 +
@@ -183,6 +191,7 @@ pub async fn handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         committer_queue_wait_p99_us: Some(watch.queue_wait_p99_us),
         committer_queue_depth: Some(watch.queue_depth),
         listeners,
+        hot_overridden: crate::config::overridden_env_knob_names(&state.runtime.hot.load()),
     };
 
     let code = if postgres {
@@ -260,8 +269,10 @@ mod tests {
             committer_queue_wait_p99_us: None,
             committer_queue_depth: None,
             listeners: None,
+            hot_overridden: Vec::new(),
         };
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("listeners"), "{json}");
+        assert!(!json.contains("hot_overridden"), "{json}");
     }
 }

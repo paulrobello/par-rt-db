@@ -445,6 +445,23 @@ pub fn overridden_env_knobs(env_seed: &HotConfig, effective: &HotConfig) -> Vec<
     overridden
 }
 
+/// Names (never values) of the env knobs the persisted row overrides in
+/// `effective`, for the unauthenticated `/healthz` body. Re-seeds from env on
+/// each call like `GET /admin/config` does, and shares
+/// [`overridden_env_knobs`] with the boot WARN so the two surfaces cannot
+/// disagree. Boot already failed any unparseable env knob (RT-021), so a seed
+/// failure here yields an empty list rather than an error.
+pub fn overridden_env_knob_names(effective: &HotConfig) -> Vec<&'static str> {
+    HotConfig::from_env()
+        .map(|env_seed| {
+            overridden_env_knobs(&env_seed, effective)
+                .into_iter()
+                .map(|knob| knob.key)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// IMP-003: which source is effective for each hot field — `"env"` when the
 /// running value equals what env alone would seed (unset knob at its default,
 /// or a persisted row that happens to carry the same value), `"persisted"`

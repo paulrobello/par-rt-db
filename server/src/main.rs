@@ -84,7 +84,7 @@ async fn main() {
         .connect(&config.database_url)
         .await
         .unwrap_or_else(|err| {
-            eprintln!("failed to connect to database: {err}");
+            eprintln!("{}", db::connect_failure_message(&err));
             std::process::exit(1);
         });
 
@@ -396,6 +396,10 @@ async fn acquire_single_instance_guard(
         Ok(None) => {
             eprintln!("{}", already_serving_message());
             tracing::error!("{}", already_serving_message());
+            std::process::exit(1);
+        }
+        Err(err) if db::is_auth_failure(&err) => {
+            eprintln!("{}", db::connect_failure_message(&err));
             std::process::exit(1);
         }
         Err(err) => {

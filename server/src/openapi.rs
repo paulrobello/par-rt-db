@@ -1115,7 +1115,8 @@ fn error_and_health_schemas() -> Value {
                 "status": {"enum": ["ok", "degraded"]},
                 "started_at": int_schema(), "uptime_seconds": int_schema(),
                 "postgres": {"type": "boolean"},
-                "version": string_schema(), "git_commit": string_schema(), "build_timestamp": string_schema()
+                "version": string_schema(), "git_commit": string_schema(), "build_timestamp": string_schema(),
+                "hot_overridden": {"type": "array", "items": string_schema(), "description": "RTDB_* names (never values) of hot knobs set in env but overridden by the persisted rtdb_config row. Omitted when none."}
             }
         },
         "OpenApiDocument": {

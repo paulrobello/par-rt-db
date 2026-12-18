@@ -198,6 +198,49 @@ async fn healthz_returns_diagnostics() -> anyhow::Result<()> {
     Ok(())
 }
 
+// IMP-020 follow-up: `/healthz` names the hot knobs a persisted row (or live
+// PATCH) pins away from env, so an operator sees an ignored env edit without
+// the boot log. The route is public, so the field carries names only: the env
+// value (555 here) must never appear in the body.
+#[tokio::test]
+async fn healthz_lists_overridden_hot_knobs_by_name_only() -> anyhow::Result<()> {
+    // nextest runs this test in its own process, so the env edit cannot reach
+    // another test.
+    unsafe {
+        std::env::set_var("RTDB_RATE_LIMIT_PER_DB_RPM", "555");
+        std::env::remove_var("RTDB_MAX_SUBS_PER_DB");
+    }
+    let pool = crate::common::test_pool(&test_config().database_url).await?;
+    // `test_hot` pins per_db_rpm to 0, which differs from the env value above,
+    // exactly as a persisted row would after a PATCH.
+    let state = AppState::new(pool, test_config(), test_hot());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(axum::serve(listener, build_router(state)).into_future());
+
+    let text = reqwest::get(format!("http://{addr}/healthz"))
+        .await?
+        .text()
+        .await?;
+    let body: serde_json::Value = serde_json::from_str(&text)?;
+    let overridden: Vec<&str> = body["hot_overridden"]
+        .as_array()
+        .expect("hot_overridden is present when a knob is overridden")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        overridden.contains(&"RTDB_RATE_LIMIT_PER_DB_RPM"),
+        "overridden knob missing: {text}"
+    );
+    assert!(
+        !overridden.contains(&"RTDB_MAX_SUBS_PER_DB"),
+        "an unset knob is not an override: {text}"
+    );
+    assert!(!text.contains("555"), "healthz leaked an env value: {text}");
+    Ok(())
+}
+
 async fn spawn_for_cors() -> anyhow::Result<std::net::SocketAddr> {
     let pool = crate::common::test_pool(&test_config().database_url).await?;
     let state = AppState::new(pool, test_config(), test_hot());

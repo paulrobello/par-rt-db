@@ -1638,7 +1638,9 @@ persisted in a single-row
 warns and falls back to env rather than blocking startup. The env seed itself
 is held to boot-knob rules — an unparseable knob, or a value the PATCH handler
 would reject, fails startup naming the variable (RT-021) — and when a row is
-overlaid on it, boot logs a WARN per env knob the row overrides (IMP-003).
+overlaid on it, boot logs a WARN per env knob the row overrides (IMP-003), and `/healthz` lists the same names in `hot_overridden`. A
+Postgres credential rejection at boot (SQLSTATE `28P01`/`28000`) exits with a message naming
+`RTDB_DATABASE_URL` rather than the raw driver text (`db/connect.rs`).
 Every consumer
 reads `state.runtime.hot.load()` (the committer reads `idempotency_ttl_ms` live at
 mutate-dedup time via the same shared `Arc`); `PATCH /admin/config` validates
@@ -1830,6 +1832,12 @@ stall trips the pool flag before the committer backlog builds), the
 `degraded_reasons` array (every tripped reason), `pool_probe_wait_us`,
 `committer_queue_wait_p99_us` and `committer_queue_depth`. These fields are
 additive: new reasons arrive as new values, never by reshaping the body.
+
+`/healthz` also carries `hot_overridden`, the `RTDB_*` names of hot knobs that are set in env but
+not in effect because the persisted `rtdb_config` row pins a different value. It reuses
+`overridden_env_knobs`, the detection behind the boot WARN (IMP-003), so the two cannot
+disagree, and carries names only because the route is unauthenticated and some env values are
+secrets. The field is omitted when no knob is overridden.
 
 Under `RTDB_MULTI_INSTANCE=true`, `/healthz` also carries a `listeners` map keyed by
 loop (`write_set`, `config`, `schema`, `op_feed`, `presence`, `forward`) with

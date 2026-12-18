@@ -6,11 +6,13 @@
 //! re-exports below, so the high fan-in on `now_ms` needed no call-site churn.
 
 mod bootstrap;
+mod connect;
 mod lifecycle;
 mod quiesce;
 
 pub use crate::util::{SchemaCache, new_id, new_random_id, now_ms, random_token, sha256_hex};
 pub use bootstrap::{EXTENSION_LOCK_KEY, bootstrap, ensure_audit_table, ensure_webhooks_tables};
+pub use connect::{connect_failure_message, is_auth_failure};
 pub(crate) use lifecycle::validate_db_name;
 pub use lifecycle::{
     create_database, creation_id, database_exists, drop_database, drop_database_if, is_read_only,
