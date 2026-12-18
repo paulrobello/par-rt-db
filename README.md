@@ -69,6 +69,10 @@ Related documentation: [`CHANGELOG.md`](CHANGELOG.md), [`DESIGN.md`](DESIGN.md),
 [`docs/README.md`](docs/README.md) (docs index),
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+![par-rt-db features at a glance: the three steps an app takes, six feature groups, and the numbers behind the design](https://raw.githubusercontent.com/paulrobello/par-rt-db/main/docs/images/features.png)
+
+![How par-rt-db is built: apps and SDKs, the server's transports, auth gate and single committer per database, and Postgres](https://raw.githubusercontent.com/paulrobello/par-rt-db/main/docs/images/architecture.png)
+
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://buymeacoffee.com/probello3)
 
 ## Features
