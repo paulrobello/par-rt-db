@@ -68,7 +68,7 @@ const MAX_OUT_QUEUE: usize = 1024;
 /// bound memory — 1024 unsent multi-megabyte query snapshots are still
 /// gigabytes. `Outbound::send` enforces both caps at enqueue time, before
 /// anything is buffered, and a connection that trips either one is dropped.
-const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
 /// Timeout for writing one outbound frame to the socket. On timeout the
 /// connection is dropped, same as any other send failure. (The enqueue-time
 /// caps above bound the backlog; this bounds a single stalled write.)
@@ -159,6 +159,52 @@ pub struct Outbound {
     /// socket because the queue is what is over its cap.
     terminal: OnceLock<(String, u16)>,
     queued_bytes: Arc<AtomicU64>,
+    /// Sum of the serialized size of every live subscription's latest result
+    /// on this connection (see [`LiveShare`]). A subscribe whose result would
+    /// take it past `MAX_OUT_BYTES` is refused, because a reader that holds
+    /// that many live results is closed by the first fan-out that pushes them
+    /// all, however promptly it reads.
+    live_bytes: Arc<AtomicU64>,
+}
+
+/// One subscription's share of its connection's live-result budget: the
+/// serialized size of the result last sent for it. The share is part of the
+/// connection's total while it exists and leaves it when dropped, so every way
+/// a subscription ends (unsubscribe, revocation, liveness eviction, teardown)
+/// returns its bytes without a call site to forget.
+#[derive(Debug)]
+pub struct LiveShare {
+    total: Arc<AtomicU64>,
+    bytes: AtomicU64,
+}
+
+impl LiveShare {
+    /// Records the size of a newer result for this subscription.
+    pub fn set(&self, size: usize) {
+        let old = self.bytes.swap(size as u64, Ordering::AcqRel);
+        if size as u64 >= old {
+            self.total.fetch_add(size as u64 - old, Ordering::AcqRel);
+        } else {
+            sub_saturating(&self.total, old - size as u64);
+        }
+    }
+
+    /// The size currently recorded for this subscription.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for LiveShare {
+    fn drop(&mut self) {
+        sub_saturating(&self.total, self.bytes.load(Ordering::Acquire));
+    }
+}
+
+fn sub_saturating(counter: &AtomicU64, amount: u64) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(amount))
+    });
 }
 
 const BYTE_CEILING_LOG: &str = "outbound byte ceiling exceeded; dropping slow connection";
@@ -176,8 +222,45 @@ impl Outbound {
         let Some(text) = serialize(&msg) else {
             return true;
         };
+        self.send_text(text)
+    }
+
+    /// [`send`](Self::send) for a frame that is already wire text.
+    pub fn send_text(&self, text: String) -> bool {
         let size = text.len();
         self.push(OutboundFrame::Ready(text), size)
+    }
+
+    /// Adds a subscription's result of `size` bytes to this connection's live
+    /// total, or returns `None` when that would pass `MAX_OUT_BYTES`.
+    /// `replaced` is the size of the share this one will replace (a
+    /// resubscribe under the same query id), which stays counted until that
+    /// share is dropped but does not count against the check.
+    pub fn try_live_share(&self, size: usize, replaced: u64) -> Option<LiveShare> {
+        self.live_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                let total = live.saturating_sub(replaced) + size as u64;
+                (total <= MAX_OUT_BYTES as u64).then_some(live + size as u64)
+            })
+            .ok()?;
+        Some(LiveShare {
+            total: self.live_bytes.clone(),
+            bytes: AtomicU64::new(size as u64),
+        })
+    }
+
+    /// Adds a share without checking the budget.
+    pub fn live_share(&self, size: usize) -> LiveShare {
+        self.live_bytes.fetch_add(size as u64, Ordering::AcqRel);
+        LiveShare {
+            total: self.live_bytes.clone(),
+            bytes: AtomicU64::new(size as u64),
+        }
+    }
+
+    /// The connection's current live-result total, in bytes.
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Acquire)
     }
 
     /// Enqueue `msg` as `slot`'s pending push. When an earlier push for the
@@ -326,6 +409,7 @@ impl Outbound {
                 close: Arc::new(AtomicBool::new(false)),
                 terminal: OnceLock::new(),
                 queued_bytes: Arc::new(AtomicU64::new(0)),
+                live_bytes: Arc::new(AtomicU64::new(0)),
             }),
             rx,
         )
@@ -353,7 +437,7 @@ pub(crate) fn query_update_text(
 /// Wire text for `msg`, or `None` (already logged) when it cannot be
 /// serialized. `ServerMessage` has only serializable leaves, so the failure
 /// branch is theoretical.
-fn serialize(msg: &ServerMessage) -> Option<String> {
+pub(crate) fn serialize(msg: &ServerMessage) -> Option<String> {
     match serde_json::to_string(msg) {
         Ok(text) => Some(text),
         Err(err) => {
@@ -487,6 +571,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
         close: Arc::new(AtomicBool::new(false)),
         terminal: OnceLock::new(),
         queued_bytes: Arc::new(AtomicU64::new(0)),
+        live_bytes: Arc::new(AtomicU64::new(0)),
     });
 
     let Some((principal, db, protocol_version)) = authenticate(&mut socket, &state, &headers).await

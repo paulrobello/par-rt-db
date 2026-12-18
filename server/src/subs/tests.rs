@@ -23,6 +23,7 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
         query: schema.clone(),
         tx: tx.clone(),
         slot: std::sync::Arc::new(crate::ws::OutboundSlot::default()),
+        live: tx.live_share(0),
         last: "[]".into(),
         read_set: ReadSet::Table,
         principal_ctx: principal.row_ctx(),
@@ -74,6 +75,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
         query: schema.clone(),
         tx: tx.clone(),
         slot: std::sync::Arc::new(crate::ws::OutboundSlot::default()),
+        live: tx.live_share(0),
         last: "[]".into(),
         read_set: ReadSet::Table,
         principal_ctx: PrincipalCtx {
@@ -115,6 +117,7 @@ fn session_may_push_bypass_unaffected() {
     let tx = crate::ws::Outbound::for_test();
     let entry = SubEntry {
         query: schema,
+        live: tx.live_share(0),
         tx,
         slot: std::sync::Arc::new(crate::ws::OutboundSlot::default()),
         last: "[]".into(),

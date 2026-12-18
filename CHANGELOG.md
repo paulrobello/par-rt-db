@@ -15,6 +15,10 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Changed
+
+- A `subscribe` whose initial result would take a connection's live query results past the 16 MB outbound cap is answered with `subscribeErr` (`PAYLOAD_TOO_LARGE`) and the connection stays open with its existing subscriptions. Before, the subscribe was accepted and the first write that fanned out to every subscription closed a reader that was keeping up with `protocolErr` and `4400`. A single result over the cap, which used to close the connection, is refused the same way (`ws.rs`, `subs/`, `committer/arms/subscribe.rs`).
+
 ## [1.0.2] - 2026-12-18
 
 ### Fixed

@@ -56,10 +56,24 @@ pub(in crate::committer) async fn handle_subscribe(
     ctx.subs
         .authorize_host_push(&ctx.pool, &ctx.db, conn, &principal_ctx)
         .await?;
-    if !tx.send(ServerMessage::QueryUpdate {
+    let initial = ServerMessage::QueryUpdate {
         query_id: query_id.clone(),
         result: value,
-    }) {
+    };
+    let Some(text) = crate::ws::serialize(&initial) else {
+        return Err(RtDbError::internal(
+            "failed to serialize initial query result",
+        ));
+    };
+    // The connection's live results must fit its outbound cap, or the first
+    // fan-out that pushes them all drops a reader that is keeping up. Refused
+    // here, before anything is sent or registered, so the client learns the
+    // limit from this subscribe and its other subscriptions are untouched.
+    let live = ctx
+        .subs
+        .reserve_live(&ctx.db, conn, &query_id, &tx, text.len())
+        .await?;
+    if !tx.send_text(text) {
         tracing::debug!(
             db = %ctx.db,
             query_id,
@@ -89,6 +103,7 @@ pub(in crate::committer) async fn handle_subscribe(
             principal_ctx,
             table_def,
             &result,
+            live,
         )
         .await?;
     Ok(())

@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ws::{Outbound, OutboundSlot};
+use crate::ws::{LiveShare, Outbound, OutboundSlot};
 use futures::StreamExt;
 use serde::Serialize;
 use sqlx::PgPool;
@@ -76,6 +76,8 @@ struct SubEntry {
     /// Where this subscription's pending push waits on `tx`'s queue; see
     /// `OutboundSlot`.
     slot: Arc<OutboundSlot>,
+    /// This subscription's part of its connection's live-result budget.
+    live: LiveShare,
     last: String,
     read_set: ReadSet,
     /// The subscriber's per-row auth context, captured at subscribe time.
@@ -341,6 +343,37 @@ impl SubscriptionManager {
         out
     }
 
+    /// Reserves `size` bytes of `tx`'s live-result budget for the subscription
+    /// `(conn, query_id)` about to be registered on `db`. A resubscribe under
+    /// the same query id replaces the old subscription, so its bytes do not
+    /// count against the check. Refuses with `PAYLOAD_TOO_LARGE` when the
+    /// connection's live results would pass the outbound byte ceiling.
+    pub(crate) async fn reserve_live(
+        &self,
+        db: &str,
+        conn: ConnId,
+        query_id: &str,
+        tx: &Outbound,
+        size: usize,
+    ) -> Result<LiveShare, RtDbError> {
+        let replaced = match self.shard_get(db).await {
+            Some(shard) => shard
+                .lock()
+                .await
+                .get(&(conn, query_id.to_string()))
+                .map_or(0, |entry| entry.live.bytes()),
+            None => 0,
+        };
+        tx.try_live_share(size, replaced).ok_or_else(|| {
+            RtDbError::payload_too_large(format!(
+                "this connection's live query results would total {} bytes, over the {} byte \
+                 outbound limit; unsubscribe from other queries or narrow this one",
+                tx.live_bytes().saturating_sub(replaced) + size as u64,
+                crate::ws::MAX_OUT_BYTES
+            ))
+        })
+    }
+
     pub async fn remove(&self, db: &str, conn: ConnId, query_id: &str) {
         let Some(shard) = self.shard_get(db).await else {
             return;
@@ -526,6 +559,7 @@ impl SubscriptionManager {
         principal_ctx: PrincipalCtx,
         table_def: &TableDef,
         initial: &QueryResult,
+        live: LiveShare,
     ) -> Result<(), RtDbError> {
         authorize_table(&principal_ctx, &query.table)?;
         // The WS subscribe arm binds the connection's principal before the
@@ -550,6 +584,7 @@ impl SubscriptionManager {
                 query,
                 tx,
                 slot: Arc::new(OutboundSlot::default()),
+                live,
                 last,
                 read_set,
                 principal_ctx,
@@ -796,6 +831,7 @@ impl SubscriptionManager {
                 continue;
             };
             entry.last = rerun.canon;
+            entry.live.set(text.len());
             let _ = entry.tx.send_coalesced_text(&entry.slot, text);
         }
     }

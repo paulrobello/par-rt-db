@@ -99,11 +99,32 @@ async fn read_until_close(ws: &mut WsStream, within: Duration) -> (Vec<Value>, u
     }
 }
 
-// RT-044: a client that reads promptly but subscribes to enough large queries
-// that one fan-out enqueues more than the 16 MB ceiling used to be dropped
-// with a bare 1006. It now gets a `protocolErr` and a 4400 close.
+/// Subscribes to `other` with `take`, reads the initial result and returns its
+/// wire text.
+async fn subscribe_and_read(ws: &mut WsStream, query_id: &str, take: u32) -> String {
+    send_json(
+        ws,
+        json!({"type": "subscribe", "queryId": query_id,
+               "query": {"table": "other", "take": take}}),
+    )
+    .await;
+    let Message::Text(text) = ws.next().await.expect("stream ended").expect("frame ok") else {
+        panic!("expected a text frame for {query_id}");
+    };
+    let frame: Value = serde_json::from_str(&text).expect("parse json");
+    assert_eq!(frame["type"], json!("queryUpdate"), "{query_id}: {frame}");
+    assert_eq!(frame["queryId"], json!(query_id));
+    text.to_string()
+}
+
+// RT-044: a reader that holds live results close to the 16 MB outbound cap and
+// then falls behind is dropped with a `protocolErr` and a 4400 close, not a
+// bare 1006. Every subscribe is accepted (the live total stays under the cap),
+// then one write grows every result, so the pushes queued for the reader that
+// has stopped reading pass the cap.
 #[tokio::test]
 async fn rt044_byte_ceiling_drop_sends_protocol_err_and_4400() -> anyhow::Result<()> {
+    const CAP: usize = 16 * 1024 * 1024;
     let state = test_state().await;
     let addr = spawn_app(state.clone()).await;
     let db = bare_db_with_other(&state).await;
@@ -123,28 +144,41 @@ async fn rt044_byte_ceiling_drop_sends_protocol_err_and_4400() -> anyhow::Result
         assert_eq!(recv_json(&mut writer).await["type"], json!("mutateOk"));
     }
 
-    // Each subscription is read in full before the next is sent, so the queue
-    // is empty and the reader is never behind. Distinct `take` values give
-    // distinct queries that all cover the row written below.
+    // Each subscription is read in full before the next is sent. Distinct
+    // `take` values give distinct queries that all cover the row written
+    // below. Full queries are added while they fit 100 KB under the cap, then
+    // one partial query tops the live total up to that mark.
     let mut reader = ws_connect(addr).await;
     auth(&mut reader, &token, db.as_str()).await;
-    for i in 0..24 {
-        let query_id = format!("q{i}");
-        send_json(
-            &mut reader,
-            json!({"type": "subscribe", "queryId": query_id,
-                   "query": {"table": "other", "take": 1100 + i}}),
-        )
-        .await;
-        let first = recv_json(&mut reader).await;
-        assert_eq!(first["type"], json!("queryUpdate"));
-        assert_eq!(first["queryId"], json!(query_id));
+    let mut live = 0;
+    let mut subscribed = 0;
+    let mut full = 0;
+    while full == 0 || live + full <= CAP - 100_000 {
+        let text =
+            subscribe_and_read(&mut reader, &format!("q{subscribed}"), 1100 + subscribed).await;
+        if full == 0 {
+            full = text.len();
+        }
+        live += text.len();
+        subscribed += 1;
     }
+    let row = full / 1000;
+    let top_up = (CAP - 100_000 - live) / row;
+    if top_up > 0 {
+        let text = subscribe_and_read(&mut reader, "top-up", u32::try_from(top_up)?).await;
+        live += text.len();
+    }
+    assert!(
+        live <= CAP && live > CAP - 400_000,
+        "live total {live} not just under {CAP}"
+    );
 
+    // A ~60 KB row (the largest a frame carries) grows every full query's result.
     send_json(
         &mut writer,
         json!({"type": "mutate", "mutId": "trigger",
-               "txn": {"steps": [{"op": "insert", "table": "other", "doc": {"x": "trigger"}}]}}),
+               "txn": {"steps": [{"op": "insert", "table": "other",
+                                  "doc": {"x": "z".repeat(60_000)}}]}}),
     )
     .await;
     assert_eq!(recv_json(&mut writer).await["type"], json!("mutateOk"));
@@ -289,13 +323,14 @@ async fn imp019_presence_err_does_not_echo_oversize_room_name() -> anyhow::Resul
     Ok(())
 }
 
-// RT-074: a single frame larger than the outbound byte ceiling enqueues nothing.
-// With the queue otherwise empty nothing then woke the writer, so the subscriber
-// got neither its result nor an error until it sent another frame. It now gets
-// `protocolErr` and a 4400 close without sending anything.
+// RT-074: a single result larger than the outbound byte ceiling used to enqueue
+// nothing and, with the queue empty, leave the subscriber with neither a result
+// nor an error. It is now refused at subscribe time with `subscribeErr`
+// (PAYLOAD_TOO_LARGE) and the connection stays open. The writer wake that
+// delivers a terminal frame for an oversized frame on an empty queue is covered
+// by `over_limit_on_an_empty_queue_wakes_the_writer` in `ws.rs`.
 #[tokio::test]
-async fn rt074_oversized_frame_on_an_empty_queue_closes_without_client_traffic()
--> anyhow::Result<()> {
+async fn rt074_single_result_over_the_ceiling_is_refused_at_subscribe() -> anyhow::Result<()> {
     let state = test_state().await;
     let addr = spawn_app(state.clone()).await;
     let db = bare_db_with_other(&state).await;
@@ -334,17 +369,99 @@ async fn rt074_oversized_frame_on_an_empty_queue_closes_without_client_traffic()
     )
     .await;
 
-    let (texts, code) = read_until_close(&mut reader, Duration::from_secs(10)).await;
-    assert_eq!(code, 4400, "an oversized frame closes with 4400");
-    let err = texts
-        .iter()
-        .find(|frame| frame["type"] == json!("protocolErr"))
-        .unwrap_or_else(|| {
-            panic!(
-                "no protocolErr before the close; saw {} frames",
-                texts.len()
-            )
-        });
-    assert_eq!(err["error"]["code"], json!("PAYLOAD_TOO_LARGE"));
+    let refused = recv_json(&mut reader).await;
+    assert_eq!(refused["type"], json!("subscribeErr"));
+    assert_eq!(refused["queryId"], json!("big"));
+    assert_eq!(refused["error"]["code"], json!("PAYLOAD_TOO_LARGE"));
+
+    send_json(&mut reader, json!({"type": "ping"})).await;
+    assert_eq!(recv_json(&mut reader).await["type"], json!("pong"));
+    Ok(())
+}
+
+// A subscribe whose result would push the connection's live results past the
+// 16 MB outbound cap is answered with `subscribeErr` (PAYLOAD_TOO_LARGE) at
+// subscribe time. Before, it was accepted and the next write that fanned out to
+// every subscription closed a reader that was keeping up with 4400. The
+// connection stays open, its existing subscriptions keep receiving pushes, and
+// an unsubscribe frees the room again.
+#[tokio::test]
+async fn subscribe_over_the_outbound_cap_is_refused_and_the_connection_stays_open()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = bare_db_with_other(&state).await;
+    let (token, _) = mint(addr, db.as_str(), "livecap").await;
+
+    // 1500 rows of ~5 KB: one subscription's result is ~7.7 MB, so two live
+    // subscriptions fit under 16 MB and a third does not.
+    let client = reqwest::Client::new();
+    for batch in 0..15 {
+        let docs: Vec<Value> = (0..100)
+            .map(|i| json!({"x": format!("{}-{batch}-{i}", "y".repeat(5000))}))
+            .collect();
+        let resp = client
+            .post(format!("http://{addr}/api/mutate"))
+            .bearer_auth(&token)
+            .json(&json!({"db": db.as_str(), "txn": {"steps": [
+                {"op": "insertMany", "table": "other", "docs": docs}
+            ]}}))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "seed batch {batch}: {}",
+            resp.text().await?
+        );
+    }
+
+    let mut reader = ws_connect(addr).await;
+    auth(&mut reader, &token, db.as_str()).await;
+    let subscribe = |id: &str, take: u32| json!({"type": "subscribe", "queryId": id, "query": {"table": "other", "take": take}});
+    for (id, take) in [("q1", 4096), ("q2", 4095)] {
+        send_json(&mut reader, subscribe(id, take)).await;
+        let first = recv_json(&mut reader).await;
+        assert_eq!(first["type"], json!("queryUpdate"), "{id} must fit");
+        assert_eq!(first["queryId"], json!(id));
+    }
+
+    send_json(&mut reader, subscribe("q3", 4094)).await;
+    let refused = recv_json(&mut reader).await;
+    assert_eq!(refused["type"], json!("subscribeErr"));
+    assert_eq!(refused["queryId"], json!("q3"));
+    assert_eq!(refused["error"]["code"], json!("PAYLOAD_TOO_LARGE"));
+
+    // A write fans out to q1 and q2 and must reach both on the open socket;
+    // q3 was never registered, so it gets nothing.
+    let mut writer = ws_connect(addr).await;
+    auth(&mut writer, &token, db.as_str()).await;
+    send_json(
+        &mut writer,
+        json!({"type": "mutate", "mutId": "trigger",
+               "txn": {"steps": [{"op": "insert", "table": "other", "doc": {"x": "trigger"}}]}}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut writer).await["type"], json!("mutateOk"));
+    let mut pushed = Vec::new();
+    for _ in 0..2 {
+        let push = recv_json(&mut reader).await;
+        assert_eq!(push["type"], json!("queryUpdate"));
+        pushed.push(push["queryId"].as_str().expect("queryId").to_string());
+    }
+    pushed.sort();
+    assert_eq!(pushed, ["q1", "q2"]);
+
+    // Unsubscribing returns the bytes: the same query now fits.
+    send_json(&mut reader, json!({"type": "unsubscribe", "queryId": "q2"})).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.realtime.subs.count_for_db(db.as_str()).await > 1 {
+        assert!(Instant::now() < deadline, "unsubscribe never applied");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send_json(&mut reader, subscribe("q3", 4094)).await;
+    let accepted = recv_json(&mut reader).await;
+    assert_eq!(accepted["type"], json!("queryUpdate"));
+    assert_eq!(accepted["queryId"], json!("q3"));
     Ok(())
 }

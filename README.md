@@ -986,6 +986,7 @@ connection crosses one of these:
 | Frame rate | 200 frames per rolling 10 s window | `4400` |
 | Malformed or out-of-order frame | — | `4400` |
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
+| `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
 | Auth failure (bad, missing, or expired credentials) | — | `4401` |
 | First frame is not `auth` | 10 s handshake timeout | `4401` |
 
@@ -1007,8 +1008,15 @@ socket was dropped without a close frame.
 distinct so a client knows not to blind-retry with the same credentials. A
 connection whose outbound backlog exceeds 1024 unsent frames or 16 MB of
 queued payload is sent a `protocolErr` (`PAYLOAD_TOO_LARGE`) and closed with
-`4400`; so is one whose queue is empty but whose next frame alone is over the
-16 MB ceiling, without waiting for another frame from the client; one that stalls a single send for 30 s is dropped. Invalid UTF-8 in a
+`4400`; one that stalls a single send for 30 s is dropped. The server also
+tracks the serialized size of every live subscription's latest result on a
+connection. A `subscribe` whose initial result would take that total past
+16 MB is answered with `subscribeErr` (`PAYLOAD_TOO_LARGE`, the message names
+the total and the limit) and nothing is registered: the connection stays open,
+its other subscriptions keep receiving pushes, and the client can retry the
+subscribe with a narrower query or after an `unsubscribe`. A result that grows
+past its size at subscribe time is not re-checked, so a reader holding results
+near the cap can still be closed by a later push. Invalid UTF-8 in a
 text frame gets a `protocolErr` (`BAD_REQUEST` "invalid UTF-8 in text frame")
 and `4400`. A token revoked while a subscription is live gets an `authErr`
 (`UNAUTHORIZED`) and `4401`. On

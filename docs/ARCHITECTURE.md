@@ -602,6 +602,22 @@ frame per subscription, not one per change (RT-022; every `queryUpdate` is
 the whole result, so only the latest matters). The writer loop serializes
 nothing; each frame is serialized once, at enqueue.
 
+The byte ceiling is checked per enqueue, so it cannot tell a reader that has
+fallen behind from one that is keeping up but holds more live results than fit:
+one write that fans out to all of them queues their sum at once. The
+connection therefore also tracks its **live-result total** — the serialized
+size of each subscription's latest result, a `LiveShare` stored on the
+`SubEntry` and refreshed on every push. The `Subscribe` committer arm
+reserves the initial result's size (`SubscriptionManager::reserve_live`)
+before it sends anything or registers, and a reservation that would take the
+total past `MAX_OUT_BYTES` is refused with `subscribeErr` `PAYLOAD_TOO_LARGE`
+while the connection and its existing subscriptions are untouched. A share
+returns its bytes when its `SubEntry` is dropped, so unsubscribe, revocation,
+liveness eviction and teardown need no separate release; a resubscribe under
+the same query id is checked against the total minus the share it replaces.
+Growth after subscribe is not re-checked, so the enqueue-time ceiling above
+stays the backstop for a genuine slow reader.
+
 The outbound caps bound what a connection may *queue*, not the memory a
 fan-out pass uses, and the latter is the dominant term for a popular query.
 A pass re-runs every affected subscription (`FAN_OUT_CONCURRENCY` at a time)
