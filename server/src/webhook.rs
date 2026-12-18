@@ -578,7 +578,7 @@ impl Dispatcher {
     /// Spawns one task per webhook that has due rows (up to [`DRAIN_BATCH`]
     /// rows in total) and returns the task handles. Rows of a paused webhook
     /// are not selected, so they stay pending until it is re-enabled.
-    async fn dispatch(&self) -> Result<Vec<JoinHandle<()>>, RtDbError> {
+    async fn dispatch(&self, only: Option<&[i64]>) -> Result<Vec<JoinHandle<()>>, RtDbError> {
         let busy: Vec<i64> = self
             .in_flight
             .lock()
@@ -592,12 +592,14 @@ impl Dispatcher {
              JOIN rtdb.webhooks w ON w.id = d.webhook_id \
              WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1 \
                AND w.enabled AND d.webhook_id <> ALL($3) \
+               AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4)) \
              ORDER BY d.next_attempt, d.id \
              LIMIT $2",
         )
         .bind(now_ms())
         .bind(DRAIN_BATCH)
         .bind(&busy)
+        .bind(only)
         .fetch_all(&self.pool)
         .await?;
 
@@ -794,7 +796,12 @@ async fn mark_retry(pool: &PgPool, id: i64, attempts: i32, last_error: String) {
 /// internal host is the SSRF bypass vector (SEC-001).
 pub async fn drain_once(pool: &PgPool, allow_http: bool) -> Result<usize, RtDbError> {
     let dispatcher = Dispatcher::new(pool.clone(), build_delivery_client()?, allow_http);
-    let handles = dispatcher.dispatch().await?;
+    let handles = dispatcher.dispatch(None).await?;
+    join_deliveries(handles).await
+}
+
+/// Waits for every spawned delivery task and returns how many there were.
+async fn join_deliveries(handles: Vec<JoinHandle<()>>) -> Result<usize, RtDbError> {
     let count = handles.len();
     for handle in handles {
         if let Err(err) = handle.await {
@@ -802,6 +809,22 @@ pub async fn drain_once(pool: &PgPool, allow_http: bool) -> Result<usize, RtDbEr
         }
     }
     Ok(count)
+}
+
+/// Test support: a [`drain_once`] pass restricted to the outbox rows of
+/// `webhook_ids`. nextest runs every test in its own process against one shared
+/// Postgres, so an unscoped drain would deliver (or, with `allow_http` off,
+/// fail) other tests' rows and wait out their slow receivers. A test drains
+/// only the webhooks it created.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn drain_once_for(
+    pool: &PgPool,
+    allow_http: bool,
+    webhook_ids: &[i64],
+) -> Result<usize, RtDbError> {
+    let dispatcher = Dispatcher::new(pool.clone(), build_delivery_client()?, allow_http);
+    let handles = dispatcher.dispatch(Some(webhook_ids)).await?;
+    join_deliveries(handles).await
 }
 
 /// Test support: runs the delivery path for one row without the due-row
@@ -865,7 +888,7 @@ pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
     };
     let dispatcher = Dispatcher::new(pool, client, allow_http);
     loop {
-        if let Err(err) = dispatcher.dispatch().await {
+        if let Err(err) = dispatcher.dispatch(None).await {
             tracing::warn!(error = %err, "webhook delivery drain failed");
         }
         tokio::time::sleep(WORKER_POLL_INTERVAL).await;

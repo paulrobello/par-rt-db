@@ -7,18 +7,16 @@
 //!   JSON shape (camelCase, OpEvent-equivalent + source).
 //! - **Delivery end-to-end**: a tiny axum receiver on an ephemeral port records
 //!   POSTed bodies; after registering it as a webhook, mutating, and calling
-//!   `webhook::drain_once`, the receiver has one POST matching the payload.
+//!   `webhook::drain_once_for`, the receiver has one POST matching the payload.
 //! - **Admin CRUD**: create → list → delete → gone. A non-admin bearer gets 403;
 //!   a missing/invalid bearer gets 401.
 
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::common::{
     admin_delete, admin_get, admin_post, admin_put, fresh_db, spawn_app, test_state_with_webhooks,
-    wait_until,
 };
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -341,7 +339,7 @@ async fn webhook_disabled_does_not_enqueue() -> anyhow::Result<()> {
 
 // (b) Delivery end-to-end: a real axum receiver on an ephemeral port records
 // POSTed bodies; registering it as a webhook, mutating, and calling
-// `webhook::drain_once` proves the worker path delivers exactly one POST whose
+// `webhook::drain_once_for` proves the worker path delivers exactly one POST whose
 // body matches the OpEvent payload, and the delivery row is marked delivered.
 async fn receive_hook(
     State(received): State<Arc<Mutex<Vec<Value>>>>,
@@ -395,38 +393,15 @@ async fn webhook_delivery_end_to_end_posts_payload() -> anyhow::Result<()> {
     // Confirm enqueued before drain.
     assert_eq!(delivery_count(&pool, webhook_id).await, 1);
 
-    // Drain the shared outbox until *our* delivery is delivered. A single
-    // `drain_once` is not enough under parallel test load: it pulls a bounded
-    // batch ordered by `next_attempt` from the shared `webhook_deliveries`
-    // table, so rows other tests enqueued earlier can fill the batch and defer
-    // ours to a later pass — the receiver then sees zero POSTs even though
-    // `drain_once` returned a nonzero count. Loop (bounded by a deadline) until
-    // our row reaches `delivered`; the receiver-side and body assertions below
-    // remain the precise per-webhook checks. The deadline is generous because
-    // under full-suite parallel test load the shared delivery worker + Postgres
-    // contend, and this test cares about CORRECTNESS (exactly one matching POST),
-    // not speed.
-    wait_until(Duration::from_secs(30), || async {
-        rtdb_server::webhook::drain_once(&pool, true)
-            .await
-            .expect("drain_once");
-        sqlx::query_scalar(
-            "SELECT status = 'delivered' FROM rtdb.webhook_deliveries WHERE webhook_id = $1",
-        )
-        .bind(webhook_id)
-        .fetch_one(&pool)
+    // Drain only this test's webhook: one pass delivers its single row.
+    let drained = rtdb_server::webhook::drain_once_for(&pool, true, &[webhook_id])
         .await
-        .expect("fetch delivery status")
-    })
-    .await;
+        .expect("drain_once_for");
+    assert_eq!(drained, 1, "one webhook had a due delivery");
 
-    // Receiver got at least one POST matching the payload. Other webhooks POST
-    // to their own URLs, never this receiver, so every entry is ours — but
-    // delivery is at-least-once, so under load the outbox worker may POST more
-    // than once before the row flips to `delivered`. Assert >= 1 and verify the
-    // payload on the first (duplicates are identical).
+    // The scoped drain POSTed our row exactly once.
     let got = received.lock().await.clone();
-    assert!(!got.is_empty(), "receiver got at least one POST");
+    assert_eq!(got.len(), 1, "receiver got exactly one POST");
     let body = &got[0];
     assert_eq!(body["db"], name.as_str());
     assert_eq!(body["table"], "projects");
@@ -924,19 +899,10 @@ async fn webhook_redelivery_requeues_exhausted_and_rejects_active() -> anyhow::R
         assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
         assert_eq!(resp.json::<Value>().await?["code"], "CONFLICT");
     }
-    wait_until(Duration::from_secs(30), || async {
-        rtdb_server::webhook::drain_once(&pool, true)
-            .await
-            .expect("drain");
-        sqlx::query_scalar::<_, bool>(
-            "SELECT status = 'delivered' FROM rtdb.webhook_deliveries WHERE id = $1",
-        )
-        .bind(delivery_id)
-        .fetch_one(&pool)
+    let drained = rtdb_server::webhook::drain_once_for(&pool, true, &[webhook_id])
         .await
-        .expect("status")
-    })
-    .await;
+        .expect("drain");
+    assert_eq!(drained, 1, "the reset delivery was due");
     let list: Value = admin_get(
         addr,
         &format!("/admin/db/{name}/webhooks/{webhook_id}/deliveries"),
@@ -946,14 +912,13 @@ async fn webhook_redelivery_requeues_exhausted_and_rejects_active() -> anyhow::R
     .await?;
     assert_eq!(list["deliveries"][0]["id"], delivery_id);
     assert_eq!(list["deliveries"][0]["status"], "delivered");
-    // At-least-once: every POST the receiver captured carries the delivery's
-    // payload verbatim (the worker may race drain_once, so >= 1, all identical).
     let got = received.lock().await.clone();
-    assert!(
-        !got.is_empty(),
-        "receiver got at least one POST after redeliver"
+    assert_eq!(
+        got.len(),
+        1,
+        "receiver got exactly one POST after redeliver"
     );
-    assert!(got.iter().all(|b| b == &payload));
+    assert_eq!(got[0], payload, "the POST carries the payload verbatim");
     receiver.abort();
     Ok(())
 }
@@ -1192,29 +1157,12 @@ async fn webhook_delivery_carries_verifiable_signature() -> anyhow::Result<()> {
         .to_string();
     assert_eq!(delivery_count(&pool, webhook_id).await, 1);
 
-    // Drain until OUR delivery reaches `delivered` (matches the e2e test's
-    // bounded-loop pattern: a single `drain_once` can defer our row under
-    // parallel test load because the shared outbox is drained in bounded
-    // batches ordered by `next_attempt`).
-    wait_until(Duration::from_secs(10), || async {
-        rtdb_server::webhook::drain_once(&pool, true)
-            .await
-            .expect("drain_once");
-        sqlx::query_scalar(
-            "SELECT status = 'delivered' FROM rtdb.webhook_deliveries WHERE webhook_id = $1",
-        )
-        .bind(webhook_id)
-        .fetch_one(&pool)
+    let drained = rtdb_server::webhook::drain_once_for(&pool, true, &[webhook_id])
         .await
-        .expect("fetch delivery status")
-    })
-    .await;
+        .expect("drain_once_for");
+    assert_eq!(drained, 1, "one webhook had a due delivery");
 
-    // Find OUR captured POST by matching the payload's docId. Under parallel
-    // test load a stale retrying webhook from another test whose URL happened
-    // to land on our recycled ephemeral port can produce an extra POST to our
-    // receiver — filtering by docId keeps the assertion precise about *our*
-    // delivery without coupling to total received count.
+    // Find our captured POST by matching the payload's docId.
     let cap = {
         let got = captured.lock().await.clone();
         let mut ours: Vec<CapturedDelivery> = Vec::new();

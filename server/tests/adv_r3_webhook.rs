@@ -222,7 +222,7 @@ async fn rt068_disabled_webhook_stops_queued_deliveries_until_reenabled() -> any
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
     for _ in 0..3 {
-        rtdb_server::webhook::drain_once(&pool, true).await?;
+        rtdb_server::webhook::drain_once_for(&pool, true, &[id]).await?;
     }
     assert_eq!(
         rx.state.requests.load(Ordering::SeqCst),
@@ -239,7 +239,7 @@ async fn rt068_disabled_webhook_stops_queued_deliveries_until_reenabled() -> any
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let delivered = wait_until(Duration::from_secs(30), || async {
-        rtdb_server::webhook::drain_once(&pool, true)
+        rtdb_server::webhook::drain_once_for(&pool, true, &[id])
             .await
             .expect("drain");
         row_status(&pool, id).await[0].1 == "delivered"
@@ -287,7 +287,7 @@ async fn rt069_delivery_id_header_is_distinct_per_event_and_stable_across_retrie
             .execute(&pool)
             .await
             .expect("pull retries forward");
-        rtdb_server::webhook::drain_once(&pool, true)
+        rtdb_server::webhook::drain_once_for(&pool, true, &[id])
             .await
             .expect("drain");
         row_status(&pool, id).await.iter().all(|r| r.1 == "delivered")
