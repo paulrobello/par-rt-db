@@ -1,0 +1,29 @@
+{
+  "name": "aggregate-boolean-all-null-min-max",
+  "$comment": "RT-163: min/max over a boolean aggregate field compile to BOOL_AND/BOOL_OR (Postgres has no min(boolean)). When every matched row lacks the optional boolean, both aggregates see only NULL inputs and return SQL NULL, which lands on the wire as bare JSON null per alias (never false, never an error). Multi-op aggregates map runs min and max in one pass; ungrouped result is one object keyed by alias.",
+  "schema": {
+    "tables": {
+      "flags": {
+        "fields": {
+          "name": { "type": "string" },
+          "tag": { "type": "string" },
+          "on": { "type": "optional", "inner": { "type": "boolean" } }
+        },
+        "indexes": [{ "name": "by_tag_and_on", "fields": ["tag", "on"] }]
+      }
+    }
+  },
+  "seed": [
+    { "name": "a", "tag": "x" },
+    { "name": "b", "tag": "x" }
+  ],
+  "op": {
+    "query": {
+      "table": "flags",
+      "index": "by_tag_and_on",
+      "eq": ["x"],
+      "aggregate": { "aggregates": { "lo": "min", "hi": "max" } }
+    }
+  },
+  "expect": { "lo": null, "hi": null }
+}

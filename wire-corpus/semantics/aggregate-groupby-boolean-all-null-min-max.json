@@ -1,0 +1,33 @@
+{
+  "name": "aggregate-groupby-boolean-all-null-min-max",
+  "$comment": "RT-163 grouped analog: min/max over an optional boolean field (BOOL_AND/BOOL_OR). Group x has true and false present (min false, max true); group y has only rows lacking the boolean, so both aggregates see only NULL and the group's values are JSON null. Rows are {keys:[key], values:{alias:value}} ordered by key ascending.",
+  "schema": {
+    "tables": {
+      "flags": {
+        "fields": {
+          "name": { "type": "string" },
+          "tag": { "type": "string" },
+          "on": { "type": "optional", "inner": { "type": "boolean" } }
+        },
+        "indexes": [{ "name": "by_tag", "fields": ["tag", "on"] }]
+      }
+    }
+  },
+  "seed": [
+    { "name": "a", "tag": "x", "on": true },
+    { "name": "b", "tag": "x", "on": false },
+    { "name": "c", "tag": "y" },
+    { "name": "d", "tag": "y" }
+  ],
+  "op": {
+    "query": {
+      "table": "flags",
+      "index": "by_tag",
+      "aggregate": { "aggregates": { "lo": "min", "hi": "max" }, "groupBy": true }
+    }
+  },
+  "expect": [
+    { "keys": ["x"], "values": { "lo": false, "hi": true } },
+    { "keys": ["y"], "values": { "lo": null, "hi": null } }
+  ]
+}

@@ -146,6 +146,20 @@
       }
     },
     {
+      "type": "subscribe",
+      "queryId": "q-lookups",
+      "query": {
+        "table": "workItems",
+        "lookups": [
+          {
+            "field": "projectId",
+            "table": "projects",
+            "as": "project"
+          }
+        ]
+      }
+    },
+    {
       "type": "unsubscribe",
       "queryId": "q1"
     },
@@ -860,6 +874,14 @@
       "error": {
         "code": "BAD_REQUEST",
         "message": "bad index"
+      }
+    },
+    {
+      "type": "subscribeErr",
+      "queryId": "q-lookups",
+      "error": {
+        "code": "FORBIDDEN",
+        "message": "forbidden"
       }
     },
     {
