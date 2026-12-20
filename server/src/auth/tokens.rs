@@ -87,6 +87,13 @@ const MAX_TOKEN_NAME_CHARS: usize = 128;
 /// the future, and every `tables` entry must be declared in `db`'s pushed
 /// schema. `None` skips the corresponding check, and an empty `tables` slice
 /// means no restriction exactly like `None`.
+///
+/// The schema check reads a snapshot outside the committer's serialization, so
+/// a concurrent `renameTable` (or drop) can move a name between validation and
+/// the token row's commit. This fails closed: the stale allowlist entry matches
+/// no live table and `authorize` denies instead of over-granting. Accepted by
+/// design — mint/PATCH stay pool-direct auth writes; re-PATCH after DDL
+/// settles.
 pub async fn validate_token_restrictions(
     pool: &PgPool,
     db: &str,
