@@ -109,6 +109,7 @@ mod txn_test;
 mod unauthenticated_routes_test;
 mod updated_at_test;
 mod vector_test;
+mod verified_email_access_test;
 mod webhook_test;
 mod wire_corpus;
 mod workflows_test;

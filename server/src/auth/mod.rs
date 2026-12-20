@@ -173,7 +173,7 @@ pub async fn resolve_enqueuer(
             "enqueuer has no verified email and is not allowlisted for this database",
         ));
     };
-    if db_email_allowlisted(pool, db, email).await? {
+    if db_admits_email(pool, db, email).await? {
         Ok(PrincipalCtx {
             user_id: Some(enqueuer.user_id.clone()),
             email: Some(email.clone()),
@@ -219,6 +219,35 @@ pub async fn db_email_allowlisted(pool: &PgPool, db: &str, email: &str) -> Resul
             .fetch_optional(pool)
             .await?;
     Ok(row.is_some())
+}
+
+/// Database-wide opt-in that admits every verified-email principal, whether
+/// or not its address is on the exact allowlist (Plot Pals saves). Read live
+/// per op like [`db_email_allowlisted`] and [`db_allows_anonymous`], so an
+/// operator disabling it denies admitted users on their next op. Missing row
+/// ⇒ FALSE, the same safe default as the anonymous flag.
+pub async fn db_allows_verified_email(pool: &PgPool, db: &str) -> Result<bool, RtDbError> {
+    let (allowed,): (bool,) = sqlx::query_as(
+        "SELECT COALESCE((
+            SELECT verified_email_enabled FROM rtdb_auth.databases WHERE name = $1
+        ), FALSE)",
+    )
+    .bind(db)
+    .fetch_one(pool)
+    .await?;
+    Ok(allowed)
+}
+
+/// `true` when `email` is admitted to `db`: on the exact allowlist, or the
+/// database has opted in to all verified email addresses via
+/// `PATCH /admin/db/{db}/verified-email-access`. Guests and principals
+/// without a verified email never reach this gate — `authorize` denies them
+/// before it.
+pub async fn db_admits_email(pool: &PgPool, db: &str, email: &str) -> Result<bool, RtDbError> {
+    if db_email_allowlisted(pool, db, email).await? {
+        return Ok(true);
+    }
+    db_allows_verified_email(pool, db).await
 }
 
 /// Resolves a bearer token to a `Principal`: first a machine-token digest
@@ -349,7 +378,7 @@ pub async fn authorize(pool: &PgPool, principal: &Principal, db: &str) -> Result
                 ));
             };
 
-            if db_email_allowlisted(pool, db, email).await? {
+            if db_admits_email(pool, db, email).await? {
                 Ok(())
             } else {
                 Err(RtDbError::forbidden(

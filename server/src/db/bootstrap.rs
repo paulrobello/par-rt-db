@@ -24,7 +24,7 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 /// DDL (and its locks) only ever runs on a genuinely stale or fresh cluster.
 /// Bump the version when changing the DDL of its bootstrap fn, or the new
 /// statements will be skipped on already-bootstrapped clusters.
-const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "10";
+const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "11";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
 // v2 (IMP-039): additive rotation columns on rtdb.webhooks.
 const WEBHOOKS_BOOTSTRAP_VERSION: &str = "2";
@@ -225,6 +225,18 @@ async fn database_settings(conn: &mut PgConnection) -> Result<(), RtDbError> {
     sqlx::query(
         "ALTER TABLE rtdb_auth.databases \
          ADD COLUMN IF NOT EXISTS anonymous_enabled boolean NOT NULL DEFAULT FALSE",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    // Per-database verified-email gate, mirroring SEC-103's anonymous opt-in:
+    // when TRUE, any principal with a verified email is authorized for this
+    // database even though it is not on the exact email allowlist. Defaults
+    // FALSE — every existing database keeps allowlist-only admission until an
+    // operator opts in via `PATCH /admin/db/{db}/verified-email-access`.
+    sqlx::query(
+        "ALTER TABLE rtdb_auth.databases \
+         ADD COLUMN IF NOT EXISTS verified_email_enabled boolean NOT NULL DEFAULT FALSE",
     )
     .execute(&mut *conn)
     .await?;

@@ -453,6 +453,61 @@ pub(super) async fn patch_anonymous_access(
 }
 
 // ============================================================================
+// Per-database verified-email opt-in (Plot Pals saves): admits every
+// principal with a verified email, beside the exact allowlist.
+// ============================================================================
+
+/// `GET /admin/db/{db}/verified-email-access` — whether the database admits
+/// every verified-email principal without an allowlist entry. Mirrors
+/// `get_anonymous_access`: an unregistered database reads as FALSE.
+#[derive(Serialize)]
+pub(super) struct VerifiedEmailAccessResponse {
+    enabled: bool,
+}
+
+pub(super) async fn get_verified_email_access(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+    ApiPath(db): ApiPath<String>,
+) -> Result<Json<VerifiedEmailAccessResponse>, RtDbError> {
+    let enabled = crate::auth::db_allows_verified_email(&state.pool, &db).await?;
+    Ok(Json(VerifiedEmailAccessResponse { enabled }))
+}
+
+/// `PATCH /admin/db/{db}/verified-email-access` — opt the database in to (or
+/// out of) admitting every verified-email principal. The flag is read live at
+/// `authorize`, so disabling it denies previously admitted users on their
+/// next op while the exact allowlist keeps its entries. Guests (anonymous
+/// principals) are unaffected: they still require the separate anonymous
+/// opt-in. Sets `rtdb_auth.databases.verified_email_enabled`; the database
+/// must exist.
+#[derive(Deserialize)]
+pub(super) struct PatchVerifiedEmailAccessRequest {
+    enabled: bool,
+}
+
+pub(super) async fn patch_verified_email_access(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+    ApiPath(db): ApiPath<String>,
+    ApiJson(body): ApiJson<PatchVerifiedEmailAccessRequest>,
+) -> Result<Json<OkResponse>, RtDbError> {
+    let result =
+        sqlx::query("UPDATE rtdb_auth.databases SET verified_email_enabled = $1 WHERE name = $2")
+            .bind(body.enabled)
+            .bind(&db)
+            .execute(&state.pool)
+            .await?;
+    if result.rows_affected() == 0 {
+        return Err(RtDbError::not_found(format!(
+            "database '{db}' is not registered (create it before toggling verified-email access)"
+        )));
+    }
+    tracing::info!(db = %db, enabled = body.enabled, "verified-email-access toggled");
+    Ok(Json(OkResponse { ok: true }))
+}
+
+// ============================================================================
 // Per-database read-only freeze.
 // ============================================================================
 

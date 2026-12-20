@@ -797,6 +797,18 @@ pub fn document() -> Value {
         ),
         (
             "get",
+            "/admin/db/{db}/verified-email-access",
+            "Per-db verified-email opt-in state",
+            "Admin",
+        ),
+        (
+            "patch",
+            "/admin/db/{db}/verified-email-access",
+            "Admit every verified-email principal (beside the exact allowlist) on this database",
+            "Admin",
+        ),
+        (
+            "get",
             "/admin/db/{db}/readonly",
             "Per-db read-only freeze state",
             "Admin",

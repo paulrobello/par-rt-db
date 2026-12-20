@@ -13,6 +13,12 @@ Feature entries cross-reference the rows in
 contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
+## [Unreleased]
+
+### Added
+
+- `GET|PATCH /admin/db/{db}/verified-email-access` opts a single database in to admitting every principal with a verified email beside the exact allowlist: default off on every database (existing databases unchanged), read live per op so disabling it denies previously admitted users on their next op while exact allowlist entries keep admitting; guests (anonymous principals) still require the separate anonymous toggle, and per-owner row isolation is unchanged (`auth/mod.rs`, `admin/dbs.rs`, `db/bootstrap.rs`; Plot Pals ask).
+
 ## [1.0.4] - 2026-12-19
 
 ### Fixed

@@ -509,6 +509,10 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             get(get_anonymous_access).patch(patch_anonymous_access),
         )
         .route(
+            "/admin/db/{db}/verified-email-access",
+            get(get_verified_email_access).patch(patch_verified_email_access),
+        )
+        .route(
             "/admin/db/{db}/readonly",
             get(get_readonly).patch(patch_readonly),
         )
