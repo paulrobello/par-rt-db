@@ -443,3 +443,72 @@ async fn unauthenticated_routes_match_the_public_allowlist() {
         "PUBLIC_ROUTES entries that are no longer public (remove them): {now_protected:#?}"
     );
 }
+
+/// Storage upload routes authenticate before any body byte is read or parsed:
+/// a malformed or oversized body sent without valid credentials must answer
+/// 401/403, never a body-level 400/413/422. `upload_handler` calls `authed`
+/// first and streams the body last; the admin route is gated by
+/// `require_admin_mw` before `admin_storage_upload` runs `to_bytes`.
+#[tokio::test]
+async fn storage_uploads_authenticate_before_reading_the_body() {
+    let (state, addr) = spawn_probe_server().await;
+    let db = fresh_db(&state).await;
+    let client = reqwest::Client::new();
+
+    let garbage: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+    // Above axum's 2 MiB default body limit, which both routes disable.
+    let oversized = vec![0xffu8; 3 * 1024 * 1024];
+    let malformed_multipart =
+        b"--nope\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx".to_vec();
+
+    let urls = [
+        format!("http://{addr}/api/storage/{}", db.as_str()),
+        format!("http://{addr}/admin/db/{}/storage", db.as_str()),
+    ];
+    let credentials: [(&str, Option<&str>); 2] = [
+        ("none", None),
+        ("invalid bearer", Some("Bearer not-a-real-token")),
+    ];
+    let bodies: [(&str, &str, &Vec<u8>); 4] = [
+        ("garbage octet-stream", "application/octet-stream", &garbage),
+        ("garbage json", "application/json", &garbage),
+        (
+            "malformed multipart",
+            "multipart/form-data; boundary=missing",
+            &malformed_multipart,
+        ),
+        (
+            "oversized octet-stream",
+            "application/octet-stream",
+            &oversized,
+        ),
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    for url in &urls {
+        for (cred_name, auth) in credentials {
+            for (body_name, content_type, body) in bodies {
+                let mut req = client
+                    .post(url)
+                    .header("Content-Type", content_type)
+                    .body(body.clone());
+                if let Some(value) = auth {
+                    req = req.header("Authorization", value);
+                }
+                let status = req
+                    .send()
+                    .await
+                    .expect("send upload probe")
+                    .status()
+                    .as_u16();
+                if !matches!(status, 401 | 403) {
+                    failures.push(format!("POST {url} [{cred_name}, {body_name}] -> {status}"));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unauthenticated storage uploads must answer 401/403 regardless of body: {failures:#?}"
+    );
+}
