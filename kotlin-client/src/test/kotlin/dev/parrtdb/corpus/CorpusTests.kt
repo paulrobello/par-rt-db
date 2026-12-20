@@ -1,5 +1,6 @@
 package dev.parrtdb.corpus
 
+import java.io.File
 import dev.parrtdb.admin.DbStats
 import dev.parrtdb.admin.Directive
 import dev.parrtdb.admin.MigrateResult
@@ -36,34 +37,93 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
-/** Runs every semantics-corpus case; any `skip.kotlin` entry or failing case fails the build. */
+/**
+ * Runs every semantics-corpus case. The Kotlin runner executes every case
+ * except the PINNED server-only principal tier below — a deliberate,
+ * reviewed allowlist, not a shape rule: a new or changed `skip.kotlin`
+ * declaration anywhere in the corpus fails the build until this pin is
+ * updated in the same change. Every pinned case must declare its exact
+ * reason, must not declare a server skip (the server tier executes it), and
+ * no other case may skip.
+ */
 class SemanticsCorpusTest {
+    private companion object {
+        val pinnedServerOnlySkips: Map<String, String> = mapOf(
+            "token-scope-lookup-join-in-scope.json" to
+                "server-only principal tier: token table narrowing is enforced server-side; " +
+                "the client-visible surface is pinned by wire-corpus.json frames",
+            "token-scope-lookup-join-out-of-scope.json" to
+                "server-only principal tier: token table narrowing is enforced server-side; " +
+                "the client-visible surface is pinned by wire-corpus.json frames",
+            "token-scope-query-table-out-of-scope.json" to
+                "server-only principal tier: token table narrowing is enforced server-side; " +
+                "the client-visible surface is pinned by wire-corpus.json frames",
+            "token-scope-write-table-out-of-scope.json" to
+                "server-only principal tier: token table narrowing is enforced server-side; " +
+                "the client-visible surface is pinned by wire-corpus.json frames",
+        )
+    }
+
     @TestFactory
     fun everySemanticsCase(): List<DynamicTest> =
         SemanticsRunner.caseFiles().map { f ->
             DynamicTest.dynamicTest(f.name.removeSuffix(".json")) {
                 when (val o = SemanticsRunner.run(f)) {
-                    is SemanticsRunner.Outcome.Skipped -> fail("${f.name}: skipped (${o.reason}); the kotlin runner allows zero skips")
+                    is SemanticsRunner.Outcome.Skipped -> {
+                        // Only a pinned case may skip, and only with its
+                        // pinned reason (enforced exactly below); here the
+                        // contract is that a skip is never silent.
+                        assertTrue(o.reason.isNotBlank(), "${f.name}: a skip must carry a reason")
+                    }
                     SemanticsRunner.Outcome.Executed -> Unit
                 }
             }
         }
 
     @Test
-    fun corpusIsNotEmptyAndNothingSkipsKotlin() {
+    fun corpusIsNotEmptyAndSkipsAreExactlyThePinnedTier() {
         val files = SemanticsRunner.caseFiles()
         assertTrue(files.size >= 100, "semantics corpus unexpectedly small: ${files.size}")
+
+        // The corpus declares skip.kotlin exactly for the pinned tier — no
+        // other case may declare one.
+        val declared = files.filter { SemanticsRunner.declaredKotlinSkip(it) != null }
+        assertEquals(
+            pinnedServerOnlySkips.keys,
+            declared.map { it.name }.toSet(),
+            "declared skip.kotlin set must be exactly the pinned server-only tier; " +
+                "update pinnedServerOnlySkips in the same change that adds one",
+        )
+        for (f in declared) {
+            assertEquals(
+                pinnedServerOnlySkips[f.name],
+                SemanticsRunner.declaredKotlinSkip(f),
+                "${f.name}: skip.kotlin reason drifted from the pin",
+            )
+            // The server tier executes every pinned case: a server skip here
+            // would mean nothing exercises it at all.
+            assertNull(
+                SemanticsRunner.declaredServerSkip(f),
+                "${f.name}: pinned case must execute on the server (no skip.server)",
+            )
+        }
+
         var skipped = 0
         var executed = 0
+        val skippedNames = mutableSetOf<String>()
         for (f in files) {
             when (SemanticsRunner.run(f)) {
-                is SemanticsRunner.Outcome.Skipped -> skipped++
+                is SemanticsRunner.Outcome.Skipped -> {
+                    skipped++
+                    skippedNames.add(f.name)
+                }
                 SemanticsRunner.Outcome.Executed -> executed++
             }
         }
         println("SEMANTICS-CORPUS executed=$executed skipped=$skipped total=${files.size}")
-        assertEquals(0, skipped)
-        assertEquals(files.size, executed)
+        // The runner skips exactly the pinned tier — nothing else, nothing less.
+        assertEquals(pinnedServerOnlySkips.keys, skippedNames, "actual skip set must be exactly the pinned tier")
+        assertEquals(files.size, executed + skipped)
     }
 }
 

@@ -40,6 +40,22 @@ object SemanticsRunner {
     fun caseFiles(): List<File> =
         File(CorpusPaths.root, "semantics").listFiles { f -> f.isFile && f.name.endsWith(".json") }!!.sortedBy { it.name }
 
+    /** The case's declared `skip.kotlin` reason, or `null` when it declares none. */
+    fun declaredKotlinSkip(file: File): String? = declaredRunnerSkip(file, "kotlin")
+
+    /** The case's declared `skip.server` reason, or `null` when it declares none. */
+    fun declaredServerSkip(file: File): String? = declaredRunnerSkip(file, "server")
+
+    private fun declaredRunnerSkip(file: File, runner: String): String? {
+        val root =
+            try {
+                WireJson.parse(file.readText(Charsets.UTF_8)) as? JsonObject ?: return null
+            } catch (e: dev.parrtdb.wire.WireException) {
+                return null
+            }
+        return ((root["skip"] as? JsonObject)?.get(runner) as? JsonPrimitive)?.takeIf { it.isString }?.content
+    }
+
     private fun fail(name: String, msg: String): Nothing = throw CaseFailure("$name: $msg")
 
     private fun newClient(): InMemoryClient {
