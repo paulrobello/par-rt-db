@@ -36,22 +36,35 @@ async fn send_json(ws: &mut WsStream, msg: Value) {
 }
 
 async fn recv_json(ws: &mut WsStream) -> Value {
-    match tokio::time::timeout(Duration::from_secs(20), ws.next())
-        .await
-        .expect("frame within 20s")
-        .expect("stream ended")
-        .expect("frame ok")
-    {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("frame within 20s")
+            .expect("stream ended")
+            .expect("frame ok")
+        {
+            Message::Text(text) => return serde_json::from_str(&text).expect("parse json"),
+            // The /sync ping cycle sends protocol-level keepalives that can
+            // interleave with data frames under load; skip them like the
+            // server's own reader does (ws.rs skips Ping/Pong on every read).
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
 }
 
 /// Every text frame that arrives within `window`.
 async fn drain(ws: &mut WsStream, window: Duration) -> Vec<Value> {
     let mut frames = Vec::new();
-    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(window, ws.next()).await {
-        frames.push(serde_json::from_str(&text).expect("parse json"));
+    loop {
+        match tokio::time::timeout(window, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                frames.push(serde_json::from_str(&text).expect("parse json"));
+            }
+            // A keepalive must not truncate the drain window.
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            _ => break,
+        }
     }
     frames
 }
