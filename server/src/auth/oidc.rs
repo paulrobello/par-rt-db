@@ -128,12 +128,14 @@ impl OAuthProvider for OidcProvider {
     }
 }
 
-/// `email_verified` may arrive as a JSON boolean or the string `"true"` (some
-/// IdPs serialize it both ways); anything else is treated as unverified.
+/// `email_verified` may arrive as a JSON boolean or the string `"true"` —
+/// the exact spellings OAUTH_SETUP.md documents. A case variant ("TRUE")
+/// is treated as unverified (RT-174): a contract that names one string
+/// cannot silently widen to any casing of it.
 fn is_email_verified(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Bool(b) => *b,
-        serde_json::Value::String(s) => s.eq_ignore_ascii_case("true"),
+        serde_json::Value::String(s) => s == "true",
         _ => false,
     }
 }
@@ -206,6 +208,21 @@ mod tests {
         .unwrap();
         assert_eq!(id.email, "bob@example.com");
         assert!(id.name.is_none());
+    }
+
+    // RT-174: only the documented spellings assert verification — the exact
+    // string "true" or the boolean true. A case variant is not the
+    // documented assertion and must not count as verified.
+    #[test]
+    fn parse_userinfo_rejects_case_variant_string_true() {
+        for spelling in ["TRUE", "True"] {
+            let parsed =
+                parse_userinfo(json!({"sub": "1", "email": "v@x.io", "email_verified": spelling}));
+            assert!(
+                parsed.is_err(),
+                "email_verified {spelling:?} must not count as verified"
+            );
+        }
     }
 
     /// `sub` is what keeps identity stable across an IdP-side email change,

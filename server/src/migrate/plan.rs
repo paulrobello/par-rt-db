@@ -200,9 +200,16 @@ fn plan_change_type(
     let old_ty = t.fields.get(field).ok_or_else(|| {
         RtDbError::bad_request(format!("changed field '{table}.{field}' does not exist"))
     })?;
+    if matches!(old_ty, FieldType::Optional { .. }) && !matches!(new_ty, FieldType::Optional { .. })
+    {
+        return Err(RtDbError::bad_request(format!(
+            "changeType for {table}.{field} requires an optional target for an optional source"
+        )));
+    }
     if !cast_valid_for(cast, old_ty) {
         return Err(RtDbError::bad_request(format!(
-            "cast {cast:?} is not valid for {table}.{field}"
+            "cast {} is not valid for {table}.{field}",
+            cast_name(cast)
         )));
     }
     t.fields.insert(field.to_string(), new_ty.clone());
@@ -440,11 +447,20 @@ fn filter_expr_references_field(expr: &crate::query::FilterExpr, field: &str) ->
     }
 }
 
-/// True if `cast` can coerce from `old`. Mirrors the matrix in the spec.
+pub(super) fn cast_name(cast: Cast) -> &'static str {
+    match cast {
+        Cast::ToString => "toString",
+        Cast::ToNumber => "toNumber",
+        Cast::ToInt64 => "toInt64",
+        Cast::ToBoolean => "toBoolean",
+    }
+}
+
+/// True if `cast` can coerce non-null values from `old`. Mirrors the matrix in the spec.
 pub(super) fn cast_valid_for(cast: Cast, old: &FieldType) -> bool {
     use FieldType::*;
     matches!(
-        (cast, old),
+        (cast, crate::schema::strip_optional(old)),
         (Cast::ToString, String | Number | Boolean | Int64)
             | (Cast::ToNumber, String | Boolean | Int64)
             | (Cast::ToInt64, String | Number)

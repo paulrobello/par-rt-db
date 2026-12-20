@@ -34,7 +34,7 @@ pub(in crate::committer) async fn handle_migrate(
     // `plan_migration` folds structurally but does not call `validate`.
     derived.validate()?;
     derived
-        .check_table_quota(ctx.hot.load().max_tables_per_db)
+        .check_table_quota(ctx.hot.load().max_tables_per_db, schema.tables.len())
         .inspect_err(|_e| {
             ctx.metrics
                 .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Tables);

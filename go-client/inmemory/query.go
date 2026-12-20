@@ -4,6 +4,7 @@
 package inmemory
 
 import (
+	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -912,6 +913,23 @@ func executeAggregateTerminal(agg *wire.AggregateSpec, table *TableDef, plan *sc
 // aggregateGrouped shapes the grouped result: one row per group, sorted by
 // key ascending (legacy emits {key, value}; wire-v2 emits {keys, values}),
 // capped by maxTake.
+// normalizeGroupKey mirrors the server's aggregate group projection (RT-105):
+// a grouped key over an int64 index column is a decimal STRING on the wire
+// (the server projects the group column through ::text), in both the legacy
+// {key,value} and wire-v2 {keys,values} shapes. Docs may hold an integral JSON
+// number on an int64 field, so numbers normalize before dedupe — the server's
+// GROUP BY runs over the typed bigint column, where 42 and "42" are one group.
+func normalizeGroupKey(pg PgType, v wire.JSONValue) wire.JSONValue {
+	num, ok := v.(wire.Number)
+	if !ok || pg != PgInt64 {
+		return v
+	}
+	if i, err := strconv.ParseInt(string(num), 10, 64); err == nil {
+		return wire.String(strconv.FormatInt(i, 10))
+	}
+	return v
+}
+
 func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*StoredRow, wire.AggregateOp) (wire.JSONValue, error)) (wire.JSONValue, error) {
 	type groupEntry struct {
 		keys []wire.JSONValue
@@ -927,7 +945,7 @@ func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]
 			if !present {
 				v = wire.Null{}
 			}
-			keys[i] = v
+			keys[i] = normalizeGroupKey(ap.groupPgs[i], v)
 			keyParts = append(keyParts, canonical(v)...)
 			keyParts = append(keyParts, 0x1f)
 		}
@@ -1074,6 +1092,17 @@ func applyAggregate(op wire.AggregateOp, values wire.Array, pg PgType) (wire.JSO
 // form). RT-014: a non-finite result (double overflow) mirrors the server's
 // Postgres 22003 mapping — BadRequest "value out of range" — where the
 // engines previously emitted JSON null.
+// f64Number is the wire form of a computed SUM/AVG result: the server computes
+// these in SQL numeric/f64 and serde serializes the IEEE double, so an integral
+// result is float-spelled (8.0, never 8 — RT-105 corpus). MIN/MAX and count
+// keep their column-value/spelling projections instead.
+func f64Number(f float64) wire.Number {
+	if f == math.Trunc(f) && math.Abs(f) < 1e15 {
+		return wire.Number(strconv.FormatInt(int64(f), 10) + ".0")
+	}
+	return wire.Number(strconv.FormatFloat(f, 'g', -1, 64))
+}
+
 func f64Aggregate(op wire.AggregateOp, values wire.Array, pg PgType) (wire.JSONValue, error) {
 	var sum float64
 	for _, v := range values {
@@ -1086,7 +1115,7 @@ func f64Aggregate(op wire.AggregateOp, values wire.Array, pg PgType) (wire.JSONV
 	if isInfOrNaN(result) {
 		return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "value out of range")
 	}
-	return jsonNumberFromF64(result), nil
+	return f64Number(result), nil
 }
 
 // int64DistinctValue is the distinct terminal's int64 projection (RT-014):

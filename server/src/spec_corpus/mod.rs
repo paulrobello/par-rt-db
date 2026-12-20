@@ -1212,8 +1212,10 @@ pub fn render_computed_stamping_spec() -> Result<String, serde_json::Error> {
 // wire-visible rules; its equivalence to the Postgres-backed execution is
 // pinned by `server/tests/query_test.rs` + `server/tests/aggregate_having_test.rs`
 // and the `aggregate-*` semantics cases, and the fixture pins the six client
-// in-memory aggregate ports to the same table. Two shapes Postgres cannot
-// put on the wire are excluded like family 2's two excluded rows: a float
+// in-memory aggregate ports to the same table. Over an int64 group field
+// (RT-105) the grouped keys are decimal strings in both wire shapes and the
+// order stays numeric, like the column's btree order. Two shapes Postgres
+// cannot put on the wire are excluded like family 2's two excluded rows: a float
 // sum overflowing to ±infinity fails the server query (`to_jsonb` cannot
 // encode infinity) while the engines deliberately return null — unpinned
 // here because the mirror's choice is not a server-observable value — and
@@ -1260,16 +1262,17 @@ fn spec_row(
 #[allow(clippy::type_complexity)]
 fn grouped_row(
     id: &'static str,
+    key_field: FieldType,
     value_field: (&'static str, FieldType),
     docs: &[(Value, Value)],
     aggregate: AggregateSpec,
 ) -> AggregateSpecRow {
     let (vname, vty) = value_field;
     AggregateSpecRow {
-        // The group field is Optional so the null-key doc (JSON-null `s`)
-        // validates on insert.
+        // The string-key rows pass `opt(String)` so the null-key doc
+        // (JSON-null `s`) validates on insert.
         id,
-        fields: spec_fields(&[("s", opt(FieldType::String)), (vname, vty.clone())]),
+        fields: spec_fields(&[("s", key_field), (vname, vty.clone())]),
         index_name: "by_s_v",
         index_fields: vec!["s", vname],
         docs: docs
@@ -1312,6 +1315,19 @@ fn multi_op(ops: &[(&str, AggregateOp)]) -> AggregateSpec {
     }
 }
 
+fn multi_op_grouped(ops: &[(&str, AggregateOp)]) -> AggregateSpec {
+    AggregateSpec {
+        op: None,
+        aggregates: Some(
+            ops.iter()
+                .map(|(a, op)| (a.to_string(), *op))
+                .collect::<BTreeMap<_, _>>(),
+        ),
+        group_by: GroupBy::Bool(true),
+        having: None,
+    }
+}
+
 fn doc_sv(s: &str, field: &str, v: Value) -> serde_json::Map<String, Value> {
     spec_doc(&[("s", json!(s)), (field, v)])
 }
@@ -1334,8 +1350,8 @@ fn aggregate_spec_rows() -> Vec<AggregateSpecRow> {
         };
     }
     macro_rules! grow {
-        ($id:expr, $vfield:expr, $docs:expr, $agg:expr) => {
-            rows.push(grouped_row($id, $vfield, &grow_docs($docs), $agg));
+        ($id:expr, $kfield:expr, $vfield:expr, $docs:expr, $agg:expr) => {
+            rows.push(grouped_row($id, $kfield, $vfield, &grow_docs($docs), $agg));
         };
     }
 
@@ -1532,6 +1548,7 @@ fn aggregate_spec_rows() -> Vec<AggregateSpecRow> {
     //    all-null group values → null ------------------------------------------
     grow!(
         "grouped-sum-key-ascending",
+        opt(FieldType::String),
         ("v", FieldType::Number),
         [
             (json!("a"), json!(2)),
@@ -1542,18 +1559,21 @@ fn aggregate_spec_rows() -> Vec<AggregateSpecRow> {
     );
     grow!(
         "grouped-null-key-sorts-last",
+        opt(FieldType::String),
         ("v", opt(FieldType::Number)),
         [(json!("a"), json!(2.5)), (Value::Null, json!(5.75))],
         legacy_op_grouped(AggregateOp::Sum)
     );
     grow!(
         "grouped-all-null-values-null",
+        opt(FieldType::String),
         ("v", opt(FieldType::Number)),
         [(json!("a"), Value::Null), (json!("a"), Value::Null)],
         legacy_op_grouped(AggregateOp::Sum)
     );
     grow!(
         "grouped-count-counts-rows-per-group",
+        opt(FieldType::String),
         ("v", FieldType::Number),
         [
             (json!("a"), json!(1)),
@@ -1561,6 +1581,32 @@ fn aggregate_spec_rows() -> Vec<AggregateSpecRow> {
             (json!("b"), json!(3))
         ],
         legacy_op_grouped(AggregateOp::Count)
+    );
+
+    // -- RT-105: grouped keys over an int64 column project as decimal
+    //    strings in both wire shapes and order NUMERICALLY ascending (a
+    //    lexicographic string sort would put "10" before "2") ---------------
+    grow!(
+        "grouped-int64-keys-decimal-strings",
+        FieldType::Int64,
+        ("v", FieldType::Number),
+        [
+            (json!("2"), json!(3)),
+            (json!("10"), json!(4)),
+            (json!("2"), json!(5))
+        ],
+        legacy_op_grouped(AggregateOp::Sum)
+    );
+    grow!(
+        "grouped-int64-keys-wire-v2-multi-op",
+        FieldType::Int64,
+        ("v", FieldType::Number),
+        [
+            (json!("2"), json!(3)),
+            (json!("10"), json!(4)),
+            (json!("2"), json!(5))
+        ],
+        multi_op_grouped(&[("n", AggregateOp::Count), ("total", AggregateOp::Sum)])
     );
 
     // -- Wire-v2 multi-op: one {alias: value} object, per-op conventions -------
@@ -1739,7 +1785,9 @@ fn reduce_op(
 /// semantics `compile_aggregate_*` relies on (see the family header): null
 /// inputs skipped, null over empty/all-null, count over rows, int64
 /// sum/min/max through decimal strings, min/max returning the original
-/// value, group keys ascending with NULL last.
+/// value, group keys ascending with NULL last — decimal strings ordered
+/// numerically over an int64 group field (RT-105), in both the legacy
+/// `{key, value}` shape and the wire-v2 `{keys, values}` shape.
 fn reference_aggregate(row: &AggregateSpecRow) -> Result<Value, ()> {
     let grouped = matches!(row.aggregate.group_by, GroupBy::Bool(true));
     let eq_field = row.index_fields[0];
@@ -1778,6 +1826,9 @@ fn reference_aggregate(row: &AggregateSpecRow) -> Result<Value, ()> {
     }
     // Grouped: group on index_fields[0], aggregate index_fields[1]. Keys
     // ascend with the NULL group LAST (Postgres `ORDER BY k` NULLS LAST).
+    // Over an int64 group field (RT-105) the keys are decimal strings and
+    // the order stays NUMERIC (the column's btree order), not lexicographic.
+    let key_int64 = row.fields.get(eq_field).is_some_and(is_int64_decl);
     let mut groups: Vec<(Value, Vec<&serde_json::Map<String, Value>>)> = Vec::new();
     for d in &matched {
         let key = d.get(eq_field).unwrap_or(&Value::Null).clone();
@@ -1791,20 +1842,54 @@ fn reference_aggregate(row: &AggregateSpecRow) -> Result<Value, ()> {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) => std::cmp::Ordering::Greater,
         (false, true) => std::cmp::Ordering::Less,
-        (false, false) => match (a.as_str(), b.as_str()) {
-            (Some(x), Some(y)) => x.cmp(y),
-            _ => match (a.as_f64(), b.as_f64()) {
-                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                _ => u8::from(a.as_bool().unwrap_or(false))
-                    .cmp(&u8::from(b.as_bool().unwrap_or(false))),
-            },
-        },
+        (false, false) => {
+            if key_int64 {
+                let (ka, kb) = (
+                    a.as_str().and_then(|s| s.parse::<i128>().ok()),
+                    b.as_str().and_then(|s| s.parse::<i128>().ok()),
+                );
+                match (ka, kb) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    _ => match (a.as_str(), b.as_str()) {
+                        (Some(x), Some(y)) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    },
+                }
+            } else {
+                match (a.as_str(), b.as_str()) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    _ => match (a.as_f64(), b.as_f64()) {
+                        (Some(x), Some(y)) => {
+                            x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        _ => u8::from(a.as_bool().unwrap_or(false))
+                            .cmp(&u8::from(b.as_bool().unwrap_or(false))),
+                    },
+                }
+            }
+        }
     });
-    let op = row.aggregate.op.ok_or(())?;
+    let (legacy, multi) = match (row.aggregate.op, row.aggregate.aggregates.as_ref()) {
+        (Some(op), _) => (Some(op), None),
+        (None, Some(map)) => (None, Some(map)),
+        (None, None) => return Err(()),
+    };
     let mut out = Vec::with_capacity(groups.len());
     for (k, rows) in groups {
-        let value = reduce_op(op, &rows, int64, agg_field)?;
-        out.push(json!({ "key": k, "value": value }));
+        match (legacy, multi) {
+            (Some(op), _) => {
+                let value = reduce_op(op, &rows, int64, agg_field)?;
+                out.push(json!({ "key": k, "value": value }));
+            }
+            (None, Some(map)) => {
+                let mut values = serde_json::Map::new();
+                for (alias, op) in map {
+                    values.insert(alias.clone(), reduce_op(*op, &rows, int64, agg_field)?);
+                }
+                out.push(json!({ "keys": [k], "values": Value::Object(values) }));
+            }
+            (None, None) => return Err(()),
+        }
     }
     Ok(Value::Array(out))
 }
@@ -1854,7 +1939,9 @@ pub fn render_aggregate_terminals_spec() -> Result<String, serde_json::Error> {
                      decimal-string wire convention (past 2^53 and past i64::MAX), AVG over \
                      an int64 field is a plain JSON number, min/max return the original \
                      value, booleans order false < true, group keys ascend with the NULL \
-                     group LAST, and sum/avg over a non-numeric field fail \
+                     group LAST, int64 group keys are decimal strings ordered numerically \
+                     in both the legacy {key,value} and wire-v2 {keys,values} shapes \
+                     (RT-105), and sum/avg over a non-numeric field fail \
                      (BAD_REQUEST). Each runner pushes the row's schema fragment, inserts \
                      the docs, runs the aggregate query through its own engine, and asserts \
                      the bare wire value (`expect.error` rows assert the failure). Two \

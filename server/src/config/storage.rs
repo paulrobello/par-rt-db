@@ -23,7 +23,10 @@ impl SignedUrlsScope {
     /// Parses `true`/`1`/`yes`, `false`/`0`/`no`/unset, or a comma-separated
     /// database list. Boolean spellings win over a database of the same name.
     /// Malformed input is an error: a typo must not silently leave a database
-    /// public.
+    /// public. A value one edit away from a boolean spelling (`ture`, `flase`,
+    /// `yse`, `on`) is also an error — RT-109: such a value would otherwise
+    /// parse as a database name and silently scope signatures to a database
+    /// that does not exist, leaving every real database public.
     pub(super) fn parse(raw: &str) -> Result<Self, String> {
         let v = raw.trim().to_ascii_lowercase();
         match v.as_str() {
@@ -33,6 +36,13 @@ impl SignedUrlsScope {
         }
         let mut dbs = BTreeSet::new();
         for entry in v.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if looks_like_boolean_typo(entry) {
+                return Err(format!(
+                    "RTDB_STORAGE_REQUIRE_SIGNED_URLS={raw:?}: entry {entry:?} looks like a \
+                     misspelled boolean; expected true/false/1/0/yes/no or a comma-separated \
+                     list of database names"
+                ));
+            }
             crate::db::validate_db_name(entry).map_err(|_| {
                 format!(
                     "RTDB_STORAGE_REQUIRE_SIGNED_URLS={raw:?}: expected true/false or a \
@@ -170,6 +180,47 @@ impl StorageConfig {
     }
 }
 
+/// True when `entry` is within one edit (substitution, insertion, deletion, or
+/// adjacent transposition) of a boolean spelling — i.e. almost certainly a
+/// mistyped `true`/`false`, not a database name. Single-character words are
+/// not checked: `1`/`0` are exact boolean spellings and any other one-character
+/// value is too short to be recognizable as a typo.
+fn looks_like_boolean_typo(entry: &str) -> bool {
+    const BOOLEAN_WORDS: [&str; 6] = ["true", "false", "yes", "no", "on", "off"];
+    let chars: Vec<char> = entry.chars().collect();
+    BOOLEAN_WORDS
+        .iter()
+        .any(|word| within_one_edit(&chars, word))
+}
+
+/// One-edit containment of `a` against `b` (no allocation): equal lengths
+/// allow one substitution or one adjacent transposition; lengths differing by
+/// one allow a single insertion or deletion.
+fn within_one_edit(a: &[char], b: &str) -> bool {
+    let b: Vec<char> = b.chars().collect();
+    let (la, lb) = (a.len(), b.len());
+    if la == lb {
+        let diffs: Vec<usize> = (0..la).filter(|&i| a[i] != b[i]).collect();
+        match diffs.len() {
+            0 | 1 => true,
+            2 => {
+                let (i, j) = (diffs[0], diffs[1]);
+                j == i + 1 && a[i] == b[j] && a[j] == b[i]
+            }
+            _ => false,
+        }
+    } else if la.abs_diff(lb) == 1 {
+        let (short, long) = if la < lb { (a, &b[..]) } else { (&b[..], a) };
+        let mut i = 0;
+        while i < short.len() && short[i] == long[i] {
+            i += 1;
+        }
+        short[i..] == long[i + 1..]
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +253,43 @@ mod tests {
         for bad in ["alpha beta", "alpha;beta", "9db", "alpha,bad-name"] {
             let err = SignedUrlsScope::parse(bad).expect_err(bad);
             assert!(err.contains("RTDB_STORAGE_REQUIRE_SIGNED_URLS"), "{err}");
+        }
+    }
+
+    // RT-109: a one-edit typo of a boolean spelling must fail boot instead of
+    // parsing as a database name that matches nothing (leaving every real
+    // database public while the operator believes signatures are enforced).
+    #[test]
+    fn boolean_typos_fail_boot_naming_the_knob() {
+        for typo in [
+            "ture",
+            "flase",
+            "True?",
+            "tru",
+            "yse",
+            "on",
+            "off",
+            "ture,alpha",
+            "truer",
+        ] {
+            let err = SignedUrlsScope::parse(typo).expect_err(typo);
+            assert!(
+                err.contains("RTDB_STORAGE_REQUIRE_SIGNED_URLS"),
+                "error must name the knob: {err}"
+            );
+            assert!(
+                err.contains("misspelled boolean"),
+                "error must say why: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn plausible_database_names_still_parse() {
+        // Values far from any boolean spelling remain legitimate db lists —
+        // including names that merely share a prefix or suffix with one.
+        for ok in ["nope", "alpha", "onward", "notes,prod", "turbo"] {
+            assert!(SignedUrlsScope::parse(ok).is_ok(), "{ok:?}");
         }
     }
 

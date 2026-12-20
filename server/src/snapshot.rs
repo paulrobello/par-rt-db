@@ -393,9 +393,12 @@ where
 
     // The snapshot's schema enters through `ddl::push_schema`, which checks no
     // cap (the test harness relies on that), so import and clone built
-    // databases that push-schema refuses. Checked here, before any DDL.
+    // databases that push-schema refuses. Checked here, before any DDL. The
+    // target is guaranteed empty (see below), so the pre-change count is 0:
+    // an over-cap import is a full add and stays rejected (RT-123 keeps the
+    // two-condition rule a push-path rule, not an import loophole).
     schema
-        .check_table_quota(quotas.max_tables_per_db)
+        .check_table_quota(quotas.max_tables_per_db, 0)
         .inspect_err(|_| {
             quotas.metrics.record_quota_rejection(db, QuotaKind::Tables);
         })?;

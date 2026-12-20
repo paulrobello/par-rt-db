@@ -1,5 +1,5 @@
 use super::backfill::coerce_value;
-use super::plan::cast_valid_for;
+use super::plan::{cast_name, cast_valid_for};
 use super::*;
 use crate::schema::{FieldType, SchemaDef, TableDef};
 
@@ -216,6 +216,116 @@ fn cast_matrix_locked() {
             "{cast:?} should reject {old:?}"
         );
     }
+}
+
+#[test]
+fn cast_names_are_wire_spellings() {
+    // RT-108: the invalid-cast message names the WIRE spelling, never the
+    // Rust Debug form (ToString/ToInt64).
+    assert_eq!(cast_name(Cast::ToString), "toString");
+    assert_eq!(cast_name(Cast::ToNumber), "toNumber");
+    assert_eq!(cast_name(Cast::ToInt64), "toInt64");
+    assert_eq!(cast_name(Cast::ToBoolean), "toBoolean");
+}
+
+#[test]
+fn cast_matrix_accepts_optional_sources() {
+    // RT-108: an Optional source unwraps to its inner for cast-validity —
+    // every accepted required source is accepted as optional, and nothing
+    // new is admitted (Optional<Object> / no-source scalars still reject).
+    let optional = |inner: FieldType| FieldType::Optional {
+        inner: Box::new(inner),
+    };
+    for (cast, old) in [
+        (Cast::ToString, optional(FieldType::String)),
+        (Cast::ToString, optional(FieldType::Number)),
+        (Cast::ToNumber, optional(FieldType::String)),
+        (Cast::ToInt64, optional(FieldType::String)),
+        (Cast::ToInt64, optional(FieldType::Number)),
+        (Cast::ToBoolean, optional(FieldType::Number)),
+    ] {
+        assert!(cast_valid_for(cast, &old), "{cast:?} should accept {old:?}");
+    }
+    let object = FieldType::Object {
+        fields: BTreeMap::new(),
+    };
+    for (cast, old) in [
+        (Cast::ToString, optional(object)),
+        (Cast::ToInt64, optional(FieldType::Boolean)),
+        (Cast::ToBoolean, optional(FieldType::Int64)),
+    ] {
+        assert!(
+            !cast_valid_for(cast, &old),
+            "{cast:?} should reject {old:?}"
+        );
+    }
+}
+
+#[test]
+fn plan_change_type_optional_source_requires_optional_target_and_names_wire_cast() {
+    // RT-108: an optional source must retype to an optional target (nulls
+    // have no coercion), and the invalid-pair message names the wire cast.
+    let mut fields = BTreeMap::new();
+    fields.insert("k".into(), FieldType::optional(FieldType::Number));
+    let schema = SchemaDef {
+        tables: BTreeMap::from([(
+            "t".into(),
+            TableDef {
+                fields,
+                ..Default::default()
+            },
+        )]),
+    };
+    let d = vec![Directive::ChangeType {
+        table: "t".into(),
+        field: "k".into(),
+        to: FieldType::String,
+        cast: Cast::ToString,
+        default: None,
+    }];
+    let err = plan_migration(&schema, &d).expect_err("optional->required must be rejected");
+    assert!(
+        err.message.contains("optional target"),
+        "got: {}",
+        err.message
+    );
+
+    let d_ok = vec![Directive::ChangeType {
+        table: "t".into(),
+        field: "k".into(),
+        to: FieldType::optional(FieldType::String),
+        cast: Cast::ToString,
+        default: None,
+    }];
+    assert!(plan_migration(&schema, &d_ok).is_ok());
+
+    // An invalid pair on an optional source names the WIRE cast (the old
+    // message used the Rust Debug form "ToInt64").
+    let mut fields2 = BTreeMap::new();
+    fields2.insert("b".into(), FieldType::optional(FieldType::Boolean));
+    let schema2 = SchemaDef {
+        tables: BTreeMap::from([(
+            "t".into(),
+            TableDef {
+                fields: fields2,
+                ..Default::default()
+            },
+        )]),
+    };
+    let d_bad = vec![Directive::ChangeType {
+        table: "t".into(),
+        field: "b".into(),
+        to: FieldType::optional(FieldType::Int64),
+        cast: Cast::ToInt64,
+        default: None,
+    }];
+    let err =
+        plan_migration(&schema2, &d_bad).expect_err("optional<boolean> has no toInt64 source");
+    assert!(
+        err.message.contains("cast toInt64 is not valid"),
+        "the message must name the wire cast: {}",
+        err.message
+    );
 }
 
 #[test]

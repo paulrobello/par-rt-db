@@ -76,11 +76,28 @@ pub(super) async fn restamp_computed_fields(
         // `id = ANY($1)` binds first; the expression's placeholders start at 2.
         let mut binds: Vec<MigrateBind> = Vec::new();
         let expr_sql = compile_value_expr(ve, derived_table, 2, &mut binds)?;
+        // An Int64-declared computed field stores the canonical decimal
+        // STRING (the wire form `validate_doc` requires), so the SQL re-stamp
+        // casts the result to text before `to_jsonb` — a no-op when the
+        // expression already yields text, canonicalizing when it yields a
+        // bigint (RT-164). Both CASE arms must use the same form or the
+        // null check and the stored value would disagree.
+        let stamped =
+            if crate::schema::strip_optional(derived_table.fields.get(field).ok_or_else(|| {
+                RtDbError::internal(format!(
+                    "computed field '{table_logical}.{field}' missing from derived schema"
+                ))
+            })?) == &crate::schema::FieldType::Int64
+            {
+                format!("to_jsonb((({expr_sql}))::text)")
+            } else {
+                format!("to_jsonb(({expr_sql}))")
+            };
         let sql = format!(
             "UPDATE \"{schema_name}\".\"{table_pg}\" \
-             SET doc = CASE WHEN to_jsonb(({expr_sql})) IS NULL \
+             SET doc = CASE WHEN {stamped} IS NULL \
                  THEN doc - '{field}' \
-                 ELSE jsonb_set(doc, '{{\"{field}\"}}', to_jsonb(({expr_sql})), true) END \
+                 ELSE jsonb_set(doc, '{{\"{field}\"}}', {stamped}, true) END \
              WHERE id = ANY($1)"
         );
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ids);

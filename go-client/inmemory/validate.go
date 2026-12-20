@@ -419,10 +419,38 @@ func stampComputed(table *TableDef, doc wire.Object, now int64) (wire.Object, er
 		if isNullValue(value) {
 			delete(out, name)
 		} else {
+			if ty, ok := table.Fields[name]; ok {
+				value = normalizeComputedValue(&ty, value)
+			}
 			out[name] = value
 		}
 	}
 	return out, nil
+}
+
+// normalizeComputedValue mirrors server stamp.rs::normalize_computed_value
+// (RT-164): an integral interpreter result — a JSON number of integer form in
+// the i64 range (serde_json's is_i64; float-spelled and out-of-range spellings
+// pass through) — stores the canonical decimal STRING on an Int64-declared
+// field (through Optional). Number-declared fields and every other value keep
+// their form.
+func normalizeComputedValue(ty *FieldType, value wire.JSONValue) wire.JSONValue {
+	num, ok := value.(wire.Number)
+	if !ok {
+		return value
+	}
+	i, err := strconv.ParseInt(string(num), 10, 64)
+	if err != nil {
+		return value
+	}
+	base := ty
+	for base != nil && base.Kind == "optional" {
+		base = base.Inner
+	}
+	if base != nil && base.Kind == "int64" {
+		return wire.String(strconv.FormatInt(i, 10))
+	}
+	return value
 }
 
 // cloneObject deep-copies a doc object (docs are pure JSON).

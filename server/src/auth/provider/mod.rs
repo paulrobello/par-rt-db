@@ -194,10 +194,13 @@ pub(crate) const JWKS_BODY_CAP: usize = 256 * 1024;
 /// Sends an outbound IdP request and decodes its JSON body, bounded to `cap`
 /// bytes. `what` is the generic failure phrase placed in client-facing
 /// bodies (for example "github token exchange failed"); the underlying
-/// error is only logged. A transport error, timeout, 5xx answer, undecodable
-/// 2xx body or truncated body is a provider outage and answers the retryable
-/// 503 `OVERLOADED` (RT-048). A 4xx answer, or a body over `cap`, is a
-/// rejected exchange and answers 400.
+/// error is only logged. A transport error, timeout or 5xx answer is a
+/// provider outage and answers the retryable 503 `OVERLOADED` (RT-048).
+/// A 4xx answer, a body over `cap`, or a 2xx body that does not decode into
+/// the expected shape is the IdP rejecting or mis-answering the request — a
+/// deterministic condition no retry helps — and answers 400 (RT-091: the
+/// decode case used to report the outage 503 and sent clients into a retry
+/// loop against a mis-configured IdP).
 pub(crate) async fn send_idp_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
     what: &str,
@@ -248,7 +251,10 @@ pub(crate) async fn send_idp_json<T: serde::de::DeserializeOwned>(
     }
     serde_json::from_slice(&body).map_err(|err| {
         tracing::warn!(error = %err, "{what}: response decode failed");
-        unavailable()
+        // RT-091: a 200 the IdP answered with junk is the provider
+        // mis-answering — deterministic, so retrying it (the outage 503)
+        // only loops. Same 400 the 4xx/over-cap rejections answer.
+        RtDbError::bad_request(what)
     })
 }
 
@@ -783,5 +789,88 @@ mod tests {
         // admits on the strength of a malformed exchange.
         let resp = json!({"token_type": "Bearer", "expires_in": 3599});
         assert!(extract_access_token("oidc", &resp).is_err());
+    }
+}
+
+// RT-091 regression: the outage/rejection classification of `send_idp_json`.
+// A 2xx body that does not decode into the expected profile shape is the IdP
+// deterministically mis-answering, so it must answer the non-retryable 400
+// the other rejections use — never the retryable 503 `OVERLOADED` — while
+// transport failures and 5xx answers stay the retryable outage.
+#[cfg(test)]
+mod send_idp_json_classification_tests {
+    use super::*;
+    use crate::error::ErrorCode;
+
+    /// Serves `raw` verbatim to every connection, then closes it.
+    async fn serve(raw: &'static [u8]) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = sock.write_all(raw).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// The typed profile shape the GitHub fetch decodes (`id: i64`); the
+    /// field is never read — a wrong-typed `id` is rejected at decode time,
+    /// which is exactly what the tests assert.
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        #[expect(dead_code)]
+        id: i64,
+    }
+
+    async fn fetch_at(addr: std::net::SocketAddr) -> Result<Probe, RtDbError> {
+        send_idp_json(
+            reqwest::Client::new().get(format!("http://{addr}/user")),
+            "github user fetch failed",
+            IDP_BODY_CAP,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_2xx_body_that_does_not_decode_is_a_rejection_not_an_outage() {
+        let addr = serve(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 10\r\n\r\n{\"id\":\"7\"}").await;
+        let err = fetch_at(addr)
+            .await
+            .err()
+            .expect("the type-wrong profile must be rejected");
+        assert_eq!(
+            err.code,
+            ErrorCode::BadRequest,
+            "RT-091: a 200 with a type-wrong id must not answer the retryable outage, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_5xx_answer_stays_the_retryable_outage() {
+        let addr = serve(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n").await;
+        let err = fetch_at(addr)
+            .await
+            .err()
+            .expect("the 5xx must be an error");
+        assert_eq!(err.code, ErrorCode::Overloaded, "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_stays_the_retryable_outage() {
+        // A port with no listener: bind, read the address, drop the listener.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = fetch_at(addr).await.err().expect("connection refused");
+        assert_eq!(err.code, ErrorCode::Overloaded, "got {err:?}");
     }
 }

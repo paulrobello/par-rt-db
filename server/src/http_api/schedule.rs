@@ -43,7 +43,7 @@ pub(crate) async fn schedule_handler(
     ApiJson(body): ApiJson<ScheduleRequest>,
 ) -> Result<Json<ScheduleResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     // ARC-006: the single enqueue path — read-only rejection, freeze gate,
     // FM-28 table-scope check, scheduler warm-up, resolve_when, insert with
     // the SEC-001 enqueuer capture all live in `scheduler::enqueue`.
@@ -100,7 +100,7 @@ pub(crate) async fn claim_schedules_handler(
             "external schedule claims require a machine token",
         ));
     }
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     // Cold-db guard (claim is direct table access; no scheduler task needed —
     // external jobs are never internally executed).
     scheduler::ensure_table_cached(&state.pool, &body.db).await?;
@@ -168,7 +168,7 @@ pub(crate) async fn run_finalize_op(
             "external schedule claims require a machine token",
         ));
     }
-    check_http_rate_limits(state, &principal, db).await?;
+    check_http_rate_limits(state, &principal, db, 1).await?;
     scheduler::ensure_table_cached(&state.pool, db).await?;
     // RT-018: a table-scoped token may not finalize a job whose txn targets
     // tables outside its allowlist, even though the fence check below would
@@ -343,7 +343,7 @@ async fn run_manage_op(
     op: ManageOp,
 ) -> Result<Json<ManageResponse>, RtDbError> {
     let principal = authed(state, headers, db).await?;
-    check_http_rate_limits(state, &principal, db).await?;
+    check_http_rate_limits(state, &principal, db, 1).await?;
     authorize_job_scope(state, &principal, db, id).await?;
     let ok = scheduler::manage(state, &principal, db, id, op).await?;
     Ok(Json(ManageResponse { ok }))
@@ -393,7 +393,7 @@ pub(crate) async fn list_schedules_handler(
     ApiJson(body): ApiJson<ListRequest>,
 ) -> Result<Json<ListResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     let schedules = list_schedules_scoped(&state, &principal, &body.db).await?;
     Ok(Json(ListResponse { schedules }))
 }

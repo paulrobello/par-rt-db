@@ -984,13 +984,15 @@ class RtDbAdminClient:
 
     # --- admin schedule management (GET|POST /admin/db/{db}/schedules) ---
 
-    def admin_list_schedules(self, db: str) -> list[ScheduleInfo]:
+    def admin_list_schedules(self, db: str, *, token: str | None = None) -> list[ScheduleInfo]:
         """``GET /admin/db/{db}/schedules`` → ``{schedules:[...]}``.
 
         Lists every pending and in-flight scheduled job for the database (the
-        admin view spans all principals — scheduled jobs carry no owner).
+        admin view spans all principals — scheduled jobs carry no owner). Pass
+        ``token`` to filter to the jobs a machine token enqueued (the
+        server-side ``?token=<id>`` exact match).
         """
-        return self._executor.run(_op_admin_list_schedules(db))
+        return self._executor.run(_op_admin_list_schedules(db, token=token))
 
     def admin_create_schedule(self, db: str, when: ScheduleWhen, txn: Transaction) -> str:
         """``POST /admin/db/{db}/schedules`` ``{when, txn}`` → the new job's id.
@@ -1929,12 +1931,14 @@ class AsyncRtDbAdminClient:
 
     # --- admin schedule management (GET|POST /admin/db/{db}/schedules) ---
 
-    async def admin_list_schedules(self, db: str) -> list[ScheduleInfo]:
+    async def admin_list_schedules(
+        self, db: str, *, token: str | None = None
+    ) -> list[ScheduleInfo]:
         """``GET /admin/db/{db}/schedules`` → ``{schedules:[...]}`` (async).
 
         See :meth:`RtDbAdminClient.admin_list_schedules` for semantics.
         """
-        return await self._executor.run(_op_admin_list_schedules(db))
+        return await self._executor.run(_op_admin_list_schedules(db, token=token))
 
     async def admin_create_schedule(self, db: str, when: ScheduleWhen, txn: Transaction) -> str:
         """``POST /admin/db/{db}/schedules`` ``{when, txn}`` → the new id (async).

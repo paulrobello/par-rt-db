@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use image::{DynamicImage, GenericImageView, ImageEncoder, ImageFormat, ImageReader};
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
@@ -187,6 +187,29 @@ fn pick_format(params: &TransformParams, src: ImageFormat) -> ImageFormat {
     }
 }
 
+/// Decoded bytes per pixel for `color` — the budget multiplier for
+/// `max_pixels` (RT-141). Sized from the header's color type, which is the
+/// decoder's OUTPUT color type, so the byte budget matches what the decode
+/// actually allocates: a 16-bit RGBA source is 8 B/px, a grayscale one 1 B/px.
+fn decoded_bytes_per_pixel(color: image::ColorType) -> u64 {
+    use image::ColorType::*;
+    match color {
+        L8 => 1,
+        La8 => 2,
+        Rgb8 => 3,
+        Rgba8 => 4,
+        L16 => 2,
+        La16 => 4,
+        Rgb16 => 6,
+        Rgba16 => 8,
+        Rgb32F => 12,
+        Rgba32F => 16,
+        // `ColorType` is `#[non_exhaustive]`; a future variant decodes at an
+        // unknown width, so budget for the worst case (16 B/px, RGBA32F).
+        _ => 16,
+    }
+}
+
 /// Decode → resize → re-encode. Pure + sync (run under `spawn_blocking`).
 pub fn apply(
     bytes: &[u8],
@@ -221,21 +244,27 @@ pub fn apply(
     };
 
     // `max_image_width` and `max_image_height` are absolute guards; `max_alloc`
-    // stays a secondary bound on the decode buffer.
-    // The `image` 0.25 API uses field assignment + the non-Result `limits()` setter.
+    // is a secondary bound on the decode buffer, sized from the header's color
+    // type (RT-141). The `image` 0.25 API uses field assignment + the
+    // non-Result `limits()` setter.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(cfg.max_pixels.saturating_mul(4));
-    // `max_pixels` is a pixel cap, but `max_alloc` is a byte budget: it
-    // admitted up to 4x the pixel count, because a grayscale source decodes to
-    // a quarter of the budget (100 MP of gray fit a 25 MP cap's 100 MB). Read
-    // the header and refuse by pixel count before any pixel is decoded.
+    // `max_pixels` is a pixel cap, and `max_alloc` is a byte budget derived
+    // from the header's color type: `max_pixels × decoded bytes per pixel`.
+    // A fixed `× 4` budget silently halved the cap for 16-bit sources (RGBA16
+    // decodes at 8 B/px, so a 12.96 MP image tripped a 100 MB budget under the
+    // 25 MP cap). Read the header — dimensions AND color type — and refuse by
+    // pixel count before any pixel is decoded; the decode pass below then
+    // carries the per-type budget.
     let mut header = ImageReader::new(Cursor::new(bytes));
     header.set_format(src_format);
     header.limits(limits.clone());
-    let (width, height) = match header.into_dimensions() {
-        Ok(dimensions) => dimensions,
+    let (width, height, bytes_per_pixel) = match header.into_decoder() {
+        Ok(decoder) => {
+            let (width, height) = decoder.dimensions();
+            (width, height, decoded_bytes_per_pixel(decoder.color_type()))
+        }
         Err(image::ImageError::Limits(_)) => return Err(TransformError::TooLarge),
         Err(
             image::ImageError::Decoding(_)
@@ -249,6 +278,7 @@ pub fn apply(
     if u64::from(width) * u64::from(height) > cfg.max_pixels {
         return Err(TransformError::TooLarge);
     }
+    limits.max_alloc = Some(cfg.max_pixels.saturating_mul(bytes_per_pixel));
     let mut reader = ImageReader::new(Cursor::new(bytes));
     reader.set_format(src_format);
     reader.limits(limits);
@@ -678,11 +708,10 @@ mod tests {
         ));
     }
 
-    // RT-027: `max_pixels` is a pixel cap. Only `max_alloc` (max_pixels × 4
-    // bytes) bounded the decode, so a source with fewer than four bytes per
-    // pixel decoded past it: 4x the cap for grayscale, 1.33x for RGB. Each
-    // source below is over the 20,000-pixel cap but under its 80,000-byte
-    // budget, so it decoded before the header check.
+    // RT-027: `max_pixels` is a pixel cap. Only `max_alloc` bounded the decode
+    // before the header check existed; RT-141 sizes `max_alloc` from the
+    // header's color type, so each of the sources below — over the 20,000-pixel
+    // cap — is refused by the pixel check regardless of its channel depth.
     fn gray_png_bytes(w: u32, h: u32) -> Vec<u8> {
         let img: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::new(w, h);
         let mut buf = Vec::new();
@@ -732,6 +761,42 @@ mod tests {
     fn apply_refuses_rgb_source_over_the_pixel_cap() {
         // 22,500 px = 67,500 decoded bytes.
         let src = rgb_png_bytes(150, 150);
+        assert!(matches!(
+            apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
+            Err(TransformError::TooLarge)
+        ));
+    }
+
+    fn rgba16_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u16>, Vec<u16>> = ImageBuffer::new(w, h);
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba16(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode rgba16 png");
+        buf
+    }
+
+    // RT-141: the decode budget is `max_pixels × decoded bytes per pixel`,
+    // sized from the header's color type. A 16-bit RGBA source just under the
+    // pixel cap decodes at 8 B/px — 156.8 KB for 19,600 px — which blew the
+    // old fixed `× 4` budget (80 KB) and mislabeled a sub-cap image "exceeds
+    // max pixels". Under the cap it must transform; over it, still refused.
+    #[test]
+    fn apply_accepts_rgba16_source_just_under_the_pixel_cap() {
+        // 19,600 px = 156,800 decoded bytes, over the old 80,000-byte budget.
+        let src = rgba16_png_bytes(140, 140);
+        let served = apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap());
+        assert!(
+            matches!(&served, Ok((bytes, mime)) if !bytes.is_empty() && mime.starts_with("image/")),
+            "16-bit RGBA under the pixel cap must transform, got {:?}",
+            served.as_ref().err()
+        );
+    }
+
+    #[test]
+    fn apply_refuses_rgba16_source_over_the_pixel_cap() {
+        // 22,500 px > the 20,000-pixel cap.
+        let src = rgba16_png_bytes(150, 150);
         assert!(matches!(
             apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
             Err(TransformError::TooLarge)

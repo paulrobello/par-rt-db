@@ -5229,7 +5229,7 @@ async fn projection_keeps_owner_and_collaborator_authorization() -> anyhow::Resu
 // =====================================================================
 fn nodes_schema() -> SchemaDef {
     serde_json::from_value(serde_json::json!({
-        "tables": {"nodes": {"idField": "id",
+        "tables": {"nodes": {
                              "fields": {"name": {"type": "string"},
                                         "i": {"type": "int64"},
                                         "ii": {"type": "int64"}},
@@ -5390,7 +5390,7 @@ async fn paginate_over_an_optional_indexed_field_pages_every_row_both_directions
     db::create_database(&pool, &name).await?;
     let db = crate::common::wrap_test_db(name);
     let schema: SchemaDef = serde_json::from_value(serde_json::json!({
-        "tables": {"r": {"idField": "id",
+        "tables": {"r": {
                          "fields": {"b": {"type": "optional", "inner": {"type": "string"}},
                                     "k": {"type": "number"}},
                          "indexes": [{"name": "by_b", "fields": ["b"]}]}}
@@ -5847,5 +5847,376 @@ async fn aggregate_avg_number_overflow_is_bad_request() -> anyhow::Result<()> {
         .await
         .expect_err("expected bad request");
     assert_eq!(err.code, ErrorCode::BadRequest);
+    Ok(())
+}
+
+// ===== Adversarial round 4 (build 0868f236): RT-162, RT-163, RT-105, RT-152.
+// Four query-compilation defects: a 500 on `contains` with a non-string
+// operand, a 500 on boolean min/max, JSON-number group keys over int64, and
+// range-bound type errors reported as "eq value ..." =====
+
+fn array_and_bool_schema() -> SchemaDef {
+    // `s`/`b` are optional so the contains test can seed rows with only the
+    // array fields; the boolean-aggregate test fills them.
+    serde_json::from_value(serde_json::json!({"tables":{
+      "items":{
+        "fields":{
+          "v": {"type": "array", "element": {"type": "string"}},
+          "ids": {"type": "array", "element": {"type": "id", "table": "items"}},
+          "s": {"type": "optional", "inner": {"type": "string"}},
+          "b": {"type": "optional", "inner": {"type": "boolean"}}
+        },
+        "indexes":[{"name": "by_s_b", "fields": ["s", "b"]}]
+      }
+    }}))
+    .expect("parse schema")
+}
+
+/// RT-162: a number/fraction/boolean `contains` operand on an unindexed
+/// array<string>/array<id> field rode the jsonb `?` path with its JSON type,
+/// and Postgres answered `operator does not exist: jsonb ? double precision`
+/// / `jsonb ? boolean` — a 500 INTERNAL for a trivially reachable query.
+/// Non-string operands now compile to `@>` with a one-element-array operand,
+/// so the JSON kind is preserved and the query answers 200 (no match: the
+/// stored elements are strings, and 3 != "3").
+#[tokio::test]
+async fn contains_non_string_operand_on_string_array_answers_not_500() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = array_and_bool_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "items".to_string(),
+                doc: doc(serde_json::json!({"v": ["a", "b"], "ids": []})),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+
+    for value in [
+        serde_json::json!(3),
+        serde_json::json!(3.5),
+        serde_json::json!(true),
+    ] {
+        for field in ["v", "ids"] {
+            let q: Query = serde_json::from_value(serde_json::json!({
+                "table": "items",
+                "filter": {"op": "contains", "field": field, "value": value}
+            }))
+            .expect("parse contains query");
+            let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+                .await
+                .expect("contains query must answer, not 500");
+            let QueryResult::Docs(docs) = result else {
+                anyhow::bail!("expected Docs, got {result:?}");
+            };
+            assert!(
+                docs.is_empty(),
+                "a {value} operand cannot match string elements"
+            );
+        }
+    }
+
+    // Control: the string operand still matches through the `?` path.
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table": "items",
+        "filter": {"op": "contains", "field": "v", "value": "a"}
+    }))
+    .expect("parse contains query");
+    let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?;
+    let QueryResult::Docs(docs) = result else {
+        anyhow::bail!("expected Docs");
+    };
+    assert_eq!(docs.len(), 1);
+    Ok(())
+}
+
+/// RT-163: Postgres has no `min(boolean)`/`max(boolean)` aggregate — the
+/// aggregate terminal emitted bare `MIN("col")` and Postgres rejected it at
+/// execution (500 INTERNAL). Boolean min/max now route through `BOOL_AND`/
+/// `BOOL_OR`, which is exactly min/max under the false < true ordering the
+/// corpus pins (`min-boolean-false-beats-true` / `max-boolean-true-wins`).
+#[tokio::test]
+async fn aggregate_min_max_over_boolean_index_field_answers_false_and_true() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = array_and_bool_schema();
+    ddl::push_schema(&pool, &db, schema.clone()).await?;
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::InsertMany {
+                table: "items".to_string(),
+                docs: vec![
+                    doc(serde_json::json!({"s": "todo", "b": true, "v": [], "ids": []})),
+                    doc(serde_json::json!({"s": "todo", "b": false, "v": [], "ids": []})),
+                ],
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+
+    for (op, expected) in [
+        (AggregateOp::Min, serde_json::json!(false)),
+        (AggregateOp::Max, serde_json::json!(true)),
+    ] {
+        let q = Query {
+            table: "items".to_string(),
+            index: Some("by_s_b".to_string()),
+            eq: vec![serde_json::json!("todo")],
+            aggregate: Some(agg(op)),
+            ..bare_query()
+        };
+        let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?;
+        assert_eq!(aggregate_scalar(&result), expected);
+    }
+    Ok(())
+}
+
+/// RT-105: grouped aggregate keys over an int64 index field were bare JSON
+/// numbers (`to_jsonb(col)` on a bigint column) — every f64-parsing client
+/// collapses 9007199254740993 and 9007199254740992 onto the same key. The
+/// key must project through the same int64 decimal-string wire convention
+/// `distinct` and `sum`/`min`/`max` already follow, in both the legacy
+/// `{key, value}` shape and the wire-v2 `{keys, values}` shape. Ordering
+/// stays numeric (ascending), not lexicographic.
+#[tokio::test]
+async fn aggregate_group_keys_over_int64_are_decimal_strings() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_int64_db(&state).await;
+    let schema = int64_schema();
+    insert_event(&pool, &db, &schema, "9007199254740993", "a").await?;
+    insert_event(&pool, &db, &schema, "9007199254740992", "b").await?;
+
+    // Legacy grouped shape (`groupBy: true` groups by the field after eq):
+    // {key: "9007...992", value: 1}, {key: "9007...993", value: 1}.
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table": "events",
+        "index": "by_ts",
+        "aggregate": {"op": "count", "groupBy": true}
+    }))
+    .expect("parse grouped query");
+    let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?;
+    let QueryResult::AggregateGroups(groups) = result else {
+        anyhow::bail!("expected AggregateGroups, got {result:?}");
+    };
+    assert_eq!(
+        groups.iter().map(|g| g.key.clone()).collect::<Vec<_>>(),
+        vec![
+            serde_json::json!("9007199254740992"),
+            serde_json::json!("9007199254740993"),
+        ],
+        "legacy group keys must be decimal strings, ascending numerically"
+    );
+
+    // Wire-v2 grouped shape (`aggregates` map + explicit `groupBy` list):
+    // {keys: ["9007...992"], values: {"c": 1}}, then the ...993 group.
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table": "events",
+        "index": "by_ts",
+        "aggregate": {"aggregates": {"c": "count"}, "groupBy": ["ts"]}
+    }))
+    .expect("parse multi-grouped query");
+    let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?;
+    let QueryResult::AggregateMultiGroups(rows) = result else {
+        anyhow::bail!("expected AggregateMultiGroups, got {result:?}");
+    };
+    assert_eq!(
+        rows.iter().map(|r| r.keys.clone()).collect::<Vec<_>>(),
+        vec![
+            vec![serde_json::json!("9007199254740992")],
+            vec![serde_json::json!("9007199254740993")],
+        ],
+        "wire-v2 group keys must be decimal strings, ascending numerically"
+    );
+    Ok(())
+}
+
+/// RT-152: a range bound (`gt`/`gte`/`lt`/`lte`) shares its type validator
+/// with `eq`, so its failures surfaced as "eq value must be ..." — the wrong
+/// frame (bounds are single values, not the one-element arrays `eq` takes).
+/// The message must name the offending bound; the scalar form still works.
+#[tokio::test]
+async fn range_bound_type_errors_name_the_bound_not_eq() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_int64_db(&state).await;
+    let schema = int64_schema();
+
+    // The defect trigger: the array shape `eq` uses, on `gte`.
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table": "events",
+        "index": "by_ts",
+        "eq": [],
+        "gte": ["5"],
+        "lte": ["9"],
+        "count": true
+    }))
+    .expect("parse range query");
+    let err = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .expect_err("array-shaped bound must be rejected");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(
+        !err.message.starts_with("eq value"),
+        "the message must not name the eq frame, got: {}",
+        err.message
+    );
+    assert!(
+        err.message.starts_with("range bound 'gte'"),
+        "the message must name the offending bound, got: {}",
+        err.message
+    );
+
+    // A scalar bound of the right type still works (control).
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table": "events",
+        "index": "by_ts",
+        "eq": [],
+        "gte": "5",
+        "lte": "9",
+        "count": true
+    }))
+    .expect("parse range query");
+    let result = execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?;
+    assert!(matches!(result, QueryResult::Count(0)));
+    Ok(())
+}
+
+// =============================================================================
+// RT-165: int64 cursor values must be decimal strings. spec/pagination.json
+// pins this twice: int64-cursor-number-value-rejected answers BAD_REQUEST and
+// int64-cursor-mid-numeric (string int64 slot + numeric created_at slot) is
+// admitted.
+// =============================================================================
+
+// A JSON number in an int64 keyset slot is a garbage cursor: a value past 2^53
+// cannot survive the f64 wire type exactly, so coercing it would silently
+// resume at the wrong page instead of failing closed.
+#[tokio::test]
+async fn int64_cursor_number_value_is_rejected() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_int64_db(&state).await;
+    let schema = int64_schema();
+    insert_event(&pool, &db, &schema, "1", "a").await?;
+    insert_event(&pool, &db, &schema, "2", "b").await?;
+
+    // The keyset over by_ts (no eq prefix) is [ts, created_at, id]; the int64
+    // slot spelled as a JSON number (9.5e15, past 2^53) must be a kind error.
+    let number_slot = Paginate {
+        cursor: Some(encode_cursor(&[
+            serde_json::json!(9_500_000_000_000_000u64),
+            serde_json::json!(0),
+            serde_json::json!(""),
+        ])?),
+        num_items: 2,
+    };
+    let err = execute_query(
+        &pool,
+        &db,
+        &schema,
+        &Query {
+            lookups: Vec::new(),
+            table: "events".to_string(),
+            get: None,
+            index: Some("by_ts".to_string()),
+            eq: vec![],
+            gt: None,
+            gte: None,
+            lt: None,
+            lte: None,
+            order: Some(Order::Asc),
+            take: None,
+            unique: false,
+            first: false,
+            count: false,
+            distinct: false,
+            paginate: Some(number_slot),
+            filter: None,
+            search: None,
+            vector_search: None,
+            hybrid_search: None,
+            fields: None,
+            aggregate: None,
+        },
+        &PrincipalCtx::bypass(),
+        false,
+    )
+    .await
+    .expect_err("number-spelled int64 cursor value must be rejected");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(
+        err.message.contains("decimal string"),
+        "the message must name the int64 kind rule, got: {}",
+        err.message
+    );
+
+    // Control: the same boundary spelled as the canonical decimal string is
+    // admitted — the minted form round-trips.
+    let string_slot = Paginate {
+        cursor: Some(encode_cursor(&[
+            serde_json::json!("9500000000000000"),
+            serde_json::json!(0),
+            serde_json::json!(""),
+        ])?),
+        num_items: 2,
+    };
+    let (docs, _) = paginated(
+        execute_query(
+            &pool,
+            &db,
+            &schema,
+            &Query {
+                lookups: Vec::new(),
+                table: "events".to_string(),
+                get: None,
+                index: Some("by_ts".to_string()),
+                eq: vec![],
+                gt: None,
+                gte: None,
+                lt: None,
+                lte: None,
+                order: Some(Order::Asc),
+                take: None,
+                unique: false,
+                first: false,
+                count: false,
+                distinct: false,
+                paginate: Some(string_slot),
+                filter: None,
+                search: None,
+                vector_search: None,
+                hybrid_search: None,
+                fields: None,
+                aggregate: None,
+            },
+            &PrincipalCtx::bypass(),
+            false,
+        )
+        .await?,
+    );
+    assert!(
+        docs.is_empty(),
+        "9.5e15 sorts past every seeded ts, so the resume page is empty: {docs:?}"
+    );
     Ok(())
 }

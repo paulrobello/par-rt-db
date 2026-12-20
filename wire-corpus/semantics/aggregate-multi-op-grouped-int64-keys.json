@@ -1,0 +1,36 @@
+{
+  "name": "aggregate-multi-op-grouped-int64-keys",
+  "$comment": "RT-105 over the wire-v2 grouped shape: the aggregates map composed with legacy groupBy:true groups by an int64 index field, so each row's keys carry DECIMAL STRINGS ordered numerically ({keys:[\"2\"]} before {keys:[\"10\"]}). Groups by the first index field (priority), aggregates the second (order). Derived from server/tests/query_test.rs::aggregate_group_keys_over_int64_are_decimal_strings (wire-v2 half: AggregateMultiGroups).",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "name": { "type": "string" },
+          "priority": { "type": "int64" },
+          "order": { "type": "number" }
+        },
+        "indexes": [{ "name": "by_priority", "fields": ["priority", "order"] }]
+      }
+    }
+  },
+  "seed": [
+    { "name": "a", "priority": "2", "order": 3 },
+    { "name": "b", "priority": "10", "order": 4 },
+    { "name": "c", "priority": "2", "order": 5 },
+    { "name": "d", "priority": "10", "order": 6 }
+  ],
+  "op": {
+    "query": {
+      "table": "tasks",
+      "index": "by_priority",
+      "aggregate": {
+        "aggregates": { "total": "sum", "n": "count" },
+        "groupBy": true
+      }
+    }
+  },
+  "expect": [
+    { "keys": ["2"], "values": { "total": 8, "n": 2 } },
+    { "keys": ["10"], "values": { "total": 10, "n": 2 } }
+  ]
+}

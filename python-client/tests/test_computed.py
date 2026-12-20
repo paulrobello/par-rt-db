@@ -1015,3 +1015,56 @@ def test_migrate_change_type_revalidates_computed() -> None:
     # Nothing persisted — the installed schema still declares the string slug.
     installed = c.to_schema_json()
     assert installed is not None and installed.tables[_TABLE].fields["slug"].type == "string"
+
+
+def test_stamp_computed_int64_results_store_decimal_strings() -> None:
+    """RT-164: an integral interpreter result stores the canonical decimal
+    STRING on an ``int64``-declared field (through ``optional``) — the int64
+    wire convention — while a ``number``-declared field and every non-i64
+    value keep their form."""
+    from par_rt_db import Cast
+
+    schema = (
+        Schema.builder()
+        .table(
+            _TABLE,
+            lambda tb: (
+                tb.field("name", t.string())
+                .field("n", t.int64())
+                .field("optN", t.optional(t.int64()))
+                .field("name2", t.string())
+                .index("by_name", ["name"])
+                .computed("n", ve.cast(ve.literal(42), Cast.TO_INT64))
+                .computed("optN", ve.cast(ve.literal(42), Cast.TO_INT64))
+            ),
+        )
+        .build()
+    )
+    c = InMemoryRtDbClient(InMemoryRtDbClientOptions(now=lambda: 0, random=lambda: 0.5))
+    c.push_schema(schema)
+    [res] = c.mutate(Mutation.builder().insert(_TABLE, {"name": "x", "name2": "y"}).build())
+    assert res is not None
+    doc = c.get(_TABLE, str(res.model_dump()["id"]))
+    assert doc is not None
+    assert doc["n"] == "42"
+    assert doc["optN"] == "42"
+    # A number-declared field rejects the int64 kind — the server's sample
+    # ("1", a decimal string) fails number validation there (server parity).
+    bad = (
+        Schema.builder()
+        .table(
+            _TABLE,
+            lambda tb: (
+                tb.field("name", t.string())
+                .field("f", t.number())
+                .index("by_name", ["name"])
+                .computed("f", ve.cast(ve.literal(42), Cast.TO_INT64))
+            ),
+        )
+        .build()
+    )
+    with pytest.raises(RtDbError) as ei:
+        InMemoryRtDbClient(
+            InMemoryRtDbClientOptions(now=lambda: 0, random=lambda: 0.5)
+        ).push_schema(bad)
+    assert "produces an int64, which the field type does not accept" in ei.value.message

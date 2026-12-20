@@ -406,11 +406,9 @@ fn env_bool(key: &str, default: bool) -> bool {
     let Some(raw) = std::env::var(key).ok() else {
         return default;
     };
-    let v = raw.trim().to_ascii_lowercase();
-    match v.as_str() {
-        "true" | "1" | "yes" => true,
-        "false" | "0" | "no" => false,
-        _ => {
+    match parse_bool(&raw) {
+        Some(value) => value,
+        None => {
             // Config::from_env runs before the tracing subscriber exists
             // (main.rs parses config first on purpose), so warn on stderr.
             eprintln!(
@@ -418,6 +416,24 @@ fn env_bool(key: &str, default: bool) -> bool {
             );
             default
         }
+    }
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_bool_strict(key: &str, default: bool) -> Result<bool, String> {
+    match std::env::var(key) {
+        Ok(raw) => parse_bool(&raw).ok_or_else(|| {
+            format!("{key}={raw:?} is not a recognized boolean (true/1/yes, false/0/no)")
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key} must be valid UTF-8")),
     }
 }
 
@@ -445,10 +461,13 @@ impl TtlReaperEnv {
         // Best-effort expiry, so boot-only (not hot).
         // `tokio::time::interval` panics on a zero duration, so an explicit 0
         // would crash every db's reaper task on its first poll — clamp to 1.
-        // `DELETE ... LIMIT 0` is a silent no-op (disables reaping) and a
-        // negative batch errors per sweep, so clamp the batch to at least 1.
+        // `DELETE ... LIMIT 0` is a silent no-op, so floor zero at 1.
         let sweep_interval_secs = env_parsed("RTDB_TTL_SWEEP_INTERVAL_SECS", 60u64)?.max(1);
-        let batch = env_parsed("RTDB_TTL_BATCH", 5000i64)?.max(1);
+        let batch = env_parsed("RTDB_TTL_BATCH", 5000i64)?;
+        if batch < 0 {
+            return Err(format!("RTDB_TTL_BATCH must be non-negative (got {batch})"));
+        }
+        let batch = batch.max(1);
         Ok(Self {
             sweep_interval_secs,
             batch,
@@ -548,11 +567,13 @@ impl Config {
     /// Reads boot-only values from env. Errors (String) name the missing or
     /// invalid variable. Per ARC-118, a numeric knob that is PRESENT but
     /// UNPARSEABLE (e.g. a typo) fails boot loudly via `env_parsed`; only
-    /// absence falls back to the documented default. Booleans use `env_bool`
-    /// (recognized spellings; unrecognized ⇒ the documented default, so a typo
-    /// cannot flip a security posture).
+    /// absence falls back to the documented default. Cookie security and OAuth
+    /// login CSRF reject malformed booleans. Other booleans warn and default.
     pub fn from_env() -> Result<Self, String> {
         let port = env_parsed("RTDB_PORT", 8300u16)?;
+        if port == 0 {
+            return Err("RTDB_PORT must be greater than 0".to_string());
+        }
 
         let database_url = std::env::var("RTDB_DATABASE_URL")
             .map_err(|_| "RTDB_DATABASE_URL is required".to_string())?;
@@ -568,8 +589,13 @@ impl Config {
         // as defense-in-depth.
         validate_admin_key(&admin_key)?;
 
-        let public_url = std::env::var("RTDB_PUBLIC_URL")
-            .unwrap_or_else(|_| "http://localhost:8300".to_string());
+        let public_url = match std::env::var("RTDB_PUBLIC_URL") {
+            Ok(url) if hot::origin_is_valid(&url) => url,
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("RTDB_PUBLIC_URL must be a valid origin (expected http://host[:port] or https://host[:port])".to_string());
+            }
+            Err(std::env::VarError::NotPresent) => "http://localhost:8300".to_string(),
+        };
 
         // OAuth providers (ARC-012/ARC-205: each provider parses in its own
         // constructor — see `config::oauth`).
@@ -610,7 +636,7 @@ impl Config {
         // Audit log: default off (accepts "true"/"1"/"yes" to enable).
         let audit_log_enabled = env_bool("RTDB_AUDIT_LOG_ENABLED", false);
 
-        let oauth_login_csrf = env_bool("RTDB_OAUTH_LOGIN_CSRF", true);
+        let oauth_login_csrf = env_bool_strict("RTDB_OAUTH_LOGIN_CSRF", true)?;
         if !oauth_login_csrf {
             tracing::warn!(
                 "RTDB_OAUTH_LOGIN_CSRF is disabled — OAuth login-CSRF (double-submit nonce) is OFF. \
@@ -671,7 +697,7 @@ impl Config {
         // hatch (the browser rejects Secure cookies over plain http); anything
         // else stays on so production never accidentally sends a session
         // cookie in the clear when a proxy strips `X-Forwarded-Proto`.
-        let cookie_secure = env_bool("RTDB_COOKIE_SECURE", true);
+        let cookie_secure = env_bool_strict("RTDB_COOKIE_SECURE", true)?;
 
         // SEC-201: only trust forwarding headers (CF-Connecting-IP,
         // X-Forwarded-For, X-Forwarded-Proto) when the deploy actually sits
@@ -1047,6 +1073,50 @@ mod tests {
             match saved_key {
                 Some(v) => std::env::set_var("RTDB_ADMIN_KEY", v),
                 None => std::env::remove_var("RTDB_ADMIN_KEY"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rt109_invalid_boot_knobs_are_rejected() {
+        unsafe {
+            let saved_db = std::env::var_os("RTDB_DATABASE_URL");
+            let saved_key = std::env::var_os("RTDB_ADMIN_KEY");
+            std::env::set_var("RTDB_DATABASE_URL", "postgres://test");
+            std::env::set_var("RTDB_ADMIN_KEY", "test-admin-key-0123");
+            let results: Vec<_> = [
+                ("RTDB_PORT", "0"),
+                ("RTDB_PUBLIC_URL", "notaurl"),
+                ("RTDB_PUBLIC_URL", "https://db.example.com/path"),
+                ("RTDB_COOKIE_SECURE", "maybe"),
+                ("RTDB_OAUTH_LOGIN_CSRF", "ture"),
+                ("RTDB_TTL_BATCH", "-1"),
+            ]
+            .into_iter()
+            .map(|(key, value)| {
+                let saved = std::env::var_os(key);
+                std::env::set_var(key, value);
+                let parsed = Config::from_env();
+                match saved {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+                (key, value, parsed)
+            })
+            .collect();
+            for (key, saved) in [
+                ("RTDB_DATABASE_URL", saved_db),
+                ("RTDB_ADMIN_KEY", saved_key),
+            ] {
+                match saved {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            for (key, value, parsed) in results {
+                let error = parsed.expect_err("invalid knob must fail boot");
+                assert!(error.contains(key), "{key}={value:?}: {error}");
             }
         }
     }

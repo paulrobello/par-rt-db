@@ -268,25 +268,24 @@ pub(crate) async fn enroll(
         state.config.trusted_proxy,
         &state.config.trusted_proxy_cidrs,
     );
-    let limit = state.config.limits.anonymous_per_ip_rpm;
-    if limit > 0 {
-        match state
-            .limits
-            .rate_limiter
-            .check(
-                crate::rate_limit::RateKey::Ip {
-                    route: "enroll",
-                    ip: ip_key.clone(),
-                },
-                limit,
-            )
-            .await
-        {
-            crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
-                return Err(RtDbError::rate_limited(retry_after_secs));
-            }
-            crate::rate_limit::RateDecision::Allowed => {}
+    // RT-172: same rotation shape as RT-090 — a rotating X-Forwarded-For
+    // mints a fresh per-IP bucket per redemption attempt on a header-trusting
+    // deploy, so the shared peer bucket bounds one peer at 10x the ceiling.
+    match crate::rate_limit::check_ip_with_peer(
+        &state.limits.rate_limiter,
+        state.config.trusted_proxy,
+        "enroll",
+        "enroll_peer",
+        &ip_key,
+        addr.ip(),
+        state.config.limits.anonymous_per_ip_rpm,
+    )
+    .await
+    {
+        crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
+            return Err(RtDbError::rate_limited(retry_after_secs));
         }
+        crate::rate_limit::RateDecision::Allowed => {}
     }
 
     let redeemed = redeem_grant(&state.pool, &body.grant).await?;

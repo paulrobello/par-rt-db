@@ -190,11 +190,17 @@ class ScheduleInfo(_Camel):
     #: Epoch ms of the last fire at which a missed window was detected.
     #: Omitted on the wire when ``None``.
     last_missed_at: int | None = None
+    #: ADMIN VIEW ONLY: the minting machine token's id when a machine token
+    #: enqueued the job (the admin list's ``?token=`` exact-match filter
+    #: targets this column). Absent for system, user, or admin enqueues — and
+    #: absent on the wire when ``None`` so the user/WS shape stays
+    #: byte-identical (the server flattens it onto the admin rows only).
+    enqueuer_token: str | None = None
 
     @model_serializer(mode="wrap")
     def _drop_none_optional(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
-        for alias in ("cron", "everyMs", "tz", "lastError", "lastMissedAt"):
+        for alias in ("cron", "everyMs", "tz", "lastError", "lastMissedAt", "enqueuerToken"):
             if out.get(alias) is None:
                 out.pop(alias, None)
         if not out.get("external"):

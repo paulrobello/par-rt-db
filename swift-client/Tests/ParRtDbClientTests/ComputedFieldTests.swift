@@ -946,4 +946,37 @@ struct ComputedFieldTests {
         }
         #expect(doc.objectValue?["first"] == .string("Ada"))
     }
+
+    /// RT-164: an integral interpreter result stores the canonical decimal
+    /// STRING on an int64-declared field (through optional); a number-declared
+    /// field rejects the int64 kind at push (server parity).
+    @Test func stampComputedInt64ResultsStoreDecimalStrings() throws {
+        let schema = try SchemaBuilder()
+            .table("events") {
+                $0.field("name", .string)
+                    .field("n", .int64)
+                    .field("optN", .optional(.int64))
+                    .index("by_name", on: ["name"])
+                    .computed("n", .cast(value: .literal(value: .int(42)), to: .toInt64))
+                    .computed("optN", .cast(value: .literal(value: .int(42)), to: .toInt64))
+            }
+            .build()
+        let client = fixedClient()
+        try client.pushSchema(schema)
+        let id = try insert(client, table: "events", doc: ["name": .string("x")])
+        guard case let .object(doc) = try get(client, table: "events", id) else {
+            Issue.record("expected a doc")
+            return
+        }
+        #expect(doc["n"] == .string("42"))
+        #expect(doc["optN"] == .string("42"))
+
+        let bad = try SchemaBuilder()
+            .table("other") {
+                $0.field("f", .number)
+                    .computed("f", .cast(value: .literal(value: .int(42)), to: .toInt64))
+            }
+            .build()
+        try expectPushError(bad, "produces an int64")
+    }
 }

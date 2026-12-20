@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlin.math.abs
 
 /** True for a 32-char lowercase hex string (an `_id` shape). */
@@ -251,10 +252,23 @@ fun stampComputed(table: TableDef, doc: JsonObject, now: Long): JsonObject {
             if (isNullValue(value)) {
                 JsonObject(LinkedHashMap(out).also { it.remove(name) })
             } else {
-                out.with(name, value)
+                out.with(name, normalizeComputedValue(table.fields[name], value))
             }
     }
     return out
+}
+
+/**
+ * RT-164: an integral interpreter result stores the canonical decimal STRING on an
+ * Int64-declared field (through Optional); Number-declared fields and non-integral
+ * values pass through untouched (server stamp.rs::normalize_computed_value).
+ */
+internal fun normalizeComputedValue(ty: FieldType?, value: JsonElement): JsonElement {
+    val n = value as? JsonPrimitive ?: return value
+    if (n.isString || n.longOrNull == null) return value
+    var base = ty ?: return value
+    while (base.kind == "optional") base = requireInner(base)
+    return if (base.kind == "int64") JsonPrimitive(n.longOrNull.toString()) else value
 }
 
 /**

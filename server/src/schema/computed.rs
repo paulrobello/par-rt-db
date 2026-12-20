@@ -59,6 +59,7 @@ pub(super) fn validate_computed_case_whens(
 pub(super) enum StaticKind {
     String,
     Number,
+    Int64,
     Boolean,
 }
 
@@ -67,6 +68,7 @@ impl StaticKind {
         match self {
             StaticKind::String => "a string",
             StaticKind::Number => "a number",
+            StaticKind::Int64 => "an int64",
             StaticKind::Boolean => "a boolean",
         }
     }
@@ -96,10 +98,18 @@ pub(super) fn infer_static_kind(ve: &ValueExpr) -> Option<StaticKind> {
         | ValueExpr::Mul { .. }
         | ValueExpr::Div { .. }
         | ValueExpr::Cast {
-            to: crate::value_expr::Cast::ToNumber | crate::value_expr::Cast::ToInt64,
+            to: crate::value_expr::Cast::ToNumber,
             ..
         }
         | ValueExpr::Now => Some(StaticKind::Number),
+        // RT-164: `toInt64` exists precisely to fill int64 fields — its
+        // runtime result feeds `cast_to_int64`, which returns a JSON integer,
+        // so it classifies as the Int64 kind (NOT Number, which no int64
+        // field accepts).
+        ValueExpr::Cast {
+            to: crate::value_expr::Cast::ToInt64,
+            ..
+        } => Some(StaticKind::Int64),
         ValueExpr::Cast {
             to: crate::value_expr::Cast::ToBoolean,
             ..

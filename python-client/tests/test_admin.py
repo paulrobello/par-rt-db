@@ -3093,6 +3093,29 @@ def test_admin_list_schedules_parses_rows() -> None:
     assert rows[0].status == "pending"
     assert rows[0].cron is None
     assert rows[0].fired_count == 0
+    # enqueuerToken is absent on an ordinary row and serializes as absent when
+    # None (the user/WS wire shape stays byte-identical).
+    assert "enqueuerToken" not in rows[0].model_dump(by_alias=True, mode="json")
+    assert rows[0].enqueuer_token is None
+
+
+def test_admin_list_schedules_carries_token_filter_and_enqueuer_token() -> None:
+    """RT-164 companion (IMP-050): the admin rows carry the optional
+    ``enqueuerToken`` and the list accepts the ``?token=`` exact-match filter."""
+    captured: dict[str, Any] = {}
+
+    row = dict(_SCHEDULE_ROW, enqueuerToken="mtok-1")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(200, json={"schedules": [row]})
+
+    with _sync_client(handler) as c:
+        rows = c.admin_list_schedules("kanban", token="mtok-1")
+    assert captured["url"].endswith("/admin/db/kanban/schedules?token=mtok-1")
+    assert rows[0].enqueuer_token == "mtok-1"
+    # Present on the wire only when set (absent-when-null serialization).
+    assert rows[0].model_dump(by_alias=True, mode="json")["enqueuerToken"] == "mtok-1"
 
 
 def test_admin_create_schedule_posts_when_and_txn() -> None:

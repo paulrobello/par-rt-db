@@ -86,6 +86,13 @@ const DEFAULT_SHARE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// forgotten grant can linger.
 const MAX_SHARE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// RT-131: upper bound on the lifetime of a signed URL minted through a share
+/// grant, regardless of the requested `ttlSeconds`. The RT-028 clamp ties a
+/// minted URL to the grant's own expiry, but only a short window keeps the URL
+/// close behind a `DELETE` of the grant: revocation takes full effect within
+/// five minutes instead of after up to 30 days.
+const SHARE_MINTED_URL_MAX_TTL_SECS: i64 = 300;
+
 /// Creates the server-global grants table if absent. Called from the authed
 /// mint path (the only writer); the public read path maps the table-missing
 /// error (`42P01`) to the generic rejection instead of ensuring, so an
@@ -106,10 +113,55 @@ async fn ensure_grants_table(pool: &sqlx::PgPool) -> Result<(), RtDbError> {
     Ok(())
 }
 
-fn is_undefined_table(err: &sqlx::Error) -> bool {
+pub(crate) fn is_undefined_table(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .map(|d| d.code().as_deref() == Some("42P01"))
         .unwrap_or(false)
+}
+
+/// The signed message for a grant-bound URL: `{id}.{exp}.g.{grant_ref}` — the
+/// plain signed-URL message with a grant suffix. Same HMAC-SHA256 primitive
+/// (`ring::hmac`, same derived key) and same hex `sig` format as
+/// [`crate::signed_url`]; only the message differs, and the plain format's
+/// transform position can never collide with it (the canonical transform
+/// grammar has no `.g.` token). RT-131: the suffix binds the URL to its share
+/// grant, so `DELETE` of the grant kills every URL minted from it.
+pub(crate) fn grant_bound_message(id: &str, exp_ms: i64, grant_ref: &str) -> String {
+    format!("{id}.{exp_ms}.g.{grant_ref}")
+}
+
+/// Signs a grant-bound URL: HMAC over [`grant_bound_message`], hex-encoded —
+/// the same wire shape as [`crate::signed_url::sign`].
+pub(crate) fn sign_grant_bound(
+    key: &ring::hmac::Key,
+    id: &str,
+    exp_ms: i64,
+    grant_ref: &str,
+) -> String {
+    hex::encode(
+        ring::hmac::sign(key, grant_bound_message(id, exp_ms, grant_ref).as_bytes()).as_ref(),
+    )
+}
+
+/// Constant-time verification of a grant-bound URL signature. Mirrors
+/// [`crate::signed_url::verify`]; grant-bound URLs carry no transform (the
+/// share mint signs only un-transformed serves).
+pub(crate) fn verify_grant_bound(
+    key: &ring::hmac::Key,
+    id: &str,
+    exp_ms: i64,
+    grant_ref: &str,
+    sig_hex: &str,
+) -> bool {
+    let Ok(sig_bytes) = hex::decode(sig_hex) else {
+        return false;
+    };
+    ring::hmac::verify(
+        key,
+        grant_bound_message(id, exp_ms, grant_ref).as_bytes(),
+        &sig_bytes,
+    )
+    .is_ok()
 }
 
 /// A validated, unexpired grant.
@@ -204,6 +256,30 @@ async fn read_doc_as(
     }
 }
 
+/// The stable rejection text for a `ttlSeconds` that is not a whole number of
+/// seconds — the same contract the signed-URL mint enforces (IMP-013), so both
+/// mints answer alike instead of leaking serde internals.
+const TTL_NOT_WHOLE_MSG: &str = "ttlSeconds must be a whole number of seconds";
+
+/// RT-132: `ttlSeconds` must be absent, null, or a whole number of seconds.
+/// Rejecting at deserialization (not after) gives a fractional or non-numeric
+/// value the same stable, field-naming `BAD_REQUEST` the signed-URL mint uses,
+/// instead of the raw serde type error the body parser produced before.
+fn deserialize_ttl_seconds<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(TTL_NOT_WHOLE_MSG)),
+        Some(_) => Err(serde::de::Error::custom(TTL_NOT_WHOLE_MSG)),
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ShareGrantRequest {
@@ -215,8 +291,10 @@ pub(crate) struct ShareGrantRequest {
     /// the same db (verified here and re-verified at mint-url time).
     #[serde(default)]
     blob_id: Option<String>,
-    /// Grant lifetime in seconds; default 7d, clamped to [1s, 30d].
-    #[serde(default)]
+    /// Grant lifetime in seconds; default 7d. RT-132: below 1 is a `400`
+    /// naming the field (a negative clock-math value used to silently become a
+    /// working 1-second grant); above the 30-day cap is explicitly clamped.
+    #[serde(default, deserialize_with = "deserialize_ttl_seconds")]
     ttl_seconds: Option<i64>,
 }
 
@@ -240,7 +318,7 @@ pub(crate) async fn mint_share_grant_handler(
     ApiJson(body): ApiJson<ShareGrantRequest>,
 ) -> Result<Json<ShareGrantResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     if !state.config.storage.share_grants_enabled {
         return Err(RtDbError::forbidden(
             "share grants are not enabled on this server",
@@ -281,10 +359,17 @@ pub(crate) async fn mint_share_grant_handler(
             .ok_or_else(|| RtDbError::not_found("unknown file"))?;
         enforce_blob_owner(&principal, &meta.owner_id)?;
     }
-    let ttl = body
-        .ttl_seconds
-        .unwrap_or(DEFAULT_SHARE_TTL_SECS)
-        .clamp(1, MAX_SHARE_TTL_SECS);
+    let ttl = body.ttl_seconds.unwrap_or(DEFAULT_SHARE_TTL_SECS);
+    // RT-132: a zero/negative TTL used to be silently clamped to a working
+    // 1-second grant — reject it by name instead, matching the signed-URL
+    // mint's contract ("never a silent default").
+    if ttl < 1 {
+        return Err(RtDbError::bad_request(
+            "ttlSeconds must be a positive whole number of seconds",
+        ));
+    }
+    // Huge values stay an explicit, documented clamp to the 30-day cap.
+    let ttl = ttl.min(MAX_SHARE_TTL_SECS);
     let expires_at = now_ms() + ttl * 1000;
     ensure_grants_table(&state.pool).await?;
     let token = random_token();
@@ -321,7 +406,7 @@ pub(crate) async fn revoke_share_grant_handler(
     ApiPath((db, token)): ApiPath<(String, String)>,
 ) -> Result<Json<crate::http_api::storage::OkResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     if !state.config.storage.share_grants_enabled {
         return Err(RtDbError::forbidden(
             "share grants are not enabled on this server",
@@ -362,9 +447,15 @@ pub(crate) async fn share_read_handler(
             state.config.trusted_proxy,
             &state.config.trusted_proxy_cidrs,
         ),
+        addr.ip(),
     )
     .await?;
     let grant = resolve_grant(&state, &token).await?;
+    // RT-134: a target the read path cannot address (its db was deleted, so
+    // the schema load answers NOT_FOUND "no schema pushed") must collapse into
+    // the generic rejection too — propagating the error would disclose server
+    // state through the public surface. The read's own row/table failures
+    // already return Ok(None) → the same rejection.
     let doc = read_doc_as(
         &state,
         &grant.db,
@@ -372,7 +463,8 @@ pub(crate) async fn share_read_handler(
         &grant.doc_id,
         &PrincipalCtx::bypass(),
     )
-    .await?
+    .await
+    .map_err(|_| grant_rejected())?
     .ok_or_else(grant_rejected)?;
     Ok(Json(doc))
 }
@@ -381,6 +473,12 @@ pub(crate) async fn share_read_handler(
 /// mint of a signed URL for EXACTLY the grant's `blob_id` (the route takes no
 /// blob parameter; db-wide minting is impossible by construction). A grant
 /// without a `blob_id` gets the same generic rejection as an invalid token.
+/// The minted URL's expiry is bounded to the grant's own expiry (RT-028) and,
+/// regardless of the requested `ttlSeconds`, to a five-minute window (RT-131),
+/// so revoking the grant retires minted URLs within that window — and the URL
+/// itself carries the grant's hash as an authenticated reference (`g=`), so
+/// the serve path rejects it the moment the grant is deleted or expires,
+/// regardless of any window.
 ///
 /// Interplay with `RTDB_STORAGE_REQUIRE_SIGNED_URLS`: the share mints a normal
 /// signed URL, so it serves under either mode — under require-signature mode
@@ -402,6 +500,7 @@ pub(crate) async fn share_signed_url_handler(
             state.config.trusted_proxy,
             &state.config.trusted_proxy_cidrs,
         ),
+        addr.ip(),
     )
     .await?;
     let grant = resolve_grant(&state, &token).await?;
@@ -426,7 +525,8 @@ pub(crate) async fn share_signed_url_handler(
     // RT-028: the granted DOC is the grant's anchor — the doc share answers
     // the generic rejection once the row is deleted, and this mint must
     // too (a signed URL for a blob whose granting row is gone is exactly
-    // the leak this handler exists to prevent).
+    // the leak this handler exists to prevent). RT-134: a read error for an
+    // unaddressable target (db deleted) collapses into the same rejection.
     if read_doc_as(
         &state,
         &grant.db,
@@ -434,20 +534,35 @@ pub(crate) async fn share_signed_url_handler(
         &grant.doc_id,
         &PrincipalCtx::bypass(),
     )
-    .await?
+    .await
+    .map_err(|_| grant_rejected())?
     .is_none()
     {
         return Err(grant_rejected());
     }
     let ttl = signed_url::ttl_from_param(q.get("ttlSeconds").map(String::as_str))?;
-    let exp = now_ms() + (ttl as i64) * 1000;
+    let now = now_ms();
+    let exp = now + (ttl as i64) * 1000;
     // RT-028: a minted URL must not outlive the grant — clamp to the
     // grant's own expiry so revocation/expiry bounds the URL's life.
-    let exp = exp.min(grant.expires_at);
-    let sig = signed_url::sign(&state.limits.signed_url_key, &blob_id, exp, "");
+    // RT-131: that clamp alone still leaves a URL minted just before a
+    // `DELETE` of the grant valid until the grant's ORIGINAL expiry, so the
+    // mint is additionally bounded to a short window: revocation takes full
+    // effect within five minutes instead of after up to 30 days.
+    let exp = exp
+        .min(grant.expires_at)
+        .min(now + SHARE_MINTED_URL_MAX_TTL_SECS * 1000);
+    // RT-131: the signature covers the grant's token hash (a non-secret
+    // reference: preimage-resistant digest of the 256-bit token, the same
+    // value the table stores) and the serve path re-checks that the grant
+    // still exists, is unexpired, and still names this blob — so `DELETE` of
+    // the grant revokes already-minted URLs immediately, not just within the
+    // five-minute window.
+    let token_hash = sha256_hex(&token);
+    let sig = sign_grant_bound(&state.limits.signed_url_key, &blob_id, exp, &token_hash);
     let base = state.config.public_url.trim_end_matches('/');
     Ok(Json(SignedUrlResponse {
-        url: format!("{base}/storage/{blob_id}?exp={exp}&sig={sig}"),
+        url: format!("{base}/storage/{blob_id}?exp={exp}&sig={sig}&g={token_hash}"),
         expires_at: exp,
     }))
 }

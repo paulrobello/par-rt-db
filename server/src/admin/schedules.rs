@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::http_api::ApiPath;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
@@ -38,9 +38,33 @@ pub(super) struct AdminScheduleCreateResponse {
     id: String,
 }
 
+/// Admin list row: the public wire `ScheduleInfo` flattened plus the
+/// enqueuing machine token's id (IMP-050). Admin-only exposure — the per-db
+/// `POST /api/schedules` list and the WS `ListSchedules` reply keep the wire
+/// type byte-identical, so no client protocol mirrors are needed.
+#[derive(Serialize)]
+pub(super) struct AdminScheduleListRow {
+    #[serde(flatten)]
+    info: ScheduleInfo,
+    /// The minting machine token's id, when a machine token enqueued the job
+    /// (the `?token=` filter targets this column). Absent for system, user,
+    /// or admin enqueues.
+    #[serde(rename = "enqueuerToken", skip_serializing_if = "Option::is_none")]
+    enqueuer_token: Option<String>,
+}
+
 #[derive(Serialize)]
 pub(super) struct AdminScheduleListResponse {
-    schedules: Vec<ScheduleInfo>,
+    schedules: Vec<AdminScheduleListRow>,
+}
+
+/// `GET /admin/db/{db}/schedules` query (IMP-050): `?token=<id>` lists only
+/// the jobs that token enqueued, so an operator can enumerate (and cancel)
+/// a leaked or retired credential's jobs from the token record alone.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AdminScheduleListQuery {
+    token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +77,7 @@ pub(super) async fn admin_list_schedules(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
     ApiPath(db): ApiPath<String>,
+    Query(q): Query<AdminScheduleListQuery>,
 ) -> Result<Json<AdminScheduleListResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &db).await? {
         return Err(RtDbError::not_found("unknown database"));
@@ -60,11 +85,18 @@ pub(super) async fn admin_list_schedules(
     // The `scheduled_txns` table is ensured at database creation, but dbs
     // created before that side-table rollout (and any path that skips it)
     // rely on the per-db scheduler's startup ensure — which never ran on a
-    // cold db. Ensure inline (the `admin_storage_list` precedent) instead of
-    // 500ing. Cached: a dashboard's 30s list poll would otherwise re-run the
-    // full DDL set (and its ACCESS EXCLUSIVE locks) every op.
+    // cold db. Ensure inline (the `admin_test.rs` list route precedent)
+    // instead of 500ing. Cached: a dashboard's 30s list poll would otherwise
+    // re-run the full DDL set (and its ACCESS EXCLUSIVE locks) every op.
     scheduler::ensure_table_cached(&state.pool, &db).await?;
-    let schedules = scheduler::list(&state.pool, &db).await?;
+    let schedules = scheduler::list_admin_rows(&state.pool, &db, q.token.as_deref())
+        .await?
+        .into_iter()
+        .map(|row| AdminScheduleListRow {
+            info: row.info,
+            enqueuer_token: row.enqueuer_token,
+        })
+        .collect();
     Ok(Json(AdminScheduleListResponse { schedules }))
 }
 

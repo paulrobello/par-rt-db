@@ -17,8 +17,8 @@ use crate::txn::auth::{
     step_cancel_schedule, step_cancel_workflow, step_schedule, step_start_workflow,
 };
 use crate::txn::{
-    CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, Step, WriteSet, apply_defaults, apply_patch,
-    authorize_step, check_owner, check_owner_doc, delete_row_cascade, doc_visible_to,
+    CascadeCaller, CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, Step, WriteSet, apply_defaults,
+    apply_patch, authorize_step, check_owner, check_owner_doc, delete_row_cascade, doc_visible_to,
     stamp_authorize, stamp_auto_increment, stamp_owner, stamp_ttl_default, stamp_updated_at,
     verify_authorize_doc,
 };
@@ -488,6 +488,7 @@ pub(crate) async fn step_delete(
             write_set: &mut *sctx.write_set,
             visited: &mut visited,
             force_hard: false,
+            caller: CascadeCaller::Principal(sctx.ctx),
         };
         delete_row_cascade(&mut cctx, table, id, &mut cascade_rows).await?;
     }
@@ -820,6 +821,7 @@ pub(crate) async fn step_delete_by_query(
             write_set: &mut *sctx.write_set,
             visited: &mut visited,
             force_hard: false,
+            caller: CascadeCaller::Principal(sctx.ctx),
         };
         for id in &ids {
             delete_row_cascade(&mut cctx, table, id, &mut cascade_rows).await?;

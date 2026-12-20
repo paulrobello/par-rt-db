@@ -173,6 +173,7 @@ fun hasOnDeleteChildren(schema: SchemaDef, parent: String): Boolean =
 private enum class StaticKind(val sampleJson: String, val label: String) {
     Str("\"s\"", "a string"),
     Num("1", "a number"),
+    Int64("\"42\"", "an int64"),
     Bool("true", "a boolean"),
 }
 
@@ -180,6 +181,7 @@ private fun StaticKind.sample(): JsonElement =
     when (this) {
         StaticKind.Str -> dev.parrtdb.wire.jsonStr("s")
         StaticKind.Num -> dev.parrtdb.wire.jsonNum("1")
+        StaticKind.Int64 -> dev.parrtdb.wire.jsonStr("42")
         StaticKind.Bool -> dev.parrtdb.wire.jsonBool(true)
     }
 
@@ -198,7 +200,11 @@ private fun inferStaticKind(ve: ValueExpr): StaticKind? =
         is ValueExpr.CastTo ->
             when (ve.to) {
                 Cast.ToString -> StaticKind.Str
-                Cast.ToNumber, Cast.ToInt64 -> StaticKind.Num
+                Cast.ToNumber -> StaticKind.Num
+                // RT-164: toInt64 exists precisely to fill int64 fields — its runtime
+                // result feeds cast_to_int64, a JSON integer — so it classifies as the
+                // Int64 kind (NOT Num, which no int64 field accepts).
+                Cast.ToInt64 -> StaticKind.Int64
                 Cast.ToBoolean -> StaticKind.Bool
             }
     }

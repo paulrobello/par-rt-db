@@ -785,3 +785,118 @@ async fn lookup_subscription_pushes_on_visible_child_change_only() {
         .expect("parent insert");
     expect_update(&mut rx, "parent insert changes the result set").await;
 }
+
+// =====================================================================
+// RT-075: a lookup's joined table must pass the token's table allowlist.
+// `validate_lookups`/`expand_lookups` only applied per-row predicates, so a
+// token scoped to the parent read a de-scoped table's rows through a parent
+// Id field — over HTTP one-shots and WS subscriptions alike. The gate is the
+// same `authorize_table` the parent read applies.
+// =====================================================================
+
+#[tokio::test]
+async fn lookup_into_table_outside_token_allowlist_is_forbidden() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let ann = insert(
+        &state,
+        &db.0,
+        "users",
+        json!({"name": "Ann", "ownerId": "u1"}),
+    )
+    .await;
+    insert(
+        &state,
+        &db.0,
+        "posts",
+        json!({"title": "p1", "authorId": ann}),
+    )
+    .await;
+
+    let scoped = PrincipalCtx {
+        tables: Some(vec!["posts".to_string()]),
+        ..PrincipalCtx::bypass()
+    };
+
+    // Control: the direct query of the de-scoped table is Forbidden.
+    let direct = Query {
+        table: "users".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        err_code(run_query(&state, &db.0, &direct, &scoped).await),
+        ErrorCode::Forbidden
+    );
+
+    // The same rows through a parent lookup must NOT slip past the gate.
+    let r = run_query(&state, &db.0, &collect_posts_lookup(), &scoped).await;
+    assert_eq!(err_code(r), ErrorCode::Forbidden);
+
+    // A token scoped to BOTH tables still joins (no over-block).
+    let wide = PrincipalCtx {
+        tables: Some(vec!["posts".to_string(), "users".to_string()]),
+        ..PrincipalCtx::bypass()
+    };
+    let r = run_query(&state, &db.0, &collect_posts_lookup(), &wide)
+        .await
+        .expect("in-scope lookup query");
+    let QueryResult::Docs(docs) = r else {
+        panic!("expected Docs")
+    };
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["author"]["name"], "Ann");
+}
+
+/// The WS subscribe path compiles the query with the connection's principal
+/// (the subscribe arm's initial `execute_query`), so the refused lookup ends
+/// the subscribe with the same FORBIDDEN the client sees as `subscribeErr`,
+/// and no initial `QueryUpdate` ships (RT-024 contract).
+#[tokio::test]
+async fn lookup_subscription_outside_allowlist_subscribe_errs() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let ann = insert(
+        &state,
+        &db.0,
+        "users",
+        json!({"name": "Ann", "ownerId": "u1"}),
+    )
+    .await;
+    insert(
+        &state,
+        &db.0,
+        "posts",
+        json!({"title": "p1", "authorId": ann}),
+    )
+    .await;
+
+    let sub_query: Query = serde_json::from_value(json!({
+        "table": "posts",
+        "lookups": [{"field": "authorId", "table": "users", "as": "author"}]
+    }))
+    .expect("parse sub query");
+
+    let scoped = PrincipalCtx {
+        tables: Some(vec!["posts".to_string()]),
+        ..PrincipalCtx::bypass()
+    };
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+    let err = state
+        .realtime
+        .committers
+        .subscribe(
+            &db.0,
+            next_conn_id(),
+            "rt075".to_string(),
+            sub_query,
+            tx,
+            scoped,
+        )
+        .await
+        .expect_err("out-of-scope lookup subscribe must be refused");
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    // A refused subscribe ships no result push.
+    if let Ok(msg) = rx.try_recv_msg() {
+        panic!("refused subscribe must not push, got {msg:?}");
+    }
+}

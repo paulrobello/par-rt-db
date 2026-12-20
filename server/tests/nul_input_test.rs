@@ -78,28 +78,84 @@ async fn nul_in_a_json_body_is_a_400_naming_the_field() -> anyhow::Result<()> {
         assert_eq!(body["message"], format!("\"{field}\": {GENERIC}"), "{path}");
     }
 
+    Ok(())
+}
+
+// RT-166: a NUL inside a transaction step's document body is NOT the
+// extractor's BAD_REQUEST — the RT-012 write-path seam (`validate_doc`)
+// answers SCHEMA_VIOLATION naming the field path, the same code AND message
+// the WebSocket transport answers for the same write (the corpus cases
+// error-nul-doc-string / error-nul-doc-nested-key pin the code). Parity is
+// asserted against `execute_txn`, the shared seam both transports run.
+#[tokio::test]
+async fn nul_in_a_document_body_answers_schema_violation_matching_the_write_seam()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
     let token = mint_token(addr, &db).await;
-    for (doc, expected) in [
+
+    for (table, doc) in [
         (
+            "workItems",
             json!({"projectId": "0".repeat(32), "title": "a\u{0}b", "status": "backlog", "order": 1.0}),
-            format!("\"txn.steps[0].doc.title\": {GENERIC}"),
         ),
-        // A NUL in an object key: the key itself is never echoed.
         (
-            json!({"projectId": "0".repeat(32), "title": "ok", "status": "backlog", "order": 1.0, "note": {"k\u{0}": 1}}),
-            format!("an object key under \"txn.steps[0].doc.note\": {GENERIC}"),
+            "projects",
+            json!({"name": "p", "status": "active", "tags": ["ok", "b\u{0}"], "updatedAt": 1.0}),
+        ),
+        // A NUL in a document object KEY: validate_doc names the key.
+        (
+            "projects",
+            json!({"name": "p", "sta\u{0}tus": "active", "status": "active", "tags": [], "updatedAt": 1.0}),
         ),
     ] {
         let resp = api_post(
             addr,
             "/api/mutate",
             &token,
-            json!({"db": db, "txn": {"steps": [{"op": "insert", "table": "workItems", "doc": doc}]}}),
+            json!({"db": db, "txn": {"steps": [{"op": "insert", "table": table, "doc": doc}]}}),
         )
         .await;
-        let body = expect_bad_request(resp, "/api/mutate").await?;
-        assert_eq!(body["message"], expected, "{expected}");
-        assert!(!body["message"].as_str().expect("message").contains('\0'));
+        let status = resp.status();
+        let text = resp.text().await?;
+        let body: Value =
+            serde_json::from_str(&text).with_context(|| format!("{table}: {text}"))?;
+        assert_eq!(
+            body["code"], "SCHEMA_VIOLATION",
+            "{table}: HTTP {status}: {text}"
+        );
+
+        // The WS transport runs the same seam — its answer must match the
+        // HTTP one byte for byte.
+        let schema = state.schemas.get(&state.pool, &db).await?;
+        let ctx = rtdb_server::auth::PrincipalCtx::bypass();
+        let step_doc = doc.as_object().expect("doc object").clone();
+        let txn = rtdb_server::txn::Transaction {
+            steps: vec![rtdb_server::txn::Step::Insert {
+                table: table.to_string(),
+                doc: step_doc,
+            }],
+        };
+        let err = rtdb_server::txn::test_support::execute_txn(
+            &state.pool,
+            &db,
+            &schema,
+            &txn,
+            &ctx,
+            None,
+        )
+        .await
+        .expect_err("a NUL document must be rejected by the seam");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::SchemaViolation,
+            "{table}: {doc}"
+        );
+        assert_eq!(
+            body["message"], err.message,
+            "{table}: HTTP and the shared write seam must answer the identical message: {text}"
+        );
     }
 
     Ok(())

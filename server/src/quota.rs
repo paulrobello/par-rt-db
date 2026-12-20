@@ -9,7 +9,7 @@
 //! refresh.
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::db::now_ms;
 use crate::error::RtDbError;
@@ -28,7 +28,8 @@ pub struct StorageUsage {
 #[derive(Clone)]
 pub struct UsageCache {
     // RwLock: read-lock for the hot lookup, write-lock only for the brief
-    // insert after the async size query completes (never held across .await).
+    // only for the brief insert after the async size query completes (never
+    // held across .await).
     inner: Arc<RwLock<HashMap<String, StorageUsage>>>,
     // RT-005: per-db upload serialization. An upload's quota check reads a
     // baseline sampled at handler start plus its own running bytes — two
@@ -39,6 +40,10 @@ pub struct UsageCache {
     // instead. Arc<tokio Mutex>: the lock is HELD across the streamed body
     // (needs async), and entries live for the process like the usage cache.
     upload_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    // RT-125: the cross-replica subscription-count registry. Owned here so
+    // the committer arms and the per-db quota warmer both reach it through
+    // the `Arc<UsageCache>` they already hold.
+    sub_registry: Arc<SubRegistry>,
 }
 
 impl Default for UsageCache {
@@ -52,6 +57,43 @@ impl UsageCache {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             upload_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sub_registry: Arc::new(SubRegistry::new()),
+        }
+    }
+
+    /// The cross-replica per-db subscription registry (RT-125). Shared by the
+    /// subscribe arm (check + publish) and the per-db quota warmer (heartbeat).
+    pub fn sub_registry(&self) -> &Arc<SubRegistry> {
+        &self.sub_registry
+    }
+
+    /// Baseline "bytes already stored" for the upload route's incremental
+    /// quota check (`baseline + running > cap`). Single-instance: the
+    /// TTL-cached `current_usage` (unchanged). Multi-instance (RT-126): the
+    /// per-process cache cannot see another replica's committed uploads, so
+    /// the baseline is always a fresh `SUM(size)` measure; the reading is
+    /// still stored so sibling readers (stats, committer `enforce`) benefit.
+    /// The per-process upload lock still serializes same-replica uploads, so
+    /// a sequential second upload on another replica measures a baseline that
+    /// includes the first upload's committed bytes; only truly overlapping
+    /// cross-replica uploads race the measure, bounded by the overlap window.
+    pub async fn upload_baseline(
+        &self,
+        pool: &PgPool,
+        db: &str,
+        ttl_secs: u64,
+        multi_instance: bool,
+    ) -> Result<u64, RtDbError> {
+        if multi_instance {
+            // RT-126: a sibling replica's committed bytes are invisible to
+            // this process's cache, so the baseline is always a fresh
+            // SUM(size) measure (stored for sibling readers; see the method
+            // doc).
+            let b = Self::measure(pool, db).await?;
+            self.store(db, b);
+            Ok(b)
+        } else {
+            self.current_usage(pool, db, ttl_secs).await
         }
     }
 
@@ -242,6 +284,192 @@ impl UsageCache {
     pub async fn refresh(&self, pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         self.store(db, Self::measure(pool, db).await?);
         Ok(())
+    }
+}
+
+/// Window after which another instance's registry row stops counting toward
+/// the global subscription cap. The per-db quota warmer heartbeats every
+/// `quota_cache_ttl_secs` (default 60 s) for any db that still has a committer,
+/// and a db with live subscriptions is never idle-reclaimed, so a healthy
+/// replica refreshes well inside this window; a dead replica's row ages out
+/// of the sums instead of pinning its count forever.
+const SUB_REGISTRY_STALE_MS: i64 = 180_000;
+
+/// Rows this much older than the stale window are garbage (a dead instance's
+/// leftovers); the heartbeat's beat opportunistically deletes them.
+const SUB_REGISTRY_GC_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Cross-replica per-db subscription-count registry (RT-125). Under
+/// `RTDB_MULTI_INSTANCE` the `maxSubsPerDb` cap must be db-global, but
+/// subscriptions are registered on whichever replica holds the socket and
+/// never aggregated — so each replica publishes its own local count into one
+/// shared Postgres table, and every cap check sums the other instances'
+/// fresh rows. Rows for `db` live in the instance-global `rtdb` schema (same
+/// home as `storage_index`); the table is created lazily on first use and
+/// the writes are two small indexed statements, not document-table work.
+#[derive(Clone)]
+pub struct SubRegistry {
+    // Arc so `UsageCache` stays `Clone`; set once the CREATE TABLE has run in
+    // this process.
+    ensured: Arc<OnceLock<()>>,
+}
+
+impl Default for SubRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubRegistry {
+    pub fn new() -> Self {
+        Self {
+            ensured: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// One `CREATE TABLE IF NOT EXISTS` per process (the schema `rtdb` itself
+    /// is bootstrapped at server start; this only adds the registry table).
+    async fn ensure_table(&self, pool: &PgPool) -> Result<(), RtDbError> {
+        if self.ensured.get().is_some() {
+            return Ok(());
+        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rtdb.sub_registry (\
+             instance_id text NOT NULL, \
+             db_name text NOT NULL, \
+             subs integer NOT NULL, \
+             heartbeat_ms bigint NOT NULL, \
+             PRIMARY KEY (instance_id, db_name))",
+        )
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "sub_registry: create table failed");
+            RtDbError::internal("failed to ensure sub_registry table")
+        })?;
+        let _ = self.ensured.set(());
+        Ok(())
+    }
+
+    /// Upsert this instance's row for `db` with the current local count and a
+    /// fresh heartbeat. Called from the subscribe arm (before the cap check
+    /// with the unchanged local count, and after a successful register with
+    /// the new one) and from the quota warmer's heartbeat.
+    pub async fn publish(
+        &self,
+        pool: &PgPool,
+        instance_id: &str,
+        db: &str,
+        subs: usize,
+    ) -> Result<(), RtDbError> {
+        self.ensure_table(pool).await?;
+        sqlx::query(
+            "INSERT INTO rtdb.sub_registry (instance_id, db_name, subs, heartbeat_ms) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (instance_id, db_name) DO UPDATE \
+             SET subs = EXCLUDED.subs, heartbeat_ms = EXCLUDED.heartbeat_ms",
+        )
+        .bind(instance_id)
+        .bind(db)
+        .bind(subs as i32)
+        .bind(now_ms())
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "sub_registry: publish failed");
+            RtDbError::internal("failed to publish subscription count")
+        })?;
+        Ok(())
+    }
+
+    /// Sum of the OTHER instances' fresh rows for `db`. Our own row is
+    /// excluded by `instance_id <> $1` (the caller counts its local
+    /// subscriptions in memory, which is always more current than the row);
+    /// rows past the stale window are ignored so a dead replica's count does
+    /// not pin the cap.
+    pub async fn others_count(
+        &self,
+        pool: &PgPool,
+        instance_id: &str,
+        db: &str,
+    ) -> Result<i64, RtDbError> {
+        self.ensure_table(pool).await?;
+        let cutoff = now_ms() - SUB_REGISTRY_STALE_MS;
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(subs), 0)::bigint FROM rtdb.sub_registry \
+             WHERE db_name = $1 AND instance_id <> $2 AND heartbeat_ms > $3",
+        )
+        .bind(db)
+        .bind(instance_id)
+        .bind(cutoff)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "sub_registry: others_count failed");
+            RtDbError::internal("failed to read subscription registry")
+        })?;
+        Ok(n)
+    }
+
+    /// Opportunistic garbage collection of rows whose heartbeat died more
+    /// than the 24 h registry GC window. Called from the quota warmer's
+    /// heartbeat so the tiny table never accumulates dead instances' rows.
+    /// Delete-stale-by-heartbeat only: a live instance's row is never old
+    /// enough to match, so no coordination is needed.
+    pub async fn gc(&self, pool: &PgPool) -> Result<(), RtDbError> {
+        self.ensure_table(pool).await?;
+        sqlx::query("DELETE FROM rtdb.sub_registry WHERE heartbeat_ms < $1")
+            .bind(now_ms() - SUB_REGISTRY_GC_MS)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "sub_registry: gc failed");
+                RtDbError::internal("failed to gc subscription registry")
+            })?;
+        Ok(())
+    }
+}
+
+/// The per-db heartbeat the quota warmer beats on every tick under
+/// multi-instance: rewrites this replica's registry row from the in-memory
+/// local count and runs the stale-row GC. Lives on the warmer because a db
+/// with live subscriptions is never idle-reclaimed — the loop is guaranteed
+/// alive exactly while the row needs refreshing.
+pub struct SubHeartbeat {
+    registry: Arc<SubRegistry>,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    instance_id: String,
+}
+
+impl SubHeartbeat {
+    pub fn new(
+        registry: Arc<SubRegistry>,
+        subs: Arc<crate::subs::SubscriptionManager>,
+        instance_id: String,
+    ) -> Self {
+        Self {
+            registry,
+            subs,
+            instance_id,
+        }
+    }
+
+    /// Refresh this instance's row for `db` from the live local count, then
+    /// GC dead rows. Best-effort: a failed beat logs and leaves the previous
+    /// row (which ages out of other replicas' sums via the stale window
+    /// rather than pinning a wrong count).
+    pub async fn beat(&self, pool: &PgPool, db: &str) {
+        let local = self.subs.count_for_db(db).await;
+        if let Err(e) = self
+            .registry
+            .publish(pool, &self.instance_id, db, local)
+            .await
+        {
+            tracing::warn!(db = %db, error = %e, "sub_registry: heartbeat publish failed");
+        }
+        if let Err(e) = self.registry.gc(pool).await {
+            tracing::warn!(db = %db, error = %e, "sub_registry: heartbeat gc failed");
+        }
     }
 }
 

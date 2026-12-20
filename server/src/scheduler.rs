@@ -210,6 +210,12 @@ pub struct ClaimedJob {
     /// principal; `None` (system or machine token) fires as the bypass
     /// principal exactly as before the fix.
     pub enqueuer: Option<EnqueuerIdentity>,
+    /// IMP-050: the minting machine token's id, when a machine token enqueued
+    /// the job; `None` for a system/user/admin enqueue. The RunScheduled arm
+    /// re-checks this token live at fire time (revoked/expired/narrowed ⇒
+    /// terminal error) instead of letting the job keep firing under a dead
+    /// credential.
+    pub enqueuer_token: Option<String>,
 }
 
 /// Canonical scheduled-job view. Promoted to the wire type in Task 4 and
@@ -257,7 +263,8 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
             claim_generation bigint NOT NULL DEFAULT 0,
             lease_deadline_ms bigint,
             missed_count bigint NOT NULL DEFAULT 0,
-            last_missed_at bigint
+            last_missed_at bigint,
+            enqueuer_token text
         )"
         ),
     )
@@ -343,6 +350,18 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         ),
     )
     .await?;
+    // IMP-050: the minting machine token's id. NULL = a system/user/admin
+    // enqueue; the RunScheduled arm re-checks a non-NULL token live at fire
+    // time so a revoked, expired, or narrowed token stops its jobs.
+    ensure_module_table(
+        pool,
+        db,
+        format!(
+            "ALTER TABLE \"{schema}\".scheduled_txns
+         ADD COLUMN IF NOT EXISTS enqueuer_token text"
+        ),
+    )
+    .await?;
     ensure_module_table(
         pool,
         db,
@@ -359,8 +378,8 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
 /// so a `Step::Schedule` inside `execute_txn` enqueues its row atomically with
 /// the txn's document writes (FM-28): the row becomes visible exactly at the
 /// caller's `tx.commit()` and rolls back with it. Identical SQL to `insert`.
-// QA-005: kind/due_at/txn/cron/every_ms/tz/external/enqueuer is the
-// scheduled_txns row payload (one bind per INSERT column), not context
+// QA-005: kind/due_at/txn/cron/every_ms/tz/external/enqueuer/enqueuer_token
+// is the scheduled_txns row payload (one bind per INSERT column), not context
 // threading.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_on(
@@ -374,6 +393,7 @@ pub(crate) async fn insert_on(
     tz: Option<&str>,
     external: bool,
     enqueuer: Option<&EnqueuerIdentity>,
+    enqueuer_token: Option<&str>,
 ) -> Result<String, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
@@ -391,8 +411,8 @@ pub(crate) async fn insert_on(
     };
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO \"{schema}\".scheduled_txns
-            (id, kind, due_at, txn, cron, tz, every_ms, status, created_at, external, enqueuer)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10)"
+            (id, kind, due_at, txn, cron, tz, every_ms, status, created_at, external, enqueuer, enqueuer_token)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10, $11)"
     )))
     .bind(&id)
     .bind(kind)
@@ -404,6 +424,7 @@ pub(crate) async fn insert_on(
     .bind(now_ms())
     .bind(external)
     .bind(enqueuer_json)
+    .bind(enqueuer_token)
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -423,10 +444,21 @@ pub async fn insert(
     tz: Option<&str>,
     external: bool,
     enqueuer: Option<&EnqueuerIdentity>,
+    enqueuer_token: Option<&str>,
 ) -> Result<String, RtDbError> {
     let mut conn = pool.acquire().await?;
     insert_on(
-        &mut conn, db, kind, due_at, txn, cron, every_ms, tz, external, enqueuer,
+        &mut conn,
+        db,
+        kind,
+        due_at,
+        txn,
+        cron,
+        every_ms,
+        tz,
+        external,
+        enqueuer,
+        enqueuer_token,
     )
     .await
 }
@@ -483,6 +515,14 @@ pub async fn enqueue(
     state.realtime.committers.ensure_spawned(db).await?;
     ensure_table_cached(&state.pool, db).await?;
     let (kind, due_at, cron, every_ms, tz) = resolve_when(when, now_ms())?;
+    // IMP-050: capture the minting machine token's id so the job row carries
+    // its enqueuer credential and the fire-time re-check (RunScheduled arm)
+    // can stop the job when that token is later revoked, expires, or is
+    // narrowed out of the job's tables. Admin (`principal: None`) stores NULL.
+    let enqueuer_token = principal.and_then(|p| match p {
+        Principal::Machine { token_id, .. } => Some(token_id.as_str()),
+        _ => None,
+    });
     insert(
         &state.pool,
         db,
@@ -494,15 +534,37 @@ pub async fn enqueue(
         tz.as_deref(),
         external,
         principal.and_then(Principal::enqueuer).as_ref(),
+        enqueuer_token,
     )
     .await
 }
 
-pub async fn list(pool: &PgPool, db: &str) -> Result<Vec<ScheduleInfo>, RtDbError> {
+/// A scheduled job's admin read view: the public wire `ScheduleInfo` plus the
+/// enqueuing machine token's id (IMP-050), so an operator can find the jobs a
+/// token created — including jobs the fire-time re-check flagged after the
+/// token was revoked, expired, or narrowed — without reading every row's
+/// stored transaction.
+#[derive(Debug)]
+pub struct ScheduleAdminRow {
+    pub info: ScheduleInfo,
+    pub enqueuer_token: Option<String>,
+}
+
+/// `list` for the admin read surface (IMP-050): the same rows plus each job's
+/// `enqueuer_token`, optionally filtered to one token's jobs (`token =
+/// Some(id)`, exact match on the stored column). `None` lists every job.
+pub async fn list_admin_rows(
+    pool: &PgPool,
+    db: &str,
+    token: Option<&str>,
+) -> Result<Vec<ScheduleAdminRow>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
-    // Column order matches the SELECT list above.
-    type ScheduleRow = (
+    let filter = token
+        .map(|_| " WHERE enqueuer_token = $1")
+        .unwrap_or_default();
+    // Column order matches the SELECT list below.
+    type AdminRow = (
         String,
         String,
         i64,
@@ -516,13 +578,17 @@ pub async fn list(pool: &PgPool, db: &str) -> Result<Vec<ScheduleInfo>, RtDbErro
         bool,
         i64,
         Option<i64>,
+        Option<String>,
     );
-    let rows: Vec<ScheduleRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT id, kind, due_at, cron, tz, every_ms, status, last_error, created_at, fired_count, external, missed_count, last_missed_at
-             FROM \"{schema}\".scheduled_txns ORDER BY due_at, created_at"
-    )))
-    .fetch_all(pool)
-    .await?;
+    let sql = format!(
+        "SELECT id, kind, due_at, cron, tz, every_ms, status, last_error, created_at, fired_count, external, missed_count, last_missed_at, enqueuer_token
+             FROM \"{schema}\".scheduled_txns{filter} ORDER BY due_at, created_at"
+    );
+    let mut query = sqlx::query_as::<_, AdminRow>(AssertSqlSafe(sql));
+    if let Some(t) = token {
+        query = query.bind(t);
+    }
+    let rows: Vec<AdminRow> = query.fetch_all(pool).await?;
     rows.into_iter()
         .map(
             |(
@@ -539,6 +605,7 @@ pub async fn list(pool: &PgPool, db: &str) -> Result<Vec<ScheduleInfo>, RtDbErro
                 external,
                 missed_count,
                 last_missed_at,
+                enqueuer_token,
             )| {
                 let kind = kind.parse::<ScheduleKind>().map_err(|err| {
                     tracing::error!(error = %err, "scheduled txn kind parse failed");
@@ -548,24 +615,35 @@ pub async fn list(pool: &PgPool, db: &str) -> Result<Vec<ScheduleInfo>, RtDbErro
                     tracing::error!(error = %err, "scheduled txn status parse failed");
                     RtDbError::internal("internal error")
                 })?;
-                Ok(ScheduleInfo {
-                    id,
-                    kind,
-                    due_at,
-                    cron,
-                    tz,
-                    every_ms,
-                    status,
-                    last_error,
-                    created_at,
-                    fired_count,
-                    external,
-                    missed_count,
-                    last_missed_at,
+                Ok(ScheduleAdminRow {
+                    info: ScheduleInfo {
+                        id,
+                        kind,
+                        due_at,
+                        cron,
+                        tz,
+                        every_ms,
+                        status,
+                        last_error,
+                        created_at,
+                        fired_count,
+                        external,
+                        missed_count,
+                        last_missed_at,
+                    },
+                    enqueuer_token,
                 })
             },
         )
         .collect()
+}
+
+pub async fn list(pool: &PgPool, db: &str) -> Result<Vec<ScheduleInfo>, RtDbError> {
+    Ok(list_admin_rows(pool, db, None)
+        .await?
+        .into_iter()
+        .map(|row| row.info)
+        .collect())
 }
 
 /// SEC-002 ownership gate for schedule manage ops (cancel/pause/resume) and
@@ -818,6 +896,7 @@ pub async fn claim_due_with_epoch(
         Option<i64>,
         i64,
         Option<serde_json::Value>,
+        Option<String>,
     );
     let rows: Vec<ClaimRow> = sqlx::query_as(AssertSqlSafe(format!(
         "WITH candidates AS MATERIALIZED (
@@ -831,7 +910,7 @@ pub async fn claim_due_with_epoch(
          SET status = 'running'
          FROM candidates
          WHERE target.id = candidates.id
-         RETURNING target.id, target.kind, target.txn, target.cron, target.tz, target.every_ms, target.due_at, target.enqueuer"
+         RETURNING target.id, target.kind, target.txn, target.cron, target.tz, target.every_ms, target.due_at, target.enqueuer, target.enqueuer_token"
     )))
     .bind(now)
     .bind(batch)
@@ -840,7 +919,7 @@ pub async fn claim_due_with_epoch(
     tx.commit().await?;
     rows.into_iter()
         .map(
-            |(id, kind, txn_json, cron, tz, every_ms, due_at, enqueuer)| {
+            |(id, kind, txn_json, cron, tz, every_ms, due_at, enqueuer, enqueuer_token)| {
                 let txn: Transaction = serde_json::from_value(txn_json).map_err(|err| {
                     tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
                     RtDbError::internal("failed to read scheduled txn")
@@ -866,6 +945,7 @@ pub async fn claim_due_with_epoch(
                     every_ms,
                     due_at,
                     enqueuer,
+                    enqueuer_token,
                 })
             },
         )
@@ -1513,6 +1593,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     tz: job.tz,
                     due_at: job.due_at,
                     enqueuer: job.enqueuer,
+                    enqueuer_token: job.enqueuer_token,
                     admission_epoch,
                 };
                 if committer_tx.send(req).await.is_err() {

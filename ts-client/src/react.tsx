@@ -209,9 +209,11 @@ export function useRtDbAuth(): {
    */
   signIn: (provider?: OAuthProvider) => Promise<void>;
   /**
-   * Triggers an anonymous sign-in flow if enabled on the server.
+   * Triggers an anonymous sign-in flow if enabled on the server. The server
+   * requires the body to name a registered, anonymous-enabled database
+   * (RT-173): `db` defaults to the client's configured database.
    */
-  signInAnonymous: () => Promise<void>;
+  signInAnonymous: (db?: string) => Promise<void>;
   /**
    * Triggers sign-out and clears all credentials.
    */
@@ -246,24 +248,31 @@ export function useRtDbAuth(): {
   // ephemeral user + session when RTDB_AUTH_ANONYMOUS_ENABLED is on; the
   // response sets the HttpOnly cookie (cookie mode) AND returns the session
   // token (token mode). A disabled server replies 403, which rejects here.
-  const signInAnonymous = useCallback(async () => {
-    const resp = await fetch(`${authBaseUrl.replace(/\/+$/, "")}/auth/anonymous`, {
-      method: "POST",
-      credentials: "include",
-    });
-    if (!resp.ok) {
-      throw new Error(`anonymous sign-in failed: ${resp.status}`);
-    }
-    if (client.cookieMode) {
-      client.setToken(null);
-    } else {
-      const body = (await resp.json()) as { token: string };
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(TOKEN_STORAGE_KEY, body.token);
+  // RT-173: the body must name a registered, anonymous-enabled database —
+  // the client's configured `db` unless overridden.
+  const signInAnonymous = useCallback(
+    async (db?: string) => {
+      const resp = await fetch(`${authBaseUrl.replace(/\/+$/, "")}/auth/anonymous`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ db: db ?? client.db }),
+      });
+      if (!resp.ok) {
+        throw new Error(`anonymous sign-in failed: ${resp.status}`);
       }
-      client.setToken(body.token);
-    }
-  }, [client, authBaseUrl]);
+      if (client.cookieMode) {
+        client.setToken(null);
+      } else {
+        const body = (await resp.json()) as { token: string };
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(TOKEN_STORAGE_KEY, body.token);
+        }
+        client.setToken(body.token);
+      }
+    },
+    [client, authBaseUrl],
+  );
 
   const signOut = useCallback(async () => {
     if (client.cookieMode) {

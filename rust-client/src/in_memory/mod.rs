@@ -1373,8 +1373,10 @@ impl InMemoryRtDbClient {
         let stamped = self.stamp_auto_increment(table_name, table_def, stamped);
         // ENH-028: computed stamping is the LAST insert stamp — after the
         // ttl / updatedAt / defaults / autoIncrement chain — so expressions
-        // see final inputs, and before validate_doc so a client-supplied
-        // computed value never reaches validation (server do_insert order).
+        // see final inputs. The stamp's OUTPUT is what validate_doc checks
+        // (server do_insert order), which is why `normalize_computed_value`
+        // first rewrites integral results on Int64 fields to the
+        // decimal-string wire form (RT-164).
         let stamped = stamp_computed(table_def, stamped, now)?;
         let doc_value = Value::Object(stamped);
         validate_doc(table_def, &doc_value)?;

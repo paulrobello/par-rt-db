@@ -60,7 +60,7 @@ pub(crate) async fn bulk_delete_handler(
     if principal.is_read_only() {
         return Err(RtDbError::forbidden("read-only token cannot mutate"));
     }
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     // FM-28: the same table-scope gate a mutate step enforces at execution,
     // applied at submit so an out-of-scope token cannot even freeze ids.
     crate::auth::authorize_table(&principal.row_ctx(), &body.table)?;
@@ -156,7 +156,7 @@ pub(crate) async fn bulk_status_handler(
         return Err(RtDbError::bad_request("`db` query parameter is required"));
     };
     let principal = authed(&state, &headers, db).await?;
-    check_http_rate_limits(&state, &principal, db).await?;
+    check_http_rate_limits(&state, &principal, db, 1).await?;
     let status = state
         .bulk
         .status(&op_id)

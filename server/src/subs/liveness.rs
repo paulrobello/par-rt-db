@@ -170,10 +170,17 @@ pub(super) fn table_in_scope(tables: Option<&[String]>, table: &str) -> bool {
     tables.is_none_or(|list| list.is_empty() || list.iter().any(|t| t == table))
 }
 
+fn query_in_scope(tables: Option<&[String]>, query: &crate::query::Query) -> bool {
+    table_in_scope(tables, &query.table)
+        && query
+            .lookups
+            .iter()
+            .all(|lookup| table_in_scope(tables, &lookup.table))
+}
+
 /// Outcome of re-reading the machine tokens' live allowlists for one fan-out
-/// pass (RT-043): the allowlist is captured on the subscription at subscribe
-/// time, so a `PATCH /admin/token/{id}` narrowing it would otherwise leave the
-/// subscription pushing rows of a table the token no longer reads.
+/// pass (RT-043). The stored allowlist is captured at subscribe time and may
+/// no longer permit the base table or a lookup table.
 #[derive(Default)]
 pub(super) struct TokenScope {
     denied: HashSet<(ConnId, String)>,
@@ -207,7 +214,7 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
         .iter()
         .filter_map(|(key, entry)| {
             let tables = live.get(machine_token_id(entry)?)?;
-            (!table_in_scope(tables.as_deref(), &entry.query.table)).then(|| key.clone())
+            (!query_in_scope(tables.as_deref(), &entry.query)).then(|| key.clone())
         })
         .collect();
     TokenScope {
@@ -242,7 +249,7 @@ pub(super) fn token_may_push(entry: &SubEntry, scope: &TokenScope) -> bool {
     !scope.unknown || machine_token_id(entry).is_none()
 }
 
-/// Every subscription of `token_id` whose table is outside `tables`.
+/// Every subscription of `token_id` that reads a table outside `tables`.
 pub(super) fn out_of_scope_keys(
     entries: &DbSubs,
     token_id: &str,
@@ -251,7 +258,7 @@ pub(super) fn out_of_scope_keys(
     entries
         .iter()
         .filter(|(_, entry)| {
-            machine_token_id(entry) == Some(token_id) && !table_in_scope(tables, &entry.query.table)
+            machine_token_id(entry) == Some(token_id) && !query_in_scope(tables, &entry.query)
         })
         .map(|(key, _)| key.clone())
         .collect()

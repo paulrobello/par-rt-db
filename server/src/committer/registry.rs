@@ -584,6 +584,13 @@ impl Committers {
             self.hot.clone(),
             std::time::Duration::from_secs(self.quota_cache_ttl_secs),
             tx.clone(),
+            self.multi_instance.then(|| {
+                crate::quota::SubHeartbeat::new(
+                    self.quotas.sub_registry().clone(),
+                    self.subs.clone(),
+                    self.instance_id.clone(),
+                )
+            }),
         ));
     }
 }

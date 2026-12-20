@@ -49,7 +49,7 @@ pub(crate) async fn changes_handler(
     let Principal::Machine { .. } = &principal else {
         return Err(RtDbError::forbidden("change feed requires a machine token"));
     };
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     // Idempotent: covers old dbs and replicas whose committer never ran —
     // a read must never 500 on a missing table, and must seed the head row.
     crate::change_log::ensure_table_cached(&state.pool, &db).await?;

@@ -43,7 +43,12 @@ pub(super) async fn admin_login(
 ) -> Result<Response, RtDbError> {
     // SEC-109: per-IP fixed-window rate limit. 0 = off (the default); a
     // non-zero value like 10 means one IP gets 10 attempts/minute before 429.
-    // Checked BEFORE the ct_eq so a flood of guesses never reaches the compare.
+    // Checked BEFORE the ct_eq so a flood of guesses never reaches the
+    // compare. RT-090: on a deploy that trusts forwarding headers (the
+    // shipped compose trusts them from every peer), a rotating
+    // X-Forwarded-For mints a fresh bucket per guess, so `check_ip_with_peer`
+    // also charges a second bucket keyed on the bare TCP peer address — the
+    // guesses stop at 10x the per-IP limit no matter what the headers say.
     let ip_key = crate::http_api::client_ip_key(
         &headers,
         addr.ip(),
@@ -51,30 +56,27 @@ pub(super) async fn admin_login(
         &state.config.trusted_proxy_cidrs,
     );
     let limit = state.config.limits.admin_per_ip_rpm;
-    if limit > 0 {
-        match state
-            .limits
-            .rate_limiter
-            .check(
-                crate::rate_limit::RateKey::Ip {
-                    route: "admin_login",
-                    ip: ip_key.clone(),
-                },
-                limit,
-            )
-            .await
-        {
-            crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
-                state.runtime.metrics.record_admin_auth_failure();
-                tracing::warn!(
-                    ip = %ip_key,
-                    "admin login rate-limited (limit {} rpm)",
-                    limit
-                );
-                return Err(RtDbError::rate_limited(retry_after_secs));
-            }
-            crate::rate_limit::RateDecision::Allowed => {}
+    match crate::rate_limit::check_ip_with_peer(
+        &state.limits.rate_limiter,
+        state.config.trusted_proxy,
+        "admin_login",
+        "admin_login_peer",
+        &ip_key,
+        addr.ip(),
+        limit,
+    )
+    .await
+    {
+        crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
+            state.runtime.metrics.record_admin_auth_failure();
+            tracing::warn!(
+                ip = %ip_key,
+                "admin login rate-limited (limit {} rpm)",
+                limit
+            );
+            return Err(RtDbError::rate_limited(retry_after_secs));
         }
+        crate::rate_limit::RateDecision::Allowed => {}
     }
 
     // SEC-110: defense-in-depth — never authenticate against an empty key.

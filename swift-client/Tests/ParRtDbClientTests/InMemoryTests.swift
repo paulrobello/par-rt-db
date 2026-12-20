@@ -16,7 +16,7 @@ struct InMemoryTests {
     private let firstId = "018bcfe5680070000000000000000001"
     private let secondId = "018bcfe5680070000000000000000002"
 
-    private func deterministicClient() -> InMemoryRtDbClient {
+    func deterministicClient() -> InMemoryRtDbClient {
         InMemoryRtDbClient(
             options: InMemoryRtDbClientOptions(now: { 1_700_000_000_000 }, random: { 0 })
         )
@@ -862,23 +862,6 @@ struct InMemoryTests {
             .object(["key": .string("x"), "value": .int(4)]),
             .object(["key": .null, "value": .int(2)])
         ]))
-    }
-
-    /// Client with the int64 `events` schema (ts int64 + by_ts), seeded with
-    /// one row per decimal-string ts value.
-    private func int64EventsEngine(_ tsValues: [String]) throws -> InMemoryRtDbClient {
-        let client = deterministicClient()
-        try client.pushSchema(SchemaBuilder()
-            .table("events") {
-                $0.field("ts", .int64)
-                    .field("kind", .string)
-                    .index("by_ts", on: ["ts"])
-            }
-            .build())
-        _ = try client.mutate(Transaction(steps: tsValues.enumerated().map { index, ts in
-            .insert(table: "events", doc: ["ts": .string(ts), "kind": .string("k\(index)")])
-        }))
-        return client
     }
 
     @Test func int64AggregateSumMinMaxAreExactDecimalStrings() throws {

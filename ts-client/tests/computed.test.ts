@@ -1068,3 +1068,71 @@ describe("computed migrate interplay (ENH-028)", () => {
     }
   });
 });
+
+describe("stampComputed — int64 decimal-string normalization (RT-164)", () => {
+  // `ts` is the statically-known-int64 computed field (a `toInt64` cast);
+  // `num` is number arithmetic (untouched); `frac` reaches the int64 field
+  // through a `coalesce` (kind varies by input), so a fractional result can
+  // arrive at runtime where a statically-known number kind would be
+  // push-rejected.
+  const rt164Schema = defineSchema({
+    users: defineTable({
+      count: t.number(),
+      opt: t.optional(t.number()),
+      ts: t.optional(t.int64()),
+      num: t.optional(t.number()),
+      frac: t.optional(t.int64()),
+    })
+      .index("by_count", ["count"])
+      .computed("ts", ve.cast(ve.field("count"), "toInt64"))
+      .computed("num", ve.div(ve.field("count"), ve.literal(4)))
+      .computed("frac", ve.coalesce(ve.cast(ve.field("opt"), "toInt64"), ve.literal(1))),
+  });
+
+  it("an integral toInt64 result stores the decimal string and recomputes on patch", async () => {
+    const { c } = makeClient(rt164Schema.toJSON());
+    const id = await insert(c, { count: 42 });
+    expect(await getDoc(c, id)).toMatchObject({ ts: "42", num: 10.5 });
+    await c.mutate({ steps: [{ op: "patch", table: "users", id, fields: { count: 43 } }] });
+    expect(await getDoc(c, id)).toMatchObject({ ts: "43" });
+  });
+
+  it("a past-2^53 integral result stores the exact decimal string", async () => {
+    const { c } = makeClient(rt164Schema.toJSON());
+    // 2^62 is exactly representable as a double, so BigInt() spells it whole.
+    const id = await insert(c, { count: 2 ** 62 });
+    expect(await getDoc(c, id)).toMatchObject({ ts: "4611686018427387904" });
+  });
+
+  it("an integral cast result via coalesce normalizes; a fractional one fails validation", async () => {
+    // A coalesce reaches the int64 field with a fractional literal (its kind
+    // varies by input, so push cannot statically reject the schema).
+    const fracSchema = defineSchema({
+      users: defineTable({
+        count: t.number(),
+        opt: t.optional(t.number()),
+        frac: t.optional(t.int64()),
+      })
+        .index("by_count", ["count"])
+        .computed("frac", ve.coalesce(ve.cast(ve.field("opt"), "toInt64"), ve.literal(4.5))),
+    });
+    const { c } = makeClient(fracSchema.toJSON());
+    const hit = await insert(c, { count: 1, opt: 7 });
+    expect(await getDoc(c, hit)).toMatchObject({ frac: "7" });
+    // The 4.5 literal passes through `normalizeComputedValue` untouched and
+    // then fails the int64 field's validation — SCHEMA_VIOLATION, the same
+    // write-rejecting shape the server produces.
+    await expect(insert(c, { count: 1 })).rejects.toThrowError(RtDbError);
+  });
+
+  it("a number-declared field still rejects an int64-kind computed result", () => {
+    pushShouldReject(
+      defineSchema({
+        users: defineTable({ count: t.number(), out: t.optional(t.number()) })
+          .index("by_count", ["count"])
+          .computed("out", ve.cast(ve.field("count"), "toInt64")),
+      }).toJSON(),
+      /produces an int64/,
+    );
+  });
+});

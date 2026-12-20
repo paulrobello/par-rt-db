@@ -82,16 +82,16 @@ async fn rate_budget_is_shared_across_replicas() -> anyhow::Result<()> {
     };
     // Two through A, two through B — all allowed (budget 4 shared).
     for state in [&a, &a, &b, &b] {
-        rtdb_server::rate_limit::check_http_rate_limits(state, &principal, &db).await?;
+        rtdb_server::rate_limit::check_http_rate_limits(state, &principal, &db, 1).await?;
     }
     // The fifth — on either replica — is denied with an in-range hint.
-    let err = rtdb_server::rate_limit::check_http_rate_limits(&a, &principal, &db)
+    let err = rtdb_server::rate_limit::check_http_rate_limits(&a, &principal, &db, 1)
         .await
         .expect_err("shared budget exhausted");
     assert_eq!(err.code, ErrorCode::RateLimited);
     let retry = err.retry_after_secs.expect("retry hint present");
     assert!((1..=60).contains(&retry), "retry hint {retry} in [1,60]");
-    let err = rtdb_server::rate_limit::check_http_rate_limits(&b, &principal, &db)
+    let err = rtdb_server::rate_limit::check_http_rate_limits(&b, &principal, &db, 1)
         .await
         .expect_err("shared budget exhausted on the peer too");
     assert_eq!(err.code, ErrorCode::RateLimited);

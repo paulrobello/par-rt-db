@@ -641,20 +641,28 @@ async fn malformed_post_auth_frame_message_carries_the_nested_path() -> anyhow::
 
     let mut ws = ws_connect(addr).await;
     auth(&mut ws, &token, &db).await;
+    // IMP-049: a step the step DSL rejects at parse time is that mutation's
+    // failure, not a connection-wide protocol violation — the frame carries
+    // a `mutId` and the txn still parses as an object, so the documented
+    // `mutateErr` shape answers in place and the socket stays open.
     send_json(
         &mut ws,
         json!({"type": "mutate", "mutId": "m", "txn": {"steps": [{"op": "nope", "table": "workItems"}]}}),
     )
     .await;
     let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["type"], json!("protocolErr"));
+    assert_eq!(msg["type"], json!("mutateErr"));
+    assert_eq!(msg["mutId"], json!("m"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
     let message = msg["error"]["message"].as_str().expect("message");
     assert!(
         message.starts_with("malformed mutate frame: txn.steps[0]")
             && message.contains("unknown variant `nope`"),
         "the path must reach the offending step, got: {message}"
     );
-    expect_close_with_code(&mut ws, 4400).await;
+    // The connection survived: a later frame is answered normally.
+    send_json(&mut ws, json!({"type": "ping"})).await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
 
     let mut ws = ws_connect(addr).await;
     auth(&mut ws, &token, &db).await;
@@ -2289,7 +2297,7 @@ async fn slow_reader_is_dropped_by_outbound_caps_without_ooming_the_server() -> 
     // `big{pad:string, n:number}`: push explicitly (matches the campaign
     // repro).
     let big_schema: rtdb_server::schema::SchemaDef = serde_json::from_value(json!({
-        "tables": {"big": {"idField": "id",
+        "tables": {"big": {
                            "fields": {"pad": {"type": "string"}, "n": {"type": "number"}}}}
     }))
     .expect("parse big schema");

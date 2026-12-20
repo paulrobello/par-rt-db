@@ -328,8 +328,25 @@ func stampComputed(
         if value == .null {
             out.removeValue(forKey: name)
         } else {
-            out[name] = value
+            out[name] = normalizeComputedValue(table.fields[name], value)
         }
     }
     return out
+}
+
+/// RT-164: an integral interpreter result stores the canonical decimal STRING on an
+/// Int64-declared field (through Optional); Number-declared fields and non-integral
+/// values pass through untouched (server `stamp.rs::normalize_computed_value`).
+func normalizeComputedValue(_ ty: FieldType?, _ value: JSONValue) -> JSONValue {
+    guard case let .int(intValue) = value else {
+        return value
+    }
+    var base = ty
+    while case let .optional(inner)? = base {
+        base = inner
+    }
+    if case .int64 = base {
+        return .string(String(intValue))
+    }
+    return value
 }

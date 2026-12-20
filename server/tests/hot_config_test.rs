@@ -185,6 +185,91 @@ async fn patched_table_cap_is_enforced_live_and_raising_it_unblocks() -> anyhow:
     Ok(())
 }
 
+// RT-123: a db that already sits over a LOWERED `maxTablesPerDb` cap keeps
+// running table-count-neutral schema work. The cap bounds table COUNT, so only
+// a push that would GROW the db past the cap is rejected: re-pushing the
+// identical schema and a renameField migrate both succeed at 3 tables / cap 2,
+// while adding a 4th table answers 507 QUOTA_EXCEEDED.
+#[tokio::test]
+async fn over_cap_db_admits_table_count_neutral_schema_work() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    db::create_database(&state.pool, db.as_str()).await?;
+
+    // Build the over-cap state while the cap is unset (0 = unlimited).
+    let schema3 = schema_with_n_tables(3);
+    let r = admin_post(
+        addr,
+        "/admin/push-schema",
+        serde_json::json!({ "db": db.as_str(), "schema": schema3 }),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+
+    // Lower the cap below the live table count.
+    let resp = admin_patch(
+        addr,
+        "/admin/config",
+        serde_json::json!({"maxTablesPerDb": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Table-count-neutral re-push of the identical schema -> admitted (the
+    // pre-fix code answered 507 QUOTA_EXCEEDED here).
+    let r = admin_post(
+        addr,
+        "/admin/push-schema",
+        serde_json::json!({ "db": db.as_str(), "schema": schema3 }),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        reqwest::StatusCode::OK,
+        "identical re-push at 3 tables / cap 2 must be admitted"
+    );
+
+    // renameField is table-count-neutral too (was 507 before the fix).
+    let r = admin_post(
+        addr,
+        &format!("/admin/db/{db}/migrate"),
+        serde_json::json!({
+            "directives": [
+                {"op": "renameField", "table": "t2", "from": "name", "to": "renamed"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        reqwest::StatusCode::OK,
+        "renameField at 3 tables / cap 2 must be admitted"
+    );
+
+    // Growth past the cap is still rejected.
+    let r = admin_post(
+        addr,
+        "/admin/push-schema",
+        serde_json::json!({ "db": db.as_str(), "schema": schema_with_n_tables(4) }),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+    let body: serde_json::Value = r.json().await?;
+    assert_eq!(body["code"], "QUOTA_EXCEEDED");
+
+    // Restore the cap so the persisted hot row does not pin 2 on the shared
+    // dev Postgres (`load_hot` only runs in a real server, not these tests).
+    let resp = admin_patch(
+        addr,
+        "/admin/config",
+        serde_json::json!({"maxTablesPerDb": 0}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    Ok(())
+}
+
 // Every invalid PATCH is 400 BAD_REQUEST and leaves the hot config untouched:
 // validation runs on the merged copy and the ArcSwap is only stored after the
 // row persists, so a rejected PATCH cannot partially apply the other fields it

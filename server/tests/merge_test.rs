@@ -1353,6 +1353,16 @@ async fn oauth_login_merges_anon_footprint_end_to_end() -> anyhow::Result<()> {
 
     let db_name = owned_db(&state, false).await?;
 
+    // RT-173: the mint names a registered database whose anonymous-access
+    // toggle is on; the session itself is not db-bound, so the anon footprint
+    // below still lives in `db_name`.
+    let mint_db = wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    db::create_database(&state.pool, mint_db.as_str()).await?;
+    sqlx::query("UPDATE rtdb_auth.databases SET anonymous_enabled = TRUE WHERE name = $1")
+        .bind(mint_db.as_str())
+        .execute(&state.pool)
+        .await?;
+
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .cookie_store(true)
@@ -1361,6 +1371,7 @@ async fn oauth_login_merges_anon_footprint_end_to_end() -> anyhow::Result<()> {
     // 1. Mint the anonymous session (token in the body + rtdb_session cookie).
     let resp = client
         .post(format!("http://{addr}/auth/anonymous"))
+        .json(&json!({ "db": mint_db.as_str() }))
         .send()
         .await?;
     assert_eq!(resp.status(), 200);

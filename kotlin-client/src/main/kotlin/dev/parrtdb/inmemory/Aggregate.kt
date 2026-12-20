@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.math.BigInteger
 
 private fun bad(message: String): RtDbException = RtDbException(ErrorCode.BAD_REQUEST, message)
@@ -141,12 +142,27 @@ private class GroupEntry(val keys: List<JsonElement>) {
     val rows = ArrayList<StoredRow>()
 }
 
+/**
+ * RT-105: a grouped key over an int64 index column is a decimal STRING on the wire
+ * (the server projects the group column through ::text), in both the legacy {key,value}
+ * and wire-v2 {keys,values} shapes. Docs may hold an integral JSON number on an int64
+ * field, so numbers normalize before dedupe — the server's GROUP BY runs over the typed
+ * bigint column, where 42 and "42" are one group.
+ */
+private fun normalizeGroupKey(pg: PgType, v: JsonElement): JsonElement {
+    val n = v as? JsonPrimitive ?: return v
+    if (pg != PgType.Int64 || n.isString || n.longOrNull == null) return v
+    return JsonPrimitive(n.longOrNull.toString())
+}
+
 /** One row per group sorted by key ascending; legacy emits {key, value}, wire-v2 {keys, values}; capped by maxTake. */
 private fun aggregateGrouped(ap: AggregatePlan, filtered: List<StoredRow>, evaluate: (List<StoredRow>, AggregateOp) -> JsonElement): JsonElement {
     val groups = ArrayList<GroupEntry>()
     val index = HashMap<String, GroupEntry>()
     for (row in filtered) {
-        val keys = ap.groupFields.map { row.doc[it] ?: JsonNull }
+        val keys = ap.groupFields.mapIndexed { i, f ->
+            normalizeGroupKey(ap.groupPgs[i], row.doc[f] ?: JsonNull)
+        }
         val key = keys.joinToString("\u001f", postfix = "\u001f") { canonical(it) }
         val g = index.getOrPut(key) { GroupEntry(keys).also { groups += it } }
         g.rows += row

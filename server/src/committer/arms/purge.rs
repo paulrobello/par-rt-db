@@ -219,6 +219,7 @@ pub(in crate::committer) async fn handle_purge(
             write_set: &mut write_set,
             visited: &mut visited,
             force_hard: true,
+            caller: crate::txn::CascadeCaller::System,
         };
         crate::txn::delete_row_cascade(&mut cctx, table_name, id, &mut cascade_rows).await?;
         aggregate_rows = aggregate_rows.saturating_add(cascade_rows);

@@ -647,6 +647,141 @@ describe("useRtDbAuth cookie mode (SEC-002)", () => {
   });
 });
 
+/** Renders an anonymous sign-in button for the RT-173 tests. Lives at file
+ * scope: biome's noComponentHookFactories rejects component definitions
+ * nested in non-component functions. */
+function AnonymousButton({
+  db,
+  onSignIn,
+}: {
+  db?: string;
+  onSignIn: (pending: Promise<void>) => void;
+}) {
+  const { signInAnonymous } = useRtDbAuth();
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        onSignIn(signInAnonymous(db));
+      }}
+    >
+      anon
+    </button>
+  );
+}
+
+describe("useRtDbAuth signInAnonymous (RT-173)", () => {
+  function makeClient(tokenMode: boolean) {
+    const sockets: FakeSocket[] = [];
+    const client = new RtDbClient({
+      url: "ws://h:8300",
+      db: "kanban",
+      ...(tokenMode ? { getToken: () => "tok" } : {}),
+      webSocketFactory: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+      setTimeoutImpl: () => 0 as unknown as ReturnType<typeof setTimeout>,
+      clearTimeoutImpl: () => {},
+    });
+    return { client, sockets };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem("rtdb-session-token");
+  });
+
+  it("posts the client's db and persists the returned token in token mode", async () => {
+    const { client } = makeClient(true);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockResolvedValueOnce(oauthResp({ token: "anon-tok" }));
+
+    let pending: Promise<void> | undefined;
+    render(
+      <RtDbProvider client={client} authBaseUrl="http://h:8300">
+        <AnonymousButton
+          onSignIn={(p) => {
+            pending = p;
+          }}
+        />
+      </RtDbProvider>,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("anon"));
+    });
+    await act(async () => {
+      await pending;
+    });
+
+    const [url, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://h:8300/auth/anonymous");
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("include");
+    expect(JSON.parse(init.body as string)).toEqual({ db: "kanban" });
+    expect(localStorage.getItem("rtdb-session-token")).toBe("anon-tok");
+  });
+
+  it("posts an explicit db override", async () => {
+    const { client } = makeClient(true);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockResolvedValueOnce(oauthResp({ token: "anon-tok" }));
+
+    let pending: Promise<void> | undefined;
+    render(
+      <RtDbProvider client={client} authBaseUrl="http://h:8300">
+        <AnonymousButton
+          db="guest"
+          onSignIn={(p) => {
+            pending = p;
+          }}
+        />
+      </RtDbProvider>,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("anon"));
+    });
+    await act(async () => {
+      await pending;
+    });
+
+    const init = fetchSpy.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(init.body as string)).toEqual({ db: "guest" });
+  });
+
+  it("posts the client's db in cookie mode without touching localStorage", async () => {
+    const { client } = makeClient(false);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockResolvedValueOnce(oauthResp({ ok: true }));
+
+    let pending: Promise<void> | undefined;
+    render(
+      <RtDbProvider client={client} authBaseUrl="http://h:8300">
+        <AnonymousButton
+          onSignIn={(p) => {
+            pending = p;
+          }}
+        />
+      </RtDbProvider>,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("anon"));
+    });
+    await act(async () => {
+      await pending;
+    });
+
+    const init = fetchSpy.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(init.body as string)).toEqual({ db: "kanban" });
+    // Cookie mode stores no script-readable credential (SEC-002).
+    expect(localStorage.getItem("rtdb-session-token")).toBeNull();
+  });
+});
+
 describe("usePaginatedQuery", () => {
   /** Returns the latest subscribe frame not yet responded to. */
   function nextPendingSub(

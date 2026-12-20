@@ -46,7 +46,7 @@ const MAX_JOINED_ROWS: usize = 8192;
 /// Compile-time lookup validation, invoked from `compile_query`. Returns the
 /// lookup aliases so `validate_projection` can admit them into a `fields` list.
 ///
-/// Error mapping (per the design spec's table): unknown lookup `table` →
+/// Error mapping: out-of-scope lookup `table` → `FORBIDDEN`; unknown lookup `table` →
 /// `NOT_FOUND`; `field` not declared, or not `Id`/`Optional<Id>`/`Array<Id>` →
 /// `BAD_REQUEST`; declared `Id.table` ≠ lookup `table` → `BAD_REQUEST`; `as`
 /// collides with a declared field, a `_`-prefixed name, or another lookup's
@@ -54,6 +54,7 @@ const MAX_JOINED_ROWS: usize = 8192;
 /// `BAD_REQUEST`. The doc-less terminals are rejected by the
 /// `lookups-excludes-*` combination rules, not here.
 pub(crate) fn validate_lookups(
+    ctx: &PrincipalCtx,
     schema: &SchemaDef,
     table_def: &TableDef,
     q: &Query,
@@ -68,8 +69,8 @@ pub(crate) fn validate_lookups(
     }
     let mut aliases: Vec<String> = Vec::new();
     for lk in &q.lookups {
-        let child = schema.table(&lk.table)?;
-        let _ = child;
+        crate::auth::authorize_table(ctx, &lk.table)?;
+        schema.table(&lk.table)?;
         let ty = table_def.fields.get(&lk.field).ok_or_else(|| {
             RtDbError::bad_request(format!(
                 "lookup field '{}' is not declared on table '{}'",
@@ -159,6 +160,10 @@ pub(crate) async fn expand_lookups(
     let mut budget = MAX_JOINED_ROWS;
 
     for lk in &q.lookups {
+        // Defense-in-depth twin of `validate_lookups`' scope check (RT-075):
+        // expansion runs inside `execute_query` on every subscription re-run,
+        // so a joined table that left the token's allowlist must never fetch.
+        crate::auth::authorize_table(ctx, &lk.table)?;
         let child_def = schema.table(&lk.table)?;
         let parent_ty = schema
             .tables

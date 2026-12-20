@@ -141,22 +141,20 @@ async fn stream(
     mut ack_rx: watch::Receiver<i64>,
     req: Subscribe,
 ) -> Result<(), RtDbError> {
-    // Token PATCH: read the allowlist live so an in-place scope update
-    // applies to the next subscribe without a reconnect.
-    let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
-    // Requested filter intersected with the token's allowlist; a request
-    // naming only forbidden tables must not widen to "all tables".
-    let tables: Vec<String> = req.tables.clone();
-    let scoped = match &ctx.tables {
-        Some(list) if !list.is_empty() => Some(list.clone()),
-        _ => None,
-    };
-    let effective: Vec<String> = match (&scoped, tables.is_empty()) {
-        (Some(list), true) => list.clone(),
-        (Some(list), false) => tables.into_iter().filter(|t| list.contains(t)).collect(),
-        (None, _) => tables,
-    };
-    let nothing_allowed = !req.tables.is_empty() && effective.is_empty();
+    // RT-076: the effective table set is recomputed against the LIVE token
+    // allowlist every batch — the loop re-reads it after each page read, the
+    // same live allowlist the /sync path reads after `authorize`, so a
+    // `PATCH /admin/token` scope change applies to an open feed without a
+    // reconnect. This first read only seeds the first page query.
+    let requested = req.tables.clone();
+    let mut ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    let mut effective = effective_tables(&ctx, &requested);
+    let mut nothing_allowed = !requested.is_empty() && effective.is_empty();
+    // Whether the feed's requested tables were ever in scope. A feed opened on
+    // tables it cannot see is documented to yield no ops (README, pushed change
+    // feed), so only a feed that was delivering may be ended when its scope is
+    // later removed entirely.
+    let mut ever_allowed = !nothing_allowed;
 
     change_log::ensure_table_cached(&state.pool, db).await?;
     let mut wake = state.realtime.op_feed.subscribe();
@@ -208,6 +206,23 @@ async fn stream(
         }
         let full = page.ops.len() as i64 == BATCH;
         let last = page.ops.last().map(|op| op.seq);
+        // RT-076: re-read the allowlist AFTER the page read, so any op still in
+        // the page was committed before this read and a narrowing that
+        // committed before it still filters the page. A feed whose requested
+        // tables become fully out of scope mid-stream is ended with feedErr
+        // FORBIDDEN (the consumer must not be left guessing why ops stopped);
+        // a feed opened on already-forbidden tables stays silent.
+        ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+        effective = effective_tables(&ctx, &requested);
+        nothing_allowed = !requested.is_empty() && effective.is_empty();
+        if !nothing_allowed {
+            ever_allowed = true;
+        }
+        if nothing_allowed && ever_allowed {
+            return Err(RtDbError::forbidden(
+                "token is no longer scoped for this feed's tables",
+            ));
+        }
         let ops: Vec<ChangeRow> = page
             .ops
             .into_iter()
@@ -243,5 +258,21 @@ async fn stream(
             }
             _ = tokio::time::sleep(POLL) => {}
         }
+    }
+}
+
+/// RT-076: requested filter intersected with the token's allowlist; a request
+/// naming only forbidden tables must not widen to "all tables". An empty
+/// result means either "no tables requested, unrestricted token" (the feed
+/// reads every table) or "requested tables all forbidden" (`nothing_allowed`).
+fn effective_tables(ctx: &crate::auth::PrincipalCtx, requested: &[String]) -> Vec<String> {
+    match (&ctx.tables, requested.is_empty()) {
+        (Some(list), true) if !list.is_empty() => list.clone(),
+        (Some(list), false) if !list.is_empty() => requested
+            .iter()
+            .filter(|t| list.contains(t))
+            .cloned()
+            .collect(),
+        _ => requested.to_vec(),
     }
 }

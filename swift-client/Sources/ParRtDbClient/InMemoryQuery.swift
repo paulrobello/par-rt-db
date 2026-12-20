@@ -1454,7 +1454,9 @@ private func executeAggregateTerminal(
         var groups: [Group] = []
         var groupIndex: [String: Int] = [:]
         for row in filtered {
-            let keys = groupFields.map { row.doc[$0] ?? .null }
+            let keys = zip(groupFields, groupPgs).map { field, pg in
+                normalizeGroupKey(pg, row.doc[field] ?? .null)
+            }
             let key = keys.map(String.init(describing:)).joined(separator: "\u{1f}")
             if let index = groupIndex[key] {
                 groups[index].rows.append(row)
@@ -1496,6 +1498,18 @@ private func executeAggregateTerminal(
 }
 
 // swiftlint:enable cyclomatic_complexity function_body_length
+
+/// RT-105: a grouped key over an int64 index column is a decimal STRING on the wire
+/// (the server projects the group column through `::text`), in both the legacy
+/// `{key,value}` and wire-v2 `{keys,values}` shapes. Docs may hold an integral JSON
+/// number on an int64 field, so numbers normalize before dedupe — the server's GROUP
+/// BY runs over the typed bigint column, where `42` and `"42"` are one group.
+func normalizeGroupKey(_ pg: PgType, _ value: JSONValue) -> JSONValue {
+    guard case let .int(intValue) = value, pg == .int64 else {
+        return value
+    }
+    return .string(String(intValue))
+}
 
 /// `paginate` terminal (query.ts `executePaginateTerminal`): keyset-cursor
 /// paging over the already-filtered, already-sorted set.

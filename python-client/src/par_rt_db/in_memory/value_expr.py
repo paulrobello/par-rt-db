@@ -356,16 +356,41 @@ def _stamp_computed(table_def: TableDef, doc: dict[str, Any], now: int) -> dict[
         if value is None:
             out.pop(name, None)
         else:
-            out[name] = value
+            ty = table_def.fields.get(name)
+            out[name] = _normalize_computed_value(ty, value) if ty is not None else value
     return out
+
+
+def _normalize_computed_value(ty: Any, value: Any) -> Any:
+    """RT-164: an integral interpreter result stores the canonical decimal
+    STRING on an ``Int64``-declared field (through ``Optional``) — the int64
+    wire convention — while ``Number`` fields and non-integral values pass
+    through untouched (port of server ``txn/stamp.rs::normalize_computed_value``;
+    bools are excluded because a JSON bool is not an ``is_i64`` number)."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        return value
+    base = ty
+    while isinstance(base, _FOptional):
+        base = base.inner
+    return str(value) if isinstance(base, _FInt64) else value
 
 
 # --- Push validation (port of server schema.rs::validate_computed) ---
 
 #: Sample value per statically-known result kind, checked against the field's
 #: declared type with the engine's own value validator.
-_STATIC_KIND_SAMPLE: dict[str, Any] = {"string": "s", "number": 1, "boolean": True}
-_STATIC_KIND_STR = {"string": "a string", "number": "a number", "boolean": "a boolean"}
+_STATIC_KIND_SAMPLE: dict[str, Any] = {
+    "string": "s",
+    "number": 1,
+    "int64": "42",
+    "boolean": True,
+}
+_STATIC_KIND_STR = {
+    "string": "a string",
+    "number": "a number",
+    "int64": "an int64",
+    "boolean": "a boolean",
+}
 
 
 def _infer_static_kind(ve: ValueExpr) -> str | None:
@@ -381,7 +406,13 @@ def _infer_static_kind(ve: ValueExpr) -> str | None:
                 return "string"
             if to == Cast.TO_BOOLEAN:
                 return "boolean"
-            return "number"  # toNumber / toInt64
+            if to == Cast.TO_INT64:
+                # RT-164: toInt64 exists precisely to fill int64 fields — its
+                # runtime result feeds cast_to_int64, a JSON integer — so it
+                # classifies as the int64 kind (NOT number, which no int64
+                # field accepts).
+                return "int64"
+            return "number"  # toNumber
         case _ValueConcat() | _ValueLower() | _ValueUpper() | _ValueTrim():
             return "string"
         case _ValueAdd() | _ValueSub() | _ValueMul() | _ValueDiv() | _ValueNow():

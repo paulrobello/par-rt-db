@@ -1,0 +1,33 @@
+{
+  "name": "aggregate-group-int64-keys-decimal-strings",
+  "$comment": "RT-105: grouped aggregate keys over an int64 index column project as decimal strings (the wire convention int64 sum/min/max and distinct already follow) and order NUMERICALLY ascending — the lexicographic sort of the string forms would put \"10\" before \"2\". Legacy {key,value} shape: groups by the first index field (priority), aggregates the second (order). priority \"2\" sums a+c = 3+5 = 8, \"10\" sums b+d = 4+6 = 10. Derived from server/tests/query_test.rs::aggregate_group_keys_over_int64_are_decimal_strings (Postgres projects to_jsonb(col::text)).",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "name": { "type": "string" },
+          "priority": { "type": "int64" },
+          "order": { "type": "number" }
+        },
+        "indexes": [{ "name": "by_priority", "fields": ["priority", "order"] }]
+      }
+    }
+  },
+  "seed": [
+    { "name": "a", "priority": "2", "order": 3 },
+    { "name": "b", "priority": "10", "order": 4 },
+    { "name": "c", "priority": "2", "order": 5 },
+    { "name": "d", "priority": "10", "order": 6 }
+  ],
+  "op": {
+    "query": {
+      "table": "tasks",
+      "index": "by_priority",
+      "aggregate": { "op": "sum", "groupBy": true }
+    }
+  },
+  "expect": [
+    { "key": "2", "value": 8 },
+    { "key": "10", "value": 10 }
+  ]
+}

@@ -104,6 +104,31 @@ class BQueryTest {
     }
 
     @Test
+    fun aggregateInt64GroupKeysAreDecimalStrings() {
+        // RT-105: grouped keys over an int64 index column are decimal STRINGS on
+        // the wire (the server projects the group column through ::text), in both
+        // the legacy {key,value} and wire-v2 {keys,values} shapes.
+        val s = seeded()
+        put(s, "items", "a6", 60, """{"name":"num","status":"todo","score":1,"big":42}""")
+        val legacy = Query(
+            "items", index = "by_status_big", eq = listOf(json("\"todo\"")),
+            aggregate = AggregateSpec(op = AggregateOp.Count, groupBy = GroupBy.Flag(true)),
+        )
+        assertEquals(
+            json("""[{"key":"7","value":1},{"key":"42","value":1},{"key":"9007199254740993","value":1},{"key":"9007199254740994","value":1}]"""),
+            evalQuery(s, legacy),
+        )
+        val v2 = Query(
+            "items", index = "by_status_big", eq = listOf(json("\"todo\"")),
+            aggregate = AggregateSpec(aggregates = mapOf("n" to AggregateOp.Count), groupBy = GroupBy.Fields(listOf("big"))),
+        )
+        assertEquals(
+            json("""[{"keys":["7"],"values":{"n":1}},{"keys":["42"],"values":{"n":1}},{"keys":["9007199254740993"],"values":{"n":1}},{"keys":["9007199254740994"],"values":{"n":1}}]"""),
+            evalQuery(s, v2),
+        )
+    }
+
+    @Test
     fun aggregateInt64IsExact() {
         val s = seeded()
         val q = Query("items", index = "by_status_big", eq = listOf(json("\"todo\"")), aggregate = AggregateSpec(op = AggregateOp.Sum))

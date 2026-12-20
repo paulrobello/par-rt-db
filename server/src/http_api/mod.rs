@@ -172,9 +172,14 @@ async fn authed(
 /// Shared with `admin.rs` so malformed admin bodies get the same envelope.
 ///
 /// A body carrying a JSON string with `\u0000` is rejected here with the
-/// field named. Postgres cannot store U+0000 in `text` or `jsonb`, so such a
-/// request can only fail at the database (`error::NUL_MESSAGE` is the
-/// backstop for the paths that never pass through this extractor).
+/// field named — EXCEPT when the string sits inside a transaction step's
+/// document body (`doc` / `docs` / `fields`, see [`NulSite::in_doc_body`]):
+/// there the RT-012 write-path seam (`validate_doc`) answers
+/// `SCHEMA_VIOLATION` naming the field, the same code the WebSocket
+/// transport already answers (RT-166), and the extractor must not shadow it
+/// with `BadRequest`. Postgres cannot store U+0000 in `text` or `jsonb`, so
+/// a NUL that slips past both layers still fails at the database
+/// (`error::NUL_MESSAGE` backstop) rather than surfacing as a 500.
 pub(crate) struct ApiJson<T>(pub(crate) T);
 
 /// The only JSON spelling of an escaped NUL; a raw 0x00 byte is a syntax
@@ -235,6 +240,40 @@ fn find_nul(value: &serde_json::Value, path: String) -> Option<NulSite> {
 }
 
 impl NulSite {
+    /// RT-166: true when the site sits inside a transaction step's document
+    /// body — the `doc` of insert/replace, the `docs` of insertMany/upsertMany,
+    /// or the `fields` of patch. Those shapes re-validate through
+    /// `validate_doc` before any bind on the shared write path, which answers
+    /// `SCHEMA_VIOLATION` naming the field path — what the WS transport
+    /// already answers for the same write. The extractor's generic
+    /// `BAD_REQUEST` would shadow that pinned code, so [`ApiJson`] skips its
+    /// rejection for these sites and lets the write path answer.
+    fn in_doc_body(&self) -> bool {
+        let Some(rest) = self.path.strip_prefix("txn.steps[") else {
+            return false;
+        };
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        let index = &rest[..close];
+        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let after_step = &rest[close + 1..];
+        let Some(segment) = after_step.strip_prefix('.') else {
+            return false;
+        };
+        let (container, tail) = match segment.find(['.', '[']) {
+            Some(pos) => (&segment[..pos], &segment[pos..]),
+            None => (segment, ""),
+        };
+        match container {
+            "doc" | "fields" => true,
+            "docs" => tail.is_empty() || tail.starts_with('['),
+            _ => false,
+        }
+    }
+
     fn message(&self) -> String {
         // A key is never echoed: it would put the NUL itself into the body.
         let subject = if self.is_key {
@@ -289,6 +328,46 @@ mod nul_site_tests {
         let s = site(r#""a\u0000b""#).expect("NUL found");
         assert_eq!(s.path, "");
         assert_eq!(s.message(), format!("\"body\": {TAIL}"));
+    }
+
+    // RT-166: sites inside a txn step's document body (doc / docs / fields)
+    // belong to the RT-012 write-path seam (SCHEMA_VIOLATION), not this
+    // extractor — every other path keeps the extractor's BAD_REQUEST.
+    #[test]
+    fn doc_body_sites_are_left_to_the_write_path_seam() {
+        for path in [
+            "txn.steps[0].doc",
+            "txn.steps[0].doc.title",
+            "txn.steps[0].doc.tags[1]",
+            "txn.steps[12].docs[3]",
+            "txn.steps[12].docs[3].title",
+            "txn.steps[4].fields",
+            "txn.steps[4].fields.title",
+        ] {
+            let site = NulSite {
+                path: path.to_string(),
+                is_key: false,
+            };
+            assert!(site.in_doc_body(), "{path} must be a doc-body site");
+        }
+        for path in [
+            "txn.steps[0].table",
+            "txn.steps[0].id",
+            "txn.steps[0]",
+            "txn.steps[]",
+            "txn.steps[a].doc.title",
+            "txn.steps[0].docsOnly.title",
+            "txn.steps[0].documentation.title",
+            "txn",
+            "adminKey",
+            "",
+        ] {
+            let site = NulSite {
+                path: path.to_string(),
+                is_key: true,
+            };
+            assert!(!site.in_doc_body(), "{path} must NOT be a doc-body site");
+        }
     }
 
     #[test]
@@ -421,7 +500,9 @@ where
         let bytes = axum::body::to_bytes(body, usize::MAX)
             .await
             .map_err(|_| RtDbError::bad_request("Failed to buffer the request body"))?;
-        if let Some(site) = nul_site(&bytes) {
+        if let Some(site) = nul_site(&bytes)
+            && !site.in_doc_body()
+        {
             return Err(RtDbError::bad_request(site.message()));
         }
         // `Json` keeps every other decision (content type, parse, unknown
@@ -510,6 +591,33 @@ pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             state,
             host_surface_guard,
         ))
+        // IMP-027: auth-first ordering on the compressed API router — a request
+        // carrying NO credential (no explicit bearer, no session cookie)
+        // answers 401 here, before any handler's body extractor can reject a
+        // malformed body with 400, mirroring how `/admin/*` answers
+        // unauthenticated calls before parsing. Presence only: resolution and
+        // authorization stay in `authed`, so a garbage body plus an
+        // unresolvable bearer keeps its 400 body-parse answer. The two
+        // `/share/{token}` GETs are the exception — the grant token IS the
+        // credential.
+        .route_layer(axum::middleware::from_fn(require_credential))
+}
+
+/// IMP-027: see the `route_layer` wiring in `http_api_routes` — rejects a
+/// request that carries no explicit bearer and no session cookie with 401
+/// before body parsing, except the public `/share/{token}` GETs.
+async fn require_credential(
+    request: Request,
+    next: axum::middleware::Next,
+) -> Result<Response, RtDbError> {
+    let headers = request.headers();
+    if !request.uri().path().starts_with("/share/")
+        && explicit_bearer(headers).is_none()
+        && crate::auth::cookie::session_cookie(headers).is_none()
+    {
+        return Err(RtDbError::unauthorized("missing bearer token"));
+    }
+    Ok(next.run(request).await)
 }
 
 pub(crate) async fn stamp_admission_epoch(
@@ -873,8 +981,8 @@ pub(crate) use data::{batch_query_handler, mutate_batch_handler, mutate_handler,
 // structs; production code consumes them through `data::` directly.
 #[cfg(test)]
 pub(crate) use data::{
-    BatchMutateOutcome, BatchMutateRequest, BatchMutateResponse, BatchQueryOutcome,
-    BatchQueryRequest, BatchQueryResponse,
+    BatchMutateEntry, BatchMutateOutcome, BatchMutateRequest, BatchMutateResponse,
+    BatchQueryOutcome, BatchQueryRequest, BatchQueryResponse,
 };
 pub(crate) use schedule::{
     cancel_handler, claim_schedules_handler, complete_schedule_handler, fail_schedule_handler,

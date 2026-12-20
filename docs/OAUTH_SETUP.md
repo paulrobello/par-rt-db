@@ -535,6 +535,11 @@ or integrate with par-rt-db:
   the direct peer address (ten times the per-IP limit) bounds a caller that
   rotates `X-Forwarded-For` or `CF-Connecting-IP`; behind a tunnel every user
   shares the tunnel's peer address, so that bucket is an aggregate ceiling.
+  The same peer bucket now guards the whole unauthenticated capability
+  family: `/auth/state/revoke`, `/auth/session/revoke` + `/auth/session/verify`,
+  `/auth/enroll`, `/auth/anonymous`, admin login, and the public storage/share
+  reads — every route that keys a limiter on forwarded headers charges the
+  direct peer at ten times its own per-IP limit.
 - **IdP responses are bounded.** The server reads at most 64 KB of an IdP's
   token or userinfo response and 256 KB of a JWKS document, and answers
   `400` for an oversize body. Profile logins and display names are

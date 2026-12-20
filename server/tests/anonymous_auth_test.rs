@@ -92,10 +92,18 @@ fn collect_notes() -> Query {
     }
 }
 
-/// Mints an anonymous session via the live HTTP endpoint and returns the token.
-async fn mint_anon(addr: std::net::SocketAddr) -> String {
+/// Mints an anonymous session via the live HTTP endpoint and returns the
+/// token. RT-173: the mint names an OPTED-IN throwaway database (torn down by
+/// `wrap_test_db`), since the per-db anonymous-access toggle gates the mint.
+async fn mint_anon(state: &std::sync::Arc<AppState>, addr: std::net::SocketAddr) -> String {
+    let db = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, &db)
+        .await
+        .expect("create anon-mint db");
+    opt_in_anonymous(&state.pool, &db).await;
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/auth/anonymous"))
+        .json(&json!({ "db": db.as_str() }))
         .send()
         .await
         .expect("POST /auth/anonymous");
@@ -115,8 +123,13 @@ async fn anonymous_mints_session_and_authorizes() -> anyhow::Result<()> {
     let state = anon_enabled_state().await;
     let addr = spawn_app(state.clone()).await;
 
+    // RT-173: the mint names an opted-in database.
+    let db_mint = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, &db_mint).await?;
+    opt_in_anonymous(&state.pool, &db_mint).await;
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/auth/anonymous"))
+        .json(&json!({ "db": db_mint.as_str() }))
         .send()
         .await?;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
@@ -186,7 +199,7 @@ async fn opt_in_anonymous(pool: &sqlx::PgPool, db: &str) {
 async fn sec103_anon_authorized_for_a_rejected_for_b() -> anyhow::Result<()> {
     let state = anon_enabled_state().await;
     let addr = spawn_app(state.clone()).await;
-    let token = mint_anon(addr).await;
+    let token = mint_anon(&state, addr).await;
     let principal = resolve_bearer(&state.pool, &token).await?;
 
     let db_a = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
@@ -221,7 +234,7 @@ async fn sec103_anon_authorized_for_a_rejected_for_b() -> anyhow::Result<()> {
 async fn sec103_anon_session_uses_short_ttl() -> anyhow::Result<()> {
     let state = anon_enabled_state().await;
     let addr = spawn_app(state.clone()).await;
-    let token = mint_anon(addr).await;
+    let token = mint_anon(&state, addr).await;
 
     // The minted session row's expires_at should be ~1 day out (not ~30).
     // `anonymous_session_ttl_days` defaults to 1 in test_config.
@@ -260,11 +273,20 @@ async fn sec103_anon_mint_is_ip_rate_limited() -> anyhow::Result<()> {
     let state = AppState::new(pool, config, test_hot());
     let addr = spawn_app(state.clone()).await;
 
+    // RT-173: every mint names an opted-in database.
+    let db_mint = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, &db_mint).await?;
+    opt_in_anonymous(&state.pool, &db_mint).await;
+
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/auth/anonymous");
     // First 2 calls within the same minute are allowed.
     for i in 0..2 {
-        let resp = client.post(&url).send().await?;
+        let resp = client
+            .post(&url)
+            .json(&json!({ "db": db_mint.as_str() }))
+            .send()
+            .await?;
         assert_eq!(
             resp.status(),
             reqwest::StatusCode::OK,
@@ -273,7 +295,11 @@ async fn sec103_anon_mint_is_ip_rate_limited() -> anyhow::Result<()> {
         );
     }
     // Third call in the same minute is denied with 429 RATE_LIMITED.
-    let resp = client.post(&url).send().await?;
+    let resp = client
+        .post(&url)
+        .json(&json!({ "db": db_mint.as_str() }))
+        .send()
+        .await?;
     assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     // Retry-After header is present (the limiter surfaces a positive hint).
     assert!(
@@ -315,7 +341,7 @@ async fn anonymous_disabled_returns_forbidden() -> anyhow::Result<()> {
 async fn anonymous_owns_its_inserted_docs() -> anyhow::Result<()> {
     let state = anon_enabled_state().await;
     let addr = spawn_app(state.clone()).await;
-    let token = mint_anon(addr).await;
+    let token = mint_anon(&state, addr).await;
     let anon = resolve_bearer(&state.pool, &token).await?;
     let anon_uid = match &anon {
         Principal::User { user_id, .. } => user_id.clone(),

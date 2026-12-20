@@ -2327,3 +2327,191 @@ async fn eval_expr_rejects_constraint_violating_result() {
     assert_eq!(get_doc(&db, "u", &id).await["n"], 1);
     drop_db(&db).await;
 }
+
+// RT-107: a machine token's `tables` allowlist used to stay bound to the NAME
+// across renameTable (another table renamed into the scoped name inherited the
+// grant) and dropTable (dangling names). The allowlist now follows the rename,
+// and a drop prunes the entry — revoking a token whose list empties rather
+// than leaving it unrestricted. Unrelated tokens are untouched.
+#[tokio::test]
+async fn rename_table_and_drop_table_track_token_allowlists() {
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{
+              "alpha":{"fields":{"v":{"type":"string"}},"indexes":[]},
+              "beta":{"fields":{"v":{"type":"string"}},"indexes":[]},
+              "gamma":{"fields":{"v":{"type":"string"}},"indexes":[]}}}"#,
+    )
+    .await;
+    use rtdb_server::auth::tokens::mint_token_with_schema_read;
+    let mint = |name: &str, tables: &[&str]| {
+        let owned: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
+        let pool = &db.state.pool;
+        let db_name = db.name.clone();
+        let name = name.to_string();
+        async move {
+            mint_token_with_schema_read(
+                pool,
+                &db_name,
+                &name,
+                None,
+                false,
+                Some(&owned),
+                None,
+                false,
+            )
+            .await
+            .expect("mint token")
+        }
+    };
+    let (id_a, _) = mint("tok_a", &["alpha"]).await;
+    let (id_b, _) = mint("tok_b", &["beta"]).await;
+    let _ = mint("tok_g", &["gamma"]).await;
+
+    // renameTable carries the allowlist with the table.
+    migrate(
+        &db,
+        r#"{"directives":[{"op":"renameTable","from":"alpha","to":"alpha2"}]}"#,
+    )
+    .await;
+    let (tables,): (Option<Vec<String>>,) =
+        sqlx::query_as("SELECT tables FROM rtdb_auth.machine_tokens WHERE id = $1")
+            .bind(&id_a)
+            .fetch_one(&db.state.pool)
+            .await
+            .expect("token row");
+    assert_eq!(tables, Some(vec!["alpha2".to_string()]));
+
+    // Keep the harness's plan input in step with the applied rename, and
+    // mirror the stored-meta update production's committer arm performs so
+    // the next migrate's plan/apply reads the renamed table.
+    let def = db.schema.tables.remove("alpha").expect("alpha");
+    db.schema.tables.insert("alpha2".to_string(), def);
+    let stored = serde_json::to_value(&db.schema).expect("serialize schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{}\".meta SET value = $1 WHERE key = 'schema'",
+        db.name
+    )))
+    .bind(&stored)
+    .execute(&db.state.pool)
+    .await
+    .expect("update stored schema");
+
+    // dropTable prunes the entry; a token whose list empties is revoked (an
+    // empty list must never mean unrestricted), and other tokens are intact.
+    migrate(
+        &db,
+        r#"{"directives":[{"op":"dropTable","name":"alpha2"}]}"#,
+    )
+    .await;
+    let (tables_a, revoked_a): (Option<Vec<String>>, bool) =
+        sqlx::query_as("SELECT tables, revoked FROM rtdb_auth.machine_tokens WHERE id = $1")
+            .bind(&id_a)
+            .fetch_one(&db.state.pool)
+            .await
+            .expect("token row");
+    assert_eq!(tables_a, Some(Vec::new()), "pruned to empty, not NULL");
+    assert!(revoked_a, "an emptied allowlist revokes the token");
+    let (tables_b, revoked_b): (Option<Vec<String>>, bool) =
+        sqlx::query_as("SELECT tables, revoked FROM rtdb_auth.machine_tokens WHERE id = $1")
+            .bind(&id_b)
+            .fetch_one(&db.state.pool)
+            .await
+            .expect("token row");
+    assert_eq!(tables_b, Some(vec!["beta".to_string()]));
+    assert!(!revoked_b);
+
+    // machine_tokens is a shared table the db drop does not clean — remove
+    // this test's own rows so the census stays clean.
+    sqlx::query("DELETE FROM rtdb_auth.machine_tokens WHERE id = ANY($1)")
+        .bind(vec![id_a, id_b])
+        .execute(&db.state.pool)
+        .await
+        .expect("clean token rows");
+    drop_db(&db).await;
+}
+
+// RT-108: changeType used to refuse every Optional source ("cast ToString is
+// not valid for t.k"), yet every additive push adds fields as optional, so no
+// late-added field could ever be retyped. Present values coerce, an explicit
+// null stays null, an absent key stays absent, and only carriers are reported.
+#[tokio::test]
+async fn change_type_optional_field_casts_present_values_and_keeps_nulls() {
+    let db = setup_db_with_schema(
+        r#"{"tables":{"t":{"fields":{
+              "k":{"type":"optional","inner":{"type":"number"}},
+              "m":{"type":"optional","inner":{"type":"number"}},
+              "r":{"type":"number"}},
+            "indexes":[{"name":"by_k","fields":["k"]}]}}}"#,
+    )
+    .await;
+    let with_value = insert_doc(&db, "t", r#"{"k":3.5,"r":1}"#).await;
+    let with_null = insert_doc(&db, "t", r#"{"k":null,"m":null,"r":2}"#).await;
+    let absent = insert_doc(&db, "t", r#"{"r":3}"#).await;
+    let fx = migrate(
+        &db,
+        r#"{"directives":[{"op":"changeType","table":"t","field":"k",
+             "to":{"type":"optional","inner":{"type":"string"}},"cast":"toString"}]}"#,
+    )
+    .await;
+    let report = fx
+        .reports
+        .iter()
+        .find(|r| r.op == "changeType")
+        .expect("changeType report");
+    assert_eq!(
+        report.affected_rows, 1,
+        "only the value-carrier is a carrier"
+    );
+    assert_eq!(get_doc(&db, "t", &with_value).await["k"], "3.5");
+    let null_doc = get_doc(&db, "t", &with_null).await;
+    assert!(
+        null_doc.get("k").is_none() || null_doc["k"].is_null(),
+        "an explicit null stays null: {null_doc}"
+    );
+    assert!(
+        get_doc(&db, "t", &absent).await.get("k").is_none(),
+        "an absent key stays absent"
+    );
+    drop_db(&db).await;
+}
+
+// RT-164: push used to reject a computed int64 field built with `cast`
+// `toInt64` ("produces a number, which the field type does not accept"), and
+// had it been accepted the interpreter's JSON-integer result would have failed
+// every write, because int64's wire form is the canonical decimal STRING. The
+// push now validates, the insert stamps the string form, and the push-time
+// computed backfill stamps existing rows the same way.
+#[tokio::test]
+async fn computed_int64_cast_field_stamps_and_backfills_decimal_strings() {
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"t":{"fields":{"out":{"type":"optional","inner":{"type":"int64"}},
+             "n":{"type":"optional","inner":{"type":"number"}}}}}}"#,
+    )
+    .await;
+    let existing = insert_doc(&db, "t", r#"{"n":1.5}"#).await;
+
+    // A later additive push introduces the computed entry; the push backfills
+    // every existing row.
+    let with_computed: SchemaDef = serde_json::from_str(
+        r#"{"tables":{"t":{"fields":{"out":{"type":"optional","inner":{"type":"int64"}},
+             "n":{"type":"optional","inner":{"type":"number"}}},
+           "computed":{"out":{"op":"cast","to":"toInt64","value":{"op":"literal","value":"42"}}}}}}"#,
+    )
+    .expect("parse second schema");
+    push_schema(&db.state.pool, db.name.as_str(), with_computed.clone())
+        .await
+        .expect("push with a computed int64 cast field");
+    // Keep the harness's in-memory schema in step so the follow-up write
+    // runs the new computed map (the harness holds the original schema).
+    db.schema = with_computed;
+    let backfilled = get_doc(&db, "t", &existing).await;
+    assert_eq!(backfilled["out"], serde_json::json!("42"));
+
+    // The write path stamps the same decimal-string form for new rows.
+    let fresh = insert_doc(&db, "t", r#"{}"#).await;
+    assert_eq!(
+        get_doc(&db, "t", &fresh).await["out"],
+        serde_json::json!("42")
+    );
+    drop_db(&db).await;
+}

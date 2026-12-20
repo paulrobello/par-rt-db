@@ -87,6 +87,7 @@ pub(in crate::committer) async fn handle_reaper(
                     write_set: &mut write_set,
                     visited: &mut visited,
                     force_hard: true,
+                    caller: crate::txn::CascadeCaller::System,
                 };
                 if let Err(e) =
                     crate::txn::delete_row_cascade(&mut cctx, table_name, &id, &mut cascade_rows)

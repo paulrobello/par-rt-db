@@ -95,22 +95,22 @@ async fn sec005_pg_backed_ip_buckets_are_route_namespaced() -> anyhow::Result<()
     };
 
     for _ in 0..11 {
-        let _ = limiter.check(key("storage"), 10).await;
+        let _ = limiter.check(key("storage"), 10, 1).await;
     }
     assert!(
         matches!(
-            limiter.check(key("storage"), 10).await,
+            limiter.check(key("storage"), 10, 1).await,
             RateDecision::Denied { .. }
         ),
         "the storage budget for this IP must be exhausted"
     );
     assert_eq!(
-        limiter.check(key("admin_login"), 10).await,
+        limiter.check(key("admin_login"), 10, 1).await,
         RateDecision::Allowed,
         "SEC-005: exhausting one route's per-IP budget must not spend another's"
     );
     assert_eq!(
-        limiter.check(key("anon_mint"), 10).await,
+        limiter.check(key("anon_mint"), 10, 1).await,
         RateDecision::Allowed
     );
     Ok(())
@@ -151,14 +151,14 @@ async fn arc007_approx_limiters_converge_within_two_sync_windows() -> anyhow::Re
     // both replicas been checking the same synchronous counter.
     for i in 1..=3 {
         assert_eq!(
-            replica_a.check(key.clone(), limit).await,
+            replica_a.check(key.clone(), limit, 1).await,
             RateDecision::Allowed,
             "replica A request {i} is within its own local budget"
         );
     }
     for i in 1..=3 {
         assert_eq!(
-            replica_b.check(key.clone(), limit).await,
+            replica_b.check(key.clone(), limit, 1).await,
             RateDecision::Allowed,
             "replica B request {i} is within its own local budget"
         );
@@ -212,7 +212,7 @@ async fn arc007_approx_limiters_converge_within_two_sync_windows() -> anyhow::Re
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             if matches!(
-                replica.check(key.clone(), limit).await,
+                replica.check(key.clone(), limit, 1).await,
                 RateDecision::Denied { .. }
             ) {
                 break;
@@ -579,5 +579,384 @@ async fn patched_rate_limits_apply_on_next_request_without_restart() -> anyhow::
             }
         }
     }
+    Ok(())
+}
+
+// ==== RT-090 / RT-122 / RT-124 / RT-172: the per-peer-address bucket ====
+//
+// Shaped after the campaign repros: on the shipped compose
+// (`RTDB_TRUSTED_PROXY=true`, `RTDB_TRUSTED_PROXY_CIDRS` empty) the per-IP
+// key is derived from caller-chosen forwarding headers, so rotating
+// `X-Forwarded-For` minted a fresh bucket per request and any limiter keyed
+// only on it was decorative. Each test below sets a small per-IP limit with
+// a trusted proxy and proves the peer-address bucket
+// (`limit * PEER_IP_RPM_MULTIPLIER`) denies from the same peer even though
+// every request carries a fresh header key. The distinct-legitimate-peer
+// independence property is pinned at the mechanism level by the unit tests
+// on `check_ip_with_peer` — a single reqwest client cannot vary the TCP
+// peer, only the headers.
+
+async fn spawn_with(
+    config: rtdb_server::config::Config,
+) -> anyhow::Result<(std::sync::Arc<rtdb_server::AppState>, SocketAddr)> {
+    let pool = crate::common::test_pool(&config.database_url)
+        .await
+        .expect("connect to test postgres");
+    rtdb_server::db::bootstrap(&pool)
+        .await
+        .expect("bootstrap rtdb_auth");
+    let state = rtdb_server::AppState::new(pool, config, crate::common::test_hot());
+    let addr = spawn_app(state.clone()).await;
+    Ok((state, addr))
+}
+
+// RT-090 (HIGH): POST /admin/login brute-force limit is bypassed by rotating
+// X-Forwarded-For. With limit 1 the peer ceiling is 10: the first 10 rotated
+// guesses still reach the key compare (401), then the peer bucket denies
+// before the compare. On the pre-fix code every request landed in a fresh
+// per-IP bucket, so all 12 answered 401 and this test failed at the 429
+// assertions.
+#[tokio::test]
+async fn rt090_rotating_xff_cannot_escape_the_admin_login_peer_bucket() -> anyhow::Result<()> {
+    let mut config = crate::common::test_config();
+    config.trusted_proxy = true;
+    config.limits.admin_per_ip_rpm = 1;
+    let (_state, addr) = spawn_with(config).await?;
+    let client = reqwest::Client::new();
+
+    let mut statuses = Vec::new();
+    for i in 0..12 {
+        let resp = client
+            .post(format!("http://{addr}/admin/login"))
+            .header("x-forwarded-for", format!("10.0.0.{i}"))
+            .json(&serde_json::json!({"adminKey": "wrong"}))
+            .send()
+            .await?;
+        statuses.push(resp.status().as_u16());
+    }
+
+    assert_eq!(
+        &statuses[..10],
+        &[401u16; 10],
+        "each rotated guess below the peer ceiling reaches the key compare"
+    );
+    assert!(
+        statuses[10..].iter().all(|s| *s == 429),
+        "past the peer ceiling ({statuses:?}) every further rotated guess must be denied"
+    );
+    Ok(())
+}
+
+// RT-122: public GET /storage/{id} per-IP limiter bypassed by rotating
+// X-Forwarded-For. Limit 2 -> peer ceiling 20: twenty rotated GETs are
+// served, the 21st is 429.
+#[tokio::test]
+async fn rt122_rotating_xff_cannot_escape_the_storage_serve_peer_bucket() -> anyhow::Result<()> {
+    let mut config = crate::common::test_config();
+    config.trusted_proxy = true;
+    config.limits.storage_per_ip_rpm = 2;
+    let (state, addr) = spawn_with(config).await?;
+    let db = fresh_db(&state).await;
+    let client = reqwest::Client::new();
+    let token_resp = admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({"db": db, "name": "rt122"}),
+    )
+    .await;
+    assert_eq!(token_resp.status(), reqwest::StatusCode::OK);
+    let token_body: serde_json::Value = token_resp.json().await?;
+    let token = token_body["token"].as_str().expect("token").to_string();
+    let id: String = reqwest::Client::new()
+        .post(format!("http://{addr}/api/storage/{db}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "text/plain")
+        .body("hello")
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?["id"]
+        .as_str()
+        .expect("blob id")
+        .to_string();
+
+    let mut statuses = Vec::new();
+    for i in 0..21 {
+        let resp = client
+            .get(format!("http://{addr}/storage/{id}"))
+            .header("x-forwarded-for", format!("10.9.{}.{}", i / 250, i % 250))
+            .send()
+            .await?;
+        statuses.push(resp.status().as_u16());
+    }
+
+    assert_eq!(
+        &statuses[..20],
+        &[200u16; 20],
+        "each rotated GET below the peer ceiling is served"
+    );
+    assert_eq!(statuses[20], 429, "the 21st rotated GET must be denied");
+    Ok(())
+}
+
+// RT-172 (share read): GET /share/{token} rides the same storage limiter and
+// now the same peer bucket. Limit 2 -> peer ceiling 20; the token is garbage
+// (the limiter runs before grant resolution, so denials are observable 429s).
+#[tokio::test]
+async fn rt172_rotating_xff_cannot_escape_the_share_read_peer_bucket() -> anyhow::Result<()> {
+    let mut config = crate::common::test_config();
+    config.trusted_proxy = true;
+    config.limits.storage_per_ip_rpm = 2;
+    config.storage.share_grants_enabled = true;
+    let (_state, addr) = spawn_with(config).await?;
+    let client = reqwest::Client::new();
+
+    let mut statuses = Vec::new();
+    for i in 0..21 {
+        let resp = client
+            .get(format!("http://{addr}/share/abc"))
+            .header("x-forwarded-for", format!("10.1.0.{i}"))
+            .send()
+            .await?;
+        statuses.push(resp.status().as_u16());
+    }
+
+    assert!(
+        statuses[..20].iter().all(|s| *s != 429),
+        "each rotated share read below the peer ceiling must not be limited"
+    );
+    assert_eq!(
+        statuses[20], 429,
+        "the 21st rotated share read must be denied"
+    );
+    Ok(())
+}
+
+// RT-124: POST /auth/anonymous per-IP mint limit bypassed by rotating
+// X-Forwarded-For. Limit 1 -> peer ceiling 10: ten mints succeed, the 11th
+// is 429 (before the fix all 12 minted).
+#[tokio::test]
+async fn rt124_rotating_xff_cannot_escape_the_anonymous_mint_peer_bucket() -> anyhow::Result<()> {
+    let mut config = crate::common::test_config();
+    config.trusted_proxy = true;
+    config.auth_anonymous_enabled = true;
+    config.limits.anonymous_per_ip_rpm = 1;
+    let (state, addr) = spawn_with(config).await?;
+    // RT-173: every mint names an opted-in database.
+    let db_mint = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, &db_mint).await?;
+    sqlx::query("UPDATE rtdb_auth.databases SET anonymous_enabled = TRUE WHERE name = $1")
+        .bind(db_mint.as_str())
+        .execute(&state.pool)
+        .await?;
+    let client = reqwest::Client::new();
+
+    let mut statuses = Vec::new();
+    for i in 0..12 {
+        let resp = client
+            .post(format!("http://{addr}/auth/anonymous"))
+            .header("x-forwarded-for", format!("10.7.0.{i}"))
+            .json(&serde_json::json!({ "db": db_mint.as_str() }))
+            .send()
+            .await?;
+        statuses.push(resp.status().as_u16());
+    }
+
+    assert_eq!(
+        &statuses[..10],
+        &[200u16; 10],
+        "each rotated mint below the peer ceiling succeeds"
+    );
+    assert!(
+        statuses[10..].iter().all(|s| *s == 429),
+        "past the peer ceiling ({statuses:?}) minting must be denied"
+    );
+    Ok(())
+}
+
+// RT-172 (enroll): POST /auth/enroll carries the anonymous per-IP ceiling
+// under the distinct `enroll` route key; the peer bucket bounds it the same
+// way. Limit 1 -> peer ceiling 10; the grant is garbage — the limiter runs
+// before redemption, so the 429s are observable.
+#[tokio::test]
+async fn rt172_rotating_xff_cannot_escape_the_enroll_peer_bucket() -> anyhow::Result<()> {
+    let mut config = crate::common::test_config();
+    config.trusted_proxy = true;
+    config.limits.anonymous_per_ip_rpm = 1;
+    let (_state, addr) = spawn_with(config).await?;
+    let client = reqwest::Client::new();
+
+    let mut statuses = Vec::new();
+    for i in 0..12 {
+        let resp = client
+            .post(format!("http://{addr}/auth/enroll"))
+            .header("x-forwarded-for", format!("10.4.0.{i}"))
+            .json(&serde_json::json!({"grant": "garbage"}))
+            .send()
+            .await?;
+        statuses.push(resp.status().as_u16());
+    }
+
+    assert!(
+        statuses[..10].iter().all(|s| *s != 429),
+        "each rotated redemption below the peer ceiling must not be limited"
+    );
+    assert!(
+        statuses[10..].iter().all(|s| *s == 429),
+        "past the peer ceiling ({statuses:?}) redemption must be denied"
+    );
+    Ok(())
+}
+
+// RT-120: a batch is charged one rate-limit unit per ENTRY, not one per
+// request. With perTokenRpm=3, a 5-query batch cannot fit in a whole window and
+// is denied outright (429); a 3-query batch spends exactly the window; the next
+// single query is denied because the budget is spent. On the pre-fix behavior
+// the first assertion fails: every request charged 1, so the 5-query batch
+// returned 200.
+#[tokio::test]
+async fn batch_query_is_charged_one_unit_per_entry() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
+    let state = test_state_with_rate_limits(3, 0).await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let (_, token) = mint_token(addr, &name).await;
+
+    // Five queries against a three-per-minute budget: denied whole, 429 with
+    // the standard envelope.
+    let queries: Vec<serde_json::Value> = (0..5)
+        .map(|_| serde_json::json!({"table": "workItems"}))
+        .collect();
+    let resp = api_post(
+        addr,
+        "/api/query-batch",
+        &token,
+        json!({"db": name, "queries": queries}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "a batch whose entry count exceeds the whole per-token window is denied"
+    );
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], json!("RATE_LIMITED"));
+
+    // Exactly the window: admitted once, and it consumes the budget.
+    let queries: Vec<serde_json::Value> = (0..3)
+        .map(|_| serde_json::json!({"table": "workItems"}))
+        .collect();
+    let resp = api_post(
+        addr,
+        "/api/query-batch",
+        &token,
+        json!({"db": name, "queries": queries}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // The window is spent: even a single query is denied now.
+    let resp = api_post(
+        addr,
+        "/api/query",
+        &token,
+        json!({"db": name, "query": {"table": "workItems"}}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "the batch consumed the window, so a single query is denied"
+    );
+
+    Ok(())
+}
+
+// RT-120 mirror for the write transport: a 3-entry mutate-batch charges all 3
+// units of the per-token budget, so a following single /api/mutate is denied.
+// Pre-fix, the batch charged 1 and the mutate succeeded.
+#[tokio::test]
+async fn batch_mutate_is_charged_one_unit_per_entry() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
+    let state = test_state_with_rate_limits(3, 0).await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let (_, token) = mint_token(addr, &name).await;
+
+    let entry = json!({"txn": insert_work_item_txn()});
+    let txns: Vec<serde_json::Value> = (0..3).map(|_| entry.clone()).collect();
+    let resp = api_post(
+        addr,
+        "/api/mutate-batch",
+        &token,
+        json!({"db": name, "txns": txns}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "a batch exactly the size of the window is admitted"
+    );
+    let body: serde_json::Value = resp.json().await?;
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r["ok"] == json!(true)));
+
+    // Budget spent by the batch: the next single mutate is denied.
+    let resp = api_post(
+        addr,
+        "/api/mutate",
+        &token,
+        json!({"db": name, "txn": insert_work_item_txn()}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "a 3-entry batch spends the whole per-token budget"
+    );
+
+    Ok(())
+}
+
+// RT-120: the per-db aggregate bucket is also charged per entry — with
+// perDbRpm=2, one token's 2-query batch consumes the db-wide budget and a
+// DIFFERENT token's single query for the same db is denied. Pre-fix the batch
+// charged the db bucket 1, so token B's query succeeded.
+#[tokio::test]
+async fn batch_query_charges_the_per_db_budget_per_entry() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
+    let state = test_state_with_rate_limits(0, 2).await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let (_, token_a) = mint_token(addr, &name).await;
+    let (_, token_b) = mint_token(addr, &name).await;
+
+    let queries: Vec<serde_json::Value> = (0..2)
+        .map(|_| serde_json::json!({"table": "workItems"}))
+        .collect();
+    let resp = api_post(
+        addr,
+        "/api/query-batch",
+        &token_a,
+        json!({"db": name, "queries": queries}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let resp = api_post(
+        addr,
+        "/api/query",
+        &token_b,
+        json!({"db": name, "query": {"table": "workItems"}}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "the batch consumed the shared per-db budget"
+    );
+    assert!(resp.headers().get(reqwest::header::RETRY_AFTER).is_some());
+
     Ok(())
 }

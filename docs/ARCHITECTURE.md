@@ -296,8 +296,11 @@ arm (`handle_scheduled`) executes it via the normal `execute_txn` +
 enqueuer's resolved principal — a user-enqueued job keeps that user's row
 rights (`ownerField` scoping via the stored `EnqueuerIdentity`, re-checked
 against the db allowlist at fire time but deliberately not against session
-liveness, so a recurring job survives logout); system and machine-token
-enqueues fire as the bypass principal. Delivery is at-least-once; one-shot
+liveness, so a recurring job survives logout). A machine-token enqueue
+records the token on the job row and is re-checked live at fire time
+(IMP-050): a revoked, deleted, or expired token — or one whose allowlist no
+longer covers the job's tables — marks the job errored and stops recurrence;
+a still-live token fires as the bypass principal, as does a system enqueue. Delivery is at-least-once; one-shot
 catches up if past due, cron skips missed windows.
 
 **Durable declarative workflows (FM-29, `workflows.rs`)**: the same timer task
@@ -307,8 +310,9 @@ also polls the per-db `workflows` side table and enqueues each due run as a
 `execute_txn` + `subs.fan_out` path — like scheduled jobs, steps fire as the
 enqueuer's resolved principal (SEC-001): a job enqueued by an authenticated
 user keeps that user's row rights at fire time (re-authorized against the
-per-db allowlist, never against session liveness), while a system or
-machine-token enqueue fires as the bypass principal — records the step
+per-db allowlist, never against session liveness), a machine-token enqueue
+is re-checked live at fire time (revoked/expired/narrowed stops the run),
+while a system enqueue fires as the bypass principal — records the step
 outcome, and applies
 `StepRetry` backoff and `sleepBeforeMs` before re-arming. Still at-least-once
 per step; a crash mid-advance leaves the row `running`, and scheduler startup
@@ -571,6 +575,12 @@ single-instance, Postgres-backed under `RTDB_MULTI_INSTANCE`; the per-IP keys
 on the unauthenticated routes (public storage serve, admin login, anonymous
 mint) are namespaced by route as well as address, so a burst against one
 endpoint cannot exhaust another endpoint's budget; the same
+unauthenticated routes that key a limiter on forwarded headers also charge a
+second bucket on the bare TCP peer address at ten times the route's per-IP
+limit whenever `RTDB_TRUSTED_PROXY=true` (RT-090 family), so a caller that
+rotates the forwarding headers hits that aggregate ceiling instead of minting
+fresh per-IP buckets; batch routes charge the limiter one unit per entry, and
+a batch larger than a window's remaining budget is denied whole with 429; the
 limiter also covers inbound WS `Mutate`/`Subscribe` frames (after the per-op
 `authorize` re-run): a denial replies with a `RATE_LIMITED` `MutateErr`/
 `SubscribeErr` carrying `retryAfter` and the connection stays open (schedule and
@@ -1226,12 +1236,23 @@ a shared instance.
   keep the reading current — both are fire-and-forget, never block the client
   or the committer turn, and only re-measure + write the cache (never a
   document write); the warmer skips its tick entirely when no storage cap is
-  configured (default off). The `upload_handler` path uses `current_usage`
-  (TTL-bounded, measure-on-miss) for the exact `used + blob > cap` figure
+  configured (default off), but it always heartbeats the replica's local
+  subscription count into the shared `rtdb.sub_registry` table (per-instance
+  rows keyed by `instance_id`, GC'd past a staleness cutoff) — that registry
+  is what makes the subscription cap db-global under `RTDB_MULTI_INSTANCE`:
+  each check sums the other instances' fresh rows, and the publish runs
+  before the check so a replica pinned at the cap still refreshes its
+  heartbeat instead of aging out of the others' sums. The `upload_handler`
+  path uses `current_usage` (TTL-bounded, measure-on-miss) for the exact
+  `used + blob > cap` figure
   since it is per-HTTP-request, not the serialized committer. Quota-tracked
   uploads serialize on a per-db lock (`UsageCache::upload_lock`) held across the
   streamed body, so each upload samples a baseline that includes every byte an
-  earlier upload committed (RT-005). `delete-db`
+  earlier upload committed (RT-005). Under `RTDB_MULTI_INSTANCE` the baseline
+  skips the per-process cache entirely (a sibling replica's committed bytes
+  are invisible to it) and is always a fresh `SUM(size)` measure (RT-126),
+  stored back so sibling readers benefit; the per-process upload lock still
+  serializes same-replica uploads. `delete-db`
   evicts the entry. `handle_mutate` skips the check for a transaction whose
   every step is a `delete`, a `deleteByQuery` or a read-only precondition
   (`expect*`): it cannot grow the db, and refusing it left an over-cap db no

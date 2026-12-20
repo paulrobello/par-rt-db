@@ -320,14 +320,47 @@ async fn run_admin_stream(
     loop {
         tokio::select! {
             ev = rx.recv() => {
-                let Ok(ev) = ev else { break };
-                if db.as_deref().is_none_or(|d| ev.db == d)
-                    && table.as_deref().is_none_or(|t| ev.table == t)
-                    && send_stream_json(&mut socket, &serde_json::json!({"kind":"op","event":ev}))
+                match ev {
+                    Ok(ev) => {
+                        if db.as_deref().is_none_or(|d| ev.db == d)
+                            && table.as_deref().is_none_or(|t| ev.table == t)
+                            && send_stream_json(&mut socket, &serde_json::json!({"kind":"op","event":ev}))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    // RT-077: a reader that falls behind the broadcast ring
+                    // (Lagged) must not read as an abnormal 1006 — announce
+                    // the gap and keep streaming. Sends are deliberately not
+                    // timeout-wrapped: cancelling a WebSocket send mid-frame
+                    // corrupts the stream, and a stalled reader back-pressures
+                    // here only until it drains, at which point this branch
+                    // announces the gap.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        if send_stream_json(
+                            &mut socket,
+                            &serde_json::json!({"kind":"lagged","missed":missed}),
+                        )
                         .await
                         .is_err()
-                {
-                    break;
+                        {
+                            break;
+                        }
+                    }
+                    // The op feed dies only with the server; answer the same
+                    // `1001 Going Away` the /sync and shutdown paths use so
+                    // the consumer reconnects deliberately.
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: crate::ws::CLOSE_SHUTDOWN,
+                                reason: "op feed closed".into(),
+                            })))
+                            .await;
+                        break;
+                    }
                 }
             }
             _ = gauge_tick.tick() => {

@@ -316,13 +316,19 @@ mod tests {
             serde_json::from_value(fx["mutateBatchRequest"].clone()).expect("mutateBatchRequest");
         assert_eq!(mreq.db, "app1");
         assert_eq!(mreq.txns.len(), 2);
+        // RT-140: entries are raw JSON slots in the envelope; each is decoded
+        // through the per-entry type the handler loop uses.
+        let entry0: crate::http_api::BatchMutateEntry =
+            serde_json::from_value(mreq.txns[0].clone()).expect("mutate-batch entry 0");
         assert_eq!(
-            serde_json::to_value(&mreq.txns[0].txn).unwrap(),
+            serde_json::to_value(&entry0.txn).unwrap(),
             fx["mutateBatchRequest"]["txns"][0]["txn"],
             "mutate-batch entry txn drifted"
         );
-        assert_eq!(mreq.txns[0].idempotency_key.as_deref(), Some("idem-1"));
-        assert!(mreq.txns[1].idempotency_key.is_none());
+        assert_eq!(entry0.idempotency_key.as_deref(), Some("idem-1"));
+        let entry1: crate::http_api::BatchMutateEntry =
+            serde_json::from_value(mreq.txns[1].clone()).expect("mutate-batch entry 1");
+        assert!(entry1.idempotency_key.is_none());
 
         assert_eq!(
             serde_json::to_value(crate::http_api::BatchMutateResponse {

@@ -120,3 +120,47 @@ func TestComputedPushValidationRejectsUndeclaredReference(t *testing.T) {
 		t.Fatalf("got: %s", re.Message)
 	}
 }
+
+// RT-164: an integral interpreter result stores the canonical decimal STRING on
+// an Int64-declared field (through Optional); Number-declared fields and every
+// non-i64 value keep their form (server stamp.rs::normalize_computed_value).
+func TestStampComputedInt64ResultsStoreDecimalStrings(t *testing.T) {
+	cast64 := func(v wire.JSONValue) wire.ValueExpr {
+		return wire.ValueCast{Value: wire.ValueLiteral{Value: v}, To: wire.CastToInt64}
+	}
+	table := &TableDef{
+		Fields: map[string]FieldType{
+			"n":    {Kind: "int64"},
+			"optN": {Kind: "optional", Inner: ptrField(FieldType{Kind: "int64"})},
+			"f":    {Kind: "number"},
+		},
+		Computed: map[string]wire.ValueExpr{
+			"n":    cast64(wire.Number("42")),
+			"optN": cast64(wire.Number("42")),
+			"f":    cast64(wire.Number("42")),
+			"frac": wire.ValueDiv{
+				Left:  wire.ValueLiteral{Value: wire.Number("9")},
+				Right: wire.ValueLiteral{Value: wire.Number("2")},
+			},
+		},
+	}
+	// `frac` is int64-declared: normalization only rewrites i64-shaped results,
+	// so a non-integral f64 arithmetic result passes through untouched.
+	table.Fields["frac"] = FieldType{Kind: "int64"}
+	out, err := stampComputed(table, wire.Object{}, 5)
+	if err != nil {
+		t.Fatalf("stamp: %v", err)
+	}
+	if got, ok := out["n"].(wire.String); !ok || got != "42" {
+		t.Fatalf("int64 computed must store \"42\", got %#v", out["n"])
+	}
+	if got, ok := out["optN"].(wire.String); !ok || got != "42" {
+		t.Fatalf("optional<int64> computed must store \"42\", got %#v", out["optN"])
+	}
+	if _, ok := out["f"].(wire.Number); !ok {
+		t.Fatalf("number-declared computed must keep its number form, got %#v", out["f"])
+	}
+	if got, ok := out["frac"].(wire.Number); !ok || got != "4.5" {
+		t.Fatalf("non-i64 result must pass through, got %#v", out["frac"])
+	}
+}

@@ -29,13 +29,49 @@ pub(in crate::committer) async fn handle_subscribe(
     // `cap + (concurrent subscribers)` of the limit.
     let sub_cap = ctx.hot.load().max_subs_per_db;
     if sub_cap > 0 {
-        let n = ctx.subs.count_for_db(&ctx.db).await;
-        if n >= sub_cap {
+        // RT-121: a re-subscribe of a `query_id` this connection already holds
+        // replaces the subscription in place (`register` overwrites the map
+        // key), so it adds nothing to the count and must be admitted at the
+        // cap — the pre-fix behavior refused it QUOTA_EXCEEDED exactly when a
+        // db was full, while the old subscription kept pushing, leaving the
+        // client with an error for a subscription that was still live.
+        let replacing = ctx.subs.holds(&ctx.db, conn, &query_id).await;
+        let local = ctx.subs.count_for_db(&ctx.db).await;
+        // RT-125: under RTDB_MULTI_INSTANCE the cap is db-global. Subscriptions
+        // register on whichever replica holds the socket and are never
+        // aggregated, so each replica publishes its local count into the
+        // shared `rtdb.sub_registry` table (also heartbeat-refreshed by the
+        // per-db quota warmer) and every check sums the other instances'
+        // fresh rows. The publish runs before the check so a replica pinned at
+        // the cap — every further subscribe refused, so never reaching the
+        // post-register publish — still refreshes its row's heartbeat instead
+        // of aging out of other replicas' sums. A registry read failure fails
+        // open (0) with a warning: the cap stays a guard rail, and a replica
+        // whose registry reads fail is one whose Postgres is failing anyway.
+        let others = if ctx.multi_instance {
+            let _ = ctx
+                .quotas
+                .sub_registry()
+                .publish(&ctx.read_pool, &ctx.instance_id, &ctx.db, local)
+                .await;
+            ctx.quotas
+                .sub_registry()
+                .others_count(&ctx.read_pool, &ctx.instance_id, &ctx.db)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(db = %ctx.db, error = %e, "subscribe: registry read failed, failing open");
+                    0i64
+                }) as usize
+        } else {
+            0
+        };
+        if !replacing && local + 1 + others > sub_cap {
             ctx.metrics
                 .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Subs);
             return Err(RtDbError::quota_exceeded(format!(
                 "db '{}' has {} active subscription(s), limit is {sub_cap}",
-                ctx.db, n
+                ctx.db,
+                local + others
             )));
         }
     }
@@ -106,5 +142,17 @@ pub(in crate::committer) async fn handle_subscribe(
             live,
         )
         .await?;
+    // RT-125: re-assert this replica's row from the live count once the
+    // subscription is actually registered, so the +1 this subscribe added is
+    // visible to other replicas' checks immediately (not just at the next
+    // heartbeat).
+    if ctx.multi_instance && sub_cap > 0 {
+        let registered = ctx.subs.count_for_db(&ctx.db).await;
+        let _ = ctx
+            .quotas
+            .sub_registry()
+            .publish(&ctx.read_pool, &ctx.instance_id, &ctx.db, registered)
+            .await;
+    }
     Ok(())
 }

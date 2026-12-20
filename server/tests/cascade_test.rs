@@ -140,8 +140,9 @@ fn soft_tasks_schema() -> serde_json::Value {
     })
 }
 
-/// parents + owner-gated children (cascade) for the cascade-bypasses-ownerField
-/// test. Children are stamped `userId` on insert (ownerField).
+/// parents + owner-gated children (cascade) for the
+/// cascade-skips-invisible-children tests. Children are stamped `userId` on
+/// insert (ownerField).
 fn owner_cascade_schema() -> serde_json::Value {
     serde_json::json!({
         "tables": {
@@ -151,6 +152,51 @@ fn owner_cascade_schema() -> serde_json::Value {
                     "note": { "type": "string" },
                     "userId": { "type": "string" },
                     "parentId": { "type": "id", "table": "parents", "onDelete": "cascade" }
+                },
+                "indexes": [
+                    { "name": "by_parent", "fields": ["parentId"] },
+                    { "name": "by_user", "fields": ["userId"] }
+                ],
+                "ownerField": "userId"
+            }
+        }
+    })
+}
+
+/// parents + owner-gated children with `onDelete: restrict` for the
+/// restrict-conflict-redaction test (RT-150).
+fn owner_restrict_schema() -> serde_json::Value {
+    serde_json::json!({
+        "tables": {
+            "parents": { "fields": { "title": { "type": "string" } } },
+            "rkids": {
+                "fields": {
+                    "userId": { "type": "string" },
+                    "parentId": { "type": "id", "table": "parents", "onDelete": "restrict" }
+                },
+                "indexes": [
+                    { "name": "by_parent", "fields": ["parentId"] },
+                    { "name": "by_user", "fields": ["userId"] }
+                ],
+                "ownerField": "userId"
+            }
+        }
+    })
+}
+
+/// parents + owner-gated children with an optional-id `onDelete: setNull`
+/// reference for the setNull skip test (RT-151).
+fn owner_set_null_schema() -> serde_json::Value {
+    serde_json::json!({
+        "tables": {
+            "parents": { "fields": { "title": { "type": "string" } } },
+            "nkids": {
+                "fields": {
+                    "userId": { "type": "string" },
+                    "parentId": {
+                        "type": "optional",
+                        "inner": { "type": "id", "table": "parents", "onDelete": "setNull" }
+                    }
                 },
                 "indexes": [
                     { "name": "by_parent", "fields": ["parentId"] },
@@ -889,12 +935,14 @@ async fn soft_deleted_child_is_invisible_to_restrict() {
     let _ = db::drop_database(&pool, &db).await;
 }
 
-// The cascade child lookup bypasses per-row ownerField auth — the FK
-// consequence is deterministic from the schema, not from who deleted the
-// parent. A child owned by alice is cascaded when bob deletes the parent,
-// even though bob could not touch the child directly.
+// RT-151: a user-initiated cascade never destroys a row its caller cannot
+// see. Bob deletes his own parent; alice's ownerField-hidden child survives
+// as an ordinary dangling reference (the read path renders a dangling id as
+// null), while a same-owner control proves the composition still cascades
+// children the deleter CAN see. Old behavior pinned the opposite (the hidden
+// child was hard-deleted) — this test failed before the fix.
 #[tokio::test]
-async fn cascade_child_lookup_bypasses_per_row_owner_auth() {
+async fn cascade_skips_children_the_deleter_cannot_see() {
     let state = crate::common::test_state().await;
     let pool = state.pool.clone();
     let schema = parse_schema(owner_cascade_schema());
@@ -962,7 +1010,7 @@ async fn cascade_child_lookup_bypasses_per_row_owner_auth() {
     // IMP-008: a denied row answers the same NotFound a missing row answers.
     assert_eq!(err.code, rtdb_server::error::ErrorCode::NotFound);
 
-    // But bob's parent delete cascades the child anyway.
+    // Bob's parent delete succeeds, but the invisible child is NOT cascaded.
     let outcome = execute_txn(
         &pool,
         &db,
@@ -977,18 +1025,407 @@ async fn cascade_child_lookup_bypasses_per_row_owner_auth() {
         None,
     )
     .await
-    .expect("parent delete as bob cascades");
+    .expect("parent delete as bob succeeds");
     assert!(
-        outcome
+        !outcome
             .write_set
             .ops
             .iter()
             .any(|op| op.table == "children"),
-        "cascaded child op recorded"
+        "no cascade op for the hidden child"
     );
     assert!(
-        !row_exists(&pool, &db, "children", &child_id).await,
-        "child gone"
+        row_exists(&pool, &db, "children", &child_id).await,
+        "RT-151: alice's hidden child survives bob's parent delete"
+    );
+
+    // Same-owner control: alice's own parent delete still cascades the child
+    // she CAN see — the visibility composition does not over-skip.
+    let parent2 = insert(
+        &pool,
+        &db,
+        &schema,
+        "parents",
+        serde_json::json!({ "title": "p2" }),
+    )
+    .await;
+    let outcome = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "children".into(),
+                doc: serde_json::json!({ "note": "c2", "parentId": parent2 })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("insert child as alice");
+    let own_child = outcome.results[0]["id"].as_str().expect("id").to_string();
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Delete {
+                table: "parents".into(),
+                id: parent2,
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("alice deletes her own parent");
+    assert!(
+        !row_exists(&pool, &db, "children", &own_child).await,
+        "visible child still cascades for its owner"
+    );
+
+    // DeleteByQuery as bob behaves the same: alice's still-live child keeps
+    // its (now dangling) parentId, and a fresh cross-owner edge survives.
+    let parent3 = insert(
+        &pool,
+        &db,
+        &schema,
+        "parents",
+        serde_json::json!({ "title": "p3" }),
+    )
+    .await;
+    let outcome = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "children".into(),
+                doc: serde_json::json!({ "note": "c3", "parentId": parent3 })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("insert child as alice");
+    let child3 = outcome.results[0]["id"].as_str().expect("id").to_string();
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::DeleteByQuery {
+                table: "parents".into(),
+                filter: FilterExpr::In {
+                    field: "title".into(),
+                    values: vec![serde_json::json!("p3")],
+                },
+                limit: None,
+            }],
+        },
+        &bob,
+        None,
+    )
+    .await
+    .expect("deleteByQuery as bob");
+    assert!(
+        row_exists(&pool, &db, "children", &child3).await,
+        "hidden child survives bob's deleteByQuery cascade"
+    );
+
+    let _ = db::drop_database(&pool, &db).await;
+}
+
+// RT-150: the restrict probe stays schema-deterministic — an invisible
+// cross-owner child still blocks the delete (the pinning residual RT-150
+// documents) — but the CONFLICT message never names a child id the deleting
+// caller cannot read (IMP-008). A visible child keeps the deterministic
+// named-id message. Old code interpolated the hidden id into the message, so
+// the `!contains(kid)` assertion failed before the fix.
+#[tokio::test]
+async fn restrict_conflict_redacts_hidden_child_id() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let schema = parse_schema(owner_restrict_schema());
+    let db = setup_db(&pool, schema.clone()).await;
+
+    let parent_id = insert(
+        &pool,
+        &db,
+        &schema,
+        "parents",
+        serde_json::json!({ "title": "p" }),
+    )
+    .await;
+    let alice = PrincipalCtx {
+        user_id: Some("alice".to_string()),
+        email: None,
+        ..Default::default()
+    };
+    let bob = PrincipalCtx {
+        user_id: Some("bob".to_string()),
+        email: None,
+        ..Default::default()
+    };
+    // Alice's hidden restrict child pins bob's parent.
+    let outcome = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "rkids".into(),
+                doc: serde_json::json!({ "userId": "alice", "parentId": parent_id })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("insert alice's restrict child");
+    let kid = outcome.results[0]["id"].as_str().expect("id").to_string();
+
+    let err = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Delete {
+                table: "parents".into(),
+                id: parent_id.clone(),
+            }],
+        },
+        &bob,
+        None,
+    )
+    .await
+    .expect_err("restrict still blocks across owners");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::Conflict);
+    assert!(
+        err.message.contains("rkids.parentId"),
+        "message names the referencing table.field: {err}"
+    );
+    assert!(
+        err.message.contains("is referenced by"),
+        "message keeps the restrict phrasing: {err}"
+    );
+    assert!(
+        !err.message.contains(&kid),
+        "RT-150: the hidden child's id must not appear in the message: {err}"
+    );
+    assert!(
+        err.message.contains("you cannot see"),
+        "hidden conflict explains the redaction: {err}"
+    );
+
+    // Deterministic for a caller who CAN see the child: bob's own restrict
+    // child keeps the named-id message (fresh parent, bob-visible child).
+    let parent2 = insert(
+        &pool,
+        &db,
+        &schema,
+        "parents",
+        serde_json::json!({ "title": "p2" }),
+    )
+    .await;
+    let outcome = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "rkids".into(),
+                doc: serde_json::json!({ "userId": "bob", "parentId": parent2 })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &bob,
+        None,
+    )
+    .await
+    .expect("insert bob's own restrict child");
+    let bob_kid = outcome.results[0]["id"].as_str().expect("id").to_string();
+    let err = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Delete {
+                table: "parents".into(),
+                id: parent2,
+            }],
+        },
+        &bob,
+        None,
+    )
+    .await
+    .expect_err("bob's own restrict child blocks");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::Conflict);
+    assert!(
+        err.message.contains(&bob_kid),
+        "a visible child keeps the deterministic named-id message: {err}"
+    );
+
+    // Alice — who CAN see her child — also gets the named-id message when
+    // the blocking child is hers: the probe result she deletes against is
+    // visible to her. (The blocking child here is alice's kid on parent1.)
+    let err = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Delete {
+                table: "parents".into(),
+                id: parent_id.clone(),
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect_err("restrict blocks for the child's owner too");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::Conflict);
+    assert!(
+        err.message.contains(&kid),
+        "the child's own owner still sees the id: {err}"
+    );
+
+    let _ = db::drop_database(&pool, &db).await;
+}
+
+// RT-151 setNull: bob's parent delete must not patch alice's hidden child —
+// the reference stays intact (dangling). Old code nulled it.
+#[tokio::test]
+async fn set_null_skips_children_the_deleter_cannot_see() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let schema = parse_schema(owner_set_null_schema());
+    let db = setup_db(&pool, schema.clone()).await;
+
+    let parent_id = insert(
+        &pool,
+        &db,
+        &schema,
+        "parents",
+        serde_json::json!({ "title": "p" }),
+    )
+    .await;
+    let alice = PrincipalCtx {
+        user_id: Some("alice".to_string()),
+        email: None,
+        ..Default::default()
+    };
+    let bob = PrincipalCtx {
+        user_id: Some("bob".to_string()),
+        email: None,
+        ..Default::default()
+    };
+    let outcome = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "nkids".into(),
+                doc: serde_json::json!({ "parentId": parent_id })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("insert alice's setNull child");
+    let kid = outcome.results[0]["id"].as_str().expect("id").to_string();
+
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Delete {
+                table: "parents".into(),
+                id: parent_id.clone(),
+            }],
+        },
+        &bob,
+        None,
+    )
+    .await
+    .expect("bob deletes his parent");
+    let doc = get_doc(&pool, &db, &schema, "nkids", &kid, false)
+        .await
+        .expect("alice's child survives");
+    assert_eq!(
+        doc.get("parentId"),
+        Some(&serde_json::json!(parent_id)),
+        "RT-151: the hidden child's reference must not be nulled by another owner's delete"
+    );
+
+    // Same-owner control: alice's own parent delete nulls her visible child.
+    let parent2 = insert(
+        &pool,
+        &db,
+        &schema,
+        "parents",
+        serde_json::json!({ "title": "p2" }),
+    )
+    .await;
+    let outcome = execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "nkids".into(),
+                doc: serde_json::json!({ "parentId": parent2 })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("insert alice's second setNull child");
+    let kid2 = outcome.results[0]["id"].as_str().expect("id").to_string();
+    execute_txn(
+        &pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Delete {
+                table: "parents".into(),
+                id: parent2,
+            }],
+        },
+        &alice,
+        None,
+    )
+    .await
+    .expect("alice deletes her own parent");
+    let doc = get_doc(&pool, &db, &schema, "nkids", &kid2, false)
+        .await
+        .expect("visible child survives its nulling");
+    assert!(
+        doc.get("parentId").is_none() || doc.get("parentId") == Some(&serde_json::Value::Null),
+        "visible child's reference is nulled by its owner's delete: {doc}"
     );
 
     let _ = db::drop_database(&pool, &db).await;

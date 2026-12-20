@@ -153,6 +153,26 @@ tests). The wire shape is unchanged and stays pinned under `migrate_requests`;
 in-memory engines mirror nothing here. Should the string form be removed
 outright, that is an engine-independent outcome and ships with a case.
 
+**Documented decision — the IMP-049 WS step-parse `mutateErr` (2026-12-19,
+adversarial round 4).** A `mutate` frame whose step DSL fails to decode
+(e.g. `expectFields` without the required `value`) is answered by the
+documented per-mutation `mutateErr` envelope — `BAD_REQUEST` naming the
+failing step (`txn.steps[0]` in the message text) — and the connection stays
+open; a frame with no `mutId` keeps the `protocolErr` + 4400 close. This
+ships without a new corpus fixture: the corpus vocabulary is
+transport-agnostic, the DSL-level outcome (`BAD_REQUEST` for exactly that
+step shape) was already pinned by `semantics/txn-field-guard-missing-value.json`
+and the `txn-deadline-invalid-*` cases, and the wire frame shapes are
+unchanged — `mutateErr` and `protocolErr` already live in
+`wire-corpus.json`'s `server_messages`. The violating frame is deliberately
+undecodable by the typed step DSL on every surface (`value` is a required
+field), so a `client_messages` entry carrying it would fail decode on all
+seven runners — the violation is expressible only as raw JSON, which is
+precisely the property under test. The transport behavior (mutateErr frame,
+open socket, protocolErr + 4400 for unattributable frames) is pinned by the
+server integration tests instead (`server/tests/ws_test.rs` and
+`server/tests/adv_r4_ws.rs::imp049_malformed_step_answers_mutate_err_and_keeps_the_socket`).
+
 ## Every wire section must be consumed
 
 Every top-level section in `wire-corpus.json` must be consumed by all seven
@@ -507,7 +527,9 @@ fixture can never disagree with the code that owns the semantics.
   float arithmetic, int64 exactness (decimal-string sums past 2^53 and past
   `i64::MAX`, min/max through the same convention, avg as a plain JSON
   number), booleans (false < true), the plan-time non-numeric rejection of
-  sum/avg, grouped keys ascending with the NULL group last, an all-null
+  sum/avg, grouped keys ascending with the NULL group last, int64 group keys
+  as numerically-ordered decimal strings in both the legacy `{key,value}`
+  and wire-v2 `{keys,values}` shapes (RT-105), an all-null
   group (null value), grouped count, and the wire-v2 multi-op
   `{alias: value}` object. Each row carries the wire schema fragment
   (`fields` + one btree `index`), seed `docs`, the `eq` prefix, the wire

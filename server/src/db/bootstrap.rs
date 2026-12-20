@@ -26,7 +26,8 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 /// statements will be skipped on already-bootstrapped clusters.
 const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "10";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
-const WEBHOOKS_BOOTSTRAP_VERSION: &str = "1";
+// v2 (IMP-039): additive rotation columns on rtdb.webhooks.
+const WEBHOOKS_BOOTSTRAP_VERSION: &str = "2";
 
 /// Reads a stamped bootstrap version; `None` when the marker table (or its
 /// schema) does not exist yet — the first-boot case.
@@ -770,6 +771,19 @@ pub async fn ensure_webhooks_tables(pool: &PgPool) -> Result<(), RtDbError> {
     // `create_webhook` always sets one, so the column is effectively non-null
     // once boot completes.
     sqlx::query("ALTER TABLE rtdb.webhooks ADD COLUMN IF NOT EXISTS secret TEXT")
+        .execute(&mut *tx)
+        .await?;
+
+    // Additive columns (IMP-039): secret-rotation overlap. When
+    // `rotateSecret` replaces `secret`, the outgoing value moves to
+    // `previous_secret` with `rotated_at` set, and `webhook::deliver_one`
+    // signs with both for the configured overlap window so receivers verify
+    // against either key mid-rotation. Nullable so the ALTERs are idempotent
+    // and pre-existing rows survive.
+    sqlx::query("ALTER TABLE rtdb.webhooks ADD COLUMN IF NOT EXISTS previous_secret TEXT")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("ALTER TABLE rtdb.webhooks ADD COLUMN IF NOT EXISTS rotated_at BIGINT")
         .execute(&mut *tx)
         .await?;
 

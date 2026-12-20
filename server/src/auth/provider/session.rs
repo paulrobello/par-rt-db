@@ -67,31 +67,53 @@ impl Caller {
     }
 
     /// Charges this caller's per-route budget: the machine token's own bucket,
-    /// or the client-IP bucket when no valid token was presented.
+    /// or the client-IP bucket when no valid token was presented. RT-172: a
+    /// capability-only caller's IP key is header-derived, so on a
+    /// header-trusting deploy the shared peer bucket also charges the bare
+    /// TCP peer address — a rotating header cannot mint fresh budgets here
+    /// either.
     async fn rate_check(
         &self,
         state: &AppState,
         headers: &HeaderMap,
         addr: std::net::SocketAddr,
         route: &'static str,
+        peer_route: &'static str,
         limit_rpm: u32,
     ) -> crate::rate_limit::RateDecision {
-        let key = match self {
-            Self::Machine(token_id) => crate::rate_limit::RateKey::TokenRoute {
-                route,
-                token_id: token_id.clone(),
-            },
-            Self::CapabilityOnly => crate::rate_limit::RateKey::Ip {
-                route,
-                ip: crate::http_api::client_ip_key(
-                    headers,
-                    addr.ip(),
+        match self {
+            Self::Machine(token_id) => {
+                state
+                    .limits
+                    .rate_limiter
+                    .check(
+                        crate::rate_limit::RateKey::TokenRoute {
+                            route,
+                            token_id: token_id.clone(),
+                        },
+                        limit_rpm,
+                        1,
+                    )
+                    .await
+            }
+            Self::CapabilityOnly => {
+                crate::rate_limit::check_ip_with_peer(
+                    &state.limits.rate_limiter,
                     state.config.trusted_proxy,
-                    &state.config.trusted_proxy_cidrs,
-                ),
-            },
-        };
-        state.limits.rate_limiter.check(key, limit_rpm).await
+                    route,
+                    peer_route,
+                    &crate::http_api::client_ip_key(
+                        headers,
+                        addr.ip(),
+                        state.config.trusted_proxy,
+                        &state.config.trusted_proxy_cidrs,
+                    ),
+                    addr.ip(),
+                    limit_rpm,
+                )
+                .await
+            }
+        }
     }
 
     fn is_machine(&self) -> bool {
@@ -181,7 +203,14 @@ pub(super) async fn session_revoke(
         Err(err) => return err.into_response(),
     };
     match caller
-        .rate_check(&state, &headers, addr, "session_revoke", SESSION_REVOKE_RPM)
+        .rate_check(
+            &state,
+            &headers,
+            addr,
+            "session_revoke",
+            "session_revoke_peer",
+            SESSION_REVOKE_RPM,
+        )
         .await
     {
         crate::rate_limit::RateDecision::Allowed => {}
@@ -348,7 +377,14 @@ pub(super) async fn session_verify(
         Err(err) => return err.into_response(),
     };
     match caller
-        .rate_check(&state, &headers, addr, "session_verify", SESSION_VERIFY_RPM)
+        .rate_check(
+            &state,
+            &headers,
+            addr,
+            "session_verify",
+            "session_verify_peer",
+            SESSION_VERIFY_RPM,
+        )
         .await
     {
         crate::rate_limit::RateDecision::Allowed => {}
@@ -522,14 +558,45 @@ struct AnonymousResponse {
     token: String,
 }
 
+/// The mint request: the database the anonymous principal will operate on.
+/// RT-173 makes it mandatory — a mint naming no database cannot be gated.
+#[derive(Deserialize)]
+pub(super) struct AnonymousMintRequest {
+    db: Option<String>,
+}
+
+/// The single rejection for a mint the per-db gate refuses (no/unknown db, or
+/// the toggle off). Byte-identical to the data-plane authorize message so the
+/// two gates read as one contract.
+fn anonymous_db_rejected() -> Response {
+    RtDbError::forbidden("anonymous access is not enabled for this database").into_response()
+}
+
 pub(super) async fn anonymous(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    body_bytes: axum::body::Bytes,
 ) -> Response {
+    // The boot gate stays first and answers a body-less request exactly as
+    // before, so legacy clients that POST without a body keep seeing the
+    // disabled message rather than a body-parse rejection.
     if !state.config.auth_anonymous_enabled {
         return RtDbError::forbidden("anonymous authentication is disabled").into_response();
     }
+    // RT-173: the body names the database the anonymous principal will work
+    // on. Absent/empty body reads as no database (the per-db gate below
+    // refuses it); malformed JSON is a plain BAD_REQUEST.
+    let body: AnonymousMintRequest = if body_bytes.is_empty() {
+        AnonymousMintRequest { db: None }
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(body) => body,
+            Err(_) => {
+                return RtDbError::bad_request("invalid JSON body").into_response();
+            }
+        }
+    };
     // SEC-103: per-IP rate limit on the unauthenticated mint route. Without
     // it, an attacker can mint unbounded anonymous users/sessions by hitting
     // this endpoint in a loop. The IP key is canonicalized by `client_ip_key`
@@ -544,24 +611,42 @@ pub(super) async fn anonymous(
         &state.config.trusted_proxy_cidrs,
     );
     let limit = state.config.limits.anonymous_per_ip_rpm;
-    if limit > 0 {
-        match state
-            .limits
-            .rate_limiter
-            .check(
-                crate::rate_limit::RateKey::Ip {
-                    route: "anon_mint",
-                    ip: ip_key.clone(),
-                },
-                limit,
-            )
-            .await
-        {
-            crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
-                return RtDbError::rate_limited(retry_after_secs).into_response();
-            }
-            crate::rate_limit::RateDecision::Allowed => {}
+    // RT-124: same rotation shape as RT-090 — on a header-trusting deploy a
+    // rotating X-Forwarded-For mints a fresh bucket per mint, so the shared
+    // peer bucket bounds one peer's minting at 10x the per-IP ceiling.
+    match crate::rate_limit::check_ip_with_peer(
+        &state.limits.rate_limiter,
+        state.config.trusted_proxy,
+        "anon_mint",
+        "anon_mint_peer",
+        &ip_key,
+        addr.ip(),
+        limit,
+    )
+    .await
+    {
+        crate::rate_limit::RateDecision::Denied { retry_after_secs } => {
+            return RtDbError::rate_limited(retry_after_secs).into_response();
         }
+        crate::rate_limit::RateDecision::Allowed => {}
+    }
+    // RT-173 / SEC-103: the per-db anonymous-access toggle gates the MINT,
+    // not only the data plane — a mint naming no database, an unknown
+    // database, or one whose toggle is off used to mint an anonymous user +
+    // session rows anyway (the gate fired only at the first data-plane op).
+    // The failure message is byte-identical to the data-plane one.
+    let Some(db) = body
+        .db
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|db| !db.is_empty())
+    else {
+        return anonymous_db_rejected().into_response();
+    };
+    match crate::auth::db_allows_anonymous(&state.pool, db).await {
+        Ok(true) => {}
+        Ok(false) => return anonymous_db_rejected().into_response(),
+        Err(err) => return err.into_response(),
     }
     let user_id = crate::db::new_id();
     let now = now_ms();

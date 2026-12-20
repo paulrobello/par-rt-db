@@ -594,12 +594,6 @@ pub fn document() -> Value {
         ),
         ("get", "/admin/tokens", "List machine tokens", "Admin"),
         (
-            "patch",
-            "/admin/token/{tokenId}",
-            "Replace a machine token's tables allowlist in place",
-            "Admin",
-        ),
-        (
             "post",
             "/admin/enrollment-grants",
             "Create a host machine-authorization grant",
@@ -962,6 +956,21 @@ pub fn document() -> Value {
         add(&mut paths, path, &[(method, op(summary, tag))]);
     }
 
+    add(
+        &mut paths,
+        "/admin/token/{tokenId}",
+        &[(
+            "patch",
+            body(
+                op(
+                    "Replace a machine token's tables allowlist in place",
+                    "Admin",
+                ),
+                "UpdateTokenRequest",
+            ),
+        )],
+    );
+
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1276,6 +1285,18 @@ fn surface_schemas() -> Value {
         "ChangeRow": {"type": "object", "description": "One durable op-feed row (seq, table, docId, op, doc snapshot)."},
         "StorageMetadata": {"type": "object", "description": "Blob metadata: id, db, filename, content type, size, timestamps."},
         "SignedUrl": {"type": "object", "required": ["url"], "properties": {"url": string_schema(), "expiresAt": int_schema()}},
+        "UpdateTokenRequest": {
+            "type": "object",
+            "required": ["tables"],
+            "additionalProperties": false,
+            "properties": {
+                "tables": {
+                    "type": ["array", "null"],
+                    "items": string_schema(),
+                    "description": "Replacement table allowlist. Null or an empty array removes the restriction."
+                }
+            }
+        },
         "ShareGrant": {"type": "object", "required": ["token"], "properties": {"token": string_schema(), "url": string_schema()}},
         "SharedDoc": {"type": "object", "description": "Exactly the granted row or blob, nothing else."}
     })

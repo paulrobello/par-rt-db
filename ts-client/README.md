@@ -225,8 +225,9 @@ does not apply.
 For a credential-less guest, `useRtDbAuth().signInAnonymous()` (or a plain
 `POST /auth/anonymous` outside React — see
 [React Native / Expo](#react-native-expo)) mints an ephemeral anonymous
-session — gated by the server's `RTDB_AUTH_ANONYMOUS_ENABLED` boot flag (default
-off ⇒ `403`). It sets the same HttpOnly cookie **and** returns the plaintext
+session — the POST carries a JSON body `{"db": <database>}` naming a registered
+database whose anonymous-access toggle is on, and is further gated by the
+server's `RTDB_AUTH_ANONYMOUS_ENABLED` boot flag (default off ⇒ `403`). It sets the same HttpOnly cookie **and** returns the plaintext
 session token for the SDK/bearer path; an anonymous user owns its own documents
 via per-row `ownerField`. The admin client (`RtDbAdminClient`) additionally
 exposes the active-session management surface — `listSessions({ user?, limit? })`
@@ -377,7 +378,8 @@ Per surface:
   `ArrayBuffer` to `upload()` (RN's `fetch` handles both; `Blob` works where
   RN's Blob polyfill is present, `ReadableStream` does not exist in RN).
 - **Auth** — anonymous sign-in is a plain `fetch("…/auth/anonymous", { method:
-  "POST" })`; store the returned `{ token }` in `expo-secure-store` and feed it
+  "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ db }) })`
+  (the body names the database); store the returned `{ token }` in `expo-secure-store` and feed it
   back via `getToken` (this is exactly what `useRtDbAuth().signInAnonymous()`
   does in the browser). The provider-OAuth helpers in `react` use
   `window.open`, which RN does not have — open

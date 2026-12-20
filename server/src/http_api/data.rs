@@ -20,6 +20,30 @@ use crate::query::{Query, QueryResult, compile_query, execute_query};
 use crate::rate_limit::{check_http_rate_limits, check_http_rate_limits_mutate};
 use crate::txn::Transaction;
 
+/// RT-140: parse one batch slot from its raw JSON value. A slot that fails to
+/// deserialize becomes that slot's `BAD_REQUEST` outcome instead of failing
+/// the whole request at the body extractor; the message carries the slot
+/// index and the entry-relative serde path (e.g. `txns[1].txn.steps[0].op`),
+/// mirroring the top-level extractor's path style minus the batch-array root.
+fn parse_batch_slot<T: serde::de::DeserializeOwned>(
+    field: &str,
+    index: usize,
+    value: serde_json::Value,
+) -> Result<T, RtDbError> {
+    match serde_path_to_error::deserialize(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            let path = err.path().to_string();
+            let message = if path.is_empty() {
+                format!("{field}[{index}]: {}", err.inner())
+            } else {
+                format!("{field}[{index}].{path}: {}", err.inner())
+            };
+            Err(RtDbError::bad_request(message))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct QueryRequest {
     db: String,
@@ -49,7 +73,7 @@ pub(crate) async fn query_handler(
         .record_auth_stage_duration(auth_stage_us);
     let principal = authed_result?;
     let rate_limit_started = Instant::now();
-    let rate_limit_result = check_http_rate_limits(&state, &principal, &body.db).await;
+    let rate_limit_result = check_http_rate_limits(&state, &principal, &body.db, 1).await;
     let rate_limit_stage_us = rate_limit_started.elapsed().as_micros() as u64;
     state
         .runtime
@@ -106,7 +130,12 @@ pub(crate) async fn query_handler(
 #[derive(Deserialize)]
 pub(crate) struct BatchQueryRequest {
     pub(crate) db: String,
-    pub(crate) queries: Vec<Query>,
+    /// Raw JSON per slot (RT-140): each entry is parsed individually inside the
+    /// handler loop, so one undeserializable slot becomes that slot's
+    /// `{ok:false, error:BAD_REQUEST}` instead of failing the whole body at the
+    /// extractor. Only envelope-level problems (missing `db`, `queries` not an
+    /// array, over-cap count) still answer a top-level 400.
+    pub(crate) queries: Vec<serde_json::Value>,
 }
 
 /// One slot of a `/api/query-batch` response. `ok` is always present; exactly
@@ -141,9 +170,12 @@ pub(crate) struct BatchQueryResponse {
 /// Fan out over many queries against one db in a single round trip. Auth and
 /// owner resolution run once for the whole request (same db, same principal —
 /// mirrors `query_handler`); each query's outcome lands in its own aligned slot.
-/// A per-query execution error becomes that slot's `{ok:false,error}` and never
-/// fails the batch — only the db-level bearer/authorize gate returns a non-200
-/// for the whole request.
+/// A per-query execution error — including a slot that fails to deserialize
+/// (RT-140) — becomes that slot's `{ok:false,error}` and never fails the batch;
+/// only the request-level gates return a non-200 for the whole request. The
+/// rate-limit charge is one unit per query (RT-120), on both the per-token and
+/// the per-db bucket: a batch whose entry count exceeds a window's remaining
+/// budget is denied whole with 429 (no partial admission).
 pub(crate) async fn batch_query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -174,7 +206,11 @@ pub(crate) async fn batch_query_handler(
         .record_auth_stage_duration(auth_stage_us);
     let principal = authed_result?;
     let rate_limit_started = Instant::now();
-    let rate_limit_result = check_http_rate_limits(&state, &principal, &body.db).await;
+    // RT-120: one rate-limit unit per entry, so perTokenRpm/perDbRpm bound the
+    // batch's work the same as N single-entry requests would.
+    let rate_limit_cost = u32::try_from(body.queries.len()).unwrap_or(u32::MAX);
+    let rate_limit_result =
+        check_http_rate_limits(&state, &principal, &body.db, rate_limit_cost).await;
     let rate_limit_stage_us = rate_limit_started.elapsed().as_micros() as u64;
     state
         .runtime
@@ -191,44 +227,62 @@ pub(crate) async fn batch_query_handler(
     let schema = schema_result?;
     let principal_ctx = principal.row_ctx();
     let mut results = Vec::with_capacity(body.queries.len());
-    for query in &body.queries {
+    for (index, value) in body.queries.into_iter().enumerate() {
+        let query = match parse_batch_slot::<Query>("queries", index, value) {
+            Ok(query) => query,
+            Err(message) => {
+                results.push(BatchQueryOutcome {
+                    ok: false,
+                    result: None,
+                    error: Some(message),
+                });
+                continue;
+            }
+        };
         // Per-query timing: each successful execute_query feeds
         // query_latency individually (mirrors the per-query counter bump).
         let started = Instant::now();
         let started_at_ms = now_ms();
-        let outcome =
-            match execute_query(&state.pool, &body.db, &schema, query, &principal_ctx, false).await
-            {
-                Ok(result) => {
-                    let elapsed_us = started.elapsed().as_micros() as u64;
-                    state.runtime.metrics.record_query_duration(elapsed_us);
-                    state.runtime.metrics.record_query();
-                    record_slow_query_if_threshold(
-                        &state,
-                        &body.db,
-                        query,
-                        &schema,
-                        &principal_ctx,
-                        RequestTimings {
-                            started_at_ms,
-                            elapsed_us,
-                            auth_us: Some(auth_stage_us),
-                            rate_limit_us: Some(rate_limit_stage_us),
-                            schema_us: Some(schema_stage_us),
-                        },
-                    );
-                    BatchQueryOutcome {
-                        ok: true,
-                        result: Some(result),
-                        error: None,
-                    }
+        let outcome = match execute_query(
+            &state.pool,
+            &body.db,
+            &schema,
+            &query,
+            &principal_ctx,
+            false,
+        )
+        .await
+        {
+            Ok(result) => {
+                let elapsed_us = started.elapsed().as_micros() as u64;
+                state.runtime.metrics.record_query_duration(elapsed_us);
+                state.runtime.metrics.record_query();
+                record_slow_query_if_threshold(
+                    &state,
+                    &body.db,
+                    &query,
+                    &schema,
+                    &principal_ctx,
+                    RequestTimings {
+                        started_at_ms,
+                        elapsed_us,
+                        auth_us: Some(auth_stage_us),
+                        rate_limit_us: Some(rate_limit_stage_us),
+                        schema_us: Some(schema_stage_us),
+                    },
+                );
+                BatchQueryOutcome {
+                    ok: true,
+                    result: Some(result),
+                    error: None,
                 }
-                Err(err) => BatchQueryOutcome {
-                    ok: false,
-                    result: None,
-                    error: Some(err),
-                },
-            };
+            }
+            Err(err) => BatchQueryOutcome {
+                ok: false,
+                result: None,
+                error: Some(err),
+            },
+        };
         results.push(outcome);
     }
     Ok(Json(BatchQueryResponse { results }))
@@ -344,6 +398,7 @@ pub(crate) async fn mutate_handler(
         &principal,
         &body.db,
         body.idempotency_key.as_deref(),
+        1,
     )
     .await?;
 
@@ -391,7 +446,10 @@ pub(crate) struct BatchMutateEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BatchMutateRequest {
     pub(crate) db: String,
-    pub(crate) txns: Vec<BatchMutateEntry>,
+    /// Raw JSON per entry (RT-140) — same reasoning as
+    /// [`BatchQueryRequest::queries`]: a single undeserializable entry must not
+    /// fail the whole batch at the extractor.
+    pub(crate) txns: Vec<serde_json::Value>,
 }
 
 /// One slot of a `/api/mutate-batch` response, aligned by position with the
@@ -417,12 +475,15 @@ pub(crate) struct BatchMutateResponse {
 
 /// Fan out over N independent transactions against one db in a single round
 /// trip. Deliberately NOT atomic — an atomic multi-step write is what the txn
-/// DSL is for; this is transport efficiency only. Auth, the read-only gate,
-/// and rate limits run once for the whole request (same db, same principal —
-/// mirrors `batch_query_handler`); each entry executes through the same
-/// `Committers::mutate` path as `/api/mutate`, so subscriptions, op-feed
-/// taps, and per-entry idempotency replay all fire. A per-entry error becomes
-/// that slot's `{ok:false,error}` and never fails the batch — only the
+/// DSL is for; this is transport efficiency only. Auth and the read-only gate
+/// run once for the whole request (same db, same principal — mirrors
+/// `batch_query_handler`); the rate-limit charge is one unit per entry (RT-120)
+/// on both the per-token and the per-db bucket, denying the whole batch with
+/// 429 when the entry count exceeds a window's remaining budget. Each entry
+/// executes through the same `Committers::mutate` path as `/api/mutate`, so
+/// subscriptions, op-feed taps, and per-entry idempotency replay all fire. A
+/// per-entry error — including an entry that fails to deserialize (RT-140) —
+/// becomes that slot's `{ok:false,error}` and never fails the batch — only the
 /// request-level gates return a non-200 for the whole request.
 pub(crate) async fn mutate_batch_handler(
     State(state): State<Arc<AppState>>,
@@ -445,11 +506,25 @@ pub(crate) async fn mutate_batch_handler(
     if principal.is_read_only() {
         return Err(RtDbError::forbidden("read-only token cannot mutate"));
     }
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    // RT-120: one rate-limit unit per entry, so perTokenRpm/perDbRpm bound the
+    // batch's work the same as N single-entry requests would.
+    let rate_limit_cost = u32::try_from(body.txns.len()).unwrap_or(u32::MAX);
+    check_http_rate_limits(&state, &principal, &body.db, rate_limit_cost).await?;
 
     let ctx = principal.row_ctx();
     let mut results = Vec::with_capacity(body.txns.len());
-    for entry in body.txns.into_iter() {
+    for (index, value) in body.txns.into_iter().enumerate() {
+        let entry = match parse_batch_slot::<BatchMutateEntry>("txns", index, value) {
+            Ok(entry) => entry,
+            Err(message) => {
+                results.push(BatchMutateOutcome {
+                    ok: false,
+                    results: None,
+                    error: Some(message),
+                });
+                continue;
+            }
+        };
         let t = Instant::now();
         let outcome = match state
             .realtime

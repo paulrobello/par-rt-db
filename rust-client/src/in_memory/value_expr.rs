@@ -198,9 +198,11 @@ fn eval_case(whens: &[CaseWhen], otherwise: &ValueExpr, cx: &EvalCtx) -> Result<
 /// ownerField authority model: client-supplied values never survive). An
 /// evaluation error fails the whole write as `BAD_REQUEST`, naming the field.
 /// Mirrors server `txn::stamp_computed` and runs at the same choke points:
-/// last in the insert/replace stamp chains and inside `apply_patch` (so patch,
+/// last in the insert/replace stamp chain and inside `apply_patch` (so patch,
 /// upsert's update branch, patchByQuery, and cascade setNull are all covered),
-/// always before `validate_doc`.
+/// always before `validate_doc`. An integral result on an `Int64`-declared
+/// field is normalized to its decimal-string wire form before storing
+/// (RT-164).
 pub fn stamp_computed(
     table_def: &TableDef,
     mut doc: Map<String, Value>,
@@ -216,10 +218,38 @@ pub fn stamp_computed(
         if value.is_null() {
             doc.remove(name);
         } else {
-            doc.insert(name.clone(), value);
+            let stored = match table_def.fields.get(name) {
+                Some(ty) => normalize_computed_value(ty, value),
+                None => value,
+            };
+            doc.insert(name.clone(), stored);
         }
     }
     Ok(doc)
+}
+
+/// Normalizes a computed result to its field's wire form before it is stored:
+/// the value interpreter yields JSON numbers, but an `Int64`-declared field
+/// stores the canonical decimal STRING, and `validate_doc` runs immediately
+/// after stamping — so a `Cast::ToInt64` result would otherwise fail every
+/// write. Only fields DECLARED `Int64` (through `Optional`) are rewritten;
+/// `Number` fields keep their numeric value. `is_i64` is false for
+/// float-backed numbers, so fractional results (and integral arithmetic,
+/// which serde_json backs as f64) pass through — the server's
+/// `txn::normalize_computed_value` port (RT-164).
+fn normalize_computed_value(ty: &FieldType, value: Value) -> Value {
+    if !value.is_i64() {
+        return value;
+    }
+    let mut base = ty;
+    while let FieldType::Optional { inner } = base {
+        base = inner;
+    }
+    if let (FieldType::Int64, Some(i)) = (base, value.as_i64()) {
+        Value::String(i.to_string())
+    } else {
+        value
+    }
 }
 
 /// JSON value → text, mirroring the SQL `doc->>'field'` extraction the server

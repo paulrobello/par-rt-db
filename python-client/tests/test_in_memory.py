@@ -4438,3 +4438,52 @@ def test_vector_component_at_float4_boundary_is_accepted() -> None:
     bound = 3.4028234663852886e38
     [res] = c.mutate(Mutation.builder().insert("d", {"s": "ok", "v": [-bound, 0.0, bound]}).build())
     assert _id_of(res)
+
+
+def test_aggregate_int64_group_keys_are_decimal_strings() -> None:
+    """RT-105: grouped keys over an int64 index column are decimal STRINGS on
+    the wire (the server projects the group column through ::text), in both
+    the legacy ``{key,value}`` and wire-v2 ``{keys,values}`` shapes — even
+    shapes; docs hold the decimal-string wire form end to end."""
+    c = _new_client()
+    # Push is additive: restate the fixture's items table, then add ints.
+    schema = (
+        Schema.builder()
+        .table(
+            "items",
+            lambda tb: (
+                tb.field("name", t.string())
+                .field("status", t.string())
+                .field("order", t.number())
+                .field("note", t.optional(t.string()))
+                .index("by_name", ["name"])
+                .index("by_status", ["status"])
+                .index("by_status_and_order", ["status", "order"])
+                .search_index("search_name", ["name"])
+            ),
+        )
+        .table(
+            "ints",
+            lambda tb: (
+                tb.field("s", t.int64())
+                .field("v", t.number())
+                .field("name", t.string())
+                .index("by_s_v", ["s", "v"])
+            ),
+        )
+        .build()
+    )
+    c.push_schema(schema)
+    for s, v in [("2", 3), ("10", 4), ("2", 5)]:
+        c.mutate(Mutation.builder().insert("ints", {"name": "n", "s": s, "v": v}).build())
+    legacy = c.run_query(
+        TableQuery("ints").with_index("by_s_v").aggregate("sum", group_by=True).build()
+    )
+    assert legacy == [{"key": "2", "value": 8.0}, {"key": "10", "value": 4.0}]
+    wire_v2 = c.run_query(
+        TableQuery("ints")
+        .with_index("by_s_v")
+        .aggregate(aggregates={"n": "count"}, group_by=["s"])
+        .build()
+    )
+    assert wire_v2 == [{"keys": ["2"], "values": {"n": 2}}, {"keys": ["10"], "values": {"n": 1}}]

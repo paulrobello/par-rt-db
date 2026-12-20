@@ -453,6 +453,43 @@ fn computed_wire_is_additive() {
     assert!(legacy.computed.is_empty());
 }
 
+// RT-164: `cast` with `toInt64` is the classifier's Int64 kind, so a
+// computed int64 field accepts it; `toNumber` keeps classifying as Number,
+// which no int64 field accepts (the unchanged control).
+#[test]
+fn computed_int64_field_accepts_cast_to_int64_and_rejects_to_number() {
+    let mut table = computed_table();
+    table.fields.insert(
+        "out".to_string(),
+        FieldType::Optional {
+            inner: Box::new(FieldType::Int64),
+        },
+    );
+    table.computed = one_computed(
+        "out",
+        ValueExpr::Cast {
+            value: Box::new(literal(serde_json::json!("42"))),
+            to: crate::value_expr::Cast::ToInt64,
+        },
+    );
+    assert!(
+        validate_computed(&computed_schema(table.clone())).is_ok(),
+        "cast toInt64 must be accepted for an int64 field"
+    );
+    table.computed = one_computed(
+        "out",
+        ValueExpr::Cast {
+            value: Box::new(literal(serde_json::json!("42"))),
+            to: crate::value_expr::Cast::ToNumber,
+        },
+    );
+    let err = validate_computed(&computed_schema(table)).unwrap_err();
+    assert!(
+        err.message.contains("produces a number"),
+        "toNumber must stay rejected for an int64 field: {err}"
+    );
+}
+
 // A computed entry round-trips through the wire with its expr intact.
 #[test]
 fn computed_wire_round_trips_expression() {

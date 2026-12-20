@@ -130,6 +130,62 @@ fn session_may_push_bypass_unaffected() {
     drop(manager);
 }
 
+/// Card 01a29039 (round-4): the RT-043 out-of-scope sweep covers lookup
+/// tables too. A subscription whose lookups join a table outside the live
+/// allowlist is out-of-scope even though its base table is still readable —
+/// the joined VALUES come from the now-forbidden table. A lookup-free
+/// subscription on the same base table is untouched.
+#[test]
+fn out_of_scope_keys_covers_lookup_tables() {
+    let manager = SubscriptionManager::new();
+    let tx = crate::ws::Outbound::for_test();
+    let principal = crate::auth::Principal::Machine {
+        db: "test".into(),
+        token_id: "t1".into(),
+        read_only: true,
+        tables: None,
+        host_capability: None,
+    };
+    let entry = |query| SubEntry {
+        query,
+        tx: tx.clone(),
+        slot: std::sync::Arc::new(crate::ws::OutboundSlot::default()),
+        live: tx.live_share(0),
+        last: "[]".into(),
+        read_set: ReadSet::Table,
+        principal_ctx: PrincipalCtx::bypass(),
+        live_principal: Some(principal.clone()),
+    };
+    let joiner = q(serde_json::json!({
+        "table": "workItems",
+        "lookups": [{"field": "projectId", "table": "projects", "as": "project"}]
+    }));
+    let plain = q(serde_json::json!({"table": "workItems"}));
+    let entries = HashMap::from([
+        ((1, "join".into()), entry(joiner)),
+        ((1, "plain".into()), entry(plain)),
+    ]);
+
+    let work_items = ["workItems".to_string()];
+    let both = ["workItems".to_string(), "projects".to_string()];
+    let none: &[String] = &[];
+
+    // Narrowing off the lookup table ends the joining subscription, and only
+    // it.
+    assert_eq!(
+        out_of_scope_keys(&entries, "t1", Some(work_items.as_slice())),
+        vec![(1, "join".to_string())]
+    );
+
+    // Both tables in scope, the unrestricted forms, and a different token
+    // leave both subscriptions alone.
+    assert!(out_of_scope_keys(&entries, "t1", Some(both.as_slice())).is_empty());
+    assert!(out_of_scope_keys(&entries, "t1", Some(none)).is_empty());
+    assert!(out_of_scope_keys(&entries, "t1", None).is_empty());
+    assert!(out_of_scope_keys(&entries, "other", Some(work_items.as_slice())).is_empty());
+    drop(manager);
+}
+
 /// A table with string/number/boolean indexable fields and a couple of
 /// multi-field indexes — enough to exercise eq-prefix + range derivation
 /// and `in_window` typing across all three indexable scalar types.

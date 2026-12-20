@@ -271,9 +271,9 @@ compression.
 | `GET /metrics` | admin bearer (Prometheus text) | Prometheus text-exposition scrape endpoint. Content-negotiated on `Accept`: a browser (`text/html`) is served the SPA's `index.html` when `RTDB_STATIC_DIR` is set, with no credential; everything else (Prometheus sends `application/openmetrics-text`, curl, API-only deploys) gets Prometheus text and must carry the admin bearer (SEC-205, because the export includes `rtdb_build_info`). Aggregate-only (no per-db, no principal data). Subscription series: `rtdb_subs_skips_total{class=point|indexed|ordered}`, `rtdb_subs_reruns_total`, `rtdb_subs_skip_verifications_total`, `rtdb_subs_missed_pushes_total` and the `rtdb_active_subscriptions` gauge; any non-zero `rtdb_subs_missed_pushes_total` is a correctness defect (see `RTDB_SUBS_VERIFY_SKIP_EVERY`). The admin JSON snapshot stays at `GET /admin/metrics`. |
 | `GET /sync` | first WS frame | WebSocket upgrade. Speaks the realtime protocol (auth, subscribe, mutate, schedule, presence, change-feed push, ping). |
 | `POST /api/query` | Bearer token | One-shot query against a database; see [Query shape](#query-shape). |
-| `POST /api/query-batch` | Bearer token | Fans out N queries in one round trip (per-query error isolation); each slot returns `{ok, result}` or `{ok:false, error}`. |
+| `POST /api/query-batch` | Bearer token | Fans out N queries in one round trip (per-query error isolation); each slot returns `{ok, result}` or `{ok:false, error}`. Deserialization failures are reported in the affected slots. The limiter charges one unit per entry and rejects the entire batch with `429 RATE_LIMITED` if it exceeds the remaining window budget. |
 | `POST /api/mutate` | Bearer token | One-shot transaction (`insert`/`patch`/`replace`/`delete`/`undelete`/`expectVersion`/`expectFields`/`expectAbsent`/`expectNoMatch`/`expectBefore`/`upsert`/`adjustCounter` + bulk `insertMany`/`upsertMany` + `patchByQuery`/`deleteByQuery` + `schedule`/`cancelSchedule` + `startWorkflow`/`cancelWorkflow` steps). |
-| `POST /api/mutate-batch` | Bearer token | Fans out N independent transactions in one round trip (per-entry error isolation, deliberately not atomic); each positional slot returns `{ok, results}` or `{ok:false, error}`. Entries may carry their own `idempotencyKey` (per-entry dedup/replay). |
+| `POST /api/mutate-batch` | Bearer token | Fans out N independent transactions in one round trip (per-entry error isolation, deliberately not atomic); each positional slot returns `{ok, results}` or `{ok:false, error}`. Entries may carry their own `idempotencyKey` (per-entry dedup/replay). Deserialization failures are reported in the affected slots. The limiter charges one unit per entry and rejects the entire batch with `429 RATE_LIMITED` if it exceeds the remaining window budget. |
 | `POST /api/schedule` | Bearer token | Schedules a transaction: `afterMs`/`runAt` one-shot, `cron` (5-field, min-first, UTC unless `tz` is given), or `interval` (fixed `everyMs`); returns `{id}`. Pass `"external": true` to create an external-claim job (never internally executed; claimed by an app worker via `/api/schedule/claim` with a fencing token). |
 | `POST /api/schedule/claim` | Bearer token | Atomically claims up to `limit` due external jobs (`leaseMs` lease each), returning `ClaimedSchedule[]` with per-job monotonic `leaseGeneration` fencing tokens. |
 | `POST /api/schedule/{id}/{complete,retry,fail}` | Bearer token | Worker-owned finalize transitions for a claimed external job, each guarded by the claim's `lease` token — a stale token (job re-claimed after lease expiry) is `409 CONFLICT`. `complete` deletes a one-shot or advances a recurring job to its next due instant; `retry` re-arms at `now + delayMs` (default 60s) recording `error`; `fail` (requires `error`) parks the job in a terminal `error` state. |
@@ -300,7 +300,7 @@ compression.
 | `GET /api/storage/{db}/{id}/metadata` | Bearer token | `{ id, sha256, size, contentType?, creationTime }`. |
 | `GET /api/storage/{db}/{id}/signed-url` | Bearer token or admin key | Mints a signed, time-limited public URL (`?exp=` + HMAC `?sig=`) for the blob. The mint is db-scoped: a caller authorized for db A cannot mint for a blob in db B (SEC-113). This is the one `/api/storage/{db}` route that also accepts the admin key (an instance-wide mint, which the admin SDKs' `getSignedUrl` and the dashboard's Copy-URL button use); its siblings are machine-token only. `?ttlSeconds=` must be a whole number of seconds — anything else is `400 BAD_REQUEST`, never a silent default — and clamps to `[1, MAX_SIGNED_URL_TTL_SECS]`; absent or empty uses `DEFAULT_SIGNED_URL_TTL_SECS`. The unauthenticated `GET /storage/{id}` route verifies `?exp=&sig=` when present (403 on failure) and behaves unchanged when absent (ENH-017). A response served under a signature is cacheable only until `exp`. |
 
-**Signed-only serving (SEC-113).** `RTDB_STORAGE_REQUIRE_SIGNED_URLS` (boot-only) makes `GET /storage/{id}` reject any request without a valid `?exp=&sig=` pair (403). `false`/unset (default) keeps opaque public URLs, `true` requires signatures for every database, and a comma-separated list of database names (case-insensitive, whitespace and empty entries ignored, e.g. `RTDB_STORAGE_REQUIRE_SIGNED_URLS=secure_docs,private`) requires them only for blobs in those databases while every other database stays public. A malformed value (anything that is neither a boolean nor valid database names) aborts startup. The scope is read back via `GET /admin/config` as `storageSignedUrls: { mode: "off" | "all" | "databases", databases: [...] }`. Share-minted signed URLs serve normally under every mode.
+**Signed-only serving (SEC-113).** `RTDB_STORAGE_REQUIRE_SIGNED_URLS` (boot-only) makes `GET /storage/{id}` reject any request without a valid `?exp=&sig=` pair (403). `false`/unset (default) keeps opaque public URLs, `true` requires signatures for every database, and a comma-separated list of database names (case-insensitive, whitespace and empty entries ignored, e.g. `RTDB_STORAGE_REQUIRE_SIGNED_URLS=secure_docs,private`) requires them only for blobs in those databases while every other database stays public. A malformed value (anything that is neither a boolean nor valid database names) aborts startup, as do entries that look like misspelled booleans. The scope is read back via `GET /admin/config` as `storageSignedUrls: { mode: "off" | "all" | "databases", databases: [...] }`. Share-minted signed URLs serve normally under every mode.
 
 Both serve routes honor HTTP `Range` requests: `Range: bytes=...` → `206 Partial Content` with `Content-Range`/`Content-Length` (and `Accept-Ranges: bytes` advertised), `416` for an out-of-bounds range, and a `200` full body when no range is requested. Single-range only; on-the-fly image transforms (`?w=` etc.) skip range handling.
 
@@ -312,10 +312,10 @@ A share grant is an unguessable token that lets an **unauthenticated** visitor r
 
 | Method & path | Auth | Description |
 | --- | --- | --- |
-| `POST /api/db/{db}/share-grants` | Bearer token | Mint a grant: `{ table, id, blobId?, ttlSeconds? }` → `{ token, url, expiresAt }`. The table must be schema-declared and the row must exist; a named blob must live in the same db. Flag-gated (403 when off). The token is returned once — only its hash is stored. |
+| `POST /api/db/{db}/share-grants` | Bearer token | Mint a grant: `{ table, id, blobId?, ttlSeconds? }` → `{ token, url, expiresAt }`. The table must be schema-declared and the row must exist; a named blob must live in the same db. Flag-gated (403 when off). The token is returned once — only its hash is stored. Omit `ttlSeconds` or pass `null` for the default. Otherwise it must be a positive whole number of seconds (`400 BAD_REQUEST` on invalid values), capped at 30 days. |
 | `DELETE /api/db/{db}/share-grants/{token}` | Bearer token | Revoke (idempotent; db-scoped). |
 | `GET /share/{token}` | **none** | Read the granted row (the doc). |
-| `GET /share/{token}/signed-url` | **none** | Mint a signed URL for exactly the grant's `blobId` (`?ttlSeconds=` as usual). Grants without a blob get the generic 401. Composes with `RTDB_STORAGE_REQUIRE_SIGNED_URLS=true`: the share-minted signed URL is then the only way a visitor can fetch the granted blob. |
+| `GET /share/{token}/signed-url` | **none** | Mint a signed URL for exactly the grant's `blobId` (`?ttlSeconds=` as usual). Grants without a blob get the generic 401. Composes with `RTDB_STORAGE_REQUIRE_SIGNED_URLS=true`: the share-minted signed URL is then the only way a visitor can fetch the granted blob. The URL expires after at most five minutes or at grant expiry, whichever comes first. The storage endpoint checks the live grant reference on each serve, so revocation invalidates URLs already minted for that grant. |
 
 Worked example:
 
@@ -355,10 +355,10 @@ curl -s -X DELETE "$RTDB_URL/api/db/mydb/share-grants/<64-hex>" -H "Authorizatio
 | --- | --- | --- |
 | `POST /admin/login` | Bearer admin key | Validates the admin key and mints a short-lived admin session token (used by the dashboard's login form). |
 | `POST /admin/logout` | Bearer admin key | Invalidates the admin session token. |
-| `POST /admin/create-db` | Bearer admin key | Creates a new database. Returns `{ ok, creationId }` — a stable identity minted at creation and never reused for a recreated name (also exposed as `creationId` on `GET /admin/dbs/{db}/stats`). |
+| `POST /admin/create-db` | Bearer admin key | Creates a new database. Returns `{ ok, creationId }` — a stable identity minted at creation and never reused for a recreated name (also exposed as `creationId` on `GET /admin/dbs/{db}/stats`). If the database already exists, returns `409 CONFLICT`. |
 | `POST /admin/delete-db` | Bearer admin key | Deletes a database. Body `{ name, confirm, expectedCreationId? }` where `confirm` must equal the db name (typed guard). When `expectedCreationId` is given and differs from the db's current `creationId` (it was deleted and recreated), fails `CONFLICT` and deletes nothing; the check runs under the same row lock as the drop, so it is race-free. Retires the per-db committer/scheduler/reaper tasks cleanly. |
 | `POST /admin/clone-db` | Bearer admin key | Clones an existing database's schema and documents into a new db name (ids, `createdAt` and `version` preserved; storage blobs and scheduled jobs are not copied). Held to the per-db table and storage caps: a source that would put the clone over either is `507 QUOTA_EXCEEDED`, and the destination is left as an empty database to delete. |
-| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. |
+| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. |
 | `POST /admin/db/{db}/schema/preview` | Bearer admin key | Previews the DDL a `push-schema` would run, without applying. |
 | `POST /admin/db/{db}/migrate` | Bearer admin key | Runs an ordered `Directive` list (rename/coerce/remove/default-backfill) transactionally inside the committer; live queries, op feed, audit, and webhooks all fire. See [Schema migration](#schema-migration). |
 | `GET /admin/dbs` | Bearer admin key | Lists all databases. |
@@ -388,10 +388,10 @@ additive `POST /admin/push-schema`. Build a `Migration` and apply it (or dry-run
 first) via `POST /admin/db/{db}/migrate` — the directives run transactionally
 inside the committer's serialized turn (`handle_migrate`), so live queries,
 the op feed, audit, and webhooks all fire under the same single-writer
-invariant as `handle_mutate`. `changeType` takes a closed `cast`
+invariant as `handle_mutate`. `renameTable` rewrites machine-token table allowlists from the old name to the new one. `dropTable` removes the dropped name and revokes tokens whose allowlists become empty. `changeType` takes a closed `cast`
 (`toString`/`toNumber`/`toInt64`/`toBoolean`); the optional `default`
 substitutes for un-coercible rows (without it one bad value rolls the whole
-migrate back atomically). A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. Spec:
+migrate back atomically). An optional source requires an optional target, and explicit nulls stay null. A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. Spec:
 [`docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md`](docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md).
 
 A field type object with a scalar tag (`string`, `number`, `boolean`, `null`, `int64`, `bytes`, `any`) rejects every key but `type` at push and preview (`BAD_REQUEST` naming the key), so `{"type":"int64","optional":true}` is an error: write `{"type":"optional","inner":{"type":"int64"}}`.
@@ -474,10 +474,10 @@ loss is `DROP TABLE` for tables absent from the target snapshot, and migrate dat
 | `POST /admin/db/{db}/storage` | Bearer admin key | Uploads a blob (admin-scoped; same shape as `POST /api/storage/{db}`). |
 | `DELETE /admin/db/{db}/storage/{id}` | Bearer admin key | Deletes a blob (admin-scoped). |
 | `GET /admin/db/{db}/webhooks` | Bearer admin key | Lists webhooks configured for a database. |
-| `POST /admin/db/{db}/webhooks` | Bearer admin key | Creates a webhook (target URL + event filter). Enabled when `RTDB_WEBHOOKS_ENABLED=true`. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. Delivery is at-least-once: every POST carries `X-Rtdb-Delivery-Id`, constant across the retries of one delivery; rows of one webhook keep their order while different webhooks drain concurrently; and the URL must still pass the `RTDB_WEBHOOK_ALLOW_HTTP` policy at delivery time, or the attempt fails with `delivery blocked`. |
-| `PUT /admin/db/{db}/webhooks/{id}` | Bearer admin key | Edits a webhook. `enabled:false` pauses delivery: queued rows stay pending until it is re-enabled. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. |
+| `POST /admin/db/{db}/webhooks` | Bearer admin key | Creates a webhook (target URL + event filter). Enabled when `RTDB_WEBHOOKS_ENABLED=true`. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. Delivery is at-least-once: every POST carries `X-Rtdb-Delivery-Id`, constant across the retries of one delivery; rows of one webhook keep their order while different webhooks drain concurrently; and the URL must still pass the `RTDB_WEBHOOK_ALLOW_HTTP` policy at delivery time, or the attempt fails with `delivery blocked`. An `events` list containing `*` is normalized to `["*"]`. |, and the order also holds across a failed attempt: later rows wait behind a retrying head until its retry lands.
+| `PUT /admin/db/{db}/webhooks/{id}` | Bearer admin key | Edits a webhook. `enabled:false` pauses delivery: queued rows stay pending until it is re-enabled. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. Deliveries send `X-Rtdb-Signature: t=<ms>,v1=<hex HMAC-SHA256(secret, "<ms>.<body>")>`. After `rotateSecret`, deliveries carry `v1=<new>,v1=<old>` during `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` (default 1440, `0` disables overlap). |
 | `DELETE /admin/db/{db}/webhooks/{id}` | Bearer admin key | Deletes a webhook. |
-| `GET /admin/db/{db}/webhooks/{id}/deliveries` | Bearer admin key | Lists recent delivery attempts (outbox drain) for a webhook. |
+| `GET /admin/db/{db}/webhooks/{id}/deliveries` | Bearer admin key | Lists recent delivery attempts (outbox drain) for a webhook. The worker prunes delivered rows after `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (default 7 days) and failed rows after 30 days. Set the knob to `0` to keep both indefinitely. |
 | `POST /admin/db/{db}/webhooks/{id}/deliveries/{delivery_id}/redeliver` | Bearer admin key | Re-enqueues a failed (attempts-exhausted) delivery: resets attempts and re-pends it for the outbox drain. A pending/retrying/delivered delivery is `409 CONFLICT` (never double-fired); unknown id `404`. Returns the updated delivery row. |
 | `POST /admin/db/{db}/webhooks/{id}/deliveries/redeliver-failed` | Bearer admin key | Bulk form: re-enqueues every failed delivery of the webhook, returning the reset rows in delivery-id order (empty array when none). |
 | `GET /admin/metrics` | Bearer admin key | Live gauges and throughput. |
@@ -492,7 +492,7 @@ loss is `DROP TABLE` for tables absent from the target snapshot, and migrate dat
 | `DELETE /admin/sessions/{token_hash}` | Bearer admin key | Revokes a single session by its `token_hash` (takes effect on the next op over an already-open connection — `session_still_valid` re-queries on every interactive Subscribe/Mutate/Presence). |
 | `DELETE /admin/sessions?user=` | Bearer admin key | Revokes every session for a user. Requires exactly one scope — `?user=` or `?expired=true`; a bare `DELETE` (or both params) is a 400 (refuses to revoke every session instance-wide from one unscoped or ambiguous call). |
 | `DELETE /admin/sessions?expired=true` | Bearer admin key | Revokes every EXPIRED session instance-wide (OAuth/anonymous and admin-key login rows alike — expired rows otherwise linger until each is used or individually revoked). Returns `{ok, revoked}` with the count swept; the dashboard's Sessions page exposes this as "remove all expired". |
-| `WS /admin/stream` | Bearer admin key | Live op-feed stream over WebSocket (subprotocol auth for browsers). |
+| `WS /admin/stream` | Bearer admin key | Live op-feed stream over WebSocket (subprotocol auth for browsers). If the reader falls behind, the server sends `{"kind":"lagged","missed":n}` before resuming delivery. |
 | `GET /admin/config` | Bearer admin key | Hot config, redacted (`admin_key`/OAuth secrets/`database_url` → configured-bools only), plus `hotSources` — per-field provenance for the ten hot knobs: `"env"` when the running value is what env alone would seed, `"persisted"` when the `rtdb_config` row diverges from the env seed (an env edit to that knob is not in effect; change it via `PATCH /admin/config`). |
 | `PATCH /admin/config` | Bearer admin key | Mutates the ten hot settings — `allowedOrigins`/`sessionTtlDays`/`maxFileSize`/`idempotencyTtlMs`/`maxTablesPerDb`/`maxStorageBytesPerDb`/`maxSubsPerDb`/`changeLogMaxRows`/`perTokenRpm`/`perDbRpm` (camelCase wire names; unknown fields are rejected); validates, persists to the `rtdb_config` row, swaps live (no restart). |
 | `POST /admin/backup` | Bearer admin key | Spawns a manual `pg_dump` of the live DB (409 if one is already running). Always available — `RTDB_BACKUP_ENABLED` gates only the scheduled cron backups. |
@@ -559,7 +559,7 @@ setup (callback URLs, scopes, env-var pairs).
 | `POST /auth/logout` | Bearer session | Deletes the session for the given bearer token — unless it carries a durable revoke capability (`revoke_secret_hash` set, bearer-mode logins), in which case the row is tombstoned (`revoked_at` set) instead, preserving the anchor so a later `/auth/session/revoke` retry answers a confirmed `revoked` rather than `unknown`. The token dies identically either way; a repeat logout is a no-op on the tombstone. Idempotent: always 200 unless the delete query itself fails. The same anchor-preserving rule covers the admin `DELETE /admin/sessions/{hash}` and revoke-all paths. |
 | `GET /auth/me` | Bearer session | Returns the authenticated user. 401 for a machine token (session only). A bearer-mode login's `AuthedUser` carries `sessionId` — present only when the session row carries a stamped revoke capability, so the holder can bind the handed `{sessionId, revokeSecret}` pair to the bearer it validated (see `/auth/session/verify`); cookie-mode sessions and machine tokens omit the key. |
 | `GET /auth/validate` | Bearer token | Validates a presented session or machine token; returns the `AuthedUser`. Used by backends to check a player-supplied token. `sessionId` appears only for capability-stamped (bearer-mode) sessions — a backend comparing it against a handed capability's `sessionId` at confirm time gets the token-to-capability binding `/auth/session/verify` then proves server-side; cookie-mode and machine tokens omit it. |
-| `POST /auth/anonymous` | none | Mints an ephemeral anonymous user + session for a credential-less guest (gated by `RTDB_AUTH_ANONYMOUS_ENABLED`, default off ⇒ `403 FORBIDDEN`; a per-db toggle — `GET|PATCH /admin/db/{db}/anonymous-access`, SEC-103 — must also allow it). Sets the `HttpOnly` session cookie (browser path) **and** returns the plaintext session token in the body (SDK/bearer path — pass it as the WS/HTTP bearer, exactly like a machine token). Per-IP rate-limited; an anonymous user is authorized for any database via that boot gate (no allowlist entry) and owns its own documents via per-row `ownerField` (the anon `user_id`). On a later OAuth sign-in with that session's bearer presented at `/begin`, the anon footprint is merged into the real account — owned docs across all databases restamped, storage blob ownership swapped, the live session re-pointed — via `merge::merge_users` (`rtdb_merge_docs_total` counts restamped docs); `POST /admin/merge-users` is the operator escape hatch. |
+| `POST /auth/anonymous` | none | Mints an ephemeral anonymous user + session for a credential-less guest (gated by `RTDB_AUTH_ANONYMOUS_ENABLED`, default off ⇒ `403 FORBIDDEN`; a per-db toggle — `GET|PATCH /admin/db/{db}/anonymous-access`, SEC-103 — must also allow it). Requires a JSON body `{"db": "<name>"}` naming a registered database with anonymous access enabled. Sets the `HttpOnly` session cookie (browser path) **and** returns the plaintext session token in the body (SDK/bearer path — pass it as the WS/HTTP bearer, exactly like a machine token). Per-IP rate-limited; the anon principal owns its own documents via per-row `ownerField` (the anon `user_id`), and data-plane access still requires the target database's opt-in. On a later OAuth sign-in with that session's bearer presented at `/begin`, the anon footprint is merged into the real account — owned docs across all databases restamped, storage blob ownership swapped, the live session re-pointed — via `merge::merge_users` (`rtdb_merge_docs_total` counts restamped docs); `POST /admin/merge-users` is the operator escape hatch. |
 | `POST /auth/enroll` | none (grant) | Redeems a one-time enrollment grant for a host-scoped machine credential — see [Host machine authorization](#host-machine-authorization). |
 
 The live login flow (SEC-012): the browser hits `GET /auth/{provider}/begin` →
@@ -723,11 +723,13 @@ operators tune on first boot:
 | `RTDB_FORWARD_CONCURRENCY` | no | `64` | ENH-022 Stage 4c / ARC-008: caps how many forwarded-write executions a replica runs concurrently. A forwarded write that arrives once the cap is saturated gets an immediate retryable `RATE_LIMITED` reply instead of executing. Only meaningful with `RTDB_MULTI_INSTANCE=true`. |
 | `RTDB_RATE_LIMIT_EXACT` | no | `false` | ARC-007: multi-instance-only (`RTDB_MULTI_INSTANCE=true`). `false` (default) has each replica count `RTDB_RATE_LIMIT_PER_TOKEN_RPM`/`RTDB_RATE_LIMIT_PER_DB_RPM` locally and reconcile with `rtdb_auth.rate_counters` every `RTDB_RATE_LIMIT_SYNC_MS` instead of a synchronous Postgres round trip per request. Overshoot is bounded by roughly (number of replicas × one sync window) of extra allowance — every replica can admit up to its own local budget before its next flush reconciles the shared count — and a request is never denied below the configured limit, only possibly over-admitted within that bound. `true` keeps the pre-ARC-007 exact path: one synchronous UPSERT per checked request, no overshoot. |
 | `RTDB_RATE_LIMIT_SYNC_MS` | no | `1000` | ARC-007: how often the approximate limiter (`RTDB_RATE_LIMIT_EXACT=false`) flushes local deltas into Postgres and refreshes its shared-count view; clamped to >= 50. Unused when `RTDB_RATE_LIMIT_EXACT=true` or in single-instance mode. |
-| `RTDB_RATE_LIMIT_EXEMPT_DBS` | no | empty | Boot-pinned capacity exemption: every request against a listed database (comma-separated names) skips the per-token and per-db ceilings entirely — the limiter checks it before charging either bucket. The per-IP abuse guards and the WS per-connection frame cap are never exempted. Changing the list takes a restart; the ceilings themselves stay hot via `PATCH /admin/config` (`perTokenRpm`/`perDbRpm`). |
+| `RTDB_RATE_LIMIT_EXEMPT_DBS` | no | empty | Boot-pinned capacity exemption: every request against a listed database (comma-separated names) skips the per-token and per-db ceilings entirely — the limiter checks it before charging either bucket. The per-IP abuse guards and the WS per-connection frame cap are never exempted. Changing the list takes a restart; the ceilings themselves stay hot via `PATCH /admin/config` (`perTokenRpm`/`perDbRpm`). At boot the server trims and lowercases entries and validates them as database names. An invalid entry aborts startup and names `RTDB_RATE_LIMIT_EXEMPT_DBS`. |
 | `RTDB_RATE_LIMIT_OAUTH_BEGIN_PER_IP_RPM` | no | `0` (disabled; shipped `.env.example`/compose default `30`) | Per-IP rate limit on the unauthenticated `GET /auth/{provider}/begin` login route (SEC-003). Without it a single IP can mint OAuth state rows in a loop. `0` disables. With `RTDB_TRUSTED_PROXY=true`, a second per-peer-address bucket of ten times this value bounds a caller that rotates the forwarding headers. |
 | `RTDB_SUBS_VERIFY_SKIP_EVERY` | no | `1000` | Boot-only. Shadow-verifies 1 live-query invalidation skip in every N by re-running the query anyway and diffing against the last pushed result; a divergence logs at ERROR, increments `rtdb_subs_missed_pushes_total` and pushes the corrected result. `0` turns sampling off, `1` verifies every skip (an exact check before a release); each verification costs the Postgres round-trip the skip avoided, so keep N large in production. |
 | `RTDB_ANONYMOUS_SESSION_TTL_DAYS` | no | `1` | Session TTL for anonymous principals. Must be 1–3650; boot fails naming the variable outside that range. |
 | `RTDB_SHARE_GRANTS_ENABLED` | no | `false` | Per-row public share grants: when `true`, a db-authorized caller can mint an unguessable single-row share token and an unauthenticated holder reads exactly the granted row or mints a signed URL for exactly the granted blob. **Risk:** enabling exposes grant-targeted content to the public internet — mint grants only for content meant for public sharing; the token is the credential (256-bit, stored only as a SHA-256 hash; revocation = `DELETE` or expiry). See [Per-row public share grants](#per-row-public-share-grants). |
+| `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` | no | `1440` | Minutes after secret rotation during which deliveries include both signatures. `0` disables overlap. |
+| `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` | no | `7` | Days to keep delivered rows. Failed rows are kept for 30 days. `0` disables pruning for both. |
 
 ### Topology and security
 
@@ -736,7 +738,7 @@ behind a proxy or runs as more than one replica.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RTDB_TRUSTED_PROXY` | `false` | When true, the server trusts `CF-Connecting-IP` / `X-Forwarded-For` for per-IP rate-limit keys and `X-Forwarded-Proto` for cookie `Secure` and HSTS. Leave it `false` on a directly reachable deploy, or a caller can rotate its own rate-limit bucket with a spoofed header. **Set it `true` behind the Cloudflare tunnel**, where every request arrives from the tunnel's address. |
+| `RTDB_TRUSTED_PROXY` | `false` | When true, the server trusts `CF-Connecting-IP` / `X-Forwarded-For` for per-IP rate-limit keys and `X-Forwarded-Proto` for cookie `Secure` and HSTS. Leave it `false` on a directly reachable deploy, to avoid trusting caller-supplied forwarding headers. With proxy trust enabled, each enabled header-keyed per-IP guard also charges the direct peer at ten times the route limit, bounding requests even when a caller rotates forwarded headers. **Set it `true` behind the Cloudflare tunnel**, where every request arrives from the tunnel's address. |
 | `RTDB_TRUSTED_PROXY_CIDRS` | empty | Comma-separated CIDR ranges allowed to be the TCP peer when `RTDB_TRUSTED_PROXY=true`. Empty trusts the forwarding headers from every peer, so on any directly reachable port the caller's headers choose the per-IP rate-limit key (correct for the Cloudflare-tunnel deploy, where the connection always arrives from the local `cloudflared`); non-empty scopes that trust so a directly reachable port cannot have its per-IP buckets rotated by spoofed headers. The server logs a warning at boot while the list is empty. |
 | `RTDB_COOKIE_SECURE` | `true` | Sets the `Secure` attribute on the session cookie. Only turn it off for plain-HTTP local development. |
 | `RTDB_MULTI_INSTANCE` | `false` | Master switch for cross-replica coordination — see [Multi-instance](#multi-instance). |
@@ -804,7 +806,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `NOT_FOUND`           | 404         | Unknown document/file/route; a write (patch/replace/delete/upsert-update) on another user's row on an `ownerField`/`authorize`-gated table answers the SAME `404` a missing row answers — existence-hiding, so the caller cannot distinguish existing-but-denied from absent (IMP-008); cross-db storage mismatch is reported as 404 (no existence disclosure). |
 | `METHOD_NOT_ALLOWED`  | 405         | The path matches a route but not with the request's HTTP method (e.g. `PUT /api/query`). HTTP-only. |
 | `PAYLOAD_TOO_LARGE`   | 413         | An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit in bytes (`upload exceeds max file size of 1048576 bytes`). HTTP-only. |
-| `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write. |
+| `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write, or creation of a database that already exists. |
 | `PRECONDITION_FAILED` | 409         | `expectVersion` / `expectFields` / `expectAbsent` / `expectNoMatch` / `expectBefore` guard failed. |
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |
 | `RATE_LIMITED`        | 429         | Per-token or per-db rate limit hit (HTTP and WS frames). Carries `retryAfter`. The WS connection stays open for this error; the separate per-connection frame-rate limit below closes it instead. |
@@ -843,7 +845,7 @@ accompany `search`/`vectorSearch`/`hybridSearch` (see
 
 #### Index clauses
 
-- `index` prefix binds; range predicates (`gt`/`gte`/`lt`/`lte`) follow the `eq` prefix.
+- `index` prefix binds; range predicates (`gt`/`gte`/`lt`/`lte`) follow the `eq` prefix. Each range bound takes a single value, not the array used by `eq`. Type errors name the offending bound.
 - `order: "asc"|"desc"`; `take` is capped at 4096; `unique` de-duplicates on the indexed fields.
 - `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL.
 
@@ -867,6 +869,7 @@ field-list combination the same way.
 
 Result forms:
 
+- Grouped keys over an `int64` index field are canonical decimal strings in both result shapes (the single `key` and each element of the composite `keys` list), matching the int64 wire convention every other int64 projection follows.
 - `sum`/`min`/`max` over an `int64` index field return the exact decimal string — the int64 wire convention, exact past 2^53 where a JSON number is an IEEE-754 double (a `sum` of satoshis or byte counts is not silently rounded). An int64 `sum` stays an exact decimal string beyond the `i64` range, because it is a decimal string rather than an int64 value: parse it into a big integer. A `number` `sum` past its range is `400 BAD_REQUEST`.
 - `avg` over any numeric field stays a JSON number (a double; documented f64 form — a fractional mean has no int64 representation).
 - `count` is an integer; a `number` field's aggregates are JSON numbers.
@@ -901,7 +904,7 @@ for the single form (field null/absent, dangling id, or an unauthorized row)
 and an array in the id-array's declared order for the `Array<Id>` form
 (dangling/unauthorized ids dropped, truncated to `cap` — default 100, hard
 max 1000, above is `BAD_REQUEST`; at most 4 lookups per query). Depth-1 only,
-id-equality only. Every joined row passes the exact per-row authorization the
+id-equality only. A joined table outside the token's `tables` allowlist returns `403 FORBIDDEN`. Every joined row passes the exact per-row authorization the
 parent read applies (`ownerField`/`collaboratorsField`/`authorize`), so an
 invisible row reads as absent rather than erroring (an authorization failure
 on one joined child must never freeze a live subscription). Joined docs carry
@@ -984,7 +987,7 @@ connection crosses one of these:
 | --- | --- | --- |
 | Frame size | 64 KB per frame | `4400` |
 | Frame rate | 200 frames per rolling 10 s window | `4400` |
-| Malformed or out-of-order frame | — | `4400` |
+| Malformed or out-of-order frame | — | `4400`. A malformed `mutate` with a string `mutId` and an object `txn` instead returns `mutateErr` and keeps the connection open. |
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
 | `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
 | Auth failure (bad, missing, or expired credentials) | — | `4401` |
@@ -1583,7 +1586,10 @@ serves), so a resume cursor is honored across reconnects and server restarts.
 - **Server-side table filter.** `tables` (omitted when empty = all) is applied
   in the log query, so non-matching ops are never sent. It is intersected with
   the token's table allowlist; a request naming only tables the token cannot
-  see yields no ops, never a widened feed.
+  see yields no ops until a scope widening covers those tables. The server
+  rechecks the allowlist on each batch, so narrowing stops ops from removed
+  tables. If a previously in-scope feed loses access to all requested tables,
+  it ends with `feedErr` (`FORBIDDEN`).
 - **Replay bounds.** Replay is bounded by the change log's retention window
   (`RTDB_CHANGE_LOG_MAX_ROWS`, default 100 000), not by the in-memory op-feed
   ring. A cursor older than the window, ahead of the log, or paired with a
@@ -1628,12 +1634,15 @@ destructive-change detection (adding or removing it is an additive push).
 Schema-driven and operator paths stay sanctioned:
 
 - **TTL expiry** still reaps rows from an `insertOnly` table.
-- **`onDelete` cascade is exempt (decision).** Deleting a parent row on a regular
+- **`onDelete` cascade is exempt from `insertOnly`.** Deleting a parent row on a regular
   table still removes (`cascade`) or nulls (`setNull`) its `insertOnly` children,
   because the cascade is declared in the schema and walks outside the per-step
   gate. Only a *direct* modifying step on the `insertOnly` table is rejected, so
   declare `onDelete: restrict` on the reference if children must never be removed
-  by a parent delete.
+  by a parent delete. Interactive deletes skip `cascade` and `setNull`
+  children hidden by per-row rules. System paths such as TTL reaping and
+  admin purge can act on those children. `restrict` still blocks the delete
+  but does not expose a hidden child's ID.
 - **The admin owner-bypass mutate route** (`POST /admin/db/{db}/mutate`, which the
   dashboard uses, and the admin WS bypass) is exempt, so operators can still
   correct or purge rows. Machine tokens, users, and scheduled jobs are gated.
@@ -1881,7 +1890,7 @@ Per-connection safeguards, each a boot knob:
 | State size | 1024 bytes | `RTDB_PRESENCE_MAX_STATE_BYTES` | `BAD_REQUEST` "presence state too large" |
 | Rooms per connection | 32 | `RTDB_PRESENCE_MAX_ROOMS_PER_CONN` | `FORBIDDEN` "too many rooms for this connection" |
 | Members per room | 100 | `RTDB_PRESENCE_MAX_ROOM_SIZE` | `FORBIDDEN` "room is full" |
-| Room-name size | 256 bytes | `RTDB_PRESENCE_MAX_ROOM_BYTES` | `BAD_REQUEST` "invalid room name" |
+| Room name | 256 bytes, no C0, DEL, or C1 control characters | `RTDB_PRESENCE_MAX_ROOM_BYTES` (size only) | `BAD_REQUEST` "invalid room name" |
 | State updates | 20 per second | `RTDB_PRESENCE_UPDATE_LIMIT_PER_SEC` | `RATE_LIMITED` |
 | State TTL | 300000 ms | `RTDB_PRESENCE_MAX_TTL_MS` | `BAD_REQUEST` "ttl exceeds maximum" |
 

@@ -53,7 +53,10 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
             .fetch_optional(&mut *tx)
             .await?;
     if existing.is_some() {
-        return Err(RtDbError::bad_request("database already exists"));
+        // IMP-041: a duplicate create is a state conflict (the request itself
+        // is well-formed), not a malformed body — 409 so idempotent
+        // provisioning can distinguish it without string-matching.
+        return Err(RtDbError::conflict("database already exists"));
     }
 
     let schema_name = pg_schema(name);
@@ -148,7 +151,8 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
             lease_deadline_ms bigint,
             missed_count bigint NOT NULL DEFAULT 0,
             last_missed_at bigint,
-            enqueuer jsonb
+            enqueuer jsonb,
+            enqueuer_token text
         )"
     )))
     .execute(&mut *tx)
@@ -322,6 +326,19 @@ pub async fn drop_database_if(
         .bind(name)
         .execute(&mut *tx)
         .await?;
+    // Hygiene (RT-131 wave): a dropped database's share grants are orphans —
+    // the grants table is server-global, so they would otherwise outlive the
+    // database forever and (RT-131) keep grant-bound URLs minted before the
+    // drop serving against nothing. The table is created lazily by the first
+    // mint, so its absence means no grant can reference this database.
+    if let Err(err) = sqlx::query("DELETE FROM rtdb.share_grants WHERE db = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        && !is_missing_relation(&err)
+    {
+        return Err(err.into());
+    }
     tx.commit().await?;
     // RT-015: the schema (and its per-db side tables) is gone — evict the
     // warm ensure-registry cells for this name so a recreate starts fresh
@@ -332,7 +349,8 @@ pub async fn drop_database_if(
 
 /// Maps a Postgres unique-violation (`23505`, the `rtdb_auth.databases` name
 /// primary key) or duplicate-schema (`42P06`, a concurrent `CREATE SCHEMA`)
-/// error to a `BadRequest` — both are symptoms of two concurrent
+/// error to a `Conflict` (IMP-041: a duplicate create is a state conflict,
+/// not a malformed body) — both are symptoms of two concurrent
 /// `create_database` calls racing past the pre-check above for the same
 /// name. Any other error passes through as the usual `Internal` mapping.
 fn map_duplicate_database_error(err: sqlx::Error) -> RtDbError {
@@ -342,7 +360,7 @@ fn map_duplicate_database_error(err: sqlx::Error) -> RtDbError {
             if matches!(db_err.code().as_deref(), Some("23505") | Some("42P06"))
     );
     if is_duplicate {
-        RtDbError::bad_request("database already exists")
+        RtDbError::conflict("database already exists")
     } else {
         RtDbError::from(err)
     }

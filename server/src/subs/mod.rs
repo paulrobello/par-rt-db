@@ -385,8 +385,8 @@ impl SubscriptionManager {
     }
 
     /// RT-043: after a token's allowlist changes, ends every subscription of
-    /// `token_id` on `db` whose table is no longer on it, each with a
-    /// `subscribeErr` FORBIDDEN. The fan-out path re-checks the live allowlist
+    /// `token_id` on `db` whose base table or a lookup table is no longer on it,
+    /// each with a `subscribeErr` FORBIDDEN. The fan-out path re-checks the live allowlist
     /// as well, so a replica this call never reaches stops pushing too.
     pub(crate) async fn revoke_out_of_scope(
         &self,
@@ -483,6 +483,19 @@ impl SubscriptionManager {
         match shard {
             Some(s) => s.lock().await.len(),
             None => 0,
+        }
+    }
+
+    /// Whether `(conn, query_id)` is already a live subscription on `db`.
+    /// Same lock discipline as [`count_for_db`](Self::count_for_db). A
+    /// `true` answer means a re-subscribe replaces the entry in place
+    /// (`register` overwrites the map key), adding no subscription — the
+    /// per-db subscribe cap must not count it (RT-121).
+    pub async fn holds(&self, db: &str, conn: ConnId, query_id: &str) -> bool {
+        let shard = { self.subs.lock().await.get(db).cloned() };
+        match shard {
+            Some(s) => s.lock().await.contains_key(&(conn, query_id.to_string())),
+            None => false,
         }
     }
 

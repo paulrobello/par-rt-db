@@ -632,6 +632,19 @@ def _dedupe_key(v: Any) -> str:
     return json.dumps(v, sort_keys=True, separators=(",", ":"))
 
 
+def _int64_group_key(pg: _PgType, value: Any) -> Any:
+    """RT-105: a grouped key over an int64 index column is a decimal STRING on
+    the wire (the server projects the group column through ``::text``), in both
+    the legacy ``{key,value}`` and wire-v2 ``{keys,values}`` shapes. Docs may
+    hold an integral JSON number on an int64 field (validate admits both
+    spellings), so numbers normalize BEFORE dedupe — the server's GROUP BY
+    runs over the typed bigint column, where ``42`` and ``"42"`` are one
+    group."""
+    if pg == _INT64 and isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
+
+
 def _distinct_int64_cmp(a: Any, b: Any) -> int:
     """DISTINCT ordering for an int64 field: the server's ``ORDER BY v`` runs
     over the projected jsonb STRING form (``to_jsonb(col)::text``, RT-014),
@@ -1673,7 +1686,10 @@ class _QueryEngine(_Core):
                 group_pgs = [_pg_for_field(table_def, f) for f in group_fields]
                 grouped: dict[str, tuple[list[Any], list[StoredRow]]] = {}
                 for row in filtered:
-                    keys = [row.doc.get(f) for f in group_fields]
+                    keys = [
+                        _int64_group_key(p, row.doc.get(f))
+                        for f, p in zip(group_fields, group_pgs, strict=True)
+                    ]
                     key = _dedupe_key(keys)
                     if key not in grouped:
                         grouped[key] = (keys, [])
@@ -1754,7 +1770,7 @@ class _QueryEngine(_Core):
                 # Rows missing the group field form one null group (the
                 # server's GROUP BY includes the SQL NULL group; the sort
                 # below places it last, matching Postgres NULLS LAST).
-                k = row.doc.get(group_field)
+                k = _int64_group_key(group_pg, row.doc.get(group_field))
                 key = _dedupe_key(k)
                 i = group_index.get(key)
                 if i is None:

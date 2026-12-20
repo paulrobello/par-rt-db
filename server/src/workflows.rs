@@ -180,6 +180,18 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         ),
     )
     .await?;
+    // IMP-050: reserved for the enqueuing machine token's id. The capture at
+    // start and the advance-arm fire-time re-check land with the workflow
+    // follow-up; until then the column stays NULL.
+    ensure_module_table(
+        pool,
+        db,
+        format!(
+            "ALTER TABLE \"{schema}\".workflows
+            ADD COLUMN IF NOT EXISTS enqueuer_token text"
+        ),
+    )
+    .await?;
     Ok(())
 }
 

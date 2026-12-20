@@ -191,6 +191,7 @@ async fn pending_scheduled_job_protects_db() -> anyhow::Result<()> {
         None,
         false,
         None,
+        None,
     )
     .await?;
 

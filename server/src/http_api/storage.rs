@@ -49,7 +49,7 @@ pub(crate) async fn upload_handler(
     if crate::db::is_quiesced(&state.pool, &db).await? {
         return Err(RtDbError::read_only());
     }
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     storage::ensure_table_cached(&state.pool, &db).await?; // revive storage for old dbs
 
     // `max_file_size` is admin-mutable via PATCH /admin/config; clamp to the
@@ -99,10 +99,19 @@ pub(crate) async fn upload_handler(
         None
     };
     let baseline_used = if storage_cap > 0 {
+        // RT-126: under multi-instance the per-process usage cache cannot see
+        // another replica's committed uploads, so the baseline is a fresh
+        // measure (`UsageCache::upload_baseline`); single-instance keeps the
+        // TTL-cached path.
         state
             .limits
             .quotas
-            .current_usage(&state.pool, &db, state.config.quota_cache_ttl_secs)
+            .upload_baseline(
+                &state.pool,
+                &db,
+                state.config.quota_cache_ttl_secs,
+                state.config.multi_instance.enabled,
+            )
             .await?
     } else {
         0
@@ -205,7 +214,7 @@ pub(crate) async fn signed_url_handler(
     // The cross-db 404 below binds both callers equally.
     let principal = if crate::admin::require_admin(&state, &headers).await.is_err() {
         let principal = authed(&state, &headers, &db).await?;
-        check_http_rate_limits(&state, &principal, &db).await?;
+        check_http_rate_limits(&state, &principal, &db, 1).await?;
         Some(principal)
     } else {
         None
@@ -276,6 +285,7 @@ pub(crate) async fn serve_public_handler(
             state.config.trusted_proxy,
             &state.config.trusted_proxy_cidrs,
         ),
+        addr.ip(),
     )
     .await?;
     let has_exp = q.contains_key("exp");
@@ -297,6 +307,16 @@ pub(crate) async fn serve_public_handler(
     // URL, never as a public fetch.
     // `Some(exp)` once a complete, valid, unexpired signature has been
     // verified; it bounds the response's cache lifetime below.
+    // RT-131: `g=<grant token hash>` marks a URL minted through a share
+    // grant. Its signature covers the grant reference (share.rs
+    // `sign_grant_bound`), and the referenced grant must still exist, be
+    // unexpired, and name this blob — deleting the grant revokes every URL
+    // minted from it immediately. A URL without `g` verifies exactly as
+    // before, so outstanding plain signed URLs are unaffected.
+    let grant_ref = q
+        .get("g")
+        .map(|s| s.trim())
+        .filter(|g| !g.is_empty() && g.len() <= 128);
     let signed_exp_ms = if has_exp || has_sig {
         let exp_s = q
             .get("exp")
@@ -317,16 +337,53 @@ pub(crate) async fn serve_public_handler(
             .map(|p| p.canonical())
             .unwrap_or_default();
         // The transform kill switch widens a signature's scope if ignored here:
-        // `serve_bytes` skips the transform when `enabled` is false and hands
-        // back the ORIGINAL bytes, while `canonical()` — derived from `parse`
-        // alone — still verifies. A signature minted for `w=100` would then
-        // authorize the full-resolution blob. Reject the signed request instead;
-        // the unsigned kill-switch path (public by opaque id) is unchanged.
+        // `serve_bytes` checks `enabled` when serving and hands back the
+        // ORIGINAL bytes for a signed URL asking for a render while transforms
+        // are disabled — a signature minted for `w=100` would then authorize
+        // the full-resolution blob. Reject the signed request instead; the
+        // unsigned kill-switch path (public by opaque id) is unchanged.
         if !transform.is_empty() && !state.limits.image.cfg().enabled {
             return Err(RtDbError::forbidden("invalid or expired signature"));
         }
-        if !signed_url::verify(&state.limits.signed_url_key, &id, exp, &transform, sig) {
-            return Err(RtDbError::forbidden("invalid or expired signature"));
+        match grant_ref {
+            Some(g) => {
+                // A grant-bound URL is signed for the un-transformed serve
+                // only (SEC-003: the mint never authorized a render, and the
+                // grant-bound signature does not cover transform params).
+                if !transform.is_empty() {
+                    return Err(RtDbError::forbidden("invalid or expired signature"));
+                }
+                if !super::share::verify_grant_bound(&state.limits.signed_url_key, &id, exp, g, sig)
+                {
+                    return Err(RtDbError::forbidden("invalid or expired signature"));
+                }
+                // The referenced grant must still exist, be unexpired, and
+                // name this blob. A missing grants table (`42P01` — nothing
+                // was ever minted on this server) reads as no grant. Every
+                // failure is the same rejection: no enumeration oracle.
+                let row = sqlx::query_as::<_, (i64, Option<String>)>(
+                    "SELECT expires_at, blob_id FROM rtdb.share_grants WHERE token_hash = $1",
+                )
+                .bind(g)
+                .fetch_optional(&state.pool)
+                .await;
+                let alive = match row {
+                    Ok(Some((expires_at, Some(blob)))) if blob == id && now_ms() <= expires_at => {
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(err) if super::share::is_undefined_table(&err) => false,
+                    Err(err) => return Err(err.into()),
+                };
+                if !alive {
+                    return Err(RtDbError::forbidden("invalid or expired signature"));
+                }
+            }
+            None => {
+                if !signed_url::verify(&state.limits.signed_url_key, &id, exp, &transform, sig) {
+                    return Err(RtDbError::forbidden("invalid or expired signature"));
+                }
+            }
         }
         Some(exp)
     } else {
@@ -425,7 +482,7 @@ pub(crate) async fn serve_authed_handler(
     ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Response, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     // SEC-118: per-row owner check. Unknown id → 404 (matches today's
     // `serve_bytes` behavior for a missing blob).
     let meta = storage::get_meta(&state.pool, &db, &id)
@@ -844,7 +901,7 @@ pub(crate) async fn delete_handler(
     if crate::db::is_quiesced(&state.pool, &db).await? {
         return Err(RtDbError::read_only());
     }
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     // SEC-118: per-row owner check before the destructive op. A missing row
     // short-circuits to the idempotent `{ ok: true }` — the existence of an
     // id is not disclosed to a non-owner. DELETE is principal-scoped
@@ -867,7 +924,7 @@ pub(crate) async fn metadata_handler(
     ApiPath((db, id)): ApiPath<(String, String)>,
 ) -> Result<Json<storage::FileMeta>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     let meta = storage::get_meta(&state.pool, &db, &id)
         .await?
         .ok_or_else(|| RtDbError::not_found("unknown file"))?;
@@ -898,7 +955,7 @@ pub(crate) async fn storage_list_handler(
     ApiQuery(q): ApiQuery<HashMap<String, String>>,
 ) -> Result<Json<StorageListResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
-    check_http_rate_limits(&state, &principal, &db).await?;
+    check_http_rate_limits(&state, &principal, &db, 1).await?;
     storage::ensure_table_cached(&state.pool, &db).await?;
     let limit = parse_page_limit(&q)?;
     let offset = parse_page_offset(&q)?;

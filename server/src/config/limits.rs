@@ -3,6 +3,7 @@
 //! Per-token and per-db capacity ceilings live on `HotConfig` instead.
 
 use super::{env_bool, env_parsed};
+use crate::db::validate_db_name;
 
 /// Boot-pinned per-IP abuse guards plus the ARC-007 multi-instance limiter
 /// mode. 0 disables each guard; the three unauthenticated-route limits ship
@@ -42,6 +43,9 @@ pub struct LimitsConfig {
     /// per-IP abuse guards below never consult this. Boot-pinned on purpose:
     /// the ceilings themselves are hot config, but naming a trusted db is a
     /// deployment-level decision, so changing the list takes a restart.
+    /// Entries are lowercased and validated at boot (IMP-035): an entry that
+    /// can never be a db name fails boot naming the variable, instead of
+    /// sitting in the list forever matching nothing.
     pub rate_limit_exempt_dbs: Vec<String>,
 }
 
@@ -70,9 +74,15 @@ impl LimitsConfig {
         let sync_ms = env_parsed("RTDB_RATE_LIMIT_SYNC_MS", 1000u64)?.max(50);
 
         // Boot-pinned capacity exemption (see the field doc). Parsed via
-        // `parse_db_list`, which is unit-tested without mutating env.
-        let rate_limit_exempt_dbs =
-            parse_db_list(&std::env::var("RTDB_RATE_LIMIT_EXEMPT_DBS").unwrap_or_default());
+        // `parse_db_list`, which is unit-tested without mutating env. IMP-035:
+        // entries are lowercased (db names are lowercase — an uppercase entry
+        // could never match anything) and validated with the db-name
+        // validator, so a typo fails boot naming the variable instead of
+        // silently leaving a capacity-critical db rate-limited.
+        let rate_limit_exempt_dbs = parse_db_list(
+            &std::env::var("RTDB_RATE_LIMIT_EXEMPT_DBS").unwrap_or_default(),
+            "RTDB_RATE_LIMIT_EXEMPT_DBS",
+        )?;
 
         // Per-IP rate limit on the public storage route (SEC-004). 0 = off,
         // matching the existing per-token/per-db limiter convention.
@@ -108,12 +118,22 @@ impl LimitsConfig {
 }
 
 /// Splits a comma-separated db list (`RTDB_RATE_LIMIT_EXEMPT_DBS`) into
-/// trimmed, non-empty entries. Factored out of `from_env` so the split rules
-/// are unit-testable without mutating process-global env.
-fn parse_db_list(raw: &str) -> Vec<String> {
+/// trimmed, lowercased, non-empty entries, each validated with
+/// [`validate_db_name`] — an entry that could never be a db name fails boot
+/// naming the variable. Factored out of `from_env` so the split rules are
+/// unit-testable without mutating process-global env. `var` is echoed in the
+/// error so an operator sees which variable holds the bad entry.
+fn parse_db_list(raw: &str, var: &str) -> Result<Vec<String>, String> {
     raw.split(',')
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
+        .map(|name| match validate_db_name(&name) {
+            Ok(()) => Ok(name),
+            Err(err) => Err(format!(
+                "{var}: entry '{name}' can never match a database ({})",
+                err.message
+            )),
+        })
         .collect()
 }
 
@@ -122,17 +142,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_db_list_trims_and_drops_empties() {
-        assert!(parse_db_list("").is_empty());
-        assert!(parse_db_list("   ").is_empty());
-        assert_eq!(parse_db_list("the-cube"), vec!["the-cube".to_string()]);
+    fn parse_db_list_trims_lowercases_and_drops_empties() {
+        assert!(parse_db_list("", "V").is_ok_and(|v| v.is_empty()));
+        assert!(parse_db_list("   ", "V").is_ok_and(|v| v.is_empty()));
         assert_eq!(
-            parse_db_list(" the-cube , other-db ,, x"),
+            parse_db_list("the_cube", "V").unwrap(),
+            vec!["the_cube".to_string()]
+        );
+        assert_eq!(
+            parse_db_list(" The-Cube , other-db ,, x", "V"),
+            Err(
+                "V: entry 'the-cube' can never match a database (invalid database name 'the-cube')"
+                    .to_string()
+            ),
+            "the shipped hyphenated examples predate IMP-035 validation: a hyphen is not a legal db-name character"
+        );
+        assert_eq!(
+            parse_db_list(" The_Cube , Other_Db ,, x", "V").unwrap(),
             vec![
-                "the-cube".to_string(),
-                "other-db".to_string(),
+                "the_cube".to_string(),
+                "other_db".to_string(),
                 "x".to_string()
             ]
+        );
+    }
+
+    // IMP-035: an entry that can never be a db name fails boot naming the
+    // variable, instead of being silently accepted and never matching.
+    #[test]
+    fn parse_db_list_rejects_entries_that_can_never_be_db_names() {
+        for bad in ["9bad", "has space", "café", "_hidden"] {
+            let err = parse_db_list(bad, "RTDB_RATE_LIMIT_EXEMPT_DBS")
+                .expect_err("invalid entry must fail");
+            assert!(
+                err.starts_with("RTDB_RATE_LIMIT_EXEMPT_DBS:"),
+                "{bad}: {err}"
+            );
+        }
+        // The reported IMP-035 repro value: valid once lowercased.
+        assert_eq!(
+            parse_db_list("EXEMPT1", "V").unwrap(),
+            vec!["exempt1".to_string()]
         );
     }
 }

@@ -758,3 +758,185 @@ async fn share_signed_url_rejects_unparsable_ttl() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+// ===== RT-132: a zero/negative grant `ttlSeconds` is a 400 naming the field —
+// it used to be silently clamped to a working 1-second grant; a fractional or
+// non-numeric value answers the stable whole-number message, never raw serde
+// internals. =====
+
+#[tokio::test]
+async fn share_grant_rejects_non_positive_ttl() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let id = insert_project(addr, &db, &token, "ttl-guard").await;
+
+    for ttl in [0i64, -1, i64::MIN] {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/db/{db}/share-grants"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({"table": "projects", "id": id, "ttlSeconds": ttl}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 400, "ttlSeconds={ttl} must be rejected");
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "BAD_REQUEST", "ttlSeconds={ttl}");
+        let msg = body["message"].as_str().expect("message");
+        assert!(
+            msg.contains("ttlSeconds must be a positive whole number of seconds"),
+            "message must name the field, got: {msg}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_grant_fractional_or_string_ttl_is_a_stable_400() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let id = insert_project(addr, &db, &token, "ttl-typing").await;
+
+    for ttl in [json!(1.5), json!("5")] {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/db/{db}/share-grants"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({"table": "projects", "id": id, "ttlSeconds": ttl}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 400, "ttlSeconds={ttl} must be rejected");
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["code"], "BAD_REQUEST");
+        let msg = body["message"].as_str().expect("message");
+        assert!(
+            msg.contains("ttlSeconds must be a whole number of seconds"),
+            "message must carry the stable contract text, got: {msg}"
+        );
+        assert!(
+            !msg.contains("invalid type"),
+            "no serde internals may leak, got: {msg}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_grant_huge_ttl_clamps_to_thirty_days() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let id = insert_project(addr, &db, &token, "ttl-cap").await;
+
+    let now = db::now_ms();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/db/{db}/share-grants"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"table": "projects", "id": id, "ttlSeconds": i64::MAX}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "huge ttl is clamped, not rejected");
+    let body: serde_json::Value = resp.json().await?;
+    let expires_at = body["expiresAt"].as_i64().expect("expiresAt");
+    // 30-day cap, with a few seconds of processing slack.
+    assert!(
+        expires_at - now <= 30 * 24 * 60 * 60 * 1000 + 5_000,
+        "expiresAt {expires_at} exceeds the 30-day clamp"
+    );
+    Ok(())
+}
+
+// ===== RT-131: a signed URL minted through a share grant is bounded to a
+// five-minute window regardless of the requested `ttlSeconds`, so revoking
+// the grant retires previously minted URLs within that window instead of
+// letting them serve up to the grant's original expiry. =====
+
+#[tokio::test]
+async fn share_signed_url_is_bounded_to_short_window() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let (blob, bytes) = seed_blob(&state, &db, b"rt131").await;
+    let id = insert_project(addr, &db, &token, "window").await;
+    let grant = mint_grant(
+        addr,
+        &db,
+        &token,
+        json!({"table": "projects", "id": id, "blobId": blob}),
+    )
+    .await;
+    let share = grant["token"].as_str().expect("token");
+
+    let before = db::now_ms();
+    let resp = reqwest::get(format!(
+        "http://{addr}/share/{share}/signed-url?ttlSeconds=604800"
+    ))
+    .await?;
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await?;
+    let url_exp = body["expiresAt"].as_i64().expect("url exp");
+    // Five minutes plus a few seconds of processing slack; far short of the
+    // 7-day ttlSeconds the request asked for.
+    assert!(
+        url_exp - before <= 300_000 + 5_000,
+        "minted URL expiry {url_exp} exceeds the five-minute window"
+    );
+    assert!(url_exp > before, "expiry must still be in the future");
+
+    // The bounded URL still serves the granted blob under the standard
+    // signed-URL verification (no wire-format change). The minted URL points
+    // at the configured public_url, which is unset in the test config —
+    // rewrite the host to the spawned server, keeping path and query.
+    let url = reqwest::Url::parse(body["url"].as_str().expect("url")).expect("parsable url");
+    let serving = format!(
+        "http://{addr}{}?{}",
+        url.path(),
+        url.query().expect("signed query")
+    );
+    let served = reqwest::get(serving).await?;
+    assert_eq!(served.status(), 200);
+    assert_eq!(
+        served.bytes().await?.to_vec(),
+        bytes,
+        "the bounded URL must serve the exact granted bytes"
+    );
+    Ok(())
+}
+
+// ===== RT-134: the public surface stays enumeration-free when the grant's
+// database is deleted — the doc read and the signed-URL mint answer the
+// identical generic 401 instead of NOT_FOUND "no schema pushed". =====
+
+#[tokio::test]
+async fn share_read_stays_generic_when_db_deleted() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let id = insert_project(addr, &db, &token, "db-gone").await;
+    let (blob, _) = seed_blob(&state, &db, b"rt134").await;
+    let grant = mint_grant(
+        addr,
+        &db,
+        &token,
+        json!({"table": "projects", "id": id, "blobId": blob}),
+    )
+    .await;
+    let share = grant["token"].as_str().expect("token");
+
+    let resp = admin_post(
+        addr,
+        "/admin/delete-db",
+        json!({"name": &db, "confirm": &db}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "delete-db must succeed");
+
+    // Both public routes collapse into the byte-identical generic envelope.
+    assert_generic(reqwest::get(format!("http://{addr}/share/{share}")).await?).await;
+    assert_generic(reqwest::get(format!("http://{addr}/share/{share}/signed-url")).await?).await;
+    Ok(())
+}

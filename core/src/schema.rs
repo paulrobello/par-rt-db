@@ -214,6 +214,7 @@ impl From<FieldTypeWire> for FieldType {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 /// One declared index on a table (btree, search, or vector).
+#[serde(deny_unknown_fields)]
 pub struct IndexDef {
     /// Index name (used in queries' `with_index`).
     pub name: String,
@@ -319,6 +320,7 @@ impl DistanceMetric {
 /// (`filterFields`, `metric`) to match the rest of the protocol.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct VectorIndexSpec {
     /// Vector dimension count.
     pub dimensions: u32,
@@ -342,6 +344,7 @@ fn is_false(b: &bool) -> bool {
 /// `docs/superpowers/specs/2026-08-01-document-ttl-design.md`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct TtlDef {
     /// The declared numeric field holding each doc's epoch-ms expiry.
     pub field: String,
@@ -382,6 +385,7 @@ pub struct FieldConstraints {
 
 /// One table: fields, indexes, and opt-in per-row rules / TTL / defaults.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableDef {
     /// Field name → declared type.
     pub fields: BTreeMap<String, FieldType>,
@@ -532,6 +536,7 @@ pub struct TableDef {
 
 /// A whole schema: named tables. Pushed via `POST /admin/push-schema`.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaDef {
     /// Table name → definition.
     pub tables: BTreeMap<String, TableDef>,
@@ -778,6 +783,72 @@ mod tests {
         assert_eq!(json["fieldDescriptions"]["name"], "Display name");
         let round_tripped: TableDef = serde_json::from_value(json).unwrap();
         assert_eq!(round_tripped, described);
+    }
+
+    /// RT-106: unknown keys at every schema-nesting level are rejected, the
+    /// way RT-066 rejected them on scalar field types — a misspelled
+    /// `ownerField`/`softDelete`/`unique` must fail the push, not silently
+    /// degrade the table. Legal shapes, including every optional knob, keep
+    /// decoding.
+    #[test]
+    fn schema_containers_reject_unknown_keys() {
+        let err = serde_json::from_value::<SchemaDef>(serde_json::json!({
+            "tables": {}, "bogus": 1
+        }))
+        .expect_err("schema-root unknown key must be rejected");
+        assert!(err.to_string().contains("bogus"), "{err}");
+
+        for (key, value) in [
+            ("ownerFeild", serde_json::json!("owner")),
+            ("softdelete", serde_json::json!(true)),
+        ] {
+            let err = serde_json::from_value::<TableDef>(serde_json::json!({
+                "fields": { "n": { "type": "string" } },
+                key: value
+            }))
+            .expect_err("table unknown key must be rejected");
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+
+        let err = serde_json::from_value::<IndexDef>(serde_json::json!({
+            "name": "ix", "fields": ["n"], "uniq": true
+        }))
+        .expect_err("index unknown key must be rejected");
+        assert!(err.to_string().contains("uniq"), "{err}");
+
+        let err = serde_json::from_value::<VectorIndexSpec>(serde_json::json!({
+            "dimensions": 3, "metric": "cosine", "filtrFields": ["n"]
+        }))
+        .expect_err("vector-spec unknown key must be rejected");
+        assert!(err.to_string().contains("filtrFields"), "{err}");
+
+        let err = serde_json::from_value::<TtlDef>(serde_json::json!({
+            "field": "exp", "ttlDays": 7
+        }))
+        .expect_err("ttl unknown key must be rejected");
+        assert!(err.to_string().contains("ttlDays"), "{err}");
+
+        let ok: SchemaDef = serde_json::from_value(serde_json::json!({
+            "tables": { "notes": {
+                "fields": {
+                    "owner": { "type": "string" },
+                    "exp": { "type": "number" }
+                },
+                "indexes": [ {
+                    "name": "by_owner", "fields": ["owner"], "unique": true,
+                    "vector": { "dimensions": 3, "filterFields": ["owner"] }
+                } ],
+                "ownerField": "owner",
+                "softDelete": true,
+                "ttl": { "field": "exp", "defaultDurationMs": 60000 }
+            } }
+        }))
+        .unwrap_or_else(|e| panic!("a fully-knobbed legal schema must parse: {e}"));
+        let notes = &ok.tables["notes"];
+        assert_eq!(notes.owner_field.as_deref(), Some("owner"));
+        assert!(notes.soft_delete);
+        assert!(notes.indexes[0].unique);
+        assert_eq!(notes.ttl.as_ref().map(|t| t.field.as_str()), Some("exp"));
     }
 
     /// Descriptions are pure metadata: they must not affect the additive-push

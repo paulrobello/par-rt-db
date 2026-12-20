@@ -1429,3 +1429,142 @@ async fn postgres_outage_answers_overloaded_503_not_internal_500() -> anyhow::Re
 
     Ok(())
 }
+
+// RT-140: one slot that fails to DESERIALIZE (unknown query key) is isolated
+// into its own `{ok:false, error:{code:"BAD_REQUEST"}}` slot — the batch
+// returns 200 and the valid slot still runs. Pre-fix the whole request 400'd
+// at the body extractor and no slot was answered.
+#[tokio::test]
+async fn batch_query_isolates_per_slot_deserialization_errors() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let (_, token) = mint_token(addr, &name).await;
+
+    let resp = api_post(
+        addr,
+        "/api/query-batch",
+        &token,
+        json!({"db": name, "queries": [
+            {"table": "workItems"},
+            {"table": "workItems", "terminal": "bogus"}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "one bad slot must not fail the whole batch"
+    );
+    let body: serde_json::Value = resp.json().await?;
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["ok"], json!(true));
+    assert!(results[0]["result"].is_array(), "valid slot still ran");
+    assert_eq!(results[1]["ok"], json!(false));
+    assert_eq!(results[1]["error"]["code"], json!("BAD_REQUEST"));
+    assert!(
+        results[1]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("terminal"),
+        "slot error names the offending field: {}",
+        results[1]
+    );
+    Ok(())
+}
+
+// RT-140 mirror for the write transport: an entry with an unknown step op is
+// answered `{ok:false, error:BAD_REQUEST}` in its own slot while slot 0's
+// insert still commits. Pre-fix the whole request 400'd and nothing committed.
+#[tokio::test]
+async fn batch_mutate_isolates_per_entry_deserialization_errors() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let (_, token) = mint_token(addr, &name).await;
+
+    let resp = api_post(
+        addr,
+        "/api/mutate-batch",
+        &token,
+        json!({"db": name, "txns": [
+            {"txn": insert_work_item_txn()},
+            {"txn": {"steps": [{"op": "bogus"}]}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "one bad entry must not fail the whole batch"
+    );
+    let body: serde_json::Value = resp.json().await?;
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["ok"], json!(true));
+    assert_eq!(results[1]["ok"], json!(false));
+    assert_eq!(results[1]["error"]["code"], json!("BAD_REQUEST"));
+    assert!(
+        results[1]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("op"),
+        "slot error names the offending field: {}",
+        results[1]
+    );
+
+    // Slot 0's write committed despite slot 1's bad entry.
+    let resp = api_post(
+        addr,
+        "/api/query",
+        &token,
+        json!({"db": name, "query": {"table": "workItems"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await?;
+    let docs = body["result"].as_array().expect("docs");
+    assert_eq!(docs.len(), 1, "the valid entry committed: {body}");
+
+    Ok(())
+}
+
+// IMP-027: auth-first ordering on the JSON API. An unauthenticated caller is
+// answered 401 before the body is parsed, so `{}` (missing `db`) no longer
+// leaks serde's field text — `authed` is the first gate, as on `/admin/*`.
+// An AUTHENTICATED caller keeps the 400 body-parse answer.
+#[tokio::test]
+async fn unauthenticated_garbage_body_answers_auth_error_first() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let _name = fresh_db(&state).await;
+
+    // No Authorization header + `{}`: 401 UNAUTHORIZED, not the serde 400
+    // (pre-fix this answered "missing field `db` at line 1 column 2").
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "UNAUTHORIZED");
+
+    // Valid token + the same garbage body keeps the current 400 behavior.
+    let name = fresh_db(&state).await;
+    let (_, token) = mint_token(addr, &name).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "BAD_REQUEST");
+
+    Ok(())
+}

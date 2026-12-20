@@ -98,8 +98,15 @@ pub(super) async fn push_schema(
     _headers: HeaderMap,
     ApiJson(body): ApiJson<PushSchemaRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
+    // RT-123: the cap rejects only a push that would grow the db past it —
+    // the live table count feeds `check_table_quota` so a table-count-neutral
+    // re-push on a db already over a lowered cap stays admitted.
+    let current_tables = db::load_schema(&state.pool, &body.db)
+        .await?
+        .map(|schema| schema.tables.len())
+        .unwrap_or(0);
     body.schema
-        .check_table_quota(state.runtime.hot.load().max_tables_per_db)
+        .check_table_quota(state.runtime.hot.load().max_tables_per_db, current_tables)
         .inspect_err(|_e| {
             state
                 .runtime
@@ -341,6 +348,28 @@ pub(super) async fn db_stats(
     tables.sort_by(|a, b| a.name.cmp(&b.name));
     let hot = state.runtime.hot.load();
     let subs_used = state.realtime.subs.count_for_db(&db).await;
+    // RT-125 follow-up: under `RTDB_MULTI_INSTANCE` the in-memory count is one
+    // replica's slice, so the advertised figure adds the other replicas' fresh
+    // `rtdb.sub_registry` rows (the same heartbeat the subs-cap check sums).
+    // A registry read failure keeps the local count with a warning — the
+    // subscribe arm's documented fail-open policy.
+    let subs_used = if state.config.multi_instance.enabled {
+        match state
+            .limits
+            .quotas
+            .sub_registry()
+            .others_count(&state.pool, &state.runtime.instance_id, &db)
+            .await
+        {
+            Ok(others) => subs_used.saturating_add(usize::try_from(others).unwrap_or(0)),
+            Err(e) => {
+                tracing::warn!(db = %db, error = %e, "db stats: registry read failed, reporting local subs only");
+                subs_used
+            }
+        }
+    } else {
+        subs_used
+    };
     // `storageUsedBytes` is the quota basis itself (UsageCache::measure: doc
     // tables + blobs, engine bookkeeping such as the change log excluded) so
     // the advertised figure is what enforcement acts on — not the doc-tables

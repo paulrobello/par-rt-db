@@ -615,6 +615,7 @@ type computedStaticKind int
 const (
 	kindString computedStaticKind = iota
 	kindNumber
+	kindInt64
 	kindBoolean
 )
 
@@ -624,6 +625,8 @@ func (k computedStaticKind) sample() wire.JSONValue {
 		return wire.String("s")
 	case kindNumber:
 		return wire.Number("1")
+	case kindInt64:
+		return wire.String("42")
 	default:
 		return wire.Bool(true)
 	}
@@ -635,6 +638,8 @@ func (k computedStaticKind) name() string {
 		return "a string"
 	case kindNumber:
 		return "a number"
+	case kindInt64:
+		return "an int64"
 	default:
 		return "a boolean"
 	}
@@ -664,8 +669,14 @@ func inferStaticKind(ve wire.ValueExpr) *computedStaticKind {
 		switch e.To {
 		case wire.CastToString:
 			k = kindString
-		case wire.CastToNumber, wire.CastToInt64:
+		case wire.CastToNumber:
 			k = kindNumber
+		case wire.CastToInt64:
+			// RT-164: toInt64 exists precisely to fill int64 fields — its
+			// runtime result feeds cast_to_int64, a JSON integer — so it
+			// classifies as the Int64 kind (NOT Number, which no int64 field
+			// accepts).
+			k = kindInt64
 		default:
 			k = kindBoolean
 		}

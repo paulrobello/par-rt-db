@@ -663,6 +663,9 @@ fn validate_computed(table_name: &str, table: &TableDef) -> Result<(), RtDbError
             let sample = match kind {
                 StaticKind::String => Value::String("s".into()),
                 StaticKind::Number => Value::from(1),
+                // Int64's wire form is a decimal STRING (the RT-052
+                // canonical spelling), so the sample is "1", not 1.
+                StaticKind::Int64 => Value::String("1".into()),
                 StaticKind::Boolean => Value::Bool(true),
             };
             // `validate_value` is the wire contract, but int64's wire form is
@@ -828,6 +831,7 @@ fn is_principal_marker(v: &Value) -> bool {
 enum StaticKind {
     String,
     Number,
+    Int64,
     Boolean,
 }
 
@@ -836,6 +840,7 @@ impl StaticKind {
         match self {
             StaticKind::String => "a string",
             StaticKind::Number => "a number",
+            StaticKind::Int64 => "an int64",
             StaticKind::Boolean => "a boolean",
         }
     }
@@ -863,10 +868,16 @@ fn infer_static_kind(ve: &crate::value_expr::ValueExpr) -> Option<StaticKind> {
         | ValueExpr::Mul { .. }
         | ValueExpr::Div { .. }
         | ValueExpr::Cast {
-            to: Cast::ToNumber | Cast::ToInt64,
-            ..
+            to: Cast::ToNumber, ..
         }
         | ValueExpr::Now => Some(StaticKind::Number),
+        // RT-164: `toInt64` exists precisely to fill int64 fields — its
+        // result is an integer-backed JSON number the stamp normalizes to the
+        // decimal-string wire form, so it classifies as the Int64 kind (NOT
+        // Number, which no int64 field accepts).
+        ValueExpr::Cast {
+            to: Cast::ToInt64, ..
+        } => Some(StaticKind::Int64),
         ValueExpr::Cast {
             to: Cast::ToBoolean,
             ..

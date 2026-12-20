@@ -128,6 +128,11 @@ pub enum CommitterRequest {
         /// SEC-001: the enqueuing user, when a `User` enqueued the job.
         /// `None` (system/machine) fires as the bypass principal.
         enqueuer: Option<crate::auth::EnqueuerIdentity>,
+        /// IMP-050: the minting machine token's id, when a machine token
+        /// enqueued the job; `None` otherwise. The arm re-checks this token
+        /// live at fire time and refuses the run when it is revoked, expired,
+        /// or narrowed out of the job's tables.
+        enqueuer_token: Option<String>,
         admission_epoch: i64,
     },
     /// Apply a declarative schema migration on this database. Serialized through
@@ -1198,6 +1203,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
                 tz,
                 due_at,
                 enqueuer,
+                enqueuer_token,
                 admission_epoch,
             } => {
                 let span = tracing::info_span!(
@@ -1216,6 +1222,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
                     tz,
                     due_at,
                     enqueuer,
+                    enqueuer_token,
                     admission_epoch,
                 )
                 .instrument(span)

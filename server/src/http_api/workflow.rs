@@ -38,7 +38,7 @@ pub(crate) async fn start_workflow_handler(
     ApiJson(body): ApiJson<StartWorkflowRequest>,
 ) -> Result<Json<StartWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     let id = workflows::start(
         &state,
         Some(&principal),
@@ -138,7 +138,7 @@ pub(crate) async fn list_workflows_handler(
     ApiJson(body): ApiJson<ListWorkflowsRequest>,
 ) -> Result<Json<ListWorkflowsResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     let workflows =
         list_workflows_scoped(&state, &principal, &body.db, body.status.as_ref()).await?;
     Ok(Json(ListWorkflowsResponse { workflows }))
@@ -158,7 +158,7 @@ pub(crate) async fn cancel_workflow_handler(
     ApiJson(body): ApiJson<ManageRequest>,
 ) -> Result<Json<CancelWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     authorize_run_scope(&state, &principal, &body.db, &id).await?;
     let cancelled = workflows::cancel_guarded(&state, &principal, &body.db, &id).await?;
     Ok(Json(CancelWorkflowResponse { cancelled }))
@@ -187,7 +187,7 @@ pub(crate) async fn signal_workflow_handler(
     ApiJson(body): ApiJson<SignalWorkflowRequest>,
 ) -> Result<Json<SignalWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
-    check_http_rate_limits(&state, &principal, &body.db).await?;
+    check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     workflows::signal_guarded(&state, &principal, &body.db, &id, &body.name, body.payload).await?;
     Ok(Json(SignalWorkflowResponse { delivered: true }))
 }

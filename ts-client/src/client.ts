@@ -289,6 +289,12 @@ export class RtDbClient {
    */
   readonly cookieMode: boolean;
 
+  /** The database this client authenticates and queries against (RT-173:
+   * `signInAnonymous` must post it to `/auth/anonymous`). */
+  get db(): string {
+    return this.options.db;
+  }
+
   constructor(options: RtDbClientOptions) {
     this.options = options;
     this.cookieMode = options.getToken === undefined;

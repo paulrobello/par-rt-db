@@ -23,7 +23,9 @@ use super::backfill::{
     ids_where, load_schema_in_tx, push_ops, recompute_all_indexed, recompute_columns_for_ids,
     restamp_computed_fields, rewrite_doc_key,
 };
-use super::plan::{require_field_ident, require_index_ident, require_table_ident, validate_one};
+use super::plan::{
+    cast_name, require_field_ident, require_index_ident, require_table_ident, validate_one,
+};
 use super::{CondSource, Directive, DirectiveReport, ExprSource, MigrateBind};
 use crate::value_expr::Cast;
 use crate::value_expr::compile_value_expr;
@@ -57,6 +59,7 @@ pub struct MigrationEffects {
 struct MigrateCtx<'a, 'c> {
     tx: &'a mut sqlx::Transaction<'c, sqlx::Postgres>,
     schema_name: &'a str,
+    db: &'a str,
     old: &'a SchemaDef,
     derived: &'a SchemaDef,
     fx: &'a mut MigrationEffects,
@@ -90,6 +93,7 @@ pub async fn apply_migration(
         let mut ctx = MigrateCtx {
             tx: &mut *tx,
             schema_name: &schema_name,
+            db,
             old: &working,
             derived,
             fx: &mut fx,
@@ -215,6 +219,15 @@ async fn apply_rename_table(
     )))
     .execute(&mut **tx)
     .await?;
+    sqlx::query(
+        "UPDATE rtdb_auth.machine_tokens SET tables = array_replace(tables, $2, $3) \
+         WHERE db_name = $1 AND $2 = ANY(tables)",
+    )
+    .bind(ctx.db)
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
     fx.touched.insert(to.to_string());
     Ok(DirectiveReport {
         op: "renameTable".into(),
@@ -306,6 +319,17 @@ async fn apply_drop_table(
         "DROP SEQUENCE IF EXISTS \"{schema_name}\".\"{}\"",
         pg_sequence(name)
     )))
+    .execute(&mut **tx)
+    .await?;
+    // An empty list must never turn a scoped token into an unrestricted one.
+    sqlx::query(
+        "UPDATE rtdb_auth.machine_tokens \
+         SET tables = array_remove(tables, $2), \
+             revoked = revoked OR cardinality(array_remove(tables, $2)) = 0 \
+         WHERE db_name = $1 AND $2 = ANY(tables)",
+    )
+    .bind(ctx.db)
+    .bind(name)
     .execute(&mut **tx)
     .await?;
     fx.touched.insert(name.to_string());
@@ -503,7 +527,8 @@ async fn apply_change_type(
         && coerce_value(*cast, d).is_none()
     {
         return Err(RtDbError::bad_request(format!(
-            "changeType default for {table}.{field} is not representable under cast {cast:?}"
+            "changeType default for {table}.{field} is not representable under cast {}",
+            cast_name(*cast)
         )));
     }
     // The typed `f_` column exists iff the source field was indexed on
@@ -511,10 +536,15 @@ async fn apply_change_type(
     // only in `doc` jsonb, so the ALTER below is gated on this.
     let old_table = table_def(old, table)?;
     let field_indexed = indexed_fields(old_table).contains(field);
-    // Only rows that carry the field have a value to cast, so scan just
-    // those — `affected_rows` and the DocOps cover exactly the carriers,
-    // matching the spec's "DocOps for the affected rows".
-    let ids = ids_where(tx, schema_name, &t, &format!("doc ? '{field}'"), &[]).await?;
+    // Optional nulls and absent keys stay as stored and do not emit DocOps.
+    let ids = ids_where(
+        tx,
+        schema_name,
+        &t,
+        &format!("doc->>'{field}' IS NOT NULL"),
+        &[],
+    )
+    .await?;
     for id in &ids {
         let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(sqlx::AssertSqlSafe(
             format!("SELECT doc->'{field}' FROM \"{schema_name}\".\"{t}\" WHERE id = $1"),

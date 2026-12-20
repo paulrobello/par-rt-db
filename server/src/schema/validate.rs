@@ -581,6 +581,9 @@ impl TableDefExt for TableDef {
                 let sample = match kind {
                     StaticKind::String => serde_json::json!("s"),
                     StaticKind::Number => serde_json::json!(1),
+                    // Int64's wire form is a decimal STRING (the RT-052
+                    // canonical spelling), so the sample is "1", not 1.
+                    StaticKind::Int64 => serde_json::json!("1"),
                     StaticKind::Boolean => serde_json::json!(true),
                 };
                 // `validate_value` is the wire contract, but int64's wire form
@@ -717,7 +720,7 @@ impl TableDefExt for TableDef {
 /// orphan-rule reason.
 pub trait SchemaDefExt {
     fn validate(&self) -> Result<(), RtDbError>;
-    fn check_table_quota(&self, cap: usize) -> Result<(), RtDbError>;
+    fn check_table_quota(&self, cap: usize, current: usize) -> Result<(), RtDbError>;
     fn table(&self, name: &str) -> Result<&TableDef, RtDbError>;
 }
 
@@ -799,10 +802,16 @@ impl SchemaDefExt for SchemaDef {
         Ok(())
     }
 
-    /// Reject a schema whose table count exceeds `cap`. `cap == 0` is unlimited.
-    /// Counted as `tables.len()` (user-declared tables only).
-    fn check_table_quota(&self, cap: usize) -> Result<(), RtDbError> {
-        if cap > 0 && self.tables.len() > cap {
+    /// Reject a schema push only when it would GROW the db past `cap`:
+    /// `post-change` table count exceeds `cap` AND exceeds `current` (the
+    /// live count, `0` for a fresh target). A table-count-neutral re-push,
+    /// rename or index add on a db that already sits over a lowered cap is
+    /// admitted — the cap bounds table COUNT, it does not freeze schema
+    /// evolution (RT-123, mirroring RT-026's delete-only-over-storage-cap
+    /// rule). `cap == 0` is unlimited. Counted as `tables.len()`
+    /// (user-declared tables only).
+    fn check_table_quota(&self, cap: usize, current: usize) -> Result<(), RtDbError> {
+        if cap > 0 && self.tables.len() > cap && self.tables.len() > current {
             return Err(RtDbError::quota_exceeded(format!(
                 "db has {} table(s), limit is {cap}",
                 self.tables.len()

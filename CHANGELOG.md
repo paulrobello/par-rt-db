@@ -13,7 +13,7 @@ Feature entries cross-reference the rows in
 contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
-## [Unreleased]
+## [1.0.3] - 2026-12-19
 
 ### Changed
 
@@ -23,6 +23,40 @@ references in server entries are relative to `server/src/`.
 
 - `GET /healthz` carries `hot_overridden`, the names of the `RTDB_*` hot-config knobs a persisted `rtdb_config` row (or a live `PATCH /admin/config`) pins away from their env values. Names only, never values, and the field is omitted when nothing is overridden (`health.rs`, `config/hot.rs`, `8effb02`).
 - A wrong Postgres password fails boot with a plain-language message naming `RTDB_DATABASE_URL` (SQLSTATEs `28P01`/`28000`) instead of sqlx's protocol text; any other connect failure keeps the underlying text (`db/connect.rs`, `main.rs`, `8effb02`).
+
+### Fixed
+
+- Query `lookups` authorize every joined table against the machine token's `tables` allowlist (403 `FORBIDDEN`), over HTTP one-shots and WS subscriptions alike; a lookup whose table later leaves the allowlist fails at recompile (`query/lookup.rs`, `query/terminals.rs`, RT-075, regression of RT-043, `61b7b84`).
+- Live WS change feeds re-read the token allowlist per batch: a narrowed token's de-scoped tables stop streaming, a feed whose requested tables leave the allowlist ends with `feedErr FORBIDDEN`, and a widened allowlist resumes delivery (`ws_feed.rs`, RT-076, regression of RT-043, `ee8a7ab`).
+- `/admin/stream` announces `{"kind":"lagged","missed":n}` to a lagging reader and keeps streaming; a closed broadcast answers `1001 Going Away` instead of an abnormal drop (`admin/observability.rs`, RT-077, regression of RT-044, `ee8a7ab`).
+- Under `RTDB_TRUSTED_PROXY=true` every client-ip-keyed limiter also charges a peer-address bucket at ten times the route's per-IP limit, so rotating `X-Forwarded-For` no longer escapes the admin-login, storage-serve, share-read, anonymous-mint, enroll or revoke/verify limits (`rate_limit.rs` and call sites, RT-090, RT-122, RT-124, RT-172, regression of RT-049, `0e41015`).
+- `RTDB_RATE_LIMIT_EXEMPT_DBS` entries are lowercased and validated at boot; an impossible entry fails boot naming the variable (`config/limits.rs`, IMP-035, `0e41015`).
+- NUL inside transaction document bodies answers the same `SCHEMA_VIOLATION` code and message as the WS write seam; non-document NULs keep `BAD_REQUEST` (`http_api/mod.rs`, RT-166, `0e41015`).
+- Webhook delivery caps each webhook at ten rows per tick and releases the permit after one attempt, so hanging receivers cannot starve other webhooks; rows of one webhook keep their order behind a retrying head; `events` lists containing `*` match every kind and normalize on write (`webhook.rs`, RT-130, RT-133, RT-135, regression of RT-067, `84547f5`).
+- Delivered webhook outbox rows prune after `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (default 7, 0 keeps forever) and failed rows after 30 days; after `rotateSecret`, deliveries for `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` (default 1440) carry `v1=<new>,v1=<old>` signatures (`webhook.rs`, IMP-038, IMP-039, `84547f5`).
+- Pushed schemas reject unknown keys on every container (`SchemaDef`, `TableDef`, `IndexDef`, `TtlDef`, `VectorIndexSpec`) instead of silently dropping them (`core/src/schema.rs`, RT-106, regression of RT-066, `de7a59a`).
+- Computed `int64` fields accept `cast(..., toInt64(...))`, and stamp and backfill normalize integral results to canonical decimal strings on every write path (`schema/computed.rs`, `schema/validate.rs`, `txn/stamp.rs`, `migrate/backfill.rs`, RT-164, `de7a59a`).
+- `renameTable` rewrites machine-token `tables` allowlists in the same transaction and `dropTable` prunes entries, revoking tokens whose allowlist empties (`migrate/apply.rs`, RT-107, `de7a59a`).
+- `changeType` accepts optional sources (an optional target is required, explicit nulls stay null), and cast errors name the wire spellings (`migrate/plan.rs`, `migrate/apply.rs`, RT-108, `de7a59a`).
+- `/api/mutate-batch` and `/api/query-batch` charge one rate-limit unit per entry and are denied whole with 429 when the batch exceeds a window's remaining budget; a slot that fails to deserialize answers per-slot `BAD_REQUEST` instead of failing the batch (`http_api/data.rs`, `rate_limit.rs`, RT-120, RT-140, `de7a59a`).
+- Re-subscribing a queryId a connection already holds no longer counts against `maxSubsPerDb`; the subscription cap holds across replicas under `RTDB_MULTI_INSTANCE` via heartbeat-published counts, as does the storage cap via a live usage measure (`committer/arms/subscribe.rs`, `quota.rs`, RT-121, RT-125, RT-126, `de7a59a`).
+- Share-grant signed URLs carry a grant reference that is checked against the live grant on every serve, so revoking a grant revokes its URLs; `ttlSeconds <= 0` answers 400, and a public share read whose database is gone answers the uniform 401 (`http_api/share.rs`, `http_api/storage.rs`, RT-131, RT-132, RT-134, `de7a59a`).
+- `RTDB_STORAGE_REQUIRE_SIGNED_URLS` rejects boolean-lookalike entries at boot; the image pixel budget is sized from the decoded color type, so 16-bit sources get the full pixel cap (`config/storage.rs`, `image_transform.rs`, RT-109, RT-141, `de7a59a`).
+- `POST /auth/anonymous` requires a `db` whose anonymous-access toggle is on (`auth/provider/session.rs`, RT-173, `de7a59a`).
+- An `onDelete:restrict` conflict redacts a hidden child's id unless the caller can see it, and `onDelete:cascade`/`setNull` skip children the deleting principal cannot see; system paths keep the documented crossing (`txn/cascade.rs`, RT-150, RT-151, regression of RT-059, `de7a59a`).
+- Scheduled transactions record their enqueuer token and refuse to fire when it is revoked, expired, or narrowed out of the job's tables; the admin schedules list exposes `enqueuerToken` and filters by `?token=` (`scheduler.rs`, `committer/arms/scheduled.rs`, IMP-050, `de7a59a`).
+- A duplicate `POST /admin/create-db` answers 409 `CONFLICT` (`db/lifecycle.rs`, IMP-041, `de7a59a`).
+- A 2xx IdP body that fails to decode answers 400 as an IdP rejection instead of the retryable 503 (this also covers the JWKS fetch); generic OIDC `email_verified` matches the documented exact string; presence room names reject control characters; an attributable WS mutate frame whose step fails to deserialize answers `mutateErr` instead of closing the socket (`auth/provider/mod.rs`, `auth/oidc.rs`, `ws.rs`, RT-091, RT-174, RT-182, IMP-049, `de7a59a`).
+- `DROP DATABASE` prunes the dropped database's share-grant rows (`db/lifecycle.rs`, `de7a59a`).
+
+- The remaining boot knobs validate strictly: `RTDB_PORT=0`, a non-origin `RTDB_PUBLIC_URL`, a malformed `RTDB_COOKIE_SECURE`/`RTDB_OAUTH_LOGIN_CSRF` boolean and a negative `RTDB_TTL_BATCH` all fail boot naming the knob (`config/mod.rs`, RT-109, `b5f4e34`).
+- A stored subscription whose `lookups` join a table later removed from the token's allowlist goes out-of-scope through the same RT-043 paths instead of leaking the joined table's values (`subs/liveness.rs`, `b5f4e34`).
+- All six client SDKs' in-memory engines mirror the server's int64 semantics: integral computed results on `int64` fields stamp as decimal strings, `Cast::ToInt64` pushes as the Int64 kind, and grouped aggregate keys over int64 columns emit decimal strings; the TypeScript SDK's anonymous sign-in posts `{"db": ...}` like the server now requires, and the Python admin client accepts the optional `enqueuerToken` on schedules (`ts-client`, `rust-client`, `python-client`, `go-client`, `kotlin-client`, `swift-client`, RT-164, RT-105, RT-173, IMP-050, `5f951b1`).
+
+- `maxTablesPerDb` rejects only a push or migrate that would grow the database past the cap: table-count-neutral schema work (an identical re-push, a rename, an index add) on an already-over-cap database is admitted, mirroring the delete-only rule for the storage cap (`schema/validate.rs`, `admin/dbs.rs`, `committer/arms/migrate.rs`, RT-123).
+- A paginated query whose cursor carries a number-spelled value for an int64 keyset column answers `BAD_REQUEST` requiring the canonical decimal string, as the corpus pins (`query/terminals.rs`, RT-165).
+- Unauthenticated `/api/*` calls answer `401` before any body parsing (auth-first middleware on the API router; `/share/{token}` keeps the grant token as its credential) (`http_api/mod.rs`, IMP-027).
+- Webhook rows of one webhook deliver in commit order across a failed attempt: the retry-tick selection ordered a retried head after its followers; groups now order by delivery id (`webhook.rs`, RT-133, `de7a59a`, `31d0466`).
 
 ## [1.0.2] - 2026-12-18
 
@@ -2420,6 +2454,7 @@ that is the authoritative parity contract.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
 [Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.0.2...HEAD
+[1.0.3]: https://github.com/paulrobello/par-rt-db/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/paulrobello/par-rt-db/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/paulrobello/par-rt-db/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.0-rc.1...v1.0.0

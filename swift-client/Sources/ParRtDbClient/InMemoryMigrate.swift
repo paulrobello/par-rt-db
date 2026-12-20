@@ -596,13 +596,15 @@ public func onDeleteRef(_ ty: FieldType, _ parentTable: String) -> OnDeleteActio
 private enum ComputedStaticKind: Equatable {
     case string
     case number
+    case int64
     case boolean
 
-    /// The sample value the field's type must accept (server: "s" / 1 / true).
+    /// The sample value the field's type must accept (server: "s" / 1 / "42" / true).
     var sample: JSONValue {
         switch self {
         case .string: .string("s")
         case .number: .int(1)
+        case .int64: .string("42")
         case .boolean: .bool(true)
         }
     }
@@ -612,6 +614,7 @@ private enum ComputedStaticKind: Equatable {
         switch self {
         case .string: "a string"
         case .number: "a number"
+        case .int64: "an int64"
         case .boolean: "a boolean"
         }
     }
@@ -630,8 +633,13 @@ private func inferStaticKind(_ ve: ValueExpr) -> ComputedStaticKind? {
         }
     case .concat, .lower, .upper, .trim, .cast(_, .toString):
         .string
-    case .add, .sub, .mul, .div, .cast(_, .toNumber), .cast(_, .toInt64), .now:
+    case .add, .sub, .mul, .div, .cast(_, .toNumber), .now:
         .number
+    // RT-164: toInt64 exists precisely to fill int64 fields — its runtime result
+    // feeds cast_to_int64, a JSON integer — so it classifies as the int64 kind
+    // (NOT number, which no int64 field accepts).
+    case .cast(_, .toInt64):
+        .int64
     case .cast(_, .toBoolean):
         .boolean
     }

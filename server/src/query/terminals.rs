@@ -28,7 +28,10 @@ use crate::dsl::{
 };
 use crate::error::RtDbError;
 use crate::pagination::{decode_cursor, encode_cursor};
-use crate::schema::{FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, TableDefExt};
+use crate::schema::{
+    FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, TableDefExt, indexed_column_type,
+    parse_canonical_int64,
+};
 
 /// Result docs = stored doc merged with {"_id", "_creationTime", "_version"}.
 /// get: point SELECT, null if missing. unique: error PreconditionFailed "unique query matched
@@ -104,7 +107,7 @@ pub fn compile_query(
     // runs alongside it (unknown lookup table → NOT_FOUND, non-id field →
     // BAD_REQUEST, alias collisions, cap bound), and hands its aliases to the
     // projection gate so `fields` may name them.
-    let lookup_aliases = super::lookup::validate_lookups(schema, table_def, q)?;
+    let lookup_aliases = super::lookup::validate_lookups(ctx, schema, table_def, q)?;
     if let Some(fields) = &q.fields {
         validate_projection(table_def, fields, &lookup_aliases)?;
     }
@@ -310,19 +313,23 @@ pub(crate) fn compile_query_window<'a>(
             RtDbError::internal(format!("index references unknown field '{field_name}'"))
         })?;
         let col = pg_col(field_name);
-        if let Some(v) = &q.gt {
-            range_where.push(format!("\"{col}\" > ${}", eq_len + range_binds.len() + 1));
-            range_binds.push(eq_bind_for(field_type, v)?);
-        } else if let Some(v) = &q.gte {
-            range_where.push(format!("\"{col}\" >= ${}", eq_len + range_binds.len() + 1));
-            range_binds.push(eq_bind_for(field_type, v)?);
-        }
-        if let Some(v) = &q.lt {
-            range_where.push(format!("\"{col}\" < ${}", eq_len + range_binds.len() + 1));
-            range_binds.push(eq_bind_for(field_type, v)?);
-        } else if let Some(v) = &q.lte {
-            range_where.push(format!("\"{col}\" <= ${}", eq_len + range_binds.len() + 1));
-            range_binds.push(eq_bind_for(field_type, v)?);
+        let lower =
+            q.gt.as_ref()
+                .map(|v| ("gt", ">", v))
+                .or_else(|| q.gte.as_ref().map(|v| ("gte", ">=", v)));
+        let upper =
+            q.lt.as_ref()
+                .map(|v| ("lt", "<", v))
+                .or_else(|| q.lte.as_ref().map(|v| ("lte", "<=", v)));
+        for (kind, op, value) in [lower, upper].into_iter().flatten() {
+            let pos = eq_len + range_binds.len() + 1;
+            range_where.push(format!("\"{col}\" {op} ${pos}"));
+            range_binds.push(eq_bind_for(field_type, value).map_err(|mut err| {
+                if let Some(detail) = err.message.strip_prefix("eq value") {
+                    err.message = format!("range bound '{kind}' on field '{field_name}'{detail}");
+                }
+                err
+            })?);
         }
     }
     let mut where_conditions: Vec<String> = match index_def {
@@ -697,15 +704,24 @@ fn compile_aggregate_terminal(
     // int64 aggregate fields project sum/min/max through the field's own
     // decimal-string wire convention (`OP("col")::text`) — see
     // `is_int64_index_field` for why the bare JSON number was a defect.
-    let agg_field_is_int64 = agg_field_name
+    let agg_field_type = agg_field_name
         .as_deref()
-        .and_then(|name| table_def.fields.get(name))
-        .is_some_and(is_int64_index_field);
+        .and_then(|name| table_def.fields.get(name));
+    let agg_field_is_int64 = agg_field_type.is_some_and(is_int64_index_field);
+    let agg_field_is_bool = agg_field_type.is_some_and(is_boolean_index_field);
     // The aggregate expression per op: COUNT(*) for `count` (no column), else
     // OP("agg_col") over the resolved aggregate field.
     let expr_for = |op: AggregateOp| -> String {
         match (&agg_field_name, op) {
             (Some(name), _) if op.needs_field() => {
+                let col = pg_col(name);
+                if agg_field_is_bool {
+                    match op {
+                        AggregateOp::Min => return format!("BOOL_AND(\"{col}\")"),
+                        AggregateOp::Max => return format!("BOOL_OR(\"{col}\")"),
+                        _ => {}
+                    }
+                }
                 let int64_text = if agg_field_is_int64
                     && matches!(op, AggregateOp::Sum | AggregateOp::Min | AggregateOp::Max)
                 {
@@ -713,7 +729,7 @@ fn compile_aggregate_terminal(
                 } else {
                     ""
                 };
-                format!("{}(\"{}\"){int64_text}", op.sql_fn(), pg_col(name))
+                format!("{}(\"{col}\"){int64_text}", op.sql_fn())
             }
             _ => "COUNT(*)".to_string(),
         }
@@ -728,9 +744,7 @@ fn compile_aggregate_terminal(
         agg,
         &ops,
         &expr_for,
-        agg_field_name
-            .as_deref()
-            .and_then(|name| table_def.fields.get(name)),
+        agg_field_type,
         !group_fields.is_empty(),
         limit_placeholder,
     )?;
@@ -745,7 +759,7 @@ fn compile_aggregate_terminal(
                     "aggregate groupBy resolved without a group field",
                 ));
             };
-            let group_col = pg_col(group_field);
+            let group_col = AggregateGroupColumn::new(group_field, table_def);
             return compile_aggregate_grouped(
                 group_col,
                 expr_for(ops[0].1),
@@ -775,7 +789,10 @@ fn compile_aggregate_terminal(
         return compile_aggregate_multi(values_json, filter, &pg_schema_name, &table_ident);
     }
     compile_aggregate_multi_groups(
-        group_fields.iter().map(|f| pg_col(f)).collect::<Vec<_>>(),
+        group_fields
+            .iter()
+            .map(|f| AggregateGroupColumn::new(f, table_def))
+            .collect(),
         values_json,
         filter,
         having,
@@ -817,16 +834,48 @@ fn compile_aggregate_multi(
     })
 }
 
+/// One group-by column: its double-quoted identifier plus whether the
+/// declared field type is int64. An int64 group column projects its key
+/// through `to_jsonb(col::text)` — the decimal-string wire convention every
+/// other int64 projection follows — because the bare `to_jsonb(col)` jsonb
+/// number loses precision past 2^53 in every f64-parsing client (RT-105).
+/// The ORDER BY expression stays the raw jsonb projection so group keys keep
+/// ascending numerically with the NULL group last, exactly as before.
+struct AggregateGroupColumn {
+    ident: String,
+    int64: bool,
+}
+
+impl AggregateGroupColumn {
+    fn new(field: &str, table: &TableDef) -> Self {
+        Self {
+            ident: format!("\"{}\"", pg_col(field)),
+            int64: table.fields.get(field).is_some_and(is_int64_index_field),
+        }
+    }
+
+    fn projection(&self) -> String {
+        let cast = if self.int64 { "::text" } else { "" };
+        format!("to_jsonb({}{cast})", self.ident)
+    }
+
+    fn order(&self) -> String {
+        // Int64 keys retain numeric ordering before their wire projection.
+        format!("to_jsonb({})", self.ident)
+    }
+}
+
 /// Wire-v2 grouped SQL compilation: each row is one jsonb array
 /// `[k1, …, kn, {alias: value, …}]` — the flat-array wrapper lets a single
 /// `(serde_json::Value,)` decoder serve any group arity (sqlx cannot decode a
 /// variably-arity row into a static tuple). Group keys pass through
-/// `to_jsonb` so a NULL group surfaces as JSON null inside the array; the
-/// values object COALESCEs each aggregate to `'null'::jsonb` like the scalar
-/// path. `ORDER BY` restates the key projections (jsonb ordering matches the
-/// legacy grouped path's `ORDER BY k`, NULLS LAST default).
+/// `to_jsonb` so a NULL group surfaces as JSON null inside the array (an
+/// int64 key column projects through `::text`, RT-105); the values object
+/// COALESCEs each aggregate to `'null'::jsonb` like the scalar path.
+/// `ORDER BY` restates the raw key columns (jsonb ordering matches the
+/// legacy grouped path, NULLS LAST default).
 fn compile_aggregate_multi_groups(
-    group_cols: Vec<String>,
+    group_cols: Vec<AggregateGroupColumn>,
     values_json: String,
     filter: FilterBinds,
     having: HavingSql,
@@ -842,7 +891,7 @@ fn compile_aggregate_multi_groups(
     } = filter;
     let mut row_parts: Vec<String> = group_cols
         .iter()
-        .map(|c| format!("to_jsonb(\"{c}\")"))
+        .map(AggregateGroupColumn::projection)
         .collect();
     row_parts.push(format!("to_jsonb({values_json})"));
     let mut sql = format!(
@@ -855,14 +904,14 @@ fn compile_aggregate_multi_groups(
     }
     let order = group_cols
         .iter()
-        .map(|c| format!("to_jsonb(\"{c}\")"))
+        .map(AggregateGroupColumn::order)
         .collect::<Vec<_>>()
         .join(", ");
     sql.push_str(&format!(
         " GROUP BY {group_list}{having} ORDER BY {order} LIMIT ${limit_placeholder}",
         group_list = group_cols
             .iter()
-            .map(|c| format!("\"{c}\""))
+            .map(|c| c.ident.as_str())
             .collect::<Vec<_>>()
             .join(", "),
         having = having.clause,
@@ -961,14 +1010,16 @@ struct FilterBinds {
 }
 
 /// Grouped aggregate SQL compilation:
-/// `SELECT to_jsonb(group_col), COALESCE(to_jsonb(OP(agg_col)), 'null'::jsonb) … GROUP BY … ORDER BY k LIMIT $`.
+/// `SELECT to_jsonb(group_col), COALESCE(to_jsonb(OP(agg_col)), 'null'::jsonb) … GROUP BY … ORDER BY <key expr> LIMIT $`.
 /// The value COALESCE mirrors the scalar branch: a group whose aggregate
 /// input is entirely NULL aggregates to SQL NULL, which must surface as JSON
 /// null, not fail the decoder. The key is NOT COALESCEd — jsonb `'null'`
 /// sorts before every other scalar, so COALESCEing it would flip the NULLS
-/// LAST order `ORDER BY k` gives the SQL NULL group.
+/// LAST order `ORDER BY <key expr>` gives the SQL NULL group. An int64 group
+/// column's key projects through `::text` (RT-105) while its ORDER BY keeps
+/// the raw jsonb projection, so the ascending numeric order is unchanged.
 fn compile_aggregate_grouped(
-    group_col: String,
+    group_col: AggregateGroupColumn,
     agg_expr: String,
     filter: FilterBinds,
     having: HavingSql,
@@ -983,15 +1034,19 @@ fn compile_aggregate_grouped(
         filter_binds,
     } = filter;
     let mut sql = format!(
-        "SELECT to_jsonb(\"{group_col}\") AS k, COALESCE(to_jsonb({agg_expr}), 'null'::jsonb) AS v FROM \"{pg_schema_name}\".\"{table_ident}\""
+        "SELECT {} AS k, COALESCE(to_jsonb({agg_expr}), 'null'::jsonb) AS v FROM \"{pg_schema_name}\".\"{table_ident}\"",
+        group_col.projection(),
     );
     if !where_conditions.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&where_conditions.join(" AND "));
     }
+    let order_expr = group_col.order();
     sql.push_str(&format!(
-        " GROUP BY \"{group_col}\"{having} ORDER BY k LIMIT ${limit_placeholder}",
+        " GROUP BY {col}{having} ORDER BY {order} LIMIT ${limit_placeholder}",
+        col = group_col.ident,
         having = having.clause,
+        order = order_expr,
     ));
     let mut all = Vec::with_capacity(binds.len() + range_binds.len() + filter_binds.len() + 2);
     all.extend(binds);
@@ -1567,7 +1622,29 @@ impl SortCol<'_> {
         pos: usize,
     ) -> Result<(String, EqBind), RtDbError> {
         match self {
-            SortCol::IndexField(ft) => Ok((format!("${pos}"), eq_bind_for(ft, value)?)),
+            SortCol::IndexField(ft) => {
+                // RT-165: the server mints int64 cursor values as canonical
+                // decimal strings, so a JSON number in an int64 slot is a
+                // garbage cursor, not a coercion candidate — a number past
+                // 2^53 loses exactness through the f64 wire type and would
+                // silently resume at the wrong page. The eq/range paths keep
+                // their own RT-002 coercion; only the cursor kind is strict.
+                let (pg_type, _) = indexed_column_type(ft)?;
+                if pg_type == "bigint" {
+                    let s = value.as_str().ok_or_else(|| {
+                        RtDbError::bad_request(
+                            "cursor value for an int64 column must be a decimal string",
+                        )
+                    })?;
+                    let n = parse_canonical_int64(s).ok_or_else(|| {
+                        RtDbError::bad_request(
+                            "cursor value for an int64 column must be a decimal string",
+                        )
+                    })?;
+                    return Ok((format!("${pos}"), EqBind::I64(n)));
+                }
+                Ok((format!("${pos}"), eq_bind_for(ft, value)?))
+            }
             SortCol::CreatedAt => {
                 let n = value.as_f64().ok_or_else(|| {
                     RtDbError::bad_request("cursor value for created_at must be a number")
@@ -1771,6 +1848,14 @@ fn is_numeric_index_field(ty: &FieldType) -> bool {
     match ty {
         FieldType::Number | FieldType::Int64 => true,
         FieldType::Optional { inner } => is_numeric_index_field(inner),
+        _ => false,
+    }
+}
+
+fn is_boolean_index_field(ty: &FieldType) -> bool {
+    match ty {
+        FieldType::Boolean => true,
+        FieldType::Optional { inner } => is_boolean_index_field(inner),
         _ => false,
     }
 }

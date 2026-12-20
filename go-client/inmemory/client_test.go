@@ -294,7 +294,7 @@ func TestSubscribeGroupedMultiOpAggregate(t *testing.T) {
 			wire.Object{"keys": wire.Array{wire.String("todo")}, "values": wire.Object{"total": wire.Number(todo), "n": wire.Number("2")}},
 		})
 	}
-	if got := next(); got != want("5", "3") {
+	if got := next(); got != want("5.0", "3.0") {
 		t.Fatalf("initial rows: %s", got)
 	}
 
@@ -302,8 +302,8 @@ func TestSubscribeGroupedMultiOpAggregate(t *testing.T) {
 	ins("d", "todo", 4)
 	got := next()
 	wantInsert := canonical(wire.Array{
-		wire.Object{"keys": wire.Array{wire.String("done")}, "values": wire.Object{"total": wire.Number("5"), "n": wire.Number("1")}},
-		wire.Object{"keys": wire.Array{wire.String("todo")}, "values": wire.Object{"total": wire.Number("7"), "n": wire.Number("3")}},
+		wire.Object{"keys": wire.Array{wire.String("done")}, "values": wire.Object{"total": wire.Number("5.0"), "n": wire.Number("1")}},
+		wire.Object{"keys": wire.Array{wire.String("todo")}, "values": wire.Object{"total": wire.Number("7.0"), "n": wire.Number("3")}},
 	})
 	if got != wantInsert {
 		t.Fatalf("post-insert rows: %s", got)

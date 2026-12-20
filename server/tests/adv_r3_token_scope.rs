@@ -303,3 +303,96 @@ async fn rt043_fan_out_rechecks_the_live_allowlist_without_the_patch_sweep() -> 
     );
     Ok(())
 }
+
+/// Round-4 card 01a29039: a stored subscription with a lookup into table T is
+/// out-of-scope once T leaves the token's allowlist — the joined VALUES come
+/// from T, so the subscription ends with the same `subscribeErr` FORBIDDEN a
+/// de-scoped base table gets, and later writes must not re-join T's rows.
+#[tokio::test]
+async fn rt043_narrowing_ends_subscriptions_whose_lookups_join_the_dropped_table()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let db = db.as_str().to_string();
+    let minted = mint(
+        addr,
+        json!({"db": db, "name": "joiner", "tables": ["workItems", "projects"]}),
+    )
+    .await;
+    let token_id = minted["tokenId"].as_str().expect("tokenId").to_string();
+    let token = minted["token"].as_str().expect("token").to_string();
+    let writer = mint(addr, json!({"db": db, "name": "writer"})).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "j1", "query": {"table": "workItems", "lookups": [
+            {"field": "projectId", "table": "projects", "as": "project"}
+        ]}}),
+    )
+    .await;
+    let initial = recv_json(&mut ws).await;
+    assert_eq!(initial["type"], json!("queryUpdate"));
+
+    let mut writer_ws = ws_connect(addr).await;
+    auth(&mut writer_ws, &writer, &db).await;
+    send_json(
+        &mut writer_ws,
+        json!({"type": "mutate", "mutId": "p1", "txn": {"steps": [
+            {"op": "insert", "table": "projects", "doc": project("SECRET-JOINED")}
+        ]}}),
+    )
+    .await;
+    let ok = recv_json(&mut writer_ws).await;
+    assert_eq!(ok["type"], json!("mutateOk"));
+    let project_id = ok["results"][0]["id"]
+        .as_str()
+        .expect("inserted id")
+        .to_string();
+    let mut referenced = work_item("visible-1");
+    referenced["projectId"] = json!(project_id);
+    write(&mut writer_ws, "w1", "workItems", referenced).await;
+
+    let frames = drain(&mut ws, Duration::from_millis(800)).await;
+    let joined = frames.iter().any(|f| {
+        f["type"] == json!("queryUpdate")
+            && f["queryId"] == json!("j1")
+            && f.to_string().contains("SECRET-JOINED")
+    });
+    assert!(
+        joined,
+        "precondition: the lookup joined the project row into the push: {frames:?}"
+    );
+
+    // Remove projects from the allowlist; the lookup is now out of scope.
+    patch_tables(addr, &token_id, json!(["workItems"])).await;
+
+    // Writes to BOTH tables afterwards: the subscription must not re-join T.
+    send_json(
+        &mut writer_ws,
+        json!({"type": "mutate", "mutId": "p2", "txn": {"steps": [
+            {"op": "insert", "table": "projects", "doc": project("SECRET-2")}
+        ]}}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut writer_ws).await["type"], json!("mutateOk"));
+    write(&mut writer_ws, "w2", "workItems", work_item("visible-2")).await;
+
+    let frames = drain(&mut ws, Duration::from_millis(800)).await;
+    assert_ended(&frames, "j1");
+    for frame in &frames {
+        if frame["type"] == json!("queryUpdate") && frame["queryId"] == json!("j1") {
+            panic!("queryUpdate reached the lookup-narrowed subscription: {frame}");
+        }
+        assert!(
+            !frame.to_string().contains("SECRET"),
+            "forbidden lookup values leaked: {frame}"
+        );
+    }
+    Ok(())
+}

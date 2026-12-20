@@ -168,11 +168,28 @@ impl InMemoryRtDbClient {
                 .1
                 .push(row.clone());
         }
+        // Per-key-column comparison domain (RT-105): an int64 group column's
+        // keys are decimal STRINGS on the wire but order NUMERICALLY, the way
+        // the server's `ORDER BY <raw col>` keeps numeric order before the
+        // `::text` key projection — and the way the ts engine's `groupRows`
+        // sorts per-field. Hardcoding text here sorted "10" before "2".
+        let key_pgs: Vec<PgType> = group_fields
+            .iter()
+            .map(|field| {
+                table_def
+                    .fields
+                    .get(field)
+                    .and_then(|ty| index_column_type(ty).ok())
+                    .map(|it| it.pg)
+                    .unwrap_or(PgType::Text)
+            })
+            .collect();
         let mut output = groups.into_values().collect::<Vec<_>>();
         output.sort_by(|a, b| {
             a.0.iter()
                 .zip(&b.0)
-                .map(|(left, right)| compare_index_values(left, right, PgType::Text))
+                .zip(&key_pgs)
+                .map(|((left, right), pg)| compare_index_values(left, right, *pg))
                 .find(|ordering| *ordering != std::cmp::Ordering::Equal)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });

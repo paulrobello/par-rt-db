@@ -202,26 +202,31 @@ impl RateLimiter {
         })
     }
 
-    /// Records one request against `key` and returns whether it was allowed
-    /// under `limit_rpm`. `limit_rpm == 0` is the disabled case (always
-    /// allowed, no map mutation) — the default, preserving today's behavior.
-    pub async fn check(&self, key: RateKey, limit_rpm: u32) -> RateDecision {
+    /// Records `cost` units against `key` and returns whether the charge was
+    /// allowed under `limit_rpm`. Ordinary requests charge 1; batch routes pass
+    /// their entry count so a batch costs one unit per entry (RT-120) — a batch
+    /// is admitted only when the window's remaining budget covers ALL of it
+    /// (deny the whole batch; there is no partial admission inside one
+    /// request). `cost == 0` is a free admission; the batch handlers never
+    /// pass it because empty batches are rejected earlier. `limit_rpm == 0`
+    /// is the disabled case (always allowed, no map mutation).
+    pub async fn check(&self, key: RateKey, limit_rpm: u32, cost: u32) -> RateDecision {
         if limit_rpm == 0 {
             return RateDecision::Allowed;
         }
         if let Some(pool) = &self.pg {
             if self.exact {
-                return check_pg(pool, &key, limit_rpm).await;
+                return check_pg(pool, &key, limit_rpm, cost).await;
             }
-            return self.check_approx(key, limit_rpm);
+            return self.check_approx(key, limit_rpm, cost);
         }
         let now_secs = now_secs();
         let current_bucket = now_secs / 60;
         let mut map = self.inner.lock().await;
         match map.get_mut(&key) {
             Some((bucket, count)) if *bucket == current_bucket => {
-                if *count < limit_rpm {
-                    *count += 1;
+                if count.saturating_add(cost) <= limit_rpm {
+                    *count = count.saturating_add(cost);
                     RateDecision::Allowed
                 } else {
                     // Seconds remaining in the current minute window — the
@@ -232,8 +237,15 @@ impl RateLimiter {
                 }
             }
             _ => {
+                // A charge that alone exceeds the whole window can never fit
+                // in it — deny without opening a bucket (RT-120: an oversized
+                // batch against a tight ceiling must not commit its entries).
+                if cost > limit_rpm {
+                    let retry_after_secs = 60 - (now_secs % 60) as u32;
+                    return RateDecision::Denied { retry_after_secs };
+                }
                 // Different minute bucket, or first time we've seen this key:
-                // reset/open with count = 1 for this request.
+                // reset/open with the full charge for this request.
                 if map.len() >= MAX_BUCKETS {
                     // SEC-112: cap map growth. First reclaim expired buckets
                     // (older minute than current — they'd be overwritten on
@@ -249,7 +261,7 @@ impl RateLimiter {
                         map.remove(&stale_key);
                     }
                 }
-                map.insert(key, (current_bucket, 1));
+                map.insert(key, (current_bucket, cost));
                 RateDecision::Allowed
             }
         }
@@ -289,7 +301,7 @@ impl RateLimiter {
     /// [`RateLimiter::flush_approx`]. Same `MAX_BUCKETS` eviction policy as
     /// the in-memory exact map (SEC-112): this map is exposed to the same
     /// varying-key-flood threat model.
-    fn check_approx(&self, key: RateKey, limit_rpm: u32) -> RateDecision {
+    fn check_approx(&self, key: RateKey, limit_rpm: u32, cost: u32) -> RateDecision {
         let now_secs = now_secs();
         let current_bucket = now_secs / 60;
         let mut map = self.approx.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,11 +328,12 @@ impl RateLimiter {
         let decision = approx_decision(
             entry.last_seen_shared,
             entry.local_delta,
+            cost,
             limit_rpm,
             retry_after_secs,
         );
         if decision == RateDecision::Allowed {
-            entry.local_delta += 1;
+            entry.local_delta = entry.local_delta.saturating_add(cost);
         }
         decision
     }
@@ -409,18 +422,20 @@ impl RateLimiter {
 }
 
 /// Pure ARC-007 deny/admit decision: allowed while
-/// `last_seen_shared + local_delta < limit_rpm`, denied (with `retry_after_secs`,
-/// computed by the caller from the wall clock) once their sum reaches the
-/// limit. Factored out of `RateLimiter::check_approx` so the merge math is
-/// unit-testable without the lock/clock plumbing.
+/// `last_seen_shared + local_delta + cost <= limit_rpm`, denied (with
+/// `retry_after_secs`, computed by the caller from the wall clock) once the
+/// charged total would reach the limit. With `cost == 1` this is exactly the
+/// pre-RT-120 rule. Factored out of `RateLimiter::check_approx` so the merge
+/// math is unit-testable without the lock/clock plumbing.
 fn approx_decision(
     last_seen_shared: u32,
     local_delta: u32,
+    cost: u32,
     limit_rpm: u32,
     retry_after_secs: u32,
 ) -> RateDecision {
-    let total = u64::from(last_seen_shared) + u64::from(local_delta);
-    if total >= u64::from(limit_rpm) {
+    let total = u64::from(last_seen_shared) + u64::from(local_delta) + u64::from(cost);
+    if total > u64::from(limit_rpm) {
         RateDecision::Denied { retry_after_secs }
     } else {
         RateDecision::Allowed
@@ -496,20 +511,22 @@ pub async fn run_counter_sweep(pool: sqlx::PgPool) {
 /// row resets with the next minute bucket). Fail-open on a counter error: a
 /// limiter outage must not take writes down with it (the flood valve the
 /// limiter is would become its own outage).
-async fn check_pg(pool: &sqlx::PgPool, key: &RateKey, limit_rpm: u32) -> RateDecision {
+async fn check_pg(pool: &sqlx::PgPool, key: &RateKey, limit_rpm: u32, cost: u32) -> RateDecision {
     let now_secs = now_secs();
     let current_bucket = now_secs / 60;
     let (key_type, key_text) = key_type_text(key);
+    let cost_i32 = i32::try_from(cost).unwrap_or(i32::MAX);
     let count: i64 = match sqlx::query_scalar(
         "INSERT INTO rtdb_auth.rate_counters (key_type, key, minute_bucket, count) \
-         VALUES ($1, $2, $3, 1) \
+         VALUES ($1, $2, $3, $4) \
          ON CONFLICT (key_type, key, minute_bucket) \
-         DO UPDATE SET count = rtdb_auth.rate_counters.count + 1 \
+         DO UPDATE SET count = rtdb_auth.rate_counters.count + EXCLUDED.count \
          RETURNING count",
     )
     .bind(key_type)
     .bind(&key_text)
     .bind(current_bucket as i64)
+    .bind(cost_i32)
     .fetch_one(pool)
     .await
     {
@@ -541,7 +558,12 @@ fn db_is_exempt(state: &AppState, db: &str) -> bool {
         .any(|exempt| exempt == db)
 }
 
-pub async fn evaluate(state: &AppState, principal: &Principal, db: &str) -> RateDecision {
+pub async fn evaluate(
+    state: &AppState,
+    principal: &Principal,
+    db: &str,
+    cost: u32,
+) -> RateDecision {
     if db_is_exempt(state, db) {
         return RateDecision::Allowed;
     }
@@ -551,12 +573,12 @@ pub async fn evaluate(state: &AppState, principal: &Principal, db: &str) -> Rate
         && let RateDecision::Denied { retry_after_secs } = state
             .limits
             .rate_limiter
-            .check(RateKey::Token(token_id.clone()), token_limit)
+            .check(RateKey::Token(token_id.clone()), token_limit, cost)
             .await
     {
         return RateDecision::Denied { retry_after_secs };
     }
-    evaluate_db(state, db).await
+    evaluate_db(state, db, cost).await
 }
 
 /// The per-db aggregate bucket alone — the ceiling shared by every principal
@@ -565,7 +587,7 @@ pub async fn evaluate(state: &AppState, principal: &Principal, db: &str) -> Rate
 /// named in `RTDB_RATE_LIMIT_EXEMPT_DBS` skips it entirely
 /// ([`db_is_exempt`], checked here directly because the replay path calls
 /// this without going through [`evaluate`]).
-async fn evaluate_db(state: &AppState, db: &str) -> RateDecision {
+async fn evaluate_db(state: &AppState, db: &str, cost: u32) -> RateDecision {
     if db_is_exempt(state, db) {
         return RateDecision::Allowed;
     }
@@ -574,7 +596,7 @@ async fn evaluate_db(state: &AppState, db: &str) -> RateDecision {
         && let RateDecision::Denied { retry_after_secs } = state
             .limits
             .rate_limiter
-            .check(RateKey::Db(db.to_string()), db_limit)
+            .check(RateKey::Db(db.to_string()), db_limit, cost)
             .await
     {
         return RateDecision::Denied { retry_after_secs };
@@ -601,6 +623,7 @@ pub async fn evaluate_mutate(
     principal: &Principal,
     db: &str,
     idem_key: Option<&str>,
+    cost: u32,
 ) -> RateDecision {
     let replay = match (principal, idem_key) {
         (Principal::Machine { token_id, .. }, Some(key)) if !key.is_empty() => {
@@ -609,9 +632,9 @@ pub async fn evaluate_mutate(
         _ => false,
     };
     if replay {
-        evaluate_db(state, db).await
+        evaluate_db(state, db, cost).await
     } else {
-        evaluate(state, principal, db).await
+        evaluate(state, principal, db, cost).await
     }
 }
 
@@ -625,60 +648,125 @@ pub async fn check_http_rate_limits(
     state: &AppState,
     principal: &Principal,
     db: &str,
+    cost: u32,
 ) -> Result<(), RtDbError> {
-    match evaluate(state, principal, db).await {
+    match evaluate(state, principal, db, cost).await {
         RateDecision::Denied { retry_after_secs } => Err(RtDbError::rate_limited(retry_after_secs)),
         RateDecision::Allowed => Ok(()),
     }
 }
 
 /// The mutate-arm HTTP gate: same envelope as [`check_http_rate_limits`] but
-/// with the replay exemption (see [`evaluate_mutate`]). Only the single
-/// `/api/mutate` route uses this today — a retried `/api/mutate-batch`
-/// re-pays one token slot per request (the batch gates once per request, not
-/// per entry), which is bounded and left unchanged.
+/// with the replay exemption (see [`evaluate_mutate`]). `/api/mutate` charges
+/// 1; `/api/mutate-batch` charges its entry count through
+/// [`check_http_rate_limits`] (RT-120) and does not use this gate.
 pub async fn check_http_rate_limits_mutate(
     state: &AppState,
     principal: &Principal,
     db: &str,
     idem_key: Option<&str>,
+    cost: u32,
 ) -> Result<(), RtDbError> {
-    match evaluate_mutate(state, principal, db, idem_key).await {
+    match evaluate_mutate(state, principal, db, idem_key, cost).await {
         RateDecision::Denied { retry_after_secs } => Err(RtDbError::rate_limited(retry_after_secs)),
         RateDecision::Allowed => Ok(()),
     }
 }
 
+/// Multiplier applied to a route's per-IP limit for the per-peer-address
+/// bucket charged alongside it (RT-090/RT-122/RT-124/RT-172, the family
+/// regression of RT-049). `client_ip_key` derives its key from the
+/// CF-Connecting-IP / X-Forwarded-For headers, which the shipped compose
+/// (`RTDB_TRUSTED_PROXY=true`, `RTDB_TRUSTED_PROXY_CIDRS` empty) trusts from
+/// every peer — so a direct caller can rotate a fresh per-IP bucket per
+/// request. The peer bucket keys on the bare TCP peer address (headers
+/// ignored), bounding what any one peer can do to `limit * this` regardless
+/// of what the headers say. Behind a tunnel every user shares the tunnel's
+/// peer address, so that ceiling is an aggregate, not a per-user budget —
+/// hence the multiplier instead of the raw limit.
+pub const PEER_IP_RPM_MULTIPLIER: u32 = 10;
+
+/// The per-IP gate shared by every unauthenticated route that keys a limiter
+/// on the http_api client_ip_key helper (admin login, public storage serve,
+/// share reads, anonymous mint, enroll, state/session revoke+verify). Charges
+/// the forwarded-header-derived `ip_key` bucket at `limit_rpm`, then — when
+/// the deploy trusts forwarding headers (`trusted_proxy`, i.e. the headers are
+/// consulted at all) — a second bucket keyed on the bare TCP peer address at
+/// `limit_rpm * PEER_IP_RPM_MULTIPLIER` (RT-049's mechanism, extended to this
+/// whole family; see the const's doc for why it exists). Returns the FIRST
+/// denial; the caller maps it to its route's own answer (429 envelope, or the
+/// unknown-shaped 200 the capability routes use). `limit_rpm == 0` passes
+/// through [`RateLimiter::check`]'s disabled case without touching either
+/// bucket.
+pub async fn check_ip_with_peer(
+    limiter: &RateLimiter,
+    trusted_proxy: bool,
+    route: &'static str,
+    peer_route: &'static str,
+    ip_key: &str,
+    peer: std::net::IpAddr,
+    limit_rpm: u32,
+) -> RateDecision {
+    let client_ip_decision = limiter
+        .check(
+            RateKey::Ip {
+                route,
+                ip: ip_key.to_string(),
+            },
+            limit_rpm,
+            1,
+        )
+        .await;
+    if let RateDecision::Denied { .. } = client_ip_decision {
+        return client_ip_decision;
+    }
+    if trusted_proxy
+        && let RateDecision::Denied { retry_after_secs } = limiter
+            .check(
+                RateKey::Ip {
+                    route: peer_route,
+                    ip: peer.to_string(),
+                },
+                limit_rpm.saturating_mul(PEER_IP_RPM_MULTIPLIER),
+                1,
+            )
+            .await
+    {
+        return RateDecision::Denied { retry_after_secs };
+    }
+    RateDecision::Allowed
+}
+
 /// Per-IP gate for the unauthenticated public storage serve route
-/// (`GET /storage/{id}`, SEC-004 / SEC-112). The opaque blob id is not
-/// enumerable, but a holder of one valid id can otherwise hammer the route
-/// without bound — the on-the-fly image-transform path (`?w=&h=&...`)
-/// amplifies cost per request, and an unauth route has no principal to key on,
-/// so the caller's IP is the only available identity. `ip_key` is the textual
-/// client IP already canonicalized by `client_ip_key` (CF-Connecting-IP
-/// preferred, rightmost XFF fallback, then the connection peer). Disabled when
+/// (`GET /storage/{id}`, SEC-004 / SEC-112) and its share-grant twins
+/// (`GET /share/{token}`, `GET /share/{token}/signed-url` — same limiter and
+/// budget by design). The opaque blob id is not enumerable, but a holder of
+/// one valid id can otherwise hammer the route without bound — the on-the-fly
+/// image-transform path (`?w=&h=&...`) amplifies cost per request, and an
+/// unauth route has no principal to key on, so the caller's IP is the only
+/// available identity. `ip_key` is the textual client IP already
+/// canonicalized by `client_ip_key` (CF-Connecting-IP preferred, rightmost
+/// XFF fallback, then the connection peer); `peer` is the raw TCP peer
+/// address for the RT-090-family peer bucket. Disabled when
 /// `Config::limits.storage_per_ip_rpm == 0` (the code default; the shipped
 /// `docker-compose.yml` and `.env.example` set a non-zero default so the
 /// mitigation is on out-of-the-box).
 pub async fn check_storage_public_rate_limit(
     state: &AppState,
     ip_key: &str,
+    peer: std::net::IpAddr,
 ) -> Result<(), RtDbError> {
     let limit = state.config.limits.storage_per_ip_rpm;
-    if limit == 0 {
-        return Ok(());
-    }
-    match state
-        .limits
-        .rate_limiter
-        .check(
-            RateKey::Ip {
-                route: "storage",
-                ip: ip_key.to_string(),
-            },
-            limit,
-        )
-        .await
+    match check_ip_with_peer(
+        &state.limits.rate_limiter,
+        state.config.trusted_proxy,
+        "storage",
+        "storage_peer",
+        ip_key,
+        peer,
+        limit,
+    )
+    .await
     {
         RateDecision::Denied { retry_after_secs } => Err(RtDbError::rate_limited(retry_after_secs)),
         RateDecision::Allowed => Ok(()),
@@ -718,8 +806,8 @@ mod tests {
     // wall-clock plumbing in `check_approx`.
     #[test]
     fn approx_decision_admits_strictly_under_limit() {
-        assert_eq!(approx_decision(0, 0, 5, 30), RateDecision::Allowed);
-        assert_eq!(approx_decision(2, 2, 5, 30), RateDecision::Allowed);
+        assert_eq!(approx_decision(0, 0, 1, 5, 30), RateDecision::Allowed);
+        assert_eq!(approx_decision(2, 2, 1, 5, 30), RateDecision::Allowed);
     }
 
     #[test]
@@ -728,21 +816,21 @@ mod tests {
         // still zero — a stale-but-current-window flush already saturated
         // the shared budget.
         assert_eq!(
-            approx_decision(5, 0, 5, 12),
+            approx_decision(5, 0, 1, 5, 12),
             RateDecision::Denied {
                 retry_after_secs: 12
             }
         );
         // local_delta alone at the limit denies the same way.
         assert_eq!(
-            approx_decision(0, 5, 5, 12),
+            approx_decision(0, 5, 1, 5, 12),
             RateDecision::Denied {
                 retry_after_secs: 12
             }
         );
         // Split across both, summing to the limit, still denies.
         assert_eq!(
-            approx_decision(3, 2, 5, 12),
+            approx_decision(3, 2, 1, 5, 12),
             RateDecision::Denied {
                 retry_after_secs: 12
             }
@@ -754,8 +842,8 @@ mod tests {
         // Deny-side correctness: the sum must reach the limit, not merely
         // approach it — a request must never be denied below the configured
         // ceiling (see the ARC-007 task's CAREFUL note).
-        assert_eq!(approx_decision(4, 0, 5, 5), RateDecision::Allowed);
-        assert_eq!(approx_decision(0, 4, 5, 5), RateDecision::Allowed);
+        assert_eq!(approx_decision(4, 0, 1, 5, 5), RateDecision::Allowed);
+        assert_eq!(approx_decision(0, 4, 1, 5, 5), RateDecision::Allowed);
     }
 
     #[test]
@@ -764,7 +852,7 @@ mod tests {
         // this function, but the pure function itself is still total: any
         // nonnegative sum denies against a zero limit.
         assert_eq!(
-            approx_decision(0, 0, 0, 7),
+            approx_decision(0, 0, 1, 0, 7),
             RateDecision::Denied {
                 retry_after_secs: 7
             }
@@ -790,7 +878,7 @@ mod tests {
         let limiter = RateLimiter::new();
         for _ in 0..10 {
             assert_eq!(
-                limiter.check(RateKey::Token("t".into()), 0).await,
+                limiter.check(RateKey::Token("t".into()), 0, 1).await,
                 RateDecision::Allowed
             );
         }
@@ -804,13 +892,13 @@ mod tests {
         let key = RateKey::Db("d".into());
         for i in 1..=3 {
             assert_eq!(
-                limiter.check(key.clone(), 3).await,
+                limiter.check(key.clone(), 3, 1).await,
                 RateDecision::Allowed,
                 "request {i} under the limit should be allowed"
             );
         }
         // 4th request in the same minute is denied with a positive retry hint.
-        match deny_secs(limiter.check(key.clone(), 3).await) {
+        match deny_secs(limiter.check(key.clone(), 3, 1).await) {
             Some(secs) => assert!((1..=60).contains(&secs)),
             other => panic!("4th request should be denied, got {other:?}"),
         }
@@ -821,18 +909,18 @@ mod tests {
         let limiter = RateLimiter::new();
         // Token A exhausts its 1/min budget.
         assert_eq!(
-            limiter.check(RateKey::Token("a".into()), 1).await,
+            limiter.check(RateKey::Token("a".into()), 1, 1).await,
             RateDecision::Allowed
         );
-        assert!(deny_secs(limiter.check(RateKey::Token("a".into()), 1).await).is_some());
+        assert!(deny_secs(limiter.check(RateKey::Token("a".into()), 1, 1).await).is_some());
         // Token B still has its full budget — limits are per-key.
         assert_eq!(
-            limiter.check(RateKey::Token("b".into()), 1).await,
+            limiter.check(RateKey::Token("b".into()), 1, 1).await,
             RateDecision::Allowed
         );
         // And a db-key budget is independent of both token budgets.
         assert_eq!(
-            limiter.check(RateKey::Db("d".into()), 1).await,
+            limiter.check(RateKey::Db("d".into()), 1, 1).await,
             RateDecision::Allowed
         );
     }
@@ -844,17 +932,19 @@ mod tests {
         // protect a credential-guessing surface, not a read surface.
         let limiter = RateLimiter::new();
         for _ in 0..11 {
-            let _ = limiter.check(ip_key("storage", "203.0.113.7"), 10).await;
+            let _ = limiter.check(ip_key("storage", "203.0.113.7"), 10, 1).await;
         }
-        assert!(deny_secs(limiter.check(ip_key("storage", "203.0.113.7"), 10).await).is_some());
+        assert!(deny_secs(limiter.check(ip_key("storage", "203.0.113.7"), 10, 1).await).is_some());
         assert_eq!(
             limiter
-                .check(ip_key("admin_login", "203.0.113.7"), 10)
+                .check(ip_key("admin_login", "203.0.113.7"), 10, 1)
                 .await,
             RateDecision::Allowed
         );
         assert_eq!(
-            limiter.check(ip_key("anon_mint", "203.0.113.7"), 10).await,
+            limiter
+                .check(ip_key("anon_mint", "203.0.113.7"), 10, 1)
+                .await,
             RateDecision::Allowed
         );
     }
@@ -866,26 +956,28 @@ mod tests {
         // affecting authenticated traffic budgets on the same limiter.
         let limiter = RateLimiter::new();
         assert_eq!(
-            limiter.check(ip_key("storage", "203.0.113.9"), 2).await,
+            limiter.check(ip_key("storage", "203.0.113.9"), 2, 1).await,
             RateDecision::Allowed
         );
         assert_eq!(
-            limiter.check(ip_key("storage", "203.0.113.9"), 2).await,
+            limiter.check(ip_key("storage", "203.0.113.9"), 2, 1).await,
             RateDecision::Allowed
         );
         // Third hit same minute is denied; a different IP is unaffected, and
         // the token/db budgets remain untouched.
-        assert!(deny_secs(limiter.check(ip_key("storage", "203.0.113.9"), 2).await).is_some());
+        assert!(deny_secs(limiter.check(ip_key("storage", "203.0.113.9"), 2, 1).await).is_some());
         assert_eq!(
-            limiter.check(ip_key("storage", "198.51.100.42"), 2).await,
+            limiter
+                .check(ip_key("storage", "198.51.100.42"), 2, 1)
+                .await,
             RateDecision::Allowed
         );
         assert_eq!(
-            limiter.check(RateKey::Token("t".into()), 1).await,
+            limiter.check(RateKey::Token("t".into()), 1, 1).await,
             RateDecision::Allowed
         );
         assert_eq!(
-            limiter.check(RateKey::Db("d".into()), 1).await,
+            limiter.check(RateKey::Db("d".into()), 1, 1).await,
             RateDecision::Allowed
         );
     }
@@ -900,7 +992,7 @@ mod tests {
         let limiter = RateLimiter::new();
         for i in 0..(MAX_BUCKETS + 50) {
             let _ = limiter
-                .check(ip_key("storage", &format!("10.0.0.{i}")), 5)
+                .check(ip_key("storage", &format!("10.0.0.{i}")), 5, 1)
                 .await;
         }
         let len = limiter.inner.lock().await.len();
@@ -912,13 +1004,174 @@ mod tests {
         // the bucket, second exceeds the 1/min limit.
         let fresh = ip_key("storage", "203.0.113.42");
         assert_eq!(
-            limiter.check(fresh.clone(), 1).await,
+            limiter.check(fresh.clone(), 1, 1).await,
             RateDecision::Allowed,
             "first hit on a brand-new key after the cap flood should still be allowed"
         );
         assert!(
-            deny_secs(limiter.check(fresh, 1).await).is_some(),
+            deny_secs(limiter.check(fresh, 1, 1).await).is_some(),
             "second hit on the new key should be denied"
         );
+    }
+
+    fn test_peer() -> std::net::IpAddr {
+        "203.0.113.5".parse().unwrap()
+    }
+
+    async fn peer_bucket_call(
+        limiter: &RateLimiter,
+        trusted_proxy: bool,
+        ip_key_text: &str,
+        peer: std::net::IpAddr,
+        limit: u32,
+    ) -> RateDecision {
+        check_ip_with_peer(
+            limiter,
+            trusted_proxy,
+            "admin_login",
+            "admin_login_peer",
+            ip_key_text,
+            peer,
+            limit,
+        )
+        .await
+    }
+
+    // RT-090 family: with forwarding headers trusted (the shipped compose:
+    // RTDB_TRUSTED_PROXY=true, CIDRS empty), a caller that rotates
+    // X-Forwarded-For mints a fresh per-IP bucket per request — the peer
+    // bucket is what bounds it, at 10x the per-IP limit. The denial must fire
+    // regardless of the header key, so the NEXT fresh key is denied too, and
+    // a legitimate caller behind a DIFFERENT peer address is unaffected.
+    #[tokio::test]
+    async fn peer_bucket_denies_rotating_forwarded_keys_but_not_a_distinct_peer() {
+        let limiter = RateLimiter::new();
+        let limit = 10;
+        // limit * PEER_IP_RPM_MULTIPLIER requests from one peer with a fresh
+        // header key each: the per-IP bucket never fires (fresh key each), the
+        // peer bucket fills exactly at the multiplied ceiling.
+        for i in 0..(limit * PEER_IP_RPM_MULTIPLIER) {
+            let key = format!("10.0.0.{i}");
+            assert_eq!(
+                peer_bucket_call(&limiter, true, &key, test_peer(), limit).await,
+                RateDecision::Allowed,
+                "rotated request {i} below the peer ceiling must be allowed"
+            );
+        }
+        // Next fresh key, same peer: peer bucket full → denied even though
+        // the per-IP bucket for this key has never seen a request.
+        let fresh_key = "10.9.9.9".to_string();
+        assert!(
+            deny_secs(peer_bucket_call(&limiter, true, &fresh_key, test_peer(), limit).await)
+                .is_some(),
+            "the first request past the peer ceiling must be denied on a fresh header key"
+        );
+        // A legitimate caller whose TCP peer differs keeps a full budget.
+        let other_peer: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(
+            peer_bucket_call(&limiter, true, &fresh_key, other_peer, limit).await,
+            RateDecision::Allowed,
+            "a distinct legitimate peer must be unaffected by another peer's exhaustion"
+        );
+    }
+
+    // With RTDB_TRUSTED_PROXY=false the forwarding headers are not consulted
+    // at all, so `client_ip_key` already keys on the peer: no second bucket is
+    // charged (and no multiplied ceiling applies).
+    #[tokio::test]
+    async fn peer_bucket_not_charged_when_headers_untrusted() {
+        let limiter = RateLimiter::new();
+        let limit = 10;
+        for i in 0..(limit * PEER_IP_RPM_MULTIPLIER + 5) {
+            let key = format!("10.1.0.{i}");
+            assert_eq!(
+                peer_bucket_call(&limiter, false, &key, test_peer(), limit).await,
+                RateDecision::Allowed,
+                "untrusted-proxy deploy must not charge a peer bucket"
+            );
+        }
+    }
+
+    // limit_rpm == 0 (the route's limiter disabled) admits everything and
+    // touches neither bucket — same convention as every other check.
+    #[tokio::test]
+    async fn peer_bucket_helper_respects_disabled_limit() {
+        let limiter = RateLimiter::new();
+        for i in 0..20 {
+            let key = format!("10.2.0.{i}");
+            assert_eq!(
+                peer_bucket_call(&limiter, true, &key, test_peer(), 0).await,
+                RateDecision::Allowed
+            );
+        }
+        assert!(limiter.inner.lock().await.is_empty());
+    }
+
+    // RT-120: `cost` models a batch's entry count. A charge that alone exceeds
+    // the whole window denies WITHOUT opening a bucket; a charge that fits
+    // lands in full.
+    #[tokio::test]
+    async fn batch_cost_denies_a_batch_larger_than_the_whole_window() {
+        let limiter = RateLimiter::new();
+        let key = RateKey::Token("batch-big".into());
+        match deny_secs(limiter.check(key.clone(), 3, 5).await) {
+            Some(secs) => assert!((1..=60).contains(&secs)),
+            other => panic!("5-unit charge against a 3-unit window should deny, got {other:?}"),
+        }
+        // No bucket was opened by the denied oversized charge.
+        assert!(limiter.inner.lock().await.is_empty());
+        // A charge that fits the window is admitted and lands in full.
+        assert_eq!(
+            limiter.check(key.clone(), 3, 3).await,
+            RateDecision::Allowed
+        );
+        let map = limiter.inner.lock().await;
+        assert_eq!(
+            map.get(&key),
+            Some(&(now_secs() / 60, 3)),
+            "the whole 3-unit charge lands in the bucket"
+        );
+    }
+
+    // RT-120: charges accumulate across requests and a denied batch leaves the
+    // count untouched, so a smaller follow-up request can still fit.
+    #[tokio::test]
+    async fn batch_cost_accumulates_across_requests_until_the_window_is_spent() {
+        let limiter = RateLimiter::new();
+        let key = RateKey::Db("batch-accum".into());
+        assert_eq!(
+            limiter.check(key.clone(), 3, 2).await,
+            RateDecision::Allowed
+        );
+        // 2 charged + 2 more > 3: the second batch is denied whole.
+        assert!(deny_secs(limiter.check(key.clone(), 3, 2).await).is_some());
+        // The denial did not consume anything: a 1-unit request still fits.
+        assert_eq!(
+            limiter.check(key.clone(), 3, 1).await,
+            RateDecision::Allowed
+        );
+        let map = limiter.inner.lock().await;
+        assert_eq!(map.get(&key), Some(&(now_secs() / 60, 3)));
+    }
+
+    // RT-120: the approximate (multi-instance default) path charges cost the
+    // same way — a 4-unit charge against a 5-unit window admits, and the
+    // denial boundary moves by the charged amount.
+    #[tokio::test]
+    async fn batch_cost_flows_through_the_approximate_path() {
+        // A lazily-connected pool never performs I/O here: `check_approx` is
+        // purely local until the background flush touches Postgres.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://127.0.0.1:1/batch_approx_test")
+            .expect("lazy pool construction cannot fail");
+        let limiter = RateLimiter::new_pg(pool, false);
+        let key = RateKey::Db("batch-approx".into());
+        // local-only decision before any flush: 0 + 0 + 4 <= 5 admits.
+        assert_eq!(
+            limiter.check(key.clone(), 5, 4).await,
+            RateDecision::Allowed
+        );
+        // 4 charged + 4 more > 5 denies.
+        assert!(deny_secs(limiter.check(key.clone(), 5, 4).await).is_some());
     }
 }

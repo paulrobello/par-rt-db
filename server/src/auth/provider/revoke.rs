@@ -266,17 +266,20 @@ pub(super) async fn state_revoke(
         state.config.trusted_proxy,
         &state.config.trusted_proxy_cidrs,
     );
-    match state
-        .limits
-        .rate_limiter
-        .check(
-            crate::rate_limit::RateKey::Ip {
-                route: "state_revoke",
-                ip: ip_key,
-            },
-            STATE_REVOKE_PER_IP_RPM,
-        )
-        .await
+    // RT-172: same rotation shape as RT-090 — the header-derived key is
+    // caller-chosen on a header-trusting deploy, so the shared peer bucket
+    // bounds one peer at 10x the per-IP budget. The denial keeps its
+    // uniform unknown-shaped 200 (no new signal for the attacker).
+    match crate::rate_limit::check_ip_with_peer(
+        &state.limits.rate_limiter,
+        state.config.trusted_proxy,
+        "state_revoke",
+        "state_revoke_peer",
+        &ip_key,
+        addr.ip(),
+        STATE_REVOKE_PER_IP_RPM,
+    )
+    .await
     {
         crate::rate_limit::RateDecision::Allowed => {}
         crate::rate_limit::RateDecision::Denied { .. } => {

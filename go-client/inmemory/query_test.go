@@ -472,3 +472,49 @@ func TestQueryAggregateNumberOverflowOutOfRange(t *testing.T) {
 		t.Fatalf("max over overflow rows: %v", v)
 	}
 }
+
+// RT-105: grouped keys over an int64 index column are decimal STRINGS on the
+// wire (the server projects the group column through ::text), in both the
+// legacy {key,value} and wire-v2 {keys,values} shapes — even when the stored
+// docs spell the value as an integral JSON number (42 and "42" group together).
+func TestAggregateInt64GroupKeysAreDecimalStrings(t *testing.T) {
+	s := NewStore().
+		WithClock(func() int64 { return 1_700_000_000_000 }).
+		WithRandom(func() float64 { return 0 })
+	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("items", func(t *dsl.TableBuilder) {
+			t.Field("s", dsl.Int64()).Field("v", dsl.Num()).Index("by_s_v", "s", "v")
+		})
+	})); err != nil {
+		t.Fatal(err)
+	}
+	seedRow(t, s, "items", 100, docObj("s", int64(2), "v", int64(3)))
+	seedRow(t, s, "items", 200, docObj("s", int64(10), "v", int64(4)))
+	seedRow(t, s, "items", 300, docObj("s", int64(2), "v", int64(5)))
+
+	// Legacy shape: group by s (the index head), sum v.
+	v := mustEval(t, s, wire.Query{Table: "items", Index: strPtr("by_s_v"),
+		Aggregate: &wire.AggregateSpec{Op: wire.AggSum, GroupBy: wire.GroupByBool(true)}})
+	arr := v.(wire.Array)
+	if len(arr) != 2 {
+		t.Fatalf("group rows: %v", arr)
+	}
+	g0 := arr[0].(wire.Object)
+	if key, ok := g0["key"].(wire.String); !ok || key != "2" {
+		t.Fatalf("int64 group key must be the decimal string \"2\", got %#v", g0["key"])
+	}
+	// Wire-v2 shape: explicit groupBy fields normalize the same way.
+	v = mustEval(t, s, wire.Query{Table: "items", Index: strPtr("by_s_v"),
+		Aggregate: &wire.AggregateSpec{
+			Aggregates: map[string]wire.AggregateOp{"n": wire.AggCount},
+			GroupBy:    wire.GroupByFields{"s"},
+		}})
+	arr = v.(wire.Array)
+	if len(arr) != 2 {
+		t.Fatalf("wire-v2 group rows: %v", arr)
+	}
+	keys := arr[0].(wire.Object)["keys"].(wire.Array)
+	if _, ok := keys[0].(wire.String); !ok {
+		t.Fatalf("wire-v2 int64 group key must be a decimal string: %v", arr[0])
+	}
+}

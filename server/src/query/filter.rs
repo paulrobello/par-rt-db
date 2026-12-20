@@ -191,9 +191,9 @@ pub(crate) fn compile_filter_node(
         )),
         FilterExpr::Contains { field, value } => {
             let lhs = jsonb_field_lhs(field, table)?;
-            let (_, bind) = field_lhs_and_bind(field, value, table)?;
+            let bind = contains_text_bind(field, value, table)?;
             let ph = push_filter_bind(start_pos, binds, bind);
-            Ok(format!("{lhs} ? {ph}"))
+            Ok(contains_predicate(&lhs, &ph, value.is_string()))
         }
         FilterExpr::Exists { field } => {
             jsonb_field_lhs(field, table)?;
@@ -316,8 +316,12 @@ fn render_filter_literal_node(node: &FilterExpr, table: &TableDef) -> Result<Str
         )),
         FilterExpr::Contains { field, value } => {
             let lhs = jsonb_field_lhs(field, table)?;
-            let (_, bind) = field_lhs_and_bind(field, value, table)?;
-            Ok(format!("{lhs} ? {}", render_literal(&bind)))
+            let bind = contains_text_bind(field, value, table)?;
+            Ok(contains_predicate(
+                &lhs,
+                &render_literal(&bind),
+                value.is_string(),
+            ))
         }
         FilterExpr::Exists { field } => {
             jsonb_field_lhs(field, table)?;
@@ -328,6 +332,42 @@ fn render_filter_literal_node(node: &FilterExpr, table: &TableDef) -> Result<Str
         FilterExpr::OlderThan { .. } => Err(RtDbError::bad_request(
             "olderThan filter is not allowed in a partial-index predicate",
         )),
+    }
+}
+
+/// Types a `contains` operand. `contains` compiles to jsonb array-membership
+/// tests, and Postgres' `?` operator exists only for `text` — a string
+/// operand binds straight through, while a number/boolean operand must NOT
+/// ride the `?` path with its JSON type (RT-162: `jsonb ? double precision`
+/// / `jsonb ? boolean` are execution-time errors, i.e. a 500). Non-string
+/// operands bind as the JSON text of a one-element array so the predicate
+/// can use `@>` with the operand's JSON kind intact — a number cannot match
+/// a string element with the same spelling, matching the doc evaluator's
+/// JSON equality in `dsl::filter_matches`.
+fn contains_text_bind(
+    field: &str,
+    value: &serde_json::Value,
+    table: &TableDef,
+) -> Result<EqBind, RtDbError> {
+    // Validation chokepoint: unknown field, NUL check on string operands,
+    // kind admission. The returned bind is only used on the string path.
+    let (_, bind) = field_lhs_and_bind(field, value, table)?;
+    Ok(if value.is_string() {
+        bind
+    } else {
+        EqBind::Text(serde_json::json!([value]).to_string())
+    })
+}
+
+/// Renders the `contains` predicate: `{lhs} ? operand` for the string path,
+/// `{lhs} @> [operand]::jsonb` for number/boolean operands. `operand` is a
+/// `$n` placeholder (query compilation) or a quoted literal (partial-index
+/// DDL); both work with either operator.
+fn contains_predicate(lhs: &str, operand: &str, is_string: bool) -> String {
+    if is_string {
+        format!("{lhs} ? {operand}")
+    } else {
+        format!("{lhs} @> {operand}::jsonb")
     }
 }
 

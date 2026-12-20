@@ -331,9 +331,32 @@ class AggregateTerminalsSpecCorpusTest {
                 }
                 continue
             }
-            assertEquals(expect, client.query(q), "row $i ($id): aggregate result")
+            val got = client.query(q)
+            assertTrue(jsonNumberModelEq(expect, got), "row $i ($id): aggregate result: expected <$expect> but was <$got>")
         }
     }
+}
+
+/**
+ * JS-number-model equality — the ts runner's jest `toEqual` semantics this runner
+ * mirrors: two JSON number primitives compare by value (8 ≍ 8.0 — JS erases the
+ * spelling), a string stays distinct from a number, and everything else compares
+ * structurally. Int64 decimal strings are string primitives, so their exact form
+ * still compares strictly.
+ */
+private fun jsonNumberModelEq(a: JsonElement, b: JsonElement): Boolean {
+    if (a is JsonPrimitive && b is JsonPrimitive && !a.isString && !b.isString) {
+        val av = a.content.toDoubleOrNull() ?: return a.content == b.content
+        val bv = b.content.toDoubleOrNull() ?: return false
+        return av == bv
+    }
+    if (a is JsonObject && b is JsonObject) {
+        return a.keys == b.keys && a.keys.all { jsonNumberModelEq(a.getValue(it), b.getValue(it)) }
+    }
+    if (a is JsonArray && b is JsonArray) {
+        return a.size == b.size && a.zip(b).all { (x, y) -> jsonNumberModelEq(x, y) }
+    }
+    return a == b
 }
 
 /**

@@ -966,6 +966,18 @@ async fn handle_text_frame(
         match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) {
             Ok(msg) => msg,
             Err(err) => {
+                // IMP-049: a step-level DSL failure inside a mutate frame is
+                // that mutation's parse failure, not a connection-wide
+                // protocol violation — the frame can still be attributed to
+                // its `mutId`, so it answers the documented `mutateErr` shape
+                // and every other subscription on the connection survives.
+                if let Some(mut_id) = attributable_mutate(text) {
+                    let _ = fctx.out_tx.send(ServerMessage::MutateErr {
+                        mut_id,
+                        error: RtDbError::bad_request(decode_failure(text, err)),
+                    });
+                    return false;
+                }
                 terminate(
                     fctx.out_tx,
                     RtDbError::bad_request(decode_failure(text, err)),
@@ -1087,6 +1099,14 @@ async fn handle_text_frame(
                 let _ = fctx.out_tx.send(ServerMessage::PresenceErr { room, error });
                 return false;
             }
+            if room_name_has_control_chars(&room) {
+                let room = fctx.state.realtime.presence.clip_room(&room);
+                let _ = fctx.out_tx.send(ServerMessage::PresenceErr {
+                    room,
+                    error: RtDbError::bad_request("invalid room name"),
+                });
+                return false;
+            }
             fctx.state
                 .realtime
                 .presence
@@ -1172,7 +1192,7 @@ async fn authorize_or_close(fctx: &FrameCtx<'_>) -> AuthzOutcome {
 /// [`authorize_rated`] (ARC-303), the same per-op limiter the HTTP routes run.
 /// Presence is the one interactive family that stays exempt.
 async fn check_rate_limit(state: &AppState, principal: &Principal, db: &str) -> Result<(), u32> {
-    if let RateDecision::Denied { retry_after_secs } = evaluate(state, principal, db).await {
+    if let RateDecision::Denied { retry_after_secs } = evaluate(state, principal, db, 1).await {
         Err(retry_after_secs)
     } else {
         Ok(())
@@ -1191,7 +1211,7 @@ async fn check_rate_limit_mutate(
     idem_key: Option<&str>,
 ) -> Result<(), u32> {
     if let RateDecision::Denied { retry_after_secs } =
-        evaluate_mutate(state, principal, db, idem_key).await
+        evaluate_mutate(state, principal, db, idem_key, 1).await
     {
         Err(retry_after_secs)
     } else {
@@ -1616,6 +1636,16 @@ async fn handle_list_workflows(
     false
 }
 
+/// RT-182: presence room names are identifiers echoed to every room member
+/// and rendered by `GET /admin/presence`, so they carry the same
+/// character-class rule machine-token names got in IMP-015: no control
+/// characters (the Unicode Cc class: C0, DEL, C1). The size cap itself
+/// stays in `presence::validate_room`; both answer the same
+/// `BAD_REQUEST "invalid room name"` envelope.
+fn room_name_has_control_chars(room: &str) -> bool {
+    room.chars().any(char::is_control)
+}
+
 /// `Presence` JOIN arm: re-runs [`authorize_op`] (SEC-004 parity — revocation
 /// takes effect on open connections) and captures `authed_user(principal)`
 /// — the load-bearing identity-capture point (the full `Principal` lives
@@ -1635,6 +1665,14 @@ async fn handle_presence(
 
     if let AuthzOutcome::Closed = authorize_or_close(fctx).await {
         return true;
+    }
+    if room_name_has_control_chars(&room) {
+        let room = state.realtime.presence.clip_room(&room);
+        let _ = out_tx.send(ServerMessage::PresenceErr {
+            room,
+            error: RtDbError::bad_request("invalid room name"),
+        });
+        return false;
     }
     let principal = fctx.principal;
     let db = fctx.db;
@@ -1684,6 +1722,14 @@ async fn handle_presence_state(
     if let AuthzOutcome::Closed = authorize_or_close(fctx).await {
         return true;
     }
+    if room_name_has_control_chars(&room) {
+        let room = state.realtime.presence.clip_room(&room);
+        let _ = out_tx.send(ServerMessage::PresenceErr {
+            room,
+            error: RtDbError::bad_request("invalid room name"),
+        });
+        return false;
+    }
 
     match state
         .realtime
@@ -1698,6 +1744,23 @@ async fn handle_presence_state(
         }
     }
     false
+}
+
+/// IMP-049: whether a frame that failed to decode is still attributable to
+/// one mutation — a `mutate` frame carrying a string `mutId` and a `txn`
+/// that parses as an object. Those answer `mutateErr` and keep the socket;
+/// anything else (no usable `mutId`, no object `txn`, any other frame type)
+/// stays a `protocolErr` + `4400` protocol violation.
+fn attributable_mutate(text: &str) -> Option<String> {
+    let frame = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    if frame.get("type").and_then(|t| t.as_str()) != Some("mutate") {
+        return None;
+    }
+    let mut_id = frame.get("mutId").and_then(|m| m.as_str())?;
+    if !frame.get("txn").is_some_and(serde_json::Value::is_object) {
+        return None;
+    }
+    Some(mut_id.to_string())
 }
 
 /// Client-facing text for a frame that failed to decode: serde's own

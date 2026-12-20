@@ -747,6 +747,119 @@ fn push_accepts_the_canonical_fixture() {
 
 // ---- migrate interplay (admin builds only) -------------------------------
 
+// ---- RT-164: int64-declared computed fields stamp decimal strings ----
+
+/// `ts` is the statically-known Int64-kind computed field (a `toInt64` cast);
+/// `num` is number arithmetic (untouched); `frac` reaches the int64 field
+/// through a `coalesce` (kind varies by input), so a fractional literal can
+/// arrive at runtime where a statically-known number kind would be
+/// push-rejected.
+fn rt164_schema(frac_expr: ValueExpr) -> SchemaDef {
+    Schema::builder()
+        .table(
+            "users",
+            Table::new()
+                .field("count", FieldType::Number)
+                .field("opt", FieldType::optional(FieldType::Number))
+                .field("ts", FieldType::optional(FieldType::Int64))
+                .field("num", FieldType::optional(FieldType::Number))
+                .field("frac", FieldType::optional(FieldType::Int64))
+                .computed(
+                    "ts",
+                    ValueExpr::cast(ValueExpr::field("count"), Cast::ToInt64),
+                )
+                .computed(
+                    "num",
+                    ValueExpr::div(ValueExpr::field("count"), ValueExpr::literal(4)),
+                )
+                .computed("frac", frac_expr),
+        )
+        .build()
+}
+
+async fn insert_user(c: &mut InMemoryRtDbClient, doc: Value) -> String {
+    let results = c
+        .mutate(&Mutation::new().insert("users", doc).build(), None)
+        .await
+        .unwrap();
+    match &results[0] {
+        StepResult::Insert { id } => id.clone(),
+        other => panic!("expected Insert, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn computed_int64_cast_stamps_decimal_strings_and_recomputes_on_patch() {
+    let mut c = computed_client(&rt164_schema(ValueExpr::coalesce(vec![
+        ValueExpr::cast(ValueExpr::field("opt"), Cast::ToInt64),
+        ValueExpr::literal(1),
+    ])));
+    let id = insert_user(&mut c, json!({"count": 42})).await;
+    let rows = c.collect_all("users");
+    assert_eq!(rows[0]["ts"], json!("42"));
+    assert_eq!(rows[0]["num"], json!(10.5));
+
+    c.mutate(
+        &Mutation::new()
+            .patch("users", &id, json!({"count": 43}))
+            .build(),
+        None,
+    )
+    .await
+    .unwrap();
+    let rows = c.collect_all("users");
+    assert_eq!(rows[0]["ts"], json!("43"));
+}
+
+#[tokio::test]
+async fn computed_fractional_result_passes_through_and_fails_validation() {
+    let mut c = computed_client(&rt164_schema(ValueExpr::coalesce(vec![
+        ValueExpr::cast(ValueExpr::field("opt"), Cast::ToInt64),
+        ValueExpr::literal(4.5),
+    ])));
+    // Integral input: the cast result normalizes to the decimal string.
+    insert_user(&mut c, json!({"count": 1, "opt": 7})).await;
+    let rows = c.collect_all("users");
+    assert_eq!(rows[0]["frac"], json!("7"));
+    // The 4.5 literal passes through normalize_computed_value untouched
+    // (is_i64 false) and then fails the Int64 field's validation.
+    let err = c
+        .mutate(
+            &Mutation::new().insert("users", json!({"count": 1})).build(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+}
+
+/// Push acceptance is the RT-164 classification half: a `toInt64` computed on
+/// an Int64-declared field now passes `validate_computed` (sample "1"), while
+/// a Number-declared target still rejects, naming the Int64 kind.
+#[test]
+fn push_accepts_int64_kind_and_still_rejects_number_targets() {
+    let mut c = bare_client();
+    c.push_schema(&rt164_schema(ValueExpr::literal("1")))
+        .unwrap();
+
+    let number_target = Schema::builder()
+        .table(
+            "users",
+            Table::new()
+                .field("count", FieldType::Number)
+                .field("out", FieldType::optional(FieldType::Number))
+                .computed(
+                    "out",
+                    ValueExpr::cast(ValueExpr::field("count"), Cast::ToInt64),
+                ),
+        )
+        .build();
+    let mut c2 = bare_client();
+    let err = c2.push_schema(&number_target).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("an int64"), "{}", err.message);
+}
+
 #[cfg(feature = "admin")]
 mod migrate_interplay {
     use super::*;

@@ -259,6 +259,7 @@ pub(crate) async fn step_schedule(
         tz.as_deref(),
         external,
         sctx.ctx.enqueuer.as_ref(),
+        sctx.ctx.token_id.as_deref(),
     )
     .await?;
     sctx.results.push(serde_json::json!({ "scheduleId": id }));

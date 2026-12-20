@@ -87,6 +87,7 @@ pub(in crate::committer) async fn run_quota_warmer(
     hot: Arc<ArcSwap<HotConfig>>,
     warm_interval: std::time::Duration,
     committer_tx: mpsc::Sender<CommitterRequest>,
+    subs_beat: Option<crate::quota::SubHeartbeat>,
 ) {
     let mut tick = tokio::time::interval(warm_interval);
     loop {
@@ -96,6 +97,15 @@ pub(in crate::committer) async fn run_quota_warmer(
                 return;
             }
             _ = tick.tick() => {
+                // RT-125: under multi-instance the warmer is the guaranteed
+                // heartbeat carrier — a db with live subscriptions is never
+                // idle-reclaimed, so this loop runs exactly while this
+                // replica's registry row needs refreshing. Runs before the
+                // storage-cap skip so heartbeat-only dbs pay the beat even
+                // with no storage cap set.
+                if let Some(beat) = &subs_beat {
+                    beat.beat(&pool, &db).await;
+                }
                 // No cap configured (default) → nothing to warm; keep looping
                 // so a runtime cap enable is picked up on the next tick.
                 if hot.load().max_storage_bytes_per_db == 0 {

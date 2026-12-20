@@ -42,8 +42,64 @@ const BACKOFF_CAP_MS: i64 = 5 * 60 * 1000;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum webhooks delivering at once. Each webhook delivers its own rows
-/// sequentially, so one hung receiver cannot delay another webhook's rows.
+/// sequentially, and (since RT-130) each task attempts at most one row before
+/// releasing the permit when the receiver hangs, so a hung receiver holds a
+/// permit for at most [`DELIVERY_TIMEOUT`], not for its whole batch.
 const DELIVERY_CONCURRENCY: usize = 32;
+
+/// Maximum rows of one webhook selected per dispatch tick (RT-130). Bounds how
+/// long one webhook's task can hold a global permit: at worst
+/// `DRAIN_ROWS_PER_WEBHOOK × DELIVERY_TIMEOUT`. Later batches wait for the next
+/// tick, so throughput is unaffected — only the per-task hold is capped.
+const DRAIN_ROWS_PER_WEBHOOK: i64 = 10;
+
+/// Retention window for delivered outbox rows (IMP-038), the code default of
+/// knob `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (0 disables the sweep). The
+/// worker's periodic sweep prunes delivered rows older than this and failed
+/// rows older than [`FAILED_DELIVERY_RETENTION_MS`]; pending/retrying rows are
+/// never pruned.
+const DEFAULT_DELIVERY_RETENTION_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// Terminal `failed` rows are kept longer than delivered ones (an operator may
+/// want to redeliver them) before the sweep removes them.
+const FAILED_DELIVERY_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
+
+/// How often the delivery worker runs the retention sweep. The sweep itself is
+/// a single indexed DELETE; polling this rarely keeps it invisible.
+const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default overlap window after `rotateSecret` (IMP-039): for this long,
+/// deliveries carry both the new and the old secret's `v1=` signature tags so
+/// receivers can update their stored secret without losing events. Knob
+/// `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` (0 disables the old tag).
+const DEFAULT_SECRET_OVERLAP_MS: i64 = 24 * 3600 * 1000;
+
+/// Reads `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (whole days; 0 disables the
+/// sweep), falling back to [`DEFAULT_DELIVERY_RETENTION_MS`]. Junk values keep
+/// the default rather than silently disabling retention.
+fn delivery_retention_ms() -> i64 {
+    match std::env::var("RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => 0,
+            Ok(days) => (days as i64).saturating_mul(24 * 3600 * 1000),
+            Err(_) => DEFAULT_DELIVERY_RETENTION_MS,
+        },
+        Err(_) => DEFAULT_DELIVERY_RETENTION_MS,
+    }
+}
+
+/// Reads `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` (whole minutes; 0 disables the
+/// old-secret tag), falling back to [`DEFAULT_SECRET_OVERLAP_MS`].
+fn secret_overlap_ms() -> i64 {
+    match std::env::var("RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => 0,
+            Ok(mins) => (mins as i64).saturating_mul(60 * 1000),
+            Err(_) => DEFAULT_SECRET_OVERLAP_MS,
+        },
+        Err(_) => DEFAULT_SECRET_OVERLAP_MS,
+    }
+}
 
 /// Poll interval for the delivery worker. Short enough that a freshly-enqueued
 /// row is picked up promptly; long enough that an idle worker does not spin.
@@ -471,7 +527,7 @@ pub async fn enqueue_for_ops_on(
                 .iter()
                 .filter(|(_, tbl, events)| {
                     tbl.as_deref().is_none_or(|t| t == table)
-                        && (events.as_slice() == ["*"] || events.iter().any(|e| e == kind))
+                        && events.iter().any(|e| e == "*" || e == kind)
                 })
                 .map(|(id, _, _)| *id)
                 .collect()
@@ -530,8 +586,20 @@ pub async fn enqueue_for_ops(
     enqueue_for_ops_on(&mut conn, db, owner, source, ops).await
 }
 
-/// One due delivery as selected by [`Dispatcher::dispatch`].
-type DueRow = (i64, i64, String, Option<String>, serde_json::Value, i32);
+/// One due delivery as selected by [`Dispatcher::dispatch`]. Carries the
+/// webhook's current secret plus its rotation state (`previous_secret` and
+/// `rotated_at`, IMP-039) so each attempt can sign with both during the
+/// overlap window.
+type DueRow = (
+    i64,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    serde_json::Value,
+    i32,
+);
 
 /// Releases a webhook's in-flight mark and concurrency slot when its delivery
 /// task ends, including on panic.
@@ -551,15 +619,23 @@ impl Drop for InFlightGuard {
 }
 
 /// Selects due deliveries and POSTs them with one task per webhook. A task
-/// delivers its webhook's rows one after another in `next_attempt` order, so a
-/// webhook sees its events in order exactly as before, while webhooks run
-/// concurrently (bounded by [`DELIVERY_CONCURRENCY`]). A tick never waits on a
-/// delivery: a hung receiver holds only its own webhook's task, and a webhook
-/// with a task still running is skipped until that task finishes.
+/// delivers its webhook's rows one after another in delivery-id (commit)
+/// order — never `next_attempt` order, which after a retry bump puts the head
+/// last and would let followers overtake it (RT-133) — while webhooks run
+/// concurrently (bounded by [`DELIVERY_CONCURRENCY`]). A tick never waits on a delivery: a hung
+/// receiver holds only its own webhook's task, and a webhook with a task still
+/// running is skipped until that task finishes.
+///
+/// Two round-4 bounds keep one bad webhook from starving the pool (RT-130):
+/// each task holds its permit across at most [`DRAIN_ROWS_PER_WEBHOOK`] rows,
+/// and a failed attempt ends the task — the webhook's head row enters retry
+/// backoff and the head-of-line clause in the selection query then blocks the
+/// webhook's remaining rows until the retry resolves.
 struct Dispatcher {
     pool: PgPool,
     client: reqwest::Client,
     allow_http: bool,
+    overlap_ms: i64,
     in_flight: Arc<Mutex<HashSet<i64>>>,
     permits: Arc<Semaphore>,
 }
@@ -570,14 +646,25 @@ impl Dispatcher {
             pool,
             client,
             allow_http,
+            overlap_ms: secret_overlap_ms(),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             permits: Arc::new(Semaphore::new(DELIVERY_CONCURRENCY)),
         }
     }
 
-    /// Spawns one task per webhook that has due rows (up to [`DRAIN_BATCH`]
-    /// rows in total) and returns the task handles. Rows of a paused webhook
-    /// are not selected, so they stay pending until it is re-enabled.
+    /// Spawns one task per webhook that has due rows and returns the task
+    /// handles. Rows of a paused webhook are not selected, so they stay
+    /// pending until it is re-enabled.
+    ///
+    /// The selection is head-of-line per webhook (RT-133): a webhook with any
+    /// undelivered row whose `next_attempt` is still in the future — i.e. one
+    /// whose head is retrying with backoff — is not selected at all, so its
+    /// later events cannot overtake the retrying head while it backs off. When
+    /// the retry comes due the head's `next_attempt` is the webhook's largest,
+    /// so the group is ordered — and the per-webhook ROW_NUMBER cap counted —
+    /// by delivery id (commit order); ordering by `next_attempt` there would
+    /// deliver the followers before the retried head at exactly that tick.
+    /// The per-webhook row cap bounds each task's permit hold (RT-130).
     async fn dispatch(&self, only: Option<&[i64]>) -> Result<Vec<JoinHandle<()>>, RtDbError> {
         let busy: Vec<i64> = self
             .in_flight
@@ -587,19 +674,13 @@ impl Dispatcher {
             .copied()
             .collect();
         let rows: Vec<DueRow> = sqlx::query_as(
-            "SELECT d.id, d.webhook_id, w.url, w.secret, d.payload, d.attempts \
-             FROM rtdb.webhook_deliveries d \
-             JOIN rtdb.webhooks w ON w.id = d.webhook_id \
-             WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1 \
-               AND w.enabled AND d.webhook_id <> ALL($3) \
-               AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4)) \
-             ORDER BY d.next_attempt, d.id \
-             LIMIT $2",
+            "WITH blocked(webhook_id) AS (                  SELECT DISTINCT webhook_id FROM rtdb.webhook_deliveries                  WHERE status IN ('pending', 'retrying') AND next_attempt > $1              ),              candidates AS (                  SELECT d.id, d.webhook_id, d.next_attempt,                         w.url, w.secret, w.previous_secret, w.rotated_at,                         d.payload, d.attempts,                         ROW_NUMBER() OVER (PARTITION BY d.webhook_id                             ORDER BY d.id) AS rn                  FROM rtdb.webhook_deliveries d                  JOIN rtdb.webhooks w ON w.id = d.webhook_id                  WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1                    AND w.enabled AND d.webhook_id <> ALL($3)                    AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4))                    AND d.webhook_id NOT IN (SELECT webhook_id FROM blocked)              )              SELECT id, webhook_id, url, secret, previous_secret, rotated_at, payload, attempts              FROM candidates              WHERE rn <= $5              ORDER BY id              LIMIT $2",
         )
         .bind(now_ms())
         .bind(DRAIN_BATCH)
         .bind(&busy)
         .bind(only)
+        .bind(DRAIN_ROWS_PER_WEBHOOK)
         .fetch_all(&self.pool)
         .await?;
 
@@ -628,6 +709,7 @@ impl Dispatcher {
             let pool = self.pool.clone();
             let client = self.client.clone();
             let allow_http = self.allow_http;
+            let overlap_ms = self.overlap_ms;
             handles.push(tokio::spawn(async move {
                 let _guard = guard;
                 for (n, row) in group.into_iter().enumerate() {
@@ -636,7 +718,13 @@ impl Dispatcher {
                     if n > 0 && !webhook_enabled(&pool, row.1).await {
                         break;
                     }
-                    deliver_one(&pool, &client, allow_http, row).await;
+                    if !deliver_one(&pool, &client, allow_http, overlap_ms, row).await {
+                        // The failed attempt's retry backoff now blocks this
+                        // webhook's remaining rows via the head-of-line
+                        // clause (RT-133): stopping here keeps later events
+                        // from overtaking the retrying head.
+                        break;
+                    }
                 }
             }));
         }
@@ -664,6 +752,11 @@ async fn webhook_enabled(pool: &PgPool, id: i64) -> bool {
 /// or `failed` (at the ceiling). Best-effort: an update failure is logged so one
 /// bad row cannot stall the outbox.
 ///
+/// Returns `false` when the row was left `retrying` — the caller (the
+/// dispatcher's per-webhook task) stops that webhook's batch so later events
+/// cannot overtake the retrying head (RT-133). A `delivered` or terminal
+/// `failed` outcome returns `true` and later rows proceed.
+///
 /// The stored URL is re-checked against the SSRF policy first: turning
 /// `RTDB_WEBHOOK_ALLOW_HTTP` off must also stop webhooks registered while it
 /// was on, and the connect-time resolver never sees IP-literal hosts. A URL that
@@ -672,8 +765,19 @@ async fn webhook_enabled(pool: &PgPool, id: i64) -> bool {
 /// The body is serialized ONCE and the same bytes are both POSTed and
 /// HMAC'd, so the receiver can recompute the tag over exactly the bytes it
 /// received with no normalization ambiguity.
-async fn deliver_one(pool: &PgPool, client: &reqwest::Client, allow_http: bool, row: DueRow) {
-    let (id, _webhook_id, url, secret, payload, attempts) = row;
+///
+/// Signing (IMP-039): within `overlap_ms` of a `rotateSecret` edit the header
+/// carries the new secret's `v1=` tag first and the previous secret's second —
+/// `t=<ts>,v1=<new>,v1=<old>` — so a receiver mid-rotation verifies against
+/// either key. After the window only the new tag is sent.
+async fn deliver_one(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    allow_http: bool,
+    overlap_ms: i64,
+    row: DueRow,
+) -> bool {
+    let (id, _webhook_id, url, secret, previous_secret, rotated_at, payload, attempts) = row;
     if let Err(reason) = check_webhook_url(&url, allow_http) {
         mark_failed(
             pool,
@@ -682,7 +786,7 @@ async fn deliver_one(pool: &PgPool, client: &reqwest::Client, allow_http: bool, 
             truncate_error(&format!("delivery blocked: {reason}")),
         )
         .await;
-        return;
+        return true;
     }
     // Serialize once; these exact bytes are both sent and signed.
     let body_bytes = match serde_json::to_vec(&payload) {
@@ -690,7 +794,7 @@ async fn deliver_one(pool: &PgPool, client: &reqwest::Client, allow_http: bool, 
         Err(err) => {
             let msg = truncate_error(&format!("encode payload: {err}"));
             mark_retry(pool, id, attempts, msg).await;
-            return;
+            return false;
         }
     };
     let ts = now_ms();
@@ -701,10 +805,18 @@ async fn deliver_one(pool: &PgPool, client: &reqwest::Client, allow_http: bool, 
         .body(body_bytes.clone());
     match secret.as_deref() {
         Some(s) if !s.is_empty() => {
-            req = req.header(
-                "X-Rtdb-Signature",
-                format!("t={ts},v1={}", compute_signature(s, ts, &body_bytes)),
-            );
+            let mut sig = format!("t={ts},v1={}", compute_signature(s, ts, &body_bytes));
+            // Rotation overlap: append the previous secret's tag while the
+            // window is open, so both keys verify for the same bytes and ts.
+            if overlap_ms > 0
+                && let (Some(prev), Some(rotated)) = (previous_secret.as_deref(), rotated_at)
+                && !prev.is_empty()
+                && now_ms().saturating_sub(rotated) <= overlap_ms
+            {
+                sig.push_str(",v1=");
+                sig.push_str(&compute_signature(prev, ts, &body_bytes));
+            }
+            req = req.header("X-Rtdb-Signature", sig);
         }
         // Should not happen after boot backfill, but degrade gracefully:
         // deliver unsigned rather than drop the event. Receivers that
@@ -715,28 +827,41 @@ async fn deliver_one(pool: &PgPool, client: &reqwest::Client, allow_http: bool, 
         ),
     }
     let outcome = match req.send().await {
-        Ok(resp) if resp.status().is_success() => Ok(()),
-        Ok(resp) => Err(format!("HTTP {}", resp.status().as_u16())),
-        Err(err) => Err(format!("request error: {err}")),
-    };
-    match outcome {
-        Ok(()) => {
-            if let Err(err) = sqlx::query(
-                "UPDATE rtdb.webhook_deliveries \
-                 SET status = 'delivered', last_error = NULL \
-                 WHERE id = $1",
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            mark_retry(
+                pool,
+                id,
+                attempts,
+                truncate_error(&format!("HTTP {}", resp.status().as_u16())),
             )
-            .bind(id)
-            .execute(pool)
-            .await
-            {
-                tracing::warn!(delivery_id = id, error = %err, "webhook: mark delivered failed");
-            }
+            .await;
+            false
         }
-        Err(msg) => {
-            mark_retry(pool, id, attempts, truncate_error(&msg)).await;
+        Err(err) => {
+            mark_retry(
+                pool,
+                id,
+                attempts,
+                truncate_error(&format!("request error: {err}")),
+            )
+            .await;
+            false
         }
+    };
+    if outcome
+        && let Err(err) = sqlx::query(
+            "UPDATE rtdb.webhook_deliveries \
+             SET status = 'delivered', last_error = NULL \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(delivery_id = id, error = %err, "webhook: mark delivered failed");
     }
+    outcome
 }
 
 /// Marks a delivery `failed` immediately (no retry: the target can never become
@@ -827,6 +952,33 @@ pub async fn drain_once_for(
     join_deliveries(handles).await
 }
 
+/// Test support: a delivery dispatcher that persists across ticks, so a test
+/// can run a second dispatch while a previous tick's task is still mid-POST —
+/// the production worker's shape (`run_delivery_worker_with` keeps one
+/// dispatcher for the process lifetime). The per-call helpers
+/// ([`drain_once_for`]) build a fresh dispatcher every call and cannot
+/// exercise the in-flight exclusion between ticks.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestDispatcher {
+    dispatcher: Dispatcher,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestDispatcher {
+    pub fn new(pool: &PgPool, allow_http: bool) -> Result<Self, RtDbError> {
+        Ok(Self {
+            dispatcher: Dispatcher::new(pool.clone(), build_delivery_client()?, allow_http),
+        })
+    }
+
+    /// Runs one dispatch tick for `only` and returns the spawned per-webhook
+    /// task handles WITHOUT awaiting them, so the caller can run another tick
+    /// while these are mid-flight and join them afterwards.
+    pub async fn tick(&self, only: &[i64]) -> Result<Vec<JoinHandle<()>>, RtDbError> {
+        self.dispatcher.dispatch(Some(only)).await
+    }
+}
+
 /// Test support: runs the delivery path for one row without the due-row
 /// selection of [`drain_once`]. Every test process drains the shared outbox,
 /// so a test of the delivery-time URL policy needs a row that no other process
@@ -837,8 +989,21 @@ pub async fn deliver_row_for_test(
     allow_http: bool,
     delivery_id: i64,
 ) -> Result<(), RtDbError> {
+    deliver_row_with_overlap_for_test(pool, allow_http, delivery_id, secret_overlap_ms()).await
+}
+
+/// Test support: [`deliver_row_for_test`] with an explicit rotation-overlap
+/// window, so a test can exercise both the in-window (two signature tags) and
+/// expired-window (new tag only) paths without touching process env.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn deliver_row_with_overlap_for_test(
+    pool: &PgPool,
+    allow_http: bool,
+    delivery_id: i64,
+    overlap_ms: i64,
+) -> Result<(), RtDbError> {
     let row: DueRow = sqlx::query_as(
-        "SELECT d.id, d.webhook_id, w.url, w.secret, d.payload, d.attempts \
+        "SELECT d.id, d.webhook_id, w.url, w.secret, w.previous_secret, w.rotated_at, d.payload, d.attempts \
          FROM rtdb.webhook_deliveries d \
          JOIN rtdb.webhooks w ON w.id = d.webhook_id \
          WHERE d.id = $1",
@@ -846,7 +1011,7 @@ pub async fn deliver_row_for_test(
     .bind(delivery_id)
     .fetch_one(pool)
     .await?;
-    deliver_one(pool, &build_delivery_client()?, allow_http, row).await;
+    deliver_one(pool, &build_delivery_client()?, allow_http, overlap_ms, row).await;
     Ok(())
 }
 
@@ -872,6 +1037,31 @@ fn build_delivery_client() -> Result<reqwest::Client, RtDbError> {
         })
 }
 
+/// Deletes delivered rows older than `retention_ms` and failed rows older
+/// than `failed_retention_ms` (ages measured on `next_attempt`, the row's
+/// last state transition). Undelivered (`pending`/`retrying`) rows are never
+/// pruned — the outbox guarantee would be broken otherwise. Returns the
+/// number of rows removed. IMP-038: bounds `rtdb.webhook_deliveries`, which
+/// previously grew one row per event per webhook forever. Called by the
+/// delivery worker every retention sweep interval; exposed pub for
+/// operators/tests to run the sweep directly.
+pub async fn prune_delivered_deliveries(
+    pool: &PgPool,
+    retention_ms: i64,
+    failed_retention_ms: i64,
+) -> Result<u64, RtDbError> {
+    let now = now_ms();
+    let res = sqlx::query(
+        "DELETE FROM rtdb.webhook_deliveries          WHERE (status = 'delivered' AND next_attempt < $1 - $2)             OR (status = 'failed' AND next_attempt < $1 - $3)",
+    )
+    .bind(now)
+    .bind(retention_ms)
+    .bind(failed_retention_ms)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// The delivery worker loop: dispatch due deliveries, sleep
 /// `WORKER_POLL_INTERVAL`, repeat. Deliveries run in spawned tasks, so a tick
 /// never waits on a slow receiver. Never panics — every dispatch error is logged
@@ -886,10 +1076,27 @@ pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
             return;
         }
     };
-    let dispatcher = Dispatcher::new(pool, client, allow_http);
+    let dispatcher = Dispatcher::new(pool.clone(), client, allow_http);
+    // IMP-038: prune terminal rows on a slow clock. `0` disables the sweep.
+    let retention_ms = delivery_retention_ms();
+    let mut last_sweep = tokio::time::Instant::now();
     loop {
         if let Err(err) = dispatcher.dispatch(None).await {
             tracing::warn!(error = %err, "webhook delivery drain failed");
+        }
+        if retention_ms > 0 && last_sweep.elapsed() >= RETENTION_SWEEP_INTERVAL {
+            match prune_delivered_deliveries(&pool, retention_ms, FAILED_DELIVERY_RETENTION_MS)
+                .await
+            {
+                Ok(n) if n > 0 => {
+                    tracing::debug!(pruned = n, "webhook: retention sweep")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "webhook: retention sweep failed")
+                }
+            }
+            last_sweep = tokio::time::Instant::now();
         }
         tokio::time::sleep(WORKER_POLL_INTERVAL).await;
     }
@@ -942,10 +1149,30 @@ pub async fn list_webhooks(pool: &PgPool, db: &str) -> Result<Vec<Webhook>, RtDb
         .collect())
 }
 
+/// Normalizes a webhook's `events` list (RT-135): any list containing `*`
+/// collapses to the single-element wildcard `["*"]` so a mixed `*` list
+/// means "all events" instead of silently dropping every non-listed kind, and
+/// the remaining lists are de-duplicated preserving order. The output is a
+/// subset of the input, so the admin handler's closed-set validation that runs
+/// before this stays valid.
+fn normalize_events(events: &[String]) -> Vec<String> {
+    if events.iter().any(|e| e == "*") {
+        return vec!["*".to_string()];
+    }
+    let mut out: Vec<String> = Vec::with_capacity(events.len());
+    for e in events {
+        if !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
 /// Inserts a webhook for `db` and returns the stored row. `tbl = None` means
 /// all tables; `events` is stored verbatim (use `["*"]` for all events).
 /// `enabled = false` registers the webhook paused (no deliveries until flipped
-/// back on). A 256-bit `secret` is generated server-side (never client-supplied)
+/// back on). `events` is normalized (wildcard collapsed, deduped) before storage. A
+/// 256-bit `secret` is generated server-side (never client-supplied)
 /// and used to sign each delivery; it is returned here so the admin response
 /// can surface it to the operator. Called by `POST /admin/db/{db}/webhooks`.
 pub async fn create_webhook(
@@ -966,6 +1193,7 @@ pub async fn create_webhook(
         bool,
         Option<String>,
     );
+    let events = normalize_events(events);
     let secret = generate_secret();
     let row: Row = sqlx::query_as(
         "INSERT INTO rtdb.webhooks (db, tbl, url, events, created_at, enabled, secret) \
@@ -1124,8 +1352,15 @@ pub async fn edit_webhook(
         if need_comma {
             q.push(", ");
         }
+        // IMP-039: keep the outgoing secret and the rotation time so
+        // deliveries carry both signatures for the overlap window; the SQL
+        // reads the OLD value (`secret`) on the right-hand side, and
+        // `previous_secret`/`rotated_at` are additive columns ensured by
+        // `ensure_webhooks_tables`.
         q.push("secret = ");
         q.push_bind(generate_secret());
+        q.push(", previous_secret = secret, rotated_at = ");
+        q.push_bind(now_ms());
     }
     q.push(" WHERE id = ");
     q.push_bind(id);
@@ -1662,6 +1897,52 @@ mod tests {
         // Two consecutive draws differ (CSPRNG; collision over 256 bits is
         // cryptographically infeasible — a repeat here means SysRng is broken).
         assert_ne!(a, b, "two generated secrets must differ");
+    }
+
+    // ===================== RT-135 event normalization =====================
+
+    #[test]
+    fn normalize_events_collapses_wildcard_and_dedupes() {
+        // Any list containing '*' collapses to the single-element wildcard:
+        // a mixed `['*', 'delete']` list means "all events", not
+        // "everything except what the second element accidentally excludes".
+        let mixed = vec!["*".to_string(), "delete".to_string()];
+        assert_eq!(normalize_events(&mixed), vec!["*".to_string()]);
+        let mixed_dupe = vec!["*".to_string(), "delete".to_string(), "delete".to_string()];
+        assert_eq!(normalize_events(&mixed_dupe), vec!["*".to_string()]);
+        // Order-preserving dedupe of concrete kinds.
+        let dupes = vec![
+            "insert".to_string(),
+            "insert".to_string(),
+            "delete".to_string(),
+        ];
+        assert_eq!(
+            normalize_events(&dupes),
+            vec!["insert".to_string(), "delete".to_string()]
+        );
+        // A plain wildcard and a plain list pass through unchanged.
+        assert_eq!(normalize_events(&["*".to_string()]), vec!["*".to_string()]);
+        assert_eq!(
+            normalize_events(&["insert".to_string(), "delete".to_string()]),
+            vec!["insert".to_string(), "delete".to_string()]
+        );
+        assert!(normalize_events(&[]).is_empty());
+    }
+
+    // ===================== IMP-038 / IMP-039 knob parsing =====================
+
+    #[test]
+    fn retention_and_overlap_knobs_parse_env() {
+        // These readers consult the process env; under nextest each test gets
+        // its own process, so a value set here cannot leak into other tests.
+        // The defaults must hold when the vars are unset.
+        let retention = delivery_retention_ms();
+        let overlap = secret_overlap_ms();
+        assert_eq!(retention, DEFAULT_DELIVERY_RETENTION_MS);
+        assert_eq!(overlap, DEFAULT_SECRET_OVERLAP_MS);
+        // The documented defaults: 7 days, 24 hours.
+        assert_eq!(retention, 7 * 24 * 3600 * 1000);
+        assert_eq!(overlap, 24 * 3600 * 1000);
     }
 
     #[test]

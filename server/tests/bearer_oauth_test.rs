@@ -1332,6 +1332,7 @@ async fn revoke_shape_gate_and_rate_budget_are_uniform() -> anyhow::Result<()> {
                 ip: "203.0.113.7".into(),
             },
             30,
+            1,
         )
         .await;
     assert!(

@@ -1,5 +1,5 @@
 {
-  "$comment": "SPEC-TABLE CORPUS (ENH-052 family 3) — GENERATED, do not edit. The aggregate-terminal decision table (count/sum/avg/min/max over a matching set and over groups), computed from the server's reference reduction of the SQL that query/terminals.rs::compile_aggregate_* emits (see server/src/spec_corpus.rs) by 'make gen-spec-aggregate-terminals'. The wire-visible Postgres rules pinned per row: SUM/AVG/MIN/MAX skip nulls and return null over an empty or all-null input, COUNT counts rows (zero over an empty match), SUM/MIN/MAX over an int64 field project through the exact decimal-string wire convention (past 2^53 and past i64::MAX), AVG over an int64 field is a plain JSON number, min/max return the original value, booleans order false < true, group keys ascend with the NULL group LAST, and sum/avg over a non-numeric field fail (BAD_REQUEST). Each runner pushes the row's schema fragment, inserts the docs, runs the aggregate query through its own engine, and asserts the bare wire value (`expect.error` rows assert the failure). Two shapes Postgres cannot put on the wire are deliberately excluded: a float sum overflowing to infinity (the server query fails; the engines return null) and text min/max (server collation is not pinned cross-language). A semantics change regenerates this file in the same commit — see wire-corpus/README.md 'Spec-table corpus'.",
+  "$comment": "SPEC-TABLE CORPUS (ENH-052 family 3) — GENERATED, do not edit. The aggregate-terminal decision table (count/sum/avg/min/max over a matching set and over groups), computed from the server's reference reduction of the SQL that query/terminals.rs::compile_aggregate_* emits (see server/src/spec_corpus.rs) by 'make gen-spec-aggregate-terminals'. The wire-visible Postgres rules pinned per row: SUM/AVG/MIN/MAX skip nulls and return null over an empty or all-null input, COUNT counts rows (zero over an empty match), SUM/MIN/MAX over an int64 field project through the exact decimal-string wire convention (past 2^53 and past i64::MAX), AVG over an int64 field is a plain JSON number, min/max return the original value, booleans order false < true, group keys ascend with the NULL group LAST, int64 group keys are decimal strings ordered numerically in both the legacy {key,value} and wire-v2 {keys,values} shapes (RT-105), and sum/avg over a non-numeric field fail (BAD_REQUEST). Each runner pushes the row's schema fragment, inserts the docs, runs the aggregate query through its own engine, and asserts the bare wire value (`expect.error` rows assert the failure). Two shapes Postgres cannot put on the wire are deliberately excluded: a float sum overflowing to infinity (the server query fails; the engines return null) and text min/max (server collation is not pinned cross-language). A semantics change regenerates this file in the same commit — see wire-corpus/README.md 'Spec-table corpus'.",
   "rows": [
     {
       "aggregate": {
@@ -995,6 +995,113 @@
         }
       },
       "id": "grouped-count-counts-rows-per-group",
+      "index": {
+        "fields": [
+          "s",
+          "v"
+        ],
+        "name": "by_s_v"
+      }
+    },
+    {
+      "aggregate": {
+        "groupBy": true,
+        "op": "sum"
+      },
+      "docs": [
+        {
+          "s": "2",
+          "v": 3
+        },
+        {
+          "s": "10",
+          "v": 4
+        },
+        {
+          "s": "2",
+          "v": 5
+        }
+      ],
+      "eq": [],
+      "expect": [
+        {
+          "key": "2",
+          "value": 8.0
+        },
+        {
+          "key": "10",
+          "value": 4.0
+        }
+      ],
+      "fields": {
+        "s": {
+          "type": "int64"
+        },
+        "v": {
+          "type": "number"
+        }
+      },
+      "id": "grouped-int64-keys-decimal-strings",
+      "index": {
+        "fields": [
+          "s",
+          "v"
+        ],
+        "name": "by_s_v"
+      }
+    },
+    {
+      "aggregate": {
+        "aggregates": {
+          "n": "count",
+          "total": "sum"
+        },
+        "groupBy": true
+      },
+      "docs": [
+        {
+          "s": "2",
+          "v": 3
+        },
+        {
+          "s": "10",
+          "v": 4
+        },
+        {
+          "s": "2",
+          "v": 5
+        }
+      ],
+      "eq": [],
+      "expect": [
+        {
+          "keys": [
+            "2"
+          ],
+          "values": {
+            "n": 2,
+            "total": 8.0
+          }
+        },
+        {
+          "keys": [
+            "10"
+          ],
+          "values": {
+            "n": 1,
+            "total": 4.0
+          }
+        }
+      ],
+      "fields": {
+        "s": {
+          "type": "int64"
+        },
+        "v": {
+          "type": "number"
+        }
+      },
+      "id": "grouped-int64-keys-wire-v2-multi-op",
       "index": {
         "fields": [
           "s",

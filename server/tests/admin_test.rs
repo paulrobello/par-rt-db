@@ -3297,3 +3297,24 @@ async fn admin_login_cookie_max_age_follows_session_ttl() -> anyhow::Result<()> 
     assert!(saw_session, "login must set the rtdb_session cookie");
     Ok(())
 }
+
+// IMP-041: a duplicate create-db is a state conflict, not a malformed body —
+// 409 CONFLICT so idempotent provisioning can branch on the code without
+// string-matching the message.
+#[tokio::test]
+async fn duplicate_create_db_answers_conflict() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_name();
+
+    let resp = admin_post(addr, "/admin/create-db", serde_json::json!({"name": name})).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let resp = admin_post(addr, "/admin/create-db", serde_json::json!({"name": name})).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(body["message"], "database already exists");
+
+    Ok(())
+}

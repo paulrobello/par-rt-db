@@ -308,8 +308,10 @@ export function applyDefaults(
  * autoIncrement, so expressions see final inputs — and before `validateDoc` at
  * every site: `applyPatch` (patch, upsert's update branch, patchByQuery, and
  * cascade setNull), `doInsert` (insert + upsert's insert branch), and
- * `doReplace`. Mirrors server `txn::stamp_computed`; returns the same `doc`
- * reference when the table declares no computed fields. */
+ * `doReplace`. An integral result on an `int64`-declared field is normalized
+ * to its decimal-string wire form before storing (RT-164). Mirrors server
+ * `txn::stamp_computed`; returns the same `doc` reference when the table
+ * declares no computed fields. */
 export function stampComputed(
   table: TableJson,
   doc: Record<string, unknown>,
@@ -329,10 +331,37 @@ export function stampComputed(
     if (value === null || value === undefined) {
       delete out[name];
     } else {
-      out[name] = value;
+      out[name] = normalizeComputedValue(table.fields[name], value);
     }
   }
   return out;
+}
+
+/** Normalizes a computed result to its field's wire form before it is stored
+ * (RT-164): the interpreter yields JSON numbers, but an `int64`-declared field
+ * stores the canonical decimal STRING, and `validateDoc` runs immediately
+ * after stamping — so a `toInt64` result would otherwise fail every write.
+ * Only INTEGRAL values in i64 range on fields declared `int64` (through
+ * `optional`) are rewritten; `number` fields, fractional values, and
+ * non-computed fields are untouched. Mirrors server
+ * `txn::normalize_computed_value` (whose `is_i64` gate also leaves
+ * float-backed arithmetic results alone — out-of-i64-range integrals are
+ * excluded here for the same reason). */
+function normalizeComputedValue(fieldTy: FieldTypeJson | undefined, value: unknown): unknown {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    return value;
+  }
+  if (!(value >= -(2 ** 63) && value < 2 ** 63)) {
+    return value;
+  }
+  let inner = fieldTy;
+  while (inner?.type === "optional") {
+    inner = inner.inner;
+  }
+  // BigInt() of an integral double is exact, and its toString spells the
+  // canonical decimal — `String(value)` alone would print shortest-round-trip
+  // digits past 2^53 ("4611686018427388000", not 2^62).
+  return inner?.type === "int64" ? BigInt(value).toString() : value;
 }
 
 /** The statically-known result kind of a `ValueExprJson`, for the computed-field
@@ -340,7 +369,7 @@ export function stampComputed(
  * the result kind varies by input: `field` (text extraction of any JSON
  * value), `coalesce`/`case` (whichever branch wins), and the null / object /
  * array literals whose runtime `validateDoc` check is the only guard. */
-type StaticKind = "string" | "number" | "boolean";
+type StaticKind = "string" | "number" | "int64" | "boolean";
 
 function inferStaticKind(expr: ValueExprJson): StaticKind | undefined {
   switch (expr.op) {
@@ -365,8 +394,13 @@ function inferStaticKind(expr: ValueExprJson): StaticKind | undefined {
         case "toString":
           return "string";
         case "toNumber":
-        case "toInt64":
           return "number";
+        case "toInt64":
+          // RT-164: `toInt64` exists precisely to fill int64 fields — its
+          // result is an integral JSON number the stamp normalizes to the
+          // decimal-string wire form, so it classifies as the int64 kind
+          // (NOT number, which no int64 field accepts).
+          return "int64";
         case "toBoolean":
           return "boolean";
       }
@@ -394,7 +428,8 @@ function inferStaticKind(expr: ValueExprJson): StaticKind | undefined {
  *  5. when the expression's result kind is statically known, the field's type
  *     must accept a value of that kind (an int64 field admits a String kind —
  *     decimal-string possibility — but never a Number kind, since arithmetic
- *     yields JSON numbers);
+ *     yields JSON numbers; a `toInt64` result classifies as the int64 kind,
+ *     RT-164);
  *  6. the table's `authorize` predicate references no computed field.
  *  Every failure is BAD_REQUEST, like the server. */
 /** Push-time constraint validation — a port of server `schema::validate`'s
@@ -499,7 +534,8 @@ export function validateComputed(schema: SchemaJson): void {
         validateComputedCaseWhens(expr, table);
         const kind = inferStaticKind(expr);
         if (kind !== undefined) {
-          const sample = kind === "string" ? "s" : kind === "number" ? 1 : true;
+          const sample =
+            kind === "string" ? "s" : kind === "number" ? 1 : kind === "int64" ? "1" : true;
           // `validateValue` is the wire contract, but int64's wire form is a
           // decimal STRING: a Number-kind result can never validate
           // (arithmetic yields JSON numbers), while a String-kind one can
@@ -515,7 +551,7 @@ export function validateComputed(schema: SchemaJson): void {
           if (!accepts) {
             throw new RtDbError(
               "BAD_REQUEST",
-              `computed field '${tableName}.${field}' produces ${kind === "string" ? "a string" : kind === "number" ? "a number" : "a boolean"}, which the field type does not accept`,
+              `computed field '${tableName}.${field}' produces ${kind === "string" ? "a string" : kind === "number" ? "a number" : kind === "int64" ? "an int64" : "a boolean"}, which the field type does not accept`,
             );
           }
         }

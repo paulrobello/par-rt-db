@@ -22,8 +22,48 @@ pub(in crate::committer) async fn handle_scheduled(
     tz: Option<String>,
     due_at: i64,
     enqueuer: Option<crate::auth::EnqueuerIdentity>,
+    enqueuer_token: Option<String>,
     admission_epoch: i64,
 ) -> Result<(), RtDbError> {
+    // IMP-050: a machine-token-enqueued job (row `enqueuer_token`) kept
+    // firing under its dead credential after `POST /admin/revoke-token`,
+    // expiry, or a scope-narrowing PATCH — the interactive surface dies on
+    // its next op (`authorize` re-queries per-op) but the job row was never
+    // re-checked. Re-check the token LIVE here: revoked/deleted or expired
+    // is a terminal error that stops recurrence (mark_error never
+    // reschedules); a narrowed allowlist is the same terminal error when the
+    // job's steps no longer fit the token's CURRENT tables — the
+    // enqueue-time FM-28 gate re-run against live state.
+    if let Some(token_id) = enqueuer_token.as_deref() {
+        let live: Option<(bool, Option<Vec<String>>)> = sqlx::query_as(
+            "SELECT (expires_at IS NULL OR expires_at > $2), tables              FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked",
+        )
+        .bind(token_id)
+        .bind(now_ms())
+        .fetch_optional(&ctx.pool)
+        .await?;
+        let refuse: Option<&'static str> = match live {
+            // `None` = no un-revoked row: revoked or deleted.
+            None => Some("enqueuer token revoked or deleted"),
+            Some((false, _)) => Some("enqueuer token expired"),
+            Some((true, tables)) => match tables.filter(|t| !t.is_empty()) {
+                None => None,
+                Some(tables) => {
+                    let token_ctx = crate::auth::PrincipalCtx {
+                        tables: Some(tables),
+                        ..crate::auth::PrincipalCtx::bypass()
+                    };
+                    crate::txn::authorize_txn_tables(&token_ctx, &txn)
+                        .err()
+                        .map(|_| "enqueuer token scope narrowed; job tables no longer authorized")
+                }
+            },
+        };
+        if let Some(reason) = refuse {
+            let _ = scheduler::mark_error(&ctx.pool, &ctx.db, &id, reason).await;
+            return Ok(());
+        }
+    }
     // SEC-001: resolve the stored enqueuer to a fire-time principal. `None`
     // (system/machine enqueue) keeps the bypass exactly as before; `Some` is
     // re-authorized against the DATABASE gates only (anonymous opt-in / email

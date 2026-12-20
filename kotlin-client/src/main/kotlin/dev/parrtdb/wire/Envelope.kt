@@ -190,6 +190,11 @@ data class ScheduleInfo(
     val external: Boolean = false,
     val missedCount: Long = 0,
     val lastMissedAt: Long? = null,
+    /** ADMIN VIEW ONLY: the minting machine token's id when a machine token enqueued the
+     * job (the admin list's `?token=` filter targets it). Absent for system, user, or
+     * admin enqueues — and absent on the wire when null so the user/WS shape stays
+     * byte-identical (the server flattens it onto the admin rows only). */
+    val enqueuerToken: String? = null,
 ) {
     fun toJson() =
         jsonObj(
@@ -206,6 +211,7 @@ data class ScheduleInfo(
             "external" to if (external) jsonBool(true) else null,
             "missedCount" to if (missedCount != 0L) jsonNum(missedCount) else null,
             "lastMissedAt" to lastMissedAt?.let { jsonNum(it) },
+            "enqueuerToken" to enqueuerToken?.let { jsonStr(it) },
         )
 
     companion object {
@@ -225,6 +231,7 @@ data class ScheduleInfo(
                 o.optBool("external") ?: false,
                 o.optLong("missedCount") ?: 0L,
                 o.optLong("lastMissedAt"),
+                o.optStr("enqueuerToken"),
             ).also { o.finish() }
         }
     }

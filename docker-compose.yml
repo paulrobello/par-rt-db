@@ -170,6 +170,12 @@ services:
       # IP ranges; RTDB_WEBHOOK_ALLOW_HTTP is the dev escape hatch (off).
       RTDB_WEBHOOKS_ENABLED: ${RTDB_WEBHOOKS_ENABLED:-false}
       RTDB_WEBHOOK_ALLOW_HTTP: ${RTDB_WEBHOOK_ALLOW_HTTP:-false}
+      # IMP-038: delivered outbox rows pruned after this many days (0 = keep
+      # forever); failed rows are kept 30 days. Mirrors the code default.
+      RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS: ${RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS:-7}
+      # IMP-039: minutes after rotateSecret that deliveries carry both
+      # v1= signature tags (new first, then old). 0 = new tag only.
+      RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES: ${RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES:-1440}
       # Durable audit log (off by default). When true the committer writes one
       # rtdb.audit_log row per DocOp at every durable tap site. Mirrors the
       # .env.example default.

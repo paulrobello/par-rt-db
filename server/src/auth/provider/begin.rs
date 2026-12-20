@@ -126,6 +126,7 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
                     ip: ip_key.clone(),
                 },
                 limit,
+                1,
             )
             .await
         {
@@ -152,6 +153,7 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
                         ip: addr.ip().to_string(),
                     },
                     peer_limit,
+                    1,
                 )
                 .await
             {

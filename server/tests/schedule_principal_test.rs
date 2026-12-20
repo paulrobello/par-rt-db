@@ -266,6 +266,7 @@ async fn anonymous_schedule_fires_with_anon_identity() -> anyhow::Result<()> {
 
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/auth/anonymous"))
+        .json(&json!({ "db": db }))
         .send()
         .await?;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);

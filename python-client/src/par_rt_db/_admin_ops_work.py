@@ -87,9 +87,13 @@ def _op_admin_delete_workflow(db: str, id: str) -> _AdminRequest:
 # id (a no-op, not an error), so they parse through ``_parse_ok_bool``.
 
 
-def _op_admin_list_schedules(db: str) -> _AdminRequest:
+def _op_admin_list_schedules(db: str, *, token: str | None = None) -> _AdminRequest:
+    params: dict[str, Any] = {"token": token} if token is not None else {}
     return _AdminRequest(
-        "GET", f"/admin/db/{db}/schedules", {}, _parse_model_list(ScheduleInfo, "schedules")
+        "GET",
+        f"/admin/db/{db}/schedules",
+        {"params": params},
+        _parse_model_list(ScheduleInfo, "schedules"),
     )
 
 

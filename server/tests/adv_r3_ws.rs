@@ -62,7 +62,7 @@ async fn bare_db_with_other(
         .expect("create bare database");
     let db = crate::common::wrap_test_db(name);
     let schema: rtdb_server::schema::SchemaDef = serde_json::from_value(json!({
-        "tables": {"other": {"idField": "id", "fields": {"x": {"type": "string"}}}}
+        "tables": {"other": {"fields": {"x": {"type": "string"}}}}
     }))
     .expect("parse schema");
     rtdb_server::ddl::push_schema(&state.pool, db.as_str(), schema)

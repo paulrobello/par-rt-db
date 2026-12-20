@@ -243,8 +243,67 @@ pub(crate) fn stamp_computed(
         if value.is_null() {
             doc.remove(name);
         } else {
-            doc.insert(name.clone(), value);
+            let stored = match table_def.fields.get(name) {
+                Some(ty) => normalize_computed_value(ty, value),
+                None => value,
+            };
+            doc.insert(name.clone(), stored);
         }
     }
     Ok(doc)
+}
+
+/// Normalizes a computed result to its field's wire form before it is stored:
+/// the value interpreter yields JSON numbers, but an `Int64`-declared field
+/// stores the canonical decimal STRING (`schema::is_valid_int64`), and
+/// `validate_doc` runs immediately after stamping — so a `Cast::ToInt64`
+/// (or integral arithmetic) result would otherwise fail every write. Only
+/// fields DECLARED `Int64` (through `Optional`) are rewritten; `Number`
+/// fields keep their numeric value (RT-164).
+fn normalize_computed_value(ty: &FieldType, value: serde_json::Value) -> serde_json::Value {
+    if !value.is_i64() {
+        return value;
+    }
+    let mut base = ty;
+    while let FieldType::Optional { inner } = base {
+        base = inner;
+    }
+    if let (FieldType::Int64, Some(i)) = (base, value.as_i64()) {
+        serde_json::Value::String(i.to_string())
+    } else {
+        value
+    }
+}
+
+#[cfg(test)]
+mod computed_normalization_tests {
+    use super::*;
+
+    /// RT-164: an integral interpreter result stores the canonical decimal
+    /// string on an Int64-declared field (through Optional); Number-declared
+    /// fields and non-integral values pass through untouched.
+    #[test]
+    fn computed_int64_results_store_decimal_strings() {
+        let int64 = FieldType::Int64;
+        let optional_int64 = FieldType::optional(FieldType::Int64);
+        let number = FieldType::Number;
+        for ty in [&int64, &optional_int64] {
+            assert_eq!(
+                normalize_computed_value(ty, serde_json::json!(42)),
+                serde_json::json!("42")
+            );
+        }
+        assert_eq!(
+            normalize_computed_value(&number, serde_json::json!(42)),
+            serde_json::json!(42)
+        );
+        assert_eq!(
+            normalize_computed_value(&int64, serde_json::json!(4.5)),
+            serde_json::json!(4.5)
+        );
+        assert_eq!(
+            normalize_computed_value(&int64, serde_json::json!("42")),
+            serde_json::json!("42")
+        );
+    }
 }

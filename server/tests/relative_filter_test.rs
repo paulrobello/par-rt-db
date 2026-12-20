@@ -447,7 +447,7 @@ async fn scheduled_sweep_fires_with_the_server_clock() -> anyhow::Result<()> {
         }],
     };
     scheduler::insert(
-        &pool, &db, "oneshot", 1, &txn, None, None, None, false, None,
+        &pool, &db, "oneshot", 1, &txn, None, None, None, false, None, None,
     )
     .await
     .unwrap();

@@ -1459,7 +1459,7 @@
       },
       "expect": {
         "stampedValues": {
-          "out": 42
+          "out": "42"
         }
       },
       "fields": {
