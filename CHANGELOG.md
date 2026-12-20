@@ -13,6 +13,12 @@ Feature entries cross-reference the rows in
 contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
+## [Unreleased]
+
+### Fixed
+
+- `POST /admin/db/{db}/schema/restore` enforces the absolute `maxTablesPerDb` cap: a restore target over the live cap is `507 QUOTA_EXCEEDED` (counted on `rtdb_quota_rejections_total{kind=tables}`) even when it is no larger than the live schema, and a rejected restore captures no history row — push/migrate/import already enforced the cap; restore was the one unwired schema-admission path (`committer/arms/schema.rs`).
+
 ## [1.0.3] - 2026-12-19
 
 ### Changed

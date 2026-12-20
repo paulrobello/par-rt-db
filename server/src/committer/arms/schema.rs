@@ -82,6 +82,15 @@ pub(in crate::committer) async fn handle_restore_schema(
         RtDbError::internal("failed to decode schema snapshot")
     })?;
     target.validate()?;
+    // Absolute cap: `current = 0` disables check_table_quota's growth-only
+    // exemption, so a target over the live cap is rejected even when it is no
+    // larger than the live schema (restore may shrink; it must not land over cap).
+    target
+        .check_table_quota(ctx.hot.load().max_tables_per_db, 0)
+        .inspect_err(|_e| {
+            ctx.metrics
+                .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Tables);
+        })?;
 
     // Safety net: capture the outgoing schema first so the restore is undoable.
     if let Err(err) =

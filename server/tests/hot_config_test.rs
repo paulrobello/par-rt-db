@@ -270,6 +270,93 @@ async fn over_cap_db_admits_table_count_neutral_schema_work() -> anyhow::Result<
     Ok(())
 }
 
+// Restore applies the ABSOLUTE `maxTablesPerDb` cap to its target snapshot (the
+// push/migrate growth-only exemption does not apply: a restore target over the
+// live cap is rejected even when it is no larger than the live schema), while a
+// SMALLER target that fits the cap restores fine. cap 0 (unlimited) admits any
+// target.
+#[tokio::test]
+async fn restore_schema_enforces_absolute_table_cap() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    db::create_database(&state.pool, db.as_str()).await?;
+
+    let name = db.as_str().to_owned();
+    let push = |n: usize| {
+        admin_post(
+            addr,
+            "/admin/push-schema",
+            serde_json::json!({ "db": name, "schema": schema_with_n_tables(n) }),
+        )
+    };
+    let latest_version = || async {
+        let body: serde_json::Value = admin_get(addr, &format!("/admin/db/{name}/schema/history"))
+            .await
+            .json()
+            .await
+            .expect("history json");
+        body["entries"][0]["version"].as_i64().expect("version")
+    };
+    let restore = |version: i64| {
+        let name = name.clone();
+        async move {
+            admin_post(
+                addr,
+                &format!("/admin/db/{name}/schema/restore"),
+                serde_json::json!({ "version": version, "confirm": name }),
+            )
+            .await
+        }
+    };
+
+    // Cap unset (0 = unlimited): push v1 (1 table) and v2 (4 tables).
+    assert_eq!(push(1).await.status(), reqwest::StatusCode::OK);
+    let v1 = latest_version().await;
+    assert_eq!(push(4).await.status(), reqwest::StatusCode::OK);
+    let v2 = latest_version().await;
+
+    // Unlimited cap: restoring to the 4-table snapshot is admitted (no-op shape).
+    let r = restore(v2).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK, "{:?}", r.text().await);
+
+    // Lower the cap below v2's table count while the live schema IS v2.
+    let resp = admin_patch(
+        addr,
+        "/admin/config",
+        serde_json::json!({"maxTablesPerDb": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Restoring to v2 (4 tables > cap 2) is rejected, even though it does not
+    // grow the db.
+    let r = restore(v2).await;
+    assert_eq!(r.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+    let body: serde_json::Value = r.json().await?;
+    assert_eq!(body["code"], "QUOTA_EXCEEDED");
+
+    // Restoring to the smaller v1 (1 table <= cap 2) shrinks the db and works.
+    let r = restore(v1).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK, "{:?}", r.text().await);
+    let live: serde_json::Value = admin_get(addr, &format!("/admin/dbs/{db}/schema"))
+        .await
+        .json()
+        .await?;
+    assert_eq!(live["tables"].as_object().map(|t| t.len()), Some(1));
+
+    // Restore the cap so the persisted hot row does not pin 2 on the shared
+    // dev Postgres.
+    let resp = admin_patch(
+        addr,
+        "/admin/config",
+        serde_json::json!({"maxTablesPerDb": 0}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    Ok(())
+}
+
 // Every invalid PATCH is 400 BAD_REQUEST and leaves the hot config untouched:
 // validation runs on the merged copy and the ArcSwap is only stored after the
 // row persists, so a rejected PATCH cannot partially apply the other fields it
