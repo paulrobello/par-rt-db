@@ -32,7 +32,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::common::{test_state, wrap_test_db};
-use rtdb_server::auth::PrincipalCtx;
+use rtdb_server::auth::tokens::mint_token;
+use rtdb_server::auth::{PrincipalCtx, resolve_bearer};
 use rtdb_server::db;
 use rtdb_server::ddl;
 use rtdb_server::error::{ErrorCode, RtDbError};
@@ -331,6 +332,64 @@ async fn run_migrate(
     Ok((derived, value))
 }
 
+/// Resolve a case's optional `principal` block (README "Semantics corpus
+/// format") into the `PrincipalCtx` its op and `then` execute under. A real
+/// machine token is MINTED for the case's database with the declared `tables`
+/// allowlist and resolved through the production bearer path
+/// (`resolve_bearer` → `Principal::Machine::row_ctx`), so the corpus pins the
+/// full mint → resolve → enforce chain rather than a hand-built context.
+/// Absent block → `PrincipalCtx::bypass()` (the pre-principal behavior).
+/// Seeds and the schema push stay bypass: they are setup, not the case's
+/// behavior. The block is SERVER-RUNNER-ONLY: the client engines are
+/// in-memory filter engines that never see tokens — narrowing is enforced
+/// server-side (`authorize_table`/`authorize_step`), and the client-visible
+/// surface (the FORBIDDEN subscribeErr frame) is pinned by wire-corpus.json,
+/// so every client runner skips a principal case loudly via `skip`.
+async fn resolve_case_principal(
+    pool: &sqlx::PgPool,
+    db_name: &str,
+    case: &Value,
+    case_name: &str,
+) -> PrincipalCtx {
+    let Some(p) = case.get("principal") else {
+        return PrincipalCtx::bypass();
+    };
+    assert!(
+        case.pointer("/op/migrate").is_none(),
+        "{case_name}: a principal case cannot carry op.migrate — migrate is the admin path and takes no principal"
+    );
+    let raw_tables = p
+        .get("tables")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{case_name}: principal.tables must be an array of table names"));
+    assert!(
+        !raw_tables.is_empty(),
+        "{case_name}: principal.tables must be non-empty (an empty allowlist means unrestricted)"
+    );
+    let tables: Vec<String> = raw_tables
+        .iter()
+        .map(|t| {
+            t.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("{case_name}: principal.tables entries must be strings"))
+        })
+        .collect();
+    let (_token_id, plaintext) = mint_token(
+        pool,
+        db_name,
+        &format!("corpus-{case_name}"),
+        None,
+        false,
+        Some(&tables),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{case_name}: mint principal token: {e:?}"));
+    let principal = resolve_bearer(pool, &plaintext)
+        .await
+        .unwrap_or_else(|e| panic!("{case_name}: resolve principal token: {e:?}"));
+    principal.row_ctx()
+}
+
 /// Execute one corpus case end to end. Every failure names the case.
 pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
     // Fresh database per case: unique name derived from the case stem, RAII
@@ -347,7 +406,7 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
     // code is asserted, never the message). Push is the whole case — a
     // stray seed/op/then/expect is an authoring error.
     if let Some(push_err) = case.get("pushError") {
-        for stray in ["seed", "op", "then", "expect"] {
+        for stray in ["seed", "op", "then", "expect", "principal"] {
             assert!(
                 case.get(stray).is_none(),
                 "{case_name}: a pushError case must not carry `{stray}` — push is the whole case"
@@ -421,6 +480,11 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
         }
     }
 
+    // Resolve the case principal AFTER seeding: the seeds are setup writes
+    // under bypass (mirroring `dbReadOnly`'s pre-freeze seeds), while the op
+    // and `then` execute as the minted scoped token.
+    let principal = resolve_case_principal(pool, &db_name, case, case_name).await;
+
     let expect = case
         .get("expect")
         .unwrap_or_else(|| panic!("{case_name}: missing expect"));
@@ -467,7 +531,7 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
             assert_error_code(&e, expect, case_name);
             return; // a frozen op has no `then` follow-up
         }
-        match execute_txn(pool, &db_name, &schema, &txn, &PrincipalCtx::bypass(), None).await {
+        match execute_txn(pool, &db_name, &schema, &txn, &principal, None).await {
             Ok(outcome) => Value::Array(outcome.results),
             Err(e) => {
                 if !expects_error {
@@ -492,16 +556,9 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
             let first: Query = serde_json::from_value(first_json).unwrap_or_else(|e| {
                 panic!("{case_name}: $prev first-page query does not parse: {e}")
             });
-            let first_result = execute_query(
-                pool,
-                &db_name,
-                &schema,
-                &first,
-                &PrincipalCtx::bypass(),
-                false,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{case_name}: $prev first page: {e:?}"));
+            let first_result = execute_query(pool, &db_name, &schema, &first, &principal, false)
+                .await
+                .unwrap_or_else(|e| panic!("{case_name}: $prev first page: {e:?}"));
             let cursor = match first_result {
                 QueryResult::Paginated(p) => p.next_cursor,
                 other => panic!("{case_name}: $prev first page: expected Paginated, got {other:?}"),
@@ -513,7 +570,7 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
         }
         let q: Query = serde_json::from_value(q_json)
             .unwrap_or_else(|e| panic!("{case_name}: op.query does not parse: {e}"));
-        match execute_query(pool, &db_name, &schema, &q, &PrincipalCtx::bypass(), false).await {
+        match execute_query(pool, &db_name, &schema, &q, &principal, false).await {
             Ok(r) => serde_json::to_value(&r).expect("serialize query result"),
             Err(e) => {
                 if !expects_error {
@@ -572,7 +629,7 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
         );
         let q: Query = serde_json::from_value(q_json)
             .unwrap_or_else(|e| panic!("{case_name}: then.query does not parse: {e}"));
-        let r = execute_query(pool, &db_name, &schema, &q, &PrincipalCtx::bypass(), false)
+        let r = execute_query(pool, &db_name, &schema, &q, &principal, false)
             .await
             .unwrap_or_else(|e| panic!("{case_name}: then.query: {e:?}"));
         let actual = serde_json::to_value(&r).expect("serialize then result");

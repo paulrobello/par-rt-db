@@ -1,0 +1,39 @@
+{
+  "name": "token-scope-write-table-out-of-scope",
+  "$comment": "A machine token scoped to [workItems] inserting into the projects table is FORBIDDEN: authorize_step calls authorize_table per step table, so a scoped token cannot write a forbidden table via any step variant (ENH-005 Task 4). Behavior previously pinned only by server tests; now executable as a semantics case. Server-runner-only tier.",
+  "principal": { "tables": ["workItems"] },
+  "schema": {
+    "tables": {
+      "workItems": {
+        "fields": {
+          "title": { "type": "string" },
+          "projectId": { "type": "id", "table": "projects" }
+        }
+      },
+      "projects": {
+        "fields": {
+          "name": { "type": "string" }
+        }
+      }
+    }
+  },
+  "seed": [
+    { "doc": { "name": "Acme" }, "table": "projects", "$id": "p_acme" }
+  ],
+  "op": {
+    "txn": {
+      "steps": [
+        { "op": "insert", "table": "projects", "doc": { "name": "Overflow" } }
+      ]
+    }
+  },
+  "expect": { "error": { "code": "FORBIDDEN" } },
+  "skip": {
+    "ts": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "rust": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "python": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "swift": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "go": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "kotlin": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames"
+  }
+}

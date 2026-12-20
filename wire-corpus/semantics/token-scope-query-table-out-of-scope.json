@@ -1,0 +1,39 @@
+{
+  "name": "token-scope-query-table-out-of-scope",
+  "$comment": "A machine token scoped to [projects] querying the workItems table is FORBIDDEN: authorize_table gates the query's MAIN table against the token's tables allowlist (ENH-005). The behavior was previously pinned only by server tests (adv_r3_token_scope.rs); the semantics corpus could not carry it because cases executed under PrincipalCtx::bypass(). Server-runner-only tier: client engines never see tokens.",
+  "principal": { "tables": ["projects"] },
+  "schema": {
+    "tables": {
+      "workItems": {
+        "fields": {
+          "title": { "type": "string" },
+          "projectId": { "type": "id", "table": "projects" }
+        }
+      },
+      "projects": {
+        "fields": {
+          "name": { "type": "string" }
+        }
+      }
+    }
+  },
+  "seed": [
+    { "doc": { "name": "Acme" }, "table": "projects", "$id": "p_acme" },
+    { "doc": { "title": "T1", "projectId": { "$idRef": "p_acme" } }, "table": "workItems" }
+  ],
+  "op": {
+    "query": {
+      "table": "workItems",
+      "fields": ["title"]
+    }
+  },
+  "expect": { "error": { "code": "FORBIDDEN" } },
+  "skip": {
+    "ts": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "rust": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "python": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "swift": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "go": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "kotlin": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames"
+  }
+}

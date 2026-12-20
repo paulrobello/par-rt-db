@@ -218,6 +218,7 @@ JSON object:
 | `normalize` | no | Keys projected out of both the actual and expected trees before comparison — the projection applies RECURSIVELY to every object in both trees (docs nested inside `paginate.docs`, step results, ...). Defaults to `["_id", "_creationTime", "_version"]` when absent; a present list REPLACES the default (txn cases add `"id"` for minted step-result ids). |
 | `expect_next_cursor` | paginate cases | `true`/`false`: assert the `paginate` result carries (or omits) a `nextCursor`. The cursor value itself is generated and never compared. Required on every paginate case whose `expect` is a result (a paginate error case asserts the error instead and carries no `expect_next_cursor`). |
 | `then` | no | `{"query": <Query DSL>, "expect": ..., "unordered"?, "normalize"?}` — a follow-up read executed after `op` succeeds and its `expect` has been checked. For write-then-read visibility cases (soft delete, defaults, upsert-patch). Inherits the case-level `normalize` unless it gives its own. `then` runs only after `op` SUCCEEDS; an error case (`expect` is `{"error": ...}`) must not carry `then` (runners do not execute it there). |
+| `principal` | no | `{"tables": ["<table>", ...]}` — execute the op (and `then`) as a machine TOKEN scoped to exactly these tables instead of under bypass. SERVER-RUNNER-ONLY: the server runner mints a real machine token for the case's database with the declared allowlist and resolves it through the production bearer path, so the corpus pins the full mint → resolve → enforce chain; the client engines are in-memory filter engines that never see tokens, so a `principal` case carries `skip` entries for all six clients and the client-visible surface (the FORBIDDEN `subscribeErr` frame) stays pinned by `wire-corpus.json` frames. `tables` must be a non-empty array (an empty allowlist means unrestricted). Seeds and the schema push stay bypass (setup, not behavior), and a `principal` case cannot carry `op.migrate` (the admin path takes no principal). The live-subscription half of token narrowing (narrowing a token ends its stored subscriptions with `subscribeErr` FORBIDDEN) is asynchronous and stays pinned by `server/tests/adv_r3_token_scope.rs`. |
 | `skip` | no | `{"ts" \| "rust" \| "python" \| "server" \| "swift" \| "go" \| "kotlin": "reason"}` — a named runner may skip the case, loudly, until the gap is closed. Absent means every runner must execute the case. |
 
 ### `expect` shapes
@@ -283,7 +284,12 @@ keys projected out:
 Runners iterate every file in `semantics/` — adding a case is data-only. A case
 a runner cannot express fails loudly (use `skip` with a reason, never a silent
 drop). Runners must not advance time, tick schedulers, or run a TTL reaper
-between seeding and the op: the corpus pins synchronous semantics only.
+between seeding and the op: the corpus pins synchronous semantics only. A case carrying `principal`
+changes the execution context for the SERVER runner only: it mints a real
+machine token for the case's database and executes the op and `then` under the
+token's resolved allowlist (seeds stay bypass) — the six client engines skip
+such cases loudly via `skip` because token narrowing has no client-side
+behavior of its own.
 
 ## Determinism rulings
 

@@ -1,0 +1,42 @@
+{
+  "name": "token-scope-lookup-join-in-scope",
+  "$comment": "Control for the out-of-scope join: the same query under a token scoped to BOTH tables succeeds, and the joined rows attach under the lookup's `as` key exactly as under bypass — scoping narrows reachability, never result shape. Server-runner-only tier.",
+  "principal": { "tables": ["workItems", "projects"] },
+  "schema": {
+    "tables": {
+      "workItems": {
+        "fields": {
+          "title": { "type": "string" },
+          "projectId": { "type": "id", "table": "projects" }
+        }
+      },
+      "projects": {
+        "fields": {
+          "name": { "type": "string" }
+        }
+      }
+    }
+  },
+  "seed": [
+    { "doc": { "name": "Acme" }, "table": "projects", "$id": "p_acme" },
+    { "doc": { "title": "T1", "projectId": { "$idRef": "p_acme" } }, "table": "workItems" }
+  ],
+  "op": {
+    "query": {
+      "table": "workItems",
+      "lookups": [{ "field": "projectId", "table": "projects", "as": "project" }],
+      "fields": ["title", "project"]
+    }
+  },
+  "expect": [
+    { "title": "T1", "project": { "name": "Acme" } }
+  ],
+  "skip": {
+    "ts": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "rust": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "python": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "swift": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "go": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames",
+    "kotlin": "server-only principal tier: token table narrowing is enforced server-side; the client-visible surface is pinned by wire-corpus.json frames"
+  }
+}
