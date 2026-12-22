@@ -13,7 +13,7 @@ Feature entries cross-reference the rows in
 contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-22
 
 ### Added
 
@@ -2486,6 +2486,7 @@ that is the authoritative parity contract.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
 [Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...HEAD
+[1.1.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...v1.1.0
 [1.0.5]: https://github.com/paulrobello/par-rt-db/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/paulrobello/par-rt-db/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/paulrobello/par-rt-db/compare/v1.0.2...v1.0.3
