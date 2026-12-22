@@ -16,7 +16,7 @@ use crate::schema::{FieldType, SchemaDef, SchemaDefExt, TableDef, TableDefExt};
 use crate::txn::auth::{
     step_cancel_schedule, step_cancel_workflow, step_schedule, step_start_workflow,
 };
-use crate::txn::stamp::strip_owner;
+use crate::txn::stamp::{keep_authorize, strip_authorize, strip_owner};
 use crate::txn::{
     CascadeCaller, CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, Step, WriteSet, apply_defaults,
     apply_patch, authorize_step, check_owner, check_owner_doc, delete_row_cascade, doc_visible_to,
@@ -246,7 +246,7 @@ pub(crate) async fn step_patch(
     let table_def = sctx.schema.table(table)?;
     check_owner(sctx.tx, sctx.pg_schema_name, table_def, table, id, sctx.ctx).await?;
     let fields = strip_owner(table_def, fields.clone(), sctx.owner);
-    let fields = stamp_authorize(table_def, fields, sctx.ctx);
+    let fields = strip_authorize(table_def, fields, sctx.ctx);
     let fields = stamp_updated_at(table_def, fields, now_ms());
     let (pre_doc, merged, created_at) =
         do_patch(sctx.tx, sctx.pg_schema_name, table_def, table, id, &fields).await?;
@@ -414,7 +414,7 @@ pub(crate) async fn step_adjust_counter(
     let next = serde_json::json!(next);
     let fields = serde_json::Map::from_iter([(field.to_string(), next)]);
     let fields = strip_owner(table_def, fields, sctx.owner);
-    let fields = stamp_authorize(table_def, fields, sctx.ctx);
+    let fields = strip_authorize(table_def, fields, sctx.ctx);
     let fields = stamp_updated_at(table_def, fields, now_ms());
     let (pre_doc, merged, created_at) =
         do_patch(sctx.tx, sctx.pg_schema_name, table_def, table, id, &fields).await?;
@@ -441,17 +441,16 @@ pub(crate) async fn step_replace(
     check_owner(sctx.tx, sctx.pg_schema_name, table_def, table, id, sctx.ctx).await?;
     let doc = apply_defaults(table_def, doc.clone());
     let doc = stamp_updated_at(table_def, doc, now_ms());
-    let doc = keep_stored_owner(
+    let doc = keep_stored_principals(
         sctx.tx,
         sctx.pg_schema_name,
         table_def,
         table,
         id,
-        sctx.owner,
+        sctx.ctx,
         doc,
     )
     .await?;
-    let doc = stamp_authorize(table_def, doc, sctx.ctx);
     let (old_doc, new_doc, created_at) =
         do_replace(sctx.tx, sctx.pg_schema_name, table_def, table, id, &doc).await?;
     verify_authorize_doc(table_def, &new_doc, sctx.ctx)?;
@@ -467,43 +466,51 @@ pub(crate) async fn step_replace(
     Ok(())
 }
 
-/// Replace's owner stamp: a replace writes a whole document, so a user caller
-/// carries the stored owner forward. A row with no stored owner is stamped as a
-/// new document would be.
-async fn keep_stored_owner(
+/// Replace's principal fields: a replace writes a whole document, so a user
+/// caller carries the stored owner and `authorize` `$user` fields forward. A row
+/// with no stored owner is stamped as a new document would be. A missing row
+/// passes through for `do_replace` to report.
+async fn keep_stored_principals(
     conn: &mut PgConnection,
     pg_schema_name: &str,
     table_def: &TableDef,
     table: &str,
     id: &str,
-    owner: Option<&str>,
+    ctx: &PrincipalCtx,
     mut doc: serde_json::Map<String, serde_json::Value>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, RtDbError> {
-    let (Some(field), Some(_)) = (&table_def.owner_field, owner) else {
+    let owner = ctx.user_id.as_deref();
+    if owner.is_none() || (table_def.owner_field.is_none() && table_def.authorize.is_none()) {
         return Ok(doc);
-    };
+    }
     let live_only = if table_def.soft_delete {
         " AND \"deleted_at\" IS NULL"
     } else {
         ""
     };
-    let stored: Option<Option<serde_json::Value>> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT \"doc\" -> $2 FROM \"{}\".\"{}\" WHERE \"id\" = $1{live_only} FOR UPDATE",
-            pg_schema_name,
-            pg_table(table)
-        )))
-        .bind(id)
-        .bind(field)
-        .fetch_optional(&mut *conn)
-        .await?;
-    Ok(match stored.flatten() {
-        Some(owner) => {
-            doc.insert(field.clone(), owner);
-            doc
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT \"doc\" FROM \"{}\".\"{}\" WHERE \"id\" = $1{live_only} FOR UPDATE",
+        pg_schema_name,
+        pg_table(table)
+    )))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(doc);
+    };
+    let stored = stored
+        .as_object()
+        .ok_or_else(|| RtDbError::internal("stored doc is not a JSON object"))?;
+    if let Some(field) = &table_def.owner_field {
+        match stored.get(field) {
+            Some(value) => {
+                doc.insert(field.clone(), value.clone());
+            }
+            None => doc = stamp_owner(table_def, doc, owner),
         }
-        None => stamp_owner(table_def, doc, owner),
-    })
+    }
+    Ok(keep_authorize(table_def, doc, stored, ctx))
 }
 
 pub(crate) async fn step_delete(
@@ -695,7 +702,7 @@ async fn upsert_one(
                 }
             })?;
             let patch = strip_owner(table_def, patch.clone(), sctx.owner);
-            let patch = stamp_authorize(table_def, patch, sctx.ctx);
+            let patch = strip_authorize(table_def, patch, sctx.ctx);
             let patch = stamp_updated_at(table_def, patch, now_ms());
             let pre_doc = doc.clone();
             let merged = apply_patch(table_def, doc, &patch)?;
@@ -760,7 +767,7 @@ pub(crate) async fn step_patch_by_query(
         };
         let pre_doc = doc.clone();
         let fields = strip_owner(table_def, patch.clone(), sctx.owner);
-        let fields = stamp_authorize(table_def, fields, sctx.ctx);
+        let fields = strip_authorize(table_def, fields, sctx.ctx);
         let fields = stamp_updated_at(table_def, fields, now_ms());
         let merged = apply_patch(table_def, doc, &fields)?;
         apply_update(sctx.tx, pg_schema_name, table_def, table, &id, &merged).await?;

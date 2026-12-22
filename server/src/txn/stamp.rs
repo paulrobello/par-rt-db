@@ -93,9 +93,10 @@ fn user_eq_fields(expr: &FilterExpr) -> Vec<String> {
 /// overwriting any client value — unforgeable, exactly like `stamp_owner`.
 /// `Not`, `Contains`, `Exists`, and non-`$user` leaves are not stampable; a
 /// table without `authorize` or a bypass caller (`user_id = None`) is a no-op.
-/// Call AFTER `stamp_owner`; then call `verify_authorize_doc` to reject
-/// predicates the stamp could not satisfy (no `$user` leaf, or an unsatisfied
-/// `And`/literal branch).
+/// For new documents only: an update keeps the stored values (see
+/// [`strip_authorize`]). Call AFTER `stamp_owner`; then call
+/// `verify_authorize_doc` to reject predicates the stamp could not satisfy (no
+/// `$user` leaf, or an unsatisfied `And`/literal branch).
 pub(crate) fn stamp_authorize(
     table_def: &TableDef,
     mut doc: serde_json::Map<String, serde_json::Value>,
@@ -114,17 +115,58 @@ pub(crate) fn stamp_authorize(
     doc
 }
 
+/// The `authorize` twin of [`strip_owner`]: drops a user caller's `$user`-equality
+/// fields from the fields of a partial update, so the stored values survive.
+/// A caller admitted by another arm of an `Or` must not take the row by writing
+/// it, and an unset field stays unset. Bypass callers and tables without
+/// `authorize` are unchanged.
+pub(crate) fn strip_authorize(
+    table_def: &TableDef,
+    mut fields: serde_json::Map<String, serde_json::Value>,
+    ctx: &PrincipalCtx,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let (Some(expr), Some(_)) = (&table_def.authorize, &ctx.user_id) {
+        for field in user_eq_fields(expr) {
+            fields.remove(&field);
+        }
+    }
+    fields
+}
+
+/// Replace's twin of [`strip_authorize`]: a replace writes a whole document, so
+/// each `$user`-equality field takes its `stored` value, or stays absent when
+/// the stored document has none. `owner_field` is the caller's to carry.
+pub(crate) fn keep_authorize(
+    table_def: &TableDef,
+    mut doc: serde_json::Map<String, serde_json::Value>,
+    stored: &serde_json::Map<String, serde_json::Value>,
+    ctx: &PrincipalCtx,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let (Some(expr), Some(_)) = (&table_def.authorize, &ctx.user_id) {
+        for field in user_eq_fields(expr) {
+            if table_def.owner_field.as_deref() == Some(field.as_str()) {
+                continue;
+            }
+            match stored.get(&field) {
+                Some(value) => doc.insert(field, value.clone()),
+                None => doc.remove(&field),
+            };
+        }
+    }
+    doc
+}
+
 /// Post-write verification for every write path on an `authorize`-gated table:
-/// a user caller must leave the doc satisfying the predicate. The stamp
+/// a user caller must leave the doc satisfying the predicate. The insert stamp
 /// satisfies every `Eq{field,$user}` leaf, but a predicate with no stampable
 /// leaf (e.g. `Eq{visibility,"public"}` or `Contains{editors,$user}`) stamps
 /// nothing — the client must satisfy it from supplied values, else `Forbidden`.
-/// On Patch/Replace/Upsert-update the stamp re-stamps `$user` leaves (the
-/// stored owner is kept, see [`strip_owner`]), and this verify catches the
-/// residual cases (e.g. patching a no-`$user`-arm `Eq{visibility,"public"}` to
-/// `"private"`). Bypass callers (`user_id = None`) and tables without
-/// `authorize` are no-ops. Runs inside the serialized txn so a `Forbidden` rolls back the whole transaction (same
-/// atomicity guarantee as the patch/replace/delete pre-check).
+/// Updates stamp nothing (see [`strip_authorize`]), so this also rejects an
+/// update that would leave the caller outside the rule (e.g. making another
+/// user's public row private). Bypass callers (`user_id = None`) and tables
+/// without `authorize` are no-ops. Runs inside the serialized txn so a
+/// `Forbidden` rolls back the whole transaction (same atomicity guarantee as
+/// the patch/replace/delete pre-check).
 pub(crate) fn verify_authorize_doc(
     table_def: &TableDef,
     doc: &serde_json::Map<String, serde_json::Value>,

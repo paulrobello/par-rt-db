@@ -1002,7 +1002,7 @@ On top of the db-level gate:
   in a declared `collaboratorsField` (an optional array-of-strings field) —
   owner OR collaborator (inserts are server-stamped; `patch`/`replace`/
   `delete`/`upsert`-update pre-check ownership inside the serialized txn →
-  `Forbidden`/403, and an update never overwrites the stored `ownerField`
+  `NotFound`/404, existence-hiding, and an update never overwrites the stored `ownerField`
   value — a collaborator cannot steal ownership by writing the row
   (RT-265); subscriptions re-filter to the subscriber's owner on every
   `fan_out`).
@@ -1010,11 +1010,24 @@ On top of the db-level gate:
   `$user`/`$email` principal markers; design at
   [`superpowers/specs/2026-08-02-per-row-auth-predicate-dsl-design.md`](superpowers/specs/2026-08-02-per-row-auth-predicate-dsl-design.md))
   generalizes this to any declarable rule, enforced on reads (silent filter),
-  writes (pre-check + auto-stamp of `$user` fields + post-write verify →
-  `Forbidden`/403, atomic — on all five write paths for `ownerField` parity),
-  and subscription re-runs; the `FilterExpr` `Not`/`Contains`/`Exists` variants
+  writes (pre-check → `NotFound`/404; post-write verify → `Forbidden`/403,
+  atomic), and subscription re-runs; the `FilterExpr` `Not`/`Contains`/`Exists` variants
   it adds are also available in client `.filter()`, while principal markers
-  are valid only in `authorize`.
+  are valid only in `authorize`. The design's §7-8 re-stamp on update is
+  superseded by the next bullet.
+- **`$user` fields in `authorize` are server-controlled.** A field compared as
+  `eq` to `{"$user": true}` (reached through `and`/`or`, not `not`) is stamped
+  with the caller on insert and upsert-insert, and a user's `patch`,
+  `adjustCounter`, `replace`, upsert-update and `patchByQuery` keep its stored
+  value, ignoring the client's. This holds with or without `ownerField`: under
+  `Or[owner = $user, visibility = "public"]` another user may edit or delete a public
+  row but cannot take it, and cannot make it private (the post-write verify
+  answers `Forbidden`). An unset field stays unset, and only a bypass principal
+  can reassign one, so a transfer-ownership flow needs one. Other fields the
+  predicate reads (e.g. `visibility`, an `editors` array) are ordinary data:
+  any admitted writer may change them as long as the result still admits that
+  writer. That includes fields compared to `{"$email": true}`, which are
+  neither stamped nor preserved, so key ownership on `$user`.
 
 Machine tokens and system-enqueued jobs bypass per-row rules; the db-level
 allowlist/token/session gate still runs first. SEC-001: a scheduled job or
