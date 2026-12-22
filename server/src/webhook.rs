@@ -49,10 +49,15 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// permit for at most [`DELIVERY_TIMEOUT`], not for its whole batch.
 const DELIVERY_CONCURRENCY: usize = 32;
 
-/// Permits out of [`DELIVERY_CONCURRENCY`] that only a webhook whose last
-/// attempt succeeded may use (RT-223), so any number of hanging receivers
-/// cannot occupy the whole pool.
+/// Permits out of [`DELIVERY_CONCURRENCY`] that a webhook whose last attempt
+/// failed may not use (RT-223), so any number of hanging receivers cannot
+/// occupy the whole pool.
 const HEALTHY_RESERVED: usize = 8;
+
+/// Permits out of [`HEALTHY_RESERVED`] that a never-attempted webhook may not
+/// use either, so a burst of new hanging receivers cannot take the share of
+/// those that have proven they answer.
+const PROVEN_FLOOR: usize = 4;
 
 /// Maximum rows of one webhook selected per dispatch tick (RT-130). Bounds how
 /// long one webhook's task can hold a global permit: at worst
@@ -636,6 +641,7 @@ type DueRow = (
     Option<i64>,
     serde_json::Value,
     i32,
+    Option<bool>,
 );
 
 /// Releases a webhook's in-flight mark and concurrency slot when its delivery
@@ -664,8 +670,11 @@ impl Drop for InFlightGuard {
 /// running is skipped until that task finishes.
 ///
 /// Selection is round-robin over webhooks (every webhook's oldest row before
-/// any webhook's second, RT-220), and [`HEALTHY_RESERVED`] permits are kept for
-/// webhooks whose last attempt succeeded (RT-223).
+/// any webhook's second, RT-220), and [`HEALTHY_RESERVED`] permits are kept from
+/// webhooks whose last attempt failed (RT-223). The outcome is stored in
+/// `rtdb.webhooks.last_attempt_ok`, so it survives a restart. A never-attempted
+/// webhook shows no sign of hanging and may use the reserve down to
+/// [`PROVEN_FLOOR`].
 ///
 /// Two round-4 bounds keep one bad webhook from starving the pool (RT-130):
 /// each task holds its permit across at most [`DRAIN_ROWS_PER_WEBHOOK`] rows,
@@ -680,8 +689,6 @@ struct Dispatcher {
     in_flight: Arc<Mutex<HashSet<i64>>>,
     permits: Arc<Semaphore>,
     reserved: Arc<Semaphore>,
-    /// Webhooks whose last attempt by this process succeeded.
-    healthy: Arc<Mutex<HashSet<i64>>>,
     /// Signalled when a clean batch leaves work that need not wait for the next
     /// poll (RT-228).
     redispatch: Arc<Notify>,
@@ -697,7 +704,6 @@ impl Dispatcher {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             permits: Arc::new(Semaphore::new(DELIVERY_CONCURRENCY - HEALTHY_RESERVED)),
             reserved: Arc::new(Semaphore::new(HEALTHY_RESERVED)),
-            healthy: Arc::new(Mutex::new(HashSet::new())),
             redispatch: Arc::new(Notify::new()),
         }
     }
@@ -723,22 +729,14 @@ impl Dispatcher {
             .iter()
             .copied()
             .collect();
-        let healthy: Vec<i64> = self
-            .healthy
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .collect();
         let rows: Vec<DueRow> = sqlx::query_as(
-            "WITH blocked(webhook_id) AS (                  SELECT DISTINCT webhook_id FROM rtdb.webhook_deliveries                  WHERE status IN ('pending', 'retrying') AND next_attempt > $1              ),              candidates AS (                  SELECT d.id, d.webhook_id, d.next_attempt,                         w.url, w.secret, w.previous_secret, w.rotated_at,                         d.payload, d.attempts,                         ROW_NUMBER() OVER (PARTITION BY d.webhook_id                             ORDER BY d.id) AS rn                  FROM rtdb.webhook_deliveries d                  JOIN rtdb.webhooks w ON w.id = d.webhook_id                  WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1                    AND w.enabled AND d.webhook_id <> ALL($3)                    AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4))                    AND d.webhook_id NOT IN (SELECT webhook_id FROM blocked)              )              SELECT id, webhook_id, url, secret, previous_secret, rotated_at, payload, attempts              FROM candidates              WHERE rn <= $5              ORDER BY rn, (webhook_id = ANY($6)) DESC, id              LIMIT $2",
+            "WITH blocked(webhook_id) AS (                  SELECT DISTINCT webhook_id FROM rtdb.webhook_deliveries                  WHERE status IN ('pending', 'retrying') AND next_attempt > $1              ),              candidates AS (                  SELECT d.id, d.webhook_id, d.next_attempt,                         w.url, w.secret, w.previous_secret, w.rotated_at,                         d.payload, d.attempts, w.last_attempt_ok,                         ROW_NUMBER() OVER (PARTITION BY d.webhook_id                             ORDER BY d.id) AS rn                  FROM rtdb.webhook_deliveries d                  JOIN rtdb.webhooks w ON w.id = d.webhook_id                  WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1                    AND w.enabled AND d.webhook_id <> ALL($3)                    AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4))                    AND d.webhook_id NOT IN (SELECT webhook_id FROM blocked)              )              SELECT id, webhook_id, url, secret, previous_secret, rotated_at, payload, attempts,                     last_attempt_ok              FROM candidates              WHERE rn <= $5              ORDER BY rn,                  CASE WHEN last_attempt_ok THEN 0 WHEN last_attempt_ok IS NULL THEN 1 ELSE 2 END,                  id              LIMIT $2",
         )
         .bind(now_ms())
         .bind(DRAIN_BATCH)
         .bind(&busy)
         .bind(only)
         .bind(DRAIN_ROWS_PER_WEBHOOK)
-        .bind(&healthy)
         .fetch_all(&self.pool)
         .await?;
         let saturated = Arc::new(AtomicBool::new(rows.len() as i64 == DRAIN_BATCH));
@@ -753,8 +751,11 @@ impl Dispatcher {
 
         let mut handles = Vec::with_capacity(by_webhook.len());
         for (webhook_id, group) in by_webhook {
-            let reserved = healthy
-                .contains(&webhook_id)
+            let may_reserve = match group.first().and_then(|row| row.8) {
+                Some(ok) => ok,
+                None => self.reserved.available_permits() > PROVEN_FLOOR,
+            };
+            let reserved = may_reserve
                 .then(|| self.reserved.clone().try_acquire_owned().ok())
                 .flatten();
             let Some(permit) = reserved.or_else(|| self.permits.clone().try_acquire_owned().ok())
@@ -776,7 +777,6 @@ impl Dispatcher {
             let client = self.client.clone();
             let allow_http = self.allow_http;
             let overlap_ms = self.overlap_ms;
-            let healthy = self.healthy.clone();
             let redispatch = self.redispatch.clone();
             let saturated = saturated.clone();
             handles.push(tokio::spawn(async move {
@@ -791,14 +791,7 @@ impl Dispatcher {
                         break;
                     }
                     let ok = deliver_one(&pool, &client, allow_http, overlap_ms, row).await;
-                    {
-                        let mut set = healthy.lock().unwrap_or_else(|e| e.into_inner());
-                        if ok {
-                            set.insert(webhook_id);
-                        } else {
-                            set.remove(&webhook_id);
-                        }
-                    }
+                    record_attempt(&pool, webhook_id, ok).await;
                     if !ok {
                         // The failed attempt's retry backoff now blocks this
                         // webhook's remaining rows via the head-of-line
@@ -817,6 +810,23 @@ impl Dispatcher {
             }));
         }
         Ok(handles)
+    }
+}
+
+/// Stores the outcome of a webhook's latest attempt (RT-223). Writes only on a
+/// change. Best-effort: a failure costs reserved-permit eligibility, not the
+/// delivery.
+async fn record_attempt(pool: &PgPool, webhook_id: i64, ok: bool) {
+    if let Err(err) = sqlx::query(
+        "UPDATE rtdb.webhooks SET last_attempt_ok = $2 \
+         WHERE id = $1 AND last_attempt_ok IS DISTINCT FROM $2",
+    )
+    .bind(webhook_id)
+    .bind(ok)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(webhook_id, error = %err, "webhook: record attempt failed");
     }
 }
 
@@ -879,7 +889,7 @@ async fn deliver_one(
     overlap_ms: i64,
     row: DueRow,
 ) -> bool {
-    let (id, _webhook_id, url, secret, previous_secret, rotated_at, payload, attempts) = row;
+    let (id, _webhook_id, url, secret, previous_secret, rotated_at, payload, attempts, _) = row;
     if let Err(reason) = check_webhook_url(&url, allow_http) {
         mark_failed(
             pool,
@@ -1112,7 +1122,8 @@ pub async fn deliver_row_with_overlap_for_test(
     overlap_ms: i64,
 ) -> Result<(), RtDbError> {
     let row: DueRow = sqlx::query_as(
-        "SELECT d.id, d.webhook_id, w.url, w.secret, w.previous_secret, w.rotated_at, d.payload, d.attempts \
+        "SELECT d.id, d.webhook_id, w.url, w.secret, w.previous_secret, w.rotated_at, d.payload, d.attempts, \
+                w.last_attempt_ok \
          FROM rtdb.webhook_deliveries d \
          JOIN rtdb.webhooks w ON w.id = d.webhook_id \
          WHERE d.id = $1",

@@ -177,6 +177,76 @@ async fn rt223_hanging_webhooks_leave_permits_for_a_healthy_one() -> anyhow::Res
 }
 
 #[tokio::test]
+async fn rt223_fresh_webhook_is_not_crowded_out_by_failing_ones() -> anyhow::Result<()> {
+    let pool = test_state_with_webhooks().await.pool.clone();
+    let db = unique_db();
+    let hanging = spawn_receiver(true).await;
+    let fresh = spawn_receiver(false).await;
+    let mut ids = Vec::new();
+    for _ in 0..40 {
+        let id = hook(&pool, &db, &hanging.url).await;
+        sqlx::query("UPDATE rtdb.webhooks SET last_attempt_ok = false WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        queue(&pool, id, 1).await;
+        ids.push(id);
+    }
+    let dispatcher = TestDispatcher::new(&pool, true)?;
+    let held = dispatcher.tick(&ids).await?;
+    let fresh_id = hook(&pool, &db, &fresh.url).await;
+    queue(&pool, fresh_id, 1).await;
+    ids.push(fresh_id);
+    let next = dispatcher.tick(&ids).await?;
+    let delivered = wait_until(Duration::from_secs(5), || async { fresh.count() == 1 }).await;
+    for handle in held.into_iter().chain(next) {
+        handle.abort();
+    }
+    cleanup(&pool, &db, &ids).await;
+    assert!(delivered, "the fresh webhook used a reserved permit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rt223_last_attempt_outcome_survives_a_restart() -> anyhow::Result<()> {
+    let pool = test_state_with_webhooks().await.pool.clone();
+    let db = unique_db();
+    let hanging = spawn_receiver(true).await;
+    let good = spawn_receiver(false).await;
+    let good_id = hook(&pool, &db, &good.url).await;
+    queue(&pool, good_id, 1).await;
+    let before = TestDispatcher::new(&pool, true)?;
+    join(before.tick(&[good_id]).await?).await;
+    drop(before);
+    let (stored,): (Option<bool>,) =
+        sqlx::query_as("SELECT last_attempt_ok FROM rtdb.webhooks WHERE id = $1")
+            .bind(good_id)
+            .fetch_one(&pool)
+            .await?;
+
+    // A new dispatcher, with never-attempted hanging webhooks ahead of it.
+    let after = TestDispatcher::new(&pool, true)?;
+    let mut ids = Vec::new();
+    for _ in 0..40 {
+        let id = hook(&pool, &db, &hanging.url).await;
+        queue(&pool, id, 1).await;
+        ids.push(id);
+    }
+    let held = after.tick(&ids).await?;
+    queue(&pool, good_id, 1).await;
+    ids.push(good_id);
+    let next = after.tick(&ids).await?;
+    let delivered = wait_until(Duration::from_secs(5), || async { good.count() == 2 }).await;
+    for handle in held.into_iter().chain(next) {
+        handle.abort();
+    }
+    cleanup(&pool, &db, &ids).await;
+    assert_eq!(stored, Some(true));
+    assert!(delivered, "the proven webhook kept its reserved permit");
+    Ok(())
+}
+
+#[tokio::test]
 async fn rt224_only_one_holder_of_the_delivery_lease() -> anyhow::Result<()> {
     let pool = test_state_with_webhooks().await.pool.clone();
     let options = pool.connect_options();

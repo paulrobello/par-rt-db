@@ -27,7 +27,7 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "11";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
 // v2 (IMP-039): additive rotation columns on rtdb.webhooks.
-const WEBHOOKS_BOOTSTRAP_VERSION: &str = "2";
+const WEBHOOKS_BOOTSTRAP_VERSION: &str = "3";
 
 /// Reads a stamped bootstrap version; `None` when the marker table (or its
 /// schema) does not exist yet — the first-boot case.
@@ -796,6 +796,13 @@ pub async fn ensure_webhooks_tables(pool: &PgPool) -> Result<(), RtDbError> {
         .execute(&mut *tx)
         .await?;
     sqlx::query("ALTER TABLE rtdb.webhooks ADD COLUMN IF NOT EXISTS rotated_at BIGINT")
+        .execute(&mut *tx)
+        .await?;
+
+    // Additive column (RT-223): outcome of the webhook's latest delivery
+    // attempt, which decides its share of the reserved delivery permits. NULL
+    // means never attempted.
+    sqlx::query("ALTER TABLE rtdb.webhooks ADD COLUMN IF NOT EXISTS last_attempt_ok BOOLEAN")
         .execute(&mut *tx)
         .await?;
 
