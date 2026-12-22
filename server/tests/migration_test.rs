@@ -1197,19 +1197,20 @@ async fn drop_field_and_change_type_count_only_field_carriers() {
     );
     drop_db(&db).await;
 
-    // --- changeType: a required field added to the schema AFTER a row was
-    // inserted leaves that older row without the key (additive push doesn't
-    // backfill). Only rows carrying `w` are cast; the pre-existing row is
-    // skipped. (changeType can't target an Optional field — no cast is valid for
-    // one — so this additive-schema path is the way a carrier/non-carrier split
-    // arises.) ---
+    // --- changeType: a field added to the schema AFTER a row was inserted
+    // leaves that older row without the key (additive push doesn't backfill).
+    // Only rows carrying `w` are cast; the pre-existing row is skipped. The
+    // field arrives optional (RT-239 forbids adding a required field over
+    // existing rows) and changeType moves optional -> optional (deoptionalizing
+    // an optional source is refused), with the cast validated against the
+    // stripped inner type. ---
     let mut db = setup_db_with_schema(
         r#"{"tables":{"u":{"fields":{"name":{"type":"string"}},"indexes":[]}}}"#,
     )
     .await;
     insert_doc(&db, "u", r#"{"name":"old"}"#).await; // inserted before `w` existed
     let expanded = serde_json::from_str::<SchemaDef>(
-        r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"w":{"type":"string"}},"indexes":[]}}}"#,
+        r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"w":{"type":"optional","inner":{"type":"string"}}},"indexes":[]}}}"#,
     )
     .unwrap();
     db.schema = push_schema(&db.state.pool, &db.name, expanded)
@@ -1220,7 +1221,7 @@ async fn drop_field_and_change_type_count_only_field_carriers() {
     let c2 = insert_doc(&db, "u", r#"{"name":"b","w":"2"}"#).await;
     let fx = migrate(
         &db,
-        r#"{"directives":[{"op":"changeType","table":"u","field":"w","to":{"type":"number"},"cast":"toNumber"}]}"#,
+        r#"{"directives":[{"op":"changeType","table":"u","field":"w","to":{"type":"optional","inner":{"type":"number"}},"cast":"toNumber"}]}"#,
     )
     .await;
     assert_eq!(fx.reports[0].affected_rows, 2, "changeType counts carriers");
@@ -2346,7 +2347,7 @@ async fn rename_table_and_drop_table_track_token_allowlists() {
     let mint = |name: &str, tables: &[&str]| {
         let owned: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
         let pool = &db.state.pool;
-        let db_name = db.name.clone();
+        let db_name = db.name.as_str().to_string();
         let name = name.to_string();
         async move {
             mint_token_with_schema_read(

@@ -2111,10 +2111,9 @@ async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
     .expect_err("non-collaborator patch must fail");
     assert_eq!(err.code, ErrorCode::NotFound);
 
-    // Bob (collaborator) patch -> Ok. The patch's stamp_owner re-stamps userId
-    // to "bob" on a patch (the field map carries userId for owner_field), so
-    // the stored doc remains owner-gated by the original author (alice) — only
-    // the title changes.
+    // Bob (collaborator) patch -> Ok. A patch keeps the stored owner (RT-265):
+    // stamp_owner only stamps on inserts, so the doc stays owner-gated by the
+    // original author (alice) — only the title changes.
     let mut patch_fields = serde_json::Map::new();
     patch_fields.insert("title".into(), "bob-patched".into());
     execute_txn(
@@ -2142,9 +2141,9 @@ async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
         .await
         .expect("doc present");
     assert_eq!(stored["title"].as_str(), Some("bob-patched"));
-    // The patch arm re-stamps owner to the caller (bob); this matches the
-    // existing per-row-auth guarantee that a user cannot transfer ownership.
-    assert_eq!(stored["userId"].as_str(), Some("bob"));
+    // The stored owner survives the patch: a collaborator cannot transfer
+    // ownership by writing the row (RT-265).
+    assert_eq!(stored["userId"].as_str(), Some("alice"));
 
     // Carol delete -> Forbidden.
     let err = execute_txn(

@@ -2,7 +2,7 @@
 //! create (schema + registry row + extensions), drop, existence and
 //! read-only-freeze queries, schema loading, and listing.
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use super::bootstrap::{BOOTSTRAP_LOCK_KEY, EXTENSION_LOCK_KEY};
 use super::quiesce::quiesce_key;
@@ -42,11 +42,6 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
         .bind(BOOTSTRAP_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(quiesce_key(name))
-        .execute(&mut *tx)
-        .await?;
-
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT name FROM rtdb_auth.databases WHERE name = $1")
             .bind(name)
@@ -58,6 +53,10 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
         // provisioning can distinguish it without string-matching.
         return Err(RtDbError::conflict("database already exists"));
     }
+    // Taken only for an unregistered name: a quiesced database's lease holds
+    // this key indefinitely, and waiting for it here would pin
+    // BOOTSTRAP_LOCK_KEY (RT-183).
+    lock_quiesce_key_bounded(&mut tx, name).await?;
 
     let schema_name = pg_schema(name);
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -241,8 +240,9 @@ pub async fn creation_id(pool: &PgPool, name: &str) -> Result<Option<String>, Rt
 /// `meta`, `mutation_cache_v2`, legacy `mutations`, `scheduled_txns`, `storage`, and every document table
 /// `push_schema` created) and deletes its row in `rtdb_auth.databases` plus
 /// its per-db rows in `rtdb_auth.machine_tokens`, `rtdb_auth.allowlist`, and
-/// `rtdb.storage_index`. `IF EXISTS` on the schema drop keeps a partially-
-/// deleted db (schema already gone) recoverable — the DELETEs still run and
+/// `rtdb.storage_index`, `rtdb.share_grants` and `rtdb.webhooks`. `IF EXISTS`
+/// on the schema drop keeps a partially-deleted db (schema already gone)
+/// recoverable — the DELETEs still run and
 /// the registry row is removed. In-memory eviction (schema cache,
 /// subscriptions, committer channel) is the caller's responsibility — see
 /// `admin::delete_db`. Durable cleanup only happens here.
@@ -266,10 +266,7 @@ pub async fn drop_database_if(
         .bind(BOOTSTRAP_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(quiesce_key(name))
-        .execute(&mut *tx)
-        .await?;
+    lock_for_drop(&mut tx, name).await?;
 
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT creation_id FROM rtdb_auth.databases WHERE name = $1 FOR UPDATE")
@@ -326,18 +323,25 @@ pub async fn drop_database_if(
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    // Hygiene (RT-131 wave): a dropped database's share grants are orphans —
-    // the grants table is server-global, so they would otherwise outlive the
-    // database forever and (RT-131) keep grant-bound URLs minted before the
-    // drop serving against nothing. The table is created lazily by the first
-    // mint, so its absence means no grant can reference this database.
-    if let Err(err) = sqlx::query("DELETE FROM rtdb.share_grants WHERE db = $1")
-        .bind(name)
-        .execute(&mut *tx)
-        .await
-        && !is_missing_relation(&err)
-    {
-        return Err(err.into());
+    // The two tables below are created lazily, so they may not exist. Probe
+    // first: a statement that errors aborts the whole transaction, and the
+    // COMMIT that follows reports success while rolling the drop back (RT-184).
+    //
+    // Share grants are server-global (RT-131), so they would otherwise outlive
+    // the database.
+    if relation_exists(&mut tx, "rtdb.share_grants").await? {
+        sqlx::query("DELETE FROM rtdb.share_grants WHERE db = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Deliveries cascade from their webhook row. A survivor would keep posting,
+    // and a re-created database of the same name would inherit it (RT-222).
+    if relation_exists(&mut tx, "rtdb.webhooks").await? {
+        sqlx::query("DELETE FROM rtdb.webhooks WHERE db = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     // RT-015: the schema (and its per-db side tables) is gone — evict the
@@ -345,6 +349,74 @@ pub async fn drop_database_if(
     // instead of skipping ensure_table against the dropped schema.
     crate::ddl::evict_ensure_registry(name);
     Ok(())
+}
+
+/// How long create and drop, which hold `BOOTSTRAP_LOCK_KEY`, wait for a
+/// database's quiesce key before answering `CONFLICT`.
+const QUIESCE_LOCK_TIMEOUT: &str = "5s";
+
+/// Takes the drop transaction's quiesce key without ever waiting indefinitely:
+/// the drop already holds `BOOTSTRAP_LOCK_KEY`, which every other database's
+/// DDL queues on (RT-183). A quiesced database's lease holds the key until
+/// released, so that case does not wait at all. A quiesced database whose lease
+/// is gone (its owner died) still drops.
+async fn lock_for_drop(conn: &mut PgConnection, name: &str) -> Result<(), RtDbError> {
+    let quiesced: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT quiesced FROM rtdb_auth.databases WHERE name = $1), FALSE)",
+    )
+    .bind(name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if quiesced {
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(quiesce_key(name))
+            .fetch_one(&mut *conn)
+            .await?;
+        if !acquired {
+            return Err(RtDbError::conflict(
+                "database is quiesced; release the quiesce before deleting it",
+            ));
+        }
+        return Ok(());
+    }
+    lock_quiesce_key_bounded(conn, name).await
+}
+
+/// Takes `name`'s quiesce key for this transaction, answering `CONFLICT` when
+/// it is not free within [`QUIESCE_LOCK_TIMEOUT`].
+async fn lock_quiesce_key_bounded(conn: &mut PgConnection, name: &str) -> Result<(), RtDbError> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '{QUIESCE_LOCK_TIMEOUT}'"
+    )))
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(quiesce_key(name))
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            let timed_out = err
+                .as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|c| c == "55P03");
+            if timed_out {
+                RtDbError::conflict("database is busy; retry")
+            } else {
+                RtDbError::from(err)
+            }
+        })?;
+    sqlx::query("SET LOCAL lock_timeout = DEFAULT")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether the schema-qualified relation exists.
+async fn relation_exists(conn: &mut PgConnection, relation: &str) -> Result<bool, RtDbError> {
+    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(relation)
+        .fetch_one(conn)
+        .await?)
 }
 
 /// Maps a Postgres unique-violation (`23505`, the `rtdb_auth.databases` name

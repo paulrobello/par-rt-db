@@ -8,6 +8,7 @@
 
 use crate::auth::{EnqueuerIdentity, Principal, PrincipalCtx};
 use crate::db::{new_id, now_ms, validate_db_name};
+use crate::dsl::StepTableExt;
 use crate::error::RtDbError;
 use crate::protocol::{ScheduleKind, ScheduleStatus, ScheduleWhen};
 
@@ -478,7 +479,8 @@ pub enum FreezePolicy {
 /// enqueuer capture cannot drift between transports. Performs, in order:
 /// read-only-principal rejection, the optional read-only-freeze gate,
 /// the FM-28 recursive table-allowlist check, committer + table warm-up
-/// (a cold-db insert would otherwise sit pending forever), `resolve_when`,
+/// (a cold-db insert would otherwise sit pending forever), the
+/// declared-table check, `resolve_when`,
 /// and the insert carrying the captured [`Principal::enqueuer`] identity.
 /// Transport-specific gates (bearer/`authorize`, rate limits) stay at each
 /// surface; admin passes `principal: None` (its bypass exemption) and
@@ -514,6 +516,18 @@ pub async fn enqueue(
     // error once.
     state.realtime.committers.ensure_spawned(db).await?;
     ensure_table_cached(&state.pool, db).await?;
+    // A database with no schema pushed has no tables to check against.
+    match state.schemas.get(&state.pool, db).await {
+        Ok(schema) => {
+            if let Some(table) = undeclared_table(&schema, txn) {
+                return Err(RtDbError::bad_request(format!(
+                    "unknown table '{table}' for this database"
+                )));
+            }
+        }
+        Err(err) if err.code == crate::error::ErrorCode::NotFound => {}
+        Err(err) => return Err(err),
+    }
     let (kind, due_at, cron, every_ms, tz) = resolve_when(when, now_ms())?;
     // IMP-050: capture the minting machine token's id so the job row carries
     // its enqueuer credential and the fire-time re-check (RunScheduled arm)
@@ -537,6 +551,30 @@ pub async fn enqueue(
         enqueuer_token,
     )
     .await
+}
+
+/// The first table `txn` names, nested schedules and workflows included, that
+/// `schema` does not declare.
+pub(crate) fn undeclared_table<'a>(
+    schema: &crate::schema::SchemaDef,
+    txn: &'a Transaction,
+) -> Option<&'a str> {
+    txn.steps.iter().find_map(|step| {
+        if let Some(table) = step.table()
+            && !schema.tables.contains_key(table)
+        {
+            return Some(table);
+        }
+        match step {
+            crate::txn::Step::Schedule { txn, .. } => undeclared_table(schema, txn),
+            crate::txn::Step::StartWorkflow { spec } => spec
+                .steps
+                .iter()
+                .filter_map(|s| s.txn.as_ref())
+                .find_map(|t| undeclared_table(schema, t)),
+            _ => None,
+        }
+    })
 }
 
 /// A scheduled job's admin read view: the public wire `ScheduleInfo` plus the

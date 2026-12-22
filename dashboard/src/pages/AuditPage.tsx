@@ -7,17 +7,53 @@ import type { AuditEntry, GetAuditOptions } from "../lib/types";
 import { useAsync } from "../lib/useAsync";
 import s from "./AuditPage.module.css";
 
-// Known op kinds the server labels rows with. `op` may also be null (system
-// writes the server could not label), but the filter is equality-only so the
-// dropdown offers just the four named kinds plus "any".
-const OP_FILTERS = ["insert", "patch", "replace", "delete"] as const;
+// Known op labels: the document write kinds, then the admin control-plane
+// actions. `op` may also be null (system writes the server could not label),
+// but the filter is equality-only so the dropdown offers named values plus "any".
+const OP_FILTERS = [
+  "insert",
+  "patch",
+  "replace",
+  "delete",
+  "config",
+  "verified-email-access",
+  "anonymous-access",
+  "allowlist-add",
+  "allowlist-remove",
+  "revoke-token",
+] as const;
 
 // Known write sources (CLAUDE.md op-feed tap sites). The server may emit others
 // — the select covers the documented set; fall back to leaving it at "any" and
 // the row's literal source still renders in the table.
-const SOURCE_FILTERS = ["mutate", "scheduled", "ttl", "migrate"] as const;
+const SOURCE_FILTERS = ["mutate", "scheduled", "ttl", "migrate", "admin"] as const;
 
 const DEFAULT_LIMIT = 100;
+
+// The server's largest audit page.
+const MAX_AUDIT_LIMIT = 1000;
+
+/** One page of `opts.db`'s rows merged with the instance-wide (`db = "*"`)
+ *  rows, which the server's equality filter on `db` would otherwise hide. */
+async function fetchAuditPage(
+  client: ReturnType<typeof useAdmin>["client"],
+  opts: GetAuditOptions & { db: string; limit: number; offset: number },
+): Promise<AuditEntry[]> {
+  const { limit, offset } = opts;
+  const global = await client.getAudit({
+    ...opts,
+    db: "*",
+    limit: MAX_AUDIT_LIMIT - limit,
+    offset: 0,
+  });
+  // At most `global.length` rows of the merged list ahead of `offset` are
+  // instance-wide, so the database's rows before `base` cannot be on this page.
+  const base = Math.max(0, offset - global.length);
+  const own = await client.getAudit({ ...opts, limit: limit + global.length, offset: base });
+  return [...own, ...global]
+    .sort((a, b) => b.tsMs - a.tsMs || b.id - a.id)
+    .slice(offset - base, offset - base + limit);
+}
 
 /** Op badge tone — matches the AppShell op-feed kind colors so an `insert` in
  *  the audit table reads the same as an `insert` in the live feed. */
@@ -83,7 +119,7 @@ export function AuditPage() {
       if (filters.op) opts.op = filters.op;
       if (filters.principal) opts.principal = filters.principal;
       if (filters.source) opts.source = filters.source;
-      return client.getAudit(opts);
+      return fetchAuditPage(client, { ...opts, db, limit, offset });
     },
     [client, db, filters, limit, offset],
     [] as AuditEntry[],

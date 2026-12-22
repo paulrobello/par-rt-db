@@ -12,10 +12,11 @@ use crate::auth::PrincipalCtx;
 use crate::db::now_ms;
 use crate::ddl::pg_table;
 use crate::error::{ErrorCode, RtDbError};
-use crate::schema::{FieldType, SchemaDef, SchemaDefExt, TableDefExt};
+use crate::schema::{FieldType, SchemaDef, SchemaDefExt, TableDef, TableDefExt};
 use crate::txn::auth::{
     step_cancel_schedule, step_cancel_workflow, step_schedule, step_start_workflow,
 };
+use crate::txn::stamp::strip_owner;
 use crate::txn::{
     CascadeCaller, CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, Step, WriteSet, apply_defaults,
     apply_patch, authorize_step, check_owner, check_owner_doc, delete_row_cascade, doc_visible_to,
@@ -244,7 +245,7 @@ pub(crate) async fn step_patch(
 ) -> Result<(), RtDbError> {
     let table_def = sctx.schema.table(table)?;
     check_owner(sctx.tx, sctx.pg_schema_name, table_def, table, id, sctx.ctx).await?;
-    let fields = stamp_owner(table_def, fields.clone(), sctx.owner);
+    let fields = strip_owner(table_def, fields.clone(), sctx.owner);
     let fields = stamp_authorize(table_def, fields, sctx.ctx);
     let fields = stamp_updated_at(table_def, fields, now_ms());
     let (pre_doc, merged, created_at) =
@@ -412,7 +413,7 @@ pub(crate) async fn step_adjust_counter(
     let next = counter_next(current, delta, min, max)?;
     let next = serde_json::json!(next);
     let fields = serde_json::Map::from_iter([(field.to_string(), next)]);
-    let fields = stamp_owner(table_def, fields, sctx.owner);
+    let fields = strip_owner(table_def, fields, sctx.owner);
     let fields = stamp_authorize(table_def, fields, sctx.ctx);
     let fields = stamp_updated_at(table_def, fields, now_ms());
     let (pre_doc, merged, created_at) =
@@ -440,7 +441,16 @@ pub(crate) async fn step_replace(
     check_owner(sctx.tx, sctx.pg_schema_name, table_def, table, id, sctx.ctx).await?;
     let doc = apply_defaults(table_def, doc.clone());
     let doc = stamp_updated_at(table_def, doc, now_ms());
-    let doc = stamp_owner(table_def, doc, sctx.owner);
+    let doc = keep_stored_owner(
+        sctx.tx,
+        sctx.pg_schema_name,
+        table_def,
+        table,
+        id,
+        sctx.owner,
+        doc,
+    )
+    .await?;
     let doc = stamp_authorize(table_def, doc, sctx.ctx);
     let (old_doc, new_doc, created_at) =
         do_replace(sctx.tx, sctx.pg_schema_name, table_def, table, id, &doc).await?;
@@ -455,6 +465,45 @@ pub(crate) async fn step_replace(
     );
     sctx.results.push(serde_json::Value::Null);
     Ok(())
+}
+
+/// Replace's owner stamp: a replace writes a whole document, so a user caller
+/// carries the stored owner forward. A row with no stored owner is stamped as a
+/// new document would be.
+async fn keep_stored_owner(
+    conn: &mut PgConnection,
+    pg_schema_name: &str,
+    table_def: &TableDef,
+    table: &str,
+    id: &str,
+    owner: Option<&str>,
+    mut doc: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, RtDbError> {
+    let (Some(field), Some(_)) = (&table_def.owner_field, owner) else {
+        return Ok(doc);
+    };
+    let live_only = if table_def.soft_delete {
+        " AND \"deleted_at\" IS NULL"
+    } else {
+        ""
+    };
+    let stored: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT \"doc\" -> $2 FROM \"{}\".\"{}\" WHERE \"id\" = $1{live_only} FOR UPDATE",
+            pg_schema_name,
+            pg_table(table)
+        )))
+        .bind(id)
+        .bind(field)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(match stored.flatten() {
+        Some(owner) => {
+            doc.insert(field.clone(), owner);
+            doc
+        }
+        None => stamp_owner(table_def, doc, owner),
+    })
 }
 
 pub(crate) async fn step_delete(
@@ -645,7 +694,7 @@ async fn upsert_one(
                     err
                 }
             })?;
-            let patch = stamp_owner(table_def, patch.clone(), sctx.owner);
+            let patch = strip_owner(table_def, patch.clone(), sctx.owner);
             let patch = stamp_authorize(table_def, patch, sctx.ctx);
             let patch = stamp_updated_at(table_def, patch, now_ms());
             let pre_doc = doc.clone();
@@ -710,7 +759,7 @@ pub(crate) async fn step_patch_by_query(
             _ => return Err(RtDbError::internal("stored doc is not a JSON object")),
         };
         let pre_doc = doc.clone();
-        let fields = stamp_owner(table_def, patch.clone(), sctx.owner);
+        let fields = strip_owner(table_def, patch.clone(), sctx.owner);
         let fields = stamp_authorize(table_def, fields, sctx.ctx);
         let fields = stamp_updated_at(table_def, fields, now_ms());
         let merged = apply_patch(table_def, doc, &fields)?;

@@ -14,7 +14,8 @@ use crate::value_expr::eval_value_expr;
 // `rtdb_server::txn::` paths) keep resolving unchanged.
 /// Forces `doc[owner_field] = owner` for owner-gated tables when the caller is
 /// a user, overwriting any client-supplied value. Bypass callers and
-/// non-owner tables leave `doc` unchanged.
+/// non-owner tables leave `doc` unchanged. For new documents only: an update
+/// keeps the stored owner (see [`strip_owner`]).
 pub(crate) fn stamp_owner(
     table_def: &TableDef,
     mut doc: serde_json::Map<String, serde_json::Value>,
@@ -24,6 +25,21 @@ pub(crate) fn stamp_owner(
         doc.insert(field.clone(), serde_json::Value::String(uid.to_string()));
     }
     doc
+}
+
+/// Drops a user caller's `owner_field` from the fields of a partial update, so
+/// the stored owner survives an edit by a collaborator and a client-supplied
+/// value cannot transfer the row. Bypass callers and non-owner tables are
+/// unchanged.
+pub(crate) fn strip_owner(
+    table_def: &TableDef,
+    mut fields: serde_json::Map<String, serde_json::Value>,
+    owner: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let (Some(field), Some(_)) = (&table_def.owner_field, owner) {
+        fields.remove(field);
+    }
+    fields
 }
 
 /// Walks `expr` collecting the `field` of every `Eq { field, value: {"$user": true} }`
@@ -72,7 +88,8 @@ fn user_eq_fields(expr: &FilterExpr) -> Vec<String> {
 }
 
 /// For each `Eq { field, value: {"$user": true} }` leaf reachable through
-/// `And`/`Or` in `table.authorize`, force `doc[field] = ctx.user_id`,
+/// `And`/`Or` in `table.authorize` (other than `owner_field`, which
+/// `stamp_owner` owns), force `doc[field] = ctx.user_id`,
 /// overwriting any client value — unforgeable, exactly like `stamp_owner`.
 /// `Not`, `Contains`, `Exists`, and non-`$user` leaves are not stampable; a
 /// table without `authorize` or a bypass caller (`user_id = None`) is a no-op.
@@ -86,6 +103,11 @@ pub(crate) fn stamp_authorize(
 ) -> serde_json::Map<String, serde_json::Value> {
     if let (Some(expr), Some(uid)) = (&table_def.authorize, &ctx.user_id) {
         for field in user_eq_fields(expr) {
+            // The owner field is `stamp_owner`'s alone: stamping it here would
+            // hand a collaborator the row on every edit (RT-265).
+            if table_def.owner_field.as_deref() == Some(field.as_str()) {
+                continue;
+            }
             doc.insert(field, serde_json::Value::String(uid.clone()));
         }
     }
@@ -97,11 +119,11 @@ pub(crate) fn stamp_authorize(
 /// satisfies every `Eq{field,$user}` leaf, but a predicate with no stampable
 /// leaf (e.g. `Eq{visibility,"public"}` or `Contains{editors,$user}`) stamps
 /// nothing — the client must satisfy it from supplied values, else `Forbidden`.
-/// On Patch/Replace/Upsert-update the stamp re-stamps `$user` leaves (parity
-/// with `stamp_owner`), and this verify catches the residual cases (e.g. patching
-/// a no-`$user`-arm `Eq{visibility,"public"}` to `"private"`). Bypass callers
-/// (`user_id = None`) and tables without `authorize` are no-ops. Runs inside the
-/// serialized txn so a `Forbidden` rolls back the whole transaction (same
+/// On Patch/Replace/Upsert-update the stamp re-stamps `$user` leaves (the
+/// stored owner is kept, see [`strip_owner`]), and this verify catches the
+/// residual cases (e.g. patching a no-`$user`-arm `Eq{visibility,"public"}` to
+/// `"private"`). Bypass callers (`user_id = None`) and tables without
+/// `authorize` are no-ops. Runs inside the serialized txn so a `Forbidden` rolls back the whole transaction (same
 /// atomicity guarantee as the patch/replace/delete pre-check).
 pub(crate) fn verify_authorize_doc(
     table_def: &TableDef,

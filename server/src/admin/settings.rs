@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use serde::Serialize;
 
@@ -14,6 +14,7 @@ use crate::error::RtDbError;
 use crate::http_api::ApiJson;
 
 use super::login::{AdminMember, admin_members};
+use super::{AdminPrincipal, audit_admin};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +302,24 @@ fn de_string_list(v: &serde_json::Value) -> Result<Vec<String>, String> {
     }
 }
 
+/// `{field: {before, after}}` for every hot field the patch changed.
+fn config_changes(
+    before: &crate::config::HotConfig,
+    after: &crate::config::HotConfig,
+) -> serde_json::Value {
+    let before = serde_json::to_value(before).unwrap_or_default();
+    let mut changes = serde_json::Map::new();
+    if let Ok(serde_json::Value::Object(after)) = serde_json::to_value(after) {
+        for (field, value) in after {
+            if before[&field] != value {
+                let change = serde_json::json!({ "before": before[&field], "after": value });
+                changes.insert(field, change);
+            }
+        }
+    }
+    serde_json::Value::Object(changes)
+}
+
 /// `PATCH /admin/config` — apply a subset patch to the hot config, validate,
 /// persist the merged row to `rtdb_config`, swap the `ArcSwap`, and return the
 /// new redacted config. Unknown fields (`deny_unknown_fields`) and invalid
@@ -318,7 +337,8 @@ fn de_string_list(v: &serde_json::Value) -> Result<Vec<String>, String> {
 /// earlier patch, which is the failure mode the audit flagged.
 pub(super) async fn patch_config(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
     ApiJson(patch): ApiJson<HotConfigPatch>,
 ) -> Result<Json<ConfigResponse>, RtDbError> {
     let _guard = state.runtime.config_lock.lock().await;
@@ -329,6 +349,7 @@ pub(super) async fn patch_config(
             Some(merged) => merged,
             None => (**state.runtime.hot.load()).clone(),
         };
+    let before = next.clone();
     if let Some(origins) = &patch.allowed_origins {
         next.allowed_origins = origins
             .iter()
@@ -383,6 +404,7 @@ pub(super) async fn patch_config(
         ));
     }
     crate::config::save_hot(&state.pool, &next).await?;
+    let changes = config_changes(&before, &next);
     state.runtime.hot.store(Arc::new(next));
     // ARC-201: converge the other replicas (payload = instance id, the
     // config listener's self-dedupe key). A failed NOTIFY never fails the
@@ -400,5 +422,6 @@ pub(super) async fn patch_config(
             "config patch: pg_notify failed; peers converge on their next reconnect"
         );
     }
+    audit_admin(&state, principal, &headers, "*", "config", changes).await;
     Ok(Json(build_config_response(&state).await?))
 }

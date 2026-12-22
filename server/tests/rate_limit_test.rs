@@ -488,9 +488,9 @@ async fn replayed_idempotent_mutate_skips_the_per_token_budget() -> anyhow::Resu
     let denied: serde_json::Value = resp.json().await?;
     assert_eq!(denied["code"], json!("RATE_LIMITED"));
 
-    // The denied fresh write's OWN key was marked before the denial, so its
-    // Retry-After-conformant retry converges: same key, admitted, and the
-    // first actual execution of that txn.
+    // A denied fresh write's OWN key is not recorded (RT-205): the key is
+    // marked only after the rate check admits it, so resubmitting it is
+    // still charged and denied again.
     let resp = api_post(
         addr,
         "/api/mutate",
@@ -498,7 +498,7 @@ async fn replayed_idempotent_mutate_skips_the_per_token_budget() -> anyhow::Resu
         json!({"db": name, "txn": insert_work_item_txn(), "idempotencyKey": "unique-2"}),
     )
     .await;
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
     // Per-token scoping: token B has its own budget and its own seen keys.
     let body_b1 = json!({"db": name, "txn": insert_work_item_txn(), "idempotencyKey": "b-1"});

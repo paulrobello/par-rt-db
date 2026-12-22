@@ -7,7 +7,7 @@ use crate::http_api::ApiPath;
 use crate::http_api::ApiQuery;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -18,7 +18,7 @@ use crate::http_api::ApiJson;
 use crate::schema::{SchemaDef, SchemaDefExt};
 use crate::{AppState, db, snapshot};
 
-use super::OkResponse;
+use super::{AdminPrincipal, OkResponse, audit_admin};
 
 #[derive(Deserialize)]
 pub(super) struct CreateDbRequest {
@@ -427,28 +427,44 @@ pub(super) async fn get_anonymous_access(
 /// off); this per-db flag is the additional gate checked at `authorize`. Sets
 /// the `rtdb_auth.databases.anonymous_enabled` column; the database must exist.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PatchAnonymousAccessRequest {
     enabled: bool,
 }
 
 pub(super) async fn patch_anonymous_access(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
     ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<PatchAnonymousAccessRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
-    let result =
-        sqlx::query("UPDATE rtdb_auth.databases SET anonymous_enabled = $1 WHERE name = $2")
-            .bind(body.enabled)
-            .bind(&db)
-            .execute(&state.pool)
-            .await?;
-    if result.rows_affected() == 0 {
+    // The locked subquery returns the pre-update value for the audit row.
+    let before: Option<bool> = sqlx::query_scalar(
+        "UPDATE rtdb_auth.databases AS d SET anonymous_enabled = $1 \
+         FROM (SELECT name, anonymous_enabled AS before FROM rtdb_auth.databases \
+               WHERE name = $2 FOR UPDATE) AS old \
+         WHERE d.name = old.name RETURNING old.before",
+    )
+    .bind(body.enabled)
+    .bind(&db)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(before) = before else {
         return Err(RtDbError::not_found(format!(
             "database '{db}' is not registered (create it before toggling anonymous access)"
         )));
-    }
+    };
     tracing::info!(db = %db, enabled = body.enabled, "anonymous-access toggled");
+    audit_admin(
+        &state,
+        principal,
+        &headers,
+        &db,
+        "anonymous-access",
+        serde_json::json!({ "before": before, "after": body.enabled }),
+    )
+    .await;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -482,28 +498,44 @@ pub(super) async fn get_verified_email_access(
 /// opt-in. Sets `rtdb_auth.databases.verified_email_enabled`; the database
 /// must exist.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PatchVerifiedEmailAccessRequest {
     enabled: bool,
 }
 
 pub(super) async fn patch_verified_email_access(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
     ApiPath(db): ApiPath<String>,
     ApiJson(body): ApiJson<PatchVerifiedEmailAccessRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
-    let result =
-        sqlx::query("UPDATE rtdb_auth.databases SET verified_email_enabled = $1 WHERE name = $2")
-            .bind(body.enabled)
-            .bind(&db)
-            .execute(&state.pool)
-            .await?;
-    if result.rows_affected() == 0 {
+    // The locked subquery returns the pre-update value for the audit row.
+    let before: Option<bool> = sqlx::query_scalar(
+        "UPDATE rtdb_auth.databases AS d SET verified_email_enabled = $1 \
+         FROM (SELECT name, verified_email_enabled AS before FROM rtdb_auth.databases \
+               WHERE name = $2 FOR UPDATE) AS old \
+         WHERE d.name = old.name RETURNING old.before",
+    )
+    .bind(body.enabled)
+    .bind(&db)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(before) = before else {
         return Err(RtDbError::not_found(format!(
             "database '{db}' is not registered (create it before toggling verified-email access)"
         )));
-    }
+    };
     tracing::info!(db = %db, enabled = body.enabled, "verified-email-access toggled");
+    audit_admin(
+        &state,
+        principal,
+        &headers,
+        &db,
+        "verified-email-access",
+        serde_json::json!({ "before": before, "after": body.enabled }),
+    )
+    .await;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -535,6 +567,7 @@ pub(super) async fn get_readonly(
 /// writes (scheduled fires, workflow advances, TTL reaping) are unaffected.
 /// Returns 404 for an unregistered database.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PatchReadOnlyRequest {
     #[serde(rename = "readOnly")]
     read_only: bool,

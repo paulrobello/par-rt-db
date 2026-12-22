@@ -457,6 +457,10 @@ async fn execute_push(
         .await?;
 
     apply_schema_additive(&mut tx, &pg_schema_name, previous.as_ref(), &schema).await?;
+    reject_unbackfilled_required_fields(&mut tx, &pg_schema_name, previous.as_ref(), &schema)
+        .await?;
+    let table_names: Vec<String> = schema.tables.keys().cloned().collect();
+    disable_unresolved_webhooks(&mut tx, db, &table_names).await?;
 
     let schema_json = serde_json::to_value(&schema).map_err(|err| {
         tracing::error!(error = %err, db, "failed to serialize schema for storage");
@@ -472,6 +476,132 @@ async fn execute_push(
 
     tx.commit().await?;
     Ok((schema, backfilled))
+}
+
+/// A field newly added to an existing table must be optional unless every row
+/// already carries it, otherwise those rows fail validation on every later
+/// write and snapshot import. Runs after the apply so the computed and TTL
+/// backfills count; the error rolls the whole push back.
+async fn reject_unbackfilled_required_fields(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    previous: Option<&SchemaDef>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_name, new_table) in &schema.tables {
+        let Some(old_table) = previous.and_then(|s| s.tables.get(table_name)) else {
+            continue;
+        };
+        let table_ident = pg_table(table_name);
+        for (field_name, ty) in &new_table.fields {
+            if old_table.fields.contains_key(field_name) || matches!(ty, FieldType::Optional { .. })
+            {
+                continue;
+            }
+            let missing: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+                 WHERE NOT (doc ? $1))"
+            )))
+            .bind(field_name)
+            .fetch_one(&mut **tx)
+            .await?;
+            if missing {
+                return Err(RtDbError::schema(format!(
+                    "cannot add required field '{table_name}.{field_name}': existing rows lack it; \
+                     declare it optional, then backfill with a migrate setDefault, \
+                     or for a ttl field declare ttl.defaultDurationMs in the same push"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `rtdb.webhooks` is bootstrapped separately and best-effort at boot; touching
+/// a missing relation would abort the caller's whole DDL transaction.
+async fn webhooks_table_exists(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<bool, RtDbError> {
+    Ok(
+        sqlx::query_scalar("SELECT to_regclass('rtdb.webhooks') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
+/// Moves `db`'s webhook table filters along with a table rename.
+pub(crate) async fn rename_webhook_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), RtDbError> {
+    if !webhooks_table_exists(tx).await? {
+        return Ok(());
+    }
+    sqlx::query("UPDATE rtdb.webhooks SET tbl = $3 WHERE db = $1 AND tbl = $2")
+        .bind(db)
+        .bind(from)
+        .bind(to)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Disables (never deletes: a delete cascades to the delivery history) the
+/// webhooks filtered on a dropped table, so a later table reusing the name does
+/// not inherit them.
+pub(crate) async fn disable_webhooks_for_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    table: &str,
+) -> Result<(), RtDbError> {
+    if !webhooks_table_exists(tx).await? {
+        return Ok(());
+    }
+    let res = sqlx::query(
+        "UPDATE rtdb.webhooks SET enabled = false WHERE db = $1 AND tbl = $2 AND enabled",
+    )
+    .bind(db)
+    .bind(table)
+    .execute(&mut **tx)
+    .await?;
+    if res.rows_affected() > 0 {
+        tracing::warn!(
+            db,
+            table,
+            webhooks = res.rows_affected(),
+            "disabled webhooks filtered on a dropped table"
+        );
+    }
+    Ok(())
+}
+
+/// Disables webhooks whose table filter names none of `tables`.
+async fn disable_unresolved_webhooks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    tables: &[String],
+) -> Result<(), RtDbError> {
+    if !webhooks_table_exists(tx).await? {
+        return Ok(());
+    }
+    let res = sqlx::query(
+        "UPDATE rtdb.webhooks SET enabled = false \
+         WHERE db = $1 AND enabled AND tbl IS NOT NULL AND NOT (tbl = ANY($2))",
+    )
+    .bind(db)
+    .bind(tables)
+    .execute(&mut **tx)
+    .await?;
+    if res.rows_affected() > 0 {
+        tracing::warn!(
+            db,
+            webhooks = res.rows_affected(),
+            "disabled webhooks whose table filter names no table"
+        );
+    }
+    Ok(())
 }
 
 /// Validates `schema`, diffs it against whatever is currently pushed for `db`
@@ -1205,6 +1335,19 @@ pub async fn reconcile_schema_destructive(
         )))
         .execute(&mut **tx)
         .await?;
+        // Same discipline as migrate dropTable: an emptied allowlist means
+        // revoked, never unrestricted.
+        sqlx::query(
+            "UPDATE rtdb_auth.machine_tokens \
+             SET tables = array_remove(tables, $2), \
+                 revoked = revoked OR cardinality(array_remove(tables, $2)) = 0 \
+             WHERE db_name = $1 AND $2 = ANY(tables)",
+        )
+        .bind(db)
+        .bind(table)
+        .execute(&mut **tx)
+        .await?;
+        disable_webhooks_for_table(tx, db, table).await?;
         touched.insert(table.clone());
     }
 

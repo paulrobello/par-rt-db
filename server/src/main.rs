@@ -168,13 +168,22 @@ async fn main() {
             .unwrap_or_else(|err| {
                 tracing::warn!(error = %err, "failed to backfill webhook secrets");
             });
-        let fut =
-            rtdb_server::webhook::run_delivery_worker_with(pool.clone(), config.webhook_allow_http);
+        let (worker_pool, allow_http) = (pool.clone(), config.webhook_allow_http);
+        let multi_instance = config.multi_instance.enabled;
         let token = main_shutdown_token.clone();
         main_bg_handles.push(tokio::spawn(async move {
             tokio::select! {
                 () = token.cancelled() => {}
-                () = fut => {}
+                () = async {
+                    // RT-224: replicas share the outbox, so only one delivers.
+                    if multi_instance {
+                        rtdb_server::webhook::run_leased_delivery_worker(worker_pool, allow_http)
+                            .await;
+                    } else {
+                        rtdb_server::webhook::run_delivery_worker_with(worker_pool, allow_http)
+                            .await;
+                    }
+                } => {}
             }
         }));
     }

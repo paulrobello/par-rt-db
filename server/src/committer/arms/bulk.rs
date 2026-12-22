@@ -19,6 +19,12 @@ pub struct BulkStartResult {
     pub matched_over_cap: bool,
 }
 
+fn insert_only_violation(table_name: &str) -> RtDbError {
+    RtDbError::schema(format!(
+        "table '{table_name}' is insertOnly: only insert and insertMany are allowed"
+    ))
+}
+
 /// Runs the read-only id freeze inside the committer's serialized turn,
 /// mirroring the purge arm's guarded-transaction preamble (quiesce advisory
 /// lock, admission epoch, transactional re-read of the freeze flags) and its
@@ -40,6 +46,11 @@ pub(in crate::committer) async fn handle_bulk_delete_start(
         .tables
         .get(table_name)
         .ok_or_else(|| RtDbError::not_found(format!("table '{table_name}' not found")))?;
+    // RT-235: bulk delete never removes `insertOnly` rows. There is no admin
+    // bypass here; those rows leave through TTL reaping or the purge route.
+    if table_def.insert_only {
+        return Err(insert_only_violation(table_name));
+    }
     // Admission capture mirrors the purge/reaper arms: quiesce state read
     // off-turn, the generation re-verified transactionally below.
     let (quiesced_at_admission, admission_generation) =
@@ -132,6 +143,11 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
         .tables
         .get(table_name)
         .ok_or_else(|| RtDbError::not_found(format!("table '{table_name}' not found")))?;
+    // RT-235: a schema push can declare `insertOnly` between the freeze turn
+    // and this chunk.
+    if table_def.insert_only {
+        return Err(insert_only_violation(table_name));
+    }
     let (quiesced_at_admission, admission_generation) =
         crate::db::quiesce_admission(&ctx.read_pool, &ctx.db).await?;
     if quiesced_at_admission {

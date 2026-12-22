@@ -257,6 +257,19 @@ pub async fn merge_users(
         }
     }
 
+    // Guard: the target must exist before anything is restamped. Restamping to
+    // an unknown id commits per db and leaves the docs owned by a principal
+    // that can never authenticate (RT-236).
+    let target: Option<(String,)> = sqlx::query_as("SELECT id FROM rtdb_auth.users WHERE id = $1")
+        .bind(real_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    if target.is_none() {
+        return Err(RtDbError::not_found(
+            "target user not found; refusing merge",
+        ));
+    }
+
     let mut report = MergeReport::default();
     let dbs = crate::db::list_databases(&state.pool).await?;
     // Skip registry rows whose backing schema is gone before touching the

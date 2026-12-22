@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::http_api::{ApiPath, ApiQuery};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 
 use axum::http::HeaderMap;
 use par_rt_db_core::host_capability::HostCapability;
@@ -15,7 +15,7 @@ use crate::error::RtDbError;
 use crate::http_api::ApiJson;
 use crate::{AppState, auth, db};
 
-use super::OkResponse;
+use super::{AdminPrincipal, OkResponse, audit_admin};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -82,10 +82,32 @@ pub(super) struct RevokeTokenRequest {
 
 pub(super) async fn revoke_token(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<RevokeTokenRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     auth::tokens::revoke_token(&state.pool, &body.token_id).await?;
+    if state.config.audit_log_enabled {
+        // Revocation keeps the row, so the owning db is still readable.
+        let db_name: Option<String> =
+            sqlx::query_scalar("SELECT db_name FROM rtdb_auth.machine_tokens WHERE id = $1")
+                .bind(&body.token_id)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::error!(error = %error, "revoke-token audit: db lookup failed");
+                    None
+                });
+        audit_admin(
+            &state,
+            principal,
+            &headers,
+            db_name.as_deref().unwrap_or("*"),
+            "revoke-token",
+            serde_json::json!({ "tokenId": body.token_id }),
+        )
+        .await;
+    }
     Ok(Json(OkResponse { ok: true }))
 }
 

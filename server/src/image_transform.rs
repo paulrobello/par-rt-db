@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 use tokio::sync::Semaphore;
 
@@ -210,6 +211,17 @@ fn decoded_bytes_per_pixel(color: image::ColorType) -> u64 {
     }
 }
 
+/// `Parameter` is what the GIF decoder answers for a header with no frame: an
+/// undecodable upload like the others, not a server fault.
+fn decode_error(error: image::ImageError) -> TransformError {
+    use image::ImageError::*;
+    match error {
+        Limits(_) => TransformError::TooLarge,
+        Decoding(_) | Unsupported(_) | IoError(_) | Parameter(_) => TransformError::NotImage,
+        e => TransformError::Internal(e.to_string()),
+    }
+}
+
 /// Decode → resize → re-encode. Pure + sync (run under `spawn_blocking`).
 pub fn apply(
     bytes: &[u8],
@@ -260,20 +272,10 @@ pub fn apply(
     let mut header = ImageReader::new(Cursor::new(bytes));
     header.set_format(src_format);
     header.limits(limits.clone());
-    let (width, height, bytes_per_pixel) = match header.into_decoder() {
-        Ok(decoder) => {
-            let (width, height) = decoder.dimensions();
-            (width, height, decoded_bytes_per_pixel(decoder.color_type()))
-        }
-        Err(image::ImageError::Limits(_)) => return Err(TransformError::TooLarge),
-        Err(
-            image::ImageError::Decoding(_)
-            | image::ImageError::Unsupported(_)
-            | image::ImageError::IoError(_),
-        ) => {
-            return Err(TransformError::NotImage);
-        }
-        Err(e) => return Err(TransformError::Internal(e.to_string())),
+    let (width, height, bytes_per_pixel) = {
+        let decoder = header.into_decoder().map_err(decode_error)?;
+        let (width, height) = decoder.dimensions();
+        (width, height, decoded_bytes_per_pixel(decoder.color_type()))
     };
     if u64::from(width) * u64::from(height) > cfg.max_pixels {
         return Err(TransformError::TooLarge);
@@ -281,19 +283,20 @@ pub fn apply(
     limits.max_alloc = Some(cfg.max_pixels.saturating_mul(bytes_per_pixel));
     let mut reader = ImageReader::new(Cursor::new(bytes));
     reader.set_format(src_format);
-    reader.limits(limits);
-    let img = match reader.decode() {
-        Ok(img) => img,
-        Err(image::ImageError::Limits(_)) => return Err(TransformError::TooLarge),
-        Err(
-            image::ImageError::Decoding(_)
-            | image::ImageError::Unsupported(_)
-            | image::ImageError::IoError(_),
-        ) => {
-            return Err(TransformError::NotImage);
-        }
-        Err(e) => return Err(TransformError::Internal(e.to_string())),
-    };
+    reader.limits(limits.clone());
+    // `ImageReader::decode` drops the EXIF orientation, so decode through the
+    // decoder and apply it before `resize`: `w`/`h` refer to the displayed
+    // image, and the re-encoded output carries no EXIF.
+    let mut decoder = reader.into_decoder().map_err(decode_error)?;
+    // `into_decoder` skips the `max_alloc` reservation `decode` makes.
+    limits
+        .reserve(decoder.total_bytes())
+        .and_then(|()| decoder.set_limits(limits))
+        .map_err(decode_error)?;
+    // Unreadable EXIF must not fail an image whose pixels decode.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    img.apply_orientation(orientation);
 
     let img = resize(&img, params);
 

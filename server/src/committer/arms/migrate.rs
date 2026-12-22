@@ -87,6 +87,21 @@ pub(in crate::committer) async fn handle_migrate(
         });
     }
 
+    // Webhook table filters follow the directives in order: applying only the
+    // net schema would hand a dropped table's webhook to a later table renamed
+    // onto its name.
+    for directive in &request.directives {
+        match directive {
+            crate::migrate::Directive::RenameTable { from, to } => {
+                crate::ddl::rename_webhook_table(&mut tx, &ctx.db, from, to).await?;
+            }
+            crate::migrate::Directive::DropTable { name } => {
+                crate::ddl::disable_webhooks_for_table(&mut tx, &ctx.db, name).await?;
+            }
+            _ => {}
+        }
+    }
+
     // Persist the derived schema (single jsonb blob in "{db_<db>}".meta — same
     // shape as `ddl::push_schema`'s tail upsert). The committer is the only
     // writer for this db, so the read-modify-write under the committer turn is

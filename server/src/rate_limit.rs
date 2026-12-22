@@ -267,6 +267,15 @@ impl RateLimiter {
         }
     }
 
+    /// Read-only twin of [`RateLimiter::mark_idempotent`]: whether this pair
+    /// was already marked in the current wall-clock minute. Records nothing.
+    pub fn seen_idempotent(&self, token_id: &str, idem_key: &str) -> bool {
+        let current_bucket = now_secs() / 60;
+        let pair = (token_id.to_string(), idem_key.to_string());
+        let map = self.seen_idem.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(map.get(&pair), Some(bucket) if *bucket == current_bucket)
+    }
+
     /// Marks `(token id, idempotency key)` as submitted within the current
     /// wall-clock minute and returns whether it was already submitted this
     /// minute — i.e. this mutate is a replay of something this token recently
@@ -605,16 +614,15 @@ async fn evaluate_db(state: &AppState, db: &str, cost: u32) -> RateDecision {
 }
 
 /// Mutate-arm gate: a replay of an idempotency key this machine token already
-/// submitted within the current minute skips the per-token bucket — the
+/// had admitted within the current minute skips the per-token bucket — the
 /// committer dedups it to a no-op, so charging it again only punishes a
 /// recovering client for retrying (the measured co-op-journal recovery burst
 /// peaks near 600/min, half the 1200/min per-token default; see docs/ARCHITECTURE.md). The per-db
 /// aggregate still charges every replay, so a replay flood stays bounded by
-/// the shared ceiling. Marking happens before the checks: even a denied fresh
-/// submit marks its key, so the client's Retry-After-conformant retry of that
-/// same key converges instead of re-denying — that is the bounded loosening
-/// this gate adds (one extra admission per key per window, and only when the
-/// client actually retries with the same key). Multi-instance note: the
+/// the shared ceiling. A key is marked only AFTER it passes the checks
+/// (RT-205): a denied submit never ran its txn and has no dedup row, so
+/// exempting its resubmit would let any token exceed its ceiling. Concurrent
+/// first submits of one key are each charged. Multi-instance note: the
 /// seen-key map is per-replica like the local counters — a replay landing on
 /// another replica is charged, never exempted (over-charge, never
 /// under-protect).
@@ -625,17 +633,25 @@ pub async fn evaluate_mutate(
     idem_key: Option<&str>,
     cost: u32,
 ) -> RateDecision {
-    let replay = match (principal, idem_key) {
+    let keyed = match (principal, idem_key) {
         (Principal::Machine { token_id, .. }, Some(key)) if !key.is_empty() => {
-            state.limits.rate_limiter.mark_idempotent(token_id, key)
+            Some((token_id, key))
         }
-        _ => false,
+        _ => None,
     };
-    if replay {
-        evaluate_db(state, db, cost).await
-    } else {
-        evaluate(state, principal, db, cost).await
+    let limiter = &state.limits.rate_limiter;
+    if let Some((token_id, key)) = keyed
+        && limiter.seen_idempotent(token_id, key)
+    {
+        return evaluate_db(state, db, cost).await;
     }
+    let decision = evaluate(state, principal, db, cost).await;
+    if decision == RateDecision::Allowed
+        && let Some((token_id, key)) = keyed
+    {
+        limiter.mark_idempotent(token_id, key);
+    }
+    decision
 }
 
 /// Per-request HTTP rate-limit gate. Runs after `authorize` so an unauthorized

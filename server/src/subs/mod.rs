@@ -27,9 +27,10 @@ mod tests;
 use read_set::ReadSet;
 use read_set::SortKey;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, Weak};
+use std::time::Duration;
 
 use crate::ws::{LiveShare, Outbound, OutboundSlot};
 use futures::StreamExt;
@@ -40,7 +41,7 @@ use tracing::Instrument;
 
 use crate::auth::{PrincipalCtx, authorize_table};
 use crate::dsl::QueryTerminalNameExt;
-use crate::error::RtDbError;
+use crate::error::{ErrorCode, RtDbError};
 use crate::metrics::Metrics;
 use crate::query::{Query, QueryResult, diff_canonical, execute_query};
 use crate::schema::{SchemaDef, TableDef};
@@ -62,6 +63,11 @@ pub type ConnId = u64;
 /// (75), which already budgets for "one committer task + N sub re-runs per
 /// db" (`config/mod.rs`).
 const FAN_OUT_CONCURRENCY: usize = 16;
+
+/// First and longest wait between retry passes over a db's dirty
+/// subscriptions; the wait doubles from one to the other.
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -95,6 +101,30 @@ struct SubEntry {
 
 /// One database's subscriptions, keyed by `(connection, queryId)`.
 type DbSubs = HashMap<(ConnId, String), SubEntry>;
+
+/// One database's subscriptions that are owed a re-run: a pass failed for them
+/// or withheld a changed result, and no later write is guaranteed to come.
+#[derive(Default)]
+struct DirtySubs {
+    keys: HashSet<(ConnId, String)>,
+    /// Schema the retry passes run under. `Some` exactly while a retry task is
+    /// running for this database.
+    retry_schema: Option<Arc<SchemaDef>>,
+}
+
+/// What a fan-out pass re-runs.
+#[derive(Clone, Copy)]
+enum Pass<'a> {
+    Write(&'a WriteSet),
+    All,
+    Dirty,
+}
+
+/// Whether a failed re-run can succeed later with no change to the database.
+/// Client errors (e.g. an evolved schema) would repeat forever.
+fn is_retryable(error: &RtDbError) -> bool {
+    matches!(error.code, ErrorCode::Overloaded | ErrorCode::Internal)
+}
 
 /// Registered live-query subscriptions, sharded per database. Each database's
 /// subscriptions live behind its own `Arc<Mutex<DbSubs>>`, so a per-db
@@ -130,6 +160,10 @@ pub struct SubscriptionManager {
     /// Monotonic skip counter driving the deterministic 1-in-N sampler. Only
     /// read when `verify_skip_every > 0`.
     skip_seq: AtomicU64,
+    /// Never held across an `.await`.
+    dirty: std::sync::Mutex<HashMap<String, DirtySubs>>,
+    /// Handle the retry task holds, so it cannot keep the manager alive.
+    this: Weak<SubscriptionManager>,
 }
 
 /// One finished re-run, reduced before the apply pass sees it. The pass
@@ -273,7 +307,9 @@ impl SubscriptionManager {
         metrics: Option<Arc<Metrics>>,
         verify_skip_every: u64,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            dirty: std::sync::Mutex::new(HashMap::new()),
+            this: this.clone(),
             subs: Mutex::new(HashMap::new()),
             conn_principals: Mutex::new(HashMap::new()),
             metrics,
@@ -293,6 +329,83 @@ impl SubscriptionManager {
         }
         let seq = self.skip_seq.fetch_add(1, Ordering::Relaxed);
         seq.is_multiple_of(every)
+    }
+
+    fn dirty_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, DirtySubs>> {
+        self.dirty.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn dirty_keys(&self, db: &str) -> HashSet<(ConnId, String)> {
+        self.dirty_map()
+            .get(db)
+            .map(|state| state.keys.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_dirty(&self, db: &str, key: &(ConnId, String), dirty: bool) {
+        let mut map = self.dirty_map();
+        if dirty {
+            map.entry(db.to_string())
+                .or_default()
+                .keys
+                .insert(key.clone());
+        } else if let Some(state) = map.get_mut(db) {
+            state.keys.remove(key);
+        }
+    }
+
+    /// Records `schema` for the retry passes and returns whether the caller
+    /// must start the retry task.
+    fn arm_retry(&self, db: &str, schema: &SchemaDef) -> bool {
+        let mut map = self.dirty_map();
+        let Some(state) = map.get_mut(db) else {
+            return false;
+        };
+        if state.keys.is_empty() {
+            return false;
+        }
+        state
+            .retry_schema
+            .replace(Arc::new(schema.clone()))
+            .is_none()
+    }
+
+    /// The schema for the next retry pass. `None` ends the retry task, and
+    /// drops the db's state under the same lock so a later mark starts anew.
+    fn next_retry(&self, db: &str) -> Option<Arc<SchemaDef>> {
+        let mut map = self.dirty_map();
+        let state = map.get(db)?;
+        if state.keys.is_empty() {
+            map.remove(db);
+            return None;
+        }
+        state.retry_schema.clone()
+    }
+
+    fn schedule_retry(&self, pool: &PgPool, db: &str, schema: &SchemaDef) {
+        if !self.arm_retry(db, schema) {
+            return;
+        }
+        let (this, pool, db) = (self.this.clone(), pool.clone(), db.to_string());
+        tokio::spawn(async move {
+            let mut delay = RETRY_MIN;
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RETRY_MAX);
+                let Some(manager) = this.upgrade() else {
+                    return;
+                };
+                if pool.is_closed() {
+                    return;
+                }
+                let Some(schema) = manager.next_retry(&db) else {
+                    return;
+                };
+                manager
+                    .fan_out_inner(&pool, &db, &schema, Pass::Dirty)
+                    .await;
+            }
+        });
     }
 
     /// Get-or-insert the shard for `db` (used by `register`). The outer lock
@@ -450,6 +563,7 @@ impl SubscriptionManager {
     pub async fn drop_db(&self, db: &str) {
         let mut guard = self.subs.lock().await;
         guard.remove(db);
+        self.dirty_map().remove(db);
     }
 
     /// Total active subscriptions across all databases (a dashboard gauge).
@@ -637,9 +751,10 @@ impl SubscriptionManager {
         // block because a sync `Span::enter` guard is `!Send` and would poison
         // this `Send` future across the `.await`s in `fan_out_inner`.
         let span = tracing::info_span!("subs.fan_out", db, tables = ?write_set.tables);
-        self.fan_out_inner(pool, db, schema, Some(write_set))
+        self.fan_out_inner(pool, db, schema, Pass::Write(write_set))
             .instrument(span)
             .await;
+        self.schedule_retry(pool, db, schema);
     }
 
     /// ARC-205: re-run EVERY subscription on `db`, ignoring read-set skip
@@ -652,24 +767,21 @@ impl SubscriptionManager {
     /// write-driven fan-out.
     pub(crate) async fn refan(&self, pool: &PgPool, db: &str, schema: &SchemaDef) {
         let span = tracing::info_span!("subs.refan", db);
-        self.fan_out_inner(pool, db, schema, None)
+        self.fan_out_inner(pool, db, schema, Pass::All)
             .instrument(span)
             .await;
+        self.schedule_retry(pool, db, schema);
     }
 
-    async fn fan_out_inner(
-        &self,
-        pool: &PgPool,
-        db: &str,
-        schema: &SchemaDef,
-        write_set: Option<&WriteSet>,
-    ) {
+    async fn fan_out_inner(&self, pool: &PgPool, db: &str, schema: &SchemaDef, pass: Pass<'_>) {
         // Clone the shard Arc out under the outer lock, then drop the outer
         // guard before the per-subscription re-runs. This is the heart of
         // ARC-001: the re-runs (each a Postgres round-trip) hold only this
         // db's shard lock, never the global map lock, so a slow `fan_out` on
         // db A cannot stall writes/subscribes/teardowns on db B.
         let Some(shard) = self.shard_get(db).await else {
+            // Dropped database: nothing is owed, and the retry task must end.
+            self.dirty_map().remove(db);
             return;
         };
         let mut db_subs = shard.lock().await;
@@ -678,11 +790,16 @@ impl SubscriptionManager {
         // before (`decide` is unchanged), but only collect what a concurrent
         // re-run needs — the mutable `entry` borrow doesn't need to span the
         // `.await`s below, so it doesn't have to.
+        let dirty = self.dirty_keys(db);
         let mut pending = Vec::new();
         for (key, entry) in db_subs.iter() {
+            let is_dirty = dirty.contains(key);
+            if matches!(pass, Pass::Dirty) && !is_dirty {
+                continue;
+            }
             // ARC-205 reconnect re-fan-out: no write set to reason against, so
             // every subscription re-runs — no skip, no shadow verification.
-            let Some(write_set) = write_set else {
+            let Pass::Write(write_set) = pass else {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_subs_rerun(db);
                 }
@@ -707,7 +824,9 @@ impl SubscriptionManager {
             // are unsound — force the re-run and let the canonical diff absorb
             // the cost (cheap v1 rule; fine-grained skip optimization across
             // joined tables is deferred).
-            let verifying = if lookup_touched {
+            // A dirty entry's read set may describe a result the subscriber
+            // never received, so it cannot justify a skip.
+            let verifying = if lookup_touched || is_dirty {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_subs_rerun(db);
                 }
@@ -789,6 +908,7 @@ impl SubscriptionManager {
                         query_id,
                         "subscription re-run failed; skipping"
                     );
+                    self.set_dirty(db, &key, is_retryable(&err));
                     continue;
                 }
             };
@@ -802,6 +922,7 @@ impl SubscriptionManager {
             }
 
             if rerun.canon == entry.last {
+                self.set_dirty(db, &key, false);
                 // Unchanged. For a verification pass this is the expected
                 // outcome — the skip was correct, and it cost one round-trip to
                 // prove it.
@@ -834,8 +955,10 @@ impl SubscriptionManager {
                 || !session_may_push(entry, &session_states)
                 || !token_may_push(entry, &token_scopes)
             {
+                self.set_dirty(db, &key, true);
                 continue;
             }
+            self.set_dirty(db, &key, false);
             // `push` is present exactly when the canonical result moved
             // against the same `last` compared above. A result that moved
             // but did not serialize is skipped without touching `last`, so
@@ -847,5 +970,76 @@ impl SubscriptionManager {
             entry.live.set(text.len());
             let _ = entry.tx.send_coalesced_text(&entry.slot, text);
         }
+
+        // Subscriptions that ended since they were marked owe nothing.
+        if let Some(state) = self.dirty_map().get_mut(db) {
+            state.keys.retain(|key| db_subs.contains_key(key));
+        }
+    }
+}
+
+#[cfg(test)]
+mod dirty_tests {
+    use super::*;
+
+    #[test]
+    fn a_dirty_mark_arms_one_retry_until_cleared() {
+        let manager = SubscriptionManager::new();
+        let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables": {}})).unwrap();
+        let key = (1, "q".to_string());
+
+        assert!(!manager.arm_retry("db", &schema));
+        manager.set_dirty("db", &key, true);
+        assert!(manager.arm_retry("db", &schema));
+        assert!(!manager.arm_retry("db", &schema), "one retry task per db");
+        assert!(manager.next_retry("db").is_some());
+
+        manager.set_dirty("db", &key, false);
+        assert!(manager.next_retry("db").is_none());
+        manager.set_dirty("db", &key, true);
+        assert!(manager.arm_retry("db", &schema), "a later mark starts anew");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rerun_marks_the_entry_dirty_and_arms_a_retry() {
+        let manager = SubscriptionManager::new();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/x")
+            .unwrap();
+        let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+            "tables": {"agents": {"fields": {"name": {"type": "string"}}}}
+        }))
+        .unwrap();
+        let tx = crate::ws::Outbound::for_test();
+        let key = (1, "q".to_string());
+        manager.shard_insert("db").await.lock().await.insert(
+            key.clone(),
+            SubEntry {
+                query: serde_json::from_value(serde_json::json!({"table": "agents"})).unwrap(),
+                tx: tx.clone(),
+                slot: Arc::new(OutboundSlot::default()),
+                live: tx.live_share(0),
+                last: "[]".into(),
+                read_set: ReadSet::Table,
+                principal_ctx: PrincipalCtx::bypass(),
+                live_principal: None,
+            },
+        );
+        let mut write_set = WriteSet::default();
+        write_set.tables.insert("agents".to_string());
+
+        manager.fan_out(&pool, "db", &schema, &write_set).await;
+
+        assert!(manager.dirty_keys("db").contains(&key));
+        assert!(manager.dirty_map()["db"].retry_schema.is_some());
+    }
+
+    #[test]
+    fn only_server_side_failures_are_retried() {
+        assert!(is_retryable(&RtDbError::overloaded()));
+        assert!(is_retryable(&RtDbError::internal("internal error")));
+        assert!(!is_retryable(&RtDbError::bad_request("no such index")));
+        assert!(!is_retryable(&RtDbError::forbidden("no")));
     }
 }

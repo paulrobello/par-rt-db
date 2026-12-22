@@ -211,15 +211,9 @@ async fn insert_keeps_caller_expires_at_when_field_present() {
 // backfills the existing rows' `expiresAt` to `created_at + default` — but only
 // rows where the field is still NULL; a pre-existing app-set value is preserved
 // by the `WHERE col IS NULL` guard. The backfill runs inside `push_schema`'s
-// migration transaction when the ttl block is added on a re-push.
-//
-// Push sequence (the realistic migration path the backfill targets):
-//   v1: minimal `sessions` (userId only) — seed row A, which has no `expiresAt`
-//       field, so the typed column is NULL once the field is added.
-//   v2: add `expiresAt` + its index (still no ttl) — seed row B WITH a caller-
-//       supplied `expiresAt`; row A's column stays NULL.
-//   v3: add `ttl` + `defaultDurationMs` — backfill stamps row A (NULL→stamped),
-//       leaves row B untouched (non-NULL, `IS NULL` guard).
+// migration transaction. Under RT-239 this one-push route is the sanctioned way
+// to add a required field to a populated table: the exemption accepts it
+// because the ttl backfill stamps every row in the same transaction.
 #[tokio::test]
 async fn adding_ttl_backfills_existing_rows() {
     let state = crate::common::test_state().await;
@@ -258,26 +252,30 @@ async fn adding_ttl_backfills_existing_rows() {
         .expect("id string")
         .to_string();
 
-    // v2: add the `expiresAt` field + its index, but no ttl yet. Insert row B
-    // WITH a caller-supplied `expiresAt` far from anything the backfill would
-    // produce — it must survive the v3 backfill. Row A's `expiresAt` column is
-    // NULL after this push (added, absent from its doc).
-    const CALLER_EXPIRES_AT: i64 = 7_000_000_000_000;
-    let schema_v2: SchemaDef = serde_json::from_value(serde_json::json!({
-        "tables": {
-            "sessions": {
-                "fields": {
-                    "expiresAt": { "type": "number" },
-                    "userId": { "type": "string" }
-                },
-                "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }]
-            }
-        }
-    }))
-    .expect("parse v2 schema");
+    // v2: the full ttl schema — required `expiresAt`, its index and ttl with a
+    // default — in ONE push. The synchronous backfill stamps row A
+    // (created_at + default), which is what makes RT-239's exemption apply.
+    let schema_v2 = sessions_schema();
     ddl::push_schema(&pool, &db, schema_v2.clone())
         .await
-        .expect("push v2 field+index schema");
+        .expect("push v2 ttl schema backfills");
+    let doc_a = get_doc(&pool, &db, &schema_v2, "sessions", &id_backfill).await;
+    let creation_time = doc_a["_creationTime"]
+        .as_i64()
+        .expect("_creationTime present");
+    let expires_at = doc_a["expiresAt"]
+        .as_i64()
+        .expect("expiresAt backfilled as a number");
+    let lower = creation_time + DEFAULT_DURATION_MS - SLACK_MS;
+    let upper = creation_time + DEFAULT_DURATION_MS + SLACK_MS;
+    assert!(
+        expires_at >= lower && expires_at <= upper,
+        "row A expiresAt {expires_at} must be _creationTime {creation_time} + default {DEFAULT_DURATION_MS} \u{b1} {SLACK_MS}"
+    );
+
+    // Row B carries a caller-supplied `expiresAt` — the `IS NULL` guard must
+    // leave it alone on every later backfill.
+    const CALLER_EXPIRES_AT: i64 = 7_000_000_000_000;
     let outcome = execute_txn(
         &pool,
         &db,
@@ -300,43 +298,41 @@ async fn adding_ttl_backfills_existing_rows() {
         .as_str()
         .expect("id string")
         .to_string();
-
-    // Capture row A's state before the ttl re-push. `expiresAt` is NULL; the
-    // backfill anchors on the physical `created_at`, which `_creationTime`
-    // mirrors in epoch-ms.
-    let doc_a_before = get_doc(&pool, &db, &schema_v2, "sessions", &id_backfill).await;
-    assert!(
-        doc_a_before["expiresAt"].is_null(),
-        "row A expiresAt must be NULL before the ttl backfill"
-    );
-    let creation_time = doc_a_before["_creationTime"]
-        .as_i64()
-        .expect("_creationTime present");
-
-    // v3: add `ttl` + `defaultDurationMs` (index and field already exist). The
-    // backfill UPDATE in `push_schema` stamps row A and skips row B.
-    let schema_v3 = sessions_schema();
-    ddl::push_schema(&pool, &db, schema_v3.clone())
-        .await
-        .expect("push v3 ttl schema");
-
-    // Row A: `expiresAt` is now `_creationTime + default` within slack.
-    let doc_a = get_doc(&pool, &db, &schema_v3, "sessions", &id_backfill).await;
-    let expires_at = doc_a["expiresAt"]
-        .as_i64()
-        .expect("expiresAt backfilled as a number");
-    let lower = creation_time + DEFAULT_DURATION_MS - SLACK_MS;
-    let upper = creation_time + DEFAULT_DURATION_MS + SLACK_MS;
-    assert!(
-        expires_at >= lower && expires_at <= upper,
-        "backfilled expiresAt={expires_at} not within [{lower}, {upper}] \
-         (_creationTime={creation_time} + defaultDurationMs={DEFAULT_DURATION_MS} ± {SLACK_MS})"
-    );
-
-    // Row B: the caller's value survives the backfill untouched.
-    let doc_b = get_doc(&pool, &db, &schema_v3, "sessions", &id_keep).await;
+    let doc_b = get_doc(&pool, &db, &schema_v2, "sessions", &id_keep).await;
     assert_eq!(
         doc_b["expiresAt"].as_i64(),
+        Some(CALLER_EXPIRES_AT),
+        "caller-supplied expiresAt must survive the v2 backfill"
+    );
+
+    // v3: re-push with a doubled default. Rows are non-NULL now, so the guard
+    // keeps both values untouched.
+    const DOUBLE_DEFAULT_MS: i64 = 2 * DEFAULT_DURATION_MS;
+    let schema_v3: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {
+            "sessions": {
+                "fields": {
+                    "expiresAt": { "type": "number" },
+                    "userId": { "type": "string" }
+                },
+                "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+                "ttl": { "field": "expiresAt", "defaultDurationMs": DOUBLE_DEFAULT_MS }
+            }
+        }
+    }))
+    .expect("parse v3 ttl schema");
+    ddl::push_schema(&pool, &db, schema_v3.clone())
+        .await
+        .expect("push v3 ttl schema with changed default");
+    let doc_a3 = get_doc(&pool, &db, &schema_v3, "sessions", &id_backfill).await;
+    assert_eq!(
+        doc_a3["expiresAt"].as_i64(),
+        Some(expires_at),
+        "row A must keep its v2 backfill stamp"
+    );
+    let doc_b3 = get_doc(&pool, &db, &schema_v3, "sessions", &id_keep).await;
+    assert_eq!(
+        doc_b3["expiresAt"].as_i64(),
         Some(CALLER_EXPIRES_AT),
         "pre-existing expiresAt must be preserved by the WHERE-col-IS-NULL guard"
     );

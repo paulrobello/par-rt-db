@@ -86,7 +86,60 @@ enum SnapshotLine {
         #[serde(rename = "createdAt")]
         created_at: i64,
         version: i64,
+        /// Soft-delete stamp in epoch millis. Absent on a live row, and in
+        /// snapshots that predate the field.
+        #[serde(rename = "deletedAt", default, skip_serializing_if = "Option::is_none")]
+        deleted_at: Option<i64>,
     },
+}
+
+type ExportRow = (String, serde_json::Value, i64, i64, Option<i64>);
+
+/// The row filters that make up one table's export, in emit order. Soft-deleted
+/// rows go first: import inserts a row live before stamping it, so a live row
+/// holding the same unique key must not be in yet. `$1` is the export's start
+/// (epoch millis), which keeps the two sets disjoint while deletes keep landing.
+fn export_filters(soft_delete: bool) -> &'static [&'static str] {
+    if soft_delete {
+        &[
+            "\"deleted_at\" < to_timestamp($1::bigint / 1000.0::double precision)",
+            "(\"deleted_at\" IS NULL OR \"deleted_at\" >= to_timestamp($1::bigint / 1000.0::double precision))",
+        ]
+    } else {
+        &["$1::bigint IS NOT NULL"]
+    }
+}
+
+/// The export SELECT for one table and filter; `after_cursor` adds the keyset
+/// condition on `($2, $3)`.
+fn export_select(
+    pg_schema_name: &str,
+    table_ident: &str,
+    soft_delete: bool,
+    filter: &str,
+    after_cursor: bool,
+) -> String {
+    let deleted_at = if soft_delete {
+        "(EXTRACT(EPOCH FROM \"deleted_at\") * 1000)::bigint"
+    } else {
+        "NULL::bigint"
+    };
+    let cursor = if after_cursor {
+        " AND (\"created_at\", \"id\") > ($2, $3)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT \"id\", \"doc\", \"created_at\", \"version\", {deleted_at} FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE {filter}{cursor} ORDER BY \"created_at\", \"id\""
+    )
+}
+
+async fn export_started_ms(pool: &PgPool) -> Result<i64, RtDbError> {
+    let (now,): (i64,) =
+        sqlx::query_as("SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(pool)
+            .await?;
+    Ok(now)
 }
 
 /// Serializes one snapshot wire line (plus its trailing `'\n'`) as JSONL text.
@@ -132,27 +185,36 @@ pub async fn export_database(
     )?;
     out.push_str(&head);
 
-    for table_name in schema.tables.keys() {
+    let started = export_started_ms(pool).await?;
+    for (table_name, table_def) in &schema.tables {
         let table_ident = pg_table(table_name);
-        let rows: Vec<(String, serde_json::Value, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT \"id\", \"doc\", \"created_at\", \"version\" FROM \"{pg_schema_name}\".\"{table_ident}\" ORDER BY \"created_at\", \"id\""
-        )))
-        .fetch_all(pool)
-        .await?;
+        for filter in export_filters(table_def.soft_delete) {
+            let rows: Vec<ExportRow> = sqlx::query_as(AssertSqlSafe(export_select(
+                &pg_schema_name,
+                &table_ident,
+                table_def.soft_delete,
+                filter,
+                false,
+            )))
+            .bind(started)
+            .fetch_all(pool)
+            .await?;
 
-        for (id, doc_value, created_at, version) in rows {
-            let doc = match doc_value {
-                serde_json::Value::Object(map) => map,
-                _ => return Err(RtDbError::internal("stored doc is not a JSON object")),
-            };
-            let line = SnapshotLine::Doc {
-                table: table_name.clone(),
-                id,
-                doc,
-                created_at,
-                version,
-            };
-            out.push_str(&encode_snapshot_line(db, Some(table_name), &line)?);
+            for (id, doc_value, created_at, version, deleted_at) in rows {
+                let doc = match doc_value {
+                    serde_json::Value::Object(map) => map,
+                    _ => return Err(RtDbError::internal("stored doc is not a JSON object")),
+                };
+                let line = SnapshotLine::Doc {
+                    table: table_name.clone(),
+                    id,
+                    doc,
+                    created_at,
+                    version,
+                    deleted_at,
+                };
+                out.push_str(&encode_snapshot_line(db, Some(table_name), &line)?);
+            }
         }
     }
 
@@ -188,50 +250,56 @@ pub fn export_stream(
         },
     )?;
     let pg_schema_name = pg_schema(&db);
-    let tables: Vec<String> = schema.tables.keys().cloned().collect();
+    let tables: Vec<(String, bool)> = schema
+        .tables
+        .iter()
+        .map(|(name, def)| (name.clone(), def.soft_delete))
+        .collect();
     Ok(async_stream::try_stream! {
         yield Bytes::from(head);
-        for table in tables {
+        let started = export_started_ms(&pool).await?;
+        for (table, soft_delete) in tables {
             let table_ident = pg_table(&table);
-            let mut cursor: Option<(i64, String)> = None;
-            loop {
-                let sql = match &cursor {
-                    None => format!(
-                        "SELECT \"id\", \"doc\", \"created_at\", \"version\" FROM \"{pg_schema_name}\".\"{table_ident}\" ORDER BY \"created_at\", \"id\" LIMIT {EXPORT_BATCH_ROWS}"
-                    ),
-                    Some((_created_at, _id)) => format!(
-                        "SELECT \"id\", \"doc\", \"created_at\", \"version\" FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE (\"created_at\", \"id\") > ($1, $2) ORDER BY \"created_at\", \"id\" LIMIT {EXPORT_BATCH_ROWS}"
-                    ),
-                };
-                let mut query =
-                    sqlx::query_as::<_, (String, serde_json::Value, i64, i64)>(AssertSqlSafe(
-                        sql,
-                    ));
-                if let Some((created_at, id)) = &cursor {
-                    query = query.bind(created_at).bind(id);
+            for filter in export_filters(soft_delete) {
+                let mut cursor: Option<(i64, String)> = None;
+                loop {
+                    let select = export_select(
+                        &pg_schema_name,
+                        &table_ident,
+                        soft_delete,
+                        filter,
+                        cursor.is_some(),
+                    );
+                    let sql = format!("{select} LIMIT {EXPORT_BATCH_ROWS}");
+                    let mut query =
+                        sqlx::query_as::<_, ExportRow>(AssertSqlSafe(sql)).bind(started);
+                    if let Some((created_at, id)) = &cursor {
+                        query = query.bind(created_at).bind(id);
+                    }
+                    let rows: Vec<ExportRow> =
+                        query.fetch_all(&pool).await.map_err(RtDbError::from)?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    let last = &rows[rows.len() - 1];
+                    let next_cursor = (last.2, last.0.clone());
+                    for (id, doc_value, created_at, version, deleted_at) in rows {
+                        let doc = match doc_value {
+                            serde_json::Value::Object(map) => map,
+                            _ => Err(RtDbError::internal("stored doc is not a JSON object"))?,
+                        };
+                        let line = SnapshotLine::Doc {
+                            table: table.clone(),
+                            id,
+                            doc,
+                            created_at,
+                            version,
+                            deleted_at,
+                        };
+                        yield Bytes::from(encode_snapshot_line(&db, Some(&table), &line)?);
+                    }
+                    cursor = Some(next_cursor);
                 }
-                let rows: Vec<(String, serde_json::Value, i64, i64)> =
-                    query.fetch_all(&pool).await.map_err(RtDbError::from)?;
-                if rows.is_empty() {
-                    break;
-                }
-                let last = &rows[rows.len() - 1];
-                let next_cursor = (last.2, last.0.clone());
-                for (id, doc_value, created_at, version) in rows {
-                    let doc = match doc_value {
-                        serde_json::Value::Object(map) => map,
-                        _ => Err(RtDbError::internal("stored doc is not a JSON object"))?,
-                    };
-                    let line = SnapshotLine::Doc {
-                        table: table.clone(),
-                        id,
-                        doc,
-                        created_at,
-                        version,
-                    };
-                    yield Bytes::from(encode_snapshot_line(&db, Some(&table), &line)?);
-                }
-                cursor = Some(next_cursor);
             }
         }
     })
@@ -426,19 +494,25 @@ where
         }
         let parsed: SnapshotLine = serde_json::from_slice(&line)
             .map_err(|err| RtDbError::bad_request(format!("invalid snapshot doc line: {err}")))?;
-        let (table, id, doc, created_at, version) = match parsed {
+        let (table, id, doc, created_at, version, deleted_at) = match parsed {
             SnapshotLine::Doc {
                 table,
                 id,
                 doc,
                 created_at,
                 version,
-            } => (table, id, doc, created_at, version),
+                deleted_at,
+            } => (table, id, doc, created_at, version, deleted_at),
             SnapshotLine::Schema { .. } => {
                 return Err(RtDbError::bad_request("schema line must be the first line"));
             }
         };
         let table_def = applied.table(&table)?;
+        if deleted_at.is_some() && !table_def.soft_delete {
+            return Err(RtDbError::bad_request(format!(
+                "deletedAt on table '{table}', which is not softDelete"
+            )));
+        }
         insert_snapshot_row(
             &mut tx,
             &pg_schema_name,
@@ -450,8 +524,21 @@ where
             version,
         )
         .await?;
-        stamps.touch(&table, &id, crate::txn::OpKind::Insert);
-        stamps.capture_doc(&table, &id, Some(None), Some(Some(&doc)), Some(created_at));
+        if let Some(deleted_at) = deleted_at {
+            // Restores the stamp without a version bump. A deleted row is not
+            // announced as an insert on the change feed.
+            let table_ident = pg_table(&table);
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"deleted_at\" = to_timestamp($1::bigint / 1000.0::double precision) WHERE \"id\" = $2"
+            )))
+            .bind(deleted_at)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            stamps.touch(&table, &id, crate::txn::OpKind::Insert);
+            stamps.capture_doc(&table, &id, Some(None), Some(Some(&doc)), Some(created_at));
+        }
         stamp_rows += 1;
         stamp_bytes += line.len();
         saw_any_doc = true;

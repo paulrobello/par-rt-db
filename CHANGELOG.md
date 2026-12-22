@@ -18,6 +18,18 @@ references in server entries are relative to `server/src/`.
 ### Added
 
 - `GET|PATCH /admin/db/{db}/verified-email-access` opts a single database in to admitting every principal with a verified email beside the exact allowlist: default off on every database (existing databases unchanged), read live per op so disabling it denies previously admitted users on their next op while exact allowlist entries keep admitting; guests (anonymous principals) still require the separate anonymous toggle, and per-owner row isolation is unchanged (`auth/mod.rs`, `admin/dbs.rs`, `db/bootstrap.rs`; Plot Pals ask).
+- Security-relevant admin control-plane mutations write audit rows when `RTDB_AUDIT_LOG_ENABLED=true`: `PATCH /admin/config`, the verified-email and anonymous toggles, allowlist add/remove, and token revocation each record actor, action and before/after under `source=admin`, `table=_admin` (`audit.rs`, `admin/*`, `8bb9396`).
+
+### Fixed
+
+Adversarial round-5 fix train (33 findings on build `04c845d0`; report: par-artifacts `01a29cf5`):
+
+- delete-db answers and deletes with no share-grants table ever minted; a quiesced database answers `409` instead of hanging while holding the bootstrap lock; deleting a database removes its webhooks and deliveries; duplicate create-db names are rejected before the quiesce wait (`db/lifecycle.rs`, `42408ae`).
+- `patch`/`replace`/`upsert`-update/`patchByQuery`/`adjustCounter` keep the stored `ownerField` — a collaborator can no longer steal ownership over HTTP or WS; `merge-users` validates the target user before restamping (`txn/stamp.rs`, `txn/steps.rs`, `merge.rs`, `305170a`).
+- Webhook delivery is fair under backlog: candidates order round-robin over webhooks, permits stay reserved for healthy receivers, url/secrets/pause re-read per row, clean full batches redispatch immediately, delivered rows stamp their delivery time, edits normalize `events`, the SSRF denylist covers special-use ranges, malformed delivery knobs warn with the knob name, and under `RTDB_MULTI_INSTANCE` only the lease holder delivers (`webhook.rs`, `f7707e0`).
+- An idempotency key is marked only after the rate check admits it, so a rate-limited mutate no longer exempts its key on resubmit; bulk delete refuses `insertOnly` tables with `SCHEMA_VIOLATION`; the admin access-toggle PATCH routes reject unknown JSON fields; bodies over 2 MiB answer `413 PAYLOAD_TOO_LARGE` naming the limit (`rate_limit.rs`, `http_api/`, `committer/arms/bulk.rs`, `a77c9fd`).
+- Interrupted backups leave no truncated dump listed as current (atomic `.partial` + rename); GIF data without an image frame answers `NotImage`; image transforms honor EXIF orientation; withheld or failed live-query pushes mark the subscription dirty and retry with backoff; export/import keeps soft-deleted rows deleted (`backup.rs`, `image_transform.rs`, `subs/mod.rs`, `snapshot.rs`, `7d31ec0`).
+- Schema/restore that drops a table prunes and revokes scoped-token allowlists in the same transaction; adding a required field over rows lacking it answers `SCHEMA_VIOLATION` unless the same push declares ttl on the field (its backfill is synchronous); schedule and workflow creates validate their step tables against the schema; `renameTable` moves webhook table filters; dropped tables disable their webhooks; restore-schema rejects unknown body fields (`ddl.rs`, `scheduler.rs`, `workflows.rs`, `committer/arms/migrate.rs`, `admin/schema_ops.rs`, `c74d346`).
 
 ## [1.0.4] - 2026-12-19
 

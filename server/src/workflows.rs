@@ -287,6 +287,7 @@ pub async fn start(
         return Err(RtDbError::read_only());
     }
     workflows_validate_and_scope(principal, spec)?;
+    reject_undeclared_tables(state, db, spec).await?;
     // Steps fire from the per-db scheduler, which only exists once the per-db
     // tasks spawn — ensure that before insert or the run sits `pending`
     // forever on a cold db. The spawned scheduler's startup ensure is NOT
@@ -424,6 +425,30 @@ fn workflows_validate_and_scope(
         ),
         spec,
     )
+}
+
+/// Rejects at submit what `execute_txn` would only reject when the step fires,
+/// with the same error `mutate` gives. A database with no schema pushed has no
+/// tables to check against.
+async fn reject_undeclared_tables(
+    state: &crate::AppState,
+    db: &str,
+    spec: &WorkflowSpec,
+) -> Result<(), RtDbError> {
+    let schema = match state.schemas.get(&state.pool, db).await {
+        Ok(schema) => schema,
+        Err(err) if err.code == crate::error::ErrorCode::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match spec
+        .steps
+        .iter()
+        .filter_map(|step| step.txn.as_ref())
+        .find_map(|txn| crate::scheduler::undeclared_table(&schema, txn))
+    {
+        Some(table) => Err(RtDbError::not_found(format!("table '{table}' not found"))),
+        None => Ok(()),
+    }
 }
 
 // Column order matches the RETURNING list in `claim_due`.

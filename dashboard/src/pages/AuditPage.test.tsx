@@ -56,6 +56,14 @@ const systemRow: AuditEntry = {
   source: "ttl",
 };
 
+/** Answers database-scoped calls with `rows` and the instance-wide (`*`) call
+ *  with `global`. */
+function auditReturns(rows: AuditEntry[], global: AuditEntry[] = []) {
+  adminClientMock.getAudit.mockImplementation(({ db }: { db: string }) =>
+    Promise.resolve(db === "*" ? global : rows),
+  );
+}
+
 describe("AuditPage", () => {
   beforeEach(() => {
     adminClientMock.getAudit.mockReset();
@@ -66,7 +74,7 @@ describe("AuditPage", () => {
   });
 
   it("lists audit entries for the selected database", async () => {
-    adminClientMock.getAudit.mockResolvedValue([insertRow, deleteRow]);
+    auditReturns([insertRow, deleteRow]);
     render(<AuditPage />);
 
     // Initial fetch is scoped to db1 with the default paging (limit 100, offset 0)
@@ -90,7 +98,7 @@ describe("AuditPage", () => {
   });
 
   it("renders rows with null op and principal (system-initiated writes)", async () => {
-    adminClientMock.getAudit.mockResolvedValue([systemRow]);
+    auditReturns([systemRow]);
     render(<AuditPage />);
     expect(await screen.findByText("sess_03K")).toBeInTheDocument();
 
@@ -98,6 +106,23 @@ describe("AuditPage", () => {
     // No op badge — the cell falls back to "—".
     expect(within(table).getAllByText("—").length).toBeGreaterThan(0);
     expect(within(table).getByText("ttl")).toBeInTheDocument();
+  });
+
+  it("includes instance-wide rows alongside the selected database's", async () => {
+    const configRow: AuditEntry = {
+      id: 4,
+      tsMs: 1_750_000_003_000,
+      db: "*",
+      table: "_admin",
+      op: "config",
+      docId: "{}",
+      principal: "admin-key",
+      source: "admin",
+    };
+    auditReturns([insertRow], [configRow]);
+    render(<AuditPage />);
+    expect(await screen.findByText("user_01H")).toBeInTheDocument();
+    expect(within(screen.getByRole("table")).getByText("config")).toBeInTheDocument();
   });
 
   it("renders an empty state when there are no entries", async () => {
@@ -136,7 +161,7 @@ describe("AuditPage", () => {
       id: 1000 + i,
       docId: `doc_${i}`,
     }));
-    adminClientMock.getAudit.mockResolvedValue(fullPage);
+    auditReturns(fullPage);
     const user = userEvent.setup();
     render(<AuditPage />);
     await screen.findByText("doc_0");

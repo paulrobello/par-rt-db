@@ -173,6 +173,30 @@ open socket, protocolErr + 4400 for unattributable frames) is pinned by the
 server integration tests instead (`server/tests/ws_test.rs` and
 `server/tests/adv_r4_ws.rs::imp049_malformed_step_answers_mutate_err_and_keeps_the_socket`).
 
+**Documented decision — adversarial round 5 (2026-12-22).** The round's
+wire-visible changes ship without semantics cases because a case is one schema
+push on a fresh database followed by one direct `query`/`txn`/`migrate` call,
+with no HTTP layer, committer or second push. Each is pinned by a server test:
+
+- RT-235 (bulk delete refuses `insertOnly`) lives in the committer's bulk arm:
+  `server/tests/adv_r5_limits.rs::rt235_bulk_delete_refuses_insert_only_table`.
+  The step form stays pinned by `semantics/error-insert-only-delete-by-query.json`.
+- RT-239 (required field added over existing rows, and its ttl-default
+  exemption) needs a second push over seeded rows:
+  `server/tests/adv_r5_schema.rs::rt239_required_field_over_existing_rows_is_rejected_and_nothing_applies`.
+- RT-265 (collaborator writes keep the stored owner) needs a user principal,
+  and `principal` mints only machine tokens:
+  `server/tests/adv_r5_auth.rs::rt265_collaborator_writes_keep_the_stored_owner`.
+- RT-267 / RT-290 (undeclared tables) are checked on the standalone schedule
+  and workflow create paths, which the corpus has no op for:
+  `server/tests/adv_r5_schema.rs::rt267_schedule_create_rejects_undeclared_tables_at_enqueue`
+  and `::rt290_workflow_create_rejects_undeclared_tables_like_mutate`.
+- IMP-067 / IMP-058 / IMP-062 (413 body cap, unknown admin body fields) are
+  HTTP status behavior; `http-shapes.json` pins serialized shapes only:
+  `server/tests/adv_r5_limits.rs::imp067_over_limit_json_body_is_payload_too_large`,
+  `::imp058_access_toggle_patches_reject_unknown_fields` and
+  `server/tests/adv_r5_schema.rs::imp062_restore_schema_rejects_unknown_body_fields`.
+
 ## Every wire section must be consumed
 
 Every top-level section in `wire-corpus.json` must be consumed by all seven

@@ -46,6 +46,7 @@ pub async fn run_backup_task(
         retention,
         "backup task started"
     );
+    sweep_partials_once(&dir).await;
     loop {
         let now = now_ms();
         let next = match scheduler::next_fire(&cron, now, None) {
@@ -215,7 +216,11 @@ async fn backup_path(dir: &str, ms: i64) -> Result<PathBuf, RtDbError> {
     // stamp starts at `now`); on exhaustion the last path is returned and the
     // write overwrites, which is the pre-collision-guard behavior.
     for _ in 0..60 {
-        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false)
+            && !tokio::fs::try_exists(partial_path(&path))
+                .await
+                .unwrap_or(false)
+        {
             return Ok(path);
         }
         stamp_ms += 1000;
@@ -225,6 +230,54 @@ async fn backup_path(dir: &str, ms: i64) -> Result<PathBuf, RtDbError> {
     Ok(path)
 }
 
+/// Where a dump is written until it is complete. The suffix keeps it out of
+/// `list_backups`, `prune_old` and `validate_dump_name`.
+fn partial_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+/// Removes dumps a previous process was stopped in the middle of writing.
+async fn sweep_partials(dir: &str) {
+    let Ok(mut reader) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = reader.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("rtdb-")
+            && name.ends_with(".dump.partial")
+            && let Err(e) = tokio::fs::remove_file(entry.path()).await
+        {
+            tracing::warn!(error = %e, file = %name, "failed to delete partial backup");
+        }
+    }
+}
+
+/// `sweep_partials`, once per process: a later sweep could delete a dump that
+/// is still being written.
+async fn sweep_partials_once(dir: &str) {
+    static SWEPT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    SWEPT.get_or_init(|| sweep_partials(dir)).await;
+}
+
+/// Makes a finished dump visible under its final name.
+async fn publish_dump(partial: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    tokio::fs::File::open(partial).await?.sync_all().await?;
+    // SEC-133: the dump is a full logical copy of every tenant database,
+    // including rtdb_auth (password hashes, OAuth subjects, session rows).
+    // Harden it to 0o600 so a permissive umask (the default 0o022 yields
+    // 0o644) doesn't leave it world-readable. Best-effort: a failure to chmod
+    // is logged, not fatal; re-raising would discard a good backup over a
+    // perms quirk.
+    if let Err(e) =
+        tokio::fs::set_permissions(partial, std::fs::Permissions::from_mode(0o600)).await
+    {
+        tracing::warn!(path = %partial.display(), error = %e, "failed to chmod dump to 0o600");
+    }
+    tokio::fs::rename(partial, path).await
+}
+
 /// Runs `pg_dump --format=custom --file <path>` against the database, with the
 /// connection parameters supplied as `PG*` env vars (never on argv). On
 /// non-zero exit the pg_dump stderr is logged and a generic `internal` error
@@ -232,12 +285,14 @@ async fn backup_path(dir: &str, ms: i64) -> Result<PathBuf, RtDbError> {
 /// background task — but the same discipline applies for defense in depth).
 pub(crate) async fn perform_backup(database_url: &str, dir: &str) -> Result<PathBuf, RtDbError> {
     let pg = parse_pg_env(database_url)?;
+    sweep_partials_once(dir).await;
     let path = backup_path(dir, now_ms()).await?;
+    let partial = partial_path(&path);
 
     let mut cmd = tokio::process::Command::new("pg_dump");
     cmd.arg("--format=custom");
     cmd.arg("--file");
-    cmd.arg(&path);
+    cmd.arg(&partial);
     if let Some(user) = pg.user.as_deref() {
         cmd.env("PGUSER", user);
     }
@@ -257,10 +312,16 @@ pub(crate) async fn perform_backup(database_url: &str, dir: &str) -> Result<Path
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
 
-    let output = cmd.output().await.map_err(|e| {
-        tracing::error!(error = %e, "failed to spawn pg_dump");
-        RtDbError::internal("failed to spawn pg_dump; see server logs")
-    })?;
+    let output = match cmd.output().await {
+        Ok(output) => output,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to spawn pg_dump");
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(RtDbError::internal(
+                "failed to spawn pg_dump; see server logs",
+            ));
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         tracing::error!(
@@ -268,21 +329,15 @@ pub(crate) async fn perform_backup(database_url: &str, dir: &str) -> Result<Path
             code = ?output.status.code(),
             "pg_dump failed"
         );
-        // Best-effort: remove the empty/partial dump so the next run doesn't
-        // accumulate a corrupt file the retention sweep would later treat as
-        // legitimate.
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(&partial).await;
         return Err(RtDbError::internal("pg_dump failed; see server logs"));
     }
-    // SEC-133: the dump is a full logical copy of every tenant database,
-    // including rtdb_auth (password hashes, OAuth subjects, session rows).
-    // Harden it to 0o600 immediately after pg_dump writes it so a permissive
-    // umask (the default 0o022 yields 0o644) doesn't leave it world-readable.
-    // Best-effort: a failure to chmod is logged, not fatal — the dump exists
-    // and is valid; re-raising would discard a good backup over a perms quirk.
-    if let Err(e) = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await
-    {
-        tracing::warn!(path = %path.display(), error = %e, "failed to chmod dump to 0o600");
+    if let Err(e) = publish_dump(&partial, &path).await {
+        tracing::error!(error = %e, "failed to finalize dump");
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(RtDbError::internal(
+            "failed to finalize dump; see server logs",
+        ));
     }
     tracing::info!(path = %path.display(), "backup completed");
     Ok(path)
@@ -573,6 +628,29 @@ pub(crate) struct BackupFile {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn partial_dumps_are_unlisted_and_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let done = dir.path().join("rtdb-20260727T030000Z.dump");
+        let partial = super::partial_path(&dir.path().join("rtdb-20260728T030000Z.dump"));
+        assert!(partial.ends_with("rtdb-20260728T030000Z.dump.partial"));
+        tokio::fs::write(&done, b"ok").await.unwrap();
+        tokio::fs::write(&partial, b"truncat").await.unwrap();
+
+        let listed = super::list_backups(root).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(super::validate_dump_name("rtdb-20260728T030000Z.dump.partial").is_err());
+        // The stamp of an in-flight dump is taken.
+        let stamp = super::parse_timestamp_utc("20260728T030000Z").unwrap();
+        let next = super::backup_path(root, stamp).await.unwrap();
+        assert!(next.ends_with("rtdb-20260728T030001Z.dump"));
+
+        super::sweep_partials(root).await;
+        assert!(!partial.exists());
+        assert!(done.exists());
+    }
+
     use super::*;
 
     #[test]

@@ -684,7 +684,7 @@ lift a trusted database out of both buckets entirely: a db named in
 `RTDB_RATE_LIMIT_EXEMPT_DBS` (boot-pinned, see `LimitsConfig`) skips the
 per-token and per-db checks for every request against it. One ordering the
 mutate arms add on top: a replay of an
-idempotency key this machine token already submitted within the current
+idempotency key this machine token already had admitted within the current
 minute skips the per-token bucket (the committer dedups it to a no-op, so
 re-charging it only punishes a recovering client for retrying), while the
 per-db aggregate still charges it — a replay flood stays bounded by the
@@ -1002,7 +1002,9 @@ On top of the db-level gate:
   in a declared `collaboratorsField` (an optional array-of-strings field) —
   owner OR collaborator (inserts are server-stamped; `patch`/`replace`/
   `delete`/`upsert`-update pre-check ownership inside the serialized txn →
-  `Forbidden`/403; subscriptions re-filter to the subscriber's owner on every
+  `Forbidden`/403, and an update never overwrites the stored `ownerField`
+  value — a collaborator cannot steal ownership by writing the row
+  (RT-265); subscriptions re-filter to the subscriber's owner on every
   `fan_out`).
 - **`authorize`** (a `FilterExpr` predicate over doc fields plus
   `$user`/`$email` principal markers; design at

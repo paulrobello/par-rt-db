@@ -169,6 +169,7 @@ pub(super) async fn admin_migrate(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RestoreSchemaRequest {
     version: i64,
     confirm: String,

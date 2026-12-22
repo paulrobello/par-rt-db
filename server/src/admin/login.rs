@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::http_api::ApiQuery;
 use axum::Json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::SET_COOKIE};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use crate::error::RtDbError;
 use crate::http_api::ApiJson;
 use crate::{AppState, auth, db};
 
-use super::OkResponse;
+use super::{AdminPrincipal, OkResponse, audit_admin};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,7 +170,8 @@ pub(super) struct AllowlistWriteRequest {
 
 pub(super) async fn allowlist_write(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<AllowlistWriteRequest>,
 ) -> Result<Json<OkResponse>, RtDbError> {
     if !db::database_exists(&state.pool, &body.db).await? {
@@ -200,6 +201,15 @@ pub(super) async fn allowlist_write(
             return Err(RtDbError::bad_request(format!("unknown action '{other}'")));
         }
     }
+    audit_admin(
+        &state,
+        principal,
+        &headers,
+        &body.db,
+        &format!("allowlist-{}", body.action),
+        serde_json::json!({ "email": email }),
+    )
+    .await;
 
     Ok(Json(OkResponse { ok: true }))
 }

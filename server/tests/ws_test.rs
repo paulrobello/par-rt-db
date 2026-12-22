@@ -951,7 +951,7 @@ async fn schedule_one_shot_over_ws() -> anyhow::Result<()> {
         json!({
             "type": "schedule", "scheduleId": "s1",
             "when": {"type": "afterMs", "ms": 60_000},
-            "txn": {"steps": [{"op": "insert", "table": "items", "doc": {"n": 5}}]}
+            "txn": {"steps": [{"op": "insert", "table": "workItems", "doc": {"projectId": "0".repeat(32), "title": "scheduled", "status": "backlog", "order": 1.0, "completedAt": null}}]}
         }),
     )
     .await;
@@ -1043,7 +1043,7 @@ async fn pause_and_resume_over_ws() -> anyhow::Result<()> {
         json!({
             "type": "schedule", "scheduleId": "s1",
             "when": {"type": "afterMs", "ms": 3_600_000},
-            "txn": {"steps": [{"op": "insert", "table": "items", "doc": {"n": 1}}]}
+            "txn": {"steps": [{"op": "insert", "table": "workItems", "doc": {"projectId": "0".repeat(32), "title": "scheduled", "status": "backlog", "order": 1.0, "completedAt": null}}]}
         }),
     )
     .await;
@@ -1315,7 +1315,13 @@ async fn read_only_token_ws_cannot_manage_schedule() -> anyhow::Result<()> {
         json!({
             "type": "schedule", "scheduleId": "s1",
             "when": {"type": "afterMs", "ms": 3_600_000},
-            "txn": {"steps": [{"op": "insert", "table": "items", "doc": {"n": 1}}]}
+            "txn": {"steps": [{"op": "insert", "table": "workItems", "doc": {
+                "projectId": "0".repeat(32),
+                "title": "scheduled",
+                "status": "backlog",
+                "order": 1.0,
+                "completedAt": null
+            }}]}
         }),
     )
     .await;

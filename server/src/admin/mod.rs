@@ -61,11 +61,8 @@ use workflows::*;
 
 /// Who an admin request was made as: the raw admin key (CLI/automation), a
 /// dashboard cookie admin-session row (SEC-120), or an OAuth user on the
-/// server-wide admin allowlist (browser dashboard). The
-/// `User` variant is unit today — admin activity is currently attributed only
-/// through the op-feed's `owner` field (which is `None` for admin writes); if
-/// per-principal audit logging is added later, thread the resolved `Principal`
-/// back in here.
+/// server-wide admin allowlist (browser dashboard). [`audit_admin`] records
+/// which of these made a control-plane change.
 #[derive(Clone, Copy)]
 pub(crate) enum AdminPrincipal {
     /// The raw root admin key (bearer). The only credential admitted to the
@@ -79,10 +76,7 @@ pub(crate) enum AdminPrincipal {
     /// `evalExpr`.
     Session,
     /// OAuth user on the server-wide admin allowlist (browser dashboard). The
-    /// `User` variant is unit today — admin activity is currently attributed only
-    /// through the op-feed's `owner` field (which is `None` for admin writes); if
-    /// per-principal audit logging is added later, thread the resolved `Principal`
-    /// back in here.
+    /// variant carries no identity: [`audit_admin`] re-resolves the bearer.
     User,
 }
 
@@ -440,6 +434,41 @@ pub(super) async fn admin_csrf_guard(
         return RtDbError::forbidden("missing or mismatched admin CSRF token").into_response();
     }
     next.run(req).await
+}
+
+/// Records an admin control-plane mutation in the audit log (IMP-069). A no-op
+/// when audit is off, since the table may not exist. Best-effort: the change
+/// has already committed, so a failed insert is logged rather than returned.
+pub(super) async fn audit_admin(
+    state: &AppState,
+    principal: AdminPrincipal,
+    headers: &HeaderMap,
+    db: &str,
+    action: &str,
+    summary: serde_json::Value,
+) {
+    if !state.config.audit_log_enabled {
+        return;
+    }
+    let actor = match principal {
+        AdminPrincipal::Key => "admin-key".to_string(),
+        AdminPrincipal::Session => "admin-session".to_string(),
+        AdminPrincipal::User => {
+            let resolved = match bearer_value(headers) {
+                Ok(token) => auth::resolve_bearer(&state.pool, token).await.ok(),
+                Err(_) => None,
+            };
+            match resolved {
+                Some(auth::Principal::User { user_id, .. }) => user_id,
+                _ => "admin-user".to_string(),
+            }
+        }
+    };
+    if let Err(error) =
+        crate::audit::write_admin_action(&state.pool, db, action, &actor, &summary).await
+    {
+        tracing::error!(error = %error, db = %db, action = %action, "admin audit write failed");
+    }
 }
 
 #[derive(Serialize)]

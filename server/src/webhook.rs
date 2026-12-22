@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,8 +21,9 @@ use rand::Rng;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::Serialize;
-use sqlx::PgPool;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{Connection, PgConnection, PgPool};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::db::now_ms;
@@ -47,10 +49,15 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// permit for at most [`DELIVERY_TIMEOUT`], not for its whole batch.
 const DELIVERY_CONCURRENCY: usize = 32;
 
+/// Permits out of [`DELIVERY_CONCURRENCY`] that only a webhook whose last
+/// attempt succeeded may use (RT-223), so any number of hanging receivers
+/// cannot occupy the whole pool.
+const HEALTHY_RESERVED: usize = 8;
+
 /// Maximum rows of one webhook selected per dispatch tick (RT-130). Bounds how
 /// long one webhook's task can hold a global permit: at worst
-/// `DRAIN_ROWS_PER_WEBHOOK × DELIVERY_TIMEOUT`. Later batches wait for the next
-/// tick, so throughput is unaffected — only the per-task hold is capped.
+/// `DRAIN_ROWS_PER_WEBHOOK × DELIVERY_TIMEOUT`. A clean full batch asks for an
+/// immediate redispatch (RT-228), so the cap does not limit throughput.
 const DRAIN_ROWS_PER_WEBHOOK: i64 = 10;
 
 /// Retention window for delivered outbox rows (IMP-038), the code default of
@@ -74,41 +81,60 @@ const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` (0 disables the old tag).
 const DEFAULT_SECRET_OVERLAP_MS: i64 = 24 * 3600 * 1000;
 
-/// Reads `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (whole days; 0 disables the
-/// sweep), falling back to [`DEFAULT_DELIVERY_RETENTION_MS`]. Junk values keep
-/// the default rather than silently disabling retention.
-fn delivery_retention_ms() -> i64 {
-    match std::env::var("RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS") {
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(0) => 0,
-            Ok(days) => (days as i64).saturating_mul(24 * 3600 * 1000),
-            Err(_) => DEFAULT_DELIVERY_RETENTION_MS,
-        },
-        Err(_) => DEFAULT_DELIVERY_RETENTION_MS,
+/// Parses a whole-number webhook knob into milliseconds. Unset or blank is
+/// `Ok(None)` (use the default); junk is an error naming the knob (IMP-063).
+pub fn parse_duration_knob(
+    name: &str,
+    raw: Option<&str>,
+    unit_ms: i64,
+) -> Result<Option<i64>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<u64>()
+        .map(|n| Some(i64::try_from(n).unwrap_or(i64::MAX).saturating_mul(unit_ms)))
+        .map_err(|_| format!("{name} must be a non-negative whole number (got '{raw}')"))
+}
+
+/// Reads a webhook knob from the environment. A junk value logs a warning and
+/// keeps `default_ms` rather than silently disabling anything.
+fn duration_knob(name: &str, unit_ms: i64, default_ms: i64) -> i64 {
+    let raw = std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    match parse_duration_knob(name, raw.as_deref(), unit_ms) {
+        Ok(value) => value.unwrap_or(default_ms),
+        Err(err) => {
+            tracing::warn!(default_ms, "{err}; using the default");
+            default_ms
+        }
     }
 }
 
-/// Reads `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` (whole minutes; 0 disables the
-/// old-secret tag), falling back to [`DEFAULT_SECRET_OVERLAP_MS`].
+/// `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` in milliseconds (0 disables the
+/// sweep), default [`DEFAULT_DELIVERY_RETENTION_MS`].
+fn delivery_retention_ms() -> i64 {
+    duration_knob(
+        "RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS",
+        24 * 3600 * 1000,
+        DEFAULT_DELIVERY_RETENTION_MS,
+    )
+}
+
+/// `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` in milliseconds (0 disables the
+/// old-secret tag), default [`DEFAULT_SECRET_OVERLAP_MS`].
 fn secret_overlap_ms() -> i64 {
-    match std::env::var("RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES") {
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(0) => 0,
-            Ok(mins) => (mins as i64).saturating_mul(60 * 1000),
-            Err(_) => DEFAULT_SECRET_OVERLAP_MS,
-        },
-        Err(_) => DEFAULT_SECRET_OVERLAP_MS,
-    }
+    duration_knob(
+        "RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES",
+        60 * 1000,
+        DEFAULT_SECRET_OVERLAP_MS,
+    )
 }
 
 /// Poll interval for the delivery worker. Short enough that a freshly-enqueued
 /// row is picked up promptly; long enough that an idle worker does not spin.
 const WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Maximum deliveries processed per `drain_once` pass. Bounds the work per tick
-/// so the worker stays responsive to new rows and never monopolizes a
-/// connection.
-const DRAIN_BATCH: i64 = 50;
+/// Maximum rows selected per dispatch pass: a full batch for every permit.
+const DRAIN_BATCH: i64 = DELIVERY_CONCURRENCY as i64 * DRAIN_ROWS_PER_WEBHOOK;
 
 /// Truncation ceiling for `last_error` so a verbose upstream response body
 /// cannot bloat the deliveries table.
@@ -224,8 +250,12 @@ const BLOCKED_V4_NETS: &[(Ipv4Addr, u8)] = &[
     // RFC2544 benchmarking; used by some VPNs and sandboxes as an internal
     // range.
     (Ipv4Addr::new(198, 18, 0, 0), 15),
+    // IETF protocol assignments (RFC6890).
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
     // Multicast.
     (Ipv4Addr::new(224, 0, 0, 0), 4),
+    // Reserved for future use (RFC1112).
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
     // Broadcast.
     (Ipv4Addr::new(255, 255, 255, 255), 32),
 ];
@@ -265,6 +295,11 @@ fn is_blocked_v6(v: Ipv6Addr) -> bool {
     if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 0x0001 {
         return true;
     }
+    // ::ffff:0:a.b.c.d/96 — SIIT translated addresses (RFC2765), and
+    // 2001::/32 — Teredo. Both tunnel or translate to an embedded IPv4.
+    if seg[..6] == [0, 0, 0, 0, 0xffff, 0] || seg[..2] == [0x2001, 0] {
+        return true;
+    }
     // 64:ff9b::/96 — stateless NAT64. The last 32 bits carry the literal IPv4
     // the translator maps to — extract and re-check it against the V4 table so
     // `64:ff9b::a9fe:a9fe` (169.254.169.254) cannot smuggle the metadata IP
@@ -284,6 +319,8 @@ fn is_blocked_v6(v: Ipv6Addr) -> bool {
         || v.is_unspecified()
         // fe80::/10 — link-local.
         || v.is_unicast_link_local()
+        // fec0::/10 — deprecated site-local.
+        || (seg[0] & 0xffc0) == 0xfec0
         // ff00::/8 — multicast.
         || v.is_multicast()
         // fc00::/7 — unique-local (RFC4193), the IPv6 RFC1918 analog.
@@ -626,6 +663,10 @@ impl Drop for InFlightGuard {
 /// receiver holds only its own webhook's task, and a webhook with a task still
 /// running is skipped until that task finishes.
 ///
+/// Selection is round-robin over webhooks (every webhook's oldest row before
+/// any webhook's second, RT-220), and [`HEALTHY_RESERVED`] permits are kept for
+/// webhooks whose last attempt succeeded (RT-223).
+///
 /// Two round-4 bounds keep one bad webhook from starving the pool (RT-130):
 /// each task holds its permit across at most [`DRAIN_ROWS_PER_WEBHOOK`] rows,
 /// and a failed attempt ends the task — the webhook's head row enters retry
@@ -638,6 +679,12 @@ struct Dispatcher {
     overlap_ms: i64,
     in_flight: Arc<Mutex<HashSet<i64>>>,
     permits: Arc<Semaphore>,
+    reserved: Arc<Semaphore>,
+    /// Webhooks whose last attempt by this process succeeded.
+    healthy: Arc<Mutex<HashSet<i64>>>,
+    /// Signalled when a clean batch leaves work that need not wait for the next
+    /// poll (RT-228).
+    redispatch: Arc<Notify>,
 }
 
 impl Dispatcher {
@@ -648,7 +695,10 @@ impl Dispatcher {
             allow_http,
             overlap_ms: secret_overlap_ms(),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
-            permits: Arc::new(Semaphore::new(DELIVERY_CONCURRENCY)),
+            permits: Arc::new(Semaphore::new(DELIVERY_CONCURRENCY - HEALTHY_RESERVED)),
+            reserved: Arc::new(Semaphore::new(HEALTHY_RESERVED)),
+            healthy: Arc::new(Mutex::new(HashSet::new())),
+            redispatch: Arc::new(Notify::new()),
         }
     }
 
@@ -673,16 +723,25 @@ impl Dispatcher {
             .iter()
             .copied()
             .collect();
+        let healthy: Vec<i64> = self
+            .healthy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
         let rows: Vec<DueRow> = sqlx::query_as(
-            "WITH blocked(webhook_id) AS (                  SELECT DISTINCT webhook_id FROM rtdb.webhook_deliveries                  WHERE status IN ('pending', 'retrying') AND next_attempt > $1              ),              candidates AS (                  SELECT d.id, d.webhook_id, d.next_attempt,                         w.url, w.secret, w.previous_secret, w.rotated_at,                         d.payload, d.attempts,                         ROW_NUMBER() OVER (PARTITION BY d.webhook_id                             ORDER BY d.id) AS rn                  FROM rtdb.webhook_deliveries d                  JOIN rtdb.webhooks w ON w.id = d.webhook_id                  WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1                    AND w.enabled AND d.webhook_id <> ALL($3)                    AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4))                    AND d.webhook_id NOT IN (SELECT webhook_id FROM blocked)              )              SELECT id, webhook_id, url, secret, previous_secret, rotated_at, payload, attempts              FROM candidates              WHERE rn <= $5              ORDER BY id              LIMIT $2",
+            "WITH blocked(webhook_id) AS (                  SELECT DISTINCT webhook_id FROM rtdb.webhook_deliveries                  WHERE status IN ('pending', 'retrying') AND next_attempt > $1              ),              candidates AS (                  SELECT d.id, d.webhook_id, d.next_attempt,                         w.url, w.secret, w.previous_secret, w.rotated_at,                         d.payload, d.attempts,                         ROW_NUMBER() OVER (PARTITION BY d.webhook_id                             ORDER BY d.id) AS rn                  FROM rtdb.webhook_deliveries d                  JOIN rtdb.webhooks w ON w.id = d.webhook_id                  WHERE d.status IN ('pending', 'retrying') AND d.next_attempt <= $1                    AND w.enabled AND d.webhook_id <> ALL($3)                    AND ($4::bigint[] IS NULL OR d.webhook_id = ANY($4))                    AND d.webhook_id NOT IN (SELECT webhook_id FROM blocked)              )              SELECT id, webhook_id, url, secret, previous_secret, rotated_at, payload, attempts              FROM candidates              WHERE rn <= $5              ORDER BY rn, (webhook_id = ANY($6)) DESC, id              LIMIT $2",
         )
         .bind(now_ms())
         .bind(DRAIN_BATCH)
         .bind(&busy)
         .bind(only)
         .bind(DRAIN_ROWS_PER_WEBHOOK)
+        .bind(&healthy)
         .fetch_all(&self.pool)
         .await?;
+        let saturated = Arc::new(AtomicBool::new(rows.len() as i64 == DRAIN_BATCH));
 
         let mut by_webhook: Vec<(i64, Vec<DueRow>)> = Vec::new();
         for row in rows {
@@ -694,8 +753,15 @@ impl Dispatcher {
 
         let mut handles = Vec::with_capacity(by_webhook.len());
         for (webhook_id, group) in by_webhook {
-            let Ok(permit) = self.permits.clone().try_acquire_owned() else {
-                break;
+            let reserved = healthy
+                .contains(&webhook_id)
+                .then(|| self.reserved.clone().try_acquire_owned().ok())
+                .flatten();
+            let Some(permit) = reserved.or_else(|| self.permits.clone().try_acquire_owned().ok())
+            else {
+                // A later webhook may still qualify for a reserved permit.
+                saturated.store(true, Ordering::Relaxed);
+                continue;
             };
             self.in_flight
                 .lock()
@@ -710,21 +776,43 @@ impl Dispatcher {
             let client = self.client.clone();
             let allow_http = self.allow_http;
             let overlap_ms = self.overlap_ms;
+            let healthy = self.healthy.clone();
+            let redispatch = self.redispatch.clone();
+            let saturated = saturated.clone();
             handles.push(tokio::spawn(async move {
-                let _guard = guard;
-                for (n, row) in group.into_iter().enumerate() {
+                let full = group.len() as i64 >= DRAIN_ROWS_PER_WEBHOOK;
+                let mut clean = true;
+                for (n, mut row) in group.into_iter().enumerate() {
                     // Rows after the first were selected before earlier ones
-                    // finished; pausing the webhook must stop those too.
-                    if n > 0 && !webhook_enabled(&pool, row.1).await {
+                    // finished: a pause, URL edit or secret rotation must
+                    // reach them too (RT-227).
+                    if n > 0 && !refresh_target(&pool, &mut row).await {
+                        clean = false;
                         break;
                     }
-                    if !deliver_one(&pool, &client, allow_http, overlap_ms, row).await {
+                    let ok = deliver_one(&pool, &client, allow_http, overlap_ms, row).await;
+                    {
+                        let mut set = healthy.lock().unwrap_or_else(|e| e.into_inner());
+                        if ok {
+                            set.insert(webhook_id);
+                        } else {
+                            set.remove(&webhook_id);
+                        }
+                    }
+                    if !ok {
                         // The failed attempt's retry backoff now blocks this
                         // webhook's remaining rows via the head-of-line
                         // clause (RT-133): stopping here keeps later events
                         // from overtaking the retrying head.
+                        clean = false;
                         break;
                     }
+                }
+                // Release before signalling, so the redispatch sees this
+                // webhook as free.
+                drop(guard);
+                if clean && (full || saturated.load(Ordering::Relaxed)) {
+                    redispatch.notify_one();
                 }
             }));
         }
@@ -732,16 +820,30 @@ impl Dispatcher {
     }
 }
 
-/// Whether webhook `id` still exists and is enabled. A read error counts as
-/// enabled so a database blip never silently drops queued deliveries.
-async fn webhook_enabled(pool: &PgPool, id: i64) -> bool {
-    match sqlx::query_scalar::<_, bool>("SELECT enabled FROM rtdb.webhooks WHERE id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-    {
-        Ok(enabled) => enabled.unwrap_or(false),
-        Err(_) => true,
+/// Re-reads the webhook's URL and secrets into `row`. Returns `false` when the
+/// webhook is paused or gone, or cannot be read: the row then stays queued.
+async fn refresh_target(pool: &PgPool, row: &mut DueRow) -> bool {
+    type Target = (String, Option<String>, Option<String>, Option<i64>);
+    let target: Result<Option<Target>, sqlx::Error> = sqlx::query_as(
+        "SELECT url, secret, previous_secret, rotated_at FROM rtdb.webhooks \
+         WHERE id = $1 AND enabled",
+    )
+    .bind(row.1)
+    .fetch_optional(pool)
+    .await;
+    match target {
+        Ok(Some((url, secret, previous_secret, rotated_at))) => {
+            row.2 = url;
+            row.3 = secret;
+            row.4 = previous_secret;
+            row.5 = rotated_at;
+            true
+        }
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(webhook_id = row.1, error = %err, "webhook: re-read target failed");
+            false
+        }
     }
 }
 
@@ -852,10 +954,11 @@ async fn deliver_one(
     if outcome
         && let Err(err) = sqlx::query(
             "UPDATE rtdb.webhook_deliveries \
-             SET status = 'delivered', last_error = NULL \
+             SET status = 'delivered', last_error = NULL, next_attempt = $2 \
              WHERE id = $1",
         )
         .bind(id)
+        .bind(now_ms())
         .execute(pool)
         .await
     {
@@ -869,12 +972,13 @@ async fn deliver_one(
 async fn mark_failed(pool: &PgPool, id: i64, attempts: i32, last_error: String) {
     if let Err(err) = sqlx::query(
         "UPDATE rtdb.webhook_deliveries \
-         SET attempts = $2, status = 'failed', last_error = $3 \
+         SET attempts = $2, status = 'failed', last_error = $3, next_attempt = $4 \
          WHERE id = $1",
     )
     .bind(id)
     .bind(attempts + 1)
     .bind(&last_error)
+    .bind(now_ms())
     .execute(pool)
     .await
     {
@@ -977,6 +1081,11 @@ impl TestDispatcher {
     pub async fn tick(&self, only: &[i64]) -> Result<Vec<JoinHandle<()>>, RtDbError> {
         self.dispatcher.dispatch(Some(only)).await
     }
+
+    /// Resolves once a finished task has asked for an immediate redispatch.
+    pub async fn redispatch_requested(&self) {
+        self.dispatcher.redispatch.notified().await;
+    }
 }
 
 /// Test support: runs the delivery path for one row without the due-row
@@ -1069,6 +1178,88 @@ pub async fn prune_delivered_deliveries(
 /// worker. Runs until the process exits (the task is `tokio::spawn`ed at boot
 /// when webhooks are enabled). `allow_http` is `Config::webhook_allow_http`.
 pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
+    delivery_loop(pool, allow_http, None).await;
+}
+
+/// The `RTDB_MULTI_INSTANCE` form of [`run_delivery_worker_with`] (RT-224):
+/// only the replica holding the [`DeliveryLease`] dispatches, so each row is
+/// delivered by one replica. The others take over when the holder's session
+/// ends.
+pub async fn run_leased_delivery_worker(pool: PgPool, allow_http: bool) {
+    let lease = DeliveryLease::new(delivery_lease_key());
+    delivery_loop(pool, allow_http, Some(lease)).await;
+}
+
+/// Advisory-lock key of the delivery lease (advisory locks are already scoped
+/// to one Postgres database).
+fn delivery_lease_key() -> i64 {
+    let hex = crate::db::sha256_hex("rtdb-webhook-delivery\0");
+    u64::from_str_radix(&hex[..16], 16).unwrap_or(0) as i64
+}
+
+/// Bound on each round trip of the lease connection.
+const LEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A session advisory lock on a dedicated connection. Dropping it closes the
+/// session, which releases the lock.
+pub struct DeliveryLease {
+    key: i64,
+    conn: Option<PgConnection>,
+    held: bool,
+}
+
+impl DeliveryLease {
+    pub fn new(key: i64) -> Self {
+        Self {
+            key,
+            conn: None,
+            held: false,
+        }
+    }
+
+    /// Whether this process holds the lock now, taking it if it is free. Any
+    /// connection error gives the lease up until a later call.
+    pub async fn acquire_or_verify(&mut self, options: &PgConnectOptions) -> bool {
+        match tokio::time::timeout(LEASE_TIMEOUT, self.probe(options)).await {
+            Ok(Ok(held)) => held,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "webhook delivery lease probe failed");
+                self.conn = None;
+                self.held = false;
+                false
+            }
+            Err(_) => {
+                tracing::warn!("webhook delivery lease probe timed out");
+                self.conn = None;
+                self.held = false;
+                false
+            }
+        }
+    }
+
+    async fn probe(&mut self, options: &PgConnectOptions) -> Result<bool, sqlx::Error> {
+        if self.conn.is_none() {
+            self.held = false;
+        }
+        let conn = match &mut self.conn {
+            Some(conn) => conn,
+            None => self.conn.insert(PgConnection::connect_with(options).await?),
+        };
+        if self.held {
+            // The lock lives as long as the session does; never re-take it
+            // (session advisory locks stack).
+            conn.ping().await?;
+        } else {
+            self.held = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(self.key)
+                .fetch_one(conn)
+                .await?;
+        }
+        Ok(self.held)
+    }
+}
+
+async fn delivery_loop(pool: PgPool, allow_http: bool, mut lease: Option<DeliveryLease>) {
     let client = match build_delivery_client() {
         Ok(c) => c,
         Err(err) => {
@@ -1081,6 +1272,12 @@ pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
     let retention_ms = delivery_retention_ms();
     let mut last_sweep = tokio::time::Instant::now();
     loop {
+        if let Some(lease) = lease.as_mut()
+            && !lease.acquire_or_verify(&pool.connect_options()).await
+        {
+            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
+            continue;
+        }
         if let Err(err) = dispatcher.dispatch(None).await {
             tracing::warn!(error = %err, "webhook delivery drain failed");
         }
@@ -1098,7 +1295,10 @@ pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
             }
             last_sweep = tokio::time::Instant::now();
         }
-        tokio::time::sleep(WORKER_POLL_INTERVAL).await;
+        tokio::select! {
+            () = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
+            () = dispatcher.redispatch.notified() => {}
+        }
     }
 }
 
@@ -1332,7 +1532,7 @@ pub async fn edit_webhook(
         q.push_bind(t);
         need_comma = true;
     }
-    if let Some(ev) = events {
+    if let Some(ev) = events.map(normalize_events) {
         if need_comma {
             q.push(", ");
         }

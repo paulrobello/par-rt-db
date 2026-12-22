@@ -6,6 +6,10 @@
 //! the mutate/scheduled/workflow paths. The other durable-write arms
 //! (ttl/migrate/merge) keep the best-effort post-commit tap via
 //! `write_audit_rows`.
+//!
+//! Admin control-plane mutations share the table (IMP-069, see
+//! [`write_admin_action`]): `source = "admin"`, `table = "_admin"`, `op` is the
+//! action name and `doc_id` holds a JSON summary of the change.
 
 use sqlx::PgPool;
 
@@ -71,6 +75,30 @@ pub async fn write_audit_rows(
 ) -> Result<(), RtDbError> {
     let mut conn = pool.acquire().await?;
     write_audit_rows_on(&mut conn, db, owner, source, ops).await
+}
+
+/// Inserts one row for an admin control-plane mutation. `db` is the target
+/// database, or `*` for an instance-wide action; `summary` must never carry a
+/// secret.
+pub async fn write_admin_action(
+    pool: &PgPool,
+    db: &str,
+    action: &str,
+    principal: &str,
+    summary: &serde_json::Value,
+) -> Result<(), RtDbError> {
+    sqlx::query(
+        "INSERT INTO rtdb.audit_log (ts_ms, db, tbl, op, doc_id, principal, source) \
+         VALUES ($1, $2, '_admin', $3, $4, $5, 'admin')",
+    )
+    .bind(now_ms())
+    .bind(db)
+    .bind(action)
+    .bind(summary.to_string())
+    .bind(principal)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// One row of the audit log, in the shape served by `GET /admin/audit`.

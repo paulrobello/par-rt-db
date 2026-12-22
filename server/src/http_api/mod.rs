@@ -9,12 +9,12 @@
 
 use std::sync::Arc;
 
-use axum::RequestExt;
+use axum::body::Bytes;
 use axum::extract::{
     DefaultBodyLimit, Form, FromRequest, FromRequestParts, Path, Query, Request, State,
 };
-use axum::http::HeaderMap;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -165,6 +165,9 @@ async fn authed(
     authorize(&state.pool, &principal, db).await?;
     Ok(principal)
 }
+
+/// axum's `DefaultBodyLimit` default, which every `ApiJson` route runs under.
+const JSON_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Like `axum::Json`, but maps deserialization failures (unknown fields,
 /// unknown enum tags, malformed JSON) to the `RtDbError` wire envelope with
@@ -494,12 +497,20 @@ where
     type Rejection = RtDbError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        // `with_limited_body` applies the route's body limit; buffering the
+        // The `Bytes` extractor applies the route's body limit; buffering the
         // body any other way here would read past it.
-        let (parts, body) = req.with_limited_body().into_parts();
-        let bytes = axum::body::to_bytes(body, usize::MAX)
+        let (parts, body) = req.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
-            .map_err(|_| RtDbError::bad_request("Failed to buffer the request body"))?;
+            .map_err(|rejection| {
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    RtDbError::payload_too_large(format!(
+                        "request body exceeds the {JSON_BODY_LIMIT_BYTES}-byte limit"
+                    ))
+                } else {
+                    RtDbError::bad_request("Failed to buffer the request body")
+                }
+            })?;
         if let Some(site) = nul_site(&bytes)
             && !site.in_doc_body()
         {
