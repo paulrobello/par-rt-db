@@ -7,7 +7,7 @@
     },
     "dashboard": {
       "name": "@par-rt-db/dashboard",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "dependencies": {
         "@parcom/par-rt-db": "workspace:*",
         "react": "^19.3.1",
@@ -43,7 +43,7 @@
     },
     "ts-client": {
       "name": "@parcom/par-rt-db",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "devDependencies": {
         "@biomejs/biome": "2.6.10",
         "@testing-library/dom": "^10.4.2",
