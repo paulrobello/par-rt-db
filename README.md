@@ -449,8 +449,12 @@ most recent 100 versions). The history list (`GET /admin/db/{db}/schema/history`
 summaries newest-first; `GET /admin/db/{db}/schema/history/{version}` returns one full
 snapshot. `POST /admin/db/{db}/schema/restore` body `{ version, confirm }` — where `confirm`
 must equal the db name (the same typed guard as `delete-db`) — runs an **in-place destructive
-shape reconcile** inside the committer: it captures the outgoing schema first (so the restore
-itself is undoable), then applies the target shape. The target is held to the absolute
+shape reconcile** inside the committer: it applies the target shape and captures the outgoing
+schema only once the reconcile succeeds (a rejected restore records no history row — the
+restore itself stays undoable to the last good snapshot). A restore that would add — or make
+required again — a field that existing rows lack answers `SCHEMA_VIOLATION` and applies
+nothing, with the same exemption as push: a required field whose table declares `ttl` on it
+with a `defaultDurationMs` backfills in the same transaction. The target is held to the absolute
 `maxTablesPerDb` cap — an over-cap restore is `507 QUOTA_EXCEEDED` even when it does not
 grow the db. Data-loss caveat: restore reconciles
 schema SHAPE — dropping an index column preserves the `doc` jsonb data, so the only real data

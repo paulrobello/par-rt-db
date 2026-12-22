@@ -367,7 +367,7 @@ they can't be bypassed by a forgotten check.
 and streaming export. **par-rt-db** exposes Prometheus text on `/metrics` + JSON on
 `/admin/metrics` (throughput, p50/p95/p99, pool/WS/subscription gauges, `rtdb_build_info`), a
 realtime op feed + audit log (with `RTDB_AUDIT_LOG_ENABLED` it also records, best-effort, admin config patches, the anonymous and verified-email access toggles, allowlist add/remove and token revocation as `source="admin"` rows) + webhooks (at-least-once delivery; every POST carries
-`X-Rtdb-Delivery-Id`, one webhook's deliveries keep their strict order even under retries (per-webhook delivery concurrency is bounded; different webhooks drain concurrently), an `events` list containing `*` is normalized to `["*"]`, delivery selection is round-robin across webhooks with permits reserved for healthy ones so hanging endpoints cannot starve the rest, URL/secret/pause edits reach a running batch, only the lease holder delivers under `RTDB_MULTI_INSTANCE`, and terminal delivery rows prune — delivered after `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (default 7, 0 keeps forever) and failed after 30 days), self-checking invalidation counters
+`X-Rtdb-Delivery-Id`, one webhook's deliveries keep their strict order even under retries (per-webhook delivery concurrency is bounded; different webhooks drain concurrently), an `events` list containing `*` is normalized to `["*"]`, delivery selection is round-robin across webhooks with permits reserved for healthy ones (health is stored per webhook and survives restarts; untried webhooks keep a floor of the reserve) so hanging endpoints cannot starve the rest, URL/secret/pause edits reach a running batch, only the lease holder delivers under `RTDB_MULTI_INSTANCE`, and terminal delivery rows prune — delivered after `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` (default 7, 0 keeps forever) and failed after 30 days), self-checking invalidation counters
 (`rtdb_subs_skips_total` / `reruns` / `missed_pushes`, #21), and an operator dashboard.
 
 **Tradeoff:** Convex's cloud observability is richer and managed; par-rt-db gives standard
@@ -480,8 +480,11 @@ authoritative; the shape of the larger builds:
   `patch`/`replace`/`delete`/`upsert`-update → `NotFound`/404; updates keep the
   stored owner). Model B (`collaboratorsField` — owner OR collaborator) and model C
   (`authorize` — a general `FilterExpr` predicate over doc fields + `$user`/`$email`
-  principal markers; pre-check + auto-stamp `$user` fields + post-write verify on every
-  row-writing step, `ownerField` parity) have shipped, mirrored across all six clients.
+  principal markers; pre-check + post-write verify on every row-writing step, `ownerField`
+  parity) have shipped, mirrored across all six clients. `$user`-compared fields under
+  `authorize` are stamped on insert and `upsert`-insert only; updates keep the stored
+  value (a caller admitted by another predicate branch cannot claim the row by writing
+  it), an unset field stays unset, and only a bypass principal reassigns one.
   `ExpectVersion`/`ExpectAbsent` side-channel closed (2026-08-03).
 
 The seven implementations share one wire contract across db-side `filter()`, full-text search,

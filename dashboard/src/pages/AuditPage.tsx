@@ -67,6 +67,13 @@ function opBadgeClass(op: string): string {
       return s.badgeReplace;
     case "delete":
       return s.badgeDelete;
+    case "config":
+    case "verified-email-access":
+    case "anonymous-access":
+    case "allowlist-add":
+    case "allowlist-remove":
+    case "revoke-token":
+      return s.badgeAdmin;
     default:
       return "";
   }

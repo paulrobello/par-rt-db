@@ -213,3 +213,7 @@
   color: var(--error);
   border-color: var(--error);
 }
+.badgeAdmin {
+  color: var(--accent);
+  border-color: var(--accent);
+}
