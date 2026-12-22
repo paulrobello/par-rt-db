@@ -5,7 +5,7 @@ All notable changes to par-rt-db will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 All packages version in lockstep (see [`docs/RELEASING.md`](docs/RELEASING.md)):
-one version for the whole protocol surface, currently `1.0.5`. `swift-client`
+one version for the whole protocol surface. `swift-client`
 carries no manifest version — the repo's release tag is its version.
 
 Feature entries cross-reference the rows in
@@ -35,7 +35,6 @@ Adversarial round-5 fix train (33 findings on build `04c845d0`; report: par-arti
 - Webhook delivery is fair under backlog: candidates order round-robin over webhooks, permits stay reserved for healthy receivers, url/secrets/pause re-read per row, clean full batches redispatch immediately, delivered rows stamp their delivery time, edits normalize `events`, the SSRF denylist covers special-use ranges, malformed delivery knobs warn with the knob name, and under `RTDB_MULTI_INSTANCE` only the lease holder delivers (`webhook.rs`, `f7707e0`).
 - An idempotency key is marked only after the rate check admits it, so a rate-limited mutate no longer exempts its key on resubmit; bulk delete refuses `insertOnly` tables with `SCHEMA_VIOLATION`; the admin access-toggle PATCH routes reject unknown JSON fields; bodies over 2 MiB answer `413 PAYLOAD_TOO_LARGE` naming the limit (`rate_limit.rs`, `http_api/`, `committer/arms/bulk.rs`, `a77c9fd`).
 - Interrupted backups leave no truncated dump listed as current (atomic `.partial` + rename); GIF data without an image frame answers `NotImage`; image transforms honor EXIF orientation; withheld or failed live-query pushes mark the subscription dirty and retry with backoff; export/import keeps soft-deleted rows deleted (`backup.rs`, `image_transform.rs`, `subs/mod.rs`, `snapshot.rs`, `7d31ec0`).
-- Schema/restore that drops a table prunes and revokes scoped-token allowlists in the same transaction; adding a required field over rows lacking it answers `SCHEMA_VIOLATION` unless the same push declares ttl on the field (its backfill is synchronous); schedule and workflow creates validate their step tables against the schema; `renameTable` moves webhook table filters; dropped tables disable their webhooks; restore-schema rejects unknown body fields (`ddl.rs`, `scheduler.rs`, `workflows.rs`, `committer/arms/migrate.rs`, `admin/schema_ops.rs`, `c74d346`).
 - Schema/restore that drops a table prunes and revokes scoped-token allowlists in the same transaction; adding a required field over rows lacking it answers `SCHEMA_VIOLATION` unless the same push declares ttl on the field (its backfill is synchronous); schedule and workflow creates validate their step tables against the schema; `renameTable` moves webhook table filters; dropped tables disable their webhooks; restore-schema rejects unknown body fields (`ddl.rs`, `scheduler.rs`, `workflows.rs`, `committer/arms/migrate.rs`, `admin/schema_ops.rs`, `c74d346`).
 - Round-5 follow-ups: `schedule`/`startWorkflow` steps inside a mutate transaction now reject undeclared tables like standalone creates (`txn/auth.rs`, `c8542c4b`); a schema/restore applying the same required-field rule as push answers `SCHEMA_VIOLATION` over rows that lack the field (same ttl exemption, and a rejected restore captures no history row) (`ddl.rs`, `committer/arms/schema.rs`, `ad99741c`); on `authorize`-rule tables without `ownerField`, updates no longer stamp the caller's id into `$user`-compared fields — a caller admitted by another predicate branch can no longer claim the row by writing it (`txn/stamp.rs`, `txn/steps.rs`, `7880aaa4`); webhook health is stored per webhook (`rtdb.webhooks.last_attempt_ok`, bootstrap v3) so reserved delivery permits survive restarts, with untried webhooks keeping a floor of the reserve (`webhook.rs`, `db/bootstrap.rs`, `27d30b73`); the dashboard audit page styles admin audit ops (`72e8631d`); `$email`-compared `authorize` fields stamp the caller's authenticated email on insert and survive foreign updates, matching the `$user` rule (`a5074ec3`).
 
@@ -2485,7 +2484,7 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...v1.1.0
 [1.0.5]: https://github.com/paulrobello/par-rt-db/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/paulrobello/par-rt-db/compare/v1.0.3...v1.0.4
