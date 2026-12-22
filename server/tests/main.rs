@@ -29,6 +29,7 @@ mod adv_r4_webhook;
 mod adv_r4_ws;
 mod adv_r5_audit;
 mod adv_r5_auth;
+mod adv_r5_followups;
 mod adv_r5_lifecycle;
 mod adv_r5_limits;
 mod adv_r5_schema;
