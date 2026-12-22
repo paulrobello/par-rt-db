@@ -676,6 +676,16 @@ pub(crate) fn compile_vector_search(
         ));
         binds.push(EqBind::Text(uid.to_string()));
     }
+    // PA-008 (RT-292): scope fragment on vector ranking — an owner-scoped token
+    // sees only rows whose ownerField equals the scope, exactly as the tsquery
+    // search tail and the query window do. The ownerless-table 403 is already
+    // enforced by authorize_owner_scope_table in compile_query before dispatch.
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let ph = start + binds.len();
+        extra.push_str(" AND ");
+        extra.push_str(&row_auth_predicate_body(owner_field, None, ph));
+        binds.push(EqBind::Text(scope.to_string()));
+    }
     if let Some(frag) = authorize_predicate_body(table_def, ctx, start, &mut binds)? {
         extra.push_str(" AND ");
         extra.push_str(&frag);
@@ -935,6 +945,16 @@ pub(crate) fn compile_hybrid_search(
             ph,
         ));
         auth_binds.push(EqBind::Text(uid.to_string()));
+    }
+    // PA-008 (RT-293): scope fragment on hybrid ranking — an owner-scoped token
+    // sees only rows whose ownerField equals the scope, matching the tsquery
+    // search tail, vectorSearch and the query window. The ownerless-table 403 is
+    // enforced by authorize_owner_scope_table in compile_query before dispatch.
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let ph = auth_start + auth_binds.len();
+        auth_clause.push_str(" AND ");
+        auth_clause.push_str(&row_auth_predicate_body(owner_field, None, ph));
+        auth_binds.push(EqBind::Text(scope.to_string()));
     }
     if let Some(frag) = authorize_predicate_body(table_def, ctx, auth_start, &mut auth_binds)? {
         auth_clause.push_str(" AND ");

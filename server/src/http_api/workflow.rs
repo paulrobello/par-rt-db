@@ -74,6 +74,11 @@ pub(crate) async fn authorize_run_scope(
     id: &str,
 ) -> Result<(), RtDbError> {
     let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    // PA-008 (RT-311): an owner-scoped token is refused on workflow cancel —
+    // resuming/cancelling a run drives its bypass-principal writes, the same
+    // hazard that refuses POST /api/workflows start. Refuse before the early
+    // tables-return (an owner-scoped token has tables=None).
+    crate::auth::refuse_owner_scope_control_flow(&ctx)?;
     if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
         return Ok(());
     }
@@ -91,7 +96,6 @@ pub(crate) async fn authorize_run_scope(
             tracing::error!(error = %err, db, %id, "failed to deserialize workflow spec");
             RtDbError::internal("failed to read workflow spec")
         })?;
-        crate::auth::refuse_owner_scope_control_flow(&ctx)?;
         crate::txn::authorize_spec_tables(&ctx, &spec)?;
     }
     Ok(())
@@ -189,6 +193,9 @@ pub(crate) async fn signal_workflow_handler(
 ) -> Result<Json<SignalWorkflowResponse>, RtDbError> {
     let principal = authed(&state, &headers, &body.db).await?;
     check_http_rate_limits(&state, &principal, &body.db, 1).await?;
+    // PA-008 (RT-311): the owner-scope refusal for signal lives in
+    // `workflows::signal_guarded`, the shared chokepoint for this HTTP handler
+    // and the WS `SignalWorkflow` arm, so both transports are covered.
     workflows::signal_guarded(&state, &principal, &body.db, &id, &body.name, body.payload).await?;
     Ok(Json(SignalWorkflowResponse { delivered: true }))
 }

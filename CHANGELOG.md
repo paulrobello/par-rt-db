@@ -13,6 +13,22 @@ Feature entries cross-reference the rows in
 contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
+## [Unreleased]
+
+### Fixed
+
+- **rust-client** no longer sends loopback requests (or their bearer token) through an `http_proxy`: `RtDbHttpClient`/`RtDbAdminClient` build their reqwest client with `.no_proxy()` for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`, including IPv4-mapped forms), and `RtDbHttpClient` gains a `from_parts` client-injection constructor. Remote hosts keep reqwest's proxy behavior (`rust-client/src/http_common.rs`, `http/client.rs`, `admin/mod.rs`, `0a1942e`; filed by kanban-tui adversarial review).
+- **rust-client** WebSocket reconnect/subscription fixes: dropping one of two handles for the same query no longer sends a wire unsubscribe that kills the surviving subscription; the backoff attempt counter resets after a successful session and handle drops during backoff are applied rather than lost; and a transient `authErr` during the handshake (any code other than `Unauthorized`/`Forbidden`) retries instead of permanently stopping reconnects (`rust-client/src/ws/driver.rs`, `ws/server_msg.rs`, `8bbfdc4`; filed by kanban-tui adversarial review).
+
+Adversarial round-6 fix train (11 findings on build `206a17bd` / v1.1.0, all in the PA-008 owner-scoped-token boundary; report: par-artifacts `01a29fa5`):
+
+- **Read paths now apply the owner scope** (RT-291/RT-292/RT-293/RT-294): the durable change feed over HTTP (`http_api/changes.rs`) and WebSocket (`ws_feed.rs`) and the `vectorSearch`/`hybridSearch` terminals (`query/search.rs`) filtered rows only by the machine-token table allowlist, not the owner scope, so an owner-scoped token read every owner's rows (and ownerless-table rows) through those surfaces. All four now apply the same owner-scope row predicate and ownerless-table refusal as `/api/query`: the feed shares one `op_visible_to_owner_scope` helper (ownerless-table ops and foreign-owner post-images are omitted, as are deletes whose row a scoped token could never see), and the search terminals append the `ownerField = scope` predicate the query window and tsquery tail already carried.
+- **Control-flow surfaces refuse owner-scoped tokens unconditionally** (RT-310/RT-311/RT-312): `refuse_owner_scope_control_flow` was gated behind a non-empty tables allowlist, so an owner-scoped token (which has no allowlist) slipped past it on external-schedule claim/finalize (`http_api/schedule.rs`), schedule manage/cancel/pause/resume (`authorize_job_scope`), and workflow signal/cancel (`http_api/workflow.rs`, `workflows.rs::signal_guarded` — the shared HTTP+WS chokepoint), letting it drive foreign jobs whose txns commit as the bypass principal. The refusal now fires regardless of the allowlist on every claim/finalize/manage/signal/cancel entry point.
+- **An owner-scope PATCH now ends the token's live subscriptions** (RT-330/RT-420): `revoke_token_subs` routed through the table-allowlist predicate with an empty allowlist, which `table_in_scope` treats as unrestricted, so it matched and ended nothing — a scoped token kept streaming foreign owners' rows after its scope changed. It now ends every subscription of the token via `all_token_keys`, and the fan-out liveness recheck (`subs/liveness.rs::token_scope`) re-reads each token's live owner scope (`auth::tokens::live_owner_many`) and drops subscriptions whose subscribe-time scope no longer matches, so the documented cross-replica "next fan-out" revocation holds on every replica (`subs/mod.rs`, `subs/liveness.rs`, `auth/tokens.rs`).
+- **Error-code and strictness parity** (RT-360, IMP-080): a standalone `POST /api/schedule` naming an undeclared table answered `400 BAD_REQUEST` while the in-txn schedule step and the workflow surfaces answered `404 NOT_FOUND`; `scheduler::enqueue` now answers the same 404 (`scheduler.rs`). `POST /admin/merge-users` gains `deny_unknown_fields`, matching every sibling admin mutation (`admin/merge.rs`).
+
+Pinned by `server/tests/adv_r6_{readscope,controlflow,revocation,lows}.rs`; the round-5 `adv_r5_schema::rt267_*` assertion was updated to the unified 404.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

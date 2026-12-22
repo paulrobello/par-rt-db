@@ -49,9 +49,9 @@ use crate::txn::WriteSet;
 
 use decide::{Decision, decide};
 use liveness::{
-    apply_principal_liveness, apply_session_liveness, apply_token_scope, end_out_of_scope,
-    out_of_scope_keys, principal_liveness, principal_may_push, session_liveness, session_may_push,
-    token_may_push, token_scope,
+    all_token_keys, apply_principal_liveness, apply_session_liveness, apply_token_scope,
+    end_out_of_scope, out_of_scope_keys, principal_liveness, principal_may_push, session_liveness,
+    session_may_push, token_may_push, token_scope,
 };
 
 pub type ConnId = u64;
@@ -516,14 +516,22 @@ impl SubscriptionManager {
         }
     }
 
-    /// PA-008: after an owner-scope change (set or clear), ends EVERY
+    /// PA-008 (RT-330): after an owner-scope change (set or clear), ends EVERY
     /// subscription of `token_id` on `db`, each with a `subscribeErr`
-    /// FORBIDDEN. An owner change alters the row filter of every subscription
+    /// FORBIDDEN. An owner change rewrites the row filter of every subscription
     /// the token registered (all were admitted under the old scope), so
-    /// clients re-subscribe under the new scope. The empty allowlist form of
-    /// `revoke_out_of_scope` is in-scope-for-nothing, which ends them all.
+    /// clients re-subscribe under the new scope. This must NOT route through
+    /// `revoke_out_of_scope(.., Some(&[]))`: the empty allowlist is treated as
+    /// unrestricted by `table_in_scope`, so it matches nothing and revokes
+    /// nothing. `all_token_keys` ends them unconditionally.
     pub(crate) async fn revoke_token_subs(&self, db: &str, token_id: &str) {
-        self.revoke_out_of_scope(db, token_id, Some(&[])).await;
+        let Some(shard) = self.shard_get(db).await else {
+            return;
+        };
+        let mut db_subs = shard.lock().await;
+        for key in all_token_keys(&db_subs, token_id) {
+            end_out_of_scope(&mut db_subs, &key);
+        }
     }
 
     pub(crate) async fn authorize_host_push(

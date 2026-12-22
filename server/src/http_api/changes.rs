@@ -36,7 +36,8 @@ pub(crate) struct ChangesQuery {
 /// change feed. Machine tokens only (the feed's consumer is HTTP-only
 /// machines/agents; user-principal per-row filtering is future work). Op
 /// filtering uses the same `authorize_table` gate as every other executor
-/// surface — `tables: None` AND `Some([])` mean unrestricted. An impossible
+/// surface — `tables: None` AND `Some([])` mean unrestricted — plus
+/// `op_visible_to_owner_scope` for an owner-scoped token. An impossible
 /// cursor (older than retention, or ahead of the log) is a typed
 /// `CURSOR_EXPIRED`, never an empty success — see the design spec.
 pub(crate) async fn changes_handler(
@@ -65,33 +66,58 @@ pub(crate) async fn changes_handler(
         ));
     }
     let limit = query.limit.unwrap_or(500).clamp(1, 1000);
-    let page = crate::change_log::read_page(&state.pool, &db, since, query.table.as_deref(), limit)
-        .await?;
-    // Expired test BEFORE the table filter — a filtered page can be short
-    // while trimmed rows sit between the cursor and the window.
-    if let Some(min) = page.min_seq
-        && since + 1 < min
-    {
-        return Err(RtDbError::new(
-            crate::error::ErrorCode::CursorExpired,
-            format!(
-                "cursor {since} predates the retention window (oldest retained seq {min}) — resync from 0"
-            ),
-        ));
-    }
     // Same table-allowlist gate the write path and query executor use.
     let principal_ctx = principal.row_ctx();
-    let ops: Vec<_> = page
-        .ops
-        .into_iter()
-        .filter(|op| crate::auth::authorize_table(&principal_ctx, &op.table).is_ok())
-        .collect();
-    let next_seq = if ops.len() == limit as usize {
-        // A full page always has rows; fall back to head defensively rather
-        // than panicking the handler.
-        ops.last().map(|op| op.seq).unwrap_or(head.seq)
+    // PA-008 (RT-291): the owner scope needs each table's ownerField.
+    let scoped_schema = if principal_ctx.owner_scope.is_some() {
+        Some(state.schemas.get(&state.pool, &db).await?)
     } else {
-        head.seq
+        None
+    };
+    // Keep reading until the filtered page is full or the log is exhausted: SDK
+    // iterators advance from returned ops only, so a page the filter emptied
+    // short of head would be re-requested forever.
+    let mut ops = Vec::new();
+    let mut cursor = since;
+    let mut size = limit;
+    let next_seq = loop {
+        let page =
+            crate::change_log::read_page(&state.pool, &db, cursor, query.table.as_deref(), size)
+                .await?;
+        // Expired test BEFORE the table filter — a filtered page can be short
+        // while trimmed rows sit between the cursor and the window.
+        if let Some(min) = page.min_seq
+            && cursor + 1 < min
+        {
+            return Err(RtDbError::new(
+                crate::error::ErrorCode::CursorExpired,
+                format!(
+                    "cursor {cursor} predates the retention window (oldest retained seq {min}) — resync from 0"
+                ),
+            ));
+        }
+        let unread_after = page
+            .ops
+            .last()
+            .map(|op| op.seq)
+            .filter(|_| page.ops.len() as i64 == size);
+        ops.extend(
+            page.ops
+                .into_iter()
+                .filter(|op| crate::auth::authorize_table(&principal_ctx, &op.table).is_ok())
+                .filter(|op| {
+                    op_visible_to_owner_scope(scoped_schema.as_deref(), &principal_ctx, op)
+                }),
+        );
+        if ops.len() >= limit as usize {
+            ops.truncate(limit as usize);
+            break ops.last().map_or(head.seq, |op| op.seq);
+        }
+        let Some(seq) = unread_after else {
+            break head.seq.max(cursor);
+        };
+        cursor = seq;
+        size = 1000;
     };
     Ok(Json(crate::protocol::ChangeFeedResponse {
         ops,
@@ -99,4 +125,39 @@ pub(crate) async fn changes_handler(
         head: head.seq,
         log_id: head.log_id,
     }))
+}
+
+/// PA-008 (RT-291 / RT-294): whether a change-feed op is visible to the caller
+/// under its owner scope, for both the HTTP feed (`changes_handler`) and the WS
+/// durable feed (`ws_feed`). An unscoped/legacy context (callers load `schema`
+/// only when `ctx.owner_scope.is_some()`) sees every op — the historical
+/// behavior. A scoped token sees an op only when its table declares an
+/// `ownerField` (ownerless tables are refused, matching `/api/query`'s 403) AND
+/// the op's post-image carries that owner value equal to the scope. The log
+/// stores no pre-image, so ownership of an op with `doc: null` cannot be proven:
+/// all such ops are omitted, including deletes of the token's own rows. A row
+/// reassigned to another owner likewise just stops appearing.
+pub(crate) fn op_visible_to_owner_scope(
+    schema: Option<&crate::schema::SchemaDef>,
+    ctx: &crate::auth::PrincipalCtx,
+    op: &crate::change_log::ChangeRow,
+) -> bool {
+    let (Some(schema), Some(scope)) = (schema, ctx.owner_scope.as_deref()) else {
+        return true;
+    };
+    let Some(table_def) = schema.tables.get(&op.table) else {
+        // An op on a table the schema no longer knows: a scoped token cannot
+        // establish ownership, so omit it (fail closed).
+        return false;
+    };
+    let Some(owner_field) = table_def.owner_field.as_deref() else {
+        // Ownerless table: refused for a scoped token (matches
+        // `authorize_owner_scope_table`); omit its ops from the feed.
+        return false;
+    };
+    op.doc
+        .as_ref()
+        .and_then(|doc| doc.get(owner_field))
+        .and_then(|v| v.as_str())
+        == Some(scope)
 }

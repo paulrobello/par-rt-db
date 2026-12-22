@@ -210,11 +210,34 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
             };
         }
     };
+    // RT-420: re-read each token's live owner scope alongside its allowlist so a
+    // `PATCH /admin/token` owner change ends the token's live subscriptions on
+    // the next fan-out, on every replica (the documented cross-replica path; the
+    // replica that handled the PATCH also ends them synchronously via
+    // `revoke_token_subs`). A failure here fails closed like the allowlist read.
+    let live_owner = match crate::auth::tokens::live_owner_many(pool, &ids).await {
+        Ok(owner) => owner,
+        Err(error) => {
+            tracing::warn!(error = %error, "token owner-scope lookup failed; suppressing machine-token pushes this pass");
+            return TokenScope {
+                denied: HashSet::new(),
+                unknown: true,
+            };
+        }
+    };
     let denied = entries
         .iter()
         .filter_map(|(key, entry)| {
-            let tables = live.get(machine_token_id(entry)?)?;
-            (!query_in_scope(tables.as_deref(), &entry.query)).then(|| key.clone())
+            let token_id = machine_token_id(entry)?;
+            let tables = live.get(token_id)?;
+            // The allowlist left the base/lookup table, OR the owner scope the
+            // subscription was admitted under no longer matches the token's
+            // live scope (set/change/clear). Either ends the subscription.
+            let out_of_tables = !query_in_scope(tables.as_deref(), &entry.query);
+            let owner_changed = live_owner
+                .get(token_id)
+                .is_some_and(|live| *live != entry.principal_ctx.owner_scope);
+            (out_of_tables || owner_changed).then(|| key.clone())
         })
         .collect();
     TokenScope {
@@ -260,6 +283,19 @@ pub(super) fn out_of_scope_keys(
         .filter(|(_, entry)| {
             machine_token_id(entry) == Some(token_id) && !query_in_scope(tables, &entry.query)
         })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// RT-330: EVERY subscription of `token_id`, with no scope test. An owner-scope
+/// change rewrites the row filter of every subscription the token registered
+/// (they were all admitted under the old scope), so all must end — the
+/// table-allowlist predicate above cannot express "in scope for nothing"
+/// (`table_in_scope` treats an empty allowlist as unrestricted).
+pub(super) fn all_token_keys(entries: &DbSubs, token_id: &str) -> Vec<(ConnId, String)> {
+    entries
+        .iter()
+        .filter(|(_, entry)| machine_token_id(entry) == Some(token_id))
         .map(|(key, _)| key.clone())
         .collect()
 }

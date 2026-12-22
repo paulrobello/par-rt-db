@@ -14,7 +14,7 @@ use crate::http_api::ApiJson;
 use crate::{AppState, merge};
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct MergeUsersRequest {
     anon_user_id: String,
     real_user_id: String,

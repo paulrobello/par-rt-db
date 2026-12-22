@@ -367,6 +367,13 @@ pub async fn signal_guarded(
     // executor boundary gets), so an in-place scope update governs the very
     // next signal without a reconnect.
     let live_ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    // PA-008 (RT-311): an owner-scoped token is refused on signal — delivering
+    // a signal releases a waiting run whose steps commit as bypass, the same
+    // hazard that refuses start and cancel. This is the shared chokepoint for
+    // both the HTTP handler and the WS `SignalWorkflow` arm, so the refusal
+    // lives here (not only in the HTTP handler) and fires regardless of the
+    // token's tables allowlist (a scoped token has tables=None).
+    crate::auth::refuse_owner_scope_control_flow(&live_ctx)?;
     if let Some(tables) = live_ctx.tables.as_ref()
         && !tables.is_empty()
     {

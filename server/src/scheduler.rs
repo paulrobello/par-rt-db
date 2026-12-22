@@ -522,9 +522,7 @@ pub async fn enqueue(
     match state.schemas.get(&state.pool, db).await {
         Ok(schema) => {
             if let Some(table) = undeclared_table(&schema, txn) {
-                return Err(RtDbError::bad_request(format!(
-                    "unknown table '{table}' for this database"
-                )));
+                return Err(RtDbError::not_found(format!("table '{table}' not found")));
             }
         }
         Err(err) if err.code == crate::error::ErrorCode::NotFound => {}

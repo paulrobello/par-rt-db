@@ -256,7 +256,10 @@ async fn rt267_schedule_create_rejects_undeclared_tables_at_enqueue() {
                 json!({ "when": when, "txn": { "steps": [step] } }),
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // RT-360: the standalone schedule-create undeclared-table error was
+        // unified to 404 NOT_FOUND, matching the in-txn schedule step and the
+        // workflow surfaces (was 400 BAD_REQUEST — the one divergent surface).
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(
             body["message"]
                 .as_str()

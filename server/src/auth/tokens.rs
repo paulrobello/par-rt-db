@@ -223,6 +223,26 @@ pub async fn live_tables_many(
     Ok(rows.into_iter().collect())
 }
 
+/// RT-420: the live owner scope of each token id, for the fan-out liveness
+/// recheck (`subs::liveness::token_scope`). Mirrors [`live_tables_many`]: a
+/// token absent from the map is revoked/deleted (the allowlist recheck handles
+/// that denial); a present entry's `None` is a legacy/unscoped token, `Some` is
+/// the current owner scope. Read fresh so a `PATCH /admin/token` owner change
+/// ends the token's live subscriptions on the very next fan-out, on every
+/// replica (the documented cross-replica revocation path).
+pub async fn live_owner_many(
+    pool: &PgPool,
+    token_ids: &[String],
+) -> Result<std::collections::HashMap<String, Option<String>>, RtDbError> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, owner FROM rtdb_auth.machine_tokens WHERE id = ANY($1) AND NOT revoked",
+    )
+    .bind(token_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Revokes a machine token by id. `NotFound` if `token_id` doesn't exist.
 pub async fn revoke_token(pool: &PgPool, token_id: &str) -> Result<(), RtDbError> {
     let result = sqlx::query("UPDATE rtdb_auth.machine_tokens SET revoked = true WHERE id = $1")

@@ -100,6 +100,11 @@ pub(crate) async fn claim_schedules_handler(
             "external schedule claims require a machine token",
         ));
     }
+    // PA-008 (RT-310): an owner-scoped token is refused on the external-claim
+    // surface — the claimed job's complete txn fires as bypass and its body
+    // would leak foreign owners' rows. Refuse unconditionally (the token has
+    // tables=None, so the per-op tables gate below never catches it).
+    crate::auth::refuse_owner_scope_control_flow(&principal.row_ctx())?;
     check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     // Cold-db guard (claim is direct table access; no scheduler task needed —
     // external jobs are never internally executed).
@@ -168,6 +173,12 @@ pub(crate) async fn run_finalize_op(
             "external schedule claims require a machine token",
         ));
     }
+    // PA-008 (RT-310): an owner-scoped token is refused on finalize
+    // (complete/retry/fail) — the job fires as bypass and its txn body would
+    // leak foreign owners' rows. Refuse unconditionally, before the tables-gated
+    // block below (an owner-scoped token has tables=None, so that block is dead
+    // for it).
+    crate::auth::refuse_owner_scope_control_flow(&principal.row_ctx())?;
     check_http_rate_limits(state, &principal, db, 1).await?;
     scheduler::ensure_table_cached(&state.pool, db).await?;
     // RT-018: a table-scoped token may not finalize a job whose txn targets
@@ -182,7 +193,6 @@ pub(crate) async fn run_finalize_op(
             RtDbError::internal("failed to read scheduled txn")
         })?;
         let ctx = principal.row_ctx();
-        crate::auth::refuse_owner_scope_control_flow(&ctx)?;
         crate::txn::authorize_txn_tables(&ctx, &txn)?;
     }
     scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
@@ -287,6 +297,12 @@ pub(crate) async fn authorize_job_scope(
     id: &str,
 ) -> Result<(), RtDbError> {
     let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    // PA-008 (RT-312): an owner-scoped token is refused on the standalone
+    // schedule manage surface (cancel/pause/resume, HTTP and WS), exactly as on
+    // POST /api/schedule and in-txn schedule steps. Refuse before the early
+    // tables-return below (an owner-scoped token has tables=None, so it would
+    // otherwise slip past as unrestricted).
+    crate::auth::refuse_owner_scope_control_flow(&ctx)?;
     if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
         return Ok(());
     }
@@ -296,7 +312,6 @@ pub(crate) async fn authorize_job_scope(
             tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
             RtDbError::internal("failed to read scheduled txn")
         })?;
-        crate::auth::refuse_owner_scope_control_flow(&ctx)?;
         crate::txn::authorize_txn_tables(&ctx, &txn)?;
     }
     Ok(())

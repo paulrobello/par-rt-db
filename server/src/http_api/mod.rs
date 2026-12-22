@@ -976,7 +976,7 @@ mod client_ip_tests {
 }
 
 mod bulk;
-mod changes;
+pub(crate) mod changes;
 mod data;
 pub(crate) mod schedule;
 mod share;
