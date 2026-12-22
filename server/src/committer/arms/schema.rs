@@ -92,13 +92,6 @@ pub(in crate::committer) async fn handle_restore_schema(
                 .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Tables);
         })?;
 
-    // Safety net: capture the outgoing schema first so the restore is undoable.
-    if let Err(err) =
-        crate::schema_history::capture(&ctx.pool, &ctx.db, "restore", None, &current).await
-    {
-        tracing::warn!(db = %ctx.db, error = %err, "schema history capture (outgoing) failed");
-    }
-
     // 2026-11-05 incident: the restore's DDL pass is admitted through the
     // schema gate (concurrency cap + backup deferral) and pinned to a
     // transaction-scoped lock_timeout, same as push/migrate.
@@ -109,6 +102,15 @@ pub(in crate::committer) async fn handle_restore_schema(
     ))
     .execute(&mut *tx)
     .await?;
+    // Safety net: capture the outgoing schema inside the restore's own
+    // transaction, BEFORE the reconcile runs — a rejected restore rolls the
+    // row back (no history row), a committed one keeps its undo row, and the
+    // row never contends with the transaction from a second connection.
+    if let Err(err) =
+        crate::schema_history::capture_tx(&mut tx, &ctx.db, "restore", None, &current).await
+    {
+        tracing::warn!(db = %ctx.db, error = %err, "schema history capture (outgoing) failed");
+    }
     let touched =
         crate::ddl::reconcile_schema_destructive(&mut tx, &ctx.db, &current, &target).await?;
     // Persist the target blob (same shape as push/migrate tails).

@@ -74,6 +74,34 @@ pub async fn capture(
     schema: &SchemaDef,
 ) -> Result<(), RtDbError> {
     ensure_table_cached(pool, db).await?;
+    let mut conn = pool.acquire().await.map_err(|e| {
+        tracing::error!(error = %e, db, "failed to acquire connection for schema_history");
+        RtDbError::internal("failed to acquire connection")
+    })?;
+    capture_on(&mut conn, db, source, principal, schema).await
+}
+
+/// Capture inside a caller-owned transaction (restore's undo row rides the
+/// restore's own transaction, so a rejected restore rolls the row back). The
+/// caller guarantees the history table exists — the restore arm read a
+/// version row out of it already.
+pub async fn capture_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    source: &str,
+    principal: Option<&str>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    capture_on(tx, db, source, principal, schema).await
+}
+
+async fn capture_on(
+    conn: &mut sqlx::PgConnection,
+    db: &str,
+    source: &str,
+    principal: Option<&str>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
     let schema_name = pg_schema(db);
     let value = serde_json::to_value(schema).map_err(|e| {
         tracing::error!(error = %e, db, "failed to serialize schema for schema_history");
@@ -87,14 +115,14 @@ pub async fn capture(
     .bind(source)
     .bind(principal)
     .bind(value)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM \"{schema_name}\".schema_history WHERE version NOT IN \
          (SELECT version FROM \"{schema_name}\".schema_history ORDER BY version DESC LIMIT $1)"
     )))
     .bind(MAX_VERSIONS)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

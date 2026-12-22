@@ -478,10 +478,11 @@ async fn execute_push(
     Ok((schema, backfilled))
 }
 
-/// A field newly added to an existing table must be optional unless every row
-/// already carries it, otherwise those rows fail validation on every later
-/// write and snapshot import. Runs after the apply so the computed and TTL
-/// backfills count; the error rolls the whole push back.
+/// A field that becomes required on an existing table (newly added, or
+/// optional before) must already be carried by every row, otherwise those rows
+/// fail validation on every later write and snapshot import. Shared by push and
+/// restore; runs after the apply so the computed and TTL backfills count; the
+/// error rolls the whole transaction back.
 async fn reject_unbackfilled_required_fields(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
@@ -494,8 +495,13 @@ async fn reject_unbackfilled_required_fields(
         };
         let table_ident = pg_table(table_name);
         for (field_name, ty) in &new_table.fields {
-            if old_table.fields.contains_key(field_name) || matches!(ty, FieldType::Optional { .. })
-            {
+            // Push rejects optional -> required earlier as a type change; only a
+            // restore reaches here with one.
+            let was_required = old_table
+                .fields
+                .get(field_name)
+                .is_some_and(|old| !matches!(old, FieldType::Optional { .. }));
+            if was_required || matches!(ty, FieldType::Optional { .. }) {
                 continue;
             }
             let missing: bool = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -1353,6 +1359,7 @@ pub async fn reconcile_schema_destructive(
 
     // Additive side: anything in target not in (post-drop) current.
     apply_schema_additive(tx, &pg_schema_name, Some(current), target).await?;
+    reject_unbackfilled_required_fields(tx, &pg_schema_name, Some(current), target).await?;
     for table_name in target.tables.keys() {
         touched.insert(table_name.clone());
     }
