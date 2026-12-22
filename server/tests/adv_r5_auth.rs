@@ -36,6 +36,7 @@ fn schema() -> SchemaDef {
 
 fn user(id: &str) -> PrincipalCtx {
     PrincipalCtx {
+        owner_scope: None,
         user_id: Some(id.to_string()),
         ..Default::default()
     }
@@ -340,6 +341,7 @@ fn authorize_email_schema() -> SchemaDef {
 
 fn email_user(id: &str, email: &str) -> PrincipalCtx {
     PrincipalCtx {
+        owner_scope: None,
         user_id: Some(id.to_string()),
         email: Some(email.to_string()),
         ..Default::default()

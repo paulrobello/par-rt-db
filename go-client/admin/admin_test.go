@@ -800,3 +800,62 @@ func TestTokenInfoSchemaReadAbsentOptional(t *testing.T) {
 		})
 	}
 }
+
+func TestMintTokenWithOwnerBody(t *testing.T) {
+	owner := "alice"
+	c := &capture{t: t, method: "POST", path: "/admin/mint-token",
+		body:   wantStr(`{"db":"app","name":"ci","owner":"alice"}`),
+		status: 200, respBody: `{"tokenId":"t1","token":"k"}`}
+	client := stub(t, c.handler)
+	if _, err := client.MintTokenWithOptions(context.Background(), "app", "ci", MintTokenOptions{
+		Owner: &owner,
+	}); err != nil {
+		t.Fatalf("MintTokenWithOptions: %v", err)
+	}
+}
+
+func TestUpdateTokenWithOptionsOwnerBody(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		owner json.RawMessage
+		body  string
+	}{
+		{"absent", nil, `{"tables":["items"]}`},
+		{"set", json.RawMessage(`"alice"`), `{"tables":["items"],"owner":"alice"}`},
+		{"clear", OwnerNull, `{"tables":["items"],"owner":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &capture{t: t, method: "PATCH", path: "/admin/token/t1", body: &tc.body,
+				status: 200, respBody: `{"id":"t1","name":"ci","createdAt":1,"revoked":false,` +
+					`"expiresAt":null,"readOnly":false,"tables":["items"],"owner":null}`}
+			client := stub(t, c.handler)
+			if _, err := client.UpdateTokenWithOptions(context.Background(), "t1", []string{"items"},
+				UpdateTokenOptions{Owner: tc.owner}); err != nil {
+				t.Fatalf("UpdateTokenWithOptions: %v", err)
+			}
+		})
+	}
+}
+
+func TestTokenInfoOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		want  *string
+	}{
+		{"null", `,"owner":null`, nil},
+		{"string", `,"owner":"alice"`, wantStr("alice")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"t1","name":"ci","createdAt":1,"revoked":false,` +
+				`"expiresAt":null,"readOnly":false,"tables":null` + tc.field + `}`
+			var row TokenInfo
+			if err := json.Unmarshal([]byte(body), &row); err != nil {
+				t.Fatalf("token row: %v", err)
+			}
+			if (row.Owner == nil) != (tc.want == nil) || (row.Owner != nil && *row.Owner != *tc.want) {
+				t.Fatalf("Owner = %v, want %v", row.Owner, tc.want)
+			}
+		})
+	}
+}

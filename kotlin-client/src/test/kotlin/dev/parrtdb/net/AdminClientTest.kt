@@ -6,6 +6,7 @@ import dev.parrtdb.admin.CreateWebhookOptions
 import dev.parrtdb.admin.Directive
 import dev.parrtdb.admin.HotConfigPatch
 import dev.parrtdb.admin.MintTokenOptions
+import dev.parrtdb.admin.OwnerEdit
 import dev.parrtdb.admin.StorageSignedUrls
 import dev.parrtdb.admin.TableFilter
 import dev.parrtdb.admin.WebhookEditOptions
@@ -181,6 +182,29 @@ class AdminClientTest {
             srv.reply(200, """{"id":"t1","name":"svc","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"schemaRead":false,"tables":[]}""")
             a.updateToken("t1", emptyList())
             assertEquals("""{"tables":[]}""", srv.requests.last().body)
+        }
+    }
+
+    @Test
+    fun `owner scope encodes on mint and patch and decodes null or string`() = run10 {
+        TestHttpServer().use { srv ->
+            val a = AdminClient(srv.baseUrl, "k")
+            srv.reply(200, """{"tokenId":"t1","token":"secret"}""")
+            a.mintToken("app", "ci", MintTokenOptions(owner = "alice"))
+            assertEquals("""{"db":"app","name":"ci","owner":"alice"}""", srv.requests.last().body)
+
+            val row = """"id":"t1","name":"svc","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"schemaRead":false,"tables":[]"""
+            srv.reply(200, """{$row,"owner":"alice"}""")
+            assertEquals("alice", a.updateToken("t1", emptyList(), OwnerEdit.Scope("alice")).owner)
+            assertEquals("""{"tables":[],"owner":"alice"}""", srv.requests.last().body)
+            srv.reply(200, """{$row,"owner":null}""")
+            assertNull(a.updateToken("t1", emptyList(), OwnerEdit.Clear).owner)
+            assertEquals("""{"tables":[],"owner":null}""", srv.requests.last().body)
+            a.updateToken("t1", emptyList())
+            assertEquals("""{"tables":[]}""", srv.requests.last().body)
+
+            srv.reply(200, """{"tokens":[{$row,"owner":null},{$row,"owner":"bob"}]}""")
+            assertEquals(listOf(null, "bob"), a.listTokens("app").map { it.owner })
         }
     }
 

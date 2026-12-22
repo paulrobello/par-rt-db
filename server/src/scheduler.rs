@@ -504,10 +504,12 @@ pub async fn enqueue(
     // into a table outside its allowlist via a scheduled job (matches the
     // per-step gate `execute_txn` applies at fire time — but fire time runs
     // as the enqueuer or bypass, so enqueue time is the only scoped check).
-    crate::txn::authorize_txn_tables(
-        &principal.map_or_else(PrincipalCtx::bypass, Principal::row_ctx),
-        txn,
-    )?;
+    let ctx = principal.map_or_else(PrincipalCtx::bypass, Principal::row_ctx);
+    // PA-008: the scheduled job fires as bypass (machine enqueues carry no
+    // enqueuer identity), which would hand the owner-scoped token a way out of
+    // its boundary — refuse outright (see `refuse_owner_scope_control_flow`).
+    crate::auth::refuse_owner_scope_control_flow(&ctx)?;
+    crate::txn::authorize_txn_tables(&ctx, txn)?;
     // Fire time runs on the per-db scheduler, which only exists once the
     // per-db tasks spawn — ensure that before insert or the job sits pending
     // forever on a cold db (no Mutate/Subscribe since creation). The spawned

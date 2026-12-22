@@ -87,6 +87,7 @@ from .admin import (
 )
 from .admin_models import (
     _STEP_RESULT_ADAPTER,
+    _UNSET,
     AdminMember,
     AuditEntry,
     CastFailure,
@@ -862,6 +863,7 @@ class RtDbHttpClient(_HttpClientBase):
         expires_at: int | None = None,
         read_only: bool = False,
         tables: list[str] | None = None,
+        owner: str | None = None,
     ) -> MintedToken:
         """``POST /admin/mint-token`` with capability fields → ``{tokenId, token}``.
 
@@ -874,6 +876,7 @@ class RtDbHttpClient(_HttpClientBase):
                 expires_at=expires_at,
                 read_only=read_only,
                 tables=tables,
+                owner=owner,
             )
         )
 
@@ -881,12 +884,14 @@ class RtDbHttpClient(_HttpClientBase):
         """``POST /admin/revoke-token`` ``{tokenId}`` → ``{ok:true}``."""
         self._admin_executor.run(_op_revoke_token(token_id))
 
-    def update_token(self, token_id: str, tables: list[str]) -> TokenInfo:
+    def update_token(
+        self, token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+    ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → ``TokenInfo``.
 
         See :meth:`par_rt_db.admin.RtDbAdminClient.update_token` for semantics.
         """
-        return self._admin_executor.run(_op_update_token(token_id, tables))
+        return self._admin_executor.run(_op_update_token(token_id, tables, owner=owner))
 
     def export_db(self, db: str) -> str:
         """``GET /admin/export-db?db=<db>`` → the database snapshot as JSONL text."""

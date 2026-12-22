@@ -891,6 +891,7 @@ mod tests {
                     token_id: None,
                     tables: None,
                     host_capability: None,
+                    owner_scope: None,
                     enqueuer: None,
                     admin: false,
                     session_hash: None,

@@ -100,6 +100,7 @@ pub fn compile_query(
     authorize_table(ctx, &q.table)?;
     let owner = ctx.user_id.as_deref();
     let table_def = schema.table(&q.table)?;
+    crate::auth::authorize_owner_scope_table(table_def, ctx)?;
     crate::auth::host_policy::schema_contract(ctx, &q.table, table_def)?;
     // Projection validation runs before every early return so all terminals
     // (including `get`) reject unknown field names at compile time — the same
@@ -384,6 +385,16 @@ pub(crate) fn compile_query_window<'a>(
             ph,
         ));
         filter_binds.push(EqBind::Text(uid.to_string()));
+    }
+    // PA-008: owner-scoped token — the ownerField equality is its whole row
+    // view (no collaborator arm; the table gate already refused ownerField-less
+    // tables at compile time). The owner_filter wrap above is deliberately
+    // untouched: the scope rides as its own predicate so the same fragment
+    // shape applies on every terminal, wrapped or not.
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let ph = filter_start + filter_binds.len();
+        where_conditions.push(row_auth_predicate_body(owner_field, None, ph));
+        filter_binds.push(EqBind::Text(scope.to_string()));
     }
     // `authorize` predicate (model C): when the table declares `authorize` and
     // the caller is a user, AND the resolved predicate into the scan. Composes
@@ -1820,6 +1831,18 @@ pub(crate) async fn point_read(
             // neither owned-by nor shared-with the caller read as absent.
             if let Some(uid) = row_auth_enforced_uid(owner_field, collaborators_field, owner)
                 && !row_visible_to(&doc, owner_field, collaborators_field, uid)
+            {
+                return Ok(QueryResult::Doc(None));
+            }
+            // PA-008: the scoped token's point-read twin — a doc whose
+            // ownerField value is not the scope reads as absent.
+            if let Some(scope) = ctx.owner_scope.as_deref()
+                && table_def
+                    .owner_field
+                    .as_deref()
+                    .and_then(|f| doc.get(f))
+                    .and_then(|v| v.as_str())
+                    != Some(scope)
             {
                 return Ok(QueryResult::Doc(None));
             }

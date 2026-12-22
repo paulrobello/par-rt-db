@@ -516,6 +516,16 @@ impl SubscriptionManager {
         }
     }
 
+    /// PA-008: after an owner-scope change (set or clear), ends EVERY
+    /// subscription of `token_id` on `db`, each with a `subscribeErr`
+    /// FORBIDDEN. An owner change alters the row filter of every subscription
+    /// the token registered (all were admitted under the old scope), so
+    /// clients re-subscribe under the new scope. The empty allowlist form of
+    /// `revoke_out_of_scope` is in-scope-for-nothing, which ends them all.
+    pub(crate) async fn revoke_token_subs(&self, db: &str, token_id: &str) {
+        self.revoke_out_of_scope(db, token_id, Some(&[])).await;
+    }
+
     pub(crate) async fn authorize_host_push(
         &self,
         pool: &PgPool,

@@ -2359,6 +2359,7 @@ async fn rename_table_and_drop_table_track_token_allowlists() {
                 Some(&owned),
                 None,
                 false,
+                None,
             )
             .await
             .expect("mint token")

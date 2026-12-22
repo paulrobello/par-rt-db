@@ -191,6 +191,13 @@ with no HTTP layer, committer or second push. Each is pinned by a server test:
   and workflow create paths, which the corpus has no op for:
   `server/tests/adv_r5_schema.rs::rt267_schedule_create_rejects_undeclared_tables_at_enqueue`
   and `::rt290_workflow_create_rejects_undeclared_tables_like_mutate`.
+- Owner-scoped machine tokens (2026-12-22, PA-008) mint credentials through
+  the admin surface, which the corpus has no op for (and engines run as
+  bypass): `server/tests/owner_scoped_tokens_test.rs` pins the whole boundary —
+  mint/kind recording, per-table read filtering, foreign-row `NotFound`,
+  ownership-transfer block, insert stamp/refuse, by-query scoping,
+  ownerless-table refusal, legacy passthrough, schedule/workflow refusal, and
+  PATCH set/clear/absent.
 - IMP-067 / IMP-058 / IMP-062 (413 body cap, unknown admin body fields) are
   HTTP status behavior; `http-shapes.json` pins serialized shapes only:
   `server/tests/adv_r5_limits.rs::imp067_over_limit_json_body_is_payload_too_large`,

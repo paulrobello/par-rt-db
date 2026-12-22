@@ -2,7 +2,7 @@
 
 use sqlx::PgConnection;
 
-use crate::auth::{PrincipalCtx, authorize_table};
+use crate::auth::{PrincipalCtx, authorize_owner_scope_table, authorize_table};
 use crate::db::now_ms;
 use crate::ddl::pg_table;
 use crate::dsl::{StepTableExt, filter_matches};
@@ -30,6 +30,7 @@ pub(crate) fn authorize_step(
     if let Some(table) = step.table() {
         crate::auth::host_policy::schema_contract(ctx, table, schema.table(table)?)?;
         authorize_table(ctx, table)?;
+        authorize_owner_scope_table(schema.table(table)?, ctx)?;
         enforce_insert_only(ctx, schema, table, step)?;
     }
     Ok(())
@@ -66,6 +67,7 @@ pub(crate) async fn check_owner(
     // Neither gate applies (bypass caller, or table declares nothing) → no-op.
     if ctx.host_capability.is_none()
         && owner_uid.is_none()
+        && ctx.owner_scope.is_none()
         && !(authorize.is_some() && user_is_some)
     {
         return Ok(());
@@ -101,6 +103,20 @@ pub(crate) async fn check_owner(
     {
         return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
+    // PA-008: an owner-scoped token's direct-address pre-check — a doc whose
+    // ownerField value is not the scope reads as absent (IMP-008 existence
+    // hiding, same as the user row rules above), so patch/replace/delete by
+    // id never confirm another owner's row exists.
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let doc_owner = table_def
+            .owner_field
+            .as_deref()
+            .and_then(|f| doc.get(f))
+            .and_then(|v| v.as_str());
+        if doc_owner != Some(scope) {
+            return Err(RtDbError::not_found(format!("document '{id}' not found")));
+        }
+    }
     if let Some(authorize) = authorize
         && user_is_some
         && !filter_matches(&doc, authorize, ctx)
@@ -124,7 +140,7 @@ pub(crate) fn check_owner_doc(
     let owner_uid = row_auth_enforced_uid(table_def, ctx.user_id.as_deref());
     let authorize = table_def.authorize.as_ref();
     let user_is_some = ctx.user_id.is_some();
-    if owner_uid.is_none() && !(authorize.is_some() && user_is_some) {
+    if owner_uid.is_none() && ctx.owner_scope.is_none() && !(authorize.is_some() && user_is_some) {
         return Ok(());
     }
     let doc_value = serde_json::Value::Object(doc.clone());
@@ -137,6 +153,18 @@ pub(crate) fn check_owner_doc(
         )
     {
         return Err(RtDbError::not_found(format!("document '{id}' not found")));
+    }
+    // PA-008: scope pre-check on the doc in hand — same absence semantics as
+    // `check_owner`'s scope arm (doc ownerField != scope reads as absent).
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let doc_owner = table_def
+            .owner_field
+            .as_deref()
+            .and_then(|f| doc.get(f))
+            .and_then(|v| v.as_str());
+        if doc_owner != Some(scope) {
+            return Err(RtDbError::not_found(format!("document '{id}' not found")));
+        }
     }
     if let Some(authorize) = authorize
         && user_is_some
@@ -171,7 +199,7 @@ pub(crate) fn doc_visible_to(
     let owner_uid = row_auth_enforced_uid(table_def, ctx.user_id.as_deref());
     let authorize = table_def.authorize.as_ref();
     let user_is_some = ctx.user_id.is_some();
-    if owner_uid.is_none() && !(authorize.is_some() && user_is_some) {
+    if owner_uid.is_none() && ctx.owner_scope.is_none() && !(authorize.is_some() && user_is_some) {
         return true; // no gate applies (bypass caller, or table declares nothing)
     }
     let mut visible = true;
@@ -184,6 +212,18 @@ pub(crate) fn doc_visible_to(
         )
     {
         visible = false;
+    }
+    // PA-008: scope visibility on the in-hand doc scan — the read-scan twin
+    // of the two pre-check arms above.
+    if visible && let Some(scope) = ctx.owner_scope.as_deref() {
+        let doc_owner = table_def
+            .owner_field
+            .as_deref()
+            .and_then(|f| doc.get(f))
+            .and_then(|v| v.as_str());
+        if doc_owner != Some(scope) {
+            visible = false;
+        }
     }
     if let Some(authorize) = authorize
         && user_is_some
@@ -252,6 +292,7 @@ pub(crate) async fn step_schedule(
     txn: &Transaction,
     external: bool,
 ) -> Result<(), RtDbError> {
+    crate::auth::refuse_owner_scope_control_flow(sctx.ctx)?;
     authorize_txn_tables(sctx.ctx, txn)?;
     reject_undeclared_tables(sctx.schema, txn)?;
     let (kind, due_at, cron, every_ms, tz) = scheduler::resolve_when(when.clone(), now_ms())?;
@@ -285,6 +326,7 @@ pub(crate) async fn step_cancel_schedule(
     sctx: &mut StepCtx<'_>,
     id: &str,
 ) -> Result<(), RtDbError> {
+    crate::auth::refuse_owner_scope_control_flow(sctx.ctx)?;
     let cancelled = scheduler::cancel_on(sctx.tx, sctx.db, id).await?;
     sctx.results
         .push(serde_json::json!({ "cancelled": cancelled }));
@@ -318,6 +360,7 @@ pub(crate) async fn step_start_workflow(
     sctx: &mut StepCtx<'_>,
     spec: &crate::protocol::WorkflowSpec,
 ) -> Result<(), RtDbError> {
+    crate::auth::refuse_owner_scope_control_flow(sctx.ctx)?;
     crate::workflows::validate_spec(spec)?;
     authorize_spec_tables(sctx.ctx, spec)?;
     for txn in spec.steps.iter().filter_map(|step| step.txn.as_ref()) {
@@ -346,6 +389,7 @@ pub(crate) async fn step_cancel_workflow(
     sctx: &mut StepCtx<'_>,
     id: &str,
 ) -> Result<(), RtDbError> {
+    crate::auth::refuse_owner_scope_control_flow(sctx.ctx)?;
     let cancelled = crate::workflows::cancel_on(sctx.tx, sctx.db, id).await?;
     sctx.results
         .push(serde_json::json!({ "cancelled": cancelled }));

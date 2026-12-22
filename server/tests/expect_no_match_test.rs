@@ -66,6 +66,7 @@ async fn run(f: &Fixture, steps: Vec<Step>, ctx: &PrincipalCtx) -> Result<TxnOut
 
 fn user(id: &str) -> PrincipalCtx {
     PrincipalCtx {
+        owner_scope: None,
         user_id: Some(id.into()),
         email: None,
         token_id: None,

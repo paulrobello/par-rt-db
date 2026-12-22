@@ -42,6 +42,78 @@ pub(crate) fn strip_owner(
     fields
 }
 
+/// PA-008 owner-scope stamping for NEW documents: when the caller is an
+/// owner-scoped machine token and the table declares an `ownerField`, a doc
+/// that omits the field is stamped with the token's owner; a doc that names a
+/// different owner is `Forbidden` (a scoped caller may not create rows under
+/// someone else's name). The token's scope, not the payload, is the authority
+/// — the same model as `stamp_owner`. Non-scoped callers pass through
+/// unchanged; a scoped caller on an ownerField-less table is refused (the
+/// table gate `authorize_owner_scope_table` normally refuses the whole op
+/// earlier, this is the write-path backstop).
+pub(crate) fn stamp_owner_scope(
+    table_def: &TableDef,
+    mut doc: serde_json::Map<String, serde_json::Value>,
+    ctx: &PrincipalCtx,
+) -> Result<serde_json::Map<String, serde_json::Value>, RtDbError> {
+    if let Some(scope) = &ctx.owner_scope {
+        let Some(field) = &table_def.owner_field else {
+            return Err(RtDbError::forbidden(
+                "token is owner-scoped but the table declares no ownerField",
+            ));
+        };
+        match doc.get(field) {
+            None | Some(serde_json::Value::Null) => {
+                doc.insert(field.clone(), serde_json::Value::String(scope.clone()));
+            }
+            Some(serde_json::Value::String(s)) if s == scope => {}
+            Some(_) => {
+                return Err(RtDbError::forbidden(
+                    "write names a different owner than the token's owner scope",
+                ));
+            }
+        }
+    }
+    Ok(doc)
+}
+
+/// PA-008: drops an owner-scoped token's `ownerField` from the fields of a
+/// partial update, so a scoped caller cannot transfer a row to another owner
+/// (the stored owner survives — the same authority model as `strip_owner`).
+pub(crate) fn strip_owner_scope(
+    table_def: &TableDef,
+    mut fields: serde_json::Map<String, serde_json::Value>,
+    ctx: &PrincipalCtx,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let (Some(field), Some(_)) = (&table_def.owner_field, &ctx.owner_scope) {
+        fields.remove(field);
+    }
+    fields
+}
+
+/// PA-008 post-write verification on every scope-visible write path: the final
+/// doc must carry the caller's owner scope at `ownerField`. Runs inside the
+/// serialized txn so a `Forbidden` rolls the whole txn back atomically — the
+/// same discipline as `verify_authorize_doc`. No-op for non-scoped callers.
+pub(crate) fn verify_owner_scope_doc(
+    table_def: &TableDef,
+    doc: &serde_json::Map<String, serde_json::Value>,
+    ctx: &PrincipalCtx,
+) -> Result<(), RtDbError> {
+    if let (Some(scope), Some(field)) = (&ctx.owner_scope, &table_def.owner_field) {
+        let ok = matches!(
+            doc.get(field),
+            Some(serde_json::Value::String(s)) if s == scope
+        );
+        if !ok {
+            return Err(RtDbError::forbidden(
+                "write names a different owner than the token's owner scope",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The `$user` half of the stampable-field collector — see
 /// [`marker_eq_fields`]. Empty when `expr` has no stampable `$user` leaf, in
 /// which case that half of `stamp_authorize` is a no-op.

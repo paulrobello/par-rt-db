@@ -691,7 +691,8 @@ pub(crate) use row_ops::{
 };
 pub(crate) use stamp::{
     apply_defaults, stamp_authorize, stamp_auto_increment, stamp_computed, stamp_owner,
-    stamp_ttl_default, stamp_updated_at, verify_authorize_doc,
+    stamp_owner_scope, stamp_ttl_default, stamp_updated_at, verify_authorize_doc,
+    verify_owner_scope_doc,
 };
 pub(crate) use steps::{StepCtx, counter_next, counter_value};
 

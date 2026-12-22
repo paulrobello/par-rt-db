@@ -91,6 +91,7 @@ pub(crate) async fn authorize_run_scope(
             tracing::error!(error = %err, db, %id, "failed to deserialize workflow spec");
             RtDbError::internal("failed to read workflow spec")
         })?;
+        crate::auth::refuse_owner_scope_control_flow(&ctx)?;
         crate::txn::authorize_spec_tables(&ctx, &spec)?;
     }
     Ok(())

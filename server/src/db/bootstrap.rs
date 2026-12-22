@@ -24,7 +24,7 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 /// DDL (and its locks) only ever runs on a genuinely stale or fresh cluster.
 /// Bump the version when changing the DDL of its bootstrap fn, or the new
 /// statements will be skipped on already-bootstrapped clusters.
-const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "11";
+const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "12";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
 // v2 (IMP-039): additive rotation columns on rtdb.webhooks.
 const WEBHOOKS_BOOTSTRAP_VERSION: &str = "3";
@@ -507,6 +507,13 @@ async fn machine_token_tables(conn: &mut PgConnection) -> Result<(), RtDbError> 
     .execute(&mut *conn)
     .await?;
     sqlx::query("ALTER TABLE rtdb_auth.machine_tokens ADD COLUMN IF NOT EXISTS tables TEXT[] NULL")
+        .execute(&mut *conn)
+        .await?;
+
+    // Owner-scoped machine tokens (PA-008): the token's optional single-owner
+    // boundary. NULL means legacy semantics — the token is not owner-scoped
+    // and every row is accessible, exactly as before this column existed.
+    sqlx::query("ALTER TABLE rtdb_auth.machine_tokens ADD COLUMN IF NOT EXISTS owner TEXT NULL")
         .execute(&mut *conn)
         .await?;
 

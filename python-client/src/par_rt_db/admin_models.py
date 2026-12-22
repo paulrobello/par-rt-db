@@ -103,7 +103,7 @@ class AdminMember(_Wire):
 
 class TokenInfo(_Wire):
     """``GET /admin/tokens`` row — ``{id, name, createdAt, revoked, expiresAt,
-    readOnly, tables, schemaRead, hostCapability?}``.
+    readOnly, tables, schemaRead, hostCapability?, owner}``.
 
     The optional fields default so an older server that omits them still
     deserializes (matches the server's ``#[serde(default)]`` on
@@ -113,6 +113,9 @@ class TokenInfo(_Wire):
     ``skip_serializing_if``: ABSENT (never ``null``) on rows minted without a
     capability, so it defaults to ``None`` and a legacy caller dumping the
     row with ``exclude_none`` never sees the new key.
+
+    ``owner`` is the token's owner scope. A current server always sends it,
+    ``null`` marking a non-scoped token.
     """
 
     id: str
@@ -124,6 +127,7 @@ class TokenInfo(_Wire):
     tables: list[str] | None = None
     schema_read: bool = False
     host_capability: HostCapability | None = None
+    owner: str | None = None
 
 
 class SessionInfo(_Wire):
@@ -788,9 +792,10 @@ _STEP_RESULT_ADAPTER = TypeAdapter(StepResult)
 # Sentinel for ``edit_webhook``'s ``table`` kwarg that distinguishes "caller did
 # not pass this kwarg" (``_UNSET`` → omit from the body → server leaves the field
 # unchanged) from "caller passed ``None``" (``table=None`` → send JSON ``null``
-# → server clears the field). Only ``edit_webhook`` needs the tri-state —
+# → server clears the field). ``edit_webhook`` needs the tri-state —
 # ``create_webhook`` treats ``table=None`` as all-tables (matching the server's
 # create semantics), so it does not use the sentinel.
+# ``update_token``'s ``owner`` kwarg reuses it for the same tri-state.
 _UNSET: Any = object()
 
 

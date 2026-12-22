@@ -67,6 +67,9 @@ pub(crate) struct MintTokenRequest<'a> {
     /// minting a host-scoped token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) host_capability: Option<&'a HostCapability>,
+    /// Single-owner scope; absent mints a non-scoped token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<&'a str>,
 }
 
 /// Optional capabilities for [`crate::http::RtDbHttpClient::mint_token_with_options`].
@@ -88,6 +91,19 @@ pub struct MintTokenOptions {
     /// wire so the server default applies). Mirrors server
     /// `admin::tokens::MintTokenRequest`.
     pub host_capability: Option<HostCapability>,
+    /// `owner` on the wire: scopes the token to a single owner. `None` = not
+    /// owner-scoped. The server requires non-empty, at most 128 characters,
+    /// no control characters.
+    pub owner: Option<String>,
+}
+
+/// Optional edits for
+/// [`crate::admin::RtDbAdminClient::update_token_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct UpdateTokenOptions {
+    /// Tri-state: `None` leaves the owner scope unchanged, `Some(None)`
+    /// (JSON `null`) clears it, `Some(Some(owner))` sets it.
+    pub owner: Option<Option<String>>,
 }
 
 /// Optional fields for
@@ -155,6 +171,9 @@ pub(crate) struct RevokeTokenRequest<'a> {
 #[derive(Serialize)]
 pub(crate) struct UpdateTokenRequest<'a> {
     pub(crate) tables: &'a [String],
+    /// Absent = unchanged, `null` = clear, string = set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<Option<&'a str>>,
 }
 
 #[derive(Serialize)]
@@ -280,6 +299,10 @@ pub struct TokenInfo {
     /// `#[serde(default)]` parses the absent case as `None`.
     #[serde(default)]
     pub host_capability: Option<HostCapability>,
+    /// The single owner the token is scoped to; `null` = not owner-scoped.
+    /// Defaults to `None` for older servers that omit the field.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 // ---- interactive sessions (GET/DELETE /admin/sessions) ------------------

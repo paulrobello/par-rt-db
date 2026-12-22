@@ -85,7 +85,10 @@ async fn resolve_bearer_threads_capabilities_and_expiry() {
         .expect("resolve ro token");
     match p {
         Principal::Machine {
-            read_only, tables, ..
+            owner_scope: None,
+            read_only,
+            tables,
+            ..
         } => {
             assert!(read_only);
             assert_eq!(tables, Some(vec!["users".to_string()]));

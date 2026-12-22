@@ -184,6 +184,98 @@ async fn update_token_posts_tables_and_decodes_token_info() {
     assert_eq!(updated.tables, Some(vec!["items".to_string()]));
 }
 
+#[test]
+fn update_token_request_serializes_owner_tri_state() {
+    use crate::wire::admin::UpdateTokenRequest;
+
+    let tables = vec!["items".to_string()];
+    for (owner, expected) in [
+        (None, json!({"tables": ["items"]})),
+        (Some(None), json!({"tables": ["items"], "owner": null})),
+        (
+            Some(Some("alice")),
+            json!({"tables": ["items"], "owner": "alice"}),
+        ),
+    ] {
+        let request = UpdateTokenRequest {
+            tables: &tables,
+            owner,
+        };
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn update_token_with_options_sends_owner() {
+    let (server, client) = setup().await;
+    Mock::given(method("PATCH"))
+        .and(path("/admin/token/tid"))
+        .and(body_partial_json(
+            json!({"tables": ["items"], "owner": "alice"}),
+        ))
+        .and(header("authorization", BEARER))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "tid", "name": "ci", "createdAt": 1, "revoked": false,
+            "expiresAt": null, "readOnly": false, "tables": ["items"], "owner": "alice"
+        })))
+        .mount(&server)
+        .await;
+    let updated = client
+        .update_token_with_options(
+            "tid",
+            &["items".to_string()],
+            &crate::wire::admin::UpdateTokenOptions {
+                owner: Some(Some("alice".to_string())),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.owner.as_deref(), Some("alice"));
+}
+
+#[tokio::test]
+async fn mint_token_with_owner_posts_owner() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/admin/mint-token"))
+        .and(body_partial_json(
+            json!({"db": "kanban", "name": "scoped", "owner": "alice"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"tokenId": "tid", "token": "secret"})),
+        )
+        .mount(&server)
+        .await;
+    client
+        .mint_token_with_options(
+            "kanban",
+            "scoped",
+            &crate::wire::admin::MintTokenOptions {
+                owner: Some("alice".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn token_info_decodes_owner_string_null_and_absent() {
+    use crate::wire::admin::TokenInfo;
+
+    let base = json!({"id": "t", "name": "n", "createdAt": 1, "revoked": false});
+    let decode = |owner: Option<serde_json::Value>| {
+        let mut row = base.clone();
+        if let Some(owner) = owner {
+            row["owner"] = owner;
+        }
+        serde_json::from_value::<TokenInfo>(row).unwrap().owner
+    };
+    assert_eq!(decode(Some(json!("alice"))), Some("alice".to_string()));
+    assert_eq!(decode(Some(json!(null))), None);
+    assert_eq!(decode(None), None);
+}
+
 #[tokio::test]
 async fn allowlist_add_posts_action() {
     let (server, client) = setup().await;
@@ -500,6 +592,7 @@ async fn mint_token_with_options_posts_capabilities() {
                 schema_read: Some(true),
                 tables: Some(vec!["users".to_string()]),
                 host_capability: None,
+                owner: None,
             },
         )
         .await
@@ -618,6 +711,7 @@ fn mint_token_request_serializes_wire_shape() {
         schema_read: None,
         tables: None,
         host_capability: None,
+        owner: None,
     };
     assert_eq!(
         serde_json::to_value(&full).unwrap(),
@@ -634,6 +728,7 @@ fn mint_token_request_serializes_wire_shape() {
         schema_read: None,
         tables: Some(&tables),
         host_capability: None,
+        owner: None,
     };
     assert_eq!(
         serde_json::to_value(&scoped).unwrap(),
@@ -655,6 +750,7 @@ fn mint_token_request_serializes_wire_shape() {
         schema_read: None,
         tables: None,
         host_capability: None,
+        owner: None,
     };
     assert_eq!(
         serde_json::to_value(&partial).unwrap(),
@@ -674,6 +770,7 @@ fn mint_token_request_serializes_wire_shape() {
         schema_read: None,
         tables: None,
         host_capability: Some(&cap),
+        owner: None,
     };
     assert_eq!(
         serde_json::to_value(&host_scoped).unwrap(),
@@ -698,6 +795,7 @@ fn mint_token_request_serializes_schema_read_only_when_set() {
             schema_read,
             tables: None,
             host_capability: None,
+            owner: None,
         };
         let body = serde_json::to_value(&request).unwrap();
         let expected = match schema_read {

@@ -729,6 +729,70 @@ struct AdminClientTests {
         #expect(updated.tables == nil)
     }
 
+    // MARK: owner-scoped tokens
+
+    @Test func mintTokenWithOwnerPostsOwner() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(body["owner"] as? String == "alice", "owner mismatch: \(body)")
+            try demand(Set(body.keys) == ["db", "name", "owner"], "unexpected mint fields")
+            return (200, Data(#"{"tokenId":"t1","token":"tok"}"#.utf8))
+        }
+        let minted = try await makeAdminClient().mintToken(
+            "app", name: "ci", options: MintTokenOptions(owner: "alice")
+        )
+        #expect(minted == MintedToken(tokenId: "t1", token: "tok"))
+    }
+
+    @Test func updateTokenOmitsUnchangedOwner() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["tables"], "owner must be absent: \(body)")
+            let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"owner":"bob"}"#
+            return (200, Data(row.utf8))
+        }
+        let updated = try await makeAdminClient().updateToken("t1", tables: [])
+        #expect(updated.owner == "bob")
+    }
+
+    @Test func updateTokenClearsOwnerWithExplicitNull() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["tables", "owner"], "owner must be sent: \(body)")
+            try demand(body["owner"] is NSNull, "owner must be null: \(body)")
+            let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"owner":null}"#
+            return (200, Data(row.utf8))
+        }
+        let updated = try await makeAdminClient().updateToken("t1", tables: [], owner: .some(nil))
+        #expect(updated.owner == nil)
+    }
+
+    @Test func updateTokenSetsOwner() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["tables", "owner"], "owner must be sent: \(body)")
+            try demand(body["owner"] as? String == "alice", "owner mismatch: \(body)")
+            let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"owner":"alice"}"#
+            return (200, Data(row.utf8))
+        }
+        let updated = try await makeAdminClient().updateToken("t1", tables: [], owner: "alice")
+        #expect(updated.owner == "alice")
+    }
+
+    @Test func listTokensDecodesOwnerNullAndString() async throws {
+        StubProtocol.handler = { _ in
+            let tokens = """
+            {"tokens":[{"id":"t1","name":"legacy","createdAt":5,"revoked":false,"owner":null},
+            {"id":"t2","name":"scoped","createdAt":6,"revoked":false,"owner":"alice"}]}
+            """
+            return (200, Data(tokens.utf8))
+        }
+        let tokens = try await makeAdminClient().listTokens("app")
+        #expect(tokens.map(\.owner) == [nil, "alice"])
+        let encoded = try JSONEncoder().encode(tokens[1])
+        #expect(try JSONDecoder().decode(TokenInfo.self, from: encoded) == tokens[1])
+    }
+
     // MARK: enrollment grants (host machine authorization, frozen 7460912)
 
     @Test func mintTokenWithHostCapabilityPostsCapability() async throws {

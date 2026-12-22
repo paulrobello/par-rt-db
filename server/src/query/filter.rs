@@ -65,6 +65,15 @@ pub(crate) fn compile_scan_where(
         ));
         binds.push(EqBind::Text(uid.to_string()));
     }
+    // PA-008: scope fragment — by-query writes match exactly the rows the
+    // caller could read, so a scoped token's PatchByQuery/DeleteByQuery touches
+    // only rows whose ownerField equals the scope (others are invisible, the
+    // same silent-filter semantics the read path uses).
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let ph = 1 + binds.len();
+        where_conditions.push(row_auth_predicate_body(owner_field, None, ph));
+        binds.push(EqBind::Text(scope.to_string()));
+    }
     if let Some(fragment) = authorize_predicate_body(table_def, ctx, 1, &mut binds)? {
         where_conditions.push(fragment);
     }

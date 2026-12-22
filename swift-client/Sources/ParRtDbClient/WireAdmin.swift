@@ -144,16 +144,21 @@ public struct MintTokenOptions: Equatable, Sendable {
     /// Host machine authorization: attach a host capability to the minted
     /// token. nil mints legacy semantics unchanged (the key stays absent).
     public var hostCapability: HostCapability?
+    /// Single-owner row boundary (`owner` on the wire). nil mints a token
+    /// that is not owner-scoped (the key stays absent).
+    public var owner: String?
 
     public init(
         expiresAt: Int64? = nil, readOnly: Bool? = nil, tables: [String]? = nil,
-        hostCapability: HostCapability? = nil, schemaRead: Bool? = nil
+        hostCapability: HostCapability? = nil, schemaRead: Bool? = nil,
+        owner: String? = nil
     ) {
         self.expiresAt = expiresAt
         self.readOnly = readOnly
         self.schemaRead = schemaRead
         self.tables = tables
         self.hostCapability = hostCapability
+        self.owner = owner
     }
 }
 
@@ -181,6 +186,9 @@ public struct TokenInfo: Equatable, Codable, Sendable {
     /// one. The server omits the key entirely (`skip_serializing_if`) for
     /// legacy tokens — absent, never `null`.
     public var hostCapability: HostCapability?
+    /// The single owner the token is scoped to; nil (wire `null`) = not
+    /// owner-scoped. Defaults nil for older servers.
+    public var owner: String?
 
     public init(
         id: String,
@@ -191,7 +199,8 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         readOnly: Bool = false,
         tables: [String]? = nil,
         hostCapability: HostCapability? = nil,
-        schemaRead: Bool = false
+        schemaRead: Bool = false,
+        owner: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -202,11 +211,12 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         self.schemaRead = schemaRead
         self.tables = tables
         self.hostCapability = hostCapability
+        self.owner = owner
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, createdAt, revoked, expiresAt, readOnly, schemaRead, tables
-        case hostCapability
+        case hostCapability, owner
     }
 
     public init(from decoder: Decoder) throws {
@@ -222,6 +232,7 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         hostCapability = try container.decodeIfPresent(
             HostCapability.self, forKey: .hostCapability
         )
+        owner = try container.decodeIfPresent(String.self, forKey: .owner)
     }
 }
 

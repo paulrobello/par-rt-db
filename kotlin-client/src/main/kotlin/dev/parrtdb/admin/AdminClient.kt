@@ -35,6 +35,7 @@ import java.net.http.HttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -109,11 +110,26 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
 
     /**
      * Replaces the machine token's table allowlist in place: [tables] is a full replace and an empty
-     * list is the documented no-restriction form. The change is live on open connections. Returns the
-     * updated record, the same shape [listTokens] lists.
+     * list is the documented no-restriction form. A null [owner] leaves the owner scope unchanged.
+     * The change is live on open connections. Returns the updated record, the same shape
+     * [listTokens] lists.
      */
-    suspend fun updateToken(tokenId: String, tables: List<String>): TokenInfo =
-        TokenInfo.fromJson(core.json("PATCH", "/admin/token/$tokenId", jsonObj("tables" to jsonStrArr(tables))))
+    suspend fun updateToken(tokenId: String, tables: List<String>, owner: OwnerEdit? = null): TokenInfo =
+        TokenInfo.fromJson(
+            core.json(
+                "PATCH",
+                "/admin/token/$tokenId",
+                jsonObj(
+                    "tables" to jsonStrArr(tables),
+                    "owner" to
+                        when (owner) {
+                            null -> null
+                            OwnerEdit.Clear -> JsonNull
+                            is OwnerEdit.Scope -> jsonStr(owner.owner)
+                        },
+                ),
+            ),
+        )
 
     /** Adds [email] to the database's login allowlist. */
     suspend fun allowlistAdd(db: String, email: String) = allowlist(db, "add", email)

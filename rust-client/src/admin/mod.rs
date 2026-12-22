@@ -183,7 +183,7 @@ impl RtDbAdminClient {
             .await
     }
 
-    /// `POST /admin/mint-token` `{db, name, expiresAt?, readOnly?, schemaRead?, tables?}` →
+    /// `POST /admin/mint-token` `{db, name, expiresAt?, readOnly?, schemaRead?, tables?, hostCapability?, owner?}` →
     /// `{tokenId, token}`. Fields left `None` on
     /// [`MintTokenOptions`](crate::wire::admin::MintTokenOptions) are omitted
     /// from the body so the server applies its defaults (no expiry, read-write,
@@ -205,6 +205,7 @@ impl RtDbAdminClient {
                     schema_read: opts.schema_read,
                     tables: opts.tables.as_deref(),
                     host_capability: opts.host_capability.as_ref(),
+                    owner: opts.owner.as_deref(),
                 },
             )
             .await?;
@@ -233,10 +234,31 @@ impl RtDbAdminClient {
         token_id: &str,
         tables: &[String],
     ) -> Result<crate::wire::admin::TokenInfo, RtDbError> {
+        self.update_token_with_options(
+            token_id,
+            tables,
+            &crate::wire::admin::UpdateTokenOptions::default(),
+        )
+        .await
+    }
+
+    /// `PATCH /admin/token/{tokenId}` `{tables, owner?}`:
+    /// [`update_token`](Self::update_token) plus the optional edits in
+    /// [`UpdateTokenOptions`](crate::wire::admin::UpdateTokenOptions).
+    /// `tables` is still a full replace.
+    pub async fn update_token_with_options(
+        &self,
+        token_id: &str,
+        tables: &[String],
+        opts: &crate::wire::admin::UpdateTokenOptions,
+    ) -> Result<crate::wire::admin::TokenInfo, RtDbError> {
         let resp = self
             .patch_json(
                 &format!("/admin/token/{token_id}"),
-                &crate::wire::admin::UpdateTokenRequest { tables },
+                &crate::wire::admin::UpdateTokenRequest {
+                    tables,
+                    owner: opts.owner.as_ref().map(|o| o.as_deref()),
+                },
             )
             .await?;
         crate::http_common::deserialize::<crate::wire::admin::TokenInfo>(resp).await

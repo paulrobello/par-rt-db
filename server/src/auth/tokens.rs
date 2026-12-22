@@ -28,7 +28,7 @@ pub async fn mint_token_with_capability(
     capability: Option<&HostCapability>,
 ) -> Result<(String /* id */, String /* plaintext */), RtDbError> {
     mint_token_with_schema_read(
-        pool, db, name, expires_at, read_only, tables, capability, false,
+        pool, db, name, expires_at, read_only, tables, capability, false, None,
     )
     .await
 }
@@ -45,6 +45,7 @@ pub async fn mint_token_with_schema_read(
     tables: Option<&[String]>,
     capability: Option<&HostCapability>,
     schema_read: bool,
+    owner: Option<&str>,
 ) -> Result<(String, String), RtDbError> {
     let id = new_id();
     let token = random_token();
@@ -59,8 +60,8 @@ pub async fn mint_token_with_schema_read(
 
     sqlx::query(
         "INSERT INTO rtdb_auth.machine_tokens \
-         (id, db_name, name, token_hash, revoked, created_at, expires_at, read_only, tables, capability, schema_read) \
-         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10)",
+         (id, db_name, name, token_hash, revoked, created_at, expires_at, read_only, tables, capability, schema_read, owner) \
+         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(&id)
     .bind(db)
@@ -72,6 +73,7 @@ pub async fn mint_token_with_schema_read(
     .bind(tables)
     .bind(capability_json)
     .bind(schema_read)
+    .bind(owner)
     .execute(pool)
     .await?;
 
@@ -100,6 +102,7 @@ pub async fn validate_token_restrictions(
     name: Option<&str>,
     expires_at: Option<i64>,
     tables: Option<&[String]>,
+    owner: Option<&str>,
 ) -> Result<(), RtDbError> {
     if let Some(name) = name {
         if name.trim().is_empty() {
@@ -120,6 +123,21 @@ pub async fn validate_token_restrictions(
         && expires_at <= now_ms()
     {
         return Err(RtDbError::bad_request("expiresAt must be in the future"));
+    }
+    if let Some(owner) = owner {
+        if owner.trim().is_empty() {
+            return Err(RtDbError::bad_request("token owner must not be empty"));
+        }
+        if owner.chars().count() > MAX_TOKEN_NAME_CHARS {
+            return Err(RtDbError::bad_request(format!(
+                "token owner must be at most {MAX_TOKEN_NAME_CHARS} characters"
+            )));
+        }
+        if owner.chars().any(char::is_control) {
+            return Err(RtDbError::bad_request(
+                "token owner must not contain control characters",
+            ));
+        }
     }
     if let Some(tables) = tables
         && !tables.is_empty()
@@ -169,6 +187,24 @@ pub async fn live_tables(
             .fetch_optional(pool)
             .await?;
     Ok(row.map(|(tables,)| tables))
+}
+
+/// [`live_tables`] twin for the PA-008 owner scope: the token row's CURRENT
+/// owner restriction, read fresh so a PATCH applies to principals already
+/// resolved on open connections — the same per-op freshness `live_tables`
+/// gives the allowlist. `Ok(None)` = the row is gone (a racing revoke;
+/// `authorize` handles the denial), `Ok(Some(None))` = not owner-scoped,
+/// `Ok(Some(Some(owner)))` = the live scope.
+pub async fn live_owner(
+    pool: &PgPool,
+    token_id: &str,
+) -> Result<Option<Option<String>>, RtDbError> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT owner FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked")
+            .bind(token_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(owner,)| owner))
 }
 
 /// [`live_tables`] for a batch of tokens in one round trip: the CURRENT

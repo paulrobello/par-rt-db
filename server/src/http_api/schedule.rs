@@ -181,7 +181,9 @@ pub(crate) async fn run_finalize_op(
             tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
             RtDbError::internal("failed to read scheduled txn")
         })?;
-        crate::txn::authorize_txn_tables(&principal.row_ctx(), &txn)?;
+        let ctx = principal.row_ctx();
+        crate::auth::refuse_owner_scope_control_flow(&ctx)?;
+        crate::txn::authorize_txn_tables(&ctx, &txn)?;
     }
     scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
     Ok(Json(ManageResponse { ok: true }))
@@ -294,6 +296,7 @@ pub(crate) async fn authorize_job_scope(
             tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
             RtDbError::internal("failed to read scheduled txn")
         })?;
+        crate::auth::refuse_owner_scope_control_flow(&ctx)?;
         crate::txn::authorize_txn_tables(&ctx, &txn)?;
     }
     Ok(())

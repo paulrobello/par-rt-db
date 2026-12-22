@@ -10,6 +10,7 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
     let manager = SubscriptionManager::new();
     let schema = q(serde_json::json!({"table":"agents"}));
     let principal = crate::auth::Principal::Machine {
+        owner_scope: None,
         db: "test".into(),
         token_id: "revoked".into(),
         read_only: false,
@@ -79,6 +80,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
         last: "[]".into(),
         read_set: ReadSet::Table,
         principal_ctx: PrincipalCtx {
+            owner_scope: None,
             session_hash: Some(hash.clone()),
             ..Default::default()
         },
@@ -140,6 +142,7 @@ fn out_of_scope_keys_covers_lookup_tables() {
     let manager = SubscriptionManager::new();
     let tx = crate::ws::Outbound::for_test();
     let principal = crate::auth::Principal::Machine {
+        owner_scope: None,
         db: "test".into(),
         token_id: "t1".into(),
         read_only: true,

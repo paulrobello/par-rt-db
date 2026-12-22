@@ -14,6 +14,7 @@ from ._admin_request import (
     _parse_revoked_count,
 )
 from .admin_models import (
+    _UNSET,
     EnrollmentGrant,
     HostCapability,
     MergeReport,
@@ -32,6 +33,7 @@ def _op_mint_token(
     tables: list[str] | None = None,
     host_capability: HostCapability | None = None,
     schema_read: bool = False,
+    owner: str | None = None,
 ) -> _AdminRequest:
     body: dict[str, Any] = {"db": db, "name": name, "readOnly": read_only}
     if expires_at is not None:
@@ -42,6 +44,8 @@ def _op_mint_token(
         body["hostCapability"] = host_capability.model_dump(by_alias=True, mode="json")
     if schema_read:
         body["schemaRead"] = True
+    if owner is not None:
+        body["owner"] = owner
     return _AdminRequest("POST", "/admin/mint-token", {"json": body}, _parse_model(MintedToken))
 
 
@@ -54,11 +58,16 @@ def _op_revoke_token(token_id: str) -> _AdminRequest:
     )
 
 
-def _op_update_token(token_id: str, tables: list[str]) -> _AdminRequest:
+def _op_update_token(
+    token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+) -> _AdminRequest:
+    body: dict[str, Any] = {"tables": list(tables)}
+    if owner is not _UNSET:
+        body["owner"] = owner
     return _AdminRequest(
         "PATCH",
         f"/admin/token/{token_id}",
-        {"json": {"tables": list(tables)}},
+        {"json": body},
         _parse_model(TokenInfo),
     )
 

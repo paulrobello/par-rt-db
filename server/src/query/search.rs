@@ -429,6 +429,14 @@ fn compile_search_tail(
         ));
         binds.push(EqBind::Text(uid.to_string()));
     }
+    // PA-008: scope fragment on ranked search — the ownerField equality joins
+    // the tail like every other per-row predicate (binds stay $n-numbered).
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        let ph = start + binds.len();
+        extra.push_str(" AND ");
+        extra.push_str(&row_auth_predicate_body(sctx.owner_field, None, ph));
+        binds.push(EqBind::Text(scope.to_string()));
+    }
     if let Some(frag) = authorize_predicate_body(table_def, ctx, start, binds)? {
         extra.push_str(" AND ");
         extra.push_str(&frag);

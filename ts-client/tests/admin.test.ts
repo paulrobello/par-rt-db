@@ -122,6 +122,7 @@ describe("RtDbAdminClient", () => {
       expiresAt: null,
       readOnly: true,
       tables: ["users"],
+      owner: null,
     };
     const fetchMock = vi
       .fn()
@@ -138,6 +139,49 @@ describe("RtDbAdminClient", () => {
     expect(JSON.parse(init.body)).toEqual({ tables: ["users"] });
     // [] is the documented no-restriction form; the server answers with tables:null.
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ tables: [] });
+  });
+
+  it("mintToken sends owner and returns the minted token", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ tokenId: "id5", token: "s5" }));
+    const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });
+
+    await expect(admin.mintToken("dbx", "scoped", { owner: "alice" })).resolves.toEqual({
+      tokenId: "id5",
+      token: "s5",
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      db: "dbx",
+      name: "scoped",
+      owner: "alice",
+    });
+  });
+
+  it("updateToken sets, clears (null) and omits the owner scope", async () => {
+    const record = {
+      id: "tok1",
+      name: "scraper",
+      createdAt: 1234,
+      revoked: false,
+      expiresAt: null,
+      readOnly: false,
+      tables: null,
+      owner: "alice",
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(record))
+      .mockResolvedValueOnce(jsonResponse({ ...record, owner: null }))
+      .mockResolvedValueOnce(jsonResponse(record));
+    const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });
+
+    await expect(admin.updateToken("tok1", [], "alice")).resolves.toEqual(record);
+    await expect(admin.updateToken("tok1", [], null)).resolves.toEqual({ ...record, owner: null });
+    await admin.updateToken("tok1", []);
+
+    const bodies = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(bodies[0]).toEqual({ tables: [], owner: "alice" });
+    expect(bodies[1]).toStrictEqual({ tables: [], owner: null });
+    expect("owner" in bodies[2]).toBe(false);
   });
 
   it("lists databases", async () => {
@@ -309,6 +353,7 @@ describe("RtDbAdminClient — new endpoints", () => {
         expiresAt: null,
         readOnly: false,
         tables: null,
+        owner: null,
       },
       // Restricted token: carries every capability field populated.
       {
@@ -319,6 +364,7 @@ describe("RtDbAdminClient — new endpoints", () => {
         expiresAt: 1700000000000,
         readOnly: true,
         tables: ["users"],
+        owner: "alice",
       },
     ];
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ tokens }));

@@ -129,6 +129,9 @@ export interface TokenInfo {
   expiresAt: number | null;
   readOnly: boolean;
   tables: string[] | null;
+  /** Owner scope: a string restricts the token to that owner's rows; omitted
+   *  is a legacy, non-scoped token (the key is absent on older servers). */
+  owner?: string | null;
   /** Absent on older servers, equivalent to false. */
   schemaRead?: boolean;
   /** Host machine authorization: the token's capability, when it carries one.
@@ -185,6 +188,9 @@ export interface MintTokenOptions {
   /** Host machine authorization: attach a host capability to the minted
    *  token. Absence mints legacy semantics unchanged. */
   hostCapability?: HostCapability;
+  /** Scope the token to one owner's rows: non-empty, at most 128 characters,
+   *  no control characters. Absent mints a non-scoped token. */
+  owner?: string;
 }
 
 /** Request body for `createEnrollmentGrant` (POST /admin/enrollment-grants).

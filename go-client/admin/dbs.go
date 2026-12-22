@@ -119,9 +119,19 @@ func (c *AdminClient) RevokeToken(ctx context.Context, tokenID string) error {
 // connections. An unknown tokenID is NOT_FOUND; unknown body fields are
 // rejected BAD_REQUEST.
 func (c *AdminClient) UpdateToken(ctx context.Context, tokenID string, tables []string) (*TokenInfo, error) {
+	return c.UpdateTokenWithOptions(ctx, tokenID, tables, UpdateTokenOptions{})
+}
+
+// UpdateTokenWithOptions is UpdateToken plus the optional owner-scope edit.
+// tables is still a full replace.
+func (c *AdminClient) UpdateTokenWithOptions(ctx context.Context, tokenID string, tables []string, opts UpdateTokenOptions) (*TokenInfo, error) {
+	body := struct {
+		Tables []string `json:"tables"`
+		UpdateTokenOptions
+	}{Tables: tables, UpdateTokenOptions: opts}
 	var out TokenInfo
 	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
-		map[string]any{"tables": tables}, &out); err != nil {
+		body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

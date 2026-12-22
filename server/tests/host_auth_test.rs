@@ -1470,7 +1470,9 @@ async fn legacy_mint_stores_null_capability() {
         .await
         .expect("resolve legacy token");
     let Principal::Machine {
-        host_capability, ..
+        owner_scope: None,
+        host_capability,
+        ..
     } = principal
     else {
         panic!("machine token must resolve to a Machine principal");
@@ -1520,7 +1522,9 @@ async fn minted_capability_persists_lists_and_propagates() {
         .await
         .expect("resolve scoped token");
     let Principal::Machine {
-        host_capability, ..
+        owner_scope: None,
+        host_capability,
+        ..
     } = principal
     else {
         panic!("machine token must resolve to a Machine principal");
@@ -1731,6 +1735,7 @@ async fn enroll_redeems_exactly_once() {
         .await
         .expect("resolve enrolled token");
     let Principal::Machine {
+        owner_scope: None,
         token_id: resolved_id,
         host_capability,
         ..
@@ -2028,6 +2033,7 @@ async fn expired_grant_cannot_redeem_after_claim_races_expiry() {
 #[tokio::test]
 async fn row_ctx_propagates_host_capability() {
     let scoped = Principal::Machine {
+        owner_scope: None,
         db: "d".to_string(),
         token_id: "t".to_string(),
         read_only: false,
@@ -2046,6 +2052,7 @@ async fn row_ctx_propagates_host_capability() {
     );
 
     let legacy = Principal::Machine {
+        owner_scope: None,
         db: "d".to_string(),
         token_id: "t".to_string(),
         read_only: false,
@@ -2064,6 +2071,7 @@ async fn row_ctx_propagates_host_capability() {
 #[test]
 fn principal_ctx_capability_round_trips_and_defaults_to_none() {
     let ctx = PrincipalCtx {
+        owner_scope: None,
         user_id: None,
         email: None,
         token_id: None,

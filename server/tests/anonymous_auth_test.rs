@@ -388,6 +388,7 @@ async fn anonymous_owns_its_inserted_docs() -> anyhow::Result<()> {
 
     // A different principal sees zero rows (the anon's note is not theirs).
     let other_ctx = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("someone-else".to_string()),
         email: None,
         token_id: None,

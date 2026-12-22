@@ -1140,6 +1140,7 @@ class RtDbAdminClient:
         tables: list[str] | None = None,
         host_capability: HostCapability | None = None,
         schema_read: bool = False,
+        owner: str | None = None,
     ) -> MintedToken:
         """``POST /admin/mint-token`` → :class:`MintedToken`.
 
@@ -1151,6 +1152,7 @@ class RtDbAdminClient:
         legacy semantics unchanged (host-machine-auth). ``schemaRead`` is sent
         only when ``True`` — its absence mints a token without admin schema
         introspection. Older servers ignore the unknown field either way.
+        ``owner`` is omitted when ``None``, minting a non-scoped token.
         """
         return self._executor.run(
             _op_mint_token(
@@ -1161,6 +1163,7 @@ class RtDbAdminClient:
                 tables=tables,
                 host_capability=host_capability,
                 schema_read=schema_read,
+                owner=owner,
             )
         )
 
@@ -1168,7 +1171,9 @@ class RtDbAdminClient:
         """``POST /admin/revoke-token`` ``{tokenId}`` → ``{ok:true}``."""
         self._executor.run(_op_revoke_token(token_id))
 
-    def update_token(self, token_id: str, tables: list[str]) -> TokenInfo:
+    def update_token(
+        self, token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+    ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo`.
 
         ``tables`` is an in-place FULL replace of the token's table allowlist
@@ -1178,8 +1183,11 @@ class RtDbAdminClient:
         unknown body fields are rejected (400). The record's ``expiresAt``/
         ``readOnly``/capability are not editable here — rotate those by
         re-minting.
+
+        ``owner`` edits the owner scope: omitted leaves it unchanged, ``None``
+        sends ``null`` (clears it), a string sets it.
         """
-        return self._executor.run(_op_update_token(token_id, tables))
+        return self._executor.run(_op_update_token(token_id, tables, owner=owner))
 
     def list_tokens(self, db: str) -> list[TokenInfo]:
         """``GET /admin/tokens?db=<db>`` → ``[TokenInfo, ...]``.
@@ -2068,6 +2076,7 @@ class AsyncRtDbAdminClient:
         tables: list[str] | None = None,
         host_capability: HostCapability | None = None,
         schema_read: bool = False,
+        owner: str | None = None,
     ) -> MintedToken:
         """``POST /admin/mint-token`` → :class:`MintedToken` (async).
 
@@ -2082,6 +2091,7 @@ class AsyncRtDbAdminClient:
                 tables=tables,
                 host_capability=host_capability,
                 schema_read=schema_read,
+                owner=owner,
             )
         )
 
@@ -2089,12 +2099,14 @@ class AsyncRtDbAdminClient:
         """``POST /admin/revoke-token`` ``{tokenId}`` → ``{ok:true}`` (async)."""
         await self._executor.run(_op_revoke_token(token_id))
 
-    async def update_token(self, token_id: str, tables: list[str]) -> TokenInfo:
+    async def update_token(
+        self, token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+    ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo` (async).
 
         See :meth:`RtDbAdminClient.update_token` for semantics.
         """
-        return await self._executor.run(_op_update_token(token_id, tables))
+        return await self._executor.run(_op_update_token(token_id, tables, owner=owner))
 
     async def list_tokens(self, db: str) -> list[TokenInfo]:
         """``GET /admin/tokens?db=<db>`` → ``[TokenInfo, ...]`` (async)."""

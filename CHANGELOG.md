@@ -13,6 +13,12 @@ Feature entries cross-reference the rows in
 contract against Convex. Unless a path says otherwise, bare `.rs` file
 references in server entries are relative to `server/src/`.
 
+## [Unreleased]
+
+### Added
+
+- **Owner-scoped machine tokens** (PA-008, the capability behind a real per-owner boundary for multi-tenant consumers): `POST /admin/mint-token` accepts an optional `owner` (non-empty, ≤128 chars, no control characters) minting a token that sees and touches only rows whose `ownerField` value equals the scope, on every table it covers — reads filter silently, direct-address writes (`patch`/`replace`/`delete`/`upsert` update) on another owner's row answer the same `NotFound` a missing row answers (IMP-008 existence hiding), `patchByQuery`/`deleteByQuery` match only visible rows, inserts stamp an absent ownerField with the scope and refuse a payload naming another owner, and owner-partial patches cannot transfer ownership (`ownerField` stripped server-side). Fail-closed boundaries: a scoped token is refused outright on tables without an `ownerField`, and schedule/workflow steps **and** the standalone enqueue surfaces (`POST /api/schedule`, `POST /api/workflows`, WS frames, external-job transitions) are refused — their jobs fire as bypass, which would hand the token a way out of its boundary. Legacy tokens (`owner` omitted at mint) keep byte-identical full-access semantics; `PATCH /admin/token/{id}` gains a tri-state `owner` (absent = unchanged, `null` = clear, string = set — a scope change revokes the token's subscriptions so clients re-subscribe under the new scope); `GET /admin/tokens` rows carry `owner` when set (omitted = legacy kind, the same convention `hostCapability` uses, so strict published decoders survive the additive field). `Principal::Machine`/`PrincipalCtx` carry the scope with a live per-op re-read through `principal_ctx_live`; the additive `owner` column rides the `rtdb_auth` bootstrap v12 migration (`db/bootstrap.rs`). Pinned by `server/tests/owner_scoped_tokens_test.rs` (`162ce861`, SDK mirrors `438a87db`, PATCH tri-state fix `a6afcd10`) (10 tests: mint/kind recording, per-table read filtering, foreign-row NotFound, ownership-transfer block, insert stamp/refuse, by-query scoping, ownerless-table refusal, legacy passthrough, schedule/workflow refusal, PATCH set/clear/absent); admin `owner` mirrors landed in all six SDKs.
+
 ## [1.0.5] - 2026-12-22
 
 ### Added

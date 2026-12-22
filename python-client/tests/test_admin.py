@@ -480,6 +480,87 @@ def test_update_token_empty_tables_is_the_no_restriction_form() -> None:
     assert row.tables is None
 
 
+_OWNER_ROW: dict[str, Any] = {
+    "id": "tid",
+    "name": "scoped",
+    "createdAt": 500,
+    "revoked": False,
+    "expiresAt": None,
+    "readOnly": False,
+    "tables": ["users"],
+}
+
+_OWNER_PATCHES: list[tuple[dict[str, Any], dict[str, Any]]] = [
+    ({"owner": "alice"}, {"tables": ["users"], "owner": "alice"}),
+    ({"owner": None}, {"tables": ["users"], "owner": None}),
+    ({}, {"tables": ["users"]}),
+]
+
+
+@pytest.mark.parametrize("owner", [None, "alice"])
+def test_token_info_owner_wire_mapping(owner: str | None) -> None:
+    assert TokenInfo.model_validate({**_OWNER_ROW, "owner": owner}).owner == owner
+    assert TokenInfo.model_validate(_OWNER_ROW).owner is None
+
+
+@pytest.mark.parametrize(("kwargs", "expected"), _OWNER_PATCHES)
+def test_update_token_owner_set_clear_absent(
+    kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={**_OWNER_ROW, "owner": kwargs.get("owner")})
+
+    with _sync_client(handler) as c:
+        row = c.update_token("tid", ["users"], **kwargs)
+    assert captured["body"] == expected
+    assert row.owner == kwargs.get("owner")
+
+
+@pytest.mark.parametrize(("kwargs", "expected"), _OWNER_PATCHES)
+async def test_async_update_token_owner_set_clear_absent(
+    kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={**_OWNER_ROW, "owner": kwargs.get("owner")})
+
+    async with _async_client(handler) as c:
+        row = await c.update_token("tid", ["users"], **kwargs)
+    assert captured["body"] == expected
+    assert row.owner == kwargs.get("owner")
+
+
+def test_mint_token_posts_owner_only_when_set() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"tokenId": "id", "token": "s"})
+
+    with _sync_client(handler) as c:
+        c.mint_token("dbx", "scoped", owner="alice")
+        c.mint_token("dbx", "legacy")
+    assert bodies[0]["owner"] == "alice"
+    assert "owner" not in bodies[1]
+
+
+async def test_async_mint_token_posts_owner() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"tokenId": "id", "token": "s"})
+
+    async with _async_client(handler) as c:
+        await c.mint_token("dbx", "scoped", owner="alice")
+    assert bodies[0]["owner"] == "alice"
+
+
 # --- sync: list_tokens ----------------------------------------------------
 
 

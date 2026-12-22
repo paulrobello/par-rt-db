@@ -70,6 +70,7 @@ describe("host machine authorization (host-capability mirror)", () => {
       expiresAt: null,
       readOnly: false,
       tables: null,
+      owner: null,
       hostCapability: CAPABILITY,
     };
     const withoutCap: Record<string, unknown> = {
@@ -80,6 +81,7 @@ describe("host machine authorization (host-capability mirror)", () => {
       expiresAt: null,
       readOnly: false,
       tables: null,
+      owner: null,
       // hostCapability deliberately ABSENT (server skip_serializing_if), not null
     };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ tokens: [withCap, withoutCap] }));

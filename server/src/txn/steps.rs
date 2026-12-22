@@ -16,12 +16,13 @@ use crate::schema::{FieldType, SchemaDef, SchemaDefExt, TableDef, TableDefExt};
 use crate::txn::auth::{
     step_cancel_schedule, step_cancel_workflow, step_schedule, step_start_workflow,
 };
-use crate::txn::stamp::{keep_authorize, strip_authorize, strip_owner};
+use crate::txn::stamp::{keep_authorize, strip_authorize, strip_owner, strip_owner_scope};
+
 use crate::txn::{
     CascadeCaller, CascadeCtx, EqBind, MAX_BY_QUERY_ROWS, OpKind, Step, WriteSet, apply_defaults,
     apply_patch, authorize_step, check_owner, check_owner_doc, delete_row_cascade, doc_visible_to,
-    stamp_authorize, stamp_auto_increment, stamp_owner, stamp_ttl_default, stamp_updated_at,
-    verify_authorize_doc,
+    stamp_authorize, stamp_auto_increment, stamp_owner, stamp_owner_scope, stamp_ttl_default,
+    stamp_updated_at, verify_authorize_doc, verify_owner_scope_doc,
 };
 use crate::txn::{
     apply_update, do_expect_version, do_insert, do_patch, do_replace, do_soft_delete, eq_lookup,
@@ -219,8 +220,10 @@ async fn insert_one(
     let doc = apply_defaults(table_def, doc);
     let doc = stamp_owner(table_def, doc, sctx.owner);
     let doc = stamp_authorize(table_def, doc, sctx.ctx);
+    let doc = stamp_owner_scope(table_def, doc, sctx.ctx)?;
     let doc = stamp_auto_increment(sctx.tx, sctx.pg_schema_name, table_def, table, doc).await?;
     verify_authorize_doc(table_def, &doc, sctx.ctx)?;
+    verify_owner_scope_doc(table_def, &doc, sctx.ctx)?;
     crate::auth::host_policy::insert(sctx.ctx, table, &doc)?;
     let (id, stored, created_at) =
         do_insert(sctx.tx, sctx.pg_schema_name, table_def, table, &doc).await?;
@@ -246,6 +249,7 @@ pub(crate) async fn step_patch(
     let table_def = sctx.schema.table(table)?;
     check_owner(sctx.tx, sctx.pg_schema_name, table_def, table, id, sctx.ctx).await?;
     let fields = strip_owner(table_def, fields.clone(), sctx.owner);
+    let fields = strip_owner_scope(table_def, fields, sctx.ctx);
     let fields = strip_authorize(table_def, fields, sctx.ctx);
     let fields = stamp_updated_at(table_def, fields, now_ms());
     let (pre_doc, merged, created_at) =
@@ -414,6 +418,7 @@ pub(crate) async fn step_adjust_counter(
     let next = serde_json::json!(next);
     let fields = serde_json::Map::from_iter([(field.to_string(), next)]);
     let fields = strip_owner(table_def, fields, sctx.owner);
+    let fields = strip_owner_scope(table_def, fields, sctx.ctx);
     let fields = strip_authorize(table_def, fields, sctx.ctx);
     let fields = stamp_updated_at(table_def, fields, now_ms());
     let (pre_doc, merged, created_at) =
@@ -454,6 +459,7 @@ pub(crate) async fn step_replace(
     let (old_doc, new_doc, created_at) =
         do_replace(sctx.tx, sctx.pg_schema_name, table_def, table, id, &doc).await?;
     verify_authorize_doc(table_def, &new_doc, sctx.ctx)?;
+    verify_owner_scope_doc(table_def, &new_doc, sctx.ctx)?;
     sctx.write_set.touch(table, id, OpKind::Replace);
     sctx.write_set.capture_doc(
         table,
@@ -668,10 +674,12 @@ async fn upsert_one(
             let insert = apply_defaults(table_def, insert);
             let insert = stamp_owner(table_def, insert, sctx.owner);
             let insert = stamp_authorize(table_def, insert, sctx.ctx);
+            let insert = stamp_owner_scope(table_def, insert, sctx.ctx)?;
             let insert =
                 stamp_auto_increment(sctx.tx, sctx.pg_schema_name, table_def, table, insert)
                     .await?;
             verify_authorize_doc(table_def, &insert, sctx.ctx)?;
+            verify_owner_scope_doc(table_def, &insert, sctx.ctx)?;
             let (id, stored, created_at) =
                 do_insert(sctx.tx, sctx.pg_schema_name, table_def, table, &insert).await?;
             sctx.write_set.touch(table, &id, OpKind::Upsert);
@@ -702,6 +710,7 @@ async fn upsert_one(
                 }
             })?;
             let patch = strip_owner(table_def, patch.clone(), sctx.owner);
+            let patch = strip_owner_scope(table_def, patch, sctx.ctx);
             let patch = strip_authorize(table_def, patch, sctx.ctx);
             let patch = stamp_updated_at(table_def, patch, now_ms());
             let pre_doc = doc.clone();
@@ -767,6 +776,7 @@ pub(crate) async fn step_patch_by_query(
         };
         let pre_doc = doc.clone();
         let fields = strip_owner(table_def, patch.clone(), sctx.owner);
+        let fields = strip_owner_scope(table_def, fields, sctx.ctx);
         let fields = strip_authorize(table_def, fields, sctx.ctx);
         let fields = stamp_updated_at(table_def, fields, now_ms());
         let merged = apply_patch(table_def, doc, &fields)?;

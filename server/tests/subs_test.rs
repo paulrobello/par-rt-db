@@ -859,6 +859,7 @@ async fn inspector_snapshots_subscriptions_and_per_db_counters() -> anyhow::Resu
             work_items_by_status("backlog"),
             tx2,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("user-1".to_string()),
                 email: Some("user-1@example.com".to_string()),
                 token_id: None,
@@ -1103,6 +1104,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
     let email = format!("subs-{suffix}@example.com");
     let token = mint_user_session(&state.pool, &user_id, &email).await;
     let ctx = PrincipalCtx {
+        owner_scope: None,
         user_id: Some(user_id),
         email: Some(email),
         session_hash: Some(rtdb_server::db::sha256_hex(&token)),
@@ -1167,6 +1169,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
     .await;
     let hash_b = rtdb_server::db::sha256_hex(&token_b);
     let ctx_b = PrincipalCtx {
+        owner_scope: None,
         user_id: Some(format!("u-subs-b-{suffix}")),
         email: Some(format!("subs-b-{suffix}@example.com")),
         session_hash: Some(hash_b.clone()),
@@ -1219,6 +1222,7 @@ async fn fan_out_stops_pushing_to_dead_user_session() -> anyhow::Result<()> {
     .await;
     let hash_c = rtdb_server::db::sha256_hex(&token_c);
     let ctx_c = PrincipalCtx {
+        owner_scope: None,
         user_id: Some(format!("u-subs-c-{suffix}")),
         email: Some(format!("subs-c-{suffix}@example.com")),
         session_hash: Some(hash_c.clone()),

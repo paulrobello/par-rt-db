@@ -318,10 +318,16 @@ export class RtDbAdminClient {
    *  no-restriction form. The change is live on open connections (WS
    *  principals re-read the allowlist per op). Unknown token ids fail with
    *  404; unknown body fields are rejected server-side. Returns the updated
-   *  record, the same shape {@link listTokens} returns per token. */
-  async updateToken(tokenId: string, tables: string[]): Promise<TokenInfo> {
+   *  record, the same shape {@link listTokens} returns per token.
+   *
+   *  `owner` edits the owner scope: omitted leaves it unchanged, `null`
+   *  clears it, a string sets it. Sending either revokes the token's live
+   *  subscriptions. */
+  async updateToken(tokenId: string, tables: string[], owner?: string | null): Promise<TokenInfo> {
+    // JSON serialization drops an undefined `owner` and keeps `null`.
     const body = await this.request("PATCH", `/admin/token/${encodeURIComponent(tokenId)}`, {
       tables,
+      owner,
     });
     return body as TokenInfo;
   }

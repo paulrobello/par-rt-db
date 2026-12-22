@@ -18,6 +18,8 @@ data class MintTokenOptions(
     val tables: List<String>? = null,
     val hostCapability: HostCapability? = null,
     val schemaRead: Boolean = false,
+    /** Scopes the token to a single owner; null mints a non-scoped token. */
+    val owner: String? = null,
 ) {
     internal fun fields(): List<Pair<String, JsonElement?>> =
         listOf(
@@ -26,7 +28,16 @@ data class MintTokenOptions(
             "tables" to tables?.takeIf { it.isNotEmpty() }?.let { jsonStrArr(it) },
             "hostCapability" to hostCapability?.toJson(),
             "schemaRead" to schemaRead.takeIf { it }?.let { jsonBool(it) },
+            "owner" to owner?.let { jsonStr(it) },
         )
+}
+
+/** Owner-scope edit for `updateToken`; passing none leaves the scope unchanged. */
+sealed interface OwnerEdit {
+    /** Removes the owner scope (JSON null). */
+    data object Clear : OwnerEdit
+
+    data class Scope(val owner: String) : OwnerEdit
 }
 
 data class SessionListOptions(val user: String? = null, val limit: Long? = null)

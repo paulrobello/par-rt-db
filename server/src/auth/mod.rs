@@ -44,6 +44,12 @@ pub enum Principal {
         /// `None` means legacy semantics (no host restriction). Captured once
         /// at resolution; enforcement is Task 2 (`host_policy`).
         host_capability: Option<HostCapability>,
+        /// Owner-scoped machine tokens (PA-008): when `Some`, the token may
+        /// only see and touch rows whose ownerField value equals the scope,
+        /// on every table it covers. `None` means legacy semantics (no owner
+        /// boundary). Captured once at resolution; the live value re-reads
+        /// per-op through `principal_ctx_live` (token PATCH).
+        owner_scope: Option<String>,
     },
     User {
         user_id: String,
@@ -159,6 +165,7 @@ pub async fn resolve_enqueuer(
                 token_id: None,
                 tables: None,
                 host_capability: None,
+                owner_scope: None,
                 enqueuer: Some(enqueuer.clone()),
                 admin: false,
                 session_hash: None,
@@ -180,6 +187,7 @@ pub async fn resolve_enqueuer(
             token_id: None,
             tables: None,
             host_capability: None,
+            owner_scope: None,
             enqueuer: Some(enqueuer.clone()),
             admin: false,
             session_hash: None,
@@ -261,7 +269,7 @@ pub async fn db_admits_email(pool: &PgPool, db: &str, email: &str) -> Result<boo
 pub async fn resolve_bearer(pool: &PgPool, token: &str) -> Result<Principal, RtDbError> {
     let hash = sha256_hex(token);
 
-    // `(id, db_name, read_only, tables, capability, expires_at)`. `expires_at`
+    // `(id, db_name, read_only, tables, capability, owner, expires_at)`. `expires_at`
     // is read here only so the row shape matches the SELECT — it is NOT
     // threaded onto the Principal; `authorize` re-queries it live per-op.
     // `capability` decodes through the strict `HostCapability` deserializer
@@ -273,23 +281,25 @@ pub async fn resolve_bearer(pool: &PgPool, token: &str) -> Result<Principal, RtD
         bool,
         Option<Vec<String>>,
         Option<Json<HostCapability>>,
+        Option<String>,
         Option<i64>,
     );
     let machine: Option<MachineRow> = sqlx::query_as(
-        "SELECT id, db_name, read_only, tables, capability, expires_at \
+        "SELECT id, db_name, read_only, tables, capability, owner, expires_at \
              FROM rtdb_auth.machine_tokens WHERE token_hash = $1 AND NOT revoked",
     )
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
 
-    if let Some((token_id, db, read_only, tables, capability, _expires_at)) = machine {
+    if let Some((token_id, db, read_only, tables, capability, owner_scope, _expires_at)) = machine {
         return Ok(Principal::Machine {
             db,
             token_id,
             read_only,
             tables,
             host_capability: capability.map(|Json(cap)| cap),
+            owner_scope,
         });
     }
 
@@ -458,6 +468,15 @@ pub struct PrincipalCtx {
     /// (see `forward`'s rollout prerequisite).
     #[serde(default)]
     pub host_capability: Option<HostCapability>,
+    /// PA-008: an owner-scoped machine token's single-owner boundary, carried
+    /// so per-row enforcement (`ownerField` equality) and forwarded execution
+    /// evaluate against the SAME scope that authorized the request at the
+    /// edge. `None` for legacy/user/system contexts. `#[serde(default)]` keeps
+    /// a mixed-version fleet decoding; the same rollout caveat as
+    /// `host_capability` applies (restricted credentials require all replicas
+    /// upgraded before cutover: old owners ignore this restriction).
+    #[serde(default)]
+    pub owner_scope: Option<String>,
     /// SEC-001: the durable enqueuer identity carried on a fire context so a
     /// `Schedule`/`StartWorkflow` step inside a user's mutate enqueues the
     /// background row AS THAT USER. `None` for bypass/machine contexts (and
@@ -506,6 +525,7 @@ impl PrincipalCtx {
             token_id: None,
             tables: None,
             host_capability: None,
+            owner_scope: None,
             enqueuer: None,
             admin: false,
             session_hash: None,
@@ -540,6 +560,7 @@ impl Principal {
                 token_id: None,
                 tables: None,
                 host_capability: None,
+                owner_scope: None,
                 enqueuer: self.enqueuer(),
                 admin: false,
                 session_hash: session_hash.clone(),
@@ -548,6 +569,7 @@ impl Principal {
                 token_id,
                 tables,
                 host_capability,
+                owner_scope,
                 ..
             } => PrincipalCtx {
                 user_id: None,
@@ -555,6 +577,7 @@ impl Principal {
                 token_id: Some(token_id.clone()),
                 tables: tables.clone(),
                 host_capability: host_capability.clone(),
+                owner_scope: owner_scope.clone(),
                 enqueuer: None,
                 admin: false,
                 session_hash: None,
@@ -628,6 +651,37 @@ pub fn authorize_table(ctx: &PrincipalCtx, table: &str) -> Result<(), RtDbError>
     Ok(())
 }
 
+/// PA-008 fail-closed table gate: an owner-scoped machine token may only touch
+/// tables that declare an `ownerField` — there is no owner to compare against
+/// on a table without one, so every read and write is refused rather than
+/// silently bypassing the boundary. `403 FORBIDDEN` is the TABLE-level denial
+/// (same severity class as the table allowlist and insertOnly gates).
+pub(crate) fn authorize_owner_scope_table(
+    table_def: &crate::schema::TableDef,
+    ctx: &PrincipalCtx,
+) -> Result<(), RtDbError> {
+    if ctx.owner_scope.is_some() && table_def.owner_field.is_none() {
+        return Err(RtDbError::forbidden(
+            "token is owner-scoped but the table declares no ownerField",
+        ));
+    }
+    Ok(())
+}
+
+/// PA-008: the control-flow steps fire their jobs later as the system
+/// (bypass) principal — scheduled txns and workflow steps do not carry the
+/// caller's owner scope, so an owner-scoped token is refused outright rather
+/// than handed a way out of its boundary. The restriction is deliberate and
+/// cheap to relax later (thread the scope through `EnqueuerIdentity`).
+pub fn refuse_owner_scope_control_flow(ctx: &PrincipalCtx) -> Result<(), RtDbError> {
+    if ctx.owner_scope.is_some() {
+        return Err(RtDbError::forbidden(
+            "owner-scoped tokens cannot schedule transactions or start workflows",
+        ));
+    }
+    Ok(())
+}
+
 /// The per-op PrincipalCtx with the machine token's `tables` allowlist read
 /// LIVE (the token PATCH, admin in-place scope updates): `row_ctx` captures
 /// the allowlist once at resolution, which would leave an open WS connection
@@ -644,6 +698,7 @@ pub async fn principal_ctx_live(
         && let Some(tables) = tokens::live_tables(pool, token_id).await?
     {
         ctx.tables = tables;
+        ctx.owner_scope = tokens::live_owner(pool, token_id).await?.flatten();
     }
     Ok(ctx)
 }
@@ -1091,6 +1146,7 @@ mod tests {
             read_only: false,
             tables: None,
             host_capability: None,
+            owner_scope: None,
         };
         let user = authed_user(&principal);
         assert_eq!(user.kind, UserKind::Machine);

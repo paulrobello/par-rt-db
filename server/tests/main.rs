@@ -78,6 +78,7 @@ mod nul_input_test;
 mod oauth_ms_apple_test;
 mod oauth_test;
 mod openapi_drift;
+mod owner_scoped_tokens_test;
 mod per_row_auth_test;
 mod pool_bound_test;
 mod presence_test;

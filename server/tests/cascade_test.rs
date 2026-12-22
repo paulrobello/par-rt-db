@@ -958,6 +958,7 @@ async fn cascade_skips_children_the_deleter_cannot_see() {
     .await;
     // Insert the child as alice — ownerField stamps userId=alice.
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".to_string()),
         email: None,
         ..Default::default()
@@ -984,6 +985,7 @@ async fn cascade_skips_children_the_deleter_cannot_see() {
 
     // Control: bob cannot patch alice's child (ownerField is genuinely on).
     let bob = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("bob".to_string()),
         email: None,
         ..Default::default()
@@ -1166,11 +1168,13 @@ async fn restrict_conflict_redacts_hidden_child_id() {
     )
     .await;
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".to_string()),
         email: None,
         ..Default::default()
     };
     let bob = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("bob".to_string()),
         email: None,
         ..Default::default()
@@ -1324,11 +1328,13 @@ async fn set_null_skips_children_the_deleter_cannot_see() {
     )
     .await;
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".to_string()),
         email: None,
         ..Default::default()
     };
     let bob = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("bob".to_string()),
         email: None,
         ..Default::default()

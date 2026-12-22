@@ -40,6 +40,7 @@ async fn fixture() -> Fixture {
 
 async fn run(f: &Fixture, steps: Vec<Step>) -> Result<TxnOutcome, RtDbError> {
     let ctx = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("u".into()),
         email: None,
         token_id: None,

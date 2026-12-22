@@ -1872,3 +1872,22 @@ def test_admin_export_import_stream_facade_round_trips() -> None:
         data = b"".join(it)
     client.import_db_stream("kanban2", iter([data]))
     assert seen["body"] == b"".join(chunks)
+
+
+def test_admin_token_owner_is_forwarded() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if request.method == "PATCH":
+            row = {"id": "t", "name": "n", "createdAt": 1, "revoked": False, "owner": None}
+            return httpx.Response(200, json=row)
+        return httpx.Response(200, json={"tokenId": "t", "token": "s"})
+
+    c = _admin_client(handler)
+    c.mint_token("kanban", "scoped", owner="alice")
+    c.update_token("t", [], owner=None)
+    c.update_token("t", [])
+    assert bodies[0]["owner"] == "alice"
+    assert bodies[1] == {"tables": [], "owner": None}
+    assert bodies[2] == {"tables": []}

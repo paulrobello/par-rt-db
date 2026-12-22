@@ -308,6 +308,7 @@ async fn unauthorized_joined_row_omitted() {
     .await;
 
     let ctx = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("u2".into()),
         ..Default::default()
     };
@@ -814,6 +815,7 @@ async fn lookup_into_table_outside_token_allowlist_is_forbidden() {
     .await;
 
     let scoped = PrincipalCtx {
+        owner_scope: None,
         tables: Some(vec!["posts".to_string()]),
         ..PrincipalCtx::bypass()
     };
@@ -834,6 +836,7 @@ async fn lookup_into_table_outside_token_allowlist_is_forbidden() {
 
     // A token scoped to BOTH tables still joins (no over-block).
     let wide = PrincipalCtx {
+        owner_scope: None,
         tables: Some(vec!["posts".to_string(), "users".to_string()]),
         ..PrincipalCtx::bypass()
     };
@@ -877,6 +880,7 @@ async fn lookup_subscription_outside_allowlist_subscribe_errs() {
     .expect("parse sub query");
 
     let scoped = PrincipalCtx {
+        owner_scope: None,
         tables: Some(vec!["posts".to_string()]),
         ..PrincipalCtx::bypass()
     };

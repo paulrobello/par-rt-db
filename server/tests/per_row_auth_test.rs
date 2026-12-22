@@ -212,6 +212,7 @@ async fn user_reads_only_own_rows_on_owner_table() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -253,6 +254,7 @@ async fn owner_filter_composes_with_client_filter() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -305,6 +307,7 @@ async fn get_point_read_filters_unowned() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".to_string()),
             email: None,
             ..Default::default()
@@ -323,6 +326,7 @@ async fn get_point_read_filters_unowned() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -393,6 +397,7 @@ async fn non_owner_table_is_unaffected_by_owner() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -453,6 +458,7 @@ async fn fan_out_does_not_push_cross_user_rows() -> anyhow::Result<()> {
             q.clone(),
             alice_tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("alice".to_string()),
                 email: None,
                 ..Default::default()
@@ -469,6 +475,7 @@ async fn fan_out_does_not_push_cross_user_rows() -> anyhow::Result<()> {
             q.clone(),
             bob_tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -626,6 +633,7 @@ async fn search_filters_to_own_rows() -> anyhow::Result<()> {
             &schema,
             &q,
             &PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("alice".to_string()),
                 email: None,
                 ..Default::default()
@@ -643,6 +651,7 @@ async fn search_filters_to_own_rows() -> anyhow::Result<()> {
             &schema,
             &q,
             &PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -764,6 +773,7 @@ async fn vector_search_filters_to_own_rows() -> anyhow::Result<()> {
                 &schema,
                 &q.clone(),
                 &PrincipalCtx {
+                    owner_scope: None,
                     user_id: Some("alice".to_string()),
                     email: None,
                     ..Default::default()
@@ -782,6 +792,7 @@ async fn vector_search_filters_to_own_rows() -> anyhow::Result<()> {
                 &schema,
                 &q.clone(),
                 &PrincipalCtx {
+                    owner_scope: None,
                     user_id: Some("bob".to_string()),
                     email: None,
                     ..Default::default()
@@ -900,6 +911,7 @@ async fn vector_search_composes_filter_fields_with_owner() -> anyhow::Result<()>
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -937,6 +949,7 @@ async fn insert_auto_stamps_owner() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -975,6 +988,7 @@ async fn insert_cannot_forge_another_users_owner() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1033,6 +1047,7 @@ async fn patch_on_unowned_doc_is_not_found_and_atomic() -> anyhow::Result<()> {
             ],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1090,6 +1105,7 @@ async fn delete_and_replace_on_unowned_doc_are_not_found() -> anyhow::Result<()>
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1122,6 +1138,7 @@ async fn delete_and_replace_on_unowned_doc_are_not_found() -> anyhow::Result<()>
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1168,6 +1185,7 @@ async fn upsert_insert_branch_stamps_and_update_branch_checks_owner() -> anyhow:
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1205,6 +1223,7 @@ async fn upsert_insert_branch_stamps_and_update_branch_checks_owner() -> anyhow:
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1286,6 +1305,7 @@ async fn patch_cannot_transfer_ownership() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1314,6 +1334,7 @@ async fn patch_cannot_transfer_ownership() -> anyhow::Result<()> {
             &schema,
             &q,
             &PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -1351,6 +1372,7 @@ async fn replace_cannot_transfer_ownership() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1400,6 +1422,7 @@ async fn patch_owner_change_does_not_inject_into_other_users_feed() -> anyhow::R
             notes_query(),
             bob_tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -1425,6 +1448,7 @@ async fn patch_owner_change_does_not_inject_into_other_users_feed() -> anyhow::R
                 }],
             },
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("alice".to_string()),
                 email: None,
                 ..Default::default()
@@ -1463,6 +1487,7 @@ async fn patch_owner_change_does_not_inject_into_other_users_feed() -> anyhow::R
                 }],
             },
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("alice".to_string()),
                 email: None,
                 ..Default::default()
@@ -1912,6 +1937,7 @@ async fn collab_owner_and_collaborator_both_read_shared_row() -> anyhow::Result<
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -1928,6 +1954,7 @@ async fn collab_owner_and_collaborator_both_read_shared_row() -> anyhow::Result<
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".to_string()),
             email: None,
             ..Default::default()
@@ -1944,6 +1971,7 @@ async fn collab_owner_and_collaborator_both_read_shared_row() -> anyhow::Result<
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".to_string()),
             email: None,
             ..Default::default()
@@ -1997,6 +2025,7 @@ async fn collab_missing_array_degrades_to_owner_only() -> anyhow::Result<()> {
                 &schema,
                 &q,
                 &PrincipalCtx {
+                    owner_scope: None,
                     user_id: Some("alice".to_string()),
                     email: None,
                     ..Default::default()
@@ -2015,6 +2044,7 @@ async fn collab_missing_array_degrades_to_owner_only() -> anyhow::Result<()> {
                 &schema,
                 &q,
                 &PrincipalCtx {
+                    owner_scope: None,
                     user_id: Some("bob".to_string()),
                     email: None,
                     ..Default::default()
@@ -2046,6 +2076,7 @@ async fn collab_point_read_filters_non_collaborator() -> anyhow::Result<()> {
             &schema,
             &q,
             &PrincipalCtx {
+                owner_scope: None,
                 user_id: Some(uid.to_string()),
                 email: None,
                 ..Default::default()
@@ -2064,6 +2095,7 @@ async fn collab_point_read_filters_non_collaborator() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".to_string()),
             email: None,
             ..Default::default()
@@ -2101,6 +2133,7 @@ async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".to_string()),
             email: None,
             ..Default::default()
@@ -2128,6 +2161,7 @@ async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".to_string()),
             email: None,
             ..Default::default()
@@ -2157,6 +2191,7 @@ async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".to_string()),
             email: None,
             ..Default::default()
@@ -2179,6 +2214,7 @@ async fn collab_non_collaborator_write_is_not_found() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".to_string()),
             email: None,
             ..Default::default()
@@ -2216,6 +2252,7 @@ async fn collab_upsert_update_branch_checks_collaborator() -> anyhow::Result<()>
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".to_string()),
             email: None,
             ..Default::default()
@@ -2241,6 +2278,7 @@ async fn collab_upsert_update_branch_checks_collaborator() -> anyhow::Result<()>
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".to_string()),
             email: None,
             ..Default::default()
@@ -2282,6 +2320,7 @@ async fn collab_fan_out_reaches_owner_and_collaborator() -> anyhow::Result<()> {
             q.clone(),
             alice_tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("alice".to_string()),
                 email: None,
                 ..Default::default()
@@ -2298,6 +2337,7 @@ async fn collab_fan_out_reaches_owner_and_collaborator() -> anyhow::Result<()> {
             q.clone(),
             bob_tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -2314,6 +2354,7 @@ async fn collab_fan_out_reaches_owner_and_collaborator() -> anyhow::Result<()> {
             q,
             carol_tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("carol".to_string()),
                 email: None,
                 ..Default::default()
@@ -2415,6 +2456,7 @@ async fn collab_or_predicate_composes_with_client_filter() -> anyhow::Result<()>
             &schema,
             &q,
             &PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -2440,6 +2482,7 @@ async fn collab_or_predicate_composes_with_client_filter() -> anyhow::Result<()>
             &schema,
             &q2,
             &PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("bob".to_string()),
                 email: None,
                 ..Default::default()
@@ -2616,6 +2659,7 @@ async fn authorize_user_sees_own_and_public_not_others_private() -> anyhow::Resu
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2683,6 +2727,7 @@ async fn authorize_count_filters_user() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2724,6 +2769,7 @@ async fn client_filter_rejects_principal_marker() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2774,6 +2820,7 @@ async fn authorize_get_filters_unauthorized_user() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2795,6 +2842,7 @@ async fn authorize_get_filters_unauthorized_user() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2836,6 +2884,7 @@ async fn authorize_get_allows_other_users_public() -> anyhow::Result<()> {
         &schema,
         &q,
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2912,6 +2961,7 @@ async fn authorize_patch_on_unauthorized_doc_is_not_found_and_atomic() -> anyhow
             ],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2970,6 +3020,7 @@ async fn authorize_patch_own_and_delete_other_public_succeed() -> anyhow::Result
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -2995,6 +3046,7 @@ async fn authorize_patch_own_and_delete_other_public_succeed() -> anyhow::Result
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -3030,6 +3082,7 @@ async fn authorize_replace_and_delete_on_unauthorized_doc_are_not_found() -> any
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -3063,6 +3116,7 @@ async fn authorize_replace_and_delete_on_unauthorized_doc_are_not_found() -> any
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -3114,6 +3168,7 @@ async fn authorize_upsert_update_on_unauthorized_doc_is_not_found() -> anyhow::R
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".to_string()),
             email: None,
             ..Default::default()
@@ -3344,6 +3399,7 @@ async fn fetch_doc_bypass(
 /// The caller's principal for these tests (a fixed user).
 fn alice_ctx() -> PrincipalCtx {
     PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".to_string()),
         email: None,
         ..Default::default()
@@ -3763,6 +3819,7 @@ async fn authorize_patch_re_stamps_eq_user_leaf_closing_injection() -> anyhow::R
         &schema,
         &get_query("or_posts", &id),
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".to_string()),
             email: None,
             ..Default::default()
@@ -4168,6 +4225,7 @@ async fn owner_and_authorize_both_gates_must_pass() -> anyhow::Result<()> {
     let _neither = seed_doc(&pool, &db, &schema, "bob-priv", "bob", "private").await;
 
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".to_string()),
         email: None,
         ..Default::default()
@@ -4254,6 +4312,7 @@ async fn expect_version_does_not_leak_unowned_doc() -> anyhow::Result<()> {
     let (pool, db, schema) = setup().await;
     let bob_id = seed_note(&pool, &db, &schema, "bob's note", "bob").await;
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".into()),
         email: None,
         ..Default::default()
@@ -4294,6 +4353,7 @@ async fn expect_version_own_doc_behaves_as_before() -> anyhow::Result<()> {
         .as_i64()
         .expect("version");
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".into()),
         email: None,
         ..Default::default()
@@ -4420,6 +4480,7 @@ async fn expect_version_authorize_hides_invisible_doc() -> anyhow::Result<()> {
         other => panic!("expected Doc(Some), got {other:?}"),
     };
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".into()),
         email: None,
         ..Default::default()
@@ -4457,6 +4518,7 @@ async fn expect_version_authorize_hides_invisible_doc() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".into()),
             email: None,
             ..Default::default()
@@ -4488,6 +4550,7 @@ async fn expect_absent_does_not_leak_unowned_doc() -> anyhow::Result<()> {
     let (pool, db, schema) = setup().await;
     seed_note(&pool, &db, &schema, "bob's note", "bob").await;
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".into()),
         email: None,
         ..Default::default()
@@ -4537,6 +4600,7 @@ async fn expect_absent_own_doc_behaves_as_before() -> anyhow::Result<()> {
     let (pool, db, schema) = setup().await;
     seed_note(&pool, &db, &schema, "alice's note", "alice").await;
     let alice = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".into()),
         email: None,
         ..Default::default()
@@ -4608,6 +4672,7 @@ async fn expect_absent_collaborators_visibility() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".into()),
             email: None,
             ..Default::default()
@@ -4629,6 +4694,7 @@ async fn expect_absent_collaborators_visibility() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("alice".into()),
             email: None,
             ..Default::default()
@@ -4667,6 +4733,7 @@ async fn expect_absent_authorize_hides_invisible_doc() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("carol".into()),
             email: None,
             ..Default::default()
@@ -4689,6 +4756,7 @@ async fn expect_absent_authorize_hides_invisible_doc() -> anyhow::Result<()> {
             }],
         },
         &PrincipalCtx {
+            owner_scope: None,
             user_id: Some("bob".into()),
             email: None,
             ..Default::default()
@@ -4854,6 +4922,7 @@ async fn sec117_assert_agree(predicate: FilterExpr, expect_visible: bool) {
         aggregate: None,
     };
     let user_ctx = PrincipalCtx {
+        owner_scope: None,
         user_id: Some("alice".to_string()),
         email: None,
         ..Default::default()

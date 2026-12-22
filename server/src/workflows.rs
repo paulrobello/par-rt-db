@@ -283,6 +283,12 @@ pub async fn start(
     if principal.is_some_and(crate::auth::Principal::is_read_only) {
         return Err(RtDbError::forbidden("read-only token cannot mutate"));
     }
+    // PA-008: workflow steps fire as bypass — starting a run would hand an
+    // owner-scoped token a way out of its boundary. Refuse outright (the same
+    // rule `scheduler::enqueue` applies to scheduled txns).
+    principal.map_or(Ok(()), |p| {
+        crate::auth::refuse_owner_scope_control_flow(&p.row_ctx())
+    })?;
     if freeze == FreezePolicy::Enforce && crate::db::is_read_only(&state.pool, db).await? {
         return Err(RtDbError::read_only());
     }

@@ -114,6 +114,8 @@ data class TokenInfo(
     val hostCapability: HostCapability?,
     /** Token may read the admin schema introspection family; absent on older servers. */
     val schemaRead: Boolean = false,
+    /** The owner the token is scoped to; null = not owner-scoped. */
+    val owner: String? = null,
 ) {
     companion object {
         fun fromJson(e: JsonElement) =
@@ -122,6 +124,7 @@ data class TokenInfo(
                     it.s("id"), it.s("name"), it.l("createdAt"), it.b("revoked"), it.optLong("expiresAt"), it.b("readOnly"),
                     it.strs("tables"), it.opt("hostCapability")?.let { h -> HostCapability.fromJson(h) },
                     it.b("schemaRead"),
+                    it.optStr("owner"),
                 )
             }
     }

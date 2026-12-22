@@ -472,6 +472,7 @@ async fn scoped_token_cannot_enqueue_forbidden_table() -> anyhow::Result<()> {
     let schema = kanban_schema();
 
     let scoped = PrincipalCtx {
+        owner_scope: None,
         user_id: None,
         email: None,
         token_id: None,

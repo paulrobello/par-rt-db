@@ -187,6 +187,7 @@ async fn revoke_token(addr: &SocketAddr, state: &Arc<AppState>, db: &str, token:
         .expect("resolve token");
     let token_id = match principal {
         Principal::Machine {
+            owner_scope: None,
             token_id,
             db: token_db,
             ..

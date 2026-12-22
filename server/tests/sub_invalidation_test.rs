@@ -823,6 +823,7 @@ async fn owner_filtered_collect_over_approximates_for_other_users_doc() -> anyho
             collect_notes_by_category("work"),
             tx,
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("userA".to_string()),
                 email: None,
                 ..Default::default()
@@ -840,6 +841,7 @@ async fn owner_filtered_collect_over_approximates_for_other_users_doc() -> anyho
             None,
             insert_note("work", "a"),
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("userA".to_string()),
                 email: None,
                 ..Default::default()
@@ -859,6 +861,7 @@ async fn owner_filtered_collect_over_approximates_for_other_users_doc() -> anyho
             None,
             insert_note("work", "b-secret"),
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("userB".to_string()),
                 email: None,
                 ..Default::default()
@@ -880,6 +883,7 @@ async fn owner_filtered_collect_over_approximates_for_other_users_doc() -> anyho
             None,
             insert_note("personal", "c"),
             PrincipalCtx {
+                owner_scope: None,
                 user_id: Some("userB".to_string()),
                 email: None,
                 ..Default::default()

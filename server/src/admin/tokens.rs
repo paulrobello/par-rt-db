@@ -34,6 +34,10 @@ pub(super) struct MintTokenRequest {
     /// absence (`None`) mints legacy semantics unchanged.
     #[serde(default)]
     host_capability: Option<HostCapability>,
+    /// PA-008: optional single-owner boundary; the field's absence (`None`)
+    /// mints legacy semantics unchanged (not owner-scoped).
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -58,6 +62,7 @@ pub(super) async fn mint_token(
         Some(&body.name),
         body.expires_at,
         tables.as_deref(),
+        body.owner.as_deref(),
     )
     .await?;
     let (token_id, token) = auth::tokens::mint_token_with_schema_read(
@@ -69,6 +74,7 @@ pub(super) async fn mint_token(
         tables.as_deref(),
         body.host_capability.as_ref(),
         body.schema_read,
+        body.owner.as_deref(),
     )
     .await?;
     Ok(Json(MintTokenResponse { token_id, token }))
@@ -118,6 +124,17 @@ pub(super) async fn revoke_token(
 /// contract mint and `authorize_table` already share. Unknown fields are
 /// rejected with the RT-017 strictness; `expiresAt`/`readOnly`/capability
 /// edits are deliberately out of scope (rotate those by re-minting).
+/// Preserves the PATCH `owner` field's three states: absent → `None`
+/// (unchanged), `null` → `Some(None)` (clear), string → `Some(Some(v))`
+/// (set). A bare `Option::deserialize` would collapse `null` into absent and
+/// make clearing impossible.
+fn deserialize_owner_edit<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct UpdateTokenRequest {
@@ -125,6 +142,11 @@ pub(super) struct UpdateTokenRequest {
     /// reading mint-token gives them).
     #[serde(deserialize_with = "Option::deserialize")]
     tables: Option<Vec<String>>,
+    /// PA-008: optional owner-scope edit. Absent = unchanged (old callers
+    /// never send it); `null` = clear (back to legacy full-row access);
+    /// a string = set. `deny_unknown_fields` keeps RT-017 strictness.
+    #[serde(default, deserialize_with = "deserialize_owner_edit")]
+    owner: Option<Option<String>>,
 }
 
 /// Updates a machine token's `tables` allowlist in place and returns the
@@ -138,6 +160,7 @@ pub(super) async fn update_token(
     ApiJson(body): ApiJson<UpdateTokenRequest>,
 ) -> Result<Json<TokenRow>, RtDbError> {
     let tables = body.tables.filter(|tables| !tables.is_empty());
+    let new_owner = body.owner.as_ref().and_then(|o| o.as_deref());
     let db_name: Option<(String,)> =
         sqlx::query_as("SELECT db_name FROM rtdb_auth.machine_tokens WHERE id = $1")
             .bind(&token_id)
@@ -146,8 +169,15 @@ pub(super) async fn update_token(
     let Some((db_name,)) = db_name else {
         return Err(RtDbError::not_found("unknown token id"));
     };
-    auth::tokens::validate_token_restrictions(&state.pool, &db_name, None, None, tables.as_deref())
-        .await?;
+    auth::tokens::validate_token_restrictions(
+        &state.pool,
+        &db_name,
+        None,
+        None,
+        tables.as_deref(),
+        new_owner,
+    )
+    .await?;
     type TokenRowDb = (
         String,
         String,
@@ -158,13 +188,19 @@ pub(super) async fn update_token(
         Option<Vec<String>>,
         Option<serde_json::Value>,
         bool,
+        Option<String>,
     );
     let row: Option<TokenRowDb> = sqlx::query_as(
-        "UPDATE rtdb_auth.machine_tokens SET tables = $2 WHERE id = $1 \
-         RETURNING id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read",
+        "UPDATE rtdb_auth.machine_tokens \
+         SET tables = $2, \
+             owner = CASE WHEN $3::text IS NULL AND $4::boolean THEN NULL ELSE COALESCE($3, owner) END \
+         WHERE id = $1 \
+         RETURNING id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner",
     )
     .bind(&token_id)
     .bind(&tables)
+    .bind(new_owner)
+    .bind(body.owner.is_some()) // true only when the field was present (set or clear)
     .fetch_optional(&state.pool)
     .await?;
     let Some((
@@ -177,6 +213,7 @@ pub(super) async fn update_token(
         tables,
         capability,
         schema_read,
+        owner,
     )) = row
     else {
         return Err(RtDbError::not_found("unknown token id"));
@@ -186,6 +223,12 @@ pub(super) async fn update_token(
         .subs
         .revoke_out_of_scope(&db_name, &id, tables.as_deref())
         .await;
+    if body.owner.is_some() {
+        // The owner scope changed (set or cleared): every subscription this
+        // token registered was admitted under the old scope's row filter, so
+        // revoke them all — clients re-subscribe under the new scope.
+        state.realtime.subs.revoke_token_subs(&db_name, &id).await;
+    }
     // Same fail-closed capability decode as the list route.
     let host_capability = capability
         .map(serde_json::from_value::<HostCapability>)
@@ -200,6 +243,7 @@ pub(super) async fn update_token(
         read_only,
         schema_read,
         tables,
+        owner,
         host_capability,
     }))
 }
@@ -277,6 +321,12 @@ pub(super) struct TokenRow {
     read_only: bool,
     schema_read: bool,
     tables: Option<Vec<String>>,
+    /// PA-008: the token kind — absent = legacy (not owner-scoped, full-row
+    /// access), a string = the single owner the token is scoped to. Omitted
+    /// when unset (the same convention `hostCapability` uses) so strict
+    /// published decoders survive the additive field on a rolling upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_capability: Option<HostCapability>,
 }
@@ -323,9 +373,10 @@ pub(super) async fn list_tokens(
         Option<Vec<String>>,
         Option<serde_json::Value>,
         bool,
+        Option<String>,
     );
     let rows: Vec<TokenRowDb> = sqlx::query_as(
-        "SELECT id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read \
+        "SELECT id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner \
          FROM rtdb_auth.machine_tokens \
          WHERE db_name = $1 \
            AND CASE WHEN $2 IS NULL THEN true \
@@ -338,8 +389,18 @@ pub(super) async fn list_tokens(
     .fetch_all(&state.pool)
     .await?;
     let mut tokens = Vec::with_capacity(rows.len());
-    for (id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read) in
-        rows
+    for (
+        id,
+        name,
+        created_at,
+        revoked,
+        expires_at,
+        read_only,
+        tables,
+        capability,
+        schema_read,
+        owner,
+    ) in rows
     {
         // Stored capabilities were validated at mint time; a row that fails
         // to parse is a server bug and fails closed rather than listing a
@@ -357,6 +418,7 @@ pub(super) async fn list_tokens(
             read_only,
             schema_read,
             tables,
+            owner,
             host_capability,
         });
     }

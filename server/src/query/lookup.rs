@@ -325,6 +325,23 @@ async fn fetch_joined_rows(
         ));
         binds.push(EqBind::Text(uid.to_string()));
     }
+    // PA-008: scope on the child scan — a scoped token's lookups only join
+    // child rows whose ownerField equals the scope; a child table without an
+    // `ownerField` refuses the whole query (fail-closed, same rule the base
+    // table applies through `authorize_owner_scope_table`).
+    if let Some(scope) = ctx.owner_scope.as_deref() {
+        if child_def.owner_field.is_none() {
+            return Err(RtDbError::forbidden(
+                "token is owner-scoped but the table declares no ownerField",
+            ));
+        }
+        conditions.push(row_auth_predicate_body(
+            child_def.owner_field.as_deref(),
+            None,
+            2,
+        ));
+        binds.push(EqBind::Text(scope.to_string()));
+    }
     // `authorize` predicate — principal markers resolved against the same ctx,
     // compiled with the same `$n`-bind discipline as the parent's fragment.
     // NOTE the parent's convention: `start_pos` is an OFFSET over the shared

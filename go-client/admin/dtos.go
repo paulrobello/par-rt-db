@@ -17,13 +17,27 @@ import (
 // MintTokenOptions carries the optional mint capabilities; every omitted
 // field lets the server default apply (no expiry, read-write, all tables).
 // HostCapability nil omits the hostCapability key entirely — the legacy
-// wire form; a set pointer attaches host-machine authorization.
+// wire form; a set pointer attaches host-machine authorization. Owner nil
+// mints a token that is not owner-scoped; a set pointer limits the token to
+// rows owned by that value.
 type MintTokenOptions struct {
 	ExpiresAt      *int64               `json:"expiresAt,omitempty"`
 	ReadOnly       *bool                `json:"readOnly,omitempty"`
 	SchemaRead     bool                 `json:"schemaRead,omitempty"`
 	Tables         []string             `json:"tables,omitempty"`
 	HostCapability *wire.HostCapability `json:"hostCapability,omitempty"`
+	Owner          *string              `json:"owner,omitempty"`
+}
+
+// OwnerNull is UpdateTokenOptions.Owner's "clear the owner scope" value; nil
+// omits the key (leaves the scope unchanged).
+var OwnerNull = json.RawMessage("null")
+
+// UpdateTokenOptions carries UpdateTokenWithOptions' optional fields. Owner
+// is tri-state: nil omits the key, OwnerNull clears the scope, a quoted
+// string sets it.
+type UpdateTokenOptions struct {
+	Owner json.RawMessage `json:"owner,omitempty"`
 }
 
 // SessionListOptions filters ListSessions; both fields optional.
@@ -134,7 +148,8 @@ type DbStats struct {
 
 // TokenInfo is one row of ListTokens. HostCapability is absent-optional on
 // the wire (the server skip-serializes it for legacy tokens): nil here means
-// the token carries no host capability.
+// the token carries no host capability. Owner nil means the token is not
+// owner-scoped.
 type TokenInfo struct {
 	ID             string               `json:"id"`
 	Name           string               `json:"name"`
@@ -145,6 +160,7 @@ type TokenInfo struct {
 	SchemaRead     bool                 `json:"schemaRead"`
 	Tables         []string             `json:"tables"`
 	HostCapability *wire.HostCapability `json:"hostCapability,omitempty"`
+	Owner          *string              `json:"owner"`
 }
 
 // SessionInfo is one active interactive session from ListSessions.

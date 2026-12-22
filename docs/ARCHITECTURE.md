@@ -975,7 +975,12 @@ replica. Two alerts are worth wiring:
 
 `auth/`: per-database machine tokens and OAuth sessions (GitHub, Google,
 GitLab, Microsoft, Apple, and generic OIDC, each optional via the
-`OAuthProvider` trait). The WS handler **re-runs `authorize` on every Subscribe
+`OAuthProvider` trait). Machine tokens carry additive capability columns —
+`tables` allowlist, host `capability`, `schema_read`, and the PA-008 `owner`
+scope (an owner-scoped token is row-ruled to its ownerField equality on every
+covered table through the same gate sites as user row rules; the scope rides
+`PrincipalCtx` so forwarded writes enforce it, and `principal_ctx_live`
+re-reads it per op so a PATCH applies mid-connection). The WS handler **re-runs `authorize` on every Subscribe
 and Mutate** — not just at connect — so revocation, allowlist changes, and
 session expiry take effect on open connections.
 
