@@ -36,12 +36,11 @@ impl RtDbAdminClient {
     /// Create a standalone admin client. `admin_key` is the instance admin key
     /// (the same value `RtDbHttpClient::new` would carry as its `token` for an
     /// admin caller).
+    ///
+    /// A loopback `url` is never sent through a proxy, as for
+    /// [`RtDbHttpClient::new`](crate::RtDbHttpClient::new).
     pub fn new(url: &str, admin_key: &str) -> Self {
-        Self {
-            url: url.trim_end_matches('/').to_string(),
-            token: admin_key.to_string(),
-            client: reqwest::Client::new(),
-        }
+        Self::from_parts(url, admin_key, crate::http_common::default_client(url))
     }
 
     /// Create an admin client that reuses an existing `reqwest::Client` (the

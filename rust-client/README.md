@@ -145,6 +145,10 @@ par-rt-db-client = { git = "https://github.com/paulrobello/par-rt-db", branch = 
 
 ## Quick start (HTTP)
 
+`new` never proxies a loopback URL (`localhost`, `127.0.0.0/8`, `::1`); other
+hosts follow `http_proxy` and related variables. Use `from_parts` to supply your
+own `reqwest::Client`.
+
 ```rust
 use par_rt_db_client::{Mutation, Order, RtDbHttpClient, TableQuery};
 use serde::Deserialize;

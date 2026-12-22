@@ -11,13 +11,21 @@ use std::future::Future;
 impl RtDbHttpClient {
     /// Create a client for `db` at `url` authenticated with `token` (a machine
     /// or session bearer token). A trailing `/` on `url` is trimmed.
+    ///
+    /// A loopback `url` (`localhost`, `127.0.0.0/8`, `::1`) is never sent through
+    /// a proxy. Other hosts follow the `http_proxy` family of variables.
     pub fn new(url: &str, db: &str, token: &str) -> Self {
-        let url = url.trim_end_matches('/').to_string();
+        Self::from_parts(url, db, token, crate::http_common::default_client(url))
+    }
+
+    /// Like [`new`](Self::new), but with a caller-supplied `reqwest::Client`.
+    /// Its proxy settings apply as configured, including for a loopback `url`.
+    pub fn from_parts(url: &str, db: &str, token: &str, client: reqwest::Client) -> Self {
         Self {
-            url,
+            url: url.trim_end_matches('/').to_string(),
             db: db.to_string(),
             token: token.to_string(),
-            client: reqwest::Client::new(),
+            client,
         }
     }
 

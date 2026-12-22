@@ -1513,3 +1513,69 @@ async fn share_routes_keep_the_machine_token_private() {
         assert!(!req.headers.contains_key("authorization"));
     }
 }
+
+const PROXY_CHILD_TARGET: &str = "RTDB_PROXY_TEST_TARGET";
+
+/// Runs only in the process spawned by
+/// `loopback_requests_bypass_the_env_proxy`, which sets the proxy environment.
+#[tokio::test]
+async fn proxy_env_child() {
+    let Ok(target) = std::env::var(PROXY_CHILD_TARGET) else {
+        return;
+    };
+    // No mocks are mounted, so every call errors. Only where it landed matters.
+    let _ = RtDbHttpClient::new(&target, "db", "unused")
+        .validate_session_token("data-token")
+        .await;
+    #[cfg(feature = "admin")]
+    let _ = crate::admin::RtDbAdminClient::new(&target, "admin-key")
+        .create_db("db")
+        .await;
+    let _ = RtDbHttpClient::new("http://rtdb.invalid", "db", "unused")
+        .validate_session_token("remote-token")
+        .await;
+}
+
+// A child process, because the proxy variables are process-global.
+#[tokio::test(flavor = "multi_thread")]
+async fn loopback_requests_bypass_the_env_proxy() {
+    let target = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "http::tests::proxy_env_child"])
+        .env(PROXY_CHILD_TARGET, target.uri())
+        .env("http_proxy", proxy.uri());
+    for var in [
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ] {
+        child.env_remove(var);
+    }
+    let output = tokio::task::spawn_blocking(move || child.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let tokens = |requests: Vec<wiremock::Request>| -> Vec<String> {
+        requests
+            .iter()
+            .map(|r| r.headers["authorization"].to_str().unwrap().to_string())
+            .collect()
+    };
+    // The remote request reaching the proxy shows the environment was live.
+    assert_eq!(
+        tokens(proxy.received_requests().await.unwrap()),
+        ["Bearer remote-token"]
+    );
+    let mut expected = vec!["Bearer data-token"];
+    if cfg!(feature = "admin") {
+        expected.push("Bearer admin-key");
+    }
+    assert_eq!(tokens(target.received_requests().await.unwrap()), expected);
+}
