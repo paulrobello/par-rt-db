@@ -310,13 +310,14 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
 }
 
 /// Decrement a shape's refcount, removing it from both maps if it hit zero.
-pub(super) fn maybe_unsubscribe(inner: &Arc<ClientInner>, query_id: &str) {
+/// Returns `true` only when this released the last handle.
+pub(super) fn maybe_unsubscribe(inner: &Arc<ClientInner>, query_id: &str) -> bool {
     let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
     let Some(key) = maps.by_id.get(query_id).cloned() else {
-        return;
+        return false;
     };
     let Some(sub) = maps.by_key.get(&key) else {
-        return;
+        return false;
     };
     // fetch_sub returns the PREVIOUS value; reaching 1 → this is the last handle.
     let was_last = sub.refcount.fetch_sub(1, Ordering::SeqCst) == 1;
@@ -324,6 +325,7 @@ pub(super) fn maybe_unsubscribe(inner: &Arc<ClientInner>, query_id: &str) {
         maps.by_key.remove(&key);
         maps.by_id.remove(query_id);
     }
+    was_last
 }
 
 /// Mirror ts's `applyOptimistic`: for each live subscription whose `server_last`

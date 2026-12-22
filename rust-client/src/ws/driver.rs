@@ -6,6 +6,7 @@ use super::state::{
     ClientInner, Cmd, ConnectionState, Liveness, MutReply, PendingQueues, QueuedMutate,
     QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
 };
+use crate::error::ErrorCode;
 use crate::query::Query;
 use crate::wire::{AuthedUser, ClientMessage, ServerMessage};
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -35,7 +36,8 @@ pub(super) struct Driver {
 
 /// Why a session ended, and what the reconnect loop should do next.
 enum SessionOutcome {
-    /// Server rejected the credential (`authErr` / close `4401`): no auto-reconnect.
+    /// Server rejected the credential (close `4401`, or `authErr` with
+    /// `UNAUTHORIZED`/`FORBIDDEN`): no auto-reconnect.
     AuthFailed,
     /// Transient disconnect: reconnect after backoff.
     Reconnect,
@@ -67,7 +69,7 @@ pub(super) async fn drive(mut driver: Driver) {
         };
 
         driver.set_state(ConnectionState::Connecting);
-        match run_session(&mut driver, epoch, token, &mut queues).await {
+        match run_session(&mut driver, epoch, token, &mut queues, &mut attempt).await {
             SessionOutcome::AuthFailed => {
                 driver.set_state(ConnectionState::Idle);
                 reject_all(&driver.inner, &mut queues.mutate, "authentication failed");
@@ -128,14 +130,37 @@ async fn resolve_token(inner: &ClientInner, epoch: u64) -> TokenResult {
     }
 }
 
+/// Apply a handle-drop command that arrived with no session open, so the next
+/// session does not replay what the caller already released. Returns `false`
+/// for every other command.
+fn release_offline(inner: &Arc<ClientInner>, cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Unsubscribe { query_id } => {
+            maybe_unsubscribe(inner, query_id);
+        }
+        Cmd::FeedClose { feed_id } => {
+            inner
+                .feeds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(feed_id);
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Block while unauthenticated, returning `true` if a caller poked (re-attempt)
-/// or `false` if the driver should exit.
+/// or `false` if the driver should exit. Handle drops are applied, not pokes.
 async fn wait_for_poke(driver: &mut Driver) -> bool {
     // A single poke is enough: either a caller nudged us (re-attempt) or the
     // channel closed / shutdown fired (exit).
-    match driver.cmd_rx.recv().await {
-        Some(Cmd::Shutdown) | None => false,
-        Some(_) => true,
+    loop {
+        match driver.cmd_rx.recv().await {
+            Some(Cmd::Shutdown) | None => return false,
+            Some(cmd) if release_offline(&driver.inner, &cmd) => {}
+            Some(_) => return true,
+        }
     }
 }
 
@@ -145,18 +170,24 @@ enum WaitResult {
 }
 
 /// Sleep for the jittered backoff, aborting on shutdown or a caller poke.
+/// Handle drops are applied without cutting the delay short.
 async fn backoff_wait(driver: &mut Driver, attempt: u32) -> WaitResult {
     let delay = backoff_delay(
         driver.inner.config.backoff_base,
         driver.inner.config.backoff_max,
         attempt,
     );
-    tokio::select! {
-        _ = sleep(delay) => WaitResult::Retry,
-        cmd = driver.cmd_rx.recv() => match cmd {
-            Some(Cmd::Shutdown) | None => WaitResult::Shutdown,
-            Some(_) => WaitResult::Retry,
-        },
+    let delay = sleep(delay);
+    tokio::pin!(delay);
+    loop {
+        tokio::select! {
+            _ = &mut delay => return WaitResult::Retry,
+            cmd = driver.cmd_rx.recv() => match cmd {
+                Some(Cmd::Shutdown) | None => return WaitResult::Shutdown,
+                Some(cmd) if release_offline(&driver.inner, &cmd) => {}
+                Some(_) => return WaitResult::Retry,
+            },
+        }
     }
 }
 
@@ -167,6 +198,7 @@ async fn run_session(
     epoch: u64,
     token: String,
     queues: &mut PendingQueues,
+    attempt: &mut u32,
 ) -> SessionOutcome {
     if driver.inner.closed.load(Ordering::SeqCst)
         || driver.inner.generation.load(Ordering::SeqCst) != epoch
@@ -198,7 +230,15 @@ async fn run_session(
                 Some(Ok(WsMessage::Text(t))) => {
                     match serde_json::from_str::<ServerMessage>(t.as_str()) {
                         Ok(ServerMessage::AuthOk { user, .. }) => return Ok(user),
-                        Ok(ServerMessage::AuthErr { .. }) => return Err(AuthFail::Failed),
+                        // The server sends `authErr` for every pre-auth
+                        // rejection; only these two codes condemn the
+                        // credential (its `close_code_for` 4401 set).
+                        Ok(ServerMessage::AuthErr { error }) => {
+                            return Err(match error.code {
+                                ErrorCode::Unauthorized | ErrorCode::Forbidden => AuthFail::Failed,
+                                _ => AuthFail::Reconnect,
+                            });
+                        }
                         Ok(_) => return Err(AuthFail::Reconnect),
                         Err(_) => continue,
                     }
@@ -226,6 +266,7 @@ async fn run_session(
         Ok(Err(AuthFail::Reconnect)) | Err(_) => return SessionOutcome::Reconnect,
     };
 
+    *attempt = 0;
     driver.set_user(Some(user));
     driver.set_state(ConnectionState::Connected);
 
@@ -364,11 +405,12 @@ async fn run_session(
                     }
                 }
                 Some(Cmd::Unsubscribe { query_id }) => {
-                    sent_subs.remove(&query_id);
-                    maybe_unsubscribe(&driver.inner, &query_id);
-                    let frame = ClientMessage::Unsubscribe { query_id };
-                    if send_text(&mut sink, &frame).await.is_err() {
-                        return SessionOutcome::Reconnect;
+                    if maybe_unsubscribe(&driver.inner, &query_id) {
+                        sent_subs.remove(&query_id);
+                        let frame = ClientMessage::Unsubscribe { query_id };
+                        if send_text(&mut sink, &frame).await.is_err() {
+                            return SessionOutcome::Reconnect;
+                        }
                     }
                 }
                 Some(Cmd::Mutate(q)) => {
@@ -543,9 +585,11 @@ async fn run_session(
 
 /// How an auth-handshake attempt failed.
 enum AuthFail {
-    /// Server rejected the credential (`authErr` / close `4401`): terminal.
+    /// Server rejected the credential (close `4401`, or `authErr` with
+    /// `UNAUTHORIZED`/`FORBIDDEN`): terminal.
     Failed,
-    /// Transient: timeout, unexpected frame, or socket error.
+    /// Transient: any other `authErr` code, timeout, unexpected frame, or
+    /// socket error.
     Reconnect,
 }
 
