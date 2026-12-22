@@ -481,10 +481,13 @@ authoritative; the shape of the larger builds:
   stored owner). Model B (`collaboratorsField` — owner OR collaborator) and model C
   (`authorize` — a general `FilterExpr` predicate over doc fields + `$user`/`$email`
   principal markers; pre-check + post-write verify on every row-writing step, `ownerField`
-  parity) have shipped, mirrored across all six clients. `$user`-compared fields under
-  `authorize` are stamped on insert and `upsert`-insert only; updates keep the stored
+  parity) have shipped, mirrored across all six clients. `$user`- and `$email`-compared fields under
+  `authorize` are stamped with the caller's identity on insert and
+  `upsert`-insert only; updates keep the stored
   value (a caller admitted by another predicate branch cannot claim the row by writing
-  it), an unset field stays unset, and only a bypass principal reassigns one.
+  it), an unset field stays unset, and only a bypass principal reassigns one;
+  an email-less caller's `$email` fields stamp nothing and the predicate fails
+  closed.
   `ExpectVersion`/`ExpectAbsent` side-channel closed (2026-08-03).
 
 The seven implementations share one wire contract across db-side `filter()`, full-text search,

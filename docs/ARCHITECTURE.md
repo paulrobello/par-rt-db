@@ -1015,19 +1015,23 @@ On top of the db-level gate:
   it adds are also available in client `.filter()`, while principal markers
   are valid only in `authorize`. The design's §7-8 re-stamp on update is
   superseded by the next bullet.
-- **`$user` fields in `authorize` are server-controlled.** A field compared as
-  `eq` to `{"$user": true}` (reached through `and`/`or`, not `not`) is stamped
-  with the caller on insert and upsert-insert, and a user's `patch`,
+- **`$user` and `$email` fields in `authorize` are server-controlled.** A field
+  compared as `eq` to `{"$user": true}` or `{"$email": true}` (reached through
+  `and`/`or`, not `not`) is stamped with the caller's identity (id or
+  authenticated email) on insert and upsert-insert, and a user's `patch`,
   `adjustCounter`, `replace`, upsert-update and `patchByQuery` keep its stored
   value, ignoring the client's. This holds with or without `ownerField`: under
   `Or[owner = $user, visibility = "public"]` another user may edit or delete a public
   row but cannot take it, and cannot make it private (the post-write verify
-  answers `Forbidden`). An unset field stays unset, and only a bypass principal
-  can reassign one, so a transfer-ownership flow needs one. Other fields the
+  answers `Forbidden`); the same holds for `Or[ownerEmail = $email, …]` — a
+  foreign update cannot retarget the row to the writer's address. A caller
+  without the identity a marker needs (`$email` for an email-less machine
+  token) stamps nothing and the predicate fail-closes. An unset field stays
+  unset, and only a bypass principal can reassign one, so a transfer-ownership
+  flow needs one. Other fields the
   predicate reads (e.g. `visibility`, an `editors` array) are ordinary data:
   any admitted writer may change them as long as the result still admits that
-  writer. That includes fields compared to `{"$email": true}`, which are
-  neither stamped nor preserved, so key ownership on `$user`.
+  writer.
 
 Machine tokens and system-enqueued jobs bypass per-row rules; the db-level
 allowlist/token/session gate still runs first. SEC-001: a scheduled job or
