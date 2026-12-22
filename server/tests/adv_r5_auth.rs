@@ -317,3 +317,131 @@ async fn authorize_only_non_owner_writes_cannot_take_the_row() -> anyhow::Result
     }
     Ok(())
 }
+
+/// `$email` variant of the authorize-only table: `ownerEmail` is protected by
+/// being an `$email` leaf of the rule (follow-up 7, the `$email` twin of the
+/// `$user` fix).
+fn authorize_email_schema() -> SchemaDef {
+    serde_json::from_value(json!({"tables": {"posts": {
+        "fields": {
+            "title": {"type": "string"},
+            "ownerEmail": {"type": "optional", "inner": {"type": "string"}},
+            "visibility": {"type": "string"},
+            "n": {"type": "number"}
+        },
+        "indexes": [{"name": "by_title", "fields": ["title"]}],
+        "authorize": {"op": "or", "exprs": [
+            {"op": "eq", "field": "ownerEmail", "value": {"$email": true}},
+            {"op": "eq", "field": "visibility", "value": "public"}
+        ]}
+    }}}))
+    .expect("schema")
+}
+
+fn email_user(id: &str, email: &str) -> PrincipalCtx {
+    PrincipalCtx {
+        user_id: Some(id.to_string()),
+        email: Some(email.to_string()),
+        ..Default::default()
+    }
+}
+
+/// `$email`-compared fields stamp from the authenticated principal on insert,
+/// and a caller admitted by another `Or` arm cannot claim the row by writing
+/// its email field: patch strips it, replace and upsert-update keep the
+/// stored value, and only a bypass principal reassigns.
+#[tokio::test]
+async fn authorize_email_fields_stamp_on_insert_and_survive_foreign_updates() -> anyhow::Result<()>
+{
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema = authorize_email_schema();
+    push_schema(&pool, &db, schema.clone()).await?;
+
+    let exec = async |ctx: &PrincipalCtx, step: Value| {
+        let txn: Transaction =
+            serde_json::from_value(json!({ "steps": [step] })).expect("transaction");
+        execute_txn(&pool, &db, &schema, &txn, ctx, None).await
+    };
+    let stored = async |id: &str| -> anyhow::Result<Value> {
+        let q: Query = serde_json::from_value(json!({ "table": "posts", "get": id }))?;
+        let QueryResult::Doc(Some(doc)) =
+            execute_query(&pool, &db, &schema, &q, &PrincipalCtx::bypass(), false).await?
+        else {
+            panic!("row {id} is gone");
+        };
+        Ok(doc)
+    };
+    let alice = email_user("alice", "alice@pardev.test");
+    let bob = email_user("bob", "bob@pardev.test");
+
+    // Insert: the client tries to claim bob's email; the stamp overwrites it
+    // with the authenticated principal's.
+    let id = {
+        let outcome = exec(
+            &alice,
+            json!({"op": "insert", "table": "posts",
+                   "doc": {"title": "seeded", "visibility": "public", "n": 1,
+                           "ownerEmail": "bob@pardev.test"}}),
+        )
+        .await
+        .expect("alice insert");
+        outcome.results[0]["id"].as_str().expect("id").to_string()
+    };
+    let doc = stored(&id).await?;
+    assert_eq!(
+        doc["ownerEmail"].as_str(),
+        Some("alice@pardev.test"),
+        "the $email leaf stamps the authenticated email, not the client's claim"
+    );
+
+    // Bob (admitted via the public arm) patches ownerEmail to himself — the
+    // field is stripped and the stored value survives.
+    exec(
+        &bob,
+        json!({"op": "patch", "table": "posts", "id": id,
+               "fields": {"title": "bob-patched", "ownerEmail": "bob@pardev.test"}}),
+    )
+    .await
+    .expect("bob patch admitted via public arm");
+    let doc = stored(&id).await?;
+    assert_eq!(doc["title"].as_str(), Some("bob-patched"));
+    assert_eq!(
+        doc["ownerEmail"].as_str(),
+        Some("alice@pardev.test"),
+        "a foreign update must not take the row's email ownership"
+    );
+
+    // Replace keeps the stored email too.
+    exec(
+        &bob,
+        json!({"op": "replace", "table": "posts", "id": id,
+               "doc": {"title": "bob-replaced", "visibility": "public", "n": 2,
+                       "ownerEmail": "bob@pardev.test"}}),
+    )
+    .await
+    .expect("bob replace admitted via public arm");
+    let doc = stored(&id).await?;
+    assert_eq!(
+        doc["ownerEmail"].as_str(),
+        Some("alice@pardev.test"),
+        "replace must keep the stored $email leaf value"
+    );
+
+    // Bypass reassigns freely.
+    exec(
+        &PrincipalCtx::bypass(),
+        json!({"op": "patch", "table": "posts", "id": id,
+               "fields": {"ownerEmail": "carol@pardev.test"}}),
+    )
+    .await
+    .expect("bypass reassign");
+    let doc = stored(&id).await?;
+    assert_eq!(doc["ownerEmail"].as_str(), Some("carol@pardev.test"));
+
+    let _ = db::drop_database(&pool, &db).await;
+    Ok(())
+}

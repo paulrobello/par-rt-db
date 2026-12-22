@@ -42,39 +42,51 @@ pub(crate) fn strip_owner(
     fields
 }
 
-/// Walks `expr` collecting the `field` of every `Eq { field, value: {"$user": true} }`
-/// leaf reachable through `And`/`Or`. `Not` is intentionally NOT descended: a
-/// negated equality (`Not(Eq{owner,$user})`) is a prohibition, not a stampable
-/// ownership, and stamping it would invert the predicate's meaning. `Contains`,
-/// `Exists`, `In`, the comparison operators, `Neq`, `{"$email":true}`, and any
-/// non-marker `Eq` value contribute nothing — only an exact `Eq{field,$user}`
-/// asserts "this field IS the caller" and is therefore stampable. De-dups
-/// preserving first occurrence. Empty when `expr` has no stampable leaf, in
-/// which case `stamp_authorize` is a no-op and the inserted doc must satisfy
-/// the predicate from client values alone (else `verify_authorize_doc`
-/// rejects with `Forbidden`).
+/// The `$user` half of the stampable-field collector — see
+/// [`marker_eq_fields`]. Empty when `expr` has no stampable `$user` leaf, in
+/// which case that half of `stamp_authorize` is a no-op.
 fn user_eq_fields(expr: &FilterExpr) -> Vec<String> {
-    /// `true` only for the exact principal marker `{"$user": true}` — the sole
+    marker_eq_fields(expr, "$user")
+}
+
+/// The `$email` twin of [`user_eq_fields`]: the `field` of every
+/// `Eq { field, value: {"$email": true} }` leaf reachable through `And`/`Or`.
+fn email_eq_fields(expr: &FilterExpr) -> Vec<String> {
+    marker_eq_fields(expr, "$email")
+}
+
+/// Shared walker behind [`user_eq_fields`] and [`email_eq_fields`]: collects the
+/// `field` of every `Eq { field, value: {<key>: true} }` leaf reachable through
+/// `And`/`Or`. `Not` is intentionally NOT descended: a negated equality
+/// (`Not(Eq{owner,$user})`) is a prohibition, not a stampable ownership, and
+/// stamping it would invert the predicate's meaning. `Contains`, `Exists`,
+/// `In`, the comparison operators, `Neq`, and any non-marker `Eq` value
+/// contribute nothing — only an exact `Eq{field,<key>: true}` asserts "this
+/// field IS the caller" and is therefore stampable. De-dups preserving first
+/// occurrence.
+fn marker_eq_fields(expr: &FilterExpr, key: &str) -> Vec<String> {
+    /// `true` only for the exact principal marker `{"<key>": true}` — the sole
     /// value form that makes an `Eq` leaf stampable. Mirrors `resolve_value`'s
-    /// marker test in `query.rs` so the two paths agree on what `$user` is.
-    fn is_user_marker(v: &serde_json::Value) -> bool {
+    /// marker tests in `dsl.rs` so the two paths agree on what `$user`/`$email`
+    /// resolve to.
+    fn is_marker(v: &serde_json::Value, key: &str) -> bool {
         if let serde_json::Value::Object(map) = v
             && map.len() == 1
         {
-            return map.get("$user").and_then(|x| x.as_bool()) == Some(true);
+            return map.get(key).and_then(|x| x.as_bool()) == Some(true);
         }
         false
     }
-    fn walk(expr: &FilterExpr, out: &mut Vec<String>) {
+    fn walk(expr: &FilterExpr, key: &str, out: &mut Vec<String>) {
         match expr {
-            FilterExpr::Eq { field, value } if is_user_marker(value) => {
+            FilterExpr::Eq { field, value } if is_marker(value, key) => {
                 if !out.iter().any(|f| f == field) {
                     out.push(field.clone());
                 }
             }
             FilterExpr::And { exprs } | FilterExpr::Or { exprs } => {
                 for e in exprs {
-                    walk(e, out);
+                    walk(e, key, out);
                 }
             }
             // `Not` is NOT descended — see the doc comment. Every other leaf
@@ -83,20 +95,23 @@ fn user_eq_fields(expr: &FilterExpr) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(expr, &mut out);
+    walk(expr, key, &mut out);
     out
 }
 
 /// For each `Eq { field, value: {"$user": true} }` leaf reachable through
 /// `And`/`Or` in `table.authorize` (other than `owner_field`, which
-/// `stamp_owner` owns), force `doc[field] = ctx.user_id`,
-/// overwriting any client value — unforgeable, exactly like `stamp_owner`.
-/// `Not`, `Contains`, `Exists`, and non-`$user` leaves are not stampable; a
-/// table without `authorize` or a bypass caller (`user_id = None`) is a no-op.
-/// For new documents only: an update keeps the stored values (see
-/// [`strip_authorize`]). Call AFTER `stamp_owner`; then call
-/// `verify_authorize_doc` to reject predicates the stamp could not satisfy (no
-/// `$user` leaf, or an unsatisfied `And`/literal branch).
+/// `stamp_owner` owns), force `doc[field] = ctx.user_id`; same for
+/// `{"$email": true}` leaves with `ctx.email`. Both overwrite any client value
+/// — unforgeable, exactly like `stamp_owner` (the caller's identity, not
+/// their claim). `Not`, `Contains`, `Exists`, and non-marker leaves are not
+/// stampable; a table without `authorize` is a no-op, as is a caller without
+/// the identity a marker needs (`user_id = None` bypasses; an `email`-less
+/// caller's `$email` fields stamp nothing and the predicate fail-closes in
+/// `verify_authorize_doc`). For new documents only: an update keeps the
+/// stored values (see [`strip_authorize`]). Call AFTER `stamp_owner`; then
+/// call `verify_authorize_doc` to reject predicates the stamp could not
+/// satisfy (no stampable leaf, or an unsatisfied `And`/literal branch).
 pub(crate) fn stamp_authorize(
     table_def: &TableDef,
     mut doc: serde_json::Map<String, serde_json::Value>,
@@ -110,6 +125,14 @@ pub(crate) fn stamp_authorize(
                 continue;
             }
             doc.insert(field, serde_json::Value::String(uid.clone()));
+        }
+    }
+    if let (Some(expr), Some(email)) = (&table_def.authorize, &ctx.email) {
+        for field in email_eq_fields(expr) {
+            if table_def.owner_field.as_deref() == Some(field.as_str()) {
+                continue;
+            }
+            doc.insert(field, serde_json::Value::String(email.clone()));
         }
     }
     doc
@@ -126,7 +149,10 @@ pub(crate) fn strip_authorize(
     ctx: &PrincipalCtx,
 ) -> serde_json::Map<String, serde_json::Value> {
     if let (Some(expr), Some(_)) = (&table_def.authorize, &ctx.user_id) {
-        for field in user_eq_fields(expr) {
+        for field in user_eq_fields(expr)
+            .into_iter()
+            .chain(email_eq_fields(expr))
+        {
             fields.remove(&field);
         }
     }
@@ -143,7 +169,10 @@ pub(crate) fn keep_authorize(
     ctx: &PrincipalCtx,
 ) -> serde_json::Map<String, serde_json::Value> {
     if let (Some(expr), Some(_)) = (&table_def.authorize, &ctx.user_id) {
-        for field in user_eq_fields(expr) {
+        for field in user_eq_fields(expr)
+            .into_iter()
+            .chain(email_eq_fields(expr))
+        {
             if table_def.owner_field.as_deref() == Some(field.as_str()) {
                 continue;
             }
