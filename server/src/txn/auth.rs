@@ -231,8 +231,18 @@ pub(crate) fn authorize_txn_tables(ctx: &PrincipalCtx, txn: &Transaction) -> Res
     Ok(())
 }
 
+/// Rejects a deferred txn naming a table `schema` does not declare, nested
+/// payloads included, with the error a direct write to that table gives. Call
+/// after the table-scope check, so a scoped token learns nothing from it.
+fn reject_undeclared_tables(schema: &SchemaDef, txn: &Transaction) -> Result<(), RtDbError> {
+    match scheduler::undeclared_table(schema, txn) {
+        Some(table) => Err(RtDbError::not_found(format!("table '{table}' not found"))),
+        None => Ok(()),
+    }
+}
+
 /// `Schedule` step: validate timing, recursively table-scope-check the
-/// nested txn against the CURRENT caller, and insert the `scheduled_txns`
+/// nested txn against the CURRENT caller and the schema, and insert the `scheduled_txns`
 /// row on the open sqlx transaction — atomic with the enclosing txn's
 /// document writes (FM-28). The row becomes visible at `tx.commit()`; the
 /// scheduler's existing ≤2s poll picks it up from there.
@@ -243,6 +253,7 @@ pub(crate) async fn step_schedule(
     external: bool,
 ) -> Result<(), RtDbError> {
     authorize_txn_tables(sctx.ctx, txn)?;
+    reject_undeclared_tables(sctx.schema, txn)?;
     let (kind, due_at, cron, every_ms, tz) = scheduler::resolve_when(when.clone(), now_ms())?;
     // SEC-001: the enqueuer identity rides the PrincipalCtx (filled by
     // `row_ctx` for a User, `None` for bypass/machine), so a `Schedule` step
@@ -299,7 +310,7 @@ pub(crate) fn authorize_spec_tables(
 }
 
 /// `StartWorkflow` step: validate the spec, recursively table-scope-check it
-/// against the CURRENT caller, and insert the `workflows` row on the open
+/// against the CURRENT caller and the schema, and insert the `workflows` row on the open
 /// sqlx transaction — atomic with the enclosing txn's document writes
 /// (FM-29). The scheduler's existing poll claims the row from `tx.commit()`;
 /// steps fire later as the system (bypass) principal.
@@ -309,6 +320,9 @@ pub(crate) async fn step_start_workflow(
 ) -> Result<(), RtDbError> {
     crate::workflows::validate_spec(spec)?;
     authorize_spec_tables(sctx.ctx, spec)?;
+    for txn in spec.steps.iter().filter_map(|step| step.txn.as_ref()) {
+        reject_undeclared_tables(sctx.schema, txn)?;
+    }
     // Clamp before the u64→i64 cast (the `workflows::insert` hazard): a
     // serde-accepted `sleepBeforeMs` above i64::MAX would wrap negative and
     // produce an instantly-due gate.

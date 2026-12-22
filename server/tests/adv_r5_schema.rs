@@ -394,3 +394,62 @@ async fn rt290_workflow_create_rejects_undeclared_tables_like_mutate() {
     let (status, body) = create(scoped).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
+
+/// Posts `[insert into t, deferred(ghost)]` and asserts the direct-write error
+/// for `ghost`, with the leading insert rolled back.
+async fn assert_deferred_ghost_rejected(h: &Harness, deferred: Value) {
+    let insert = |table: &str| json!({ "op": "insert", "table": table, "doc": { "a": "x" } });
+    let direct = h
+        .post("mutate", json!({ "txn": { "steps": [insert("ghost")] } }))
+        .await;
+    assert_eq!(direct.0, StatusCode::NOT_FOUND, "{}", direct.1);
+
+    let rejected = h
+        .post(
+            "mutate",
+            json!({ "txn": { "steps": [insert("t"), deferred] } }),
+        )
+        .await;
+    assert_eq!(rejected, direct);
+
+    let (status, body) = h.post("query", json!({ "query": { "table": "t" } })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"], json!([]), "nothing applied: {body}");
+}
+
+#[tokio::test]
+async fn in_txn_schedule_rejects_undeclared_tables_like_mutate() {
+    let h = harness(tables(&["t"])).await;
+    let schedule = |step: Value| {
+        json!({
+            "op": "schedule",
+            "when": { "type": "afterMs", "ms": 3_600_000 },
+            "txn": { "steps": [step] }
+        })
+    };
+    let insert = |table: &str| json!({ "op": "insert", "table": table, "doc": { "a": "x" } });
+
+    assert_deferred_ghost_rejected(&h, schedule(insert("ghost"))).await;
+    assert_deferred_ghost_rejected(&h, schedule(schedule(insert("ghost")))).await;
+
+    h.mutate(schedule(insert("t"))).await;
+}
+
+#[tokio::test]
+async fn in_txn_start_workflow_rejects_undeclared_tables_like_mutate() {
+    let h = harness(tables(&["t"])).await;
+    let start = |table: &str| {
+        let insert = json!({ "op": "insert", "table": table, "doc": { "a": "x" } });
+        json!({
+            "op": "startWorkflow",
+            "spec": {
+                "name": "wf",
+                "steps": [{ "txn": { "steps": [insert] }, "sleepBeforeMs": 3_600_000 }]
+            }
+        })
+    };
+
+    assert_deferred_ghost_rejected(&h, start("ghost")).await;
+
+    h.mutate(start("t")).await;
+}
