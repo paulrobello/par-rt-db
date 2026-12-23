@@ -74,6 +74,72 @@ class WsClientTest {
         }
     }
 
+    /** Mirrors the server's handshake rejection; a null [code] is a close with no `authErr` first. */
+    private fun FakeWsServer.reject(code: String?, closeCode: Int) {
+        if (code != null) send("""{"type":"authErr","error":{"code":"$code","message":"rejected"}}""")
+        sendClose(closeCode)
+    }
+
+    @Test
+    fun `credential rejection on redial is terminal`() = run10 {
+        for ((sent, expected) in listOf("UNAUTHORIZED" to ErrorCode.UNAUTHORIZED, "FORBIDDEN" to ErrorCode.FORBIDDEN, null to ErrorCode.UNAUTHORIZED)) {
+            FakeWsServer().use { srv ->
+                val dials = java.util.concurrent.atomic.AtomicInteger()
+                val reported = Channel<Throwable>(Channel.UNLIMITED)
+                val opts = WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, heartbeatMs = 600_000, onError = { reported.trySend(it) })
+                val c = RtDbWsClient(srv.url, "app", { dials.incrementAndGet(); "tok" }, opts)
+                c.connectAuthed(srv)
+                val sub = async { runCatching { c.subscribe(Query(table = "items")).toList() } }
+                srv.next()
+                val feed = async { runCatching { c.watchChanges().toList() } }
+                srv.next()
+                val room = async { runCatching { c.presence("lobby").toList() } }
+                srv.next()
+                srv.sendClose(1001)
+                assertEquals("auth", type(srv.next()))
+                srv.reject(sent, 4401)
+
+                for (flow in listOf(sub, feed, room)) {
+                    assertEquals(expected, (flow.await().exceptionOrNull() as RtDbException).code)
+                }
+                reported.receive() // the socket loss
+                assertEquals(expected, (reported.receive() as RtDbException).code)
+                // Well past the 20-50 ms backoff: nothing redials.
+                assertTrue(srv.received.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) == null, "redialed after $sent")
+                assertEquals(2, dials.get())
+                assertEquals(2, srv.connections)
+
+                // Later calls fail instead of waiting for a connection that will never come.
+                assertEquals(expected, assertFailsWith<RtDbException> { c.subscribe(Query(table = "items")).first() }.code)
+                assertEquals(expected, assertFailsWith<RtDbException> { c.watchChanges().first() }.code)
+                assertEquals(expected, assertFailsWith<RtDbException> { c.presence("lobby").first() }.code)
+                assertEquals(expected, assertFailsWith<RtDbException> { c.mutate(Transaction(emptyList())) }.code)
+                c.close()
+            }
+        }
+    }
+
+    @Test
+    fun `transient auth error on redial is retried`() = run10 {
+        FakeWsServer().use { srv ->
+            val c = connected(srv, WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, heartbeatMs = 600_000))
+            c.connectAuthed(srv)
+            val got = async { c.subscribe(Query(table = "items")).first() }
+            val qid = obj(srv.next())["queryId"]!!.jsonPrimitive.content
+            srv.sendClose(1001)
+            assertEquals("auth", type(srv.next()))
+            srv.reject("RATE_LIMITED", 4400)
+            assertEquals("auth", type(srv.next()))
+            srv.send(AUTH_OK)
+            val replay = obj(srv.next())
+            assertEquals("subscribe", replay["type"]!!.jsonPrimitive.content)
+            assertEquals(qid, replay["queryId"]!!.jsonPrimitive.content)
+            srv.send("""{"type":"queryUpdate","queryId":"$qid","result":[1]}""")
+            assertEquals("[1]", WireJson.encode(got.await()))
+            c.close()
+        }
+    }
+
     @Test
     fun `subscribe emits updates and unsubscribes on cancellation`() = run10 {
         FakeWsServer().use { srv ->

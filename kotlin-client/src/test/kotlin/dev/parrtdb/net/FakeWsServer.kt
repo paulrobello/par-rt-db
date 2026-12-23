@@ -99,6 +99,9 @@ class FakeWsServer : AutoCloseable {
     /** Sends one complete text message. */
     fun send(text: String) = writeFrame(out ?: error("no client"), 0x1, text.toByteArray())
 
+    /** Sends a close frame carrying [code]. */
+    fun sendClose(code: Int) = writeFrame(out ?: error("no client"), 0x8, byteArrayOf((code shr 8).toByte(), code.toByte()))
+
     /** Sends [text] as fragments of at most [chunk] bytes (continuation frames). */
     fun sendFragmented(text: String, chunk: Int) {
         val o = out ?: error("no client")

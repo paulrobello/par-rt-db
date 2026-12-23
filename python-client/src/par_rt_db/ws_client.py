@@ -246,7 +246,9 @@ class RtDbClient:
 
     One background task (``_drive``) owns the socket: it opens the connection,
     handshakes, and runs a read loop + heartbeat per epoch. Reconnectable closes
-    back off and reopen; an auth-failure close (4401) is terminal. ``close()``
+    back off and reopen. A credential rejection (a 4401 close, or a handshake
+    ``authErr`` with ``UNAUTHORIZED``/``FORBIDDEN``) is terminal; an ``authErr``
+    with any other code is retried with backoff. ``close()``
     cancels the driver and sets state ``CLOSED``.
     """
 
@@ -373,6 +375,8 @@ class RtDbClient:
                     self._set_state(ConnectionState.IDLE)
                     self._reject_all_pending("authentication failed")
                     self._closed = True  # terminal: stop the loop
+                else:
+                    await self._schedule_reconnect(gen)
                 return
             self._ws = ws
             self._set_state(ConnectionState.CONNECTED)
@@ -406,7 +410,12 @@ class RtDbClient:
                 self._user = msg.user
                 return "authOk"
             if tag == "authErr":
-                return "terminal"
+                # The server answers every pre-auth rejection with ``authErr``;
+                # only these codes condemn the credential (its 4401 close set).
+                if msg.error.code in (ErrorCode.UNAUTHORIZED, ErrorCode.FORBIDDEN):
+                    return "terminal"
+                _logger.info("ws handshake rejected with %s; will retry", msg.error.code)
+                return "reconnect"
             # Tolerate non-auth frames during the handshake window (e.g. pong).
             self._dispatch(msg)
 

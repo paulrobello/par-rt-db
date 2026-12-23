@@ -4,13 +4,16 @@ package wsclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
 
@@ -22,6 +25,10 @@ type fakePeer struct {
 	conns  chan *websocket.Conn
 	auths  chan []byte // each connection's auth frame, in order
 	frames chan []byte // every received frame, in order (buffered)
+	// rejects scripts the reply to successive auth frames: a non-empty entry
+	// is an authErr code (or bareAuthClose), anything else (or an exhausted
+	// script) is authOk.
+	rejects chan string
 }
 
 func newFakePeer(t *testing.T) *fakePeer {
@@ -30,6 +37,8 @@ func newFakePeer(t *testing.T) *fakePeer {
 		conns:  make(chan *websocket.Conn, 8),
 		auths:  make(chan []byte, 8),
 		frames: make(chan []byte, 32),
+
+		rejects: make(chan string, 8),
 	}
 	fp.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -53,6 +62,15 @@ func newFakePeer(t *testing.T) *fakePeer {
 				}
 				if strings.Contains(string(data), `"type":"auth"`) {
 					fp.auths <- data
+					code := ""
+					select {
+					case code = <-fp.rejects:
+					default:
+					}
+					if code != "" {
+						rejectAuth(conn, code)
+						return
+					}
 					ok, _ := json.Marshal(wire.ServerAuthOk{User: wire.AuthedUser{Kind: wire.UserKindMachine}})
 					_ = conn.Write(context.Background(), websocket.MessageText, ok)
 				}
@@ -219,5 +237,188 @@ func TestSubscribeSendsFrameAndDeliversUpdate(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("no value snapshot")
 		}
+	}
+}
+
+// bareAuthClose scripts a 4401 close with no authErr frame ahead of it.
+const bareAuthClose = "BARE_4401"
+
+// rejectAuth mirrors the server's reject_handshake: authErr, then 4401 for a
+// credential code and 4400 for every other.
+func rejectAuth(conn *websocket.Conn, code string) {
+	if code == bareAuthClose {
+		_ = conn.Close(closeAuthFailed, "")
+		return
+	}
+	frame, _ := json.Marshal(wire.ServerAuthErr{Error: wire.ErrorEnvelope{Code: code, Message: "rejected"}})
+	_ = conn.Write(context.Background(), websocket.MessageText, frame)
+	status := websocket.StatusCode(4400)
+	if code == string(rtdberrors.CodeUnauthorized) || code == string(rtdberrors.CodeForbidden) {
+		status = closeAuthFailed
+	}
+	_ = conn.Close(status, "")
+}
+
+// nextFrame returns the next client frame of the given type.
+func (fp *fakePeer) nextFrame(t *testing.T, kind string) []byte {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case data := <-fp.frames:
+			if strings.Contains(string(data), `"type":"`+kind+`"`) {
+				return data
+			}
+		case <-deadline:
+			t.Fatalf("peer: no %s frame arrived", kind)
+			return nil
+		}
+	}
+}
+
+func nextSnapshot(t *testing.T, sub *Subscription) Snapshot {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case snap := <-sub.Updates():
+			if snap.Kind != SnapshotPending {
+				return snap
+			}
+		case <-deadline:
+			t.Fatal("no snapshot")
+			return Snapshot{}
+		}
+	}
+}
+
+func TestCredentialAuthErrOnRedialIsTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		code  rtdberrors.ErrorCode
+	}{
+		{string(rtdberrors.CodeUnauthorized), rtdberrors.CodeUnauthorized},
+		{string(rtdberrors.CodeForbidden), rtdberrors.CodeForbidden},
+		{bareAuthClose, rtdberrors.CodeUnauthorized},
+	} {
+		code := tc.code
+		t.Run(tc.reply, func(t *testing.T) {
+			fp := newFakePeer(t)
+			var dials atomic.Int32
+			c := NewClient(wsURL(fp), "d1", func(context.Context) (string, error) {
+				dials.Add(1)
+				return "tk", nil
+			}, WithBackoff(10*time.Millisecond, 20*time.Millisecond))
+			if err := c.Connect(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			conn := <-fp.conns
+			sub, err := c.Subscribe(context.Background(), wire.Query{Table: "items"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			feed, err := c.WatchChanges(context.Background(), FeedOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = fp.nextFrame(t, "feedSubscribe")
+
+			fp.rejects <- tc.reply
+			_ = conn.CloseNow()
+
+			// The manager goroutine is the only dialer, so its exit proves
+			// there is no further attempt.
+			exited := make(chan struct{})
+			go func() { c.wg.Wait(); close(exited) }()
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("manager still redialing after %s (%d dials)", code, dials.Load())
+			}
+			if got := dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2", got)
+			}
+
+			snap := nextSnapshot(t, sub)
+			if snap.Kind != SnapshotError || snap.Err.Code != code {
+				t.Fatalf("subscription snapshot %+v", snap)
+			}
+			select {
+			case _, open := <-feed.Batches():
+				if open {
+					t.Fatal("unexpected batch")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("feed did not end")
+			}
+			var fe *rtdberrors.RtDbError
+			if !errors.As(feed.Err(), &fe) || fe.Code != code {
+				t.Fatalf("feed error %v", feed.Err())
+			}
+
+			// An identical and a new query must both fail, not wait forever.
+			var ae *AuthError
+			for _, table := range []string{"items", "other"} {
+				if _, err := c.Subscribe(context.Background(), wire.Query{Table: table}); !errors.As(err, &ae) {
+					t.Fatalf("subscribe %s after rejection: %v", table, err)
+				}
+			}
+			if _, err := c.Mutate(context.Background(), wire.Transaction{}, ""); !errors.As(err, &ae) {
+				t.Fatalf("mutate after rejection: %v", err)
+			}
+			if err := c.Connect(context.Background()); !errors.As(err, &ae) {
+				t.Fatalf("connect after rejection: %v", err)
+			}
+		})
+	}
+}
+
+func TestTransientAuthErrOnRedialIsRetried(t *testing.T) {
+	fp := newFakePeer(t)
+	rejected := make(chan error, 8)
+	c := NewClient(wsURL(fp), "d1", func(context.Context) (string, error) { return "tk", nil },
+		WithBackoff(10*time.Millisecond, 20*time.Millisecond),
+		WithErrorHandler(func(err error) {
+			var ae *AuthError
+			if errors.As(err, &ae) {
+				rejected <- err
+			}
+		}))
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = fp.waitAuth(t)
+	conn1 := <-fp.conns
+	sub, err := c.Subscribe(context.Background(), wire.Query{Table: "items"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	_ = fp.nextFrame(t, "subscribe")
+
+	fp.rejects <- string(rtdberrors.CodeRateLimited)
+	_ = conn1.CloseNow()
+
+	_ = fp.waitAuth(t) // rejected
+	_ = fp.waitAuth(t) // accepted
+	<-fp.conns
+	conn3 := <-fp.conns
+	var replay struct {
+		QueryID string `json:"queryId"`
+	}
+	if err := json.Unmarshal(fp.nextFrame(t, "subscribe"), &replay); err != nil {
+		t.Fatal(err)
+	}
+	upd, _ := json.Marshal(wire.ServerQueryUpdate{QueryID: replay.QueryID, Result: wire.String("back")})
+	if err := conn3.Write(context.Background(), websocket.MessageText, upd); err != nil {
+		t.Fatal(err)
+	}
+	if snap := nextSnapshot(t, sub); snap.Kind != SnapshotValue {
+		t.Fatalf("snapshot after redial %+v", snap)
+	}
+	if len(rejected) != 1 {
+		t.Fatalf("authErr reports = %d, want 1", len(rejected))
 	}
 }

@@ -825,16 +825,60 @@ struct WsClientTests {
         #expect(await fake.connectedUrls.count == 1)
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func authErrFrameIsTerminal() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: ["UNAUTHORIZED", "FORBIDDEN"])
+    func credentialAuthErrIsTerminal(code: String) async throws {
         let fake = FakeTransport()
         let scheduler = ManualScheduler()
         let client = makeClient(fake: fake, scheduler: scheduler)
         await client.connect()
-        await fake.release(#"{"type":"authErr","error":{"code":"UNAUTHORIZED","message":"bad token"}}"#)
+        await fake.release(#"{"type":"authErr","error":{"code":"\#(code)","message":"rejected"}}"#)
         _ = try await waitUntilState(client, .closed)
+        // No backoff was ever scheduled, so no redial can be pending.
+        #expect(scheduler.sleepRequests == [connectTimeoutMs, authDeadlineMs])
+        #expect(await fake.closeCode == 4401)
+        await client.connect()
         scheduler.advance(60000)
+        #expect(await client.status().state == .closed)
         #expect(await fake.connectedUrls.count == 1)
+    }
+
+    @Test(
+        .timeLimit(.minutes(1)),
+        arguments: ["RATE_LIMITED", "NOT_FOUND", "UNSUPPORTED_PROTOCOL", "INTERNAL"]
+    )
+    func nonCredentialAuthErrRedialsAndAuthenticates(code: String) async throws {
+        let fake = FakeTransport()
+        let scheduler = ManualScheduler()
+        let client = makeClient(fake: fake, scheduler: scheduler)
+        let sub = try await client.subscribe(
+            TableQuery("t").collect().build(), as: [Task14Doc].self
+        )
+        await client.connect()
+        await fake.release(#"{"type":"authErr","error":{"code":"\#(code)","message":"not now"}}"#)
+        try await waitUntil("backoff sleep") {
+            scheduler.sleepRequests.count >= 3
+        }
+        #expect(scheduler.sleepRequests.last == 250)
+        #expect(await client.status().state == .reconnecting)
+        #expect(await fake.closeCode == 1000)
+
+        scheduler.advance(250)
+        try await waitUntil("second auth frame") {
+            await frames(ofType: "auth", in: fake.sent).count == 2
+        }
+        await fake.release(authOkFrame)
+        _ = try await waitUntilState(client, .connected)
+        #expect(await fake.connectedUrls.count == 2)
+
+        // The subscription registered before the rejection survives it.
+        try await waitUntil("subscribe frame") {
+            await frames(ofType: "subscribe", in: fake.sent).count == 1
+        }
+        await fake.release(#"{"type":"queryUpdate","queryId":"sub-1","result":[{"_id":"a","n":1}]}"#)
+        try await waitUntil("subscription value") {
+            sub.current == .value([Task14Doc(id: "a", num: 1)])
+        }
+        await client.close()
     }
 
     @Test(.timeLimit(.minutes(1)))

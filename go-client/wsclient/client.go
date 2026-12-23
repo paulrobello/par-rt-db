@@ -4,7 +4,8 @@ package wsclient
 // Mirrors rust-client/src/ws.rs structure: a manager goroutine owns the
 // connection — auth handshake, heartbeat, exponential-backoff reconnect
 // with full replay (re-auth + re-subscribe every live query), and frame
-// dispatch to registered handlers.
+// dispatch to registered handlers. A credential rejection (UNAUTHORIZED or
+// FORBIDDEN) during a reconnect handshake ends the manager for good.
 
 import (
 	"context"
@@ -15,14 +16,26 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
+
+// closeAuthFailed is the server's close code for a rejected credential.
+const closeAuthFailed = 4401
 
 // TokenProvider supplies the bearer token; called on every (re)connect so
 // refresh-capable credentials work.
 type TokenProvider func(ctx context.Context) (string, error)
 
 // Client is the /sync websocket client.
+//
+// A lost connection is redialed with exponential backoff, including after an
+// authErr whose code is not UNAUTHORIZED or FORBIDDEN. Those two codes (or a
+// bare 4401 close) during a redial condemn the credential: reconnecting stops,
+// every live subscription gets a SnapshotError and every feed ends with that
+// error, and later calls that need the connection fail with the *AuthError.
+// Such a client is finished; build a new one with a valid credential.
 type Client struct {
 	url       string
 	db        string
@@ -33,6 +46,7 @@ type Client struct {
 	mu      sync.Mutex
 	conn    transport
 	closed  bool
+	authErr *AuthError // set once: the credential was rejected on redial
 	writeMu sync.Mutex // serializes conn.Write (coder/websocket: one writer)
 
 	// onError observes connection-loss reasons (optionally wired via
@@ -101,7 +115,10 @@ func WithHeartbeat(d time.Duration) Option {
 }
 
 // WithErrorHandler installs a callback invoked with every connection-loss
-// or reconnect-failure error (observability hook; M3).
+// or reconnect-failure error (observability hook; M3). A terminal credential
+// rejection arrives here as an *AuthError, after which there are no more.
+// The callback runs on the manager goroutine, which Close waits for, so it
+// must not call Close.
 func WithErrorHandler(fn func(error)) Option {
 	return func(c *clientConfig) { c.onError = fn }
 }
@@ -125,6 +142,9 @@ func NewClient(wsURL, db string, tokens TokenProvider, opts ...Option) *Client {
 func (c *Client) Connect(ctx context.Context) error {
 	if c.isClosed() {
 		return errors.New("wsclient: client is closed")
+	}
+	if ae := c.authFailure(); ae != nil {
+		return ae
 	}
 	tok, err := c.tokens(ctx)
 	if err != nil {
@@ -164,6 +184,12 @@ func (c *Client) authenticate(ctx context.Context, tr transport, token string) e
 	for {
 		_, data, err := tr.Read(ctx)
 		if err != nil {
+			if websocket.CloseStatus(err) == closeAuthFailed {
+				return &AuthError{Envelope: wire.ErrorEnvelope{
+					Code:    string(rtdberrors.CodeUnauthorized),
+					Message: "connection closed during the auth handshake (4401)",
+				}}
+			}
 			return fmt.Errorf("wsclient: auth read: %w", err)
 		}
 		msg, err := wire.UnmarshalServerMessage(data)
@@ -189,8 +215,9 @@ func wirePtr() *uint32 {
 
 // manager drives the connection lifecycle: connect (with exponential
 // backoff until success or Close), read until loss, heartbeat while
-// healthy, repeat. Fixes C1 (a failed reconnect retries forever) and C2
-// (Close during backoff wins the race).
+// healthy, repeat. Fixes C1 (a transient reconnect failure retries until it
+// succeeds) and C2 (Close during backoff wins the race). A credential
+// rejection is the one failure that ends the loop.
 func (c *Client) manager(ctx context.Context) {
 	defer c.wg.Done()
 	delay := c.backoff.base
@@ -201,6 +228,12 @@ func (c *Client) manager(ctx context.Context) {
 		tr := c.current()
 		if tr == nil {
 			if err := c.ensureConnected(ctx); err != nil {
+				var ae *AuthError
+				if errors.As(err, &ae) && ae.terminal() {
+					c.failAuth(ae)
+					c.onError2(err)
+					return
+				}
 				c.onError2(err)
 				if !c.sleepInterruptible(ctx, delay) {
 					return
@@ -314,6 +347,32 @@ func (c *Client) ensureConnected(ctx context.Context) error {
 	return nil
 }
 
+// failAuth records a terminal credential rejection and ends every live
+// handle with it, since no redial will ever serve them.
+func (c *Client) failAuth(ae *AuthError) {
+	c.mu.Lock()
+	c.authErr = ae
+	c.mu.Unlock()
+	rerr := envelopeToRtDb(ae.Envelope)
+	c.subsMu.Lock()
+	live := make([]*Subscription, 0, len(c.subs))
+	for _, s := range c.subs {
+		live = append(live, s)
+	}
+	c.subsMu.Unlock()
+	for _, s := range live {
+		s.deliver(Snapshot{Kind: SnapshotError, Err: rerr})
+	}
+	c.failFeeds(rerr)
+}
+
+// authFailure returns the terminal credential rejection, if any.
+func (c *Client) authFailure() *AuthError {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.authErr
+}
+
 // clearConn drops the current connection reference.
 func (c *Client) clearConn() {
 	c.mu.Lock()
@@ -398,7 +457,7 @@ func (c *Client) Close() error {
 	if tr != nil {
 		_ = tr.Close()
 	}
-	c.failFeeds()
+	c.failFeeds(errors.New("wsclient: client is closed"))
 	c.wg.Wait()
 	return nil
 }
@@ -411,6 +470,9 @@ func (c *Client) sendFrame(ctx context.Context, data []byte) error {
 	defer c.writeMu.Unlock()
 	tr := c.current()
 	if tr == nil {
+		if ae := c.authFailure(); ae != nil {
+			return ae
+		}
 		return errors.New("wsclient: not connected")
 	}
 	return tr.Write(ctx, data)

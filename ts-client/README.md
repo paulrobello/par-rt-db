@@ -272,8 +272,14 @@ closes during the auth handshake (default 5; `authUnreachableAfterAttempts: 0`
 disables the signal), the state flips from the eternal `"authenticating"` to
 `"unreachable"` so the app can render "sign-in unavailable" instead of a
 spinner. The client keeps retrying in the background — the state is a
-signal, not a stop — and any completed handshake, a `4401`, or a fresh
+signal, not a stop — and an `authOk`, a credential rejection, or a fresh
 `connect()` / `setToken()` clears it.
+
+A handshake `authErr` is a credential rejection only for `UNAUTHORIZED` and
+`FORBIDDEN` (as is a `4401` close): the client lands `"unauthenticated"` and
+stops reconnecting. Any other code (rate limit, unknown database, unsupported
+protocol version, ...) is transient: the client redials with backoff, and the
+attempt counts toward `"unreachable"`.
 
 ## Node / CLI
 

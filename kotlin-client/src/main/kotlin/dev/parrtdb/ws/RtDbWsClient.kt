@@ -50,7 +50,10 @@ data class WsOptions(
     val backoffMaxMs: Long = 15_000,
     val heartbeatMs: Long = 20_000,
     val authTimeoutMs: Long = 10_000,
-    /** Observes connection-loss and reconnect-failure reasons. */
+    /**
+     * Observes connection-loss and reconnect-failure reasons. A terminal credential rejection
+     * arrives here as an [RtDbException] (`UNAUTHORIZED` or `FORBIDDEN`), after which there are no more.
+     */
     val onError: ((Throwable) -> Unit)? = null,
     /** Enables conservative local overlays for already-delivered subscriptions. */
     val optimisticUpdates: Boolean = false,
@@ -67,10 +70,22 @@ fun syncUrl(baseUrl: String): String {
     return "$ws/sync"
 }
 
+/** The server's close code for a rejected credential. */
+private const val CLOSE_AUTH_FAILED = 4401
+
+/** A handshake rejection that condemns the credential: no redial can succeed with it. */
+private class CredentialRejected(code: ErrorCode, message: String, retryAfter: Double? = null) :
+    RtDbException(code, message, retryAfter)
+
 /**
  * The `/sync` WebSocket client. [connect] dials and authenticates; afterwards a manager coroutine
  * keeps the connection alive (ping heartbeat, exponential-backoff reconnect) and replays every live
  * subscription and presence room on each new connection. [tokens] is called on every (re)connect.
+ *
+ * A redial rejected with `UNAUTHORIZED` or `FORBIDDEN` (or a bare `4401` close) is terminal: the
+ * client stops reconnecting, every live flow fails with that [RtDbException], and later flows and
+ * requests throw it. Build a new client with a valid credential. Any other `authErr` code is retried
+ * with backoff.
  *
  * Request methods throw [RtDbException] for server errors and [WsClosedException] when the
  * connection is down. They do not time out by themselves: wrap them in `withTimeout` when needed.
@@ -105,6 +120,7 @@ class RtDbWsClient(
     private val logger = System.getLogger("dev.parrtdb.ws.RtDbWsClient")
     private var conn: WsSession? = null
     private var closed = false
+    private var rejected: RtDbException? = null
     private var manager: Job? = null
     private val subs = HashMap<String, Sub>()
     private val rooms = HashMap<String, Room>()
@@ -147,10 +163,20 @@ class RtDbWsClient(
         val c = transport.connect(wsUrl)
         try {
             c.send(ClientMessage.Auth(token, db, PROTOCOL_VERSION).toJson().let { WireJson.encode(it) })
-            val first = withTimeout(options.authTimeoutMs) { c.incoming.receive() }
+            val first =
+                try {
+                    withTimeout(options.authTimeoutMs) { c.incoming.receive() }
+                } catch (e: WsClosedException) {
+                    if (e.code != CLOSE_AUTH_FAILED) throw e
+                    throw CredentialRejected(ErrorCode.UNAUTHORIZED, "connection closed during the auth handshake (4401)")
+                }
             when (val m = ServerMessage.fromJson(WireJson.parse(first))) {
                 is ServerMessage.AuthOk -> return c
-                is ServerMessage.AuthErr -> throw m.error.toException()
+                is ServerMessage.AuthErr -> {
+                    val e = m.error.toException()
+                    if (e.code != ErrorCode.UNAUTHORIZED && e.code != ErrorCode.FORBIDDEN) throw e
+                    throw CredentialRejected(e.code, e.message, e.retryAfter)
+                }
                 else -> throw WsClosedException(1002, "unexpected frame before authOk")
             }
         } catch (e: Throwable) {
@@ -186,12 +212,29 @@ class RtDbWsClient(
                     break
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: CredentialRejected) {
+                    failRejected(e)
+                    return
                 } catch (e: Exception) {
                     options.onError?.invoke(e)
                     wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 }
             }
         }
+    }
+
+    /** Ends every live flow with [e], since no redial will ever serve them. */
+    private fun failRejected(e: RtDbException) {
+        val (subList, feedList, collectors) =
+            synchronized(lock) {
+                if (closed) return
+                rejected = e
+                Triple(subs.values.toList(), feeds.values.toList(), rooms.values.flatMap { it.collectors })
+            }
+        subList.forEach { it.updates.close(e) }
+        feedList.forEach { it.batches.close(e) }
+        collectors.forEach { it.close(e) }
+        options.onError?.invoke(e)
     }
 
     /** Reads frames until the socket ends; returns the loss reason. */
@@ -325,7 +368,7 @@ class RtDbWsClient(
     // ---- sending -------------------------------------------------------------------------
 
     private suspend fun send(msg: ClientMessage) {
-        val c = synchronized(lock) { conn } ?: throw WsClosedException(1006, "not connected")
+        val c = synchronized(lock) { conn ?: throw rejected ?: WsClosedException(1006, "not connected") }
         c.send(WireJson.encode(msg.toJson()))
     }
 
@@ -365,6 +408,7 @@ class RtDbWsClient(
             val sub = Sub(id, query, Channel(64, BufferOverflow.DROP_OLDEST))
             synchronized(lock) {
                 check(!closed) { "client is closed" }
+                rejected?.let { throw it }
                 subs[id] = sub
             }
             try {
@@ -394,6 +438,7 @@ class RtDbWsClient(
             val feed = Feed(id, tables.toList(), feedEpoch, since, Channel(Channel.UNLIMITED))
             synchronized(lock) {
                 check(!closed) { "client is closed" }
+                rejected?.let { throw it }
                 feeds[id] = feed
             }
             try {
@@ -539,6 +584,7 @@ class RtDbWsClient(
             var replay: List<PresenceMember>? = null
             synchronized(lock) {
                 check(!closed) { "client is closed" }
+                rejected?.let { throw it }
                 val r = rooms.getOrPut(room) { first = true; Room(room, state) }
                 if (first) r.state = state else replay = r.last
                 r.collectors += ch

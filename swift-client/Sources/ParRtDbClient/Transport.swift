@@ -22,8 +22,8 @@ public protocol WebSocketTransport: Sendable {
 
 /// The connection ended. `code` is the peer's WebSocket close code when it
 /// sent one and the platform surfaces it (e.g. the server's terminal 4401);
-/// nil otherwise. The WS client ALSO reads `CloseReason` from server
-/// `authErr` frames — frame-carried reasons are authoritative, this code is
+/// nil otherwise. The WS client ALSO reads the error code of a handshake
+/// `authErr` frame — the frame's code is authoritative, this close code is
 /// the socket-level signal.
 public struct TransportCloseError: Error, Sendable {
     /// The peer's WebSocket close code, when the platform surfaced one.

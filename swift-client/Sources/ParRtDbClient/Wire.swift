@@ -526,7 +526,8 @@ public enum ServerMessage: Equatable, Codable, Sendable {
     /// `PROTOCOL_VERSION`, present only when this client's `auth` frame
     /// carried one.
     case authOk(user: AuthedUser, protocolVersion: UInt32?)
-    /// Authentication failed; the socket closes.
+    /// The handshake was rejected; the socket closes. Only `UNAUTHORIZED` and
+    /// `FORBIDDEN` condemn the credential; any other code is transient.
     case authErr(error: RtDbError)
     /// A protocol violation on an authenticated connection (undecodable,
     /// out-of-order, oversized, or over-rate frame). Sent once, then the

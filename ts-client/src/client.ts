@@ -88,12 +88,15 @@ export interface WebSocketLike {
 export type ConnectionState = "idle" | "connecting" | "connected" | "reconnecting" | "closed";
 /**
  * `"unreachable"`: the auth endpoint could not be reached — the socket kept
- * closing before the auth handshake completed (`authOk`/`authErr` never
- * arrived) for `authUnreachableAfterAttempts` consecutive attempts. The
+ * closing before the auth handshake settled (neither `authOk` nor a
+ * credential rejection) for `authUnreachableAfterAttempts` consecutive
+ * attempts. An `authErr` with a code other than `UNAUTHORIZED`/`FORBIDDEN`
+ * (rate limit, unknown database, ...) counts as such an attempt. The
  * client keeps retrying in the background (the outage or the origin
  * misconfiguration may heal), but apps can now render "sign-in unavailable"
- * instead of an eternal "authenticating" spinner. Any completed handshake,
- * `4401`, or a fresh `connect()`/`setToken()` clears it.
+ * instead of an eternal "authenticating" spinner. An `authOk`, a credential
+ * rejection (`4401`, or `authErr` `UNAUTHORIZED`/`FORBIDDEN`), or a fresh
+ * `connect()`/`setToken()` clears it.
  */
 export type AuthState = "unauthenticated" | "authenticating" | "authenticated" | "unreachable";
 
@@ -121,7 +124,8 @@ export interface RtDbClientOptions {
   heartbeatMs?: number;
   /**
    * After this many consecutive socket closes during the auth handshake
-   * (never reached `authOk`/`authErr`), `authState` becomes `"unreachable"`
+   * (never reached `authOk` or a credential rejection; a non-credential
+   * `authErr` counts), `authState` becomes `"unreachable"`
    * (the client keeps reconnecting — the state is a signal, not a stop).
    * Bounds the blind spot of a cookie-mode app served from a non-allowlisted
    * origin: the WS upgrade is 403'd, which the browser surfaces only as close
@@ -1061,7 +1065,7 @@ export class RtDbClient {
     this.socket = socket;
     // Keep a surfaced "unreachable" across retry dials — flipping back to
     // "authenticating" one backoff after the signal would erase it. Only a
-    // completed handshake, a 4401, or a fresh connect()/setToken() clears it.
+    // authOk, a credential rejection, or a fresh connect()/setToken() clears it.
     if (this.authState !== "unreachable") {
       this.setAuthState("authenticating");
     }
@@ -1113,8 +1117,14 @@ export class RtDbClient {
         this.startHeartbeat();
         break;
       case "authErr":
-        this.setAuthState("unauthenticated");
-        this.socket?.close(4401, "authErr");
+        // The server answers every pre-auth rejection with `authErr`; only
+        // these two codes condemn the credential (its 4401 close set).
+        if (msg.error.code === "UNAUTHORIZED" || msg.error.code === "FORBIDDEN") {
+          this.setAuthState("unauthenticated");
+          this.socket?.close(4401, "authErr");
+        } else {
+          this.socket?.close(CLOSE_APP_DROP, "authErr");
+        }
         break;
       case "queryUpdate":
       case "subscribeErr":
@@ -1418,8 +1428,8 @@ export class RtDbClient {
     }
     if (this.authState === "authenticated") {
       // A drop AFTER a completed handshake is a connection blip — reconnect
-      // from a clean counter. Only closes that never reached authOk/authErr
-      // count toward "unreachable".
+      // from a clean counter. Only closes that never reached authOk count
+      // toward "unreachable" (a credential rejection returned above).
       this.preAuthFailures = 0;
     } else {
       this.preAuthFailures += 1;

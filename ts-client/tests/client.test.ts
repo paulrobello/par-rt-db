@@ -642,7 +642,7 @@ describe("connection state observation", () => {
     sockets[0].open();
     sockets[0].deliver({
       type: "authErr",
-      error: { code: "UNAUTHENTICATED", message: "no" },
+      error: { code: "UNAUTHORIZED", message: "no" },
     });
     expect(client.getConnectionState()).toBe("idle");
     expect(seen[seen.length - 1]).toBe("idle");
@@ -732,7 +732,7 @@ describe("RtDbClient auth-unreachable signal", () => {
     sockets[sockets.length - 1].open();
     sockets[sockets.length - 1].deliver({
       type: "authErr",
-      error: { code: "UNAUTHENTICATED", message: "revoked" },
+      error: { code: "UNAUTHORIZED", message: "revoked" },
     });
     expect(client.getAuthState()).toBe("unauthenticated");
     // The next four pre-auth closes do not trip the signal (counter reset).
@@ -767,5 +767,58 @@ describe("RtDbClient auth-unreachable signal", () => {
       expect(client.getAuthState()).toBe("authenticating");
       runTimers();
     }
+  });
+});
+
+describe("RtDbClient handshake authErr", () => {
+  const rateLimited = {
+    type: "authErr",
+    error: { code: "RATE_LIMITED", message: "slow down" },
+  };
+  const authOk = { type: "authOk", user: { kind: "machine", email: null, name: null } };
+
+  it("redials after a non-credential authErr and replays queued work", () => {
+    const { client, sockets, runTimers } = newClient();
+    const authStates: string[] = [];
+    client.onAuthChange((s) => authStates.push(s));
+    client.connect();
+    client.subscribe({ json: { table: "items" } }, () => {});
+    sockets[0].open();
+    sockets[0].deliver(rateLimited);
+
+    expect(sockets.length).toBe(1); // backoff first, no immediate redial
+    expect(client.getAuthState()).toBe("authenticating");
+    runTimers();
+    expect(sockets.length).toBe(2);
+    sockets[1].open();
+    sockets[1].deliver(authOk);
+
+    expect(client.getAuthState()).toBe("authenticated");
+    expect(client.getConnectionState()).toBe("connected");
+    expect(typeCount(sockets[1], "subscribe")).toBe(1);
+    expect(authStates).not.toContain("unauthenticated");
+  });
+
+  it("counts non-credential authErrs toward 'unreachable' and keeps redialing", () => {
+    const { client, sockets, runTimers } = newClient();
+    client.connect();
+    for (let i = 0; i < 5; i++) {
+      sockets[i].open();
+      sockets[i].deliver(rateLimited);
+      expect(client.getAuthState()).toBe(i < 4 ? "authenticating" : "unreachable");
+      runTimers();
+    }
+    expect(sockets.length).toBe(6);
+  });
+
+  it.each(["UNAUTHORIZED", "FORBIDDEN"])("never redials after authErr %s", (code) => {
+    const { client, sockets, runTimers } = newClient();
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver({ type: "authErr", error: { code, message: "no" } });
+    runTimers();
+    expect(sockets.length).toBe(1);
+    expect(client.getAuthState()).toBe("unauthenticated");
+    expect(client.getConnectionState()).toBe("idle");
   });
 });

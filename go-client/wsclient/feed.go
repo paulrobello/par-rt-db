@@ -13,7 +13,6 @@ package wsclient
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sync"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
@@ -315,8 +314,9 @@ func (c *Client) replayFeeds(ctx context.Context, tr transport) {
 	}
 }
 
-// failFeeds terminates every live feed (client shutdown).
-func (c *Client) failFeeds() {
+// failFeeds terminates every live feed with err (client shutdown or a
+// terminal credential rejection).
+func (c *Client) failFeeds(err error) {
 	c.feedsMu.Lock()
 	live := make([]*Feed, 0, len(c.feeds))
 	for _, f := range c.feeds {
@@ -324,6 +324,6 @@ func (c *Client) failFeeds() {
 	}
 	c.feedsMu.Unlock()
 	for _, f := range live {
-		f.fail(errors.New("wsclient: client is closed"))
+		f.fail(err)
 	}
 }

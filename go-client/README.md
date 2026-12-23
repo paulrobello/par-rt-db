@@ -35,7 +35,7 @@ way).
 | `dsl` | Builders: `TableQuery`, filter/value-expr constructors, `Mutation`, schema DSL, cursor codec. |
 | `errors` | Every `ErrorCode` in `wire-corpus/error-codes.json` as a constant, `{code, message}` `RtDbError`, `HTTPStatus`. |
 | `httpclient` | One-shot HTTP: typed `Query[T]`/`QueryRaw`, `Mutate` (+ retry helper), `AuthMe`, schedules, storage upload/download/delete, and the exported `Call`/`RawCall` seams. |
-| `wsclient` | Reactive WebSocket client over `/sync`: live-query subscriptions with snapshot channels, presence, mutate-over-WS, reconnect/backoff/dedupe. |
+| `wsclient` | Reactive WebSocket client over `/sync`: live-query subscriptions with snapshot channels, presence, mutate-over-WS, reconnect/backoff/dedupe. A redial rejected with `UNAUTHORIZED`/`FORBIDDEN` is terminal: subscriptions and feeds end with that error and you build a new client. Any other `authErr` code is retried with backoff. |
 | `admin` | The `/admin/*` control plane: db lifecycle, schema push/preview, tokens, sessions, webhooks, backups, ops feed, admin query/mutate, workflows, schedules, storage, anonymous access. |
 | `inmemory` | The in-memory engine (`inmemory.Client`) — a similar API to httpclient/wsclient (method names differ; there is no shared interface) with server-identical semantics for tests (schema validation, queries, transactions, migrate, scheduler, presence, subscriptions). |
 | `optimistic` | Optimistic-update layer: compose over any `MutationApplier` (httpclient or wsclient) with `optimistic.New`; the wsclient composition is manual (no wsclient option yet). |

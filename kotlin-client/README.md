@@ -147,6 +147,12 @@ ws.mutate(mutation().patch("tasks", taskId, obj("done" to true)).build())
 ws.close()
 ```
 
+A lost connection is redialed with exponential backoff and live subscriptions are
+replayed. If a redial is rejected with `UNAUTHORIZED` or `FORBIDDEN`, the client
+stops reconnecting: live flows fail with that `RtDbException`, later calls throw
+it, and you build a new client with a valid credential. Any other `authErr` code
+on a redial is retried.
+
 ### File storage
 
 ```kotlin

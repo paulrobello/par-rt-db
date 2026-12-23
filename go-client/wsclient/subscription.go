@@ -37,7 +37,10 @@ type Snapshot struct {
 	Err   *rtdberrors.RtDbError
 }
 
-// AuthError reports a rejected auth handshake.
+// AuthError reports a rejected auth handshake. Connect returns every
+// rejection to the caller. On a redial, UNAUTHORIZED or FORBIDDEN condemns
+// the credential and the client stops reconnecting; any other code is
+// transient and another redial follows.
 type AuthError struct {
 	Envelope wire.ErrorEnvelope
 }
@@ -45,6 +48,16 @@ type AuthError struct {
 // Error implements error.
 func (e *AuthError) Error() string {
 	return fmt.Sprintf("wsclient: auth rejected: %s: %s", e.Envelope.Code, e.Envelope.Message)
+}
+
+// terminal reports whether the rejection condemns the credential (the
+// server's 4401 close set).
+func (e *AuthError) terminal() bool {
+	switch rtdberrors.ErrorCode(e.Envelope.Code) {
+	case rtdberrors.CodeUnauthorized, rtdberrors.CodeForbidden:
+		return true
+	}
+	return false
 }
 
 // Subscription is one live query.
@@ -77,6 +90,12 @@ func (c *Client) Subscribe(ctx context.Context, q wire.Query) (*Subscription, er
 	// double-register (the second registration would overwrite byKey, so the
 	// first handle's Close would delete the second's dedupe entry).
 	c.subsMu.Lock()
+	// Checked under subsMu so a handle is either refused here or seen by
+	// failAuth; it can never be registered and left waiting.
+	if ae := c.authFailure(); ae != nil {
+		c.subsMu.Unlock()
+		return nil, ae
+	}
 	if existing := c.byKey[key]; existing != nil {
 		existing.mu.Lock()
 		existing.refs++

@@ -150,21 +150,60 @@ async def test_connect_sends_auth_then_marks_connected():
         await client.close()
 
 
-async def test_autherr_is_terminal_no_reconnect():
+@pytest.mark.parametrize("code", ["UNAUTHORIZED", "FORBIDDEN"])
+async def test_credential_autherr_is_terminal_no_reconnect(code: str):
     conn = FakeConn()
     client, calls = make_client(conn)
     try:
         await client.connect()
-        await _drain()
-        await conn.deliver('{"type":"authErr","error":{"code":"UNAUTHORIZED","message":"no"}}')
-        await _drain()
+        await conn.deliver(f'{{"type":"authErr","error":{{"code":"{code}","message":"no"}}}}')
+        # The driver task exiting proves no redial can follow.
+        assert client._task is not None
+        await asyncio.wait_for(asyncio.shield(client._task), 2.0)
         assert client.status().state is ConnectionState.IDLE
-        # authErr is terminal: exactly one socket was opened, no backoff reconnect.
         assert len(calls) == 1
     finally:
         await client.close()
-    # Still no reconnect after close().
-    assert len(calls) == 1
+
+
+async def test_non_credential_autherr_backs_off_then_redials():
+    conn1 = FakeConn()
+    conn2 = FakeConn()
+    conns = [conn1, conn2]
+    dials: list[int] = []
+    sleeps: list[float] = []
+
+    async def _connect(url: str) -> FakeConn:
+        dials.append(len(sleeps))  # backoff waits seen before this dial
+        return conns[len(dials) - 1]
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    client = RtDbClient(
+        "http://x",
+        "db",
+        get_token=_const_token,
+        connect=_connect,
+        random=lambda: 0.5,
+        sleep=_sleep,
+        heartbeat=0,  # the heartbeat loop shares ``sleep``
+    )
+    try:
+        await client.connect()
+        client.subscribe(TableQuery("items").collect())
+        await conn1.deliver('{"type":"authErr","error":{"code":"RATE_LIMITED","message":"slow"}}')
+        await _wait_until(lambda: any('"type":"auth"' in f for f in conn2.sent))
+        assert dials == [0, 1]
+        assert sleeps[0] > 0
+        assert conn1.close_code is not None
+
+        await conn2.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+        await _wait_until(lambda: any('"type":"subscribe"' in f for f in conn2.sent))
+        assert client.status().state is ConnectionState.CONNECTED
+    finally:
+        await client.close()
 
 
 async def test_reconnectable_close_schedules_backoff():

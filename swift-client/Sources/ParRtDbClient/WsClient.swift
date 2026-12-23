@@ -7,9 +7,10 @@ import Foundation
 /// enforces its own auth timeout; this is the local backstop.
 let authDeadlineMs: UInt64 = 15000
 
-/// The server's WS close code for a rejected credential (`authErr` / bad or
-/// revoked token) — rust ws.rs `CLOSE_AUTH_FAILED`. Terminal for this client:
-/// no reconnect, ever; `connect()` after it is a no-op.
+/// The server's WS close code for a rejected credential (bad or revoked
+/// token) — rust ws.rs `CLOSE_AUTH_FAILED`. Terminal for this client, as is a
+/// handshake `authErr` carrying `UNAUTHORIZED` or `FORBIDDEN`: no reconnect,
+/// ever; `connect()` after it is a no-op.
 let authFailedCloseCode: UInt16 = 4401
 
 /// Ceiling on the dial itself (rust ws.rs: `timeout(15s, connect_async)`). The
@@ -38,7 +39,7 @@ public struct RtDbClientConfig: Sendable {
     public var optimisticUpdates: Bool = false
     /// Opt in to ordered replay of offline and sent-but-unacknowledged
     /// mutations. Every call retains its original idempotency key (a UUID
-    /// key is minted when omitted). Close/authentication failure rejects the
+    /// key is minted when omitted). Close or a rejected credential rejects the
     /// queue; server mutation errors are never retried. Off by default.
     public var offlineQueue: Bool = false
     /// Lazy queue expiry, measured from the original call, in milliseconds.
@@ -67,7 +68,8 @@ public enum WsState: Equatable, Sendable {
     case connected
     /// Disconnected mid-session; a reconnect is scheduled.
     case reconnecting
-    /// Terminal: `close()` was called or the server sent `4401`. Nothing
+    /// Terminal: `close()` was called or the server rejected the credential
+    /// (`4401` close, or `authErr` with `UNAUTHORIZED`/`FORBIDDEN`). Nothing
     /// further happens, ever.
     case closed
 }
@@ -141,7 +143,9 @@ private func withDeadline<T: Sendable>(
 /// rust-client/src/ws.rs. One background run loop owns the socket: dial,
 /// authenticate (auth is the first frame, `authOk` within `authDeadlineMs`),
 /// then run receive + heartbeat until the connection ends; reconnect with
-/// jittered exponential backoff unless the server sent the terminal `4401`.
+/// jittered exponential backoff unless the server rejected the credential
+/// (`4401` close, or `authErr` with `UNAUTHORIZED`/`FORBIDDEN`). An `authErr`
+/// with any other code is transient and redials like any disconnect.
 /// Lifecycle mirrors the rust driver task; subscriptions and mutations land in
 /// Task 14 on top of the message-hook table.
 public actor RtDbClient {
@@ -156,7 +160,7 @@ public actor RtDbClient {
     // Lifecycle state — only touched on the actor.
     var state: WsState = .idle
     private var user: AuthedUser?
-    /// Terminal flag: `close()` or a 4401/authErr. Nothing further, ever.
+    /// Terminal flag: `close()` or a rejected credential. Nothing further, ever.
     var terminal = false
     /// Bumped on every (re)open and on `close()`; awaited wakeups capture the
     /// value they were scheduled under and abort if it has advanced — the
@@ -450,7 +454,8 @@ public actor RtDbClient {
         case shutdown
         /// Transient disconnect: reconnect after backoff.
         case reconnect
-        /// Credential rejected (authErr frame / 4401 close): terminal.
+        /// Credential rejected (4401 close, or `authErr` with
+        /// `UNAUTHORIZED`/`FORBIDDEN`): terminal.
         case authFailed
     }
 
@@ -526,7 +531,7 @@ public actor RtDbClient {
         case .shutdown:
             return false
         case .authFailed:
-            // 4401/authErr is terminal: no reconnect, ever.
+            // A rejected credential is terminal: no reconnect, ever.
             terminal = true
             // Task 14 (rust AuthFailed arm): nothing survives terminal.
             rejectAllOperations(reason: "authentication failed")
@@ -720,8 +725,14 @@ public actor RtDbClient {
             switch message {
             case let .authOk(user, _):
                 return .ok(user)
-            case .authErr:
-                return .authFailed
+            case let .authErr(error):
+                // The server sends `authErr` for every pre-auth rejection;
+                // only its 4401 close set condemns the credential.
+                if error.code == .unauthorized || error.code == .forbidden {
+                    return .authFailed
+                }
+                await transport.close(code: 1000)
+                return .reconnect
             default:
                 return .reconnect
             }
@@ -790,7 +801,7 @@ public actor RtDbClient {
     /// before acknowledgment re-queues the same way. The `mutate` call stays
     /// pending while queued and resolves with the replayed commit's step
     /// results; it rejects only on queue-TTL expiry, terminal teardown
-    /// (`close()`), or auth failure. Server-side `mutateErr` rejections are
+    /// (`close()`), or a rejected credential. Server-side `mutateErr` rejections are
     /// never re-queued — the server already evaluated and refused them.
     public func mutate(_ txn: Transaction, idempotencyKey: String? = nil) async throws -> [StepResult] {
         try await Self.parseStepResults(submitMutation(txn, idempotencyKey: idempotencyKey))

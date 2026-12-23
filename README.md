@@ -1004,6 +1004,9 @@ connection crosses one of these:
 
 Before closing, the server sends one error frame. A rejection before `authOk`
 and a credential that was revoked or expired since (`4401`) are `authErr`.
+Within `authErr`, only `UNAUTHORIZED` and `FORBIDDEN` (the `4401` close)
+condemn the credential: a rejection before `authOk` with any other code is
+transient, and the bundled clients back off and redial instead of stopping.
 Any other protocol violation on an authenticated connection (`4400`) is
 `protocolErr` — the same `{code, message}` envelope, in its own frame so a
 client that treats `authErr` as a terminal credential failure does not read

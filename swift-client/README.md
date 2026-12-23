@@ -125,6 +125,12 @@ heartbeats, reconnects with jittered backoff, replays subscriptions after
 reconnect, and deduplicates subscriptions by canonical query shape — multiple
 `subscribe` calls for the same shape share one server subscription.
 
+A rejected credential is terminal: after a `4401` close, or a handshake
+`authErr` with code `UNAUTHORIZED` or `FORBIDDEN`, the client moves to `.closed`
+and never redials. An `authErr` with any other code (rate limit, unknown
+database, unsupported protocol version, and so on) is transient: the client
+moves to `.reconnecting` and redials on the normal backoff.
+
 ```swift
 import ParRtDbClient
 import ParRtDbUI
@@ -235,7 +241,7 @@ Offline calls and sent-but-unacknowledged mutations replay in original call
 order after authentication. Each retains its original idempotency key, with a
 UUID-based key minted when omitted, so the server can deduplicate retries.
 Calls remain suspended until acknowledged, rejected by the server, expired, or
-the client closes or authentication fails. Expiry is lazy on enqueue, status
+the client closes or the credential is rejected. Expiry is lazy on enqueue, status
 reads, disconnect, and replay. Age is measured from the original call, not the
 last replay. The default TTL matches the server's five-minute dedup TTL. If you
 customize either TTL, keep the queue TTL no longer than the server's dedup TTL.
@@ -511,8 +517,9 @@ flag.
 Every failure is the standard `RtDbError` envelope — `{code, message}` (plus
 `retryAfter` seconds on `.rateLimited`), with every `ErrorCode` in `wire-corpus/error-codes.json`. The
 HTTP client decodes the envelope on any non-2xx and never leaks raw response
-bodies into thrown errors; the WS client surfaces `authErr`/`subscribeErr`/
-op-error frames the same way.
+bodies into thrown errors; the WS client surfaces `subscribeErr`/op-error
+frames the same way. A handshake `authErr` is not thrown: it drives the
+connection state (see the reactive client section).
 
 ```swift
 do {

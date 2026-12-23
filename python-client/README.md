@@ -255,7 +255,10 @@ asyncio.run(main())
 
 `RtDbClient` multiplexes live subscriptions, at-most-once mutations, and
 schedule ops over one `/sync` connection with auto-reconnect, re-auth, and
-resubscribe. `get_token` is an async callable (it may refresh an OAuth token);
+resubscribe. A credential rejection (a `4401` close, or a handshake `authErr`
+with `UNAUTHORIZED` or `FORBIDDEN`) stops reconnecting; any other `authErr` code
+(rate limit, unknown database, unsupported protocol version, ...) is transient
+and is retried with backoff. `get_token` is an async callable (it may refresh an OAuth token);
 return `None` to pause reconnects. Each `subscribe()` returns a `Subscription`
 that is both an async iterator (yields each new value) and exposes the latest
 value via `.current()`. Install with the `[ws]` extra (see Install above).
