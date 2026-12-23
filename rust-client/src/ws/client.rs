@@ -222,13 +222,14 @@ impl RtDbClient {
     /// Ask the driver to (re)connect now. `new` already dials, so this is only
     /// needed after the server rejected the credential or `get_token` returned
     /// `None`; it also cuts a reconnect backoff short. A closed client cannot be
-    /// reopened. While a session is open the driver ignores the request, but the
-    /// published state reads `Connecting` until the next transition.
+    /// reopened. While a session is open the driver ignores the request and the
+    /// published state is unchanged. Otherwise the driver publishes `Connecting`
+    /// when it starts dialing, after `get_token` resolves, so [`status`](Self::status)
+    /// may still read the previous state when this returns.
     pub fn connect(&self) {
         if self.is_closed() {
             return;
         }
-        self.set_state(ConnectionState::Connecting);
         let _ = self.inner.cmd_tx.send(Cmd::Wake);
     }
 
@@ -671,7 +672,7 @@ impl RtDbClient {
         if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
             status.user = None;
         }
-        let _ = self.inner.status_tx.send(status);
+        self.inner.status_tx.send_replace(status);
     }
 }
 

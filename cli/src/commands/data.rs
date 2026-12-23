@@ -58,10 +58,11 @@ pub(crate) async fn run_watch(cli: &Cli, query: &str) -> Result<()> {
         let token = token.clone();
         async move { Some(token) }
     });
-    // Order is load-bearing: `connect` publishes `Connecting` synchronously,
-    // so taking the receiver after it marks that value seen and the first
-    // observed transition is a real one. Taken before, the receiver would
-    // start on the default `Idle` and report a spurious auth failure.
+    // `connect` publishes nothing itself: the driver owns `Connecting` and
+    // publishes it when it dials. The loop reads the state only after a
+    // change, so the value this receiver starts on (the default `Idle`, or
+    // `Connecting` if the driver already got there) is never mistaken for an
+    // auth failure.
     client.connect();
     let mut status = client.status_receiver();
     let mut sub = client.subscribe(q);

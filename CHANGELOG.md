@@ -17,6 +17,7 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **rust-client** publishes every status transition even when no `status_receiver()` is held: `set_state` and `set_user` used `watch::Sender::send`, which stores nothing without a receiver, so `status()` kept reading a stale snapshot. `connect()` on an open session no longer publishes `Connecting`; the driver publishes that state when it dials
 - **go-client**: `Connect` retries failed attempts (token provider, dial, or a transient `authErr` code) with the reconnect backoff until one succeeds or the context ends, instead of returning the first failure; only `UNAUTHORIZED` and `FORBIDDEN` return at once, so bound the context with a deadline. A call waiting for a reply when the connection drops or the client closes now fails with `wsclient.ErrConnectionLost` instead of waiting for its own context
 - **kotlin-client** reconnects after an auth handshake that times out: `TimeoutCancellationException` is a `CancellationException`, and the redial loop's first catch rethrew it, so a redial whose auth frame was never answered ended the manager silently. The timeout is now reported through `onError` and retried with backoff, while cancelling the client's own scope still stops the loop
 - **swift-client** resets its reconnect backoff after every successful session: the attempt counter was declared once and only ever incremented, so each later disconnect backed off from where the previous outage had left off, drifting toward the 15 s ceiling over the life of the client

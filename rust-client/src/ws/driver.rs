@@ -741,13 +741,13 @@ impl Driver {
         if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
             status.user = None;
         }
-        let _ = self.inner.status_tx.send(status);
+        self.inner.status_tx.send_replace(status);
     }
 
     fn set_user(&self, user: Option<AuthedUser>) {
         let mut status = self.inner.status_tx.borrow().clone();
         status.user = user;
-        let _ = self.inner.status_tx.send(status);
+        self.inner.status_tx.send_replace(status);
     }
 }
 
