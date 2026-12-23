@@ -246,20 +246,33 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
     }
 }
 
-/// Ends a subscription whose table left its token's allowlist, with the same
-/// `subscribeErr` FORBIDDEN a fresh subscribe on that table gets. The error
-/// takes the subscription's outbound slot, so a push still waiting in the
-/// connection's queue is replaced by it rather than delivered.
-pub(super) fn end_out_of_scope(entries: &mut DbSubs, key: &(ConnId, String)) {
+/// Error text for a subscription the table allowlist no longer covers (RT-043
+/// narrowing, and the mixed fan-out recheck). `adv_r3_token_scope` pins this
+/// exact wording — keep it for every table-scope path.
+pub(super) const OUT_OF_SCOPE_MSG: &str = "token is not scoped for this table";
+
+/// Ends a subscription whose scope the token no longer covers, with the same
+/// `subscribeErr` FORBIDDEN a fresh subscribe gets. `msg` lets the owner-scope
+/// revocation (RT-330/420) explain itself instead of borrowing the
+/// table-allowlist wording. The error takes the subscription's outbound slot,
+/// so a push still waiting in the connection's queue is replaced by it rather
+/// than delivered.
+pub(super) fn end_out_of_scope_with(entries: &mut DbSubs, key: &(ConnId, String), msg: &str) {
     if let Some(entry) = entries.remove(key) {
         let _ = entry.tx.send_coalesced(
             &entry.slot,
             ServerMessage::SubscribeErr {
                 query_id: key.1.clone(),
-                error: RtDbError::forbidden("token is not scoped for this table"),
+                error: RtDbError::forbidden(msg),
             },
         );
     }
+}
+
+/// `end_out_of_scope_with` with the table-allowlist message (the RT-043/fan-out
+/// default).
+pub(super) fn end_out_of_scope(entries: &mut DbSubs, key: &(ConnId, String)) {
+    end_out_of_scope_with(entries, key, OUT_OF_SCOPE_MSG);
 }
 
 pub(super) fn apply_token_scope(entries: &mut DbSubs, scope: &TokenScope) {
