@@ -248,7 +248,8 @@ class RtDbClient:
     handshakes, and runs a read loop + heartbeat per epoch. Reconnectable closes
     back off and reopen. A credential rejection (a 4401 close, or a handshake
     ``authErr`` with ``UNAUTHORIZED``/``FORBIDDEN``) is terminal; an ``authErr``
-    with any other code is retried with backoff. ``close()``
+    with any other code is retried with backoff. After a terminal rejection,
+    :meth:`connect` starts a new attempt. ``close()``
     cancels the driver and sets state ``CLOSED``.
     """
 
@@ -309,8 +310,20 @@ class RtDbClient:
         return ClientStatus(self._state, self._user)
 
     async def connect(self) -> None:
-        """Start (or resume) the driver. Idempotent."""
-        if self._task is None:
+        """Start (or resume) the driver. Idempotent while the driver is running.
+
+        A driver that stopped on a credential rejection is replaced, so call
+        this again once ``get_token`` returns a valid token. Calls still queued
+        from before are rejected first: they were made under the rejected
+        credential.
+        """
+        # A cancelled task belongs to an in-progress close(), which still owns
+        # it, and a closed client stays closed.
+        starts = self._task is None or (self._task.done() and not self._task.cancelled())
+        if starts and self._state is not ConnectionState.CLOSED:
+            if self._task is not None:
+                self._reject_all_pending("connection reset for re-authentication")
+                self._attempt = 0
             self._closed = False
             self._task = asyncio.create_task(self._drive())
 
@@ -401,7 +414,9 @@ class RtDbClient:
             if remaining <= 0:
                 return "reconnect"
             try:
-                raw = await ws.recv()
+                raw = await asyncio.wait_for(ws.recv(), remaining)
+            except TimeoutError:
+                return "reconnect"
             except _PeerClosed as e:
                 return "terminal" if e.code == _AUTH_FAILED_CODE else "reconnect"
             msg = _SERVER.validate_json(raw)

@@ -206,6 +206,154 @@ async def test_non_credential_autherr_backs_off_then_redials():
         await client.close()
 
 
+async def test_silent_handshake_times_out_and_redials(monkeypatch: pytest.MonkeyPatch):
+    """A socket that stays open and never answers ``auth`` is a transient failure."""
+    monkeypatch.setattr("par_rt_db.ws_client._AUTH_DEADLINE", 0.2)
+    conn1 = FakeConn()
+    conn2 = FakeConn()
+    conns = [conn1, conn2]
+    dials: list[str] = []
+    sleeps: list[float] = []
+
+    async def _connect(url: str) -> FakeConn:
+        dials.append(url)
+        return conns[len(dials) - 1]
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    # Queued up front: the short deadline also applies to the second handshake.
+    await conn2.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+    client = RtDbClient(
+        "http://x",
+        "db",
+        get_token=_const_token,
+        connect=_connect,
+        random=lambda: 0.5,
+        sleep=_sleep,
+        heartbeat=0,  # the heartbeat loop shares ``sleep``
+    )
+    try:
+        await client.connect()
+        await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED, timeout=1.0)
+        assert len(dials) == 2
+        assert len(sleeps) == 1 and sleeps[0] > 0
+        assert conn1.close_code is not None
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("rejection", ["authErr", "close4401"])
+async def test_connect_revives_driver_after_credential_rejection(rejection: str):
+    conn1 = FakeConn()
+    conn2 = FakeConn()
+    conns = [conn1, conn2]
+    dials: list[str] = []
+    token = "bad"
+
+    async def _get_token() -> str:
+        return token
+
+    async def _connect(url: str) -> FakeConn:
+        dials.append(url)
+        return conns[len(dials) - 1]
+
+    client = RtDbClient("http://x", "db", get_token=_get_token, connect=_connect)
+    try:
+        await client.connect()
+        client.subscribe(TableQuery("items").collect())
+        if rejection == "authErr":
+            await conn1.deliver('{"type":"authErr","error":{"code":"UNAUTHORIZED","message":"no"}}')
+        else:
+            await conn1.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+            await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED)
+            conn1.close_code = 4401
+            await conn1._inbox.put(None)
+        assert client._task is not None
+        await asyncio.wait_for(asyncio.shield(client._task), 2.0)
+        assert client.status().state is ConnectionState.IDLE
+
+        token = "good"
+        await client.connect()
+        await _wait_until(lambda: len(conn2.sent) >= 1)
+        assert json.loads(conn2.sent[0])["token"] == "good"
+        await conn2.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+        await _wait_until(lambda: any('"type":"subscribe"' in f for f in conn2.sent))
+        assert client.status().state is ConnectionState.CONNECTED
+
+        # A running driver makes connect() a no-op.
+        await client.connect()
+        await _drain()
+        assert len(dials) == 2
+    finally:
+        await client.close()
+
+
+async def test_revival_rejects_calls_queued_under_the_rejected_credential():
+    """Nothing queued before the revival is sent under the credential that
+    replaces the rejected one."""
+    conn1 = FakeConn()
+    conn2 = FakeConn()
+    conns = [conn1, conn2]
+    dials: list[str] = []
+    token = "bad"
+
+    async def _get_token() -> str:
+        return token
+
+    async def _connect(url: str) -> FakeConn:
+        dials.append(url)
+        return conns[len(dials) - 1]
+
+    client = RtDbClient("http://x", "db", get_token=_get_token, connect=_connect)
+    try:
+        await client.connect()
+        await conn1.deliver('{"type":"authErr","error":{"code":"UNAUTHORIZED","message":"no"}}')
+        assert client._task is not None
+        await asyncio.wait_for(asyncio.shield(client._task), 2.0)
+
+        # Made while the driver is stopped, so it is queued unsent.
+        queued = asyncio.create_task(client.mutate(_insert_txn()))
+        await _drain()
+        assert not queued.done()
+
+        token = "good"
+        await client.connect()
+        with pytest.raises(RtDbError) as ei:
+            await asyncio.wait_for(queued, 1.0)
+        assert ei.value.message == "connection reset for re-authentication"
+        await _wait_until(lambda: len(conn2.sent) >= 1)
+        assert json.loads(conn2.sent[0])["token"] == "good"
+        await conn2.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+        await _drain()
+        assert not any('"type":"mutate"' in f for f in conn2.sent)
+    finally:
+        await client.close()
+
+
+async def test_connect_after_close_keeps_the_client_closed():
+    """``close()`` is final: ``connect()`` does not revive a closed client."""
+    conn1 = FakeConn()
+    dials: list[str] = []
+
+    async def _connect(url: str) -> FakeConn:
+        dials.append(url)
+        return conn1
+
+    client = RtDbClient("http://x", "db", get_token=_const_token, connect=_connect)
+    await client.connect()
+    await _drain()
+    assert len(dials) == 1
+    await client.close()
+    assert client.status().state is ConnectionState.CLOSED
+
+    await client.connect()
+    await _drain()
+    assert len(dials) == 1
+    assert client.status().state is ConnectionState.CLOSED
+
+
 async def test_reconnectable_close_schedules_backoff():
     conn1 = FakeConn()
     conn2 = FakeConn()
