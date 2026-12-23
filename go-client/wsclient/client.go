@@ -24,6 +24,11 @@ import (
 // closeAuthFailed is the server's close code for a rejected credential.
 const closeAuthFailed = 4401
 
+// ErrConnectionLost fails every call that was waiting for a reply when the
+// connection dropped or the client was closed. The server may or may not have
+// applied the request; retry a Mutate only with an idempotency key.
+var ErrConnectionLost = errors.New("wsclient: connection lost")
+
 // TokenProvider supplies the bearer token; called on every (re)connect so
 // refresh-capable credentials work.
 type TokenProvider func(ctx context.Context) (string, error)
@@ -36,6 +41,9 @@ type TokenProvider func(ctx context.Context) (string, error)
 // every live subscription gets a SnapshotError and every feed ends with that
 // error, and later calls that need the connection fail with the *AuthError.
 // Such a client is finished; build a new one with a valid credential.
+//
+// Calls waiting for a reply when the connection drops fail with
+// ErrConnectionLost; they are not re-sent on the new connection.
 type Client struct {
 	url       string
 	db        string
@@ -114,11 +122,13 @@ func WithHeartbeat(d time.Duration) Option {
 	return func(c *clientConfig) { c.heartbeat = d }
 }
 
-// WithErrorHandler installs a callback invoked with every connection-loss
-// or reconnect-failure error (observability hook; M3). A terminal credential
-// rejection arrives here as an *AuthError, after which there are no more.
-// The callback runs on the manager goroutine, which Close waits for, so it
-// must not call Close.
+// WithErrorHandler installs a callback invoked with every connection-loss,
+// retried connect or reconnect-failure error (observability hook; M3). A
+// terminal credential rejection on a redial arrives here as an *AuthError,
+// after which there are no more; one during Connect is only returned.
+// The callback runs on the goroutine inside Connect until Connect succeeds and
+// on the manager goroutine afterwards. Close waits for the manager, so the
+// callback must not call Close.
 func WithErrorHandler(fn func(error)) Option {
 	return func(c *clientConfig) { c.onError = fn }
 }
@@ -138,7 +148,12 @@ func NewClient(wsURL, db string, tokens TokenProvider, opts ...Option) *Client {
 	}
 }
 
-// Connect dials, authenticates, and starts the manager goroutine.
+// Connect dials, authenticates, and starts the manager goroutine. A failed
+// attempt (token, dial, or an authErr that does not condemn the credential) is
+// retried on the reconnect backoff until ctx is done, so bound ctx to limit
+// the wait. An *AuthError with code UNAUTHORIZED or FORBIDDEN is returned
+// immediately. When ctx ends first, the error wraps both ctx.Err() and the
+// last attempt's error.
 func (c *Client) Connect(ctx context.Context) error {
 	if c.isClosed() {
 		return errors.New("wsclient: client is closed")
@@ -146,24 +161,53 @@ func (c *Client) Connect(ctx context.Context) error {
 	if ae := c.authFailure(); ae != nil {
 		return ae
 	}
+	delay := c.backoff.base
+	for {
+		tr, err := c.dialAuthenticated(ctx)
+		if err == nil {
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				tr.Close()
+				return errors.New("wsclient: client is closed")
+			}
+			c.conn = tr
+			// under mu so Close cannot reach wg.Wait before this Add
+			c.wg.Add(1)
+			c.mu.Unlock()
+			go c.manager(context.WithoutCancel(ctx))
+			return nil
+		}
+		var ae *AuthError
+		if errors.As(err, &ae) && ae.terminal() {
+			return err
+		}
+		c.onError2(err)
+		if !c.sleepInterruptible(ctx, delay) {
+			if c.isClosed() {
+				return errors.New("wsclient: client is closed")
+			}
+			return fmt.Errorf("wsclient: connect: %w (last attempt: %w)", ctx.Err(), err)
+		}
+		delay = c.delayAfter(delay)
+	}
+}
+
+// dialAuthenticated makes one connection attempt: token, dial, handshake.
+func (c *Client) dialAuthenticated(ctx context.Context) (transport, error) {
 	tok, err := c.tokens(ctx)
 	if err != nil {
-		return fmt.Errorf("wsclient: token: %w", err)
+		return nil, fmt.Errorf("wsclient: token: %w", err)
 	}
 	tr, err := dial(ctx, c.url)
 	if err != nil {
-		return fmt.Errorf("wsclient: dial: %w", err)
+		return nil, fmt.Errorf("wsclient: dial: %w", err)
 	}
 	if err := c.authenticate(ctx, tr, tok); err != nil {
 		tr.Close()
-		return err
+		return nil, err
 	}
-	c.mu.Lock()
-	c.conn = tr
-	c.mu.Unlock()
-	c.wg.Add(1)
-	go c.manager(context.WithoutCancel(ctx))
-	return nil
+	return tr, nil
 }
 
 // authenticate sends auth{token, db, protocolVersion} and waits for
@@ -270,11 +314,14 @@ func (c *Client) manager(ctx context.Context) {
 		err := c.readPump(ctx, tr)
 		cancelHB()
 		<-hbDone
+		// clear before failing: a call registered after failReplies must not
+		// find the dead connection and wait on it
+		c.clearConn()
+		c.failReplies()
 		c.onError2(err)
 		if c.isClosed() || ctx.Err() != nil {
 			return
 		}
-		c.clearConn()
 	}
 }
 
@@ -318,19 +365,18 @@ func (c *Client) ensureConnected(ctx context.Context) error {
 	if c.current() != nil {
 		return nil
 	}
-	tok, err := c.tokens(ctx)
+	tr, err := c.dialAuthenticated(ctx)
 	if err != nil {
-		return err
-	}
-	tr, err := dial(ctx, c.url)
-	if err != nil {
-		return err
-	}
-	if err := c.authenticate(ctx, tr, tok); err != nil {
-		tr.Close()
 		return err
 	}
 	c.mu.Lock()
+	if c.closed {
+		// Close already ran, so nothing else would close this connection and
+		// Close would wait on its read pump
+		c.mu.Unlock()
+		tr.Close()
+		return nil
+	}
 	c.conn = tr
 	c.mu.Unlock()
 	// replay every live subscription on the fresh connection
@@ -457,6 +503,7 @@ func (c *Client) Close() error {
 	if tr != nil {
 		_ = tr.Close()
 	}
+	c.failReplies()
 	c.failFeeds(errors.New("wsclient: client is closed"))
 	c.wg.Wait()
 	return nil
@@ -475,7 +522,14 @@ func (c *Client) sendFrame(ctx context.Context, data []byte) error {
 		}
 		return errors.New("wsclient: not connected")
 	}
-	return tr.Write(ctx, data)
+	// a drop can fail the write before the read pump reports it
+	if err := tr.Write(ctx, data); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrConnectionLost, err)
+	}
+	return nil
 }
 
 // sendFrameBestEffort sends a frame whose failure the caller cannot act on

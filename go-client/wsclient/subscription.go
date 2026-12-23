@@ -37,10 +37,10 @@ type Snapshot struct {
 	Err   *rtdberrors.RtDbError
 }
 
-// AuthError reports a rejected auth handshake. Connect returns every
-// rejection to the caller. On a redial, UNAUTHORIZED or FORBIDDEN condemns
-// the credential and the client stops reconnecting; any other code is
-// transient and another redial follows.
+// AuthError reports a rejected auth handshake. UNAUTHORIZED or FORBIDDEN
+// condemns the credential: Connect returns it, and on a redial the client
+// stops reconnecting. Any other code is transient and another attempt follows,
+// both in Connect and on a redial.
 type AuthError struct {
 	Envelope wire.ErrorEnvelope
 }

@@ -36,7 +36,10 @@ func (c *Client) Mutate(ctx context.Context, txn wire.Transaction, idempotencyKe
 		c.dropReply(mutID)
 		return nil, err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return nil, err
+	}
 	switch m := msg.(type) {
 	case wire.ServerMutateOk:
 		results := make([]wire.StepResult, len(m.Results))
@@ -74,7 +77,10 @@ func (c *Client) Schedule(ctx context.Context, when wire.ScheduleWhen, txn wire.
 		c.dropReply(corrID)
 		return "", err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return "", err
+	}
 	switch m := msg.(type) {
 	case wire.ServerScheduleOk:
 		return m.ID, nil
@@ -97,7 +103,10 @@ func (c *Client) ListSchedules(ctx context.Context) ([]wire.ScheduleInfo, error)
 		c.dropReply(corrID)
 		return nil, err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return nil, err
+	}
 	switch m := msg.(type) {
 	case wire.ServerListSchedulesOk:
 		return m.Schedules, nil
@@ -141,7 +150,10 @@ func (c *Client) scheduleManage(ctx context.Context, op, id string) (bool, error
 		c.dropReply(corrID)
 		return false, err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return false, err
+	}
 	switch m := msg.(type) {
 	case wire.ServerScheduleAck:
 		if m.Error != nil {
@@ -168,7 +180,10 @@ func (c *Client) StartWorkflow(ctx context.Context, spec wire.WorkflowSpec) (str
 		c.dropReply(corrID)
 		return "", err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return "", err
+	}
 	switch m := msg.(type) {
 	case wire.ServerStartWorkflowOk:
 		return m.Info.ID, nil
@@ -191,7 +206,10 @@ func (c *Client) CancelWorkflow(ctx context.Context, id string) (bool, error) {
 		c.dropReply(corrID)
 		return false, err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return false, err
+	}
 	switch m := msg.(type) {
 	case wire.ServerWorkflowAck:
 		if m.Error != nil {
@@ -215,7 +233,10 @@ func (c *Client) SignalWorkflow(ctx context.Context, id, name string, payload wi
 		c.dropReply(corrID)
 		return false, err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return false, err
+	}
 	switch m := msg.(type) {
 	case wire.ServerWorkflowAck:
 		if m.Error != nil {
@@ -239,7 +260,10 @@ func (c *Client) ListWorkflows(ctx context.Context, status *wire.WorkflowStatus)
 		c.dropReply(corrID)
 		return nil, err
 	}
-	msg := wait.await(ctx)
+	msg, err := wait.await(ctx)
+	if err != nil {
+		return nil, err
+	}
 	switch m := msg.(type) {
 	case wire.ServerListWorkflowsOk:
 		return m.Workflows, nil
@@ -268,13 +292,30 @@ func (c *Client) expectReply(corrID string) *pendingReply {
 	return p
 }
 
-func (p *pendingReply) await(ctx context.Context) wire.ServerMessage {
+// await returns the reply, ErrConnectionLost if failReplies closed the
+// channel, or ctx.Err().
+func (p *pendingReply) await(ctx context.Context) (wire.ServerMessage, error) {
 	select {
-	case m := <-p.ch:
-		return m
+	case m, ok := <-p.ch:
+		if !ok {
+			return nil, ErrConnectionLost
+		}
+		return m, nil
 	case <-ctx.Done():
-		return nil
+		return nil, ctx.Err()
 	}
+}
+
+// failReplies wakes every pending call with ErrConnectionLost and clears the
+// map. routeReply only sends on an entry it removed under the same lock, so it
+// never sends on a closed channel.
+func (c *Client) failReplies() {
+	c.subsMu.Lock()
+	defer c.subsMu.Unlock()
+	for _, p := range c.replies {
+		close(p.ch)
+	}
+	clear(c.replies)
 }
 
 // cancel removes a pending reply entry; every caller invokes it on the

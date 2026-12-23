@@ -143,6 +143,17 @@ for snap := range sub.Updates() {
 }
 ```
 
+`Connect` retries failed attempts (token provider, dial, or a transient
+`authErr` code) with exponential backoff until one succeeds or `ctx` is done,
+so pass a context with a deadline to bound the wait. It returns at once only
+for an `authErr` of `UNAUTHORIZED` or `FORBIDDEN`. If `ctx` ends first, the
+error wraps both the context error and the last attempt's error.
+
+A call waiting for a reply (mutate, schedule, or workflow) when the connection
+drops or the client is closed fails with `wsclient.ErrConnectionLost` (test with
+`errors.Is`). It is not re-sent, and the server may already have applied it, so
+retry a mutation only with an idempotency key.
+
 ## Admin
 
 ```go
