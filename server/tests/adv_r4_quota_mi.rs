@@ -13,7 +13,7 @@ use rtdb_server::protocol::{ClientMessage, ServerMessage};
 use rtdb_server::quota::{SubRegistry, UsageCache};
 use rtdb_server::schema::SchemaDef;
 
-use crate::common::cluster::{Cluster, ReplicaId, WsClient};
+use crate::common::cluster::{Cluster, ReplicaId, WsClient, config_row_guard};
 use crate::common::{admin_post, spawn_app, test_hot, test_state, wrap_test_db};
 use rtdb_server::db::create_database;
 
@@ -84,6 +84,13 @@ async fn subscribe_and_snapshot(ws: &mut WsClient, query_id: &str) -> serde_json
     ws_query_update(ws, query_id)
         .await
         .unwrap_or_else(|| panic!("initial QueryUpdate for {query_id}"))
+}
+
+/// Set the subscription cap on both replicas' in-memory hot config.
+fn pin_sub_cap(cluster: &Cluster, hot: &Arc<HotConfig>) {
+    for id in [ReplicaId::A, ReplicaId::B] {
+        cluster.replica(id).state.runtime.hot.store(Arc::clone(hot));
+    }
 }
 
 /// RT-121: at `maxSubsPerDb`, re-subscribing a query id this connection
@@ -256,24 +263,25 @@ async fn upload_baseline_measures_fresh_under_multi_instance() -> anyhow::Result
 #[tokio::test]
 async fn sub_cap_is_global_across_replicas() -> anyhow::Result<()> {
     let mut cluster = Cluster::two(items_schema()).await;
+    // The cap lives only in these two replicas' memory, and a multi-instance
+    // replica reloads the shared `rtdb_config` row on every OTHER instance's
+    // patch, which replaces the cap with that patcher's value (0 in the
+    // default test config). Holding the row guard keeps every other test's
+    // patch out of the rest of this test.
+    let _row = config_row_guard().await;
     let hot = Arc::new(HotConfig {
         max_subs_per_db: 2,
         ..test_hot()
     });
-    cluster
-        .a
-        .as_ref()
-        .unwrap()
-        .state
-        .runtime
-        .hot
-        .store(hot.clone());
-    cluster.b.as_ref().unwrap().state.runtime.hot.store(hot);
+    pin_sub_cap(&cluster, &hot);
 
     let mut ws_a = cluster.ws(ReplicaId::A).await;
     subscribe_and_snapshot(&mut ws_a, "a0").await;
     subscribe_and_snapshot(&mut ws_a, "a1").await;
-    // A is at the global cap.
+    // A is at the global cap. A reload notified before the guard was taken
+    // can still land after a store, so the cap is pinned again right before
+    // each refusal asserted here.
+    pin_sub_cap(&cluster, &hot);
     ws_a.send(&ClientMessage::Subscribe {
         query_id: "a2".to_string(),
         query: Box::new(items_query()),
@@ -304,6 +312,12 @@ async fn sub_cap_is_global_across_replicas() -> anyhow::Result<()> {
     assert!(
         visible,
         "A's registry row must show its two subscriptions before B checks the cap"
+    );
+    pin_sub_cap(&cluster, &hot);
+    assert_eq!(
+        b.state.runtime.hot.load().max_subs_per_db,
+        2,
+        "replica B must still enforce the cap when it checks"
     );
     let mut ws_b = cluster.ws(ReplicaId::B).await;
     ws_b.send(&ClientMessage::Subscribe {
