@@ -15,6 +15,8 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-23
+
 ### Fixed
 
 - **rust-client** publishes every status transition even when no `status_receiver()` is held: `set_state` and `set_user` used `watch::Sender::send`, which stores nothing without a receiver, so `status()` kept reading a stale snapshot. `connect()` on an open session no longer publishes `Connecting`; the driver publishes that state when it dials
@@ -2507,7 +2509,8 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/paulrobello/par-rt-db/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...v1.1.0
 [1.0.5]: https://github.com/paulrobello/par-rt-db/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/paulrobello/par-rt-db/compare/v1.0.3...v1.0.4
