@@ -151,7 +151,8 @@ A lost connection is redialed with exponential backoff and live subscriptions ar
 replayed. If a redial is rejected with `UNAUTHORIZED` or `FORBIDDEN`, the client
 stops reconnecting: live flows fail with that `RtDbException`, later calls throw
 it, and you build a new client with a valid credential. Any other `authErr` code
-on a redial is retried.
+on a redial is retried, and so is a redial whose handshake exceeds
+`authTimeoutMs`; the timeout is reported through `onError`.
 
 ### File storage
 

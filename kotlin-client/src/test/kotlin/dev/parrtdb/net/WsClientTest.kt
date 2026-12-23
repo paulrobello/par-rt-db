@@ -17,6 +17,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
@@ -137,6 +138,48 @@ class WsClientTest {
             srv.send("""{"type":"queryUpdate","queryId":"$qid","result":[1]}""")
             assertEquals("[1]", WireJson.encode(got.await()))
             c.close()
+        }
+    }
+
+    @Test
+    fun `auth timeout on redial is reported and retried`() = run10 {
+        FakeWsServer().use { srv ->
+            val reported = Channel<Throwable>(Channel.UNLIMITED)
+            val opts = WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, heartbeatMs = 600_000, authTimeoutMs = 500, onError = { reported.trySend(it) })
+            val c = connected(srv, opts)
+            c.connectAuthed(srv)
+            val got = async { c.subscribe(Query(table = "items")).first() }
+            val qid = obj(srv.next())["queryId"]!!.jsonPrimitive.content
+            srv.sendClose(1001)
+            assertEquals("auth", type(srv.next())) // never answered
+            assertEquals("auth", type(srv.next()))
+            srv.send(AUTH_OK)
+            val replay = obj(srv.next())
+            assertEquals("subscribe", replay["type"]!!.jsonPrimitive.content)
+            assertEquals(qid, replay["queryId"]!!.jsonPrimitive.content)
+            srv.send("""{"type":"queryUpdate","queryId":"$qid","result":[1]}""")
+            assertEquals("[1]", WireJson.encode(got.await()))
+            reported.receive() // the socket loss
+            assertTrue(reported.receive() is TimeoutCancellationException)
+            c.close()
+        }
+    }
+
+    @Test
+    fun `close during a redial handshake stops reconnecting`() = run10 {
+        FakeWsServer().use { srv ->
+            val reported = Channel<Throwable>(Channel.UNLIMITED)
+            val opts = WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, heartbeatMs = 600_000, authTimeoutMs = 500, onError = { reported.trySend(it) })
+            val c = connected(srv, opts)
+            c.connectAuthed(srv)
+            srv.sendClose(1001)
+            assertEquals("auth", type(srv.next())) // never answered
+            c.close()
+            reported.receive() // the socket loss
+            // Well past the handshake timeout plus backoff: no redial and no further report.
+            assertTrue(srv.received.poll(1000, java.util.concurrent.TimeUnit.MILLISECONDS) == null, "redialed after close")
+            assertTrue(reported.tryReceive().getOrNull() == null, "reported after close")
+            assertEquals(2, srv.connections)
         }
     }
 

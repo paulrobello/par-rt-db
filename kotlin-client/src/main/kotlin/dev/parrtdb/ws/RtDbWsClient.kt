@@ -29,10 +29,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
@@ -85,7 +88,7 @@ private class CredentialRejected(code: ErrorCode, message: String, retryAfter: D
  * A redial rejected with `UNAUTHORIZED` or `FORBIDDEN` (or a bare `4401` close) is terminal: the
  * client stops reconnecting, every live flow fails with that [RtDbException], and later flows and
  * requests throw it. Build a new client with a valid credential. Any other `authErr` code is retried
- * with backoff.
+ * with backoff, and so is a redial whose handshake exceeds [WsOptions.authTimeoutMs].
  *
  * Request methods throw [RtDbException] for server errors and [WsClosedException] when the
  * connection is down. They do not time out by themselves: wrap them in `withTimeout` when needed.
@@ -210,6 +213,11 @@ class RtDbWsClient(
                     synchronized(lock) { if (closed) { return } else conn = c }
                     replay(c)
                     break
+                } catch (e: TimeoutCancellationException) {
+                    // A CancellationException subclass: a handshake timeout is transient, unless this job was cancelled too.
+                    currentCoroutineContext().ensureActive()
+                    options.onError?.invoke(e)
+                    wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: CredentialRejected) {
