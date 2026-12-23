@@ -292,34 +292,18 @@ pub(super) struct QueuedWorkflow {
     pub(super) reply: WfReply,
 }
 
-/// One reply-tracking family: replies awaiting a server ack, keyed by
-/// correlation id (`by_id`), and calls still queued because no session was
-/// open when they were made (`unsent`). `unsent` entries are replayed in
-/// order on the next successful auth (or rejected on terminal teardown);
-/// `by_id` entries were sent but not yet acknowledged, so a mid-session
-/// disconnect rejects them (see `reject_inflight`) while `unsent` survives.
-pub(super) struct Pending<Q, R> {
-    pub(super) by_id: HashMap<String, R>,
-    pub(super) unsent: VecDeque<Q>,
-}
-
-impl<Q, R> Default for Pending<Q, R> {
-    fn default() -> Self {
-        Self {
-            by_id: HashMap::new(),
-            unsent: VecDeque::new(),
-        }
-    }
-}
-
-/// The three structurally-parallel reply-tracking families threaded through
-/// `drive`/`run_session`: mutate, schedule, and workflow calls each have their
-/// own pending-ack map and queued-while-disconnected deque.
+/// Call tracking threaded through `drive`/`run_session`. `unsent` holds the
+/// [`Cmd::Mutate`], [`Cmd::Schedule`] and [`Cmd::Workflow`] calls made while no
+/// session was open: one queue, so the replay on the next successful auth keeps
+/// call order across all three. The maps hold sent, unacknowledged calls by
+/// correlation id, which a disconnect rejects (see `reject_inflight`) while
+/// `unsent` survives.
 #[derive(Default)]
 pub(super) struct PendingQueues {
-    pub(super) mutate: Pending<QueuedMutate, MutReply>,
-    pub(super) schedule: Pending<QueuedSchedule, SchedReply>,
-    pub(super) workflow: Pending<QueuedWorkflow, WfReply>,
+    pub(super) mutate: HashMap<String, MutReply>,
+    pub(super) schedule: HashMap<String, SchedReply>,
+    pub(super) workflow: HashMap<String, WfReply>,
+    pub(super) unsent: VecDeque<Cmd>,
 }
 
 /// Commands callers send to the driver task.

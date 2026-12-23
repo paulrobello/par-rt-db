@@ -219,8 +219,11 @@ impl RtDbClient {
         Self { inner }
     }
 
-    /// Start (or resume) connecting. Idempotent: a no-op if already connecting or
-    /// connected. Required after `new` and after a terminal auth failure / `close`.
+    /// Ask the driver to (re)connect now. `new` already dials, so this is only
+    /// needed after the server rejected the credential or `get_token` returned
+    /// `None`; it also cuts a reconnect backoff short. A closed client cannot be
+    /// reopened. While a session is open the driver ignores the request, but the
+    /// published state reads `Connecting` until the next transition.
     pub fn connect(&self) {
         if self.is_closed() {
             return;
@@ -444,10 +447,11 @@ impl RtDbClient {
     }
 
     /// Submit a transaction, resolving to one [`StepResult`] per step. Pass
-    /// `idempotency_key` to safely retry a mutation whose reply was lost. While
-    /// disconnected the mutation is queued and sent on the next auth; it is rejected
-    /// only if the connection drops after it was sent but before acknowledgment
-    /// (at-most-once, never auto-resent).
+    /// `idempotency_key` to safely retry a mutation whose reply was lost. A call
+    /// made while connecting or reconnecting is queued and sent on the next auth;
+    /// one already sent when the connection drops is rejected (at-most-once,
+    /// never auto-resent). The [module docs](crate::ws#calls-made-without-a-session)
+    /// list which states queue and which reject.
     pub async fn mutate(
         &self,
         txn: &Transaction,
@@ -478,8 +482,8 @@ impl RtDbClient {
 
     /// Schedule `txn` to fire at `when`. Resolves with the new schedule's id on
     /// `scheduleOk`; rejects with [`RtDbError`] on `scheduleErr` (e.g. a bad cron
-    /// expression — the server validates cron). While unauthenticated, the
-    /// request queues and fires on the next `authOk`, mirroring [`mutate`](Self::mutate).
+    /// expression — the server validates cron). Without a session the request
+    /// queues or rejects exactly as [`mutate`](Self::mutate) does.
     pub async fn schedule(
         &self,
         txn: &Transaction,
@@ -568,9 +572,8 @@ impl RtDbClient {
 
     /// Start a durable workflow run (FM-29). Resolves with the new run's
     /// [`WorkflowInfo`] on `startWorkflowOk`; rejects with [`RtDbError`] on
-    /// `startWorkflowErr` (e.g. a spec validation failure). While
-    /// unauthenticated, the request queues and fires on the next `authOk`,
-    /// mirroring [`schedule`](Self::schedule).
+    /// `startWorkflowErr` (e.g. a spec validation failure). Without a session
+    /// the request queues or rejects exactly as [`mutate`](Self::mutate) does.
     pub async fn start_workflow(&self, spec: &WorkflowSpec) -> Result<WorkflowInfo, RtDbError> {
         match self
             .queue_workflow(WorkflowMsg::Start { spec: spec.clone() })

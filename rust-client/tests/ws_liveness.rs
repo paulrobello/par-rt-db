@@ -8,14 +8,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(feature = "ws")]
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use par_rt_db_client::{ChangeFeedOptions, Config, ConnectionState, RtDbClient, TableQuery};
+use futures_util::{SinkExt, StreamExt, poll};
+use par_rt_db_client::{
+    ChangeFeedOptions, ClientStatus, Config, ConnectionState, Mutation, RtDbClient, RtDbError,
+    StepResult, TableQuery,
+};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -353,4 +359,297 @@ async fn credential_auth_err_is_terminal() {
         );
         client.close();
     }
+}
+
+// ── Calls made without a session ────────────────────────────────────────────
+
+type Call<T> = JoinHandle<Result<T, RtDbError>>;
+
+fn spawn_call<T, F, Fut>(client: &RtDbClient, call: F) -> Call<T>
+where
+    T: Send + 'static,
+    F: FnOnce(RtDbClient) -> Fut,
+    Fut: Future<Output = Result<T, RtDbError>> + Send + 'static,
+{
+    tokio::spawn(call(client.clone()))
+}
+
+fn spawn_mutate(client: &RtDbClient, key: &'static str) -> Call<Vec<StepResult>> {
+    spawn_call(client, |c| async move {
+        let txn = Mutation::new().delete("items", "x").build();
+        c.mutate(&txn, Some(key)).await
+    })
+}
+
+async fn outcome<T>(call: Call<T>) -> Result<T, RtDbError> {
+    timeout(WAIT, call)
+        .await
+        .expect("call never resolved")
+        .unwrap()
+}
+
+async fn assert_rejected<T: std::fmt::Debug>(call: Call<T>, message: &str) {
+    assert_eq!(outcome(call).await.unwrap_err().message, message);
+}
+
+async fn mutate_ok(ws: &mut ServerWs, frame: &Value) {
+    send(
+        ws,
+        json!({"type":"mutateOk","mutId":frame["mutId"],"results":[]}),
+    )
+    .await;
+}
+
+/// The client stores a state change only while a receiver exists, so these
+/// tests hold one from construction.
+type Status = watch::Receiver<ClientStatus>;
+
+/// A client that has had one good session and is now waiting out a backoff
+/// far longer than the test, so only a call can wake it.
+async fn client_in_backoff(config: Config) -> (TcpListener, RtDbClient, Status) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::with_config(
+        &format!("ws://{addr}"),
+        "driver-test-db",
+        || async { Some("test-token".to_string()) },
+        Config {
+            backoff_base: Duration::from_secs(60),
+            backoff_max: Duration::from_secs(60),
+            ..config
+        },
+    );
+    let status = client.status_receiver();
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    ws.close(None).await.unwrap();
+    wait_state(&client, ConnectionState::Reconnecting).await;
+    (listener, client, status)
+}
+
+#[tokio::test]
+async fn mutate_during_backoff_is_sent_on_reconnect() {
+    let (listener, client, _status) = client_in_backoff(Config::default()).await;
+    let call = spawn_mutate(&client, "k1");
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    assert_eq!(frame["type"], "mutate");
+    mutate_ok(&mut ws, &frame).await;
+    assert!(outcome(call).await.unwrap().is_empty());
+    client.close();
+}
+
+#[tokio::test]
+async fn schedule_during_backoff_is_sent_on_reconnect() {
+    let (listener, client, _status) = client_in_backoff(Config::default()).await;
+    let call = spawn_call(&client, |c| async move { c.cancel_schedule("s1").await });
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    assert_eq!(frame["type"], "cancelSchedule");
+    send(
+        &mut ws,
+        json!({"type":"scheduleAck","scheduleId":frame["scheduleId"],"ok":true}),
+    )
+    .await;
+    assert!(outcome(call).await.unwrap());
+    client.close();
+}
+
+#[tokio::test]
+async fn workflow_during_backoff_is_sent_on_reconnect() {
+    let (listener, client, _status) = client_in_backoff(Config::default()).await;
+    let call = spawn_call(&client, |c| async move { c.cancel_workflow("w1").await });
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    assert_eq!(frame["type"], "cancelWorkflow");
+    send(
+        &mut ws,
+        json!({"type":"workflowAck","workflowId":frame["workflowId"],"ok":true}),
+    )
+    .await;
+    assert!(outcome(call).await.unwrap());
+    client.close();
+}
+
+#[tokio::test]
+async fn queued_calls_keep_call_order_across_kinds_and_failed_dials() {
+    let (listener, client, _status) = client_in_backoff(Config::default()).await;
+    // Each call wakes one redial; failing it leaves the call queued. The
+    // workflow goes first so a per-kind replay would reorder it.
+    let _workflow = spawn_call(&client, |c| async move { c.cancel_workflow("w1").await });
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    wait_state(&client, ConnectionState::Reconnecting).await;
+    let _first = spawn_mutate(&client, "first");
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    wait_state(&client, ConnectionState::Reconnecting).await;
+    let _schedule = spawn_call(&client, |c| async move { c.cancel_schedule("s1").await });
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    wait_state(&client, ConnectionState::Reconnecting).await;
+    let _second = spawn_mutate(&client, "second");
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    assert_eq!(recv(&mut ws).await["type"], "cancelWorkflow");
+    assert_eq!(recv(&mut ws).await["idempotencyKey"], "first");
+    assert_eq!(recv(&mut ws).await["type"], "cancelSchedule");
+    assert_eq!(recv(&mut ws).await["idempotencyKey"], "second");
+    client.close();
+}
+
+#[tokio::test]
+async fn call_without_a_token_is_queued_until_one_exists() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let has_token = Arc::new(AtomicBool::new(false));
+    let token_flag = Arc::clone(&has_token);
+    let client = RtDbClient::new(&format!("ws://{addr}"), "driver-test-db", move || {
+        let token = token_flag
+            .load(Ordering::SeqCst)
+            .then(|| "test-token".to_string());
+        async move { token }
+    });
+    let _status = client.status_receiver();
+    wait_state(&client, ConnectionState::Idle).await;
+    let mut call = spawn_mutate(&client, "k1");
+    assert!(
+        timeout(Duration::from_millis(200), &mut call)
+            .await
+            .is_err(),
+        "call must stay pending without a token"
+    );
+
+    has_token.store(true, Ordering::SeqCst);
+    client.connect();
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    assert_eq!(frame["type"], "mutate");
+    mutate_ok(&mut ws, &frame).await;
+    outcome(call).await.unwrap();
+    client.close();
+}
+
+#[tokio::test]
+async fn call_after_a_rejected_credential_is_refused_and_never_sent() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let _status = client.status_receiver();
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    wait_state(&client, ConnectionState::Idle).await;
+
+    let first = spawn_mutate(&client, "dead-1");
+    let second = spawn_mutate(&client, "dead-2");
+    assert_rejected(first, "client is closed").await;
+    assert_rejected(second, "client is closed").await;
+
+    // The refused calls still trigger a redial; it must not carry them.
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    let _live = spawn_mutate(&client, "live");
+    assert_eq!(recv(&mut ws).await["idempotencyKey"], "live");
+    client.close();
+}
+
+#[tokio::test]
+async fn queued_call_is_rejected_when_the_redial_rejects_the_credential() {
+    let (listener, client, _status) = client_in_backoff(Config::default()).await;
+    let call = spawn_mutate(&client, "k1");
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    assert_rejected(call, "authentication failed").await;
+    client.close();
+}
+
+#[tokio::test]
+async fn queued_call_is_rejected_by_close() {
+    let (listener, client, _status) = client_in_backoff(Config::default()).await;
+    let call = spawn_mutate(&client, "k1");
+    // The redial proves the driver has taken the call off the channel.
+    let mut ws = accept_dial(&listener).await;
+    client.close();
+    // close() does not abort a handshake already in progress.
+    auth_ok(&mut ws).await;
+    assert_rejected(call, "client is closed").await;
+    while let Some(Ok(msg)) = timeout(WAIT, ws.next()).await.unwrap() {
+        assert!(!msg.is_text(), "sent after close: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn calls_made_during_a_rejected_handshake_share_the_rejection() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    let first = spawn_mutate(&client, "first");
+    let second = spawn_mutate(&client, "second");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+
+    assert_rejected(first, "authentication failed").await;
+    assert_rejected(second, "authentication failed").await;
+    client.close();
+}
+
+#[tokio::test]
+async fn refused_call_reverts_its_optimistic_overlay() {
+    let (listener, client, _status) = client_in_backoff(Config {
+        optimistic_updates: true,
+        ..Config::default()
+    })
+    .await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    let rows = json!([{"_id":"x"}]);
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":rows}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    wait_state(&client, ConnectionState::Idle).await;
+
+    assert_rejected(spawn_mutate(&client, "dead"), "client is closed").await;
+    assert_eq!(sub.value::<Value>().unwrap(), Some(rows));
+    client.close();
+}
+
+#[tokio::test]
+async fn call_right_after_an_explicit_connect_is_queued() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let _status = client.status_receiver();
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    wait_state(&client, ConnectionState::Idle).await;
+
+    client.connect();
+    let txn = Mutation::new().delete("items", "x").build();
+    let mut call = Box::pin(client.mutate(&txn, Some("k1")));
+    // Puts the call on the channel before the driver runs again.
+    assert!(poll!(&mut call).is_pending());
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = tokio::select! {
+        frame = recv(&mut ws) => frame,
+        result = &mut call => panic!("resolved without being sent: {result:?}"),
+    };
+    mutate_ok(&mut ws, &frame).await;
+    timeout(WAIT, call).await.unwrap().unwrap();
+    client.close();
 }

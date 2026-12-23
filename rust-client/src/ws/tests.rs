@@ -346,8 +346,8 @@ async fn mutate_ok_and_err_resolve_pending() {
     let mut queues = PendingQueues::default();
     let (tx_ok, rx_ok) = oneshot::channel();
     let (tx_err, rx_err) = oneshot::channel();
-    queues.mutate.by_id.insert("mut-1".into(), tx_ok);
-    queues.mutate.by_id.insert("mut-2".into(), tx_err);
+    queues.mutate.insert("mut-1".into(), tx_ok);
+    queues.mutate.insert("mut-2".into(), tx_err);
 
     apply_server_message(
         &inner,
@@ -369,7 +369,7 @@ async fn mutate_ok_and_err_resolve_pending() {
     assert_eq!(ok.len(), 1);
     let err = rx_err.await.unwrap().unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
-    assert!(queues.mutate.by_id.is_empty());
+    assert!(queues.mutate.is_empty());
 }
 
 // ── presence routing ───────────────────────────────────────────────────
@@ -870,7 +870,7 @@ async fn mutate_ok_drops_overlay_without_revert() {
 
     let mut queues = PendingQueues::default();
     let (reply_tx, _reply_rx) = oneshot::channel();
-    queues.mutate.by_id.insert("mut-1".into(), reply_tx);
+    queues.mutate.insert("mut-1".into(), reply_tx);
     apply_server_message(
         &inner,
         ServerMessage::MutateOk {
@@ -913,12 +913,12 @@ async fn schedule_replies_resolve_pending() {
     let (tx_ack_err, rx_ack_err) = oneshot::channel();
     let (tx_list, rx_list) = oneshot::channel();
     let (tx_ack_noop, rx_ack_noop) = oneshot::channel();
-    queues.schedule.by_id.insert("sch-1".into(), tx_ok);
-    queues.schedule.by_id.insert("sch-2".into(), tx_err);
-    queues.schedule.by_id.insert("sch-3".into(), tx_ack_ok);
-    queues.schedule.by_id.insert("sch-4".into(), tx_ack_err);
-    queues.schedule.by_id.insert("sch-5".into(), tx_list);
-    queues.schedule.by_id.insert("sch-6".into(), tx_ack_noop);
+    queues.schedule.insert("sch-1".into(), tx_ok);
+    queues.schedule.insert("sch-2".into(), tx_err);
+    queues.schedule.insert("sch-3".into(), tx_ack_ok);
+    queues.schedule.insert("sch-4".into(), tx_ack_err);
+    queues.schedule.insert("sch-5".into(), tx_list);
+    queues.schedule.insert("sch-6".into(), tx_ack_noop);
 
     apply_server_message(
         &inner,
@@ -1011,7 +1011,7 @@ async fn schedule_replies_resolve_pending() {
         }
         other => panic!("expected List, got {other:?}"),
     }
-    assert!(queues.schedule.by_id.is_empty());
+    assert!(queues.schedule.is_empty());
 }
 
 // Mirror of `schedule_replies_resolve_pending` for the workflow track
@@ -1031,13 +1031,13 @@ async fn workflow_replies_resolve_pending() {
     let (tx_list, rx_list) = oneshot::channel();
     let (tx_list_err, rx_list_err) = oneshot::channel();
     let (tx_ack_noop, rx_ack_noop) = oneshot::channel();
-    queues.workflow.by_id.insert("wf-1".into(), tx_ok);
-    queues.workflow.by_id.insert("wf-2".into(), tx_err);
-    queues.workflow.by_id.insert("wf-3".into(), tx_ack_ok);
-    queues.workflow.by_id.insert("wf-4".into(), tx_ack_err);
-    queues.workflow.by_id.insert("wf-5".into(), tx_list);
-    queues.workflow.by_id.insert("wf-6".into(), tx_list_err);
-    queues.workflow.by_id.insert("wf-7".into(), tx_ack_noop);
+    queues.workflow.insert("wf-1".into(), tx_ok);
+    queues.workflow.insert("wf-2".into(), tx_err);
+    queues.workflow.insert("wf-3".into(), tx_ack_ok);
+    queues.workflow.insert("wf-4".into(), tx_ack_err);
+    queues.workflow.insert("wf-5".into(), tx_list);
+    queues.workflow.insert("wf-6".into(), tx_list_err);
+    queues.workflow.insert("wf-7".into(), tx_ack_noop);
 
     let info = WorkflowInfo {
         id: "wf1".into(),
@@ -1144,7 +1144,7 @@ async fn workflow_replies_resolve_pending() {
     }
     let list_err = rx_list_err.await.unwrap().unwrap_err();
     assert_eq!(list_err.code, ErrorCode::Internal);
-    assert!(queues.workflow.by_id.is_empty());
+    assert!(queues.workflow.is_empty());
 }
 
 #[test]

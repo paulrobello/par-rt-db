@@ -1,7 +1,4 @@
-use super::server_msg::{
-    apply_server_message, maybe_unsubscribe, reject_all, reject_all_schedules,
-    reject_all_workflows, reject_inflight, reject_inflight_schedules, reject_inflight_workflows,
-};
+use super::server_msg::{apply_server_message, maybe_unsubscribe, reject_all, reject_inflight};
 use super::state::{
     ClientInner, Cmd, ConnectionState, Liveness, MutReply, PendingQueues, QueuedMutate,
     QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
@@ -60,7 +57,7 @@ pub(super) async fn drive(mut driver: Driver) {
             TokenResult::None => {
                 // No credential: don't spin a dial loop. Wait for a poke.
                 driver.set_state(ConnectionState::Idle);
-                if !wait_for_poke(&mut driver).await {
+                if !wait_for_poke(&mut driver, &mut queues).await {
                     break;
                 }
                 continue;
@@ -71,11 +68,14 @@ pub(super) async fn drive(mut driver: Driver) {
         driver.set_state(ConnectionState::Connecting);
         match run_session(&mut driver, epoch, token, &mut queues, &mut attempt).await {
             SessionOutcome::AuthFailed => {
+                // Calls made during the handshake are still in the channel.
+                // They share the rejection, and keep their claim to a redial.
+                // Drain before publishing `Idle`, so a call made by someone who
+                // has seen that state is never counted among them.
+                let poked = drain_offline(&mut driver, &mut queues);
+                reject_all(&driver.inner, &mut queues, "authentication failed");
                 driver.set_state(ConnectionState::Idle);
-                reject_all(&driver.inner, &mut queues.mutate, "authentication failed");
-                reject_all_schedules(&mut queues.schedule, "authentication failed");
-                reject_all_workflows(&mut queues.workflow, "authentication failed");
-                if !wait_for_poke(&mut driver).await {
+                if !poked && !wait_while_rejected(&mut driver, &mut queues).await {
                     break;
                 }
             }
@@ -83,18 +83,10 @@ pub(super) async fn drive(mut driver: Driver) {
                 driver.set_state(ConnectionState::Reconnecting);
                 reject_inflight(
                     &driver.inner,
-                    &mut queues.mutate,
+                    &mut queues,
                     "connection closed before acknowledgment",
                 );
-                reject_inflight_schedules(
-                    &mut queues.schedule,
-                    "connection closed before acknowledgment",
-                );
-                reject_inflight_workflows(
-                    &mut queues.workflow,
-                    "connection closed before acknowledgment",
-                );
-                match backoff_wait(&mut driver, attempt).await {
+                match backoff_wait(&mut driver, &mut queues, attempt).await {
                     WaitResult::Shutdown => break,
                     WaitResult::Retry => {
                         attempt += 1;
@@ -106,9 +98,7 @@ pub(super) async fn drive(mut driver: Driver) {
         }
     }
 
-    reject_all(&driver.inner, &mut queues.mutate, "client is closed");
-    reject_all_schedules(&mut queues.schedule, "client is closed");
-    reject_all_workflows(&mut queues.workflow, "client is closed");
+    reject_all(&driver.inner, &mut queues, "client is closed");
     driver.set_state(ConnectionState::Closed);
 }
 
@@ -130,36 +120,84 @@ async fn resolve_token(inner: &ClientInner, epoch: u64) -> TokenResult {
     }
 }
 
-/// Apply a handle-drop command that arrived with no session open, so the next
-/// session does not replay what the caller already released. Returns `false`
-/// for every other command.
-fn release_offline(inner: &Arc<ClientInner>, cmd: &Cmd) -> bool {
+/// Apply a command that arrived with no session open: calls join the unsent
+/// queue, and handle drops take effect so the next session does not replay
+/// what the caller already released. Returns whether the command should wake
+/// the driver; handle drops do not.
+fn apply_offline(inner: &Arc<ClientInner>, cmd: Cmd, queues: &mut PendingQueues) -> bool {
     match cmd {
         Cmd::Unsubscribe { query_id } => {
-            maybe_unsubscribe(inner, query_id);
+            maybe_unsubscribe(inner, &query_id);
+            false
         }
         Cmd::FeedClose { feed_id } => {
             inner
                 .feeds
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(feed_id);
+                .remove(&feed_id);
+            false
         }
-        _ => return false,
+        call @ (Cmd::Mutate(_) | Cmd::Schedule(_) | Cmd::Workflow(_)) => {
+            queues.unsent.push_back(call);
+            true
+        }
+        // The rest is bookkeeping the next session replays from shared state.
+        _ => true,
     }
-    true
 }
 
-/// Block while unauthenticated, returning `true` if a caller poked (re-attempt)
-/// or `false` if the driver should exit. Handle drops are applied, not pokes.
-async fn wait_for_poke(driver: &mut Driver) -> bool {
-    // A single poke is enough: either a caller nudged us (re-attempt) or the
-    // channel closed / shutdown fired (exit).
+/// Apply every command already waiting in the channel, returning whether any
+/// of them should wake the driver.
+fn drain_offline(driver: &mut Driver, queues: &mut PendingQueues) -> bool {
+    let mut poked = false;
+    while let Ok(cmd) = driver.cmd_rx.try_recv() {
+        // `close()` also sets the flag `drive` checks, so nothing is lost here.
+        if matches!(cmd, Cmd::Shutdown) {
+            break;
+        }
+        poked |= apply_offline(&driver.inner, cmd, queues);
+    }
+    poked
+}
+
+/// Block after a rejected credential, returning `true` to redial or `false` to
+/// exit. A call made now triggers the redial but is itself refused; anything
+/// behind an explicit `connect()` is left for that attempt.
+async fn wait_while_rejected(driver: &mut Driver, queues: &mut PendingQueues) -> bool {
+    let mut next = driver.cmd_rx.recv().await;
+    let mut poked = false;
+    loop {
+        match next {
+            Some(Cmd::Shutdown) | None => return false,
+            Some(Cmd::Wake) => return true,
+            Some(cmd) => {
+                poked |= apply_offline(&driver.inner, cmd, queues);
+                reject_all(&driver.inner, queues, "client is closed");
+            }
+        }
+        next = if poked {
+            match driver.cmd_rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return true,
+            }
+        } else {
+            driver.cmd_rx.recv().await
+        };
+    }
+}
+
+/// Block while there is no session to retry, returning `true` if a caller poked
+/// (re-attempt) or `false` if the driver should exit.
+async fn wait_for_poke(driver: &mut Driver, queues: &mut PendingQueues) -> bool {
     loop {
         match driver.cmd_rx.recv().await {
             Some(Cmd::Shutdown) | None => return false,
-            Some(cmd) if release_offline(&driver.inner, &cmd) => {}
-            Some(_) => return true,
+            Some(cmd) => {
+                if apply_offline(&driver.inner, cmd, queues) {
+                    return true;
+                }
+            }
         }
     }
 }
@@ -171,7 +209,7 @@ enum WaitResult {
 
 /// Sleep for the jittered backoff, aborting on shutdown or a caller poke.
 /// Handle drops are applied without cutting the delay short.
-async fn backoff_wait(driver: &mut Driver, attempt: u32) -> WaitResult {
+async fn backoff_wait(driver: &mut Driver, queues: &mut PendingQueues, attempt: u32) -> WaitResult {
     let delay = backoff_delay(
         driver.inner.config.backoff_base,
         driver.inner.config.backoff_max,
@@ -184,8 +222,11 @@ async fn backoff_wait(driver: &mut Driver, attempt: u32) -> WaitResult {
             _ = &mut delay => return WaitResult::Retry,
             cmd = driver.cmd_rx.recv() => match cmd {
                 Some(Cmd::Shutdown) | None => return WaitResult::Shutdown,
-                Some(cmd) if release_offline(&driver.inner, &cmd) => {}
-                Some(_) => return WaitResult::Retry,
+                Some(cmd) => {
+                    if apply_offline(&driver.inner, cmd, queues) {
+                        return WaitResult::Retry;
+                    }
+                }
             },
         }
     }
@@ -265,6 +306,11 @@ async fn run_session(
         Ok(Err(AuthFail::Failed)) => return SessionOutcome::AuthFailed,
         Ok(Err(AuthFail::Reconnect)) | Err(_) => return SessionOutcome::Reconnect,
     };
+
+    // `close()` during the handshake: the queued calls must not be sent.
+    if driver.inner.closed.load(Ordering::SeqCst) {
+        return SessionOutcome::Shutdown;
+    }
 
     *attempt = 0;
     driver.set_user(Some(user));
@@ -350,36 +396,11 @@ async fn run_session(
         }
     }
 
-    // Flush mutations queued while disconnected.
-    while let Some(q) = queues.mutate.unsent.pop_front() {
-        match deliver_mutate(&mut sink, q, &mut queues.mutate.by_id).await {
-            Deliver::Sent => {}
-            Deliver::Reconnect(q) => {
-                queues.mutate.unsent.push_back(q);
-                return SessionOutcome::Reconnect;
-            }
-        }
-    }
-
-    // Flush schedule/list/manage calls queued while disconnected.
-    while let Some(q) = queues.schedule.unsent.pop_front() {
-        match deliver_schedule(&mut sink, q, &mut queues.schedule.by_id).await {
-            Ok(()) => {}
-            Err(q) => {
-                queues.schedule.unsent.push_back(q);
-                return SessionOutcome::Reconnect;
-            }
-        }
-    }
-
-    // Flush workflow calls queued while disconnected.
-    while let Some(q) = queues.workflow.unsent.pop_front() {
-        match deliver_workflow(&mut sink, q, &mut queues.workflow.by_id).await {
-            Ok(()) => {}
-            Err(q) => {
-                queues.workflow.unsent.push_back(q);
-                return SessionOutcome::Reconnect;
-            }
+    // Flush calls queued while disconnected, oldest first.
+    while let Some(call) = queues.unsent.pop_front() {
+        if let Err(call) = deliver_call(&mut sink, call, queues).await {
+            queues.unsent.push_front(call);
+            return SessionOutcome::Reconnect;
         }
     }
 
@@ -413,31 +434,10 @@ async fn run_session(
                         }
                     }
                 }
-                Some(Cmd::Mutate(q)) => {
-                    match deliver_mutate(&mut sink, *q, &mut queues.mutate.by_id).await {
-                        Deliver::Sent => {}
-                        Deliver::Reconnect(q) => {
-                            queues.mutate.unsent.push_back(q);
-                            return SessionOutcome::Reconnect;
-                        }
-                    }
-                }
-                Some(Cmd::Schedule(q)) => {
-                    match deliver_schedule(&mut sink, *q, &mut queues.schedule.by_id).await {
-                        Ok(()) => {}
-                        Err(q) => {
-                            queues.schedule.unsent.push_back(q);
-                            return SessionOutcome::Reconnect;
-                        }
-                    }
-                }
-                Some(Cmd::Workflow(q)) => {
-                    match deliver_workflow(&mut sink, *q, &mut queues.workflow.by_id).await {
-                        Ok(()) => {}
-                        Err(q) => {
-                            queues.workflow.unsent.push_back(q);
-                            return SessionOutcome::Reconnect;
-                        }
+                Some(call @ (Cmd::Mutate(_) | Cmd::Schedule(_) | Cmd::Workflow(_))) => {
+                    if let Err(call) = deliver_call(&mut sink, call, queues).await {
+                        queues.unsent.push_back(call);
+                        return SessionOutcome::Reconnect;
                     }
                 }
                 Some(Cmd::FeedOpen { feed_id }) => {
@@ -593,9 +593,24 @@ enum AuthFail {
     Reconnect,
 }
 
-enum Deliver {
-    Sent,
-    Reconnect(QueuedMutate),
+/// Send one queued or fresh call. `Err` hands it back when the send failed, so
+/// the caller re-queues it for the next auth.
+async fn deliver_call<S>(sink: &mut S, call: Cmd, queues: &mut PendingQueues) -> Result<(), Cmd>
+where
+    S: Sink<WsMessage> + Unpin,
+{
+    match call {
+        Cmd::Mutate(q) => deliver_mutate(sink, *q, &mut queues.mutate)
+            .await
+            .map_err(|q| Cmd::Mutate(Box::new(q))),
+        Cmd::Schedule(q) => deliver_schedule(sink, *q, &mut queues.schedule)
+            .await
+            .map_err(|q| Cmd::Schedule(Box::new(q))),
+        Cmd::Workflow(q) => deliver_workflow(sink, *q, &mut queues.workflow)
+            .await
+            .map_err(|q| Cmd::Workflow(Box::new(q))),
+        _ => Ok(()),
+    }
 }
 
 /// Serialize + send a mutate frame, registering its reply on success.
@@ -603,7 +618,7 @@ async fn deliver_mutate<S>(
     sink: &mut S,
     q: QueuedMutate,
     pending: &mut HashMap<String, MutReply>,
-) -> Deliver
+) -> Result<(), QueuedMutate>
 where
     S: Sink<WsMessage> + Unpin,
 {
@@ -613,16 +628,15 @@ where
         txn: q.txn.clone(),
     };
     if send_text(sink, &frame).await.is_err() {
-        return Deliver::Reconnect(q);
+        return Err(q);
     }
     pending.insert(q.mut_id, q.reply);
-    Deliver::Sent
+    Ok(())
 }
 
 /// Serialize + send a schedule/list/manage frame, registering its reply on
-/// success. `Err(q)` means the send failed mid-session: the caller re-queues
-/// `q` so it fires on the next auth (same contract as [`deliver_mutate`]'s
-/// `Deliver::Reconnect`).
+/// success. `Err(q)` means the send failed (same contract as
+/// [`deliver_mutate`]).
 async fn deliver_schedule<S>(
     sink: &mut S,
     q: QueuedSchedule,
@@ -669,8 +683,7 @@ where
 }
 
 /// Serialize + send a workflow frame, registering its reply on success.
-/// `Err(q)` means the send failed mid-session: the caller re-queues `q` so it
-/// fires on the next auth (same contract as [`deliver_schedule`]).
+/// `Err(q)` means the send failed (same contract as [`deliver_mutate`]).
 async fn deliver_workflow<S>(
     sink: &mut S,
     q: QueuedWorkflow,

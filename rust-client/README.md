@@ -15,6 +15,7 @@ Crate name: `par-rt-db-client` → in Rust, `use par_rt_db_client::...`.
 - [Install](#install)
 - [Quick start (HTTP)](#quick-start-http)
 - [Transaction deadlines](#transaction-deadlines)
+- [Reconnects and queued calls](#reconnects-and-queued-calls)
 - [Scheduling](#scheduling)
 - [Durable workflows](#durable-workflows)
 - [Cascade delete + soft delete (FM-33)](#cascade-delete-soft-delete-fm-33)
@@ -215,6 +216,15 @@ slot's `{ok:false,error}` and never fails the call).
 ## Transaction deadlines
 
 Transactions support `.expect_before(deadline_ms)` to require the authoritative clock to precede an exclusive epoch-ms deadline at execution and the final commit decision. Expiry rolls back all effects with `PRECONDITION_FAILED`. Pair a stored lease deadline with version/ownership guards. The in-memory engine uses its injected clock. See [transaction deadlines](../docs/transaction-deadlines.md).
+
+## Reconnects and queued calls
+
+The reactive `RtDbClient` queues mutate, schedule and workflow calls made while
+it is connecting, waiting to reconnect, or has no token yet, and sends them in
+call order after the next successful handshake. It rejects them after the server
+rejects the credential and after `close()`. A call already sent when the
+connection drops is rejected and never resent. The full table is in the
+`par_rt_db_client::ws` module docs.
 
 ## Scheduling
 

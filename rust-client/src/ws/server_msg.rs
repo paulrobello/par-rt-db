@@ -1,7 +1,6 @@
 use super::state::{
-    ClientInner, Cmd, MutReply, Pending, PendingQueues, PresenceSnapshot, QueuedMutate,
-    QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleOutcome, Snapshot, SubMaps, WfReply,
-    WorkflowOutcome,
+    ClientInner, Cmd, MutReply, PendingQueues, PresenceSnapshot, SchedReply, ScheduleOutcome,
+    Snapshot, SubMaps, WfReply, WorkflowOutcome,
 };
 use crate::error::{ErrorCode, RtDbError};
 use crate::feed;
@@ -28,19 +27,19 @@ pub(super) fn apply_server_message(
             on_query_update(inner, msg);
         }
         ServerMessage::MutateOk { .. } | ServerMessage::MutateErr { .. } => {
-            on_mutate_reply(inner, &mut queues.mutate.by_id, msg);
+            on_mutate_reply(inner, &mut queues.mutate, msg);
         }
         ServerMessage::ScheduleOk { .. }
         | ServerMessage::ScheduleErr { .. }
         | ServerMessage::ScheduleAck { .. }
         | ServerMessage::ListSchedulesOk { .. } => {
-            on_schedule_reply(&mut queues.schedule.by_id, msg);
+            on_schedule_reply(&mut queues.schedule, msg);
         }
         ServerMessage::StartWorkflowOk { .. }
         | ServerMessage::StartWorkflowErr { .. }
         | ServerMessage::WorkflowAck { .. }
         | ServerMessage::ListWorkflowsOk { .. } => {
-            on_workflow_reply(&mut queues.workflow.by_id, msg);
+            on_workflow_reply(&mut queues.workflow, msg);
         }
         ServerMessage::PresenceSnapshot { .. }
         | ServerMessage::PresenceErr { .. }
@@ -390,84 +389,47 @@ fn revert_overlays_for(maps: &mut SubMaps, mut_id: &str) {
     }
 }
 
-/// Reject every in-flight (sent, unacked) mutation. Queued (never-sent) mutations
-/// are left intact so they survive the reconnect — see [`reject_all`]. Each
+/// Reject every in-flight (sent, unacked) call. Queued (never-sent) calls are
+/// left intact so they survive the reconnect — see [`reject_all`]. Each
 /// rejected mutation's overlays are reverted (a sent-but-unacked mutate never
 /// gets a `MutateOk`/`MutateErr`, so the rollback must happen here).
-pub(super) fn reject_inflight(
-    inner: &Arc<ClientInner>,
-    pending: &mut Pending<QueuedMutate, MutReply>,
-    reason: &str,
-) {
+pub(super) fn reject_inflight(inner: &Arc<ClientInner>, queues: &mut PendingQueues, reason: &str) {
     let err = RtDbError::new(ErrorCode::Internal, reason);
     let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-    for (mut_id, reply) in pending.by_id.drain() {
+    for (mut_id, reply) in queues.mutate.drain() {
         revert_overlays_for(&mut maps, &mut_id);
+        let _ = reply.send(Err(err.clone()));
+    }
+    for (_, reply) in queues.schedule.drain() {
+        let _ = reply.send(Err(err.clone()));
+    }
+    for (_, reply) in queues.workflow.drain() {
         let _ = reply.send(Err(err.clone()));
     }
 }
 
-/// Reject every mutation, in-flight and queued. Used on terminal teardown.
-pub(super) fn reject_all(
-    inner: &Arc<ClientInner>,
-    pending: &mut Pending<QueuedMutate, MutReply>,
-    reason: &str,
-) {
-    reject_inflight(inner, pending, reason);
+/// Reject every call, in-flight and queued. Used when the queue cannot be sent:
+/// a rejected credential or driver teardown.
+pub(super) fn reject_all(inner: &Arc<ClientInner>, queues: &mut PendingQueues, reason: &str) {
+    reject_inflight(inner, queues, reason);
     let err = RtDbError::new(ErrorCode::Internal, reason);
     // Queued mutates also had overlays applied (the apply hook runs in
     // `RtDbClient::mutate` before the driver even receives the command), so
     // revert them too.
     let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-    for q in pending.unsent.drain(..) {
-        revert_overlays_for(&mut maps, &q.mut_id);
-        let _ = q.reply.send(Err(err.clone()));
-    }
-}
-
-/// Reject every in-flight (sent, unacked) schedule call. Queued (never-sent)
-/// calls are left intact so they survive the reconnect — see
-/// [`reject_all_schedules`].
-pub(super) fn reject_inflight_schedules(
-    pending: &mut Pending<QueuedSchedule, SchedReply>,
-    reason: &str,
-) {
-    let err = RtDbError::new(ErrorCode::Internal, reason);
-    for (_, reply) in pending.by_id.drain() {
-        let _ = reply.send(Err(err.clone()));
-    }
-}
-
-/// Reject every schedule call, in-flight and queued. Used on terminal teardown.
-pub(super) fn reject_all_schedules(
-    pending: &mut Pending<QueuedSchedule, SchedReply>,
-    reason: &str,
-) {
-    reject_inflight_schedules(pending, reason);
-    let err = RtDbError::new(ErrorCode::Internal, reason);
-    for q in pending.unsent.drain(..) {
-        let _ = q.reply.send(Err(err.clone()));
-    }
-}
-
-/// Reject every in-flight (sent, unacked) workflow call. Queued (never-sent)
-/// calls are left intact so they survive the reconnect — see
-/// [`reject_all_workflows`].
-pub(super) fn reject_inflight_workflows(
-    pending: &mut Pending<QueuedWorkflow, WfReply>,
-    reason: &str,
-) {
-    let err = RtDbError::new(ErrorCode::Internal, reason);
-    for (_, reply) in pending.by_id.drain() {
-        let _ = reply.send(Err(err.clone()));
-    }
-}
-
-/// Reject every workflow call, in-flight and queued. Used on terminal teardown.
-pub(super) fn reject_all_workflows(pending: &mut Pending<QueuedWorkflow, WfReply>, reason: &str) {
-    reject_inflight_workflows(pending, reason);
-    let err = RtDbError::new(ErrorCode::Internal, reason);
-    for q in pending.unsent.drain(..) {
-        let _ = q.reply.send(Err(err.clone()));
+    for cmd in queues.unsent.drain(..) {
+        match cmd {
+            Cmd::Mutate(q) => {
+                revert_overlays_for(&mut maps, &q.mut_id);
+                let _ = q.reply.send(Err(err.clone()));
+            }
+            Cmd::Schedule(q) => {
+                let _ = q.reply.send(Err(err.clone()));
+            }
+            Cmd::Workflow(q) => {
+                let _ = q.reply.send(Err(err.clone()));
+            }
+            _ => {}
+        }
     }
 }
