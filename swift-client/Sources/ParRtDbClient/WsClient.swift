@@ -558,6 +558,10 @@ public actor RtDbClient {
                 pruneOfflineQueue()
             }
             rejectInflightOperations(reason: "connection closed before acknowledgment")
+            // Still .connected here only if this session got authOk.
+            if state == .connected {
+                attempt = 0
+            }
             setState(.reconnecting)
             await scheduler.sleep(backoffDelay(attempt: attempt))
             // SystemScheduler.sleep swallows CancellationError — liveness

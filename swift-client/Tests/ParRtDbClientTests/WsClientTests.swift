@@ -2360,3 +2360,49 @@ struct WsClientTests {
         try await waitUntil("reverted on close") { sub.current == base }
     }
 }
+
+// MARK: - Backoff reset
+
+/// An extension so the suite's body stays under SwiftLint's `type_body_length`.
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func backoffResetsAfterSuccessfulSession() async throws {
+        let fake = FakeTransport()
+        let scheduler = ManualScheduler()
+        // No heartbeat: the only sleeps are connect timeout, auth deadline, backoff.
+        var config = RtDbClientConfig()
+        config.heartbeatMs = 0
+        let client = makeClient(fake: fake, scheduler: scheduler, config: config)
+        await client.connect()
+        // A good session, then three drops with no further authOk: each backoff
+        // doubles (jitter 0.0).
+        let growing: [UInt64] = [250, 500, 1000]
+        for (index, backoff) in growing.enumerated() {
+            try await waitUntil("auth frame \(index + 1)") {
+                await frames(ofType: "auth", in: fake.sent).count == index + 1
+            }
+            if index == 0 {
+                await fake.release(authOkFrame)
+                _ = try await waitUntilState(client, .connected)
+            }
+            await fake.enqueueClose(nil)
+            try await waitUntil("backoff sleep \(index + 1)") {
+                scheduler.sleepRequests.count >= 3 * (index + 1)
+            }
+            #expect(scheduler.sleepRequests.last == backoff)
+            scheduler.advance(backoff)
+        }
+        try await waitUntil("auth frame 4") {
+            await frames(ofType: "auth", in: fake.sent).count == 4
+        }
+        await fake.release(authOkFrame)
+        _ = try await waitUntilState(client, .connected)
+        await fake.enqueueClose(nil)
+        try await waitUntil("backoff sleep after the good session") {
+            scheduler.sleepRequests.count >= 12
+        }
+        // First-attempt delay again, not the 2000 ms a stale counter would give.
+        #expect(scheduler.sleepRequests.last == 250)
+        await client.close()
+    }
+}
