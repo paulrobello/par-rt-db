@@ -286,7 +286,25 @@ async fn sub_cap_is_global_across_replicas() -> anyhow::Result<()> {
 
     // B's socket carries none of the db's subscriptions, yet the next
     // subscribe there must still be refused: A's two count against the
-    // db-global cap.
+    // db-global cap. A republishes its registry row only after registering
+    // the subscription, which is after the snapshot went out, so a1's
+    // snapshot arriving does not mean the row reads 2 yet: wait for the row
+    // B's check reads (within WAIT only the post-register publish can raise
+    // it; the heartbeat ticks every 60 s).
+    let b = cluster.replica(ReplicaId::B);
+    let registry = SubRegistry::new();
+    let visible = crate::common::wait_until(WAIT, || async {
+        registry
+            .others_count(&b.state.pool, &b.instance_id, cluster.db.as_str())
+            .await
+            .map(|n| n == 2)
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(
+        visible,
+        "A's registry row must show its two subscriptions before B checks the cap"
+    );
     let mut ws_b = cluster.ws(ReplicaId::B).await;
     ws_b.send(&ClientMessage::Subscribe {
         query_id: "b0".to_string(),
