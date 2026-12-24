@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **ts-client `updateToken` can send an owner-only edit** (IMP-097): `tables` was required, so changing an owner meant restating the allowlist. It is now optional (omitted = unchanged, `null`/`[]` = unrestricted): `updateToken(id, undefined, "alice")`.
+
 - **ts-client treats an empty idempotency key as no key** (OQKEY): `""` went on the wire as the key, which the server ignores, so with `offlineQueue` on a replayed call could apply twice. The queue now mints a key for it.
 
 - **ts-client in-memory engine fills retry defaults before fingerprinting** (F19): a keyed `startWorkflow` that omitted `initialRetryMs`/`maxRetryMs` and one that spelled the defaults out answered `IDEMPOTENCY_MISMATCH`; the server replays them.

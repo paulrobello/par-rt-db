@@ -156,6 +156,21 @@ describe("RtDbAdminClient", () => {
     });
   });
 
+  it("updateToken can edit the owner alone, leaving the allowlist unchanged (IMP-097)", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({ id: "tok1" }));
+    const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });
+
+    await admin.updateToken("tok1", undefined, "alice");
+    await admin.updateToken("tok1", undefined, null);
+    await admin.updateToken("tok1", null);
+
+    const bodies = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    // An absent `tables` is unchanged; `null` would widen the token.
+    expect(bodies[0]).toStrictEqual({ owner: "alice" });
+    expect(bodies[1]).toStrictEqual({ owner: null });
+    expect(bodies[2]).toStrictEqual({ tables: null });
+  });
+
   it("updateToken sets, clears (null) and omits the owner scope", async () => {
     const record = {
       id: "tok1",

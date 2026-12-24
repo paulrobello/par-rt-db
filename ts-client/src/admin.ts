@@ -312,10 +312,11 @@ export class RtDbAdminClient {
     await this.request("POST", "/admin/revoke-token", { tokenId });
   }
 
-  /** Replaces a machine token's table allowlist in place
+  /** Edits a machine token's table allowlist and owner scope in place
    *  (PATCH /admin/token/{tokenId}). `tables` is a FULL replace of the
-   *  allowlist — this is not a merge — and `[]` is the documented
-   *  no-restriction form. The change is live on open connections (WS
+   *  allowlist — this is not a merge. Omitted (`undefined`) leaves it
+   *  unchanged; `[]` and `null` both mean no restriction. At least one of
+   *  `tables` and `owner` must be given. The change is live on open connections (WS
    *  principals re-read the allowlist per op). Unknown token ids fail with
    *  404; unknown body fields are rejected server-side. Returns the updated
    *  record, the same shape {@link listTokens} returns per token.
@@ -323,8 +324,12 @@ export class RtDbAdminClient {
    *  `owner` edits the owner scope: omitted leaves it unchanged, `null`
    *  clears it, a string sets it. Sending either revokes the token's live
    *  subscriptions. */
-  async updateToken(tokenId: string, tables: string[], owner?: string | null): Promise<TokenInfo> {
-    // JSON serialization drops an undefined `owner` and keeps `null`.
+  async updateToken(
+    tokenId: string,
+    tables?: string[] | null,
+    owner?: string | null,
+  ): Promise<TokenInfo> {
+    // JSON serialization drops an undefined field and keeps `null`.
     const body = await this.request("PATCH", `/admin/token/${encodeURIComponent(tokenId)}`, {
       tables,
       owner,
