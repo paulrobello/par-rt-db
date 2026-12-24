@@ -105,7 +105,8 @@ pub enum ClientMessage {
         /// Caller-chosen correlation id for the reply.
         mut_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        /// Optional idempotency key (same key replays the cached result).
+        /// Optional idempotency key: an equal transaction replays the cached
+        /// result, a different one is `IDEMPOTENCY_MISMATCH`.
         idempotency_key: Option<String>,
         /// The transaction to apply.
         txn: Transaction,

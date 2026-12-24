@@ -181,8 +181,9 @@ public actor RtDbHttpClient {
     }
 
     /// Run a transaction (`POST /api/mutate` `{db, txn, idempotencyKey?}`);
-    /// returns one `StepResult` per step. `idempotencyKey` replays a cached
-    /// result when the server has seen it before.
+    /// returns one `StepResult` per step. A live
+    /// `idempotencyKey` replays the cached result for an equal transaction and
+    /// throws `IDEMPOTENCY_MISMATCH` for a different one.
     public func mutate(
         _ txn: Transaction, idempotencyKey: String? = nil
     ) async throws -> [StepResult] {

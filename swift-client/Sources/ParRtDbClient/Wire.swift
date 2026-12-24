@@ -185,7 +185,8 @@ public enum ClientMessage: Equatable, Codable, Sendable {
     case subscribe(queryId: String, query: Query)
     /// Stop a subscription.
     case unsubscribe(queryId: String)
-    /// Run a transaction; `idempotencyKey` replays a cached result when set.
+    /// Run a transaction. A live `idempotencyKey` replays the cached result for
+    /// an equal transaction; a different one is `IDEMPOTENCY_MISMATCH`.
     case mutate(mutId: String, idempotencyKey: String?, txn: Transaction)
     /// Schedule a transaction for later. `external` marks an external-claim
     /// job: never executed by the server's internal scheduler, served to
