@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Rust client: dropping the last two handles concurrently no longer leaks the driver** (F11).
+
 - **Rust client: a later subscriber to an already-resolved query sees its value** (F8): `into_stream()` yielded nothing until the next change, and `changed()` now resolves once for the held value.
 
 - **Rust client: a presence snapshot or error that arrives with no live handle is kept** (F7): a later handle for the room stayed `Pending`.

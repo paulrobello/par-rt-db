@@ -27,6 +27,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[derive(Clone)]
 pub struct RtDbClient {
     inner: Arc<ClientInner>,
+    /// Shared by handles only, never by the driver.
+    _last_handle: Arc<CloseOnDrop>,
+}
+
+/// Closes the client when the last handle's `Arc` to it goes away.
+struct CloseOnDrop(Arc<ClientInner>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// A live-query handle returned by [`RtDbClient::subscribe`]. Drop to unsubscribe:
@@ -219,7 +230,10 @@ impl RtDbClient {
             inner: inner.clone(),
             cmd_rx,
         }));
-        Self { inner }
+        Self {
+            _last_handle: Arc::new(CloseOnDrop(inner.clone())),
+            inner,
+        }
     }
 
     /// Ask the driver to (re)connect now. `new` already dials, so this is only
@@ -239,11 +253,7 @@ impl RtDbClient {
     /// Stop the driver, reject every in-flight/queued mutation, and drop the
     /// socket. Idempotent. The driver task winds down on its own (detached).
     pub fn close(&self) {
-        if !self.inner.closed.swap(true, Ordering::SeqCst) {
-            self.inner.generation.fetch_add(1, Ordering::SeqCst);
-            let _ = self.inner.cmd_tx.send(Cmd::Shutdown);
-            self.set_state(ConnectionState::Closed);
-        }
+        self.inner.close();
     }
 
     /// Whether [`close`](Self::close) has been called.
@@ -686,23 +696,17 @@ impl RtDbClient {
             .await
             .map_err(|_| RtDbError::internal("client is closed"))?
     }
-
-    fn set_state(&self, state: ConnectionState) {
-        let mut status = self.inner.status_tx.borrow().clone();
-        status.state = state;
-        if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
-            status.user = None;
-        }
-        self.inner.status_tx.send_replace(status);
-    }
 }
 
-impl Drop for RtDbClient {
-    fn drop(&mut self) {
-        // Stop the driver only when the last handle goes away. `strong_count == 2`
-        // means this `Arc` plus the driver's clone — no other handles exist.
-        if Arc::strong_count(&self.inner) <= 2 {
-            self.close();
+impl ClientInner {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            let _ = self.cmd_tx.send(Cmd::Shutdown);
+            self.status_tx.send_modify(|status| {
+                status.state = ConnectionState::Closed;
+                status.user = None;
+            });
         }
     }
 }

@@ -1107,3 +1107,26 @@ async fn rev7_second_subscriber_stream_yields_the_current_value() {
         .await
         .expect("stream yields nothing for an already-resolved query");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rev10_concurrent_drop_of_the_last_two_handles_closes() {
+    let mut leaked = 0;
+    for _ in 0..20_000 {
+        let a = RtDbClient::new("ws://127.0.0.1:9", "db", std::future::pending);
+        let status = a.status_receiver();
+        let b = a.clone();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let g = Arc::clone(&gate);
+        let t = std::thread::spawn(move || {
+            g.wait();
+            drop(a);
+        });
+        gate.wait();
+        drop(b);
+        t.join().unwrap();
+        if status.borrow().state != ConnectionState::Closed {
+            leaked += 1;
+        }
+    }
+    assert_eq!(leaked, 0, "of 20000 pairs, this many never closed");
+}
