@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Rust client: a later subscriber to an already-resolved query sees its value** (F8): `into_stream()` yielded nothing until the next change, and `changed()` now resolves once for the held value.
+
 - **Rust client: a presence snapshot or error that arrives with no live handle is kept** (F7): a later handle for the room stayed `Pending`.
 
 - **Rust client: `close()` ends subscriptions, presence rooms and change feeds** (F4): `changed()`, streams and `feed.next()` waited forever while a handle was held. Handles requested after `close()` are already ended.

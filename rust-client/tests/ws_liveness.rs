@@ -1085,3 +1085,25 @@ async fn rev3_presence_snapshot_without_a_handle_is_kept() {
         "snapshot lost and no join was re-sent: the handle stays Pending"
     );
 }
+
+#[tokio::test]
+async fn rev7_second_subscriber_stream_yields_the_current_value() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let mut a = client.subscribe(TableQuery::new("items").collect());
+    let frame = recv(&mut ws).await;
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":[1]}),
+    )
+    .await;
+    timeout(WAIT, a.changed()).await.unwrap().unwrap();
+    let b = client.subscribe(TableQuery::new("items").collect());
+    assert!(b.value::<Value>().unwrap().is_some());
+    let mut stream = Box::pin(b.into_stream());
+    timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("stream yields nothing for an already-resolved query");
+}

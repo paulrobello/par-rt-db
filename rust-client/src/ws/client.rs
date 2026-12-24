@@ -282,7 +282,11 @@ impl RtDbClient {
                 sub.refcount.fetch_add(1, Ordering::Relaxed);
                 let query_id = sub.query_id.clone();
                 let wire_query = sub.query.clone();
-                let rx = sub.tx.subscribe();
+                let mut rx = sub.tx.subscribe();
+                // A late subscriber has not seen the value already held.
+                if !matches!(*rx.borrow(), Snapshot::Pending) {
+                    rx.mark_changed();
+                }
                 (rx, query_id, wire_query)
             } else {
                 let query_id = format!(
