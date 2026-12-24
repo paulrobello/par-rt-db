@@ -135,7 +135,15 @@ pub(super) async fn drive(mut driver: Driver) {
     driver.cmd_rx.close();
     drain_offline(&mut driver, &mut queues);
     reject_all(&driver.inner, &mut queues, "client is closed");
+    end_streams(&driver.inner);
     driver.set_state(ConnectionState::Closed);
+}
+
+/// Drop every sender, so `changed()`, streams and feeds end.
+fn end_streams(inner: &ClientInner) {
+    *inner.subs.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    *inner.presence.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    *inner.feeds.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
 }
 
 enum TokenResult {

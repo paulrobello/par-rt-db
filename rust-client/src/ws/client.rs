@@ -275,7 +275,10 @@ impl RtDbClient {
         // wire intent after releasing it.
         let (rx, query_id, wire_query) = {
             let mut maps = self.inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(sub) = maps.by_key.get(&key) {
+            if self.is_closed() {
+                let (_, rx) = watch::channel(Snapshot::Pending);
+                (rx, String::new(), query)
+            } else if let Some(sub) = maps.by_key.get(&key) {
                 sub.refcount.fetch_add(1, Ordering::Relaxed);
                 let query_id = sub.query_id.clone();
                 let wire_query = sub.query.clone();
@@ -331,7 +334,10 @@ impl RtDbClient {
                 .presence
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = maps.by_room.get(room) {
+            if self.is_closed() {
+                let (_, rx) = watch::channel(PresenceSnapshot::Pending);
+                (rx, false)
+            } else if let Some(existing) = maps.by_room.get(room) {
                 // Refresh the cached join state so a reconnect replays with the
                 // latest value (mirrors the TS client's joinedRooms.set on join).
                 if let Some(s) = &state {
@@ -374,11 +380,12 @@ impl RtDbClient {
             self.inner.feed_counter.fetch_add(1, Ordering::Relaxed)
         );
         let (state, rx) = FeedState::new(feed_id.clone(), opts);
-        self.inner
-            .feeds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(state);
+        {
+            let mut feeds = self.inner.feeds.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.is_closed() {
+                feeds.insert(state);
+            }
+        }
         let _ = self.inner.cmd_tx.send(Cmd::FeedOpen {
             feed_id: feed_id.clone(),
         });

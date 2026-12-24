@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Rust client: `close()` ends subscriptions, presence rooms and change feeds** (F4): `changed()`, streams and `feed.next()` waited forever while a handle was held. Handles requested after `close()` are already ended.
+
 - **Rust client: `close()` no longer waits for a pending `get_token`** (F5): queued calls are rejected at once.
 
 - **Rust client: `close()` reverts optimistic overlays of calls the driver had not yet read** (F9).

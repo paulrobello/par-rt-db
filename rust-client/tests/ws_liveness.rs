@@ -1024,3 +1024,33 @@ async fn rev6_close_resolves_calls_while_the_token_is_pending() {
     client.close();
     assert_rejected(call, "client is closed").await;
 }
+
+#[tokio::test]
+async fn handles_asked_for_after_close_are_already_ended() {
+    let client = RtDbClient::new("ws://127.0.0.1:9", "db", std::future::pending);
+    client.close();
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut room = client.presence("room", None);
+    let mut feed = client.watch_changes(ChangeFeedOptions::default());
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap_err();
+    timeout(WAIT, room.changed()).await.unwrap().unwrap_err();
+    assert!(timeout(WAIT, feed.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn zev12_close_ends_subscriptions_while_a_handle_is_held() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut feed = client.watch_changes(ChangeFeedOptions::default());
+    client.close();
+    let s = timeout(Duration::from_secs(2), sub.changed()).await.is_ok();
+    let f = timeout(Duration::from_secs(2), feed.next()).await.is_ok();
+    assert!(
+        s && f,
+        "after close(): changed() resolved={s}, feed.next() resolved={f}"
+    );
+}
