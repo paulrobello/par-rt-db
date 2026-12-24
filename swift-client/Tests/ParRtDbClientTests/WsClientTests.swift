@@ -2441,7 +2441,7 @@ actor GatedSendTransport: WebSocketTransport {
 }
 
 extension WsClientTests {
-    private func insertTxn(_ value: JSONValue) throws -> Transaction {
+    fileprivate func insertTxn(_ value: JSONValue) throws -> Transaction {
         try JSONDecoder().decode(
             Transaction.self,
             from: JSONEncoder().encode(
@@ -2508,4 +2508,38 @@ private final class ErrorBox: @unchecked Sendable {
     private var error: (any Error)?
     var value: (any Error)? { lock.withLock { error } }
     func set(_ newValue: any Error) { lock.withLock { error = newValue } }
+}
+
+// MARK: - Empty idempotency key
+
+extension WsClientTests {
+    @Test func inMemoryEmptyIdempotencyKeyIsNoKey() throws {
+        let client = InMemoryRtDbClient()
+        let schema = #"{"tables":{"items":{"fields":{"n":{"type":"number"}},"indexes":[]}}}"#
+        try client.pushSchema(JSONDecoder().decode(SchemaDef.self, from: Data(schema.utf8)))
+        let first = try client.mutate(insertTxn(.int(1)), idempotencyKey: "")
+        let second = try client.mutate(insertTxn(.int(2)), idempotencyKey: "")
+        #expect(first != second)
+    }
+}
+
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func offlineQueueMintsAKeyForAnEmptyIdempotencyKey() async throws {
+        let fake = FakeTransport()
+        var config = RtDbClientConfig()
+        config.heartbeatMs = 0
+        config.offlineQueue = true
+        let client = makeClient(fake: fake, scheduler: ManualScheduler(), config: config)
+        let txn = try insertTxn(.int(1))
+        let call = Task { try await client.mutate(txn, idempotencyKey: "") }
+        try await waitUntil("queued") { await client.getOfflineQueueStatus().depth == 1 }
+        await client.connect()
+        await fake.release(authOkFrame)
+        try await waitUntil("replayed") { await frames(ofType: "mutate", in: fake.sent).count == 1 }
+        let frame = try await #require(frames(ofType: "mutate", in: fake.sent).first)
+        #expect(frame.contains(#""idempotencyKey":"off-"#))
+        await client.close()
+        _ = await call.result
+    }
 }

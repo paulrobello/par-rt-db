@@ -829,7 +829,9 @@ public actor RtDbClient {
         // caller's when supplied, otherwise a client-minted one — so a
         // replayed entry can never double-apply against the server's dedup
         // table (ts ARC-133 invariant).
-        let effectiveKey = idempotencyKey ?? (config.offlineQueue ? "off-\(UUID().uuidString)" : nil)
+        // The server reads "" as no key, so it must not stand in for one here.
+        let callerKey = idempotencyKey.flatMap { $0.isEmpty ? nil : $0 }
+        let effectiveKey = callerKey ?? (config.offlineQueue ? "off-\(UUID().uuidString)" : nil)
         let queuedAtMs = scheduler.now()
         return try await submitOp(mutations, id: id, offlineQueueable: true) { id, continuation in
             MutationCall(

@@ -328,10 +328,11 @@ public final class InMemoryRtDbClient: MigrationStore {
     /// Executes a transaction and returns one result per step, in order
     /// (store.ts `mutate`). A known `idempotencyKey` replays the cached result
     /// for an equal transaction and throws `IDEMPOTENCY_MISMATCH` for a
-    /// different one.
+    /// different one. An empty key is no key, as on the server.
     public func mutate(
         _ txn: Transaction, idempotencyKey: String? = nil
     ) throws -> [StepResult] {
+        let idempotencyKey = idempotencyKey.flatMap { $0.isEmpty ? nil : $0 }
         let fingerprint = try idempotencyKey.map { _ in try idempotencyFingerprint(txn) }
         if let idempotencyKey, let cached = idempotency[idempotencyKey] {
             guard cached.fingerprint == fingerprint else {
