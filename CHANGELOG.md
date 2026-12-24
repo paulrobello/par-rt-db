@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **ts-client rejects queued calls when the server rejects the credential** (F12): calls made before the rejection, offline-queued ones included, stayed queued and were sent under the next credential, which in cookie mode could be another user.
+
 - **ts-client `setToken()` works from the `unauthenticated` callback** (F20): the rejected connection's cleanup closed the newly dialed socket, or overwrote its state with `idle`.
 
 - **ts-client treats a rejected credential as terminal when the frame arrives** (F16): `UNAUTHORIZED`/`FORBIDDEN` depended on the `4401` close code surviving, so an unclean socket death after `authErr` redialed with the same credential.

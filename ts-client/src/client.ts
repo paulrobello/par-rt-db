@@ -169,8 +169,8 @@ export interface RtDbClientOptions {
    * automatically when the caller supplied none) so the server's dedup table
    * prevents double-applies. The `mutate()` promise stays pending while
    * queued and resolves with the replayed commit's step results; it rejects
-   * only when the entry expires from the queue, the client is `close()`d, or
-   * `setToken()` resets the credential. Server-side `mutateErr` rejections
+   * only when the entry expires from the queue, the client is `close()`d,
+   * `setToken()` resets the credential, or the server rejects it. Server-side `mutateErr` rejections
    * are never re-queued — the server already evaluated and refused them.
    * Expiry is lazy: entries older than `offlineQueueTtlMs` are pruned (and
    * their promises rejected) at the next enqueue, `getOfflineQueueStatus()`
@@ -1485,9 +1485,11 @@ export class RtDbClient {
     const gen = ++this.generation;
     this.presenceFold.clear();
     this.preAuthFailures = 0;
-    this.rejectPendingMutates("connection closed before the mutation was acknowledged");
-    this.rejectPendingSchedules("connection closed before the schedule was acknowledged");
-    this.rejectPendingWorkflows("connection closed before the workflow call was acknowledged");
+    // Queued calls too: sent after the next dial, they would run under a
+    // credential they were not made with.
+    this.rejectAllMutates("the server rejected the credential");
+    this.rejectAllSchedules("the server rejected the credential");
+    this.rejectAllWorkflows("the server rejected the credential");
     if (gen !== this.generation) {
       return;
     }
@@ -1510,8 +1512,8 @@ export class RtDbClient {
     this.pendingMutates.clear();
   }
 
-  /** Rejects every mutation — in-flight and offline-queued. Used on terminal teardown
-   * (close() and setToken()): a torn-down client can never replay them. */
+  /** Rejects every mutation — in-flight, unsent and offline-queued. Used on terminal
+   * teardown (close(), setToken(), a rejected credential): none may replay. */
   private rejectAllMutates(reason: string): void {
     this.rejectPendingMutates(reason);
     const error = new RtDbError("INTERNAL", reason);

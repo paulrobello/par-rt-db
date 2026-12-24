@@ -233,4 +233,35 @@ describe("round-7 client lifecycle", () => {
     expect(client.getConnectionState()).toBe("idle");
     expect(client.getAuthState()).toBe("unauthenticated");
   });
+
+  it.each(["authErr frame", "bare 4401 close"])(
+    "F12: calls queued before a credential rejection (%s) are rejected, never resent",
+    async (how) => {
+      for (const offlineQueue of [false, true]) {
+        const { client, sockets } = make({ getToken: undefined, offlineQueue }); // cookie mode
+        client.connect();
+        const outcomes: string[] = [];
+        const track = (p: Promise<unknown>) =>
+          p.then(
+            () => outcomes.push("resolved"),
+            () => outcomes.push("rejected"),
+          );
+        track(client.mutate({ steps: [] }));
+        track(client.listSchedules());
+        track(client.listWorkflows());
+        sockets[0].open();
+        if (how === "authErr frame") {
+          sockets[0].deliver(unauthorized);
+        } else {
+          sockets[0].drop(4401);
+        }
+        await tick();
+        expect(outcomes).toEqual(["rejected", "rejected", "rejected"]);
+        client.connect();
+        sockets[1].open();
+        sockets[1].deliver(authOk);
+        expect(sockets[1].sent.map((f) => f.type)).toEqual(["auth"]);
+      }
+    },
+  );
 });
