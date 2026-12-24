@@ -368,3 +368,148 @@ describe("round-7 getToken failures", () => {
     expect(sockets[1].sent[0].token).toBe("tok");
   });
 });
+
+describe("handshake deadline covers getToken", () => {
+  interface Pending {
+    resolve: (token: string | null) => void;
+    reject: (err: Error) => void;
+  }
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  function deferred(opts: Record<string, unknown> = {}) {
+    const calls: Pending[] = [];
+    const h = make({
+      getToken: () =>
+        new Promise<string | null>((resolve, reject) => {
+          calls.push({ resolve, reject });
+        }),
+      ...opts,
+    });
+    return { ...h, calls };
+  }
+
+  it("a getToken() that never settles fails the attempt and retries", () => {
+    const { client, sockets, timers, runTimers, calls } = deferred();
+    client.connect();
+    expect(timers.size).toBe(1);
+    runTimers(); // deadline
+    expect(client.getConnectionState()).toBe("reconnecting");
+    expect(client.getAuthState()).toBe("authenticating");
+    expect(sockets.length).toBe(0);
+    runTimers(); // backoff redial
+    expect(calls.length).toBe(2);
+    expect(timers.size).toBe(1);
+    client.close();
+  });
+
+  it("a redial whose getToken() never settles is bounded too", async () => {
+    const { client, sockets, runTimers, calls } = deferred();
+    client.connect();
+    calls[0].resolve("a");
+    await flush();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    sockets[0].drop(1006);
+    runTimers(); // backoff redial
+    runTimers(); // deadline
+    runTimers(); // next redial
+    expect(calls.length).toBe(3);
+    expect(sockets.length).toBe(1);
+    client.close();
+  });
+
+  it("a token resolving after the deadline, during backoff, opens no socket", async () => {
+    const { client, sockets, timers, calls } = deferred();
+    client.connect();
+    const [key, deadline] = [...timers.entries()][0];
+    timers.delete(key);
+    deadline();
+    calls[0].resolve("late");
+    await flush();
+    expect(sockets.length).toBe(0);
+    expect(client.getConnectionState()).toBe("reconnecting");
+    expect(timers.size).toBe(1);
+    client.close();
+  });
+
+  it("a token resolving after the deadline does not affect the newer attempt", async () => {
+    const { client, sockets, timers, runTimers, calls } = deferred();
+    client.connect();
+    runTimers();
+    runTimers();
+    calls[1].resolve("new");
+    await flush();
+    calls[0].resolve("old");
+    await flush();
+    expect(sockets.length).toBe(1);
+    sockets[0].open();
+    expect(sockets[0].sent[0].token).toBe("new");
+    expect(timers.size).toBe(1);
+    client.close();
+  });
+
+  it("a token rejecting after the deadline is ignored", async () => {
+    const { client, sockets, timers, runTimers, calls } = deferred();
+    client.connect();
+    runTimers();
+    calls[0].reject(new Error("late"));
+    await flush();
+    expect(sockets.length).toBe(0);
+    expect(client.getConnectionState()).toBe("reconnecting");
+    expect(timers.size).toBe(1);
+    client.close();
+  });
+
+  it("close() while getToken() is pending leaves no timer", async () => {
+    const { client, sockets, timers, calls } = deferred();
+    client.connect();
+    client.close();
+    expect(timers.size).toBe(0);
+    calls[0].resolve("late");
+    await flush();
+    expect(sockets.length).toBe(0);
+    expect(client.getConnectionState()).toBe("closed");
+  });
+
+  it("an async null token lands idle with no timer", async () => {
+    const { client, timers, calls } = deferred();
+    client.connect();
+    calls[0].resolve(null);
+    await flush();
+    expect(client.getConnectionState()).toBe("idle");
+    expect(timers.size).toBe(0);
+  });
+
+  it("a rejected first getToken() lands idle with no timer", async () => {
+    const { client, timers, calls } = deferred();
+    client.connect();
+    calls[0].reject(new Error("no"));
+    await flush();
+    expect(client.getConnectionState()).toBe("idle");
+    expect(timers.size).toBe(0);
+  });
+
+  it("a token that settles in time keeps one deadline over the handshake", async () => {
+    const { client, sockets, timers, runTimers, calls } = deferred();
+    client.connect();
+    calls[0].resolve("a");
+    await flush();
+    expect(timers.size).toBe(1);
+    sockets[0].open();
+    runTimers();
+    expect(sockets[0].closed).toBe(true);
+    expect(client.getConnectionState()).toBe("reconnecting");
+    client.close();
+  });
+
+  it("repeated getToken() timeouts surface unreachable", () => {
+    const { client, runTimers } = deferred({ authUnreachableAfterAttempts: 2 });
+    client.connect();
+    runTimers(); // deadline 1
+    runTimers(); // redial
+    runTimers(); // deadline 2
+    expect(client.getAuthState()).toBe("unreachable");
+    client.close();
+  });
+});

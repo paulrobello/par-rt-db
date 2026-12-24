@@ -279,8 +279,12 @@ spinner. The client keeps retrying in the background — the state is a
 signal, not a stop — and an `authOk`, a credential rejection, or a fresh
 `connect()` / `setToken()` clears it.
 
-Each dial has 15 seconds to reach `authOk`. A socket that stays silent past
-that is dropped and redialed with backoff, like any other close.
+Each attempt has 15 seconds to reach `authOk`, counting the time `getToken`
+takes. A token callback that has not settled, or a socket that stays silent,
+fails the attempt, which is retried with backoff like any other close and
+counts toward `"unreachable"`. A token that arrives late is ignored and
+`getToken` is called again, so finish an interactive prompt that can take
+longer than that before calling `connect()`.
 
 A handshake `authErr` is a credential rejection only for `UNAUTHORIZED` and
 `FORBIDDEN` (as is a `4401` close): the client lands `"unauthenticated"` and

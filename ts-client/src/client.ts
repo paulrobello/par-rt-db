@@ -91,7 +91,8 @@ export type ConnectionState = "idle" | "connecting" | "connected" | "reconnectin
  * `"unreachable"`: the auth endpoint could not be reached — the socket kept
  * closing before the auth handshake settled (neither `authOk` nor a
  * credential rejection) for `authUnreachableAfterAttempts` consecutive
- * attempts. An `authErr` with a code other than `UNAUTHORIZED`/`FORBIDDEN`
+ * attempts. An attempt that runs out its deadline, even while `getToken` is
+ * still pending, counts too. An `authErr` with a code other than `UNAUTHORIZED`/`FORBIDDEN`
  * (rate limit, unknown database, ...) counts as such an attempt. The
  * client keeps retrying in the background (the outage or the origin
  * misconfiguration may heal), but apps can now render "sign-in unavailable"
@@ -115,6 +116,10 @@ export interface RtDbClientOptions {
   db: string;
   /**
    * Callback to fetch the authorization token dynamically for token mode.
+   * The 15 s handshake deadline covers this callback and the handshake that
+   * follows: an attempt that exceeds it is retried with backoff, `getToken` is
+   * called again, and the late result is ignored. An interactive prompt that
+   * can outlast the deadline must be completed before `connect()`.
    */
   getToken?: () => string | null | Promise<string | null>;
   /**
@@ -285,8 +290,11 @@ export class RtDbClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPongAt = 0;
-  /** Deadline for the current dial to reach `authOk`. */
+  /** Deadline for the current attempt, `getToken` included, to reach `authOk`. */
   private authTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Generation of the attempt `authTimer` still bounds; an injected clear may
+   * not stop the callback. */
+  private authAttempt: number | null = null;
   /**
    * SEC-001 phase 2: true when no `getToken` was supplied — the browser's
    * HttpOnly session cookie authenticates the WS upgrade, so the client dials
@@ -1018,6 +1026,8 @@ export class RtDbClient {
     this.clearTimers();
     this.detachSocket(1000, "reopen");
     const gen = ++this.generation;
+    // Armed before any user code runs, so a close() from there clears it.
+    this.armAuthTimer(gen);
     this.setConnState(this.reconnectAttempt === 0 ? "connecting" : "reconnecting");
     // SEC-001 phase 2: cookie mode (no `getToken`) — dial immediately and send a
     // tokenless Auth; the browser's HttpOnly `rtdb_session` cookie authenticates
@@ -1071,6 +1081,7 @@ export class RtDbClient {
       return;
     }
     if (token == null && !this.cookieMode) {
+      this.clearAuthTimer();
       // No credential (initial connect without a token, or sign-out): do not
       // dial a socket — that would spin the reconnect loop forever. Land
       // unauthenticated/idle so an explicit connect() can revive later.
@@ -1081,16 +1092,6 @@ export class RtDbClient {
     }
     const socket = this.factory(`${httpToWs(this.options.url)}/sync`);
     this.socket = socket;
-    // An open but silent peer never fires onclose, and connect() is a no-op
-    // while "connecting", so an unbounded handshake could never be retried.
-    this.authTimer = this.setTimeoutImpl(() => {
-      if (this.socket !== socket || this.connState === "connected") {
-        return;
-      }
-      // A dead peer may never complete the close handshake: do not wait for it.
-      this.detachSocket(CLOSE_APP_DROP, "auth timeout");
-      this.handleClose(CLOSE_APP_DROP);
-    }, AUTH_TIMEOUT_MS);
     // Keep a surfaced "unreachable" across retry dials — flipping back to
     // "authenticating" one backoff after the signal would erase it. Only a
     // authOk, a credential rejection, or a fresh connect()/setToken() clears it.
@@ -1100,6 +1101,7 @@ export class RtDbClient {
 
     socket.onopen = () => {
       if (this.token == null && !this.cookieMode) {
+        this.clearAuthTimer();
         this.setAuthState("unauthenticated");
         this.setConnState("idle");
         this.detachSocket(1000, "no token");
@@ -1123,6 +1125,22 @@ export class RtDbClient {
     socket.onerror = () => {
       this.socket?.close(CLOSE_APP_DROP, "error");
     };
+  }
+
+  /** A pending `getToken` and a silent peer fire no event, and connect() is a
+   * no-op while "connecting", so an unbounded attempt could never be retried. */
+  private armAuthTimer(gen: number): void {
+    this.authAttempt = gen;
+    this.authTimer = this.setTimeoutImpl(() => {
+      if (this.authAttempt !== gen || gen !== this.generation || this.connState === "connected") {
+        return;
+      }
+      // A token that settles from here on must not open a socket.
+      this.generation++;
+      // A dead peer may never complete the close handshake: do not wait for it.
+      this.detachSocket(CLOSE_APP_DROP, "auth timeout");
+      this.handleClose(CLOSE_APP_DROP);
+    }, AUTH_TIMEOUT_MS);
   }
 
   private handleMessage(data: unknown): void {
@@ -1659,6 +1677,7 @@ export class RtDbClient {
   }
 
   private clearAuthTimer(): void {
+    this.authAttempt = null;
     if (this.authTimer) {
       this.clearTimeoutImpl(this.authTimer);
       this.authTimer = null;

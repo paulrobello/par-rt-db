@@ -23,6 +23,8 @@ references in server entries are relative to `server/src/`.
 
 - **A request body that is not valid JSON answers `invalid JSON body`**: every JSON route except `PATCH /admin/token/{id}` echoed the parser's text. A well-formed body with a wrong field still names the field.
 
+- **ts-client bounds `getToken`**: a token callback that never settled left the client `connecting` forever, on redials too. The 15 s handshake deadline now covers the callback, and an attempt that exceeds it is retried with backoff. A prompt that can take longer than 15 s must finish before `connect()`, or `getToken` is called again.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

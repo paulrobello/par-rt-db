@@ -1,7 +1,7 @@
 export const DEFAULT_BACKOFF = { baseMs: 500, maxMs: 15_000 };
 export const DEFAULT_HEARTBEAT_MS = 20_000;
 export const DEFAULT_AUTH_UNREACHABLE_AFTER = 5;
-/** How long one dial may take to reach `authOk` before it is dropped. */
+/** How long one attempt, `getToken` included, may take to reach `authOk`. */
 export const AUTH_TIMEOUT_MS = 15_000;
 /**
  * App-range close code we use for the drops WE initiate (heartbeat timeout,
