@@ -80,10 +80,10 @@ internal class WsConnection private constructor(private val ws: WebSocket, overr
             val builder = http.newWebSocketBuilder()
             for ((k, v) in headers) builder.header(k, v)
             val opening = builder.buildAsync(uri, Listener(ch))
-            // Cancelling the JDK's future does not stop the upgrade, so a socket that opens late is aborted.
+            // A cancellation can land after the socket opened but before this coroutine resumed.
             val ws =
                 try {
-                    opening.copy().await()
+                    opening.await()
                 } catch (e: Throwable) {
                     opening.whenComplete { late, _ -> late?.abort() }
                     throw e
