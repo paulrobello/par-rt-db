@@ -533,16 +533,16 @@ class RtDbClient:
             sub.subscribed = True
         for mp in list(self._pending_mut.values()):
             if not mp.sent:
-                await self._send(mp.frame)
                 mp.sent = True
+                await self._send(mp.frame)
         for sp in list(self._pending_sched.values()):
             if not sp.sent:
-                await self._send(sp.frame)
                 sp.sent = True
+                await self._send(sp.frame)
         for wp in list(self._pending_wf.values()):
             if not wp.sent:
-                await self._send(wp.frame)
                 wp.sent = True
+                await self._send(wp.frame)
         # ENH-015: replay one join per joined room, using the latest join_state
         # (a pre-auth update_presence advances it, so the replay stays fresh).
         for room in list(self._presence_by_room):
@@ -741,9 +741,11 @@ class RtDbClient:
 
     async def _dispatch_send(self, key: str, table: dict[str, Any]) -> None:
         entry = table[key]
-        if self._state is ConnectionState.CONNECTED:
-            await self._send(entry.frame)
+        if self._state is ConnectionState.CONNECTED and not entry.sent:
+            # Claimed before the await: the flush must not send it a second
+            # time, and a drop while blocked in send must reject it.
             entry.sent = True
+            await self._send(entry.frame)
         # else: queued; ``_flush_on_auth`` sends it on the next authOk.
 
     async def schedule(

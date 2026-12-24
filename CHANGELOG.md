@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **The Python client sends a call once when it is made during the post-auth flush** (PY-F5): a frame was marked sent only after its send returned, so the flush and the caller could both send it. It is now claimed first, which also means a call blocked in send when the connection drops is rejected instead of left waiting (PY-U1).
+
 - **A result the Python subscription's model rejects no longer drops the connection** (PY-F4): the validation error escaped into the session, stranding in-flight calls and redialing forever. It now goes to that subscription alone, which recovers on its next valid result, and every session error rejects in-flight calls.
 
 - **A raising `get_token` no longer kills the Python client** (PY-F3): one exception ended the driver task silently, leaving status `reconnecting` and queued calls waiting forever. It is now logged and retried with the same backoff as a failed dial.
