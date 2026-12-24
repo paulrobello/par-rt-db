@@ -750,10 +750,11 @@ dockerfile-stub-check:
 backup-persistence-check:
 	./scripts/backup-persistence-check.sh
 
-# Proves dev-db-clean.sql's merge-fixture section on the live dev Postgres:
-# seeds throwaway pattern-matching rows + a non-matching sentinel, runs the
-# real clean, asserts zero fixtures remain and the sentinel survives. Runs
-# after `test` in checkall, so the dev db (dev-db-up) is guaranteed up.
+# Proves dev-db-clean.sql in a throwaway database on the dev Postgres: seeds a
+# test schema, pattern-matching rows and a non-matching sentinel, runs the real
+# clean, asserts the fixtures are gone and the sentinel survives. The shared
+# rtdb database is only read. Runs after `test` in checkall, so the dev db is up
+# and bootstrapped.
 dev-db-clean-check:
 	./scripts/dev-db-clean-check.sh
 

@@ -1996,7 +1996,7 @@ run.
 | 17. `test` | The full suite across all ten packages, against the dev Postgres. | `make test` |
 | 18. `rust-client-check-features` | The rust-client library **and** its test targets compile under every meaningful feature combination, not just `--all-features`. | `make rust-client-check-features` |
 | 19. `publish-check` | Release artifacts validate in dry-run — crates.io packaging, the npm tarball, the Python distributions — and the versioned manifests agree (the lockstep check). The release workflow's verify job reruns it on `main` before any publish. | `make publish-check` |
-| 20. `dev-db-clean-check` | Proves `dev-db-clean.sql`'s merge-fixture section on the live dev Postgres: seeds throwaway pattern-matching rows plus a non-matching sentinel, runs the real clean, asserts zero fixtures remain and the sentinel survives. Runs after `test`, so the dev db is guaranteed up. | `make dev-db-clean-check` |
+| 20. `dev-db-clean-check` | Proves `dev-db-clean.sql` in a throwaway database on the dev Postgres: seeds a test schema, pattern-matching rows and a non-matching sentinel, runs the real clean, asserts the fixtures are gone and the sentinel survives. The shared `rtdb` database is only read, so a test run in another session is unaffected. Runs after `test`, so the dev db is guaranteed up. | `make dev-db-clean-check` |
 
 Never `--no-verify` past the gate. If you do, fix the gate before anything
 else.
