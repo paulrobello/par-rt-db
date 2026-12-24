@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
+import { InMemoryRtDbClient } from "../src/in_memory/store.js";
 
 const authOk = { type: "authOk", user: { kind: "machine", email: null, name: null } };
 const unauthorized = { type: "authErr", error: { code: "UNAUTHORIZED", message: "no" } };
@@ -265,3 +266,60 @@ describe("round-7 client lifecycle", () => {
     },
   );
 });
+
+describe("round-7 in-memory idempotency", () => {
+  const start = (retry?: object) =>
+    ({
+      steps: [
+        {
+          op: "startWorkflow",
+          spec: { name: "w", steps: [{ txn: { steps: [] }, ...(retry ? { retry } : {}) }] },
+        },
+      ],
+    }) as never;
+  const full = { maxAttempts: 2, initialRetryMs: 1000, maxRetryMs: 60000 };
+
+  it("F19: omitted retry delays fingerprint like the explicit defaults", async () => {
+    const db = new InMemoryRtDbClient();
+    const first = await db.mutate(start({ maxAttempts: 2 }), { idempotencyKey: "k" });
+    await expect(db.mutate(start(full), { idempotencyKey: "k" })).resolves.toEqual(first);
+  });
+
+  it("F19: the defaults are filled inside nested schedule and workflow txns", async () => {
+    const db = new InMemoryRtDbClient();
+    const nested = (retry: object) =>
+      ({
+        steps: [
+          {
+            op: "startWorkflow",
+            spec: {
+              name: "outer",
+              steps: [
+                { txn: { steps: [{ op: "schedule", when: { afterMs: 1 }, txn: start(retry) }] } },
+              ],
+            },
+          },
+        ],
+      }) as never;
+    await db.mutate(nested({ maxAttempts: 2 }), { idempotencyKey: "k" });
+    await db.mutate(nested(full), { idempotencyKey: "k" });
+  });
+
+  it("F19: a wholly omitted retry stays distinct from an explicit policy, as on the server", async () => {
+    const db = new InMemoryRtDbClient();
+    await db.mutate(start(), { idempotencyKey: "k" });
+    await expect(
+      db.mutate(start({ maxAttempts: 3, initialRetryMs: 1000, maxRetryMs: 60000 }), {
+        idempotencyKey: "k",
+      }),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_MISMATCH" });
+  });
+
+  it("an empty idempotency key is no key", async () => {
+    const db = new InMemoryRtDbClient();
+    await db.mutate(start({ maxAttempts: 2 }), { idempotencyKey: "" });
+    await db.mutate(start({ maxAttempts: 4 }), { idempotencyKey: "" });
+  });
+});
+
+describe("round-7 offline queue keys", () => {});
