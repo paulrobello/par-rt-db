@@ -36,6 +36,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin in-memory idempotency treats `-0` and integers past 64 bits as the server does** (F14): they were left in integer form, so a retry the server replays answered `IDEMPOTENCY_MISMATCH` in memory.
 
+- **Kotlin `close()` during `connect()` no longer leaves a live socket** (F16): `connect()` stored the new session on a closed client and returned normally, and later requests hung. It now closes the session and throws `IllegalStateException`.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

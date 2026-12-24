@@ -134,8 +134,18 @@ class RtDbWsClient(
     suspend fun connect() {
         synchronized(lock) { check(!closed) { "client is closed" }; check(manager == null) { "already connected" } }
         val c = establish()
-        synchronized(lock) { conn = c }
-        manager = scope.launch { run(c) }
+        val closedMeanwhile =
+            synchronized(lock) {
+                if (!closed) {
+                    conn = c
+                    manager = scope.launch { run(c) }
+                }
+                closed
+            }
+        if (closedMeanwhile) {
+            withContext(NonCancellable) { c.close() }
+            error("client is closed")
+        }
     }
 
     /** Closes the connection, ends every subscription flow normally and cancels the manager. */
