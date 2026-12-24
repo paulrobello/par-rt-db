@@ -1621,7 +1621,10 @@ move — no behavior changed.
   to 32 at a time) while one webhook's rows stay in order. A webhook with
   `enabled=false` is skipped, so its queued rows stay pending until it is
   re-enabled. Each POST carries `X-Rtdb-Delivery-Id` (the outbox row id),
-  stable across retries, as the receiver's dedupe key. Delivery re-applies the
+  stable across retries, as the receiver's dedupe key. The payload's `owner` is
+  the acting user, as in the op feed and the audit log, not the row's
+  `ownerField` value: a receiver that needs the row owner reads the document.
+  Delivery re-applies the
   URL policy, so with `RTDB_WEBHOOK_ALLOW_HTTP=false` an existing http or
   private-IP webhook fails with "delivery blocked" instead of being called.
 

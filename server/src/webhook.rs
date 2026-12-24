@@ -160,8 +160,9 @@ fn op_kind_name(kind: OpKind) -> &'static str {
 
 /// The JSON body POSTed to each registered webhook URL. Shape matches
 /// `op_feed::OpEvent` (`{db, table, docId, kind, ts, owner}`, camelCase) plus a
-/// `source` tag indicating which committer tap produced it (`"mutate"` or
-/// `"scheduled"`). The body carries no `seq`/`feedEpoch`; the stable per-delivery
+/// `source` tag indicating which committer arm produced it (`"mutate"`,
+/// `"scheduled"`, `"workflow"`, `"ttl"`, `"migrate"`, `"merge"`, `"bulk"` or
+/// `"purge"`). The body carries no `seq`/`feedEpoch`; the stable per-delivery
 /// identifier is the `X-Rtdb-Delivery-Id` request header (the outbox row id).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +173,9 @@ pub struct WebhookPayload {
     pub doc_id: String,
     pub kind: String,
     pub ts: i64,
+    /// The user who made the write, never the row's `ownerField` value: the
+    /// same meaning as in the op feed and the audit log. `None` for machine
+    /// tokens, the admin key and system writes.
     pub owner: Option<String>,
     pub source: &'static str,
 }
