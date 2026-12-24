@@ -410,6 +410,8 @@ class RtDbClient:
             # rather than tear down the client. logger.exception surfaces the
             # traceback so a real defect isn't silently swallowed (QA-005).
             _logger.exception("ws session error; scheduling reconnect (gen=%s)", gen)
+            self._ws = None
+            self._reject_inflight("connection closed before acknowledgment")
             await self._schedule_reconnect(gen)
 
     async def _await_auth(self, ws: Connection, gen: int) -> str:
@@ -643,10 +645,20 @@ class RtDbClient:
             return
         # Reconcile: the authoritative result supersedes any in-flight overlay;
         # record it as the new projection base (raw — pre-model-validation).
-        sub.server_last = msg.result
         sub.optimistic_active = False
-        sub.value = parse_result(sub.model, sub.terminal, msg.result)
-        sub.version += 1
+        try:
+            value = parse_result(sub.model, sub.terminal, msg.result)
+        except Exception as e:
+            # One subscription's model mismatch must not tear down the shared
+            # session. No projection base until a result validates again.
+            _logger.warning("ws result for %s rejected by its model", sub.query_id, exc_info=True)
+            sub.server_last = None
+            sub.error = RtDbError(ErrorCode.INTERNAL, f"result rejected by model: {e}")
+        else:
+            sub.server_last = msg.result
+            sub.error = None
+            sub.value = value
+            sub.version += 1
         self._notify(sub)
 
     def _on_subscribe_err(self, msg: Any) -> None:

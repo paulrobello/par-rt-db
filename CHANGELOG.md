@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **A result the Python subscription's model rejects no longer drops the connection** (PY-F4): the validation error escaped into the session, stranding in-flight calls and redialing forever. It now goes to that subscription alone, which recovers on its next valid result, and every session error rejects in-flight calls.
+
 - **A raising `get_token` no longer kills the Python client** (PY-F3): one exception ended the driver task silently, leaving status `reconnecting` and queued calls waiting forever. It is now logged and retried with the same backoff as a failed dial.
 
 - **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
