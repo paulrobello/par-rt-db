@@ -29,6 +29,8 @@ references in server entries are relative to `server/src/`.
 
 - **Python client joins each room and feed once per session**: one added while the post-auth replay was running could be joined twice, and `leave_presence` in that window dropped the connection with a `KeyError`. A room, feed or query dropped during the replay is no longer left subscribed on the server, and a presence update made before the join is sent now travels in the join.
 
+- **Swift client refuses an unencodable presence state**: a value JSON cannot carry, such as `.double(.nan)`, made every session's replay fail, so the client reconnected forever. The room's handles now get `.rejected` with `BAD_REQUEST`.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

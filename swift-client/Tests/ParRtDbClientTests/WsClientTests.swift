@@ -47,7 +47,18 @@ actor FakeTransport: WebSocketTransport {
         connectedUrls.append(url)
     }
 
+    private var failingSendMarker: String?
+
+    /// Make the next `send` of a frame containing `marker` throw.
+    func failNextSend(containing marker: String) {
+        failingSendMarker = marker
+    }
+
     func send(_ text: String) async throws {
+        if let marker = failingSendMarker, text.contains(marker) {
+            failingSendMarker = nil
+            throw TransportCloseError(code: nil)
+        }
         sent.append(text)
     }
 

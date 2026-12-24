@@ -11,7 +11,8 @@ public enum PresenceSnapshot: Equatable, Sendable {
     case pending
     /// The latest member list from a `presenceSnapshot`.
     case members([PresenceMember])
-    /// The server rejected the join (e.g. presence not enabled).
+    /// The server rejected the join (e.g. presence not enabled), or the
+    /// client refused a `state` it cannot encode (`.badRequest`).
     case rejected(RtDbError)
 }
 
@@ -110,12 +111,19 @@ extension RtDbClient {
     /// replayed on the next successful auth — the same gate as `subscribe`.
     /// Stopping the returned handle's stream stops listening but does NOT
     /// leave the room; call `leavePresence(room:)` for that, mirroring the TS
-    /// client where the returned unsubscribe only removes the listener.
+    /// client where the returned unsubscribe only removes the listener. A
+    /// `state` that cannot be encoded (a non-finite number) is not joined: the
+    /// returned handle is `.rejected` and its stream finishes.
     public func presence(room: String, state: JSONValue? = nil) async -> PresenceHandle {
         let (stream, continuation) = AsyncStream<PresenceSnapshot>.makeStream(
             of: PresenceSnapshot.self, bufferingPolicy: .bufferingNewest(16)
         )
         let sink = PresenceSink(box: LatestPresenceBox(.pending), continuation: continuation)
+        if let error = Self.presenceEncodingError(.presence(room: room, state: state)) {
+            sink.deliver(.rejected(error))
+            sink.finish()
+            return PresenceHandle(box: sink.box, stream: stream)
+        }
         continuation.onTermination = { [weak self] _ in
             Task { await self?.dropPresenceListener(room: room, sinkId: sink.id) }
         }
@@ -164,17 +172,26 @@ extension RtDbClient {
     /// member stays in the room); nil means no expiry. Pass a value for a
     /// heartbeat-style refresh, nil for a plain update. While disconnected
     /// the frame is not sent — the cached state above rides the next join
-    /// replay, which re-joins with the freshest value.
+    /// replay, which re-joins with the freshest value. A `state` that cannot
+    /// be encoded is dropped, keeping the previous one, and the room's handles
+    /// receive `.rejected`.
     public func updatePresence(room: String, state: JSONValue, ttlMs: UInt64? = nil) async {
         guard var entry = presenceRooms[room] else { return }
+        let update = ClientMessage.presenceState(room: room, state: state, ttlMs: ttlMs)
+        if let error = Self.presenceEncodingError(update) {
+            // Not stored in `latest`: the membership still stands, and deltas
+            // fold only onto a `.members` view.
+            for sink in entry.sinks {
+                sink.deliver(.rejected(error))
+            }
+            return
+        }
         entry.state = state
         presenceRooms[room] = entry
         // Relay only while joined on this session (rust's Cmd::PresenceUpdate
         // arm checks `sent_rooms`).
         if sentPresenceRooms.contains(room), let transport = currentTransport, self.state == .connected {
-            await sendBestEffort(
-                "presenceState", .presenceState(room: room, state: state, ttlMs: ttlMs), on: transport
-            )
+            await sendBestEffort("presenceState", update, on: transport)
         }
     }
 
@@ -196,6 +213,17 @@ extension RtDbClient {
         // must not fire on the next session — the room was never joined there.
         if sentPresenceRooms.remove(room) != nil, let transport = currentTransport, state == .connected {
             await sendBestEffort("leavePresence", .leavePresence(room: room), on: transport)
+        }
+    }
+
+    /// Checked before a state is cached: an unencodable one that reaches the
+    /// replay reads as a dead socket on every session.
+    private static func presenceEncodingError(_ message: ClientMessage) -> RtDbError? {
+        do {
+            _ = try frame(message)
+            return nil
+        } catch {
+            return RtDbError(code: .badRequest, message: "presence state cannot be encoded: \(error)")
         }
     }
 
