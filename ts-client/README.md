@@ -309,6 +309,13 @@ const [{ id }] = (await db.mutate(
 )) as [{ id: string }];
 ```
 
+An `idempotencyKey` makes a mutation safe to retry. The server fingerprints the
+transaction: while the key is live (5 minutes by default), the same key with the
+same transaction replays the first result, and the same key with a different
+transaction applies nothing and fails with `IDEMPOTENCY_MISMATCH` (HTTP 409).
+`mutate()` throws it, `mutateBatch()` returns it in that entry's slot, and
+`InMemoryRtDbClient` behaves the same way.
+
 Beyond the `collect`/`take` queries above, the builder carries `first()`,
 `unique()`, `count()`, `distinct()`, `aggregate(op, groupBy?)`, and
 `paginate(cursor, n)` — plus `.filter(expr)`, an `eq`/`neq`/`gt`/`gte`/`lt`/

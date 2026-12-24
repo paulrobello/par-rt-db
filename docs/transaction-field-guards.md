@@ -74,11 +74,12 @@ An equality assertion does not impose a time deadline. Combine it with
 The existing deadline checks apply after queue wait and at the final commit
 decision, including asynchronous SQL work.
 
-Existing idempotency semantics remain unchanged: reusing a key replays its
-cached successful result instead of executing the transaction again. The server
-does not fingerprint transaction bodies. A caller must use the same key only
-for the same operation, and still validate current authority before subsequent
-operations. A guard does not hold authority across separate requests.
+Existing idempotency semantics remain unchanged: reusing a key with the same
+transaction replays its cached successful result instead of executing the
+transaction again. The server fingerprints the transaction, guards included, so
+reusing a live key with a different one answers `IDEMPOTENCY_MISMATCH` (HTTP
+409) and applies nothing. A caller must still validate current authority before
+subsequent operations. A guard does not hold authority across separate requests.
 
 Normal transaction accounting, read-only freeze behavior and idempotency
 metadata still apply to a transaction containing only guards. The step itself

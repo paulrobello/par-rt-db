@@ -491,9 +491,11 @@ export class RtDbClient {
    * `opts.idempotencyKey` is an idempotency key, not a display/tracking id:
    * supply the *same* value again to safely retry a mutation whose result you
    * never received (e.g. after a dropped connection) instead of double-applying
-   * it. The server does not fingerprint the transaction body, so reusing a key
-   * for a different mutation replays the first one's cached result. Omit it for
-   * ordinary at-most-once calls (today's default behavior).
+   * it. The server fingerprints the transaction. While the key is live (5
+   * minutes by default), the same key with the same transaction replays the
+   * first result, and the same key with a different transaction applies nothing
+   * and rejects with code `IDEMPOTENCY_MISMATCH`. Omit it for ordinary
+   * at-most-once calls (today's default behavior).
    *
    * `opts.mutId` is a deprecated alias for `opts.idempotencyKey` and remains
    * accepted for backwards compatibility; it is unrelated to the wire-only

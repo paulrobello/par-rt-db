@@ -286,16 +286,12 @@ export class RtDbHttpClient {
   }
 
   /**
-   * `opts.idempotencyKey` is an idempotency key, not a display/tracking id:
-   * supply the *same* value again to safely retry a mutation whose result you
-   * never received instead of double-applying it. The server does not
-   * fingerprint the transaction body, so reusing a key for a different
-   * mutation replays the first one's cached result. Omit it for ordinary
-   * one-shot calls.
-   *
-   * `opts.mutId` is a deprecated alias for `opts.idempotencyKey` and remains
-   * accepted for backwards compatibility; it is unrelated to the wire-only
-   * `mutId` reply-correlation field used on the WS transport.
+   * Executes independent transactions in one request (`POST /api/mutate-batch`);
+   * each outcome lands in its own slot, in input order, and one failure does
+   * not roll back the others. Each entry's `idempotencyKey` follows the same
+   * rule as {@link mutate}, except that a key reused with a different
+   * transaction becomes that slot's `{ok:false,error}` with code
+   * `IDEMPOTENCY_MISMATCH` instead of a throw.
    */
   async mutateBatch(
     txns: Array<{ txn: TransactionJson; idempotencyKey?: string }>,
@@ -323,9 +319,21 @@ export class RtDbHttpClient {
     );
   }
 
-  /** Executes one transaction (`POST /api/mutate`). `opts.idempotencyKey`
-   * makes the call safely retryable: supplying the same key replays the first
-   * result instead of double-applying. */
+  /**
+   * Executes one transaction (`POST /api/mutate`).
+   *
+   * `opts.idempotencyKey` is an idempotency key, not a display/tracking id:
+   * supply the *same* value again to safely retry a mutation whose result you
+   * never received instead of double-applying it. The server fingerprints the
+   * transaction. While the key is live (5 minutes by default), the same key
+   * with the same transaction replays the first result, and the same key with a
+   * different transaction applies nothing and throws `RtDbError` with code
+   * `IDEMPOTENCY_MISMATCH` (HTTP 409). Omit it for ordinary one-shot calls.
+   *
+   * `opts.mutId` is a deprecated alias for `opts.idempotencyKey` and remains
+   * accepted for backwards compatibility; it is unrelated to the wire-only
+   * `mutId` reply-correlation field used on the WS transport.
+   */
   async mutate(
     txn: TransactionJson,
     opts?: {
