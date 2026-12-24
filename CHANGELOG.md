@@ -17,6 +17,10 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
+
+- **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
+
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
 
 - **An owner-scoped change feed now delivers the removal of the token's own rows** (RT-421): deletes were all omitted, so a scoped consumer kept phantom rows for good while `nextSeq` advanced past them. The log records each row's previous `ownerField` (new server-side column `changes.pre_owner`, added in place to existing databases, never serialized); deletes and reassignments away from the scope arrive as `delete` with no doc. TTL expiry on a table with `onDelete` children now reaches the change feed at all: that reaper branch published taps but wrote no log rows, and each expired row and its cascade now commit in one transaction. Deletes logged before this release stay omitted from scoped feeds.

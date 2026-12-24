@@ -701,6 +701,7 @@ class RtDbClient:
             RtDbError: The server's ``mutateErr`` envelope, or rejection when
                 the client is closed.
         """
+        self._raise_if_closed()
         self._counter += 1
         mid = f"mut-{self._counter}"
         txn_dict = txn.model_dump(by_alias=True, mode="json")
@@ -715,6 +716,11 @@ class RtDbClient:
         self._pending_mut[mid] = _MutPending(fut, frame, id=mid)
         await self._dispatch_send(mid, self._pending_mut)
         return await fut
+
+    def _raise_if_closed(self) -> None:
+        # Nothing flushes or rejects a call registered after close().
+        if self._state is ConnectionState.CLOSED:
+            raise RtDbError(ErrorCode.INTERNAL, "client closed")
 
     async def _dispatch_send(self, key: str, table: dict[str, Any]) -> None:
         entry = table[key]
@@ -794,6 +800,7 @@ class RtDbClient:
         self, kind: Literal["list"], *, status: WorkflowStatus | None = ...
     ) -> list[WorkflowInfo]: ...
     async def _wf_op(self, kind: str, **fields: Any) -> Any:
+        self._raise_if_closed()
         self._counter += 1
         wid = f"wf-{self._counter}"
         frame = _build_wf_frame(kind, wid, fields)
@@ -816,6 +823,7 @@ class RtDbClient:
     @overload
     async def _sched_op(self, kind: Literal["list"]) -> list[ScheduleInfo]: ...
     async def _sched_op(self, kind: str, **fields: Any) -> Any:
+        self._raise_if_closed()
         self._counter += 1
         sid = f"sch-{self._counter}"
         frame = _build_sched_frame(kind, sid, fields)
