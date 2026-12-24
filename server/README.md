@@ -340,9 +340,9 @@ packages — see the root `Makefile` for the full target list):
 ```sh
 make dev-db-up        # start dev Postgres on 127.0.0.1:55434 (required for tests)
 make dev-db-down      # stop it
-make dev-db-clean     # drop leaked test databases (pattern-scoped, safe)
+make dev-db-clean     # delete all test databases, other sessions' included: only when no tests run
 make test             # dev-db-up, then the full test suite
-make checkall         # the full gate: env-drift-check, dockerfile-stub-check, backup-persistence-check, hostname-leak-check, cli-docs-check, docs-api, fmt-check, lint, typecheck, test, rust-client-check-features
+make checkall         # the full gate; stages: ../README.md#verification-gates
 make fmt              # apply formatting
 make lint             # clippy + biome + ruff + go vet, -D warnings
 make typecheck        # cargo check + tsc + pyright + go vet

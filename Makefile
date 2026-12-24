@@ -57,7 +57,7 @@ endef
 SWIFTFORMAT_VERSION = 0.64.8
 SWIFTLINT_VERSION = 0.65.1
 
-.PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-ci checkall-cached dev-db-up dev-db-down dev-db-clean dev-db-clean-check \
+.PHONY: clean build test lint fmt fmt-check typecheck checkall checkall-ci checkall-cached dev-db-up dev-db-down dev-db-clean dev-db-clean-check dev-db-startup-check \
 	pre-commit pre-commit-update ts-dist-preflight ts-client-build ts-client-install dashboard-install \
 	dashboard-test \
 	python-client-install python-client-test python-client-lint python-client-fmt \
@@ -158,21 +158,21 @@ typecheck: ts-dist-preflight ts-client-build
 	$(call kgradle,compileKotlin compileTestKotlin)
 	$(call SWIFT_IF_DARWIN,swift build)
 
+# Starts Postgres and nothing else: the dev database is shared across sessions,
+# so a test-shaped name never proves a database is unused.
 dev-db-up:
 	$(COMPOSE_DEV) up -d --wait
-	@leaked=$$(psql "$(RTDB_TEST_DATABASE_URL)" -t -A -c \
-		"SELECT count(*) FROM rtdb_auth.databases WHERE name ~ '^t[0-9a-f]{32}$$'"); \
-	if [ "$$leaked" -gt 200 ]; then \
-		echo "dev-db: $$leaked leaked test databases (> 200) — registry walks stall merge_test; running scoped clean"; \
-		psql "$(RTDB_TEST_DATABASE_URL)" -f scripts/dev-db-clean.sql; \
-	fi
+
+dev-db-startup-check:
+	./scripts/dev-db-startup-check.sh
 
 dev-db-down:
 	$(COMPOSE_DEV) down
 
-# Drop leaked test schemas (db_t<uuid-v7>) from the dev rtdb DB. Tests create a
-# database per test and don't drop it, so the dev DB bloats over time; run this
-# periodically. Requires psql on PATH and the dev Postgres up (make dev-db-up).
+# Drops every test-shaped schema and row on the shared dev Postgres, including
+# those of a test run in another session. Run it by hand, only when no tests are
+# active. Killed test runs leave schemas behind, and a large pile of them stalls
+# merge_test. Requires psql on PATH and the dev Postgres up (make dev-db-up).
 dev-db-clean:
 	psql "$(RTDB_TEST_DATABASE_URL)" -f scripts/dev-db-clean.sql
 
@@ -785,7 +785,7 @@ hostname-leak-check:
 ts-dist-preflight:
 	./scripts/ts-dist-preflight.sh
 
-checkall: ts-dist-preflight env-drift-check changelog-check changelog-check-selftest dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check doc-path-check doc-path-check-selftest gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
+checkall: ts-dist-preflight dev-db-startup-check env-drift-check changelog-check changelog-check-selftest dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check doc-path-check doc-path-check-selftest gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
 	gen-spec-aggregate-terminals-check gen-spec-pagination-check gen-spec-validation-check gen-spec-cursor-encoding-check gen-spec-patch-semantics-check gen-spec-search-modes-check gen-spec-counter-ops-check gen-spec-filter-operators-check docs-api fmt-check lint typecheck test rust-client-check-features publish-check dev-db-clean-check
 	@mkdir -p target && echo "$(GATE_KEY)" > $(GATE_STAMP)
 
@@ -796,7 +796,7 @@ checkall: ts-dist-preflight env-drift-check changelog-check changelog-check-self
 # (rust-client-check-features), docs (docs-api), and swift (the swift-client
 # legs inside fmt-check/lint/typecheck/test) — so the CI-parity gate is
 # `checkall` itself (plus local-only extras CI does not run: changelog-check,
-# doc-path-check). The weekly jobs (coverage-weekly,
+# doc-path-check, dev-db-startup-check). The weekly jobs (coverage-weekly,
 # deps-audit-weekly) are excluded by design. On a non-Darwin host the Swift
 # legs skip loudly and CI's macOS `swift` job is the only coverage.
 checkall-ci: checkall

@@ -387,8 +387,10 @@ Common contributor symptoms:
   uniquely-named database per test for fast isolation, and `TestDb` drops it on
   `Drop` — cleanup is automatic, not manual. A bounded tail still leaks per
   test binary (a process that aborts before its cleanup worker drains, or a
-  name that escaped its `TestDb` wrapper), so run `make dev-db-clean`
-  periodically. It sweeps both patterns: per-test schemas (`db_t<uuid-v7>`) and
+  name that escaped its `TestDb` wrapper), and nothing removes it at startup. A
+  large pile stalls `merge_test`. Run `make dev-db-clean` when that happens, but
+  only while no tests are active in any session: it deletes live test databases
+  too. It sweeps both patterns: per-test schemas (`db_t<uuid-v7>`) and
   the semantics-corpus runner's per-case schemas (`sc_<case>_<hex>`), plus the
   matching `rtdb_auth` registry rows and stranded webhook deliveries. It is
   scoped to those patterns and never touches `rtdb`, `rtdb_auth`, or real
