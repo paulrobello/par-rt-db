@@ -216,4 +216,20 @@ class WsLifecycleTest {
             assertTrue(out.all { it == "waiting" }, "flows: $out")
         }
     }
+
+    @Test
+    fun `presence collected while reconnecting waits for replay`() = go {
+        val s = Sess()
+        val c = RtDbWsClient("ws://x", "app", { "t" }, opts(auth = 60_000), Net { n -> if (n == 1) s else Sess(authReply = false) })
+        c.connect()
+        s.drop()
+        delay(200)
+        val sub = async { runCatching { c.subscribe(Query(table = "items")).first() } }
+        val pres = async { runCatching { c.presence("lobby").first() } }
+        delay(300)
+        val a = sub.isActive
+        val p = if (pres.isActive) "waiting" else pres.await().toString()
+        c.close()
+        assertEquals("subscribe waiting=true presence=waiting", "subscribe waiting=$a presence=$p")
+    }
 }

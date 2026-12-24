@@ -48,6 +48,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin `subscribe` and `watchChanges` survive a send on a dying socket** (F19): the transports throw a plain `IOException` there, which ended the flow instead of waiting for the replay.
 
+- **Kotlin `presence` collected while reconnecting waits for the replay** (F20): the failed join send ended the flow.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

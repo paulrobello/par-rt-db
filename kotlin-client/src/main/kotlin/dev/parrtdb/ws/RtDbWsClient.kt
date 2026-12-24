@@ -621,7 +621,8 @@ class RtDbWsClient(
             }
             replay?.let { ch.trySend(it) }
             try {
-                if (first) send(ClientMessage.Presence(room, state))
+                // As in subscribe: a failed join send is fine while reconnecting, the replay re-sends it.
+                if (first) try { send(ClientMessage.Presence(room, state)) } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in ch) emit(v)
             } finally {
                 val lastOut = synchronized(lock) {
