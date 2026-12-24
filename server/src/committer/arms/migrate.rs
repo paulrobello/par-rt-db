@@ -129,7 +129,7 @@ pub(in crate::committer) async fn handle_migrate(
         ops: fx.ops.clone(),
         ..Default::default()
     };
-    crate::change_log::append(&mut tx, &schema_name, &write_set).await?;
+    crate::change_log::append(&mut tx, &schema_name, &derived, &write_set).await?;
     tx.commit().await?;
     ctx.schemas.put(&ctx.db, derived.clone()).await;
     // ARC-004: cross-replica schema-cache invalidation (same as push/restore).

@@ -159,7 +159,7 @@ pub(in crate::committer) async fn handle_merge_users(
                     Some(Some(&doc)),
                     Some(created_at),
                 );
-                crate::change_log::append(&mut tx, &pg_schema_name, &row_ws).await
+                crate::change_log::append(&mut tx, &pg_schema_name, &schema, &row_ws).await
             }
             .await;
             match outcome {

@@ -37,7 +37,7 @@ pub(crate) struct ChangesQuery {
 /// machines/agents; user-principal per-row filtering is future work). Op
 /// filtering uses the same `authorize_table` gate as every other executor
 /// surface — `tables: None` AND `Some([])` mean unrestricted — plus
-/// `op_visible_to_owner_scope` for an owner-scoped token. An impossible
+/// `scope_change_row` for an owner-scoped token. An impossible
 /// cursor (older than retention, or ahead of the log) is a typed
 /// `CURSOR_EXPIRED`, never an empty success — see the design spec.
 pub(crate) async fn changes_handler(
@@ -105,9 +105,7 @@ pub(crate) async fn changes_handler(
             page.ops
                 .into_iter()
                 .filter(|op| crate::auth::authorize_table(&principal_ctx, &op.table).is_ok())
-                .filter(|op| {
-                    op_visible_to_owner_scope(scoped_schema.as_deref(), &principal_ctx, op)
-                }),
+                .filter_map(|op| scope_change_row(scoped_schema.as_deref(), &principal_ctx, op)),
         );
         if ops.len() >= limit as usize {
             ops.truncate(limit as usize);
@@ -127,37 +125,39 @@ pub(crate) async fn changes_handler(
     }))
 }
 
-/// PA-008 (RT-291 / RT-294): whether a change-feed op is visible to the caller
-/// under its owner scope, for both the HTTP feed (`changes_handler`) and the WS
-/// durable feed (`ws_feed`). An unscoped/legacy context (callers load `schema`
-/// only when `ctx.owner_scope.is_some()`) sees every op — the historical
-/// behavior. A scoped token sees an op only when its table declares an
-/// `ownerField` (ownerless tables are refused, matching `/api/query`'s 403) AND
-/// the op's post-image carries that owner value equal to the scope. The log
-/// stores no pre-image, so ownership of an op with `doc: null` cannot be proven:
-/// all such ops are omitted, including deletes of the token's own rows. A row
-/// reassigned to another owner likewise just stops appearing.
-pub(crate) fn op_visible_to_owner_scope(
+/// PA-008 (RT-291 / RT-294): the change-feed op as the caller's owner scope
+/// sees it, for both the HTTP feed (`changes_handler`) and the WS durable feed
+/// (`ws_feed`). An unscoped context (callers load `schema` only when
+/// `ctx.owner_scope.is_some()`) sees every op unchanged. A scoped token never
+/// sees ops on tables without an `ownerField`. Otherwise an op whose post-image
+/// belongs to the scope passes unchanged; an op that took a row away from the
+/// scope (a delete, or a reassignment to another owner) becomes a `delete` with
+/// no doc, so the consumer drops its copy (RT-421); everything else is omitted,
+/// including rows logged before the pre-image owner was recorded.
+pub(crate) fn scope_change_row(
     schema: Option<&crate::schema::SchemaDef>,
     ctx: &crate::auth::PrincipalCtx,
-    op: &crate::change_log::ChangeRow,
-) -> bool {
+    op: crate::change_log::ChangeRow,
+) -> Option<crate::change_log::ChangeRow> {
     let (Some(schema), Some(scope)) = (schema, ctx.owner_scope.as_deref()) else {
-        return true;
+        return Some(op);
     };
-    let Some(table_def) = schema.tables.get(&op.table) else {
-        // An op on a table the schema no longer knows: a scoped token cannot
-        // establish ownership, so omit it (fail closed).
-        return false;
-    };
-    let Some(owner_field) = table_def.owner_field.as_deref() else {
-        // Ownerless table: refused for a scoped token (matches
-        // `authorize_owner_scope_table`); omit its ops from the feed.
-        return false;
-    };
-    op.doc
+    // A table the schema no longer knows, or one without an owner: fail closed.
+    let owner_field = schema.tables.get(&op.table)?.owner_field.as_deref()?;
+    let post_owner = op
+        .doc
         .as_ref()
         .and_then(|doc| doc.get(owner_field))
-        .and_then(|v| v.as_str())
-        == Some(scope)
+        .and_then(|v| v.as_str());
+    if post_owner == Some(scope) {
+        Some(op)
+    } else if op.pre_owner.as_deref() == Some(scope) {
+        Some(crate::change_log::ChangeRow {
+            kind: crate::change_log::kind_str(crate::txn::OpKind::Delete).to_string(),
+            doc: None,
+            ..op
+        })
+    } else {
+        None
+    }
 }

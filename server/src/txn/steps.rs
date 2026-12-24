@@ -529,15 +529,14 @@ pub(crate) async fn step_delete(
     if table_def.soft_delete {
         // FM-33: soft delete is a stamp, never a cascade trigger — a
         // soft-deleted parent leaves its children entirely untouched.
-        do_soft_delete(sctx.tx, sctx.pg_schema_name, table, id).await?;
+        let body = do_soft_delete(sctx.tx, sctx.pg_schema_name, table, id).await?;
         sctx.write_set.touch(table, id, OpKind::Delete);
         // Delete records no value: `after = None` marks it deleted so
         // `fan_out` always re-runs (deleted ⇒ affects). `before` is left
         // for the helper to freeze at the earliest capture if this same
         // id was touched earlier in the txn, and `created_at` likewise
         // (a delete never fetches the row).
-        sctx.write_set
-            .capture_doc(table, id, None, Some(None), None);
+        sctx.write_set.capture_delete(table, id, body);
     } else {
         // FM-33: a hard delete expands the app-level `onDelete` rules
         // (cascade/restrict/setNull) inside this same sqlx tx.

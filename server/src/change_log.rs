@@ -22,6 +22,7 @@ use sqlx::{PgConnection, PgPool};
 use crate::db::new_id;
 use crate::ddl::{ensure_module_table, pg_schema};
 use crate::error::RtDbError;
+use crate::schema::SchemaDef;
 use crate::txn::{OpKind, WriteSet};
 
 /// Default retention floor: rows kept per db when
@@ -93,9 +94,17 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
             doc_id     text NOT NULL,
             kind       text NOT NULL,
             doc        jsonb,
-            ts         bigint NOT NULL
+            ts         bigint NOT NULL,
+            pre_owner  text
         )"
         ),
+    )
+    .await?;
+    // Logs created before RT-421 lack the column; their rows keep NULL.
+    ensure_module_table(
+        pool,
+        db,
+        format!("ALTER TABLE \"{schema}\".changes ADD COLUMN IF NOT EXISTS pre_owner text"),
     )
     .await?;
     // The table=-filtered poll walks (table_name, seq) — without this index
@@ -163,6 +172,7 @@ pub async fn min_seq(pool: &PgPool, db: &str) -> Result<Option<i64>, RtDbError> 
 pub(crate) async fn append(
     tx: &mut PgConnection,
     pg_schema_name: &str,
+    schema_def: &SchemaDef,
     write_set: &WriteSet,
 ) -> Result<(), RtDbError> {
     if write_set.docs.is_empty() {
@@ -192,6 +202,7 @@ pub(crate) async fn append(
     let mut ids = Vec::with_capacity(count as usize);
     let mut kind_strs = Vec::with_capacity(count as usize);
     let mut docs = Vec::with_capacity(count as usize);
+    let mut pre_owners = Vec::with_capacity(count as usize);
     for (i, (table, id)) in write_set.docs.iter().enumerate() {
         let kind = last_kind
             .get(&(table.as_str(), id.as_str()))
@@ -203,6 +214,14 @@ pub(crate) async fn append(
         tables.push(table.as_str());
         ids.push(id.as_str());
         kind_strs.push(kind_str(kind));
+        let key = (table.clone(), id.clone());
+        pre_owners.push(
+            schema_def
+                .tables
+                .get(table)
+                .and_then(|def| def.owner_field.as_deref())
+                .and_then(|field| write_set.pre_image(&key)?.get(field)?.as_str()),
+        );
         docs.push(
             write_set
                 .doc_values
@@ -221,6 +240,7 @@ pub(crate) async fn append(
                 serde_json::json!({
                     "seq": seqs[i], "table": tables[i], "id": ids[i],
                     "kind": kind_strs[i], "doc": docs[i], "ts": ts,
+                    "preOwner": pre_owners[i],
                 })
             })
             .collect(),
@@ -229,11 +249,11 @@ pub(crate) async fn append(
         // The CASE matters: a missing doc key or a JSON null must land as SQL
         // NULL (no post-image), never as jsonb `null` — the consumer contract
         // is `doc IS NULL`.
-        "INSERT INTO \"{pg_schema_name}\".changes (seq, table_name, doc_id, kind, doc, ts)
+        "INSERT INTO \"{pg_schema_name}\".changes (seq, table_name, doc_id, kind, doc, ts, pre_owner)
          SELECT (r->>'seq')::bigint, r->>'table', r->>'id', r->>'kind',
                 (CASE WHEN r ? 'doc' AND jsonb_typeof(r->'doc') <> 'null'
                       THEN r->'doc' END),
-                (r->>'ts')::bigint
+                (r->>'ts')::bigint, r->>'preOwner'
          FROM jsonb_array_elements($1::jsonb) AS r"
     )))
     .bind(rows)
@@ -254,6 +274,10 @@ pub struct ChangeRow {
     pub kind: String,
     pub doc: Option<Value>,
     pub ts: i64,
+    /// The row's `ownerField` value before this write. Server-side only: it
+    /// scopes the feed for owner-scoped tokens and is never serialized.
+    #[serde(skip)]
+    pub pre_owner: Option<String>,
 }
 
 /// A page of ops strictly after `since` (oldest first), plus the two cursor
@@ -263,6 +287,16 @@ pub struct Page {
     pub ops: Vec<ChangeRow>,
     pub min_seq: Option<i64>,
 }
+
+type ChangeColumns = (
+    i64,
+    String,
+    String,
+    String,
+    Option<Value>,
+    i64,
+    Option<String>,
+);
 
 pub async fn read_page(
     pool: &PgPool,
@@ -288,24 +322,22 @@ pub async fn read_page_tables(
     let min = min_seq(pool, db).await?;
     let query = if tables.is_empty() {
         format!(
-            "SELECT seq, table_name, doc_id, kind, doc, ts
+            "SELECT seq, table_name, doc_id, kind, doc, ts, pre_owner
              FROM \"{schema}\".changes
              WHERE seq > $1
              ORDER BY seq LIMIT $2"
         )
     } else {
         format!(
-            "SELECT seq, table_name, doc_id, kind, doc, ts
+            "SELECT seq, table_name, doc_id, kind, doc, ts, pre_owner
              FROM \"{schema}\".changes
              WHERE seq > $1 AND table_name = ANY($3)
              ORDER BY seq LIMIT $2"
         )
     };
-    let mut q = sqlx::query_as::<_, (i64, String, String, String, Option<Value>, i64)>(
-        sqlx::AssertSqlSafe(query),
-    )
-    .bind(since)
-    .bind(limit);
+    let mut q = sqlx::query_as::<_, ChangeColumns>(sqlx::AssertSqlSafe(query))
+        .bind(since)
+        .bind(limit);
     if !tables.is_empty() {
         q = q.bind(tables.to_vec());
     }
@@ -313,13 +345,14 @@ pub async fn read_page_tables(
     Ok(Page {
         ops: rows
             .into_iter()
-            .map(|(seq, table, doc_id, kind, doc, ts)| ChangeRow {
+            .map(|(seq, table, doc_id, kind, doc, ts, pre_owner)| ChangeRow {
                 seq,
                 table,
                 doc_id,
                 kind,
                 doc,
                 ts,
+                pre_owner,
             })
             .collect(),
         min_seq: min,

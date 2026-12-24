@@ -118,7 +118,8 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
             doc_id     text NOT NULL,
             kind       text NOT NULL,
             doc        jsonb,
-            ts         bigint NOT NULL
+            ts         bigint NOT NULL,
+            pre_owner  text
         )"
     )))
     .execute(&mut *tx)

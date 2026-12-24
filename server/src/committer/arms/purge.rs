@@ -244,7 +244,7 @@ pub(in crate::committer) async fn handle_purge(
 
     // Durable change feed + audit rows commit with the deletes (outbox
     // discipline). Audit is unconditional for purge — see the module docs.
-    crate::change_log::append(&mut tx, &pg_schema_name, &write_set).await?;
+    crate::change_log::append(&mut tx, &pg_schema_name, &schema, &write_set).await?;
     crate::audit::write_audit_rows_on(&mut tx, &ctx.db, None, "purge", &write_set.ops).await?;
     tx.commit().await?;
 

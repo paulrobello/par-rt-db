@@ -478,6 +478,9 @@ where
     // restore create fresh databases. Import itself does not enforce this.
     let (applied, _) = push_schema(pool, db, schema).await?;
     let pg_schema_name = pg_schema(db);
+    // A database created before RT-421 gains `changes.pre_owner` here, ahead
+    // of the first append below.
+    crate::change_log::ensure_table_cached(pool, db).await?;
     let mut tx = pool.begin().await?;
 
     let mut stamps = crate::txn::WriteSet::default();
@@ -547,14 +550,14 @@ where
             // the storage cap is cut off within one batch instead of after
             // the whole body has been written only to roll back.
             check_import_storage(&mut tx, db, quotas).await?;
-            crate::change_log::append(&mut tx, &pg_schema_name, &stamps).await?;
+            crate::change_log::append(&mut tx, &pg_schema_name, &applied, &stamps).await?;
             stamps = crate::txn::WriteSet::default();
             stamp_rows = 0;
             stamp_bytes = 0;
         }
     }
     if saw_any_doc && stamp_rows > 0 {
-        crate::change_log::append(&mut tx, &pg_schema_name, &stamps).await?;
+        crate::change_log::append(&mut tx, &pg_schema_name, &applied, &stamps).await?;
     }
 
     // The complete import against the cap. A passing reading is the db's size

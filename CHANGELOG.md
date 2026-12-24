@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **An owner-scoped change feed now delivers the removal of the token's own rows** (RT-421): deletes were all omitted, so a scoped consumer kept phantom rows for good while `nextSeq` advanced past them. The log records each row's previous `ownerField` (new server-side column `changes.pre_owner`, added in place to existing databases, never serialized); deletes and reassignments away from the scope arrive as `delete` with no doc. TTL expiry on a table with `onDelete` children now reaches the change feed at all: that reaper branch published taps but wrote no log rows, and each expired row and its cascade now commit in one transaction. Deletes logged before this release stay omitted from scoped feeds.
+
 - **`upsert` no longer counts rows the caller cannot see** (RT-480): on a non-unique or partial unique index the lookup ignored `ownerField`, `authorize` and the token owner scope, so 0, 1 and 2 foreign matches answered insert, `404` and `matched multiple`. Hidden rows are now absent from the lookup and the step inserts. This changes the previous `404` for an upsert onto a hidden row on such an index; a full unique index keeps it.
 
 - **`PATCH /admin/token` accepts an owner-only edit** (IMP-097): a body without `tables` was a `400` carrying serde's text. `tables` is now absent = unchanged, `null`/`[]` = unrestricted, applied in the same `UPDATE` as `owner`; a body with neither field answers `missing field: tables or owner`, and shape errors name the accepted fields.

@@ -78,31 +78,75 @@ pub(in crate::committer) async fn handle_reaper(
             let mut visited: HashSet<(String, String)> = HashSet::new();
             let mut reclaimed: u64 = 0;
             for (id,) in ids {
-                crate::db::ensure_admission_epoch(&mut conn, &ctx.db, admission_epoch).await?;
+                // One transaction per initiating row, so its deletes and their
+                // change-log rows commit together (RT-421).
+                let Ok(mut tx) = sqlx::Connection::begin(&mut *conn).await else {
+                    break;
+                };
+                if sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(crate::db::quiesce_key(&ctx.db))
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                    || crate::db::ensure_quiesce_generation(&mut tx, &ctx.db, admission_generation)
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+                crate::db::ensure_admission_epoch(&mut tx, &ctx.db, admission_epoch).await?;
                 let mut cascade_rows = 0usize;
+                let mut row_ws = WriteSet::default();
+                let mut row_visited = visited.clone();
                 let mut cctx = crate::txn::CascadeCtx {
-                    conn: &mut conn,
+                    conn: &mut tx,
                     pg_schema_name: &pg_schema_name,
                     schema: &schema,
-                    write_set: &mut write_set,
-                    visited: &mut visited,
+                    write_set: &mut row_ws,
+                    visited: &mut row_visited,
                     force_hard: true,
                     caller: crate::txn::CascadeCaller::System,
                 };
-                if let Err(e) =
+                let outcome =
                     crate::txn::delete_row_cascade(&mut cctx, table_name, &id, &mut cascade_rows)
-                        .await
-                {
+                        .await;
+                // A failed cascade still commits the work before the failure,
+                // so an over-budget one converges over several sweeps. A
+                // transaction Postgres has aborted can only be dropped.
+                let usable =
+                    outcome.is_ok() || sqlx::query("SELECT 1").execute(&mut *tx).await.is_ok();
+                if usable {
+                    let committed =
+                        match crate::change_log::append(&mut tx, &pg_schema_name, &schema, &row_ws)
+                            .await
+                        {
+                            Ok(()) => tx.commit().await.map_err(RtDbError::from),
+                            Err(e) => Err(e),
+                        };
+                    match committed {
+                        Ok(()) => {
+                            visited = row_visited;
+                            write_set.absorb(row_ws);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                db = %ctx.db, table = %table_name, doc_id = %id, error = %e,
+                                "ttl reaper cascade commit failed; retrying next sweep"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                if let Err(e) = outcome {
                     if matches!(
                         crate::db::database_exists(&ctx.read_pool, &ctx.db).await,
                         Ok(false)
                     ) {
                         return Ok(());
                     }
-                    // Per-row statements autocommit, so cascade work before
-                    // the failure is durable and stays in `write_set` — it
-                    // publishes below. The failed row remains expired and
-                    // retries on the next sweep (at-least-once).
+                    // Whatever committed above publishes below. The failed row
+                    // remains expired and retries on the next sweep
+                    // (at-least-once).
                     tracing::warn!(
                         db = %ctx.db, table = %table_name, doc_id = %id, error = %e,
                         "ttl reaper cascade failed"
@@ -150,43 +194,48 @@ pub(in crate::committer) async fn handle_reaper(
             let _ = tx.rollback().await;
             return Ok(());
         }
-        let rows: Vec<(String,)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE id IN (
+        let rows: Vec<(String, serde_json::Value)> =
+            match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE id IN (
                  SELECT id FROM \"{pg_schema_name}\".\"{table_ident}\"
                  WHERE \"{col}\" IS NOT NULL AND \"{col}\" < $1
                  ORDER BY \"{col}\" LIMIT $2
-             ) RETURNING id"
-        )))
-        .bind(now)
-        .bind(ctx.ttl_batch)
-        .fetch_all(&mut *tx)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                // A dropped db removes the schema mid-sweep; treat as a no-op
-                // exit like the scheduler/cleanup tasks do. The dropped tx
-                // rolls the whole batch back atomically.
-                if matches!(
-                    crate::db::database_exists(&ctx.read_pool, &ctx.db).await,
-                    Ok(false)
-                ) {
-                    return Ok(());
+             ) RETURNING id, doc"
+            )))
+            .bind(now)
+            .bind(ctx.ttl_batch)
+            .fetch_all(&mut *tx)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    // A dropped db removes the schema mid-sweep; treat as a no-op
+                    // exit like the scheduler/cleanup tasks do. The dropped tx
+                    // rolls the whole batch back atomically.
+                    if matches!(
+                        crate::db::database_exists(&ctx.read_pool, &ctx.db).await,
+                        Ok(false)
+                    ) {
+                        return Ok(());
+                    }
+                    tracing::warn!(db = %ctx.db, table = %table_name, error = %e,
+                        "ttl reaper delete failed"
+                    );
+                    continue;
                 }
-                tracing::warn!(db = %ctx.db, table = %table_name, error = %e,
-                    "ttl reaper delete failed"
-                );
-                continue;
-            }
-        };
+            };
         if rows.is_empty() {
             continue;
         }
         let mut batch_ws = WriteSet::default();
-        for (id,) in &rows {
-            batch_ws.touch(table_name, id, OpKind::Delete);
+        let reclaimed = rows.len() as u64;
+        for (id, body) in rows {
+            batch_ws.touch(table_name, &id, OpKind::Delete);
+            batch_ws.capture_delete(table_name, &id, body);
         }
-        if let Err(e) = crate::change_log::append(&mut tx, &pg_schema_name, &batch_ws).await {
+        if let Err(e) =
+            crate::change_log::append(&mut tx, &pg_schema_name, &schema, &batch_ws).await
+        {
             tracing::warn!(db = %ctx.db, table = %table_name, error = %e,
                 "ttl reaper change-log append failed; retrying next sweep"
             );
@@ -201,7 +250,7 @@ pub(in crate::committer) async fn handle_reaper(
         // Per-pass observability (card 01a192a72c): one line per reclaiming
         // table pass, next to the `record_ttl_expired` metric.
         tracing::info!(
-            db = %ctx.db, table = %table_name, reclaimed = rows.len() as u64,
+            db = %ctx.db, table = %table_name, reclaimed,
             "ttl reaper pass reclaimed rows"
         );
         write_set.tables.extend(batch_ws.tables);

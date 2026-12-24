@@ -232,12 +232,11 @@ pub(crate) fn delete_row_cascade<'a>(
         *cascade_rows += 1;
 
         if table_def.soft_delete && !ctx.force_hard {
-            do_soft_delete(ctx.conn, ctx.pg_schema_name, table_name, id).await?;
+            let body = do_soft_delete(ctx.conn, ctx.pg_schema_name, table_name, id).await?;
             ctx.write_set.touch(table_name, id, OpKind::Delete);
             // Stamped = deleted as far as every consumer is concerned: `after =
             // None` ⇒ `fan_out` always re-runs.
-            ctx.write_set
-                .capture_doc(table_name, id, None, Some(None), None);
+            ctx.write_set.capture_delete(table_name, id, body);
             return Ok(());
         }
 
@@ -373,18 +372,16 @@ pub(crate) fn delete_row_cascade<'a>(
         }
 
         let table_ident = pg_table(table_name);
-        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE \"id\" = $1"
+        let body: Option<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE \"id\" = $1 RETURNING \"doc\""
         )))
         .bind(id)
-        .execute(&mut *ctx.conn)
+        .fetch_optional(&mut *ctx.conn)
         .await?;
-        if result.rows_affected() == 0 {
-            return Err(RtDbError::not_found(format!("document '{id}' not found")));
-        }
+        let body =
+            body.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))?;
         ctx.write_set.touch(table_name, id, OpKind::Delete);
-        ctx.write_set
-            .capture_doc(table_name, id, None, Some(None), None);
+        ctx.write_set.capture_delete(table_name, id, body);
         Ok(())
     })
 }

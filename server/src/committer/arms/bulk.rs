@@ -220,7 +220,7 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
         // audit -> webhook), source = "bulk", owner = the submitting
         // principal's user id when it had one (machine tokens write with
         // owner = None, matching a machine-initiated mutate).
-        crate::change_log::append(&mut tx, &pg_schema_name, &write_set).await?;
+        crate::change_log::append(&mut tx, &pg_schema_name, &schema, &write_set).await?;
         tx.commit().await?;
         publish_taps(ctx, &schema, &write_set, owner, "bulk", true, false).await;
     } else {
