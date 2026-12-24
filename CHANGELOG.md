@@ -52,6 +52,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin detects a silent peer** (F21): the heartbeat ignored missing pongs and only noticed an already-closed socket. A connection with no inbound frame for three heartbeat intervals is now redialed.
 
+- **Kotlin `updateToken` can edit the owner scope alone** (IMP-097): `tables` is now optional, and omitting it leaves the allowlist unchanged.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

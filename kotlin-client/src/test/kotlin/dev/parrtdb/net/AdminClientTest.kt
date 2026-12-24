@@ -202,6 +202,10 @@ class AdminClientTest {
             assertEquals("""{"tables":[],"owner":null}""", srv.requests.last().body)
             a.updateToken("t1", emptyList())
             assertEquals("""{"tables":[]}""", srv.requests.last().body)
+            a.updateToken("t1", owner = OwnerEdit.Scope("alice"))
+            assertEquals("""{"owner":"alice"}""", srv.requests.last().body)
+            a.updateToken("t1", owner = OwnerEdit.Clear)
+            assertEquals("""{"owner":null}""", srv.requests.last().body)
 
             srv.reply(200, """{"tokens":[{$row,"owner":null},{$row,"owner":"bob"}]}""")
             assertEquals(listOf(null, "bob"), a.listTokens("app").map { it.owner })

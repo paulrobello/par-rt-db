@@ -109,18 +109,18 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
     suspend fun revokeToken(tokenId: String) = ack("POST", "/admin/revoke-token", jsonObj("tokenId" to jsonStr(tokenId)))
 
     /**
-     * Replaces the machine token's table allowlist in place: [tables] is a full replace and an empty
-     * list is the documented no-restriction form. A null [owner] leaves the owner scope unchanged.
-     * The change is live on open connections. Returns the updated record, the same shape
+     * Edits the machine token in place. [tables] is a full replace and an empty list is the
+     * documented no-restriction form; a null [tables] or [owner] leaves that field unchanged, and at
+     * least one must be given. The change is live on open connections. Returns the updated record, the same shape
      * [listTokens] lists.
      */
-    suspend fun updateToken(tokenId: String, tables: List<String>, owner: OwnerEdit? = null): TokenInfo =
+    suspend fun updateToken(tokenId: String, tables: List<String>? = null, owner: OwnerEdit? = null): TokenInfo =
         TokenInfo.fromJson(
             core.json(
                 "PATCH",
                 "/admin/token/$tokenId",
                 jsonObj(
-                    "tables" to jsonStrArr(tables),
+                    "tables" to tables?.let { jsonStrArr(it) },
                     "owner" to
                         when (owner) {
                             null -> null
