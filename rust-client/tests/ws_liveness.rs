@@ -704,3 +704,106 @@ async fn connect_on_an_open_session_publishes_nothing() {
     assert_eq!(client.status().state, ConnectionState::Connected);
     client.close();
 }
+
+#[tokio::test]
+async fn rev5_oversize_call_is_rejected_not_resent_forever() {
+    use tokio_tungstenite::accept_async_with_config;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_secs(15)).await;
+    let sessions = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&sessions);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(128 * 1024))
+                .max_frame_size(Some(128 * 1024));
+            let mut ws = accept_async_with_config(stream, Some(config))
+                .await
+                .unwrap();
+            ws.next().await;
+            auth_ok(&mut ws).await;
+            seen.fetch_add(1, Ordering::SeqCst);
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(t) = msg {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] == "mutate" {
+                        mutate_ok(&mut ws, &v).await;
+                    }
+                }
+            }
+            // refuse_oversize: error frame, close, short grace, drop.
+            let _ = ws
+                .send(WsMessage::Text(
+                    json!({"type":"protocolErr","error":{"code":"BAD_REQUEST","message":"too large"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    wait_state(&client, ConnectionState::Connected).await;
+    let big = spawn_call(&client, |c| async move {
+        let doc = json!({"blob": "x".repeat(16 * 1024 * 1024)});
+        let txn = Mutation::new().insert("items", doc).build();
+        c.mutate(&txn, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let small = spawn_mutate(&client, "small");
+    let small_result = timeout(Duration::from_secs(8), small).await;
+    let n = sessions.load(Ordering::SeqCst);
+    assert!(
+        big.is_finished() && small_result.is_ok(),
+        "after 8s: sessions={n}, oversize call finished={}, later small call finished={}",
+        big.is_finished(),
+        small_result.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn rev11_oversize_threshold() {
+    use tokio_tungstenite::accept_async_with_config;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+    let mut looping = Vec::new();
+    for kib in [100usize, 200, 512, 1024, 2048, 4096] {
+        let (listener, client) =
+            client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = WebSocketConfig::default()
+                    .max_message_size(Some(128 * 1024))
+                    .max_frame_size(Some(128 * 1024));
+                let mut ws = accept_async_with_config(stream, Some(config))
+                    .await
+                    .unwrap();
+                ws.next().await;
+                auth_ok(&mut ws).await;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(t) = msg {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        mutate_ok(&mut ws, &v).await;
+                    }
+                }
+                let _ = ws.close(None).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        let call = spawn_call(&client, move |c| async move {
+            let doc = json!({"blob": "x".repeat(kib * 1024)});
+            c.mutate(&Mutation::new().insert("items", doc).build(), None)
+                .await
+        });
+        if timeout(Duration::from_secs(4), call).await.is_err() {
+            looping.push(kib);
+        }
+        server.abort();
+        client.close();
+    }
+    assert!(
+        looping.is_empty(),
+        "never resolved within 4s, KiB: {looping:?}"
+    );
+}

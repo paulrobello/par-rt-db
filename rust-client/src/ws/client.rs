@@ -1,4 +1,6 @@
-use super::driver::{Driver, canonical_key, drive, sync_url};
+use super::driver::{
+    Driver, canonical_key, check_frame_size, drive, schedule_frame, sync_url, workflow_frame,
+};
 use super::server_msg::apply_optimistic;
 use super::state::{
     ClientInner, ClientStatus, Cmd, Config, ConnectionState, GetToken, OptimisticState,
@@ -11,7 +13,8 @@ use crate::feed::{ChangeFeed, ChangeFeedOptions, FeedMaps, FeedState};
 use crate::mutation::{StepResult, Transaction};
 use crate::query::Query;
 use crate::wire::{
-    PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec, WorkflowStatus,
+    ClientMessage, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec,
+    WorkflowStatus,
 };
 use std::fmt;
 use std::future::Future;
@@ -465,6 +468,11 @@ impl RtDbClient {
             "mut-{}",
             self.inner.mut_counter.fetch_add(1, Ordering::Relaxed)
         );
+        check_frame_size(&ClientMessage::Mutate {
+            mut_id: mut_id.clone(),
+            idempotency_key: idempotency_key.map(str::to_string),
+            txn: txn.clone(),
+        })?;
         if self.inner.config.optimistic_updates {
             apply_optimistic(&self.inner, &mut_id, txn);
         }
@@ -557,6 +565,7 @@ impl RtDbClient {
             "sch-{}",
             self.inner.sched_counter.fetch_add(1, Ordering::Relaxed)
         );
+        check_frame_size(&schedule_frame(&schedule_id, &msg))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .inner
@@ -652,6 +661,7 @@ impl RtDbClient {
             "wf-{}",
             self.inner.wf_counter.fetch_add(1, Ordering::Relaxed)
         );
+        check_frame_size(&workflow_frame(&workflow_id, &msg))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .inner

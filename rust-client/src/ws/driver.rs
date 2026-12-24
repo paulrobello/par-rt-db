@@ -3,7 +3,7 @@ use super::state::{
     ClientInner, Cmd, ConnectionState, Liveness, MutReply, PendingQueues, QueuedMutate,
     QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
 };
-use crate::error::ErrorCode;
+use crate::error::{ErrorCode, RtDbError};
 use crate::query::Query;
 use crate::wire::{AuthedUser, ClientMessage, ServerMessage};
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -23,6 +23,22 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(15);
 /// authz). Terminal from the client's perspective: do not reconnect with the same
 /// credential.
 const CLOSE_AUTH_FAILED: u16 = 4401;
+
+/// The server's inbound frame cap. It drops the socket on a larger frame, so a
+/// call that exceeds it could never be delivered.
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// Refuse a call whose frame the server would not accept.
+pub(super) fn check_frame_size(frame: &ClientMessage) -> Result<(), RtDbError> {
+    let len = serde_json::to_string(frame).map_or(0, |text| text.len());
+    if len > MAX_FRAME_BYTES {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("frame too large: {len} bytes exceeds the limit of {MAX_FRAME_BYTES}"),
+        ));
+    }
+    Ok(())
+}
 
 // ── Driver task ──────────────────────────────────────────────────────────────
 
@@ -312,7 +328,6 @@ async fn run_session(
         return SessionOutcome::Shutdown;
     }
 
-    *attempt = 0;
     driver.set_user(Some(user));
     driver.set_state(ConnectionState::Connected);
 
@@ -403,6 +418,8 @@ async fn run_session(
             return SessionOutcome::Reconnect;
         }
     }
+    // Only now: a session that dies during the replay must keep backing off.
+    *attempt = 0;
 
     let mut liveness = Liveness::new(driver.inner.config.heartbeat);
     let mut ticker = interval(driver.inner.config.heartbeat);
@@ -634,6 +651,40 @@ where
     Ok(())
 }
 
+/// The wire frame for a schedule call.
+pub(super) fn schedule_frame(schedule_id: &str, msg: &ScheduleMsg) -> ClientMessage {
+    match msg {
+        ScheduleMsg::Schedule {
+            when,
+            txn,
+            external,
+        } => ClientMessage::Schedule {
+            schedule_id: schedule_id.to_string(),
+            when: when.clone(),
+            txn: txn.clone(),
+            // `true` opts the job out of internal execution: an application
+            // worker claims it via the HTTP claim route. Omitted on the wire
+            // when false.
+            external: if *external { Some(true) } else { None },
+        },
+        ScheduleMsg::Cancel { id } => ClientMessage::CancelSchedule {
+            schedule_id: schedule_id.to_string(),
+            id: id.clone(),
+        },
+        ScheduleMsg::Pause { id } => ClientMessage::PauseSchedule {
+            schedule_id: schedule_id.to_string(),
+            id: id.clone(),
+        },
+        ScheduleMsg::Resume { id } => ClientMessage::ResumeSchedule {
+            schedule_id: schedule_id.to_string(),
+            id: id.clone(),
+        },
+        ScheduleMsg::List => ClientMessage::ListSchedules {
+            schedule_id: schedule_id.to_string(),
+        },
+    }
+}
+
 /// Serialize + send a schedule/list/manage frame, registering its reply on
 /// success. `Err(q)` means the send failed (same contract as
 /// [`deliver_mutate`]).
@@ -645,41 +696,36 @@ async fn deliver_schedule<S>(
 where
     S: Sink<WsMessage> + Unpin,
 {
-    let frame = match &q.msg {
-        ScheduleMsg::Schedule {
-            when,
-            txn,
-            external,
-        } => ClientMessage::Schedule {
-            schedule_id: q.schedule_id.clone(),
-            when: when.clone(),
-            txn: txn.clone(),
-            // `true` opts the job out of internal execution: an application
-            // worker claims it via the HTTP claim route. Omitted on the wire
-            // when false.
-            external: if *external { Some(true) } else { None },
-        },
-        ScheduleMsg::Cancel { id } => ClientMessage::CancelSchedule {
-            schedule_id: q.schedule_id.clone(),
-            id: id.clone(),
-        },
-        ScheduleMsg::Pause { id } => ClientMessage::PauseSchedule {
-            schedule_id: q.schedule_id.clone(),
-            id: id.clone(),
-        },
-        ScheduleMsg::Resume { id } => ClientMessage::ResumeSchedule {
-            schedule_id: q.schedule_id.clone(),
-            id: id.clone(),
-        },
-        ScheduleMsg::List => ClientMessage::ListSchedules {
-            schedule_id: q.schedule_id.clone(),
-        },
-    };
+    let frame = schedule_frame(&q.schedule_id, &q.msg);
     if send_text(sink, &frame).await.is_err() {
         return Err(q);
     }
     pending.insert(q.schedule_id, q.reply);
     Ok(())
+}
+
+/// The wire frame for a workflow call.
+pub(super) fn workflow_frame(workflow_id: &str, msg: &WorkflowMsg) -> ClientMessage {
+    match msg {
+        WorkflowMsg::Start { spec } => ClientMessage::StartWorkflow {
+            workflow_id: workflow_id.to_string(),
+            spec: spec.clone(),
+        },
+        WorkflowMsg::Cancel { id } => ClientMessage::CancelWorkflow {
+            workflow_id: workflow_id.to_string(),
+            id: id.clone(),
+        },
+        WorkflowMsg::Signal { id, name, payload } => ClientMessage::SignalWorkflow {
+            workflow_id: workflow_id.to_string(),
+            id: id.clone(),
+            name: name.clone(),
+            payload: payload.clone(),
+        },
+        WorkflowMsg::List { status } => ClientMessage::ListWorkflows {
+            workflow_id: workflow_id.to_string(),
+            status: *status,
+        },
+    }
 }
 
 /// Serialize + send a workflow frame, registering its reply on success.
@@ -692,26 +738,7 @@ async fn deliver_workflow<S>(
 where
     S: Sink<WsMessage> + Unpin,
 {
-    let frame = match &q.msg {
-        WorkflowMsg::Start { spec } => ClientMessage::StartWorkflow {
-            workflow_id: q.workflow_id.clone(),
-            spec: spec.clone(),
-        },
-        WorkflowMsg::Cancel { id } => ClientMessage::CancelWorkflow {
-            workflow_id: q.workflow_id.clone(),
-            id: id.clone(),
-        },
-        WorkflowMsg::Signal { id, name, payload } => ClientMessage::SignalWorkflow {
-            workflow_id: q.workflow_id.clone(),
-            id: id.clone(),
-            name: name.clone(),
-            payload: payload.clone(),
-        },
-        WorkflowMsg::List { status } => ClientMessage::ListWorkflows {
-            workflow_id: q.workflow_id.clone(),
-            status: *status,
-        },
-    };
+    let frame = workflow_frame(&q.workflow_id, &q.msg);
     if send_text(sink, &frame).await.is_err() {
         return Err(q);
     }
