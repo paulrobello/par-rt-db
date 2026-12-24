@@ -400,23 +400,12 @@ class RtDbClient:
             await _safe_close(ws)
             return
         try:
-            await self._send_raw(ws, _auth_frame(token, self._db))
-            outcome = await self._await_auth(ws, gen)
-            if outcome != "authOk":
+            try:
+                await self._serve(ws, token, gen)
+            finally:
+                # close() can cancel mid-handshake, before self._ws is set.
+                self._ws = None
                 await _safe_close(ws)
-                if outcome == "terminal":
-                    self._set_state(ConnectionState.IDLE)
-                    self._reject_all_pending("authentication failed")
-                    self._closed = True  # terminal: stop the loop
-                else:
-                    await self._schedule_reconnect(gen)
-                return
-            self._ws = ws
-            self._set_state(ConnectionState.CONNECTED)
-            self._attempt = 0
-            self._last_pong = self._now()
-            await self._flush_on_auth()
-            await self._run_session(ws, gen)
         except _PeerClosed as e:
             await self._on_peer_closed(e.code, gen)
         except Exception:
@@ -428,6 +417,26 @@ class RtDbClient:
             self._ws = None
             self._reject_inflight("connection closed before acknowledgment")
             await self._schedule_reconnect(gen)
+
+    async def _serve(self, ws: Connection, token: str, gen: int) -> None:
+        """Handshake on an open socket, then run the session until it drops."""
+        await self._send_raw(ws, _auth_frame(token, self._db))
+        outcome = await self._await_auth(ws, gen)
+        if outcome != "authOk":
+            await _safe_close(ws)
+            if outcome == "terminal":
+                self._set_state(ConnectionState.IDLE)
+                self._reject_all_pending("authentication failed")
+                self._closed = True  # terminal: stop the loop
+            else:
+                await self._schedule_reconnect(gen)
+            return
+        self._ws = ws
+        self._set_state(ConnectionState.CONNECTED)
+        self._attempt = 0
+        self._last_pong = self._now()
+        await self._flush_on_auth()
+        await self._run_session(ws, gen)
 
     async def _await_auth(self, ws: Connection, gen: int) -> str:
         deadline = self._now() + _AUTH_DEADLINE

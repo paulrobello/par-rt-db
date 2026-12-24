@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **`close()` during the Python client's handshake closes the socket** (PY-F13): cancellation before `authOk` skipped every close path and leaked the connection.
+
 - **Unsubscribing a Python subscription handle twice no longer ends another handle's subscription** (PY-F11): each call released the shared refcount. Release is now once per handle, and a handle whose subscription already died cannot release a newer one for the same query.
 
 - **Python client iterators now end on `close()`** (PY-F9): `async for` over a subscription, presence room or change feed stayed parked forever, including on a handle created after the close.

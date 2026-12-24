@@ -284,3 +284,15 @@ async def test_stale_handle_cannot_release_a_newer_subscription():
         assert not fresh._sub.closed and count(conn, "unsubscribe") == 0
     finally:
         await client.close()
+
+
+# --- F13: close() during the handshake ---------------------------------------
+
+
+async def test_close_during_handshake_closes_socket():
+    conn = FakeConn()
+    client, _ = make_client(conn)
+    await client.connect()
+    await _wait_until(lambda: count(conn, "auth") == 1)
+    await client.close()
+    assert conn.close_code is not None
