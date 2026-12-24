@@ -345,7 +345,12 @@ class RtDbClient:
 
     async def _drive(self) -> None:
         while not self._closed:
-            token = await self._get_token()
+            try:
+                token = await self._get_token()
+            except Exception:
+                _logger.exception("get_token failed; will retry")
+                await self._schedule_reconnect(self._generation)
+                continue
             if self._closed:
                 return
             if token is None:

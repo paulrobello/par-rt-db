@@ -67,3 +67,28 @@ async def test_call_after_close_rejects(call):
     with pytest.raises(RtDbError, match="client closed"):
         await asyncio.wait_for(call(client), 1.0)
     assert not client._pending_mut and not client._pending_sched and not client._pending_wf
+
+
+# --- F3: get_token raising --------------------------------------------------
+
+
+async def test_get_token_raising_once_keeps_retrying():
+    calls = 0
+
+    async def flaky():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("token endpoint blip")
+        return "tok"
+
+    conns = [FakeConn(), FakeConn()]
+    client, dials = multi(conns, get_token=flaky)
+    try:
+        await connected(client, conns[0])
+        await conns[0]._inbox.put(None)
+        await _wait_until(lambda: len(dials) == 2)
+        await conns[1].deliver(AUTH_OK)
+        await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED)
+    finally:
+        await client.close()

@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **A raising `get_token` no longer kills the Python client** (PY-F3): one exception ended the driver task silently, leaving status `reconnecting` and queued calls waiting forever. It is now logged and retried with the same backoff as a failed dial.
+
 - **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
 
 - **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
