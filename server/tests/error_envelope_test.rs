@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::common::routes::{collect_rs_files, scan_route_paths};
-use crate::common::{spawn_app, test_state};
+use crate::common::{admin_post, fresh_db, spawn_app, test_state};
 use anyhow::Context;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Method, Response, StatusCode};
@@ -166,6 +166,86 @@ async fn every_route_error_response_is_the_json_envelope() -> anyhow::Result<()>
     assert!(
         errors_checked > 400,
         "sweep checked only {errors_checked} error responses"
+    );
+    Ok(())
+}
+
+/// A body that is not JSON answers one fixed message on every route: the
+/// parser's own text ("EOF while parsing ... at line 1 column 5") is internal.
+#[tokio::test]
+async fn invalid_json_never_echoes_parser_text() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let minted: Value = admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({"db": db.as_str(), "name": "t"}),
+    )
+    .await
+    .json()
+    .await?;
+    let token = minted["token"].as_str().expect("token").to_string();
+    let client = Client::new();
+
+    let mut generic = 0usize;
+    for route in &registered_routes() {
+        // Ignores its body and would start a dump.
+        if route == "/admin/backup" {
+            continue;
+        }
+        let path = probe_path(&route.replace("{db}", &db), "no-such-id");
+        let bearer = if route.starts_with("/api/") {
+            token.as_str()
+        } else {
+            "test-admin-key"
+        };
+        for method in ["POST", "PUT", "PATCH"] {
+            let resp = client
+                .request(
+                    Method::from_bytes(method.as_bytes())?,
+                    format!("http://{addr}{path}"),
+                )
+                .bearer_auth(bearer)
+                .header(CONTENT_TYPE, "application/json")
+                .body("{\"a\":")
+                .send()
+                .await
+                .with_context(|| format!("send {method} {route}"))?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            for leak in [
+                "at line",
+                "column",
+                "EOF",
+                "expected value",
+                "Failed to parse",
+            ] {
+                assert!(!text.contains(leak), "{method} {route}: {status} {text}");
+            }
+            if text.contains("invalid JSON body") {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {route}");
+                generic += 1;
+            }
+        }
+    }
+    assert!(generic > 40, "only {generic} routes parsed the body");
+
+    // A well-formed body still learns which field is wrong.
+    let resp = client
+        .post(format!("http://{addr}/api/query"))
+        .bearer_auth(&token)
+        .header(CONTENT_TYPE, "application/json")
+        .body("{}")
+        .send()
+        .await?;
+    let body: Value = resp.json().await?;
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("missing field `db`"),
+        "{body}"
     );
     Ok(())
 }

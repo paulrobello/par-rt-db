@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{
     DefaultBodyLimit, Form, FromRequest, FromRequestParts, Path, Query, Request, State,
 };
@@ -517,13 +518,26 @@ where
             return Err(RtDbError::bad_request(site.message()));
         }
         // `Json` keeps every other decision (content type, parse, unknown
-        // fields) and its message wording, so non-NUL bodies answer exactly
-        // as they did before the scan.
-        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(value)) => Ok(Self(value)),
-            Err(rejection) => Err(RtDbError::bad_request(rejection.to_string())),
+        // fields). Its message is kept too, because it names the offending
+        // field, except when the body is not JSON, where it is parser text.
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+        let rejection = match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => return Ok(Self(value)),
+            Err(rejection) => rejection,
+        };
+        let malformed = match &rejection {
+            JsonRejection::JsonSyntaxError(_) => true,
+            // A field error can surface before the parser reaches the broken part.
+            JsonRejection::JsonDataError(_) => {
+                serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+            }
+            _ => false,
+        };
+        if malformed {
+            tracing::debug!(error = %rejection, "request body is not valid JSON");
+            return Err(RtDbError::bad_request("invalid JSON body"));
         }
+        Err(RtDbError::bad_request(rejection.to_string()))
     }
 }
 

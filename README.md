@@ -808,7 +808,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 
 | `code`                | HTTP status | Notes |
 | --------------------- | ----------- | --- |
-| `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`); also a string containing NUL (`\u0000`), which Postgres cannot store — a JSON body is rejected naming the field (`"txn.steps[0].doc.title": string contains a NUL character…`); also an `idempotencyKey` longer than 256 bytes (HTTP and WebSocket). |
+| `BAD_REQUEST`         | 400         | Validation or step/budget rejection (e.g. over `MAX_STEPS` / `MAX_AFFECTED_ROWS_PER_TXN`); also a string containing NUL (`\u0000`), which Postgres cannot store — a JSON body is rejected naming the field (`"txn.steps[0].doc.title": string contains a NUL character…`); also an `idempotencyKey` longer than 256 bytes (HTTP and WebSocket). An HTTP body that is not valid JSON answers `invalid JSON body`. |
 | `UNSUPPORTED_PROTOCOL`| 400         | Requested `protocolVersion` (WS `auth` frame or `X-Rtdb-Protocol` HTTP header) is newer than the server's `PROTOCOL_VERSION` (ARC-013). |
 | `UNAUTHORIZED`        | 401         | Missing/invalid/expired token or session. |
 | `FORBIDDEN`           | 403         | TABLE-level denials only — a token not scoped for this table/database, an `insertOnly` violation, schedule/workflow scope; anonymous auth disabled; signed-URL verification failure. A per-row `ownerField`/`authorize` denial on a WRITE is `404 NOT_FOUND` (IMP-008: existence-hiding, matching the read path's filter semantics). |
