@@ -21,4 +21,12 @@ class IdempotencyFingerprintTest {
     fun `an integer at 2^53 stays distinct from the float`() {
         assertNotEquals(fp("9007199254740992"), fp("9007199254740992.0"))
     }
+
+    @Test
+    fun `an empty idempotency key is no key`() {
+        val client = InMemoryClient()
+        client.pushSchema(WireJson.parse("""{"tables":{"t":{"fields":{"n":{"type":"number"}},"indexes":[]}}}"""))
+        fun insert(n: Int) = client.mutate(Transaction.fromJson(WireJson.parse("""{"steps":[{"op":"insert","table":"t","doc":{"n":$n}}]}""")), "")
+        assertNotEquals(insert(1)[0].id, insert(2)[0].id)
+    }
 }
