@@ -1029,8 +1029,8 @@ export class RtDbClient {
     }
     const provided = this.hasToken ? this.token : getToken();
     if (isThenable(provided)) {
-      // A rejected getToken() is treated as "no credential" rather than left
-      // to hang in "connecting" (and to avoid an unhandled promise rejection).
+      // A rejected getToken() must not leave the client hanging in
+      // "connecting" (nor raise an unhandled promise rejection).
       void provided.then(
         (tok) => {
           if (gen === this.generation && !this.stopped) {
@@ -1038,8 +1038,10 @@ export class RtDbClient {
           }
         },
         () => {
+          // A redial that cannot fetch a token keeps the last one; with none
+          // yet, the client lands idle.
           if (gen === this.generation && !this.stopped) {
-            this.openWithToken(null);
+            this.openWithToken(this.token);
           }
         },
       );
@@ -1049,8 +1051,9 @@ export class RtDbClient {
   }
 
   private openWithToken(token: string | null): void {
+    // `hasToken` stays false: only setToken() pins a credential, so every
+    // later dial asks getToken() again.
     this.token = token;
-    this.hasToken = true;
     if (this.stopped) {
       return;
     }

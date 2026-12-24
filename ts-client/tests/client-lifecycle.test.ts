@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+import { RtDbClient, type WebSocketLike } from "../src/client.js";
+
+const authOk = { type: "authOk", user: { kind: "machine", email: null, name: null } };
+const unauthorized = { type: "authErr", error: { code: "UNAUTHORIZED", message: "no" } };
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+/** close() reports asynchronously, as a real WebSocket does. */
+class AsyncSocket implements WebSocketLike {
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  sent: Array<{ type: string; token?: string }> = [];
+  opened = false;
+  closed = false;
+  constructor(private readonly peerCode?: number) {}
+  send(d: string) {
+    this.sent.push(JSON.parse(d));
+  }
+  close(code = 1000) {
+    if (this.closed) return;
+    this.closed = true;
+    // Closing before the upgrade completes reports 1006.
+    const reported = this.opened ? (this.peerCode ?? code) : 1006;
+    queueMicrotask(() => this.onclose?.({ code: reported, reason: "" }));
+  }
+  open() {
+    this.opened = true;
+    this.onopen?.();
+  }
+  drop(code: number) {
+    this.closed = true;
+    this.onclose?.({ code, reason: "" });
+  }
+  deliver(m: unknown) {
+    this.onmessage?.({ data: JSON.stringify(m) });
+  }
+}
+
+function make(opts: Record<string, unknown> = {}, peerCode?: number) {
+  const sockets: AsyncSocket[] = [];
+  const timers = new Map<number, () => void>();
+  let id = 0;
+  const client = new RtDbClient({
+    url: "ws://h",
+    db: "d",
+    getToken: () => "tok",
+    webSocketFactory: () => {
+      const s = new AsyncSocket(peerCode);
+      sockets.push(s);
+      return s;
+    },
+    heartbeatMs: 0,
+    random: () => 0.5,
+    setTimeoutImpl: (fn: () => void) => {
+      timers.set(++id, fn);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeoutImpl: (h: unknown) => {
+      timers.delete(h as number);
+    },
+    ...opts,
+  } as ConstructorParameters<typeof RtDbClient>[0]);
+  const runTimers = () => {
+    const due = [...timers.entries()];
+    for (const [k, fn] of due) {
+      if (timers.delete(k)) fn();
+    }
+  };
+  return { client, sockets, timers, runTimers };
+}
+
+describe("round-7 client lifecycle", () => {
+  it("F7: connect() after a null getToken asks getToken again", () => {
+    let stored: string | null = null;
+    const { client, sockets } = make({ getToken: () => stored });
+    client.connect();
+    expect(client.getConnectionState()).toBe("idle");
+    stored = "fresh";
+    client.connect();
+    expect(sockets.length).toBe(1);
+  });
+
+  it("F7: connect() after a credential rejection uses the rotated token", async () => {
+    let stored = "old";
+    const { client, sockets } = make({ getToken: () => stored });
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(unauthorized);
+    await tick();
+    expect(client.getConnectionState()).toBe("idle");
+    stored = "new";
+    client.connect();
+    sockets[1].open();
+    expect(sockets[1].sent[0].token).toBe("new");
+  });
+
+  it("F7: a getToken() that rejects on a redial keeps reconnecting with the last token", async () => {
+    let calls = 0;
+    const { client, sockets, runTimers } = make({
+      getToken: () =>
+        ++calls === 1 ? Promise.resolve("tok") : Promise.reject(new Error("offline")),
+    });
+    client.connect();
+    await tick();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    sockets[0].drop(1006);
+    runTimers();
+    await tick();
+    expect(sockets.length).toBe(2);
+    sockets[1].open();
+    expect(sockets[1].sent[0].token).toBe("tok");
+  });
+});

@@ -209,6 +209,10 @@ any point, so an XSS or malicious
 extension cannot lift the session token — this is the default and the safest
 option for browser apps.
 
+In token mode `getToken` is asked again on every dial, including automatic
+redials and `connect()`, until `setToken()` pins a credential. If it rejects on
+a redial the client reuses the last token it got.
+
 The `getToken` option shown above (reading a token out of `localStorage`) is an
 **opt-in alternative** for non-browser clients or advanced setups where you
 mint and persist a machine/session token yourself. It is a tradeoff: a token in
