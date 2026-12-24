@@ -916,3 +916,72 @@ async fn rev8_rejected_credential_is_not_redialed_when_a_subscribe_was_pending()
         "the rejected credential was dialed again"
     );
 }
+
+#[tokio::test]
+async fn zev13a_a_stalled_send_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::with_config(
+        &format!("ws://{addr}"),
+        "db",
+        || async { Some("t".to_string()) },
+        Config {
+            heartbeat: Duration::from_millis(100),
+            ..Config::default()
+        },
+    );
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    // The peer keeps the socket open but stops reading; enough frames under the
+    // size cap fill both socket buffers.
+    let calls: Vec<_> = (0..800)
+        .map(|_| {
+            spawn_call(&client, |c| async move {
+                let doc = json!({"blob": "x".repeat(60 * 1024)});
+                c.mutate(&Mutation::new().insert("items", doc).build(), None)
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(client.status().state, ConnectionState::Connected);
+    client.close();
+    drop(calls);
+    drop(ws);
+}
+
+#[tokio::test]
+async fn zev13b_close_interrupts_a_stalled_send() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::with_config(
+        &format!("ws://{addr}"),
+        "db",
+        || async { Some("t".to_string()) },
+        Config {
+            heartbeat: Duration::from_secs(60),
+            ..Config::default()
+        },
+    );
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    // The peer keeps the socket open but stops reading; enough frames under the
+    // size cap fill both socket buffers.
+    let calls: Vec<_> = (0..800)
+        .map(|_| {
+            spawn_call(&client, |c| async move {
+                let doc = json!({"blob": "x".repeat(60 * 1024)});
+                c.mutate(&Mutation::new().insert("items", doc).build(), None)
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    client.close();
+    for call in calls {
+        outcome(call).await.unwrap_err();
+    }
+    drop(ws);
+}
