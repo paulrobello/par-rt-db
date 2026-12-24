@@ -81,9 +81,9 @@ import {
   validateFilter,
 } from "./validate.js";
 import {
+  CRON_STEP_MS,
   claimDueWorkflows,
   countSteps,
-  CRON_STEP_MS,
   dueAtFor,
   MAX_EVERY_MS,
   MAX_SIGNAL_PAYLOAD_BYTES,
@@ -93,6 +93,7 @@ import {
   toWorkflowInfo,
   validateWorkflowSpec,
   type WorkflowRun,
+  withRetryDefaults,
 } from "./workflow.js";
 
 // Re-exported so imports from "./store.js" (the ./index.ts façade above all)
@@ -471,7 +472,7 @@ export class InMemoryRtDbClient {
   ): Promise<StepResult[]> {
     const idempotencyKey = opts?.idempotencyKey ?? opts?.mutId;
     // JS has one number type, so `1` and `1.0` already share a canonical form.
-    const fingerprint = idempotencyKey ? canonical(txn) : "";
+    const fingerprint = idempotencyKey ? canonical(withRetryDefaults(txn)) : "";
     if (idempotencyKey) {
       const cached = this.idempotency.get(idempotencyKey);
       if (cached) {

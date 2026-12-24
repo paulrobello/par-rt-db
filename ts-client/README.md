@@ -209,6 +209,10 @@ any point, so an XSS or malicious
 extension cannot lift the session token — this is the default and the safest
 option for browser apps.
 
+In token mode `getToken` is asked again on every dial, including automatic
+redials and `connect()`, until `setToken()` pins a credential. If it rejects or
+throws on a redial the client reuses the last token it got.
+
 The `getToken` option shown above (reading a token out of `localStorage`) is an
 **opt-in alternative** for non-browser clients or advanced setups where you
 mint and persist a machine/session token yourself. It is a tradeoff: a token in
@@ -275,9 +279,13 @@ spinner. The client keeps retrying in the background — the state is a
 signal, not a stop — and an `authOk`, a credential rejection, or a fresh
 `connect()` / `setToken()` clears it.
 
+Each dial has 15 seconds to reach `authOk`. A socket that stays silent past
+that is dropped and redialed with backoff, like any other close.
+
 A handshake `authErr` is a credential rejection only for `UNAUTHORIZED` and
 `FORBIDDEN` (as is a `4401` close): the client lands `"unauthenticated"` and
-stops reconnecting. Any other code (rate limit, unknown database, unsupported
+stops reconnecting. Calls still queued at that point reject too, so none runs
+under a later credential. Any other code (rate limit, unknown database, unsupported
 protocol version, ...) is transient: the client redials with backoff, and the
 attempt counts toward `"unreachable"`.
 
@@ -430,7 +438,8 @@ the ordinary pre-auth buffer, and an in-flight mutation whose connection drops
 before it was acknowledged is re-queued for replay instead of rejecting.
 `mutate()` promises stay pending while queued and resolve with the replayed
 commit's step results; they reject only when an entry expires from the queue,
-the client is `close()`d, or `setToken()` resets the credential. A server-side
+the client is `close()`d, `setToken()` resets the credential, or the server
+rejects it. A server-side
 `mutateErr` is never re-queued — the server already evaluated and refused it.
 
 On the next successful handshake the queue replays in original call order,

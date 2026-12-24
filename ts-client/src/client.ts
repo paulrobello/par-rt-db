@@ -5,6 +5,7 @@ import type {
 } from "./client-change-feed.js";
 import { iterateChanges, onFeedFrame, sendFeedSubscribe } from "./client-change-feed.js";
 import {
+  AUTH_TIMEOUT_MS,
   CLOSE_APP_DROP,
   DEFAULT_AUTH_UNREACHABLE_AFTER,
   DEFAULT_BACKOFF,
@@ -168,8 +169,8 @@ export interface RtDbClientOptions {
    * automatically when the caller supplied none) so the server's dedup table
    * prevents double-applies. The `mutate()` promise stays pending while
    * queued and resolves with the replayed commit's step results; it rejects
-   * only when the entry expires from the queue, the client is `close()`d, or
-   * `setToken()` resets the credential. Server-side `mutateErr` rejections
+   * only when the entry expires from the queue, the client is `close()`d,
+   * `setToken()` resets the credential, or the server rejects it. Server-side `mutateErr` rejections
    * are never re-queued — the server already evaluated and refused them.
    * Expiry is lazy: entries older than `offlineQueueTtlMs` are pruned (and
    * their promises rejected) at the next enqueue, `getOfflineQueueStatus()`
@@ -284,6 +285,8 @@ export class RtDbClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPongAt = 0;
+  /** Deadline for the current dial to reach `authOk`. */
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * SEC-001 phase 2: true when no `getToken` was supplied — the browser's
    * HttpOnly session cookie authenticates the WS upgrade, so the client dials
@@ -527,7 +530,9 @@ export class RtDbClient {
       if (this.optimistic) {
         this.applyOptimistic(mutId, txn);
       }
-      const callerKey = opts?.idempotencyKey ?? opts?.mutId;
+      // `""` is no key, as on the server: sent as one, an offline replay of the
+      // call would not be deduplicated.
+      const callerKey = (opts?.idempotencyKey ?? opts?.mutId) || undefined;
       // ARC-133: only set `idempotencyKey` when it has a value. With
       // exactOptionalPropertyTypes the `?:` field cannot accept a literal
       // `undefined`, so the ?? chain must resolve to either a real key or
@@ -1027,10 +1032,18 @@ export class RtDbClient {
       this.openWithToken(this.hasToken ? this.token : null);
       return;
     }
-    const provided = this.hasToken ? this.token : getToken();
+    let provided: unknown;
+    try {
+      provided = this.hasToken ? this.token : getToken();
+    } catch {
+      // Same fallback as a rejection below. A throw out of the reconnect timer
+      // would leave nothing armed to dial again.
+      this.openWithToken(this.token);
+      return;
+    }
     if (isThenable(provided)) {
-      // A rejected getToken() is treated as "no credential" rather than left
-      // to hang in "connecting" (and to avoid an unhandled promise rejection).
+      // A rejected getToken() must not leave the client hanging in
+      // "connecting" (nor raise an unhandled promise rejection).
       void provided.then(
         (tok) => {
           if (gen === this.generation && !this.stopped) {
@@ -1038,8 +1051,10 @@ export class RtDbClient {
           }
         },
         () => {
+          // A redial that cannot fetch a token keeps the last one; with none
+          // yet, the client lands idle.
           if (gen === this.generation && !this.stopped) {
-            this.openWithToken(null);
+            this.openWithToken(this.token);
           }
         },
       );
@@ -1049,8 +1064,9 @@ export class RtDbClient {
   }
 
   private openWithToken(token: string | null): void {
+    // `hasToken` stays false: only setToken() pins a credential, so every
+    // later dial asks getToken() again.
     this.token = token;
-    this.hasToken = true;
     if (this.stopped) {
       return;
     }
@@ -1065,6 +1081,16 @@ export class RtDbClient {
     }
     const socket = this.factory(`${httpToWs(this.options.url)}/sync`);
     this.socket = socket;
+    // An open but silent peer never fires onclose, and connect() is a no-op
+    // while "connecting", so an unbounded handshake could never be retried.
+    this.authTimer = this.setTimeoutImpl(() => {
+      if (this.socket !== socket || this.connState === "connected") {
+        return;
+      }
+      // A dead peer may never complete the close handshake: do not wait for it.
+      this.detachSocket(CLOSE_APP_DROP, "auth timeout");
+      this.handleClose(CLOSE_APP_DROP);
+    }, AUTH_TIMEOUT_MS);
     // Keep a surfaced "unreachable" across retry dials — flipping back to
     // "authenticating" one backoff after the signal would erase it. Only a
     // authOk, a credential rejection, or a fresh connect()/setToken() clears it.
@@ -1108,6 +1134,7 @@ export class RtDbClient {
     }
     switch (msg.type) {
       case "authOk":
+        this.clearAuthTimer();
         this.setConnState("connected");
         this.reconnectAttempt = 0;
         this.preAuthFailures = 0;
@@ -1122,8 +1149,8 @@ export class RtDbClient {
         // The server answers every pre-auth rejection with `authErr`; only
         // these two codes condemn the credential (its 4401 close set).
         if (msg.error.code === "UNAUTHORIZED" || msg.error.code === "FORBIDDEN") {
-          this.setAuthState("unauthenticated");
-          this.socket?.close(4401, "authErr");
+          // Terminal from the frame on: the close code can be lost (1006).
+          this.rejectCredential();
         } else {
           this.socket?.close(CLOSE_APP_DROP, "authErr");
         }
@@ -1401,12 +1428,21 @@ export class RtDbClient {
   }
 
   private handleClose(code: number): void {
+    if (code === 4401) {
+      this.rejectCredential();
+      return;
+    }
+    // Everything below can run user code (rejections revert optimistic overlays,
+    // state changes notify). A connect()/setToken()/close() from there advances
+    // the generation and owns the client from then on.
+    const gen = this.generation;
     this.socket = null;
+    this.clearAuthTimer();
     this.clearHeartbeat();
     // Delta fold state is per-connection: a reconnect re-joins every room
     // (flushOnAuth) and the server restarts each with a full snapshot.
     this.presenceFold.clear();
-    if (this.offline && code !== 4401 && !this.stopped) {
+    if (this.offline && !this.stopped) {
       // Map insertion order is call order. Pending entries precede the tail
       // that has not yet been sent, including a drop during replay.
       this.offlineQueue.unshift(...this.pendingMutates.values());
@@ -1418,12 +1454,6 @@ export class RtDbClient {
     // Same for in-flight schedule and workflow requests: they are never auto-resent.
     this.rejectPendingSchedules("connection closed before the schedule was acknowledged");
     this.rejectPendingWorkflows("connection closed before the workflow call was acknowledged");
-    if (code === 4401) {
-      this.preAuthFailures = 0;
-      this.setAuthState("unauthenticated");
-      this.setConnState("idle"); // an explicit connect() (e.g. after re-login) may revive
-      return;
-    }
     if (this.stopped) {
       this.setConnState("closed");
       return;
@@ -1436,14 +1466,47 @@ export class RtDbClient {
     } else {
       this.preAuthFailures += 1;
     }
+    if (gen !== this.generation) {
+      return;
+    }
+    // Left as "connected"/"connecting", connect() would be a no-op all backoff.
+    this.setConnState("reconnecting");
+    if (gen !== this.generation) {
+      return;
+    }
     this.setAuthState(
       this.authUnreachableAfter > 0 && this.preAuthFailures >= this.authUnreachableAfter
         ? "unreachable"
         : "authenticating",
     );
+    if (gen !== this.generation) {
+      return;
+    }
     // Even in "unreachable" the retry continues — the state is a surfaced
     // signal for the app to render, not a stop.
     this.scheduleReconnect();
+  }
+
+  /** The server condemned the credential: drop the socket and land idle. Only an
+   * explicit connect() or setToken() dials again. */
+  private rejectCredential(): void {
+    this.clearTimers();
+    this.detachSocket(4401, "authErr");
+    const gen = ++this.generation;
+    this.presenceFold.clear();
+    this.preAuthFailures = 0;
+    // Queued calls too: sent after the next dial, they would run under a
+    // credential they were not made with.
+    this.rejectAllMutates("the server rejected the credential");
+    this.rejectAllSchedules("the server rejected the credential");
+    this.rejectAllWorkflows("the server rejected the credential");
+    if (gen !== this.generation) {
+      return;
+    }
+    this.setConnState("idle");
+    if (gen === this.generation) {
+      this.setAuthState("unauthenticated");
+    }
   }
 
   /** Rejects only in-flight (sent, unacked) mutations; never-sent ones stay queued. */
@@ -1459,8 +1522,8 @@ export class RtDbClient {
     this.pendingMutates.clear();
   }
 
-  /** Rejects every mutation — in-flight and offline-queued. Used on terminal teardown
-   * (close() and setToken()): a torn-down client can never replay them. */
+  /** Rejects every mutation — in-flight, unsent and offline-queued. Used on terminal
+   * teardown (close(), setToken(), a rejected credential): none may replay. */
   private rejectAllMutates(reason: string): void {
     this.rejectPendingMutates(reason);
     const error = new RtDbError("INTERNAL", reason);
@@ -1541,7 +1604,9 @@ export class RtDbClient {
     socket.onclose = null;
     socket.onmessage = null;
     socket.onopen = null;
-    socket.onerror = null;
+    // Not null: some implementations (`ws`) raise an unhandled error when a
+    // still-connecting socket is closed with no error listener.
+    socket.onerror = () => {};
     try {
       socket.close(code, reason);
     } catch {
@@ -1593,7 +1658,15 @@ export class RtDbClient {
     }
   }
 
+  private clearAuthTimer(): void {
+    if (this.authTimer) {
+      this.clearTimeoutImpl(this.authTimer);
+      this.authTimer = null;
+    }
+  }
+
   private clearTimers(): void {
+    this.clearAuthTimer();
     this.clearHeartbeat();
     this.clearReconnectTimer();
   }

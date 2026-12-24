@@ -111,6 +111,25 @@ function resolveStepRetry(retry?: StepRetry): Required<StepRetry> {
     : DEFAULT_STEP_RETRY;
 }
 
+/** The txn as the server fingerprints it: parsing fills the serde defaults of a
+ * present `retry` before the fingerprint is taken, at any depth. An omitted
+ * `retry` stays omitted there, so it stays omitted here. Returns a copy. */
+export function withRetryDefaults(txn: TransactionJson): TransactionJson {
+  return {
+    ...txn,
+    steps: txn.steps.map((step) => {
+      if (step.op === "schedule") return { ...step, txn: withRetryDefaults(step.txn) };
+      if (step.op !== "startWorkflow") return step;
+      const steps = step.spec.steps.map((s) => ({
+        ...s,
+        ...(s.txn && { txn: withRetryDefaults(s.txn) }),
+        ...(s.retry && { retry: resolveStepRetry(s.retry) }),
+      }));
+      return { ...step, spec: { ...step.spec, steps } };
+    }),
+  };
+}
+
 /** FM-29: submit-time spec validation. Mirrors server `workflows::validate_spec`
  * (same checks, same BAD_REQUEST messages, including the recursive
  * `MAX_STEPS` gate over the spec's step txns). */
