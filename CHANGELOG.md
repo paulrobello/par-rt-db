@@ -25,8 +25,6 @@ references in server entries are relative to `server/src/`.
 
 - **ts-client rejects queued calls when the server rejects the credential** (F12): calls made before the rejection, offline-queued ones included, stayed queued and were sent under the next credential, which in cookie mode could be another user.
 
-- **ts-client `setToken()` works from the `unauthenticated` callback** (F20): the rejected connection's cleanup closed the newly dialed socket, or overwrote its state with `idle`.
-
 - **ts-client treats a rejected credential as terminal when the frame arrives** (F16): `UNAUTHORIZED`/`FORBIDDEN` depended on the `4401` close code surviving, so an unclean socket death after `authErr` redialed with the same credential.
 
 - **ts-client `setToken()` works from the `unauthenticated` callback** (F20): the rejected connection's cleanup closed the newly dialed socket, or overwrote its state with `idle`.
@@ -37,7 +35,7 @@ references in server entries are relative to `server/src/`.
 
 - **ts-client bounds the auth handshake** (F6): a socket that opened and then sent nothing stayed `connecting` forever, and `connect()` could not retry it. Each dial now has 15 s to reach `authOk` before it is dropped and redialed with backoff.
 
-- **ts-client asks `getToken` again on every dial** (F7): the first result, `null` included, was cached for the life of the client, so `connect()` after a sign-out or a token rotation never re-read it. Only `setToken()` pins a credential now. A `getToken` that rejects on a redial reuses the last token.
+- **ts-client asks `getToken` again on every dial** (F7): the first result, `null` included, was cached for the life of the client, so `connect()` after a `null` result or a token rotation never re-read it. Only `setToken()` pins a credential now. A `getToken` that rejects or throws on a redial reuses the last token.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
 

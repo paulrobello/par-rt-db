@@ -346,3 +346,25 @@ describe("round-7 offline queue keys", () => {
     },
   );
 });
+
+describe("round-7 getToken failures", () => {
+  it("F7: a getToken() that throws on a redial keeps reconnecting with the last token", () => {
+    let calls = 0;
+    const { client, sockets, runTimers } = make({
+      getToken: () => {
+        if (++calls > 1) {
+          throw new Error("storage denied");
+        }
+        return "tok";
+      },
+    });
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    sockets[0].drop(1006);
+    runTimers();
+    expect(sockets.length).toBe(2);
+    sockets[1].open();
+    expect(sockets[1].sent[0].token).toBe("tok");
+  });
+});

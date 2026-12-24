@@ -1032,7 +1032,15 @@ export class RtDbClient {
       this.openWithToken(this.hasToken ? this.token : null);
       return;
     }
-    const provided = this.hasToken ? this.token : getToken();
+    let provided: unknown;
+    try {
+      provided = this.hasToken ? this.token : getToken();
+    } catch {
+      // Same fallback as a rejection below. A throw out of the reconnect timer
+      // would leave nothing armed to dial again.
+      this.openWithToken(this.token);
+      return;
+    }
     if (isThenable(provided)) {
       // A rejected getToken() must not leave the client hanging in
       // "connecting" (nor raise an unhandled promise rejection).
