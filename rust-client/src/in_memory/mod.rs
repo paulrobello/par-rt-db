@@ -44,6 +44,9 @@ use par_rt_db_core::mutation::FieldExpectation;
 
 /// Maximum number of steps in a single transaction (mirrors the server cap).
 pub const MAX_STEPS: usize = 1024;
+/// Longest accepted idempotency key (mirrors
+/// `server/src/txn/mod.rs::MAX_IDEMPOTENCY_KEY_BYTES`).
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 /// Maximum rows returned from a single `take`/`collect` (mirrors the server cap).
 pub const MAX_TAKE: usize = 4096;
 /// Default/cap rows a single `patchByQuery`/`deleteByQuery` step may touch
@@ -83,6 +86,47 @@ fn check_bulk_len(op: &str, len: usize) -> Result<(), RtDbError> {
 /// its doc comment for the full estimate semantics.
 pub fn worst_case_affected(txn: &Transaction) -> usize {
     par_rt_db_core::engine::worst_case_affected(txn, MAX_BY_QUERY_ROWS)
+}
+
+/// The step caps that need no store access. The server checks them before it
+/// looks up the idempotency key, so `mutate` does too.
+fn validate_static_caps(txn: &Transaction) -> Result<(), RtDbError> {
+    if count_steps(txn) > MAX_STEPS {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("transaction exceeds maximum of {MAX_STEPS} steps"),
+        ));
+    }
+    // SEC-104: bound the worst-case row count before any step applies so an
+    // over-budget txn rolls back nothing. Mirrors server `execute_txn`.
+    let by_query_steps = txn
+        .steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                Step::PatchByQuery { .. } | Step::DeleteByQuery { .. } | Step::ExpectNoMatch { .. }
+            )
+        })
+        .count();
+    if by_query_steps > MAX_BY_QUERY_STEPS_PER_TXN {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!(
+                "transaction has {by_query_steps} by-query steps, exceeding the limit of {MAX_BY_QUERY_STEPS_PER_TXN}"
+            ),
+        ));
+    }
+    let worst = worst_case_affected(txn);
+    if worst > MAX_AFFECTED_ROWS_PER_TXN {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!(
+                "transaction could affect up to {worst} documents, exceeding the limit of {MAX_AFFECTED_ROWS_PER_TXN}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Recursive step count against [`MAX_STEPS`] (a nested tree can't smuggle
@@ -629,6 +673,15 @@ impl InMemoryRtDbClient {
         txn: &Transaction,
         mut_id: Option<&str>,
     ) -> Result<Vec<StepResult>, RtDbError> {
+        // An empty key is no key, as on the server.
+        let mut_id = mut_id.filter(|key| !key.is_empty());
+        if mut_id.is_some_and(|key| key.len() > MAX_IDEMPOTENCY_KEY_BYTES) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("idempotencyKey exceeds the maximum of {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
+            ));
+        }
+        validate_static_caps(txn)?;
         let keyed = match mut_id {
             Some(mid) => {
                 let fingerprint = par_rt_db_core::engine::idempotency_fingerprint(txn)
@@ -676,43 +729,7 @@ impl InMemoryRtDbClient {
     fn execute_transaction(&mut self, txn: &Transaction) -> Result<Vec<StepResult>, RtDbError> {
         let deadline = par_rt_db_core::engine::transaction_deadline(txn)
             .map_err(|message| RtDbError::new(ErrorCode::BadRequest, message))?;
-        if count_steps(txn) > MAX_STEPS {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!("transaction exceeds maximum of {MAX_STEPS} steps"),
-            ));
-        }
-        // SEC-104: bound the worst-case row count before any step applies so an
-        // over-budget txn rolls back nothing. Mirrors server `execute_txn`.
-        let by_query_steps = txn
-            .steps
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s,
-                    Step::PatchByQuery { .. }
-                        | Step::DeleteByQuery { .. }
-                        | Step::ExpectNoMatch { .. }
-                )
-            })
-            .count();
-        if by_query_steps > MAX_BY_QUERY_STEPS_PER_TXN {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!(
-                    "transaction has {by_query_steps} by-query steps, exceeding the limit of {MAX_BY_QUERY_STEPS_PER_TXN}"
-                ),
-            ));
-        }
-        let worst = worst_case_affected(txn);
-        if worst > MAX_AFFECTED_ROWS_PER_TXN {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!(
-                    "transaction could affect up to {worst} documents, exceeding the limit of {MAX_AFFECTED_ROWS_PER_TXN}"
-                ),
-            ));
-        }
+        validate_static_caps(txn)?;
         if deadline.is_some_and(|value| (self.now)() >= value) {
             return Err(RtDbError::new(
                 ErrorCode::PreconditionFailed,

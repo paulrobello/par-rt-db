@@ -17,6 +17,10 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Rust in-memory engine: the key length limit and the static step caps are checked before the idempotency lookup** (F13): an over-long key was accepted and an over-cap reuse answered `IDEMPOTENCY_MISMATCH`, where the server answers `BAD_REQUEST`.
+
+- **Rust in-memory engine: an empty idempotency key is no key** (F12), as on the server.
+
 - **Rust client: dropping the last two handles concurrently no longer leaks the driver** (F11).
 
 - **Rust client: a later subscriber to an already-resolved query sees its value** (F8): `into_stream()` yielded nothing until the next change, and `changed()` now resolves once for the held value.
@@ -202,7 +206,6 @@ Adversarial round-5 fix train (33 findings on build `04c845d0`; report: par-arti
 ### Changed
 
 - The idempotency fingerprint is computed over a canonical form (sorted keys, integral floats as integers). A keyed retry that straddles this deploy inside the dedup TTL answers `IDEMPOTENCY_MISMATCH` instead of replaying; a mismatch never applies the write twice (`txn/mod.rs`, IMP-016).
-
 
 ## [1.0.1] - 2026-12-16
 
@@ -1230,7 +1233,6 @@ alter observable behavior on upgrade.
 - **Auth `provider.rs` God file split into the `auth/provider/` module tree
   (ARC-003, `beea806`).** Trait, dispatcher, and route arms now live in
   separate modules; a pure move with no behavior change.
-
 
 - **Multi-instance presence no longer throttles broadcasts to the gossip beat
   (adversarial round 1 RT-004).** The presence flush task awaited the 50 ms
