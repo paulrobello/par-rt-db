@@ -159,6 +159,18 @@ pub async fn min_seq(pool: &PgPool, db: &str) -> Result<Option<i64>, RtDbError> 
     Ok(row.and_then(|(min,)| min))
 }
 
+/// One row for [`insert_rows`] to stamp with the next seq.
+#[derive(Debug)]
+pub(crate) struct LogRow {
+    pub table: String,
+    pub id: String,
+    pub kind: OpKind,
+    /// The id's end-of-txn state, `None` when it has no visible one.
+    pub doc: Option<Value>,
+    /// The owner this write took the row from, `None` when the owner kept it.
+    pub pre_owner: Option<String>,
+}
+
 /// Appends the transaction's net write set to the change log, ON the open
 /// transaction — the caller commits the documents and their change rows
 /// together or not at all.
@@ -166,7 +178,7 @@ pub async fn min_seq(pool: &PgPool, db: &str) -> Result<Option<i64>, RtDbError> 
 /// One row per written `(table, id)` (the same net collapse `doc_values`
 /// performs): `kind` is the LAST touch's op, `doc` is the id's end-of-txn
 /// state — `NULL` when the txn leaves the id with no visible end state
-/// (deleted, txn-local insert+delete, or a payload-less backfill op). The
+/// (deleted, or inserted and deleted inside the txn). The
 /// consumer resolves `doc = NULL` by re-fetching the id, which makes soft
 /// deletes and hard deletes read identically — both are invisible to it.
 pub(crate) async fn append(
@@ -175,17 +187,6 @@ pub(crate) async fn append(
     schema_def: &SchemaDef,
     write_set: &WriteSet,
 ) -> Result<(), RtDbError> {
-    if write_set.docs.is_empty() {
-        return Ok(());
-    }
-    let count = write_set.docs.len() as i64;
-    let base: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE \"{pg_schema_name}\".change_head SET seq = seq + $1 WHERE ok RETURNING seq"
-    )))
-    .bind(count)
-    .fetch_one(&mut *tx)
-    .await?;
-
     // Last touch wins for the kind — walk the ops backwards and keep the
     // first kind seen per (table, id).
     let mut last_kind: std::collections::HashMap<(&str, &str), OpKind> =
@@ -196,24 +197,12 @@ pub(crate) async fn append(
             .or_insert(op.kind);
     }
 
-    let ts = crate::db::now_ms();
-    let mut seqs = Vec::with_capacity(count as usize);
-    let mut tables = Vec::with_capacity(count as usize);
-    let mut ids = Vec::with_capacity(count as usize);
-    let mut kind_strs = Vec::with_capacity(count as usize);
-    let mut docs = Vec::with_capacity(count as usize);
-    let mut pre_owners = Vec::with_capacity(count as usize);
-    for (i, (table, id)) in write_set.docs.iter().enumerate() {
+    let mut rows = Vec::with_capacity(write_set.docs.len());
+    for (table, id) in &write_set.docs {
         let kind = last_kind
             .get(&(table.as_str(), id.as_str()))
             .copied()
             .ok_or_else(|| RtDbError::internal("write_set op missing for touched document"))?;
-        // base is the head AFTER the increment; this txn's rows own
-        // seqs base-count+1 ..= base.
-        seqs.push(base.0 - count + i as i64 + 1);
-        tables.push(table.as_str());
-        ids.push(id.as_str());
-        kind_strs.push(kind_str(kind));
         let key = (table.clone(), id.clone());
         let after = write_set
             .doc_values
@@ -226,24 +215,53 @@ pub(crate) async fn append(
         // Recorded only when this write took the row from its owner. A write
         // that kept the owner stores NULL, so a later `ownerField` rename
         // cannot turn it into a tombstone for a row that is still theirs.
-        pre_owners.push(owner_field.and_then(|field| {
+        let pre_owner = owner_field.and_then(|field| {
             let before = write_set.pre_image(&key)?.get(field)?.as_str()?;
             let kept = after.and_then(|doc| doc.get(field)?.as_str()) == Some(before);
-            (!kept).then_some(before)
-        }));
-        docs.push(after.cloned().map(Value::Object));
+            (!kept).then(|| before.to_string())
+        });
+        rows.push(LogRow {
+            table: table.clone(),
+            id: id.clone(),
+            kind,
+            doc: after.cloned().map(Value::Object),
+            pre_owner,
+        });
     }
+    insert_rows(tx, pg_schema_name, rows).await
+}
 
+/// Stamps `rows` with the next seqs, in order, on the open transaction.
+pub(crate) async fn insert_rows(
+    tx: &mut PgConnection,
+    pg_schema_name: &str,
+    rows: Vec<LogRow>,
+) -> Result<(), RtDbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let count = rows.len() as i64;
+    let base: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{pg_schema_name}\".change_head SET seq = seq + $1 WHERE ok RETURNING seq"
+    )))
+    .bind(count)
+    .fetch_one(&mut *tx)
+    .await?;
+    let ts = crate::db::now_ms();
     // One statement for the whole write set: the rows travel as one jsonb
     // array and unnest back into columns. A 10_000-op txn (the
     // MAX_AFFECTED_ROWS_PER_TXN ceiling) stays a single round trip.
-    let rows = serde_json::Value::Array(
-        (0..count as usize)
-            .map(|i| {
+    let rows = Value::Array(
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| {
                 serde_json::json!({
-                    "seq": seqs[i], "table": tables[i], "id": ids[i],
-                    "kind": kind_strs[i], "doc": docs[i], "ts": ts,
-                    "preOwner": pre_owners[i],
+                    // base is the head AFTER the increment; this call's rows
+                    // own seqs base-count+1 ..= base.
+                    "seq": base.0 - count + i as i64 + 1,
+                    "table": row.table, "id": row.id,
+                    "kind": kind_str(row.kind), "doc": row.doc, "ts": ts,
+                    "preOwner": row.pre_owner,
                 })
             })
             .collect(),

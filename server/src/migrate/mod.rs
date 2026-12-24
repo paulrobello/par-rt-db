@@ -4,6 +4,7 @@
 
 mod apply;
 mod backfill;
+mod log;
 mod plan;
 
 #[cfg(test)]

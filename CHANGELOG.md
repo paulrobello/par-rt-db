@@ -15,6 +15,10 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Migrations now write to the change feed**: `POST /admin/db/{db}/migrate` logged nothing, so `GET /api/db/{db}/changes` and `feedSubscribe` consumers kept documents of a dropped table and stale copies of rewritten ones. Each rewritten document is now logged with its new body and each document of a dropped table as a delete. An owner-scoped token also gets the delete when a migration drops the table, drops the `ownerField` or gives the row to another owner.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

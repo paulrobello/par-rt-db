@@ -129,7 +129,7 @@ pub(crate) async fn changes_handler(
 /// sees it, for both the HTTP feed (`changes_handler`) and the WS durable feed
 /// (`ws_feed`). An unscoped context (callers load `schema` only when
 /// `ctx.owner_scope.is_some()`) sees every op unchanged. A scoped token never
-/// sees ops on tables without an `ownerField`. Otherwise an op whose post-image
+/// sees documents of tables without an `ownerField`. An op whose post-image
 /// belongs to the scope passes unchanged; an op that took a row away from the
 /// scope (a delete, or a reassignment to another owner) becomes a `delete` with
 /// no doc, so the consumer drops its copy (RT-421); everything else is omitted,
@@ -142,13 +142,12 @@ pub(crate) fn scope_change_row(
     let (Some(schema), Some(scope)) = (schema, ctx.owner_scope.as_deref()) else {
         return Some(op);
     };
-    // A table the schema no longer knows, or one without an owner: fail closed.
-    let owner_field = schema.tables.get(&op.table)?.owner_field.as_deref()?;
-    let post_owner = op
-        .doc
-        .as_ref()
-        .and_then(|doc| doc.get(owner_field))
-        .and_then(|v| v.as_str());
+    // `None` for a table a migration dropped or left without an owner: no row
+    // there can be in scope, but the ones taken from it still end as deletes.
+    let post_owner = schema
+        .tables
+        .get(&op.table)
+        .and_then(|def| op.doc.as_ref()?.get(def.owner_field.as_deref()?)?.as_str());
     if post_owner == Some(scope) {
         Some(op)
     } else if op.pre_owner.as_deref() == Some(scope) {

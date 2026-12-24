@@ -118,18 +118,14 @@ pub(in crate::committer) async fn handle_migrate(
     .bind(schema_json)
     .execute(&mut *tx)
     .await?;
-    // Change-feed stamp, INSIDE the migration transaction: the docs this
-    // migration rewrote (where the directive recorded ids) are observable like
-    // any write. `doc_values` is empty — migrate carries no per-doc post-images
-    // — so these rows land with `doc = NULL` and the consumer re-fetches the
-    // id. Fine-grained ids are best-effort (some directives rewrite without
-    // recording them); operators resync consumers after a migrate.
+    // Change-feed stamp, INSIDE the migration transaction. A `renameTable`
+    // rewrites no document, so it logs nothing and consumers must resync.
+    fx.log.append(&mut tx, &schema_name, &derived).await?;
     let write_set = WriteSet {
         tables: fx.touched.clone(),
         ops: fx.ops.clone(),
         ..Default::default()
     };
-    crate::change_log::append(&mut tx, &schema_name, &derived, &write_set).await?;
     tx.commit().await?;
     ctx.schemas.put(&ctx.db, derived.clone()).await;
     // ARC-004: cross-replica schema-cache invalidation (same as push/restore).

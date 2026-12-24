@@ -23,6 +23,7 @@ use super::backfill::{
     ids_where, load_schema_in_tx, push_ops, recompute_all_indexed, recompute_columns_for_ids,
     restamp_computed_fields, rewrite_doc_key,
 };
+use super::log::MigrationLog;
 use super::plan::{
     cast_name, require_field_ident, require_index_ident, require_table_ident, validate_one,
 };
@@ -51,6 +52,8 @@ pub struct MigrationEffects {
     pub reports: Vec<DirectiveReport>,
     pub touched: BTreeSet<String>,
     pub ops: Vec<DocOp>,
+    /// The change-log rows for the committer arm to append.
+    pub(crate) log: MigrationLog,
 }
 
 /// Bundles the per-directive apply context (the tx, the schema names, and the
@@ -176,6 +179,9 @@ async fn apply_rename_field(
         .await?;
     }
     let ids = ids_where(tx, schema_name, &t, &format!("doc ? '{from}'"), &[]).await?;
+    fx.log
+        .capture(tx, schema_name, table, old_table, &ids)
+        .await?;
     let n = rewrite_doc_key(tx, schema_name, &t, from, to).await?;
     fx.touched.insert(table.to_string());
     push_ops(&mut fx.ops, table, &ids, OpKind::Patch);
@@ -228,6 +234,7 @@ async fn apply_rename_table(
     .bind(to)
     .execute(&mut **tx)
     .await?;
+    fx.log.rename_table(from, to);
     fx.touched.insert(to.to_string());
     Ok(DirectiveReport {
         op: "renameTable".into(),
@@ -277,6 +284,9 @@ async fn apply_drop_field(
     // matching the spec's "DocOps for the affected rows" and the other
     // data-bearing directives. The typed-column drop below is table-wide.
     let ids = ids_where(tx, schema_name, &t, &format!("doc ? '{field}'"), &[]).await?;
+    fx.log
+        .capture(tx, schema_name, table, old_table, &ids)
+        .await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE \"{schema_name}\".\"{t}\" SET doc = doc - '{field}' \
          WHERE doc ? '{field}'"
@@ -308,6 +318,10 @@ async fn apply_drop_table(
     let fx = &mut *ctx.fx;
     let t = pg_table(name);
     let ids = all_ids(tx, schema_name, &t).await?;
+    fx.log
+        .capture(tx, schema_name, name, table_def(ctx.old, name)?, &ids)
+        .await?;
+    fx.log.drop_table(name);
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP TABLE \"{schema_name}\".\"{t}\""
     )))
@@ -454,6 +468,9 @@ async fn apply_set_default(
     // update they have it, so the `WHERE NOT doc ? '{field}'` predicate
     // would no longer match them.
     let ids = ids_where(tx, schema_name, &t, &format!("NOT doc ? '{field}'"), &[]).await?;
+    fx.log
+        .capture(tx, schema_name, table, table_def(ctx.old, table)?, &ids)
+        .await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE \"{schema_name}\".\"{t}\" \
          SET doc = jsonb_set(doc, '{{\"{field}\"}}', $1::jsonb, true) \
@@ -545,6 +562,9 @@ async fn apply_change_type(
         &[],
     )
     .await?;
+    fx.log
+        .capture(tx, schema_name, table, old_table, &ids)
+        .await?;
     for id in &ids {
         let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(sqlx::AssertSqlSafe(
             format!("SELECT doc->'{field}' FROM \"{schema_name}\".\"{t}\" WHERE id = $1"),
@@ -669,6 +689,9 @@ async fn apply_eval_expr(
             let ids = ids_where(tx, schema_name, &t, &cond_sql, &cond_migrate_binds)
                 .await
                 .map_err(|e| typed_expr_rejected(e, table, set))?;
+            fx.log
+                .capture(tx, schema_name, table, table_def(ctx.old, table)?, &ids)
+                .await?;
 
             // Compile `expr` ($1..), then re-compile `where` to continue
             // numbering ($m+1..) for the UPDATE statement.
@@ -769,6 +792,9 @@ async fn apply_eval_expr(
             let ids = ids_where(tx, schema_name, &t, &cond_sql, &binds)
                 .await
                 .map_err(raw_sql_rejected)?;
+            fx.log
+                .capture(tx, schema_name, table, table_def(ctx.old, table)?, &ids)
+                .await?;
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE \"{schema_name}\".\"{t}\" \
                  SET doc = jsonb_set(doc, '{{\"{set}\"}}', to_jsonb(({raw})), true) \

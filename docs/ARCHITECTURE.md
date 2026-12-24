@@ -1536,7 +1536,11 @@ otherwise run autocommit statements), inside the migrate arm's existing
 transaction, and inside the snapshot import's transaction (so an import into a
 live db is observable). The append advances the per-db `change_head` counter
 row — transactional, so retained seqs are gap-free and the `CURSOR_EXPIRED`
-contract is exact — and inserts one net row per written `(table, id)`.
+contract is exact — and inserts one net row per written `(table, id)`. The
+migrate arm keeps its own rows (`migrate/log.rs`): its tap `WriteSet` carries
+no document ids, which is what forces the table-level fan-out re-run, so each
+directive records the previous owner before it runs and the post-images are
+read back from the final tables.
 Retention (`changeLogMaxRows`, trimmed by the per-db cleanup loop) keeps the
 newest rows only, so an empty `changes` table still means "nothing was ever
 committed".

@@ -133,7 +133,7 @@ collapse `doc_values` already performs (earliest `before`, latest `after`),
 and it is what an incremental consumer applies. Consequences, documented:
 
 - `doc = NULL` means "the id has no visible end state in this txn" — a delete
-  (hard or soft), a txn-local insert+delete, or a payload-less backfill op.
+  (hard or soft) or a txn-local insert+delete.
   The consumer re-fetches the id: a 404 (or an invisible soft-deleted row)
   resolves the op as a deletion, matching read-path visibility exactly.
 - A soft delete surfaces as `kind: "delete"`, `doc: null` — from the
@@ -179,7 +179,7 @@ the only semantics that keep "exactly once" true.
 | `handle_mutate`, scheduled txns, workflow steps | inside `execute_txn`, before its `tx.commit()` |
 | TTL reaper | in the new per-batch / per-row transaction, section above |
 | Anon→real merge | in the new per-table transaction, section above |
-| Migrate backfill (`handle_migrate`) | inside its existing `pool.begin()` transaction, before its commit (line ~92, on the directive collector's ops); the `WriteSet` carries no `doc_values`, so rows land with `doc = NULL` — the consumer re-fetches the id. Migrations may under-record touched ids at fine grain; operators resync consumers (`since=0`) after a migrate as a matter of practice (documented) |
+| Migrate (`handle_migrate`) | inside its existing `pool.begin()` transaction, before its commit, from rows `migrate/log.rs` tracks per directive: a rewritten live document lands as a `patch` with its post-image, a dropped table's documents as `delete`s under the table's pre-migration name, both with the previous owner when the migration took the row from it. Soft-deleted rows are not logged. `renameTable` rewrites no document and logs nothing, so operators resync that table's consumers |
 
 **Snapshot import / clone-db / restore** — `POST /admin/import-db`
 (`snapshot::import_database`) opens its own `pool.begin()` spanning every
@@ -269,7 +269,7 @@ Authorization: Bearer <machine token>
 since` on a short page would livock a filtered consumer on an empty page.
 `head` = the log's current end. Re-reading the same `since` returns the same
 page (idempotent).
-`doc` is `null` for `delete` ops and migrate-backfill ops.
+`doc` is `null` for `delete` ops.
 
 - **Expired / impossible cursors — `CURSOR_EXPIRED` (HTTP 410)**:
   - `since + 1 < min(seq)` while ops exist beyond `since`: the cursor predates
