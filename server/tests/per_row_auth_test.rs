@@ -1205,11 +1205,15 @@ async fn upsert_insert_branch_stamps_and_update_branch_checks_owner() -> anyhow:
         "insert branch must stamp caller"
     );
 
-    // (b) Match on bob's doc by alice -> update branch -> Forbidden.
+    // (b) Bob's doc is invisible to alice, so on a non-unique index the key is
+    // absent to her and the upsert inserts her own row (RT-480).
     let bob_id = seed_note(&pool, &db, &schema, "bob's note", "bob").await;
     let mut patch_fields = serde_json::Map::new();
     patch_fields.insert("title".into(), "hacked".into());
-    let err = execute_txn(
+    let mut insert_doc = serde_json::Map::new();
+    insert_doc.insert("title".into(), "alice's second".into());
+    insert_doc.insert("userId".into(), "bob".into());
+    let outcome = execute_txn(
         &pool,
         &db,
         &schema,
@@ -1218,7 +1222,7 @@ async fn upsert_insert_branch_stamps_and_update_branch_checks_owner() -> anyhow:
                 table: "notes".into(),
                 index: "by_user".into(),
                 eq: vec!["bob".into()],
-                insert: serde_json::Map::new(),
+                insert: insert_doc,
                 patch: patch_fields,
             }],
         },
@@ -1231,8 +1235,8 @@ async fn upsert_insert_branch_stamps_and_update_branch_checks_owner() -> anyhow:
         None,
     )
     .await
-    .expect_err("upsert update on unowned doc must fail");
-    assert_eq!(err.code, ErrorCode::NotFound);
+    .expect("a hidden row reads as absent");
+    assert_eq!(outcome.results[0]["inserted"].as_bool(), Some(true));
 
     // Bob's note is unchanged.
     let bob_doc = fetch_doc(&pool, &db, &schema, &bob_id)
@@ -2237,8 +2241,11 @@ async fn collab_upsert_update_branch_checks_collaborator() -> anyhow::Result<()>
     let mut patch = serde_json::Map::new();
     patch.insert("title".into(), "bob-upserted".into());
 
-    // Carol (neither) -> upsert-update is Forbidden.
-    let err = execute_txn(
+    // Carol (neither) cannot see the doc, so her upsert inserts her own row.
+    let mut carol_insert = serde_json::Map::new();
+    carol_insert.insert("title".into(), "carol's own".into());
+    carol_insert.insert("userId".into(), "alice".into());
+    let outcome = execute_txn(
         &pool,
         &db,
         &schema,
@@ -2247,7 +2254,7 @@ async fn collab_upsert_update_branch_checks_collaborator() -> anyhow::Result<()>
                 table: "notes".into(),
                 index: "by_user".into(),
                 eq: vec!["alice".into()],
-                insert: serde_json::Map::new(),
+                insert: carol_insert,
                 patch: patch.clone(),
             }],
         },
@@ -2260,8 +2267,8 @@ async fn collab_upsert_update_branch_checks_collaborator() -> anyhow::Result<()>
         None,
     )
     .await
-    .expect_err("non-collaborator upsert-update must fail");
-    assert_eq!(err.code, ErrorCode::NotFound);
+    .expect("a hidden row reads as absent");
+    assert_eq!(outcome.results[0]["inserted"].as_bool(), Some(true));
 
     // Bob (collaborator) -> upsert-update Ok.
     let outcome = execute_txn(
@@ -3136,12 +3143,10 @@ async fn authorize_replace_and_delete_on_unauthorized_doc_are_not_found() -> any
     Ok(())
 }
 
-// (T8-4) Upsert-update branch: when the matched doc is one the caller is not
-// authorized for (B-private), the update is Forbidden — `check_owner_doc`
-// evaluates the predicate on the in-hand doc. The insert branch (no match) is
-// unaffected (insert enforcement is T9).
+// (T8-4) Upsert on a non-unique index: a doc the caller is not authorized for
+// (B-private) is absent to the lookup, so the upsert inserts and leaves it alone.
 #[tokio::test]
-async fn authorize_upsert_update_on_unauthorized_doc_is_not_found() -> anyhow::Result<()> {
+async fn authorize_upsert_treats_an_unauthorized_doc_as_absent() -> anyhow::Result<()> {
     let (pool, db, schema) = setup_authorize().await;
     let b_priv_id = seed_post(&pool, &db, &schema, "b-priv", "bob", "private").await;
 
@@ -3150,11 +3155,11 @@ async fn authorize_upsert_update_on_unauthorized_doc_is_not_found() -> anyhow::R
     // not public).
     let mut insert_doc = serde_json::Map::new();
     insert_doc.insert("body".into(), "ignored".into());
-    insert_doc.insert("owner".into(), "bob".into());
+    insert_doc.insert("owner".into(), "alice".into());
     insert_doc.insert("visibility".into(), "private".into());
     let mut patch_fields = serde_json::Map::new();
     patch_fields.insert("body".into(), "hacked".into());
-    let err = execute_txn(
+    let outcome = execute_txn(
         &pool,
         &db,
         &schema,
@@ -3176,8 +3181,8 @@ async fn authorize_upsert_update_on_unauthorized_doc_is_not_found() -> anyhow::R
         None,
     )
     .await
-    .expect_err("upsert update on unauthorized doc must fail");
-    assert_eq!(err.code, ErrorCode::NotFound);
+    .expect("a hidden row reads as absent");
+    assert_eq!(outcome.results[0]["inserted"].as_bool(), Some(true));
 
     // B-private survived untouched.
     let b_doc = fetch_post(&pool, &db, &schema, &b_priv_id)
@@ -5062,5 +5067,68 @@ async fn sec117_bare_eq_absent_field_agrees_exclude() -> anyhow::Result<()> {
         false,
     )
     .await;
+    Ok(())
+}
+
+// RT-480: upsert on a non-unique index never counts rows the caller cannot
+// see, so 0, 1 and 2 foreign matches answer alike.
+#[tokio::test]
+async fn rt480_upsert_ignores_foreign_rows_on_a_non_unique_index() -> anyhow::Result<()> {
+    let (pool, db, schema) = setup().await;
+    seed_note(&pool, &db, &schema, "b1", "bob").await;
+    let two = seed_note(&pool, &db, &schema, "b2", "bob").await;
+    let alice = PrincipalCtx {
+        user_id: Some("alice".to_string()),
+        ..Default::default()
+    };
+    let upsert = |title: &str| {
+        let mut insert = serde_json::Map::new();
+        insert.insert("title".into(), title.into());
+        let mut patch = serde_json::Map::new();
+        patch.insert("title".into(), "patched".into());
+        Transaction {
+            steps: vec![Step::Upsert {
+                table: "notes".into(),
+                index: "by_user".into(),
+                eq: vec!["bob".into()],
+                insert,
+                patch,
+            }],
+        }
+    };
+    let outcome = execute_txn(&pool, &db, &schema, &upsert("a1"), &alice, None).await?;
+    assert_eq!(outcome.results[0]["inserted"].as_bool(), Some(true));
+    let bob_doc = fetch_doc(&pool, &db, &schema, &two)
+        .await
+        .expect("bob's row");
+    assert_eq!(bob_doc["title"].as_str(), Some("b2"));
+    Ok(())
+}
+
+// RT-480: an ordinary upsert still finds and patches the caller's own row when
+// foreign rows are not in the way.
+#[tokio::test]
+async fn rt480_upsert_still_updates_the_callers_own_row() -> anyhow::Result<()> {
+    let (pool, db, schema) = setup().await;
+    let own = seed_note(&pool, &db, &schema, "mine", "alice").await;
+    seed_note(&pool, &db, &schema, "theirs", "bob").await;
+    let alice = PrincipalCtx {
+        user_id: Some("alice".to_string()),
+        ..Default::default()
+    };
+    let mut patch = serde_json::Map::new();
+    patch.insert("title".into(), "renamed".into());
+    let txn = Transaction {
+        steps: vec![Step::Upsert {
+            table: "notes".into(),
+            index: "by_user".into(),
+            eq: vec!["alice".into()],
+            insert: serde_json::Map::new(),
+            patch,
+        }],
+    };
+    let outcome = execute_txn(&pool, &db, &schema, &txn, &alice, None).await?;
+    assert_eq!(outcome.results[0]["inserted"].as_bool(), Some(false));
+    assert_eq!(outcome.results[0]["id"].as_str(), Some(own.as_str()));
     Ok(())
 }

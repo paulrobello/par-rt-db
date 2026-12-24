@@ -293,3 +293,40 @@ async fn rt294_full_foreign_page_does_not_advertise_head() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+/// RT-480: an owner-scoped upsert on a non-unique index does not count foreign
+/// rows, and still updates its own.
+#[tokio::test]
+async fn rt480_scoped_upsert_ignores_foreign_rows() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(json!({"tables": {"notes": {
+        "fields": {"owner": {"type": "string"}, "k": {"type": "string"}},
+        "indexes": [{"name": "by_k", "fields": ["k"]}],
+        "ownerField": "owner"
+    }}}))?;
+    push_schema(&state.pool, &db, schema.clone()).await?;
+    let insert = json!({"op": "insert", "table": "notes", "doc": {"owner": "bob", "k": "x"}});
+    let seed: Transaction = serde_json::from_value(json!({"steps": [insert.clone(), insert]}))?;
+    execute_txn(
+        &state.pool,
+        &db,
+        &schema,
+        &seed,
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await?;
+    let upsert: Transaction = serde_json::from_value(json!({"steps": [{
+        "op": "upsert", "table": "notes", "index": "by_k", "eq": ["x"],
+        "insert": {"k": "x"}, "patch": {"k": "x"}
+    }]}))?;
+    for inserted in [true, false] {
+        let outcome =
+            execute_txn(&state.pool, &db, &schema, &upsert, &scoped_alice(), None).await?;
+        assert_eq!(outcome.results[0]["inserted"], json!(inserted));
+    }
+    Ok(())
+}

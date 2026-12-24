@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **`upsert` no longer counts rows the caller cannot see** (RT-480): on a non-unique or partial unique index the lookup ignored `ownerField`, `authorize` and the token owner scope, so 0, 1 and 2 foreign matches answered insert, `404` and `matched multiple`. Hidden rows are now absent from the lookup and the step inserts. This changes the previous `404` for an upsert onto a hidden row on such an index; a full unique index keeps it.
+
 - **`PATCH /admin/token` accepts an owner-only edit** (IMP-097): a body without `tables` was a `400` carrying serde's text. `tables` is now absent = unchanged, `null`/`[]` = unrestricted, applied in the same `UPDATE` as `owner`; a body with neither field answers `missing field: tables or owner`, and shape errors name the accepted fields.
 
 - **An owner-scope PATCH now says so on every replica** (RT-460): the fan-out re-check ended the subscription with "token is not scoped for this table", the table-allowlist wording. It now answers "token owner scope changed; re-subscribe", as the replica that handled the PATCH does.

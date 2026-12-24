@@ -623,7 +623,16 @@ pub(crate) async fn step_expect_absent(
     eq: &[serde_json::Value],
 ) -> Result<(), RtDbError> {
     let table_def = sctx.schema.table(table)?;
-    let rows = eq_lookup(sctx.tx, sctx.pg_schema_name, table_def, table, index, eq).await?;
+    let rows = eq_lookup(
+        sctx.tx,
+        sctx.pg_schema_name,
+        table_def,
+        table,
+        index,
+        eq,
+        Some(sctx.ctx),
+    )
+    .await?;
     // Side-channel closure: only a matched doc the caller can see
     // counts as "present". A matched-but-invisible doc is "absent"
     // from the caller's view, so it does not fail the precondition.
@@ -662,7 +671,19 @@ async fn upsert_one(
     patch: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(String, bool), RtDbError> {
     let table_def = sctx.schema.table(table)?;
-    let mut rows = eq_lookup(sctx.tx, sctx.pg_schema_name, table_def, table, index, eq).await?;
+    let index_def = table_def.index(index)?;
+    let full_unique = index_def.unique && index_def.r#where.is_none();
+    let visible_to = (!full_unique).then_some(sctx.ctx);
+    let mut rows = eq_lookup(
+        sctx.tx,
+        sctx.pg_schema_name,
+        table_def,
+        table,
+        index,
+        eq,
+        visible_to,
+    )
+    .await?;
     if rows.len() > 1 {
         return Err(RtDbError::precondition("upsert matched multiple documents"));
     }

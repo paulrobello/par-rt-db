@@ -637,6 +637,11 @@ pub(crate) async fn do_expect_version(
 /// `BadRequest` otherwise), returning `(id, doc, created_at)` triples. Shared
 /// by `ExpectAbsent` (existence only) and `Upsert` (whose update branch
 /// records all three on `WriteSet.doc_values`).
+///
+/// With `visible_to`, the caller's per-row predicates are part of the SQL, so
+/// rows it cannot read are neither returned nor counted (RT-480). Upsert
+/// passes `None` only for a full unique index, where the key's existence is
+/// disclosed by the constraint itself.
 pub(crate) async fn eq_lookup(
     conn: &mut PgConnection,
     pg_schema_name: &str,
@@ -644,6 +649,7 @@ pub(crate) async fn eq_lookup(
     table_name: &str,
     index_name: &str,
     eq: &[serde_json::Value],
+    visible_to: Option<&PrincipalCtx>,
 ) -> Result<Vec<(String, serde_json::Value, i64)>, RtDbError> {
     let index_def = table_def.index(index_name)?;
     if eq.len() != index_def.fields.len() {
@@ -653,20 +659,31 @@ pub(crate) async fn eq_lookup(
             eq.len()
         )));
     }
-    let binds = eq_binds(table_def, index_def, eq)?;
+    // The visibility predicates number their placeholders from `$1`, so they
+    // come first and the index values follow.
+    let (visibility, mut binds, first_eq) = match visible_to {
+        Some(ctx) => {
+            crate::query::compile_scan_where(table_def, ctx, ctx.user_id.as_deref(), None)?
+        }
+        None => (String::new(), Vec::new(), 1),
+    };
+    binds.extend(eq_binds(table_def, index_def, eq)?);
 
     let table_ident = pg_table(table_name);
     let mut conditions: Vec<String> = index_def
         .fields
         .iter()
         .enumerate()
-        .map(|(i, field_name)| format!("\"{}\" = ${}", pg_col(field_name), i + 1))
+        .map(|(i, field_name)| format!("\"{}\" = ${}", pg_col(field_name), first_eq + i))
         .collect();
+    if !visibility.is_empty() {
+        conditions.push(visibility);
+    }
     // FM-33: soft-deleted rows are absent to `ExpectAbsent` and `Upsert` —
     // upserting a soft-deleted key inserts a fresh row (the unique-index
     // partial predicate makes that conflict-free), and ExpectAbsent passes.
     // Literal, so the `$n` numbering above is unaffected.
-    if table_def.soft_delete {
+    if table_def.soft_delete && visible_to.is_none() {
         conditions.push("\"deleted_at\" IS NULL".to_string());
     }
     let sql = format!(
