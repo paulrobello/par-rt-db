@@ -131,8 +131,8 @@ func TestSubscribeDedupesByCanonicalQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sub1 != sub2 {
-		t.Fatal("identical queries must share one subscription")
+	if sub1 == sub2 || sub1.queryID != sub2.queryID {
+		t.Fatal("identical queries must share one server subscription through separate handles")
 	}
 	// only ONE subscribe frame at the peer (watch a full second, then count)
 	deadline := time.After(1 * time.Second)

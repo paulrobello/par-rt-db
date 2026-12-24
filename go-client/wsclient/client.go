@@ -53,6 +53,10 @@ type TokenProvider func(ctx context.Context) (string, error)
 //
 // Calls waiting for a reply when the connection drops fail with
 // ErrConnectionLost; they are not re-sent on the new connection.
+//
+// A call whose context ends returns the context's error at once. Its frame may
+// already be on the way to the server, so retry a Mutate only with an
+// idempotency key.
 type Client struct {
 	url       string
 	db        string
@@ -70,7 +74,7 @@ type Client struct {
 	conn    transport
 	closed  bool
 	authErr *AuthError // set once: the credential was rejected on redial
-	writeMu sync.Mutex // serializes conn.Write (coder/websocket: one writer)
+	writeMu ctxLock    // serializes conn.Write (coder/websocket: one writer)
 
 	// onError observes connection-loss reasons (optionally wired via
 	// WithErrorHandler); never nil-checked at call sites.
@@ -79,8 +83,8 @@ type Client struct {
 	// replayed on every reconnect: active queries by query id (subs) and
 	// by canonical query key (byKey, the dedupe index).
 	subsMu sync.Mutex
-	subs   map[string]*Subscription
-	byKey  map[string]*Subscription
+	subs   map[string]*liveQuery
+	byKey  map[string]*liveQuery
 	// replies waits by correlation id; guarded by subsMu (same lock space,
 	// correlation ids never collide with query ids).
 	replies map[string]*pendingReply
@@ -155,14 +159,15 @@ func NewClient(wsURL, db string, tokens TokenProvider, opts ...Option) *Client {
 	return &Client{
 		ctx:       ctx,
 		cancel:    cancel,
+		writeMu:   make(ctxLock, 1),
 		url:       wsURL,
 		db:        db,
 		tokens:    tokens,
 		backoff:   reconnectBackoff{base: cfg.backoffBase, max: cfg.backoffMax},
 		heartbeat: cfg.heartbeat,
 		onError:   cfg.onError,
-		subs:      map[string]*Subscription{},
-		byKey:     map[string]*Subscription{},
+		subs:      map[string]*liveQuery{},
+		byKey:     map[string]*liveQuery{},
 	}
 }
 
@@ -467,17 +472,16 @@ func (c *Client) ensureConnected(ctx context.Context) error {
 	}
 	c.conn = tr
 	c.mu.Unlock()
-	// replay every live subscription on the fresh connection
-	c.subsMu.Lock()
-	live := make([]*Subscription, 0, len(c.subs))
-	for _, s := range c.subs {
-		live = append(live, s)
+	// replay on the fresh connection; no heartbeat runs yet, so bound it here
+	rctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	stalled := context.AfterFunc(rctx, func() { _ = tr.Close() })
+	defer stalled()
+	for _, s := range c.liveQueries() {
+		s.resubscribe(rctx, tr)
 	}
-	c.subsMu.Unlock()
-	for _, s := range live {
-		s.resubscribe(ctx, tr)
-	}
-	c.replayFeeds(ctx, tr)
+	c.replayFeeds(rctx, tr)
+	c.replayPresence(rctx, tr)
 	return nil
 }
 
@@ -488,13 +492,7 @@ func (c *Client) failAuth(ae *AuthError) {
 	c.authErr = ae
 	c.mu.Unlock()
 	rerr := envelopeToRtDb(ae.Envelope)
-	c.subsMu.Lock()
-	live := make([]*Subscription, 0, len(c.subs))
-	for _, s := range c.subs {
-		live = append(live, s)
-	}
-	c.subsMu.Unlock()
-	for _, s := range live {
+	for _, s := range c.liveQueries() {
 		s.deliver(Snapshot{Kind: SnapshotError, Err: rerr})
 	}
 	c.failFeeds(rerr)
@@ -541,7 +539,7 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 	switch m := msg.(type) {
 	case wire.ServerQueryUpdate:
 		c.subsMu.Lock()
-		var targets []*Subscription
+		var targets []*liveQuery
 		for _, s := range c.subs {
 			if s.queryID == m.QueryID {
 				targets = append(targets, s)
@@ -593,32 +591,67 @@ func (c *Client) Close() error {
 		_ = tr.Close()
 	}
 	c.failReplies()
-	c.failFeeds(errors.New("wsclient: client is closed"))
+	c.closeSubscriptions()
+	c.failFeeds(errClosed)
 	c.wg.Wait()
 	return nil
 }
 
+// ctxLock is a mutex whose wait can be abandoned.
+type ctxLock chan struct{}
+
+// Lock acquires the lock.
+func (l ctxLock) Lock() { l <- struct{}{} }
+
+// Unlock releases the lock.
+func (l ctxLock) Unlock() { <-l }
+
+// LockCtx acquires the lock unless ctx ends first.
+func (l ctxLock) LockCtx(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // sendFrame writes one client frame on the live connection. Writes are
 // serialized: coder/websocket permits at most one concurrent writer, and
-// user goroutines race the manager's replay here.
+// user goroutines race the manager's replay here. ctx bounds only the
+// caller's wait. The write itself runs on the client's context, because
+// coder/websocket closes the connection when a write's context ends; a frame
+// whose caller gave up may therefore still be sent.
 func (c *Client) sendFrame(ctx context.Context, data []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.writeMu.LockCtx(ctx); err != nil {
+		return err
+	}
 	tr := c.current()
 	if tr == nil {
+		c.writeMu.Unlock()
 		if ae := c.authFailure(); ae != nil {
 			return ae
 		}
 		return errors.New("wsclient: not connected")
 	}
-	// a drop can fail the write before the read pump reports it
-	if err := tr.Write(ctx, data); err != nil {
-		if ctx.Err() != nil {
-			return err
+	done := make(chan error, 1)
+	go func() {
+		defer c.writeMu.Unlock()
+		done <- tr.Write(c.ctx, data)
+	}()
+	select {
+	case err := <-done:
+		// a drop can fail the write before the read pump reports it
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrConnectionLost, err)
 		}
-		return fmt.Errorf("%w: %w", ErrConnectionLost, err)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
 // sendFrameBestEffort sends a frame whose failure the caller cannot act on
