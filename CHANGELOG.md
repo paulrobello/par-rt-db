@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Editing a result from the Python in-memory engine no longer changes later replays** (PY-F18): a keyed replay returned the cached list itself. The cache is now copied in and out.
+
 - **The Python in-memory engine treats an empty idempotency key as no key** (PY-F14), like the server: a second mutation under `""` replayed the first, or raised `IDEMPOTENCY_MISMATCH`.
 
 - **`close()` during the Python client's handshake closes the socket** (PY-F13): cancellation before `authOk` skipped every close path and leaked the connection.

@@ -1707,7 +1707,7 @@ class _InMemoryStoreCore:
                         ErrorCode.IDEMPOTENCY_MISMATCH,
                         f"idempotency key '{mut_id}' was already used with a different payload",
                     )
-                return cached[1]
+                return deepcopy(cached[1])
         # Per-database read-only freeze (corpus ``dbReadOnly`` cases): mirrors
         # the server committer's Mutate arm — the gate sits after the
         # idempotency-replay lookup.
@@ -1719,7 +1719,7 @@ class _InMemoryStoreCore:
             )
         results = self._execute_transaction(txn)
         if mut_id is not None:
-            self._idempotency[mut_id] = (fingerprint, list(results))
+            self._idempotency[mut_id] = (fingerprint, deepcopy(results))
         return results
 
     def _execute_transaction(self, txn: Transaction) -> list[StepResult]:

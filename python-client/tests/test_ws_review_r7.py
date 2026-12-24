@@ -317,3 +317,15 @@ def test_empty_idempotency_key_is_no_key():
     second = c.mutate(txn("b"), "")
     assert first != second
     assert c.run(TableQuery("items").count().build(), int) == 2
+
+
+def test_replayed_results_do_not_alias_the_cache():
+    c = _engine()
+    original = c.mutate(txn("a"), "k")
+    expected = [r.model_copy(deep=True) for r in original]
+    original[0].id = "edited by first caller"
+    replay = c.mutate(txn("a"), "k")
+    assert replay == expected
+    replay[0].id = "edited by replay caller"
+    replay.clear()
+    assert c.mutate(txn("a"), "k") == expected
