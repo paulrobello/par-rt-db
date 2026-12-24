@@ -46,7 +46,7 @@ tasks.test {
     extensions.configure<org.gradle.testing.jacoco.plugins.JacocoTaskExtension> {
         excludes = listOf("sun.*")
     }
-    inputs.dir(rootProject.file("../wire-corpus/spec"))
+    inputs.dir(rootProject.file("../wire-corpus"))
     useJUnitPlatform()
     testLogging { events("failed", "skipped"); showStandardStreams = false }
 }

@@ -1211,6 +1211,12 @@
       "email": "a@b.com",
       "name": "Alice",
       "sessionId": "t01a2100f4ed27477a9cb69e7c9b0be7c"
+    },
+    {
+      "kind": "user",
+      "email": "a@b.com",
+      "name": null,
+      "userId": "01a12da504ca75608cace417a721ffe4"
     }
   ],
   "schedule_whens": [
