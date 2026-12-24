@@ -15,6 +15,8 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-24
+
 ### Fixed
 
 - **Migrations now write to the change feed**: `POST /admin/db/{db}/migrate` logged nothing, so `GET /api/db/{db}/changes` and `feedSubscribe` consumers kept documents of a dropped table and stale copies of rewritten ones. Each rewritten document is now logged with its new body and each document of a dropped table as a delete. An owner-scoped token also gets the delete when a migration drops the table, drops the `ownerField` or gives the row to another owner.
@@ -2660,7 +2662,8 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.3...HEAD
+[1.1.3]: https://github.com/paulrobello/par-rt-db/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/paulrobello/par-rt-db/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/paulrobello/par-rt-db/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...v1.1.0
