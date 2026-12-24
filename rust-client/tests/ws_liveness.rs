@@ -1054,3 +1054,34 @@ async fn zev12_close_ends_subscriptions_while_a_handle_is_held() {
         "after close(): changed() resolved={s}, feed.next() resolved={f}"
     );
 }
+
+#[tokio::test]
+async fn rev3_presence_snapshot_without_a_handle_is_kept() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    drop(client.presence("room", None));
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    send(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"room","members":[]}),
+    )
+    .await;
+    let mut marker = client.subscribe(TableQuery::new("marker").collect());
+    let frame = recv(&mut ws).await;
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":[]}),
+    )
+    .await;
+    timeout(WAIT, marker.changed()).await.unwrap().unwrap();
+    let again = client.presence("room", None);
+    let rejoin = timeout(Duration::from_millis(500), ws.next()).await.is_ok();
+    assert!(!rejoin, "a second join was sent");
+    assert!(
+        again.members().unwrap().is_some(),
+        "snapshot lost and no join was re-sent: the handle stays Pending"
+    );
+}

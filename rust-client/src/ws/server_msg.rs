@@ -229,7 +229,7 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
                 // Snapshots carry no `seq`, so the delta cursor restarts
                 // blank: the first delta after this may carry any `seq`.
                 *state.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                let _ = state.tx.send(PresenceSnapshot::Members(members));
+                state.tx.send_replace(PresenceSnapshot::Members(members));
             }
         }
         ServerMessage::PresenceDelta {
@@ -292,7 +292,7 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
                 }
             }
             *last = Some(seq);
-            let _ = state.tx.send(PresenceSnapshot::Members(members));
+            state.tx.send_replace(PresenceSnapshot::Members(members));
         }
         ServerMessage::PresenceErr { room, error } => {
             // The server rejected the join (e.g. presence not enabled). Surface
@@ -301,7 +301,7 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
             // the TS client which drops listeners on presenceErr.
             let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(state) = maps.by_room.get(&room) {
-                let _ = state.tx.send(PresenceSnapshot::Error(error));
+                state.tx.send_replace(PresenceSnapshot::Error(error));
             }
         }
         _ => unreachable!("on_presence called with a non-presence message"),
