@@ -184,6 +184,17 @@ impl Clone for Presence {
     }
 }
 
+/// A room name must fit the leave frame too, which is longer than the join.
+fn check_join_frames(room: &str, state: Option<&serde_json::Value>) -> Result<(), RtDbError> {
+    check_frame_size(&ClientMessage::Presence {
+        room: room.to_string(),
+        state: state.cloned(),
+    })?;
+    check_frame_size(&ClientMessage::LeavePresence {
+        room: room.to_string(),
+    })
+}
+
 impl RtDbClient {
     /// Connect to `<url>/sync`, authenticating to `db` with the token returned by
     /// `get_token` (called on every open/reconnect so a refreshed credential can be
@@ -283,7 +294,7 @@ impl RtDbClient {
         let key = canonical_key(&query);
         // Bookkeeping under the lock; capture (receiver, query_id) and send the
         // wire intent after releasing it.
-        let (rx, query_id, wire_query) = {
+        let (rx, query_id, wire_query) = 'register: {
             let mut maps = self.inner.subs.lock().unwrap_or_else(|p| p.into_inner());
             if self.is_closed() {
                 let (_, rx) = watch::channel(Snapshot::Pending);
@@ -305,6 +316,13 @@ impl RtDbClient {
                 );
                 let (tx, rx) = watch::channel(Snapshot::Pending);
                 let wire_query = query.clone();
+                if let Err(error) = check_frame_size(&ClientMessage::Subscribe {
+                    query_id: query_id.clone(),
+                    query: Box::new(query.clone()),
+                }) {
+                    tx.send_replace(Snapshot::Error(error));
+                    break 'register (rx, String::new(), query);
+                }
                 let sub = Arc::new(SubState {
                     query_id: query_id.clone(),
                     query: query.clone(),
@@ -317,10 +335,13 @@ impl RtDbClient {
                 (rx, query_id, wire_query)
             }
         };
-        let _ = self.inner.cmd_tx.send(Cmd::Subscribe {
-            query_id: query_id.clone(),
-            query: Box::new(wire_query),
-        });
+        // An empty id is a handle that registered nothing.
+        if !query_id.is_empty() {
+            let _ = self.inner.cmd_tx.send(Cmd::Subscribe {
+                query_id: query_id.clone(),
+                query: Box::new(wire_query),
+            });
+        }
         Subscription {
             rx,
             cmd_tx: self.inner.cmd_tx.clone(),
@@ -350,6 +371,10 @@ impl RtDbClient {
                 .unwrap_or_else(|p| p.into_inner());
             if self.is_closed() {
                 let (_, rx) = watch::channel(PresenceSnapshot::Pending);
+                (rx, false)
+            } else if let Err(error) = check_join_frames(room, state.as_ref()) {
+                let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
+                tx.send_replace(PresenceSnapshot::Error(error));
                 (rx, false)
             } else if let Some(existing) = maps.by_room.get(room) {
                 // Refresh the cached join state so a reconnect replays with the
@@ -393,7 +418,19 @@ impl RtDbClient {
             "feed-{}",
             self.inner.feed_counter.fetch_add(1, Ordering::Relaxed)
         );
+        // Replays fill in the cursor and the server's 16-character epoch, so size the
+        // frame at its largest.
+        let checked = check_frame_size(&ClientMessage::FeedSubscribe {
+            feed_id: feed_id.clone(),
+            since: Some(i64::MAX),
+            feed_epoch: opts.feed_epoch.clone().or_else(|| Some("0".repeat(16))),
+            tables: opts.tables.clone(),
+        });
         let (state, rx) = FeedState::new(feed_id.clone(), opts);
+        if let Err(error) = checked {
+            state.fail(error);
+            return ChangeFeed::new(rx, feed_id, Box::new(|| {}));
+        }
         {
             let mut feeds = self.inner.feeds.lock().unwrap_or_else(|p| p.into_inner());
             if !self.is_closed() {
@@ -428,6 +465,9 @@ impl RtDbClient {
     /// expiry, mirroring the live server's "ttlMs after the last refresh"
     /// semantics. Pass `Some(ms)` for a heartbeat-style refresh, `None` for a
     /// plain update.
+    ///
+    /// An update too large for one frame is not sent: the room reports
+    /// `BAD_REQUEST` until the automatic re-join delivers a fresh snapshot.
     pub fn update_presence(&self, room: &str, state: serde_json::Value, ttl_ms: Option<u64>) {
         let joined = {
             let maps = self
@@ -436,6 +476,19 @@ impl RtDbClient {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = maps.by_room.get(room) {
+                if let Err(error) = check_frame_size(&ClientMessage::PresenceState {
+                    room: room.to_string(),
+                    state: state.clone(),
+                    ttl_ms,
+                }) {
+                    existing.tx.send_replace(PresenceSnapshot::Error(error));
+                    // Deltas are ignored while the channel holds an error; a
+                    // re-join brings the snapshot that replaces it.
+                    let _ = self.inner.cmd_tx.send(Cmd::PresenceResync {
+                        room: room.to_string(),
+                    });
+                    return;
+                }
                 *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
                 true
             } else {

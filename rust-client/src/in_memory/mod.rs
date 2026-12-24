@@ -336,12 +336,26 @@ impl Drop for SubscriptionHandle {
     }
 }
 
+/// `count` lowercase hex chars drawn from the injected RNG. Ports `randomHex`
+/// (`ts-client/src/in_memory.ts:1360-1366`).
+fn random_hex(random: &dyn Fn() -> f64, count: usize) -> String {
+    let mut out = String::with_capacity(count);
+    for _ in 0..count {
+        // `random` is documented as `[0, 1)`; the `& 0xF` is a defensive
+        // guard against a stray `1.0` overflowing the digit range.
+        let digit = (random() * 16.0).floor() as u32 & 0xF;
+        out.push(char::from_digit(digit, 16).unwrap_or('0'));
+    }
+    out
+}
+
 /// Injectable clock and RNG for deterministic id minting and `_creationTime`.
 ///
 /// Mirrors `InMemoryRtDbClientOptions` in `ts-client/src/in_memory.ts:91-96`.
 /// Both `now` and `random` are optional; `InMemoryRtDbClient::new` supplies
-/// defaults (system clock for `now`, a constant `0.5` for `random` — tests that
-/// need determinism should always inject both).
+/// defaults: the system clock for `now`, and for `random` a fixed suffix that
+/// is sequenced within a millisecond so ids stay unique. An injected `random`
+/// alone decides the suffix, so a constant one repeats ids when the clock does.
 #[derive(Default)]
 pub struct InMemoryRtDbClientOptions {
     now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
@@ -393,7 +407,11 @@ impl InMemoryRtDbClientOptions {
 /// [module docs](crate::in_memory) for the parity scope and deferred gaps.
 pub struct InMemoryRtDbClient {
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    random: Arc<dyn Fn() -> f64 + Send + Sync>,
+    random: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    /// Ids already minted per millisecond while `random` is not injected.
+    /// Never rolled back, and keyed by every millisecond because a clock can
+    /// repeat one.
+    default_id_seq: HashMap<u64, u64>,
     schema: Option<SchemaDef>,
     /// Per-database read-only freeze (server `PATCH /admin/db/{db}/readonly`).
     /// While set, `mutate` fails with `READ_ONLY` after the idempotency-replay
@@ -445,9 +463,9 @@ pub struct InMemoryRtDbClient {
 }
 
 impl InMemoryRtDbClient {
-    /// Construct a new harness. `options.now` and `options.random` default to
-    /// the system clock and a constant `0.5` respectively; tests that need
-    /// deterministic ids/timestamps should always inject both.
+    /// Construct a new harness. `options.now` defaults to the system clock;
+    /// without `options.random` ids are unique and depend only on the clock and
+    /// the insert order.
     pub fn new(options: InMemoryRtDbClientOptions) -> Self {
         let mut id_counter = 0u64;
         let connection_id = options.connection_id.unwrap_or_else(|| {
@@ -463,7 +481,8 @@ impl InMemoryRtDbClient {
                         .unwrap_or(0)
                 })
             }),
-            random: options.random.unwrap_or_else(|| Arc::new(|| 0.5)),
+            random: options.random,
+            default_id_seq: HashMap::new(),
             schema: None,
             read_only: false,
             tables: HashMap::new(),
@@ -2057,24 +2076,21 @@ impl InMemoryRtDbClient {
     /// UUIDv7-shaped id (timestamp-prefixed for sort stability), 32 hex chars.
     /// Ports `newId` (`ts-client/src/in_memory.ts:1354-1358`): low 48 bits of
     /// the epoch-millis timestamp (12 hex chars, the TS `.slice(-12)` of
-    /// `toString(16)`), a constant `7` version nibble, then 19 random hex chars.
-    fn new_id(&self) -> String {
+    /// `toString(16)`), a constant `7` version nibble, then 19 hex chars: drawn
+    /// from an injected RNG, otherwise all `8`s plus this millisecond's
+    /// sequence number.
+    fn new_id(&mut self) -> String {
         let ts = (self.now)() as u64 & 0xFFFF_FFFF_FFFF;
-        let rand = self.random_hex(19);
+        let rand = match &self.random {
+            Some(random) => random_hex(random.as_ref(), 19),
+            None => {
+                let next = self.default_id_seq.entry(ts).or_default();
+                let seq = *next;
+                *next += 1;
+                format!("888{:016x}", 0x8888_8888_8888_8888_u64 + seq)
+            }
+        };
         format!("{ts:012x}7{rand}")
-    }
-
-    /// `count` lowercase hex chars drawn from the injected RNG. Ports
-    /// `randomHex` (`ts-client/src/in_memory.ts:1360-1366`).
-    fn random_hex(&self, count: usize) -> String {
-        let mut out = String::with_capacity(count);
-        for _ in 0..count {
-            // `random` is documented as `[0, 1)`; the `& 0xF` is a defensive
-            // guard against a stray `1.0` overflowing the digit range.
-            let digit = ((self.random)() * 16.0).floor() as u32 & 0xF;
-            out.push(char::from_digit(digit, 16).unwrap_or('0'));
-        }
-        out
     }
 
     // ---- subscriptions -----------------------------------------------------

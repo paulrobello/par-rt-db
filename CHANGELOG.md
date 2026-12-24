@@ -31,6 +31,10 @@ references in server entries are relative to `server/src/`.
 
 - **Swift client refuses an unencodable presence state**: a value JSON cannot carry, such as `.double(.nan)`, made every session's replay fail, so the client reconnected forever. The room's handles now get `.rejected` with `BAD_REQUEST`.
 
+- **Rust client: default in-memory ids are unique**: two inserts in the same millisecond got the same `_id`, and the second replaced the first. An injected `random` still decides the id alone.
+
+- **Rust client refuses every oversize frame locally**: a subscribe, presence, change-feed or auth frame over the server's 64 KiB limit ended the session and was replayed into each new one. The call now reports `BAD_REQUEST`, and an oversize token counts as a rejected credential.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

@@ -651,3 +651,68 @@ async fn sec104_rejects_over_budget_aggregate_affected() {
     // Pre-execution rejection commits nothing.
     assert_eq!(c.collect_all("items").len(), 1);
 }
+
+async fn insert_item(c: &mut InMemoryRtDbClient) -> String {
+    let results = c
+        .mutate(
+            &Mutation::new()
+                .insert("items", json!({"name": "n", "status": "todo", "order": 1}))
+                .build(),
+            None,
+        )
+        .await
+        .expect("insert");
+    serde_json::to_value(&results[0]).expect("serializable")["id"]
+        .as_str()
+        .expect("inserted id")
+        .to_string()
+}
+
+#[tokio::test]
+async fn default_options_mint_unique_ids() {
+    let mut c = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+    c.push_schema(&test_schema()).expect("schema");
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..1000 {
+        ids.insert(insert_item(&mut c).await);
+    }
+    assert_eq!(ids.len(), 1000);
+}
+
+#[tokio::test]
+async fn default_rng_ids_stay_unique_when_the_clock_repeats() {
+    let ticks = Arc::new(Mutex::new([5_i64, 6, 5, 5].into_iter().cycle()));
+    let mut c = InMemoryRtDbClient::new(
+        InMemoryRtDbClientOptions::default()
+            .now(move || ticks.lock().expect("ticks").next().expect("cycle")),
+    );
+    c.push_schema(&test_schema()).expect("schema");
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        ids.insert(insert_item(&mut c).await);
+    }
+    assert_eq!(ids.len(), 16);
+}
+
+#[tokio::test]
+async fn injected_clock_and_rng_ids_are_unchanged() {
+    let mut c = InMemoryRtDbClient::new(
+        InMemoryRtDbClientOptions::default()
+            .now(|| 0x0123_4567_89ab)
+            .random(|| 0.0),
+    );
+    c.push_schema(&test_schema()).expect("schema");
+    for _ in 0..2 {
+        assert_eq!(
+            insert_item(&mut c).await,
+            "0123456789ab70000000000000000000"
+        );
+    }
+    let mut clock_only =
+        InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default().now(|| 0x0123_4567_89ab));
+    clock_only.push_schema(&test_schema()).expect("schema");
+    assert_eq!(
+        insert_item(&mut clock_only).await,
+        "0123456789ab78888888888888888888"
+    );
+}

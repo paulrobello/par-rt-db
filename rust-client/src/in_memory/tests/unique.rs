@@ -26,9 +26,8 @@ fn unique_users_schema() -> SchemaDef {
 }
 
 /// A client whose injected clock advances one millisecond per call, so each
-/// `new_id()` (timestamp-prefixed) mints a distinct id even for back-to-back
-/// inserts in the same txn. The default options have a constant clock, which
-/// collapses same-txn inserts to identical ids (HashMap self-collision).
+/// `new_id()` (timestamp-prefixed) mints a distinct, time-ordered id even for
+/// back-to-back inserts in the same txn.
 fn unique_client() -> InMemoryRtDbClient {
     let counter = Arc::new(Mutex::new(1_700_000_000_000_i64));
     InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default().now(move || {

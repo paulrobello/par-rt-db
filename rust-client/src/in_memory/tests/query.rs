@@ -343,9 +343,8 @@ pub(super) fn int64_test_schema() -> SchemaDef {
 }
 
 /// Client seeded with [`int64_test_schema`] and a deterministic incrementing
-/// clock so each insert gets a distinct `_id` (the default constant-RNG id
-/// collides within a single millisecond, which would make successive inserts
-/// overwrite each other).
+/// clock so each insert gets a distinct `_id` (the injected constant RNG would
+/// otherwise repeat an id within a millisecond and overwrite the row).
 pub(super) fn int64_client() -> InMemoryRtDbClient {
     let counter = Arc::new(Mutex::new(1_700_000_000_000_i64));
     let mut client = InMemoryRtDbClient::new(

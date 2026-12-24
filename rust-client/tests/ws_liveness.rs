@@ -1130,3 +1130,184 @@ async fn rev10_concurrent_drop_of_the_last_two_handles_closes() {
     }
     assert_eq!(leaked, 0, "of 20000 pairs, this many never closed");
 }
+
+// ── Oversize frames ──────────────────────────────────────────────────────────
+
+fn huge() -> String {
+    "x".repeat(70 * 1024)
+}
+
+async fn connected() -> (TcpListener, RtDbClient, ServerWs) {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    (listener, client, ws)
+}
+
+/// The next frame after `call` must be the marker, both live and on the replay
+/// of a fresh session, which must otherwise hold only `replayed`.
+async fn assert_nothing_sent_or_replayed(
+    listener: &TcpListener,
+    client: &RtDbClient,
+    mut ws: ServerWs,
+    replayed: &[Value],
+) {
+    let _marker = client.subscribe(TableQuery::new("marker").collect());
+    let next = recv(&mut ws).await;
+    assert_eq!(
+        next["query"]["table"],
+        "marker",
+        "sent: {:.120}",
+        next.to_string()
+    );
+
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(client, ConnectionState::Connected).await;
+    let _end = client.subscribe(TableQuery::new("end").collect());
+    let mut seen = Vec::new();
+    loop {
+        let mut frame = recv(&mut ws).await;
+        assert!(frame.to_string().len() < 1024, "oversize frame replayed");
+        if frame["query"]["table"] == "end" {
+            break;
+        }
+        if frame["query"]["table"] != "marker" {
+            frame.as_object_mut().unwrap().remove("queryId");
+            seen.push(frame);
+        }
+    }
+    assert_eq!(seen, replayed);
+}
+
+fn assert_too_large(error: Option<RtDbError>) {
+    let error = error.expect("the call must fail locally");
+    assert!(error.message.starts_with("frame too large"), "{error}");
+}
+
+#[tokio::test]
+async fn oversize_subscribe_fails_locally() {
+    let (listener, client, ws) = connected().await;
+    for _ in 0..2 {
+        let mut sub = client.subscribe(TableQuery::new(&huge()).collect());
+        assert_too_large(sub.error());
+        timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    }
+    assert_nothing_sent_or_replayed(&listener, &client, ws, &[]).await;
+    client.close();
+}
+
+#[tokio::test]
+async fn oversize_presence_join_fails_locally() {
+    let (listener, client, ws) = connected().await;
+    let room = client.presence("big", Some(json!(huge())));
+    assert_too_large(room.error());
+    // Fits as `presence`, but not as the longer `leavePresence`.
+    let name = "r".repeat(64 * 1024 - r#"{"type":"presence","room":""}"#.len());
+    let edge = client.presence(&name, None);
+    assert_too_large(edge.error());
+    assert_nothing_sent_or_replayed(&listener, &client, ws, &[]).await;
+    client.close();
+}
+
+#[tokio::test]
+async fn oversize_rejoin_state_is_not_cached_for_replay() {
+    let (listener, client, mut ws) = connected().await;
+    let first = client.presence("lobby", Some(json!(1)));
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    let again = client.presence("lobby", Some(json!(huge())));
+    assert_too_large(again.error());
+    assert!(first.error().is_none(), "the joined handle is unaffected");
+    let join = json!({"type":"presence","room":"lobby","state":1});
+    assert_nothing_sent_or_replayed(&listener, &client, ws, &[join]).await;
+    client.close();
+}
+
+#[tokio::test]
+async fn oversize_presence_update_fails_locally_and_the_room_recovers() {
+    let (listener, client, mut ws) = connected().await;
+    let room = client.presence("lobby", Some(json!(1)));
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    client.update_presence("lobby", json!(huge()), None);
+    assert_too_large(room.error());
+    let join = json!({"type":"presence","room":"lobby","state":1});
+    assert_eq!(
+        recv(&mut ws).await,
+        join,
+        "re-join with the last good state"
+    );
+    send(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"lobby","members":[]}),
+    )
+    .await;
+    let mut room = client.presence("lobby", None);
+    timeout(WAIT, async {
+        while room.error().is_some() {
+            room.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the snapshot replaces the error");
+    assert_nothing_sent_or_replayed(&listener, &client, ws, &[join]).await;
+    client.close();
+}
+
+#[tokio::test]
+async fn oversize_feed_subscribe_fails_locally() {
+    let (listener, client, ws) = connected().await;
+    let mut feed = client.watch_changes(ChangeFeedOptions {
+        tables: vec![huge()],
+        ..ChangeFeedOptions::default()
+    });
+    let first = timeout(WAIT, feed.next()).await.expect("no local error");
+    assert_too_large(first.and_then(Result::err));
+    assert!(timeout(WAIT, feed.next()).await.unwrap().is_none());
+    drop(feed);
+    // Fits now, but not once the cursor and epoch are filled in for a replay.
+    let frame = r#"{"type":"feedSubscribe","feedId":"feed-2","tables":[""]}"#;
+    let mut late = client.watch_changes(ChangeFeedOptions {
+        tables: vec!["t".repeat(64 * 1024 - frame.len())],
+        ..ChangeFeedOptions::default()
+    });
+    let first = timeout(WAIT, late.next()).await.expect("no local error");
+    assert_too_large(first.and_then(Result::err));
+    assert_nothing_sent_or_replayed(&listener, &client, ws, &[]).await;
+    client.close();
+}
+
+#[tokio::test]
+async fn oversize_auth_token_is_never_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::new(&format!("ws://{addr}"), "driver-test-db", || async {
+        Some(huge())
+    });
+    let txn = Mutation::new().delete("items", "a").build();
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("dialed with an unsendable auth frame"),
+        result = client.mutate(&txn, None) => assert!(result.is_err()),
+    }
+    client.close();
+}
+
+#[tokio::test]
+async fn oversize_update_then_leave_while_dialing_does_not_rejoin_the_room() {
+    let (listener, client, mut ws) = connected().await;
+    let _room = client.presence("lobby", None);
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    client.update_presence("lobby", json!(huge()), None);
+    client.leave_presence("lobby");
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    let _marker = client.subscribe(TableQuery::new("marker").collect());
+    let first = recv(&mut ws).await;
+    assert_eq!(first["query"]["table"], "marker", "sent: {first}");
+    client.close();
+}

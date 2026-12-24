@@ -305,6 +305,16 @@ async fn run_session(
         return SessionOutcome::Shutdown;
     }
 
+    let auth = ClientMessage::Auth {
+        token: Some(token),
+        db: driver.inner.db.clone(),
+        protocol_version: Some(crate::wire::PROTOCOL_VERSION),
+    };
+    // No redial can deliver it, so treat it as a rejected credential.
+    if check_frame_size(&auth).is_err() {
+        return SessionOutcome::AuthFailed;
+    }
+
     let url = format!("{}/sync", driver.inner.url);
     let (mut sink, mut stream) = match timeout(Duration::from_secs(15), connect_async(&url)).await {
         Ok(Ok((stream, _response))) => stream.split(),
@@ -312,11 +322,6 @@ async fn run_session(
     };
 
     // Auth must be the first frame.
-    let auth = ClientMessage::Auth {
-        token: Some(token),
-        db: driver.inner.db.clone(),
-        protocol_version: Some(crate::wire::PROTOCOL_VERSION),
-    };
     let frame = serde_json::to_string(&auth).unwrap_or_default();
     if send_frame(&driver.inner, &mut sink, WsMessage::Text(frame.into()))
         .await
@@ -592,12 +597,16 @@ async fn run_session(
                             .presence
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
-                        maps.by_room.get(&room).and_then(|s| {
+                        maps.by_room.get(&room).map(|s| {
                             s.state
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .clone()
                         })
+                    };
+                    // A room left since the resync was queued must stay left.
+                    let Some(cached) = cached else {
+                        continue;
                     };
                     let frame = ClientMessage::Presence {
                         room,
