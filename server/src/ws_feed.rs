@@ -225,20 +225,15 @@ async fn stream(
         }
         // PA-008 (RT-294): an owner-scoped token sees the WS durable feed
         // through the same owner lens as /api/query — ownerless tables are
-        // refused and foreign owners' rows are invisible. Fetch the schema only
-        // for a scoped token; `scope_change_row` decides per op (the HTTP twin
-        // is RT-291).
-        let scoped_schema = if ctx.owner_scope.is_some() {
-            Some(state.schemas.get(&state.pool, db).await?)
-        } else {
-            None
-        };
+        // refused and foreign owners' rows are invisible. `scope_change_row`
+        // decides per op (the HTTP twin is RT-291).
+        let scoped_schema = crate::http_api::changes::scope_schema(&state.pool, db, &ctx).await?;
         let ops: Vec<ChangeRow> = page
             .ops
             .into_iter()
             .filter(|op| authorize_table(&ctx, &op.table).is_ok())
             .filter_map(|op| {
-                crate::http_api::changes::scope_change_row(scoped_schema.as_deref(), &ctx, op)
+                crate::http_api::changes::scope_change_row(scoped_schema.as_ref(), &ctx, op)
             })
             .collect();
         let ops_last = ops.last().map(|op| op.seq);

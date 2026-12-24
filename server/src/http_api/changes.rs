@@ -68,12 +68,6 @@ pub(crate) async fn changes_handler(
     let limit = query.limit.unwrap_or(500).clamp(1, 1000);
     // Same table-allowlist gate the write path and query executor use.
     let principal_ctx = principal.row_ctx();
-    // PA-008 (RT-291): the owner scope needs each table's ownerField.
-    let scoped_schema = if principal_ctx.owner_scope.is_some() {
-        Some(state.schemas.get(&state.pool, &db).await?)
-    } else {
-        None
-    };
     // Keep reading until the filtered page is full or the log is exhausted: SDK
     // iterators advance from returned ops only, so a page the filter emptied
     // short of head would be re-requested forever.
@@ -96,6 +90,7 @@ pub(crate) async fn changes_handler(
                 ),
             ));
         }
+        let scoped_schema = scope_schema(&state.pool, &db, &principal_ctx).await?;
         let unread_after = page
             .ops
             .last()
@@ -105,7 +100,7 @@ pub(crate) async fn changes_handler(
             page.ops
                 .into_iter()
                 .filter(|op| crate::auth::authorize_table(&principal_ctx, &op.table).is_ok())
-                .filter_map(|op| scope_change_row(scoped_schema.as_deref(), &principal_ctx, op)),
+                .filter_map(|op| scope_change_row(scoped_schema.as_ref(), &principal_ctx, op)),
         );
         if ops.len() >= limit as usize {
             ops.truncate(limit as usize);
@@ -123,6 +118,26 @@ pub(crate) async fn changes_handler(
         head: head.seq,
         log_id: head.log_id,
     }))
+}
+
+/// The schema [`scope_change_row`] judges a page by, `None` for an unscoped
+/// context. Call it AFTER reading the page: it bypasses the schema cache, which
+/// the committer refreshes only once a migration has committed, so rows the
+/// migration logged are never judged by the `ownerField` they no longer have.
+/// Rows from before the migration may be judged by the new one; every document
+/// it rewrote has a later row that carries the outcome.
+pub(crate) async fn scope_schema(
+    pool: &sqlx::PgPool,
+    db: &str,
+    ctx: &crate::auth::PrincipalCtx,
+) -> Result<Option<crate::schema::SchemaDef>, RtDbError> {
+    if ctx.owner_scope.is_none() {
+        return Ok(None);
+    }
+    crate::db::load_schema(pool, db)
+        .await?
+        .map(Some)
+        .ok_or_else(|| RtDbError::not_found("no schema pushed"))
 }
 
 /// PA-008 (RT-291 / RT-294): the change-feed op as the caller's owner scope

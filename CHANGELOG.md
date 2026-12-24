@@ -35,6 +35,8 @@ references in server entries are relative to `server/src/`.
 
 - **Rust client refuses every oversize frame locally**: a subscribe, presence, change-feed or auth frame over the server's 64 KiB limit ended the session and was replayed into each new one. The call now reports `BAD_REQUEST`, and an oversize token counts as a rejected credential.
 
+- **An owner-scoped change feed no longer skips rows around a migration**: a poll that overlapped a migration renaming the `ownerField` judged the new rows by the old field, dropped them and moved the cursor past them. Both feeds now read the stored schema after the page.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

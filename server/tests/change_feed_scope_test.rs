@@ -538,3 +538,22 @@ async fn migrate_logs_every_rewritten_row_of_a_large_table() -> anyhow::Result<(
     );
     Ok(())
 }
+
+/// The committer refreshes the schema cache after a migration commits, so a
+/// poll can meet migrated rows while the cache still names the old
+/// `ownerField`. Judging them by it would drop them behind the cursor.
+#[tokio::test]
+async fn scoped_feed_ignores_a_stale_cached_schema() -> anyhow::Result<()> {
+    let h = Harness::new().await?;
+    let _guard = background_guard(&h.state);
+    let mine = h.insert("plain", json!({"owner": "alice"})).await?;
+    let since = h.head().await?;
+    h.migrate(
+        json!([{"op": "renameField", "table": "plain", "from": "owner", "to": "uid"}]),
+        false,
+    )
+    .await?;
+    h.state.schemas.put(h.db.as_str(), schema()).await;
+    h.expect_feed(since, vec![(mine, "patch".to_string(), false)])
+        .await
+}
