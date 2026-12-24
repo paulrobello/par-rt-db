@@ -554,7 +554,7 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
                             expect,
                             case_name,
                         );
-                        return;
+                        break 'op None;
                     }
                 };
             // The committer checks the freeze itself, after its replay lookup.

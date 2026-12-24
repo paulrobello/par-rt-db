@@ -377,9 +377,10 @@ def _run_case(case: dict[str, Any]) -> None:
         except ValidationError as err:
             if not expects_error or expect["error"]["code"] != "BAD_REQUEST":
                 raise AssertionError(f"{name}: unexpected malformed transaction: {err}") from err
-            return
+            txn = None
+            failed = True
         try:
-            results = client.mutate(txn, idempotency_key)
+            results = [] if txn is None else client.mutate(txn, idempotency_key)
         except RtDbError as err:
             if not expects_error:
                 raise AssertionError(
@@ -388,7 +389,8 @@ def _run_case(case: dict[str, Any]) -> None:
             _assert_error_code(err, expect, name)
             failed = True
         else:
-            op_result = [_step_result_json(r) for r in results]
+            if not failed:
+                op_result = [_step_result_json(r) for r in results]
     elif "migrate" in op:
         # An `op.migrate` case routes the admin MigrateRequest wire body
         # through the engine's migrate (apply-persisted unless `dryRun`, so a

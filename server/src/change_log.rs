@@ -215,20 +215,23 @@ pub(crate) async fn append(
         ids.push(id.as_str());
         kind_strs.push(kind_str(kind));
         let key = (table.clone(), id.clone());
-        pre_owners.push(
-            schema_def
-                .tables
-                .get(table)
-                .and_then(|def| def.owner_field.as_deref())
-                .and_then(|field| write_set.pre_image(&key)?.get(field)?.as_str()),
-        );
-        docs.push(
-            write_set
-                .doc_values
-                .get(&(table.clone(), id.clone()))
-                .and_then(|dv| dv.after.clone())
-                .map(Value::Object),
-        );
+        let after = write_set
+            .doc_values
+            .get(&key)
+            .and_then(|dv| dv.after.as_ref());
+        let owner_field = schema_def
+            .tables
+            .get(table)
+            .and_then(|def| def.owner_field.as_deref());
+        // Recorded only when this write took the row from its owner. A write
+        // that kept the owner stores NULL, so a later `ownerField` rename
+        // cannot turn it into a tombstone for a row that is still theirs.
+        pre_owners.push(owner_field.and_then(|field| {
+            let before = write_set.pre_image(&key)?.get(field)?.as_str()?;
+            let kept = after.and_then(|doc| doc.get(field)?.as_str()) == Some(before);
+            (!kept).then_some(before)
+        }));
+        docs.push(after.cloned().map(Value::Object));
     }
 
     // One statement for the whole write set: the rows travel as one jsonb
@@ -274,7 +277,8 @@ pub struct ChangeRow {
     pub kind: String,
     pub doc: Option<Value>,
     pub ts: i64,
-    /// The row's `ownerField` value before this write. Server-side only: it
+    /// The owner this write took the row from, `None` when the owner kept it.
+    /// Server-side only: it
     /// scopes the feed for owner-scoped tokens and is never serialized.
     #[serde(skip)]
     pub pre_owner: Option<String>,

@@ -449,7 +449,7 @@ async fn run_case(case_name: &str, case: &Value) {
                             expect,
                             case_name,
                         );
-                        return;
+                        break 'op None;
                     }
                 };
             match client.mutate(&txn, idempotency_key).await {

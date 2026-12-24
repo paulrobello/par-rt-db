@@ -311,3 +311,31 @@ async fn rt421_existing_log_gains_the_owner_column() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// A write that keeps the owner must not read as a removal once a migration
+/// renames `ownerField` and the logged post-image no longer carries it.
+#[tokio::test]
+async fn rt421_owner_field_rename_makes_no_false_tombstone() -> anyhow::Result<()> {
+    let h = Harness::new().await?;
+    let _guard = background_guard(&h.state);
+    let mine = h.insert("plain", json!({"owner": "alice"})).await?;
+    let since = h.head().await?;
+    h.run(vec![
+        json!({"op": "patch", "table": "plain", "id": mine, "fields": {"owner": "alice"}}),
+    ])
+    .await?;
+    let resp = admin_post(
+        h.addr,
+        &format!("/admin/db/{}/migrate", h.db.as_str()),
+        json!({"directives":
+            [{"op": "renameField", "table": "plain", "from": "owner", "to": "uid"}]}),
+    )
+    .await;
+    assert!(resp.status().is_success(), "{}", resp.text().await?);
+    let ops = h.feed(since).await?;
+    assert!(
+        !ops.iter().any(|op| op["kind"] == json!("delete")),
+        "{ops:?}"
+    );
+    Ok(())
+}
