@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from copy import deepcopy
 
 import pytest
 from pydantic import BaseModel
 
 from par_rt_db import AfterMs, InMemoryRtDbClient, Mutation, Schema, TableQuery
 from par_rt_db.errors import RtDbError
+from par_rt_db.mutation import _StepInsert
 from par_rt_db.ws_client import ConnectionState, RtDbClient, _PeerClosed
 
 from .test_ws_routing import FakeConn, _const_token, _wait_until, make_client
@@ -321,11 +323,16 @@ def test_empty_idempotency_key_is_no_key():
 
 def test_replayed_results_do_not_alias_the_cache():
     c = _engine()
+
+    def edit(results, value):
+        assert isinstance(results[0], _StepInsert)
+        results[0].id = value
+
     original = c.mutate(txn("a"), "k")
-    expected = [r.model_copy(deep=True) for r in original]
-    original[0].id = "edited by first caller"
+    expected = deepcopy(original)
+    edit(original, "edited by first caller")
     replay = c.mutate(txn("a"), "k")
     assert replay == expected
-    replay[0].id = "edited by replay caller"
+    edit(replay, "edited by replay caller")
     replay.clear()
     assert c.mutate(txn("a"), "k") == expected
