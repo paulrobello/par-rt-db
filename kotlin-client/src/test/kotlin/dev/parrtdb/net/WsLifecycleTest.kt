@@ -150,4 +150,23 @@ class WsLifecycleTest {
         c.close()
         assertTrue(seen != null, "launch { connect() } ended with no exception reported; connect() threw ${e?.javaClass?.simpleName}, is CancellationException=${e is CancellationException}")
     }
+
+    @Test
+    fun `cancelled token fetch does not kill the manager`() = go {
+        val s = Sess()
+        val calls = AtomicInteger()
+        val errs = Channel<Throwable>(Channel.UNLIMITED)
+        val c = RtDbWsClient("ws://x", "app", { if (calls.incrementAndGet() == 2) throw CancellationException("refresh job cancelled"); "t" }, opts { errs.trySend(it) }, Net { n -> if (n == 1) s else Sess() })
+        c.connect()
+        val live = async { runCatching { c.subscribe(Query(table = "items")).first() } }
+        s.sent.receive(); s.sent.receive()
+        s.drop()
+        delay(1000)
+        errs.receive()
+        val second = errs.tryReceive().getOrNull()
+        val n = calls.get()
+        val state = if (live.isActive) "still waiting" else "ended"
+        c.close()
+        assertTrue(n >= 3, "token calls=$n, second onError=$second, live flow $state")
+    }
 }

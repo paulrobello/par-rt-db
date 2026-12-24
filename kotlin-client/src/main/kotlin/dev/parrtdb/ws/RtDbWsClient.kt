@@ -184,7 +184,10 @@ class RtDbWsClient(
             } ?: throw WsClosedException(1006, "handshake timed out after ${options.authTimeoutMs} ms")
         } catch (e: Throwable) {
             session?.let { withContext(NonCancellable) { it.close() } }
-            throw e
+            if (e !is CancellationException) throw e
+            // Only the caller's own cancellation propagates; one raised by tokens() or the transport is a failed handshake.
+            currentCoroutineContext().ensureActive()
+            throw WsClosedException(1006, "handshake cancelled: ${e.message}", e)
         }
     }
 
@@ -237,12 +240,11 @@ class RtDbWsClient(
                     }
                     replay(c)
                     break
-                } catch (e: CancellationException) {
-                    throw e
                 } catch (e: CredentialRejected) {
                     failRejected(e)
                     return
                 } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
                     options.onError?.invoke(e)
                     wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 }

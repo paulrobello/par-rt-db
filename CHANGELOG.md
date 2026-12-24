@@ -44,6 +44,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin handshake timeouts surface as `WsClosedException`** (F22): the first `connect()` threw `TimeoutCancellationException`, which `launch` treats as normal cancellation and drops. `onError` now receives the same type on a redial timeout.
 
+- **Kotlin keeps reconnecting when `tokens()` or the transport throws `CancellationException`** (F18): any non-timeout cancellation ended the manager although it was not cancelled, leaving live flows waiting forever.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed
