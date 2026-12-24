@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **The Python in-memory engine treats an empty idempotency key as no key** (PY-F14), like the server: a second mutation under `""` replayed the first, or raised `IDEMPOTENCY_MISMATCH`.
+
 - **`close()` during the Python client's handshake closes the socket** (PY-F13): cancellation before `authOk` skipped every close path and leaked the connection.
 
 - **Unsubscribing a Python subscription handle twice no longer ends another handle's subscription** (PY-F11): each call released the shared refcount. Release is now once per handle, and a handle whose subscription already died cannot release a newer one for the same query.

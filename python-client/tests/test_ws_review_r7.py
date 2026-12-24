@@ -6,7 +6,7 @@ import json
 import pytest
 from pydantic import BaseModel
 
-from par_rt_db import AfterMs, Mutation, TableQuery
+from par_rt_db import AfterMs, InMemoryRtDbClient, Mutation, Schema, TableQuery
 from par_rt_db.errors import RtDbError
 from par_rt_db.ws_client import ConnectionState, RtDbClient, _PeerClosed
 
@@ -296,3 +296,24 @@ async def test_close_during_handshake_closes_socket():
     await _wait_until(lambda: count(conn, "auth") == 1)
     await client.close()
     assert conn.close_code is not None
+
+
+# --- F14 / F18: in-memory idempotency ----------------------------------------
+
+
+def _engine():
+    c = InMemoryRtDbClient()
+    c.push_schema(
+        Schema.model_validate(
+            {"tables": {"items": {"fields": {"name": {"type": "string"}}, "indexes": []}}}
+        )
+    )
+    return c
+
+
+def test_empty_idempotency_key_is_no_key():
+    c = _engine()
+    first = c.mutate(txn("a"), "")
+    second = c.mutate(txn("b"), "")
+    assert first != second
+    assert c.run(TableQuery("items").count().build(), int) == 2

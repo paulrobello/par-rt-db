@@ -1697,6 +1697,7 @@ class _InMemoryStoreCore:
         with the cached results (idempotency); with a different transaction it
         raises ``IDEMPOTENCY_MISMATCH``. On any step error the whole txn rolls
         back atomically and reactive subscriptions see nothing."""
+        mut_id = mut_id or None  # the server treats "" as no key
         fingerprint = "" if mut_id is None else _idempotency_fingerprint(txn)
         if mut_id is not None:
             cached = self._idempotency.get(mut_id)
