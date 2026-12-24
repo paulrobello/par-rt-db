@@ -704,3 +704,429 @@ async fn connect_on_an_open_session_publishes_nothing() {
     assert_eq!(client.status().state, ConnectionState::Connected);
     client.close();
 }
+
+#[tokio::test]
+async fn rev5_oversize_call_is_rejected_not_resent_forever() {
+    use tokio_tungstenite::accept_async_with_config;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_secs(15)).await;
+    let sessions = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&sessions);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(128 * 1024))
+                .max_frame_size(Some(128 * 1024));
+            let mut ws = accept_async_with_config(stream, Some(config))
+                .await
+                .unwrap();
+            ws.next().await;
+            auth_ok(&mut ws).await;
+            seen.fetch_add(1, Ordering::SeqCst);
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(t) = msg {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] == "mutate" {
+                        mutate_ok(&mut ws, &v).await;
+                    }
+                }
+            }
+            // refuse_oversize: error frame, close, short grace, drop.
+            let _ = ws
+                .send(WsMessage::Text(
+                    json!({"type":"protocolErr","error":{"code":"BAD_REQUEST","message":"too large"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    wait_state(&client, ConnectionState::Connected).await;
+    let big = spawn_call(&client, |c| async move {
+        let doc = json!({"blob": "x".repeat(16 * 1024 * 1024)});
+        let txn = Mutation::new().insert("items", doc).build();
+        c.mutate(&txn, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let small = spawn_mutate(&client, "small");
+    let small_result = timeout(Duration::from_secs(8), small).await;
+    let n = sessions.load(Ordering::SeqCst);
+    assert!(
+        big.is_finished() && small_result.is_ok(),
+        "after 8s: sessions={n}, oversize call finished={}, later small call finished={}",
+        big.is_finished(),
+        small_result.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn rev11_oversize_threshold() {
+    use tokio_tungstenite::accept_async_with_config;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+    let mut looping = Vec::new();
+    for kib in [100usize, 200, 512, 1024, 2048, 4096] {
+        let (listener, client) =
+            client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = WebSocketConfig::default()
+                    .max_message_size(Some(128 * 1024))
+                    .max_frame_size(Some(128 * 1024));
+                let mut ws = accept_async_with_config(stream, Some(config))
+                    .await
+                    .unwrap();
+                ws.next().await;
+                auth_ok(&mut ws).await;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(t) = msg {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        mutate_ok(&mut ws, &v).await;
+                    }
+                }
+                let _ = ws.close(None).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        let call = spawn_call(&client, move |c| async move {
+            let doc = json!({"blob": "x".repeat(kib * 1024)});
+            c.mutate(&Mutation::new().insert("items", doc).build(), None)
+                .await
+        });
+        if timeout(Duration::from_secs(4), call).await.is_err() {
+            looping.push(kib);
+        }
+        server.abort();
+        client.close();
+    }
+    assert!(
+        looping.is_empty(),
+        "never resolved within 4s, KiB: {looping:?}"
+    );
+}
+
+#[tokio::test]
+async fn rev1a_close_during_a_rejected_handshake_ends_closed() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    client.close();
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(client.status().state, ConnectionState::Closed);
+}
+
+#[tokio::test]
+async fn rev1b_client_dropped_during_a_rejected_handshake_ends_its_subscriptions() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    assert_eq!(recv(&mut ws).await["type"], "subscribe");
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    drop(client);
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    timeout(Duration::from_secs(3), sub.changed())
+        .await
+        .expect("driver leaked: changed() never reports the client is gone")
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn rev1c_control_client_dropped_during_an_accepted_handshake() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    assert_eq!(recv(&mut ws).await["type"], "subscribe");
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    drop(client);
+    auth_ok(&mut ws).await;
+    timeout(Duration::from_secs(3), sub.changed())
+        .await
+        .expect("driver leaked")
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn rev9_closed_is_the_last_state_published_after_close() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    client.close();
+    let mut status = client.status_receiver();
+    assert_eq!(status.borrow_and_update().state, ConnectionState::Closed);
+    let log = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while timeout(Duration::from_millis(500), status.changed())
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            seen.push(status.borrow_and_update().state);
+        }
+        seen
+    });
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    let seen = log.await.unwrap();
+    assert!(
+        seen.iter().all(|s| *s == ConnectionState::Closed),
+        "published after Closed: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn rev2_calls_buffered_during_a_handshake_do_not_skip_later_backoffs() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let mut ws = accept_dial(&listener).await;
+    let _calls: Vec<_> = (0..20).map(|_| spawn_mutate(&client, "k")).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    let mut redials = 0;
+    while let Ok(Ok((stream, _))) = timeout(Duration::from_secs(1), listener.accept()).await {
+        redials += 1;
+        let mut ws = accept_async(stream).await.unwrap();
+        recv(&mut ws).await;
+        auth_err(&mut ws, "OVERLOADED", 4400).await;
+    }
+    assert!(
+        redials <= 1,
+        "{redials} immediate redials under a 60s backoff"
+    );
+}
+
+#[tokio::test]
+async fn rev8_rejected_credential_is_not_redialed_when_a_subscribe_was_pending() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let _sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "the rejected credential was dialed again"
+    );
+}
+
+#[tokio::test]
+async fn zev13a_a_stalled_send_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::with_config(
+        &format!("ws://{addr}"),
+        "db",
+        || async { Some("t".to_string()) },
+        Config {
+            heartbeat: Duration::from_millis(100),
+            ..Config::default()
+        },
+    );
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    // The peer keeps the socket open but stops reading; enough frames under the
+    // size cap fill both socket buffers.
+    let calls: Vec<_> = (0..800)
+        .map(|_| {
+            spawn_call(&client, |c| async move {
+                let doc = json!({"blob": "x".repeat(60 * 1024)});
+                c.mutate(&Mutation::new().insert("items", doc).build(), None)
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(client.status().state, ConnectionState::Connected);
+    client.close();
+    drop(calls);
+    drop(ws);
+}
+
+#[tokio::test]
+async fn zev13b_close_interrupts_a_stalled_send() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::with_config(
+        &format!("ws://{addr}"),
+        "db",
+        || async { Some("t".to_string()) },
+        Config {
+            heartbeat: Duration::from_secs(60),
+            ..Config::default()
+        },
+    );
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    // The peer keeps the socket open but stops reading; enough frames under the
+    // size cap fill both socket buffers.
+    let calls: Vec<_> = (0..800)
+        .map(|_| {
+            spawn_call(&client, |c| async move {
+                let doc = json!({"blob": "x".repeat(60 * 1024)});
+                c.mutate(&Mutation::new().insert("items", doc).build(), None)
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    client.close();
+    for call in calls {
+        outcome(call).await.unwrap_err();
+    }
+    drop(ws);
+}
+
+#[tokio::test]
+async fn rev4_close_reverts_overlays_of_calls_still_on_the_channel() {
+    let (listener, client) = client_in_backoff(Config {
+        optimistic_updates: true,
+        ..Config::default()
+    })
+    .await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    let rows = json!([{"_id":"x"}]);
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":rows}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    ws.close(None).await.unwrap();
+    wait_state(&client, ConnectionState::Reconnecting).await;
+    client.connect();
+    let mut ws = accept_dial(&listener).await;
+    let call = spawn_mutate(&client, "k1");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.close();
+    auth_ok(&mut ws).await;
+    assert_rejected(call, "client is closed").await;
+    assert_eq!(sub.value::<Value>().unwrap(), Some(rows));
+}
+
+#[tokio::test]
+async fn rev6_close_resolves_calls_while_the_token_is_pending() {
+    let client = RtDbClient::new("ws://127.0.0.1:9", "db", std::future::pending);
+    let call = spawn_mutate(&client, "k1");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.close();
+    assert_rejected(call, "client is closed").await;
+}
+
+#[tokio::test]
+async fn handles_asked_for_after_close_are_already_ended() {
+    let client = RtDbClient::new("ws://127.0.0.1:9", "db", std::future::pending);
+    client.close();
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut room = client.presence("room", None);
+    let mut feed = client.watch_changes(ChangeFeedOptions::default());
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap_err();
+    timeout(WAIT, room.changed()).await.unwrap().unwrap_err();
+    assert!(timeout(WAIT, feed.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn zev12_close_ends_subscriptions_while_a_handle_is_held() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut feed = client.watch_changes(ChangeFeedOptions::default());
+    client.close();
+    let s = timeout(Duration::from_secs(2), sub.changed()).await.is_ok();
+    let f = timeout(Duration::from_secs(2), feed.next()).await.is_ok();
+    assert!(
+        s && f,
+        "after close(): changed() resolved={s}, feed.next() resolved={f}"
+    );
+}
+
+#[tokio::test]
+async fn rev3_presence_snapshot_without_a_handle_is_kept() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    drop(client.presence("room", None));
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    send(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"room","members":[]}),
+    )
+    .await;
+    let mut marker = client.subscribe(TableQuery::new("marker").collect());
+    let frame = recv(&mut ws).await;
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":[]}),
+    )
+    .await;
+    timeout(WAIT, marker.changed()).await.unwrap().unwrap();
+    let again = client.presence("room", None);
+    let rejoin = timeout(Duration::from_millis(500), ws.next()).await.is_ok();
+    assert!(!rejoin, "a second join was sent");
+    assert!(
+        again.members().unwrap().is_some(),
+        "snapshot lost and no join was re-sent: the handle stays Pending"
+    );
+}
+
+#[tokio::test]
+async fn rev7_second_subscriber_stream_yields_the_current_value() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let mut a = client.subscribe(TableQuery::new("items").collect());
+    let frame = recv(&mut ws).await;
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":[1]}),
+    )
+    .await;
+    timeout(WAIT, a.changed()).await.unwrap().unwrap();
+    let b = client.subscribe(TableQuery::new("items").collect());
+    assert!(b.value::<Value>().unwrap().is_some());
+    let mut stream = Box::pin(b.into_stream());
+    timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("stream yields nothing for an already-resolved query");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rev10_concurrent_drop_of_the_last_two_handles_closes() {
+    let mut leaked = 0;
+    for _ in 0..20_000 {
+        let a = RtDbClient::new("ws://127.0.0.1:9", "db", std::future::pending);
+        let status = a.status_receiver();
+        let b = a.clone();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let g = Arc::clone(&gate);
+        let t = std::thread::spawn(move || {
+            g.wait();
+            drop(a);
+        });
+        gate.wait();
+        drop(b);
+        t.join().unwrap();
+        if status.borrow().state != ConnectionState::Closed {
+            leaked += 1;
+        }
+    }
+    assert_eq!(leaked, 0, "of 20000 pairs, this many never closed");
+}

@@ -66,6 +66,33 @@ references in server entries are relative to `server/src/`.
 - **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
 
 - **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
+- **Rust admin client: `update_token_owner` edits the owner scope without restating tables** (IMP-097 follow-up).
+
+- **Rust in-memory engine: the key length limit and the static step caps are checked before the idempotency lookup** (F13): an over-long key was accepted and an over-cap reuse answered `IDEMPOTENCY_MISMATCH`, where the server answers `BAD_REQUEST`.
+
+- **Rust in-memory engine: an empty idempotency key is no key** (F12), as on the server.
+
+- **Rust client: dropping the last two handles concurrently no longer leaks the driver** (F11).
+
+- **Rust client: a later subscriber to an already-resolved query sees its value** (F8): `into_stream()` yielded nothing until the next change, and `changed()` now resolves once for the held value.
+
+- **Rust client: a presence snapshot or error that arrives with no live handle is kept** (F7): a later handle for the room stayed `Pending`.
+
+- **Rust client: `close()` ends subscriptions, presence rooms and change feeds** (F4): `changed()`, streams and `feed.next()` waited forever while a handle was held. Handles requested after `close()` are already ended.
+
+- **Rust client: `close()` no longer waits for a pending `get_token`** (F5): queued calls are rejected at once.
+
+- **Rust client: `close()` reverts optimistic overlays of calls the driver had not yet read** (F9).
+
+- **Rust client: a stalled send no longer disables the heartbeat and `close()`** (F3): every send is bounded by twice the heartbeat interval and abandoned on `close()`.
+
+- **Rust client: a rejected credential is not redialed just because a call or subscription was already pending** (F10): only `connect()`, or a command issued after the rejection, redials.
+
+- **Rust client: calls buffered during a handshake no longer skip the reconnect backoff** (F6): 20 such calls produced 20 immediate redials.
+
+- **Rust client: `close()` during a handshake the server rejects now ends in `Closed`** (F2): the driver consumed the shutdown command and waited forever, so `changed()` hung. A state racing `close()` can no longer be published after `Closed`.
+
+- **Rust client: a call over the 64 KiB frame cap is rejected instead of resent forever** (F1): the server drops the socket on such a frame, so the client re-queued it on every session and blocked every later call. `mutate`, schedule and workflow calls now answer `BAD_REQUEST` before queueing, and the reconnect backoff resets only after the queued replay completes.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
 

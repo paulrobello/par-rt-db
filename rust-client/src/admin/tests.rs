@@ -5,7 +5,8 @@ use crate::query::TableQuery;
 use crate::schema::{FieldType, SchemaBuilderExt, SchemaDef, Table};
 use serde_json::{Value, json};
 use wiremock::matchers::{
-    body_bytes, body_partial_json, body_string_contains, header, method, path, query_param,
+    body_bytes, body_json, body_partial_json, body_string_contains, header, method, path,
+    query_param,
 };
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -198,7 +199,7 @@ fn update_token_request_serializes_owner_tri_state() {
         ),
     ] {
         let request = UpdateTokenRequest {
-            tables: &tables,
+            tables: Some(&tables),
             owner,
         };
         assert_eq!(serde_json::to_value(&request).unwrap(), expected);
@@ -231,6 +232,23 @@ async fn update_token_with_options_sends_owner() {
         .await
         .unwrap();
     assert_eq!(updated.owner.as_deref(), Some("alice"));
+}
+
+#[tokio::test]
+async fn update_token_owner_omits_tables() {
+    let (server, client) = setup().await;
+    Mock::given(method("PATCH"))
+        .and(path("/admin/token/tid"))
+        .and(body_json(json!({"owner": null})))
+        .and(header("authorization", BEARER))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "tid", "name": "ci", "createdAt": 1, "revoked": false,
+            "expiresAt": null, "readOnly": false, "tables": ["items"]
+        })))
+        .mount(&server)
+        .await;
+    let updated = client.update_token_owner("tid", None).await.unwrap();
+    assert_eq!(updated.owner, None);
 }
 
 #[tokio::test]

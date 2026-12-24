@@ -3,7 +3,7 @@ use super::state::{
     ClientInner, Cmd, ConnectionState, Liveness, MutReply, PendingQueues, QueuedMutate,
     QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
 };
-use crate::error::ErrorCode;
+use crate::error::{ErrorCode, RtDbError};
 use crate::query::Query;
 use crate::wire::{AuthedUser, ClientMessage, ServerMessage};
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -23,6 +23,25 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(15);
 /// authz). Terminal from the client's perspective: do not reconnect with the same
 /// credential.
 const CLOSE_AUTH_FAILED: u16 = 4401;
+
+/// How long a goodbye frame may take before the socket is just dropped.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(1);
+
+/// The server's inbound frame cap. It drops the socket on a larger frame, so a
+/// call that exceeds it could never be delivered.
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// Refuse a call whose frame the server would not accept.
+pub(super) fn check_frame_size(frame: &ClientMessage) -> Result<(), RtDbError> {
+    let len = serde_json::to_string(frame).map_or(0, |text| text.len());
+    if len > MAX_FRAME_BYTES {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("frame too large: {len} bytes exceeds the limit of {MAX_FRAME_BYTES}"),
+        ));
+    }
+    Ok(())
+}
 
 // ── Driver task ──────────────────────────────────────────────────────────────
 
@@ -69,23 +88,37 @@ pub(super) async fn drive(mut driver: Driver) {
         match run_session(&mut driver, epoch, token, &mut queues, &mut attempt).await {
             SessionOutcome::AuthFailed => {
                 // Calls made during the handshake are still in the channel.
-                // They share the rejection, and keep their claim to a redial.
-                // Drain before publishing `Idle`, so a call made by someone who
-                // has seen that state is never counted among them.
-                let poked = drain_offline(&mut driver, &mut queues);
+                // They share the rejection; only an explicit `connect()` among
+                // them redials. Drain before publishing `Idle`, so a call made
+                // by someone who has seen that state is never counted here.
+                let drained = drain_offline(&mut driver, &mut queues);
                 reject_all(&driver.inner, &mut queues, "authentication failed");
+                if drained.shutdown {
+                    break;
+                }
                 driver.set_state(ConnectionState::Idle);
-                if !poked && !wait_while_rejected(&mut driver, &mut queues).await {
+                if !drained.woken && !wait_while_rejected(&mut driver, &mut queues).await {
                     break;
                 }
             }
             SessionOutcome::Reconnect => {
+                // Calls made during the dial queue without cutting the backoff
+                // short. Drained before publishing `Reconnecting` for the same
+                // reason as above.
+                let drained = drain_offline(&mut driver, &mut queues);
+                if drained.shutdown {
+                    break;
+                }
                 driver.set_state(ConnectionState::Reconnecting);
                 reject_inflight(
                     &driver.inner,
                     &mut queues,
                     "connection closed before acknowledgment",
                 );
+                if drained.woken {
+                    attempt += 1;
+                    continue;
+                }
                 match backoff_wait(&mut driver, &mut queues, attempt).await {
                     WaitResult::Shutdown => break,
                     WaitResult::Retry => {
@@ -98,8 +131,19 @@ pub(super) async fn drive(mut driver: Driver) {
         }
     }
 
+    // Calls still on the channel hold overlays too.
+    driver.cmd_rx.close();
+    drain_offline(&mut driver, &mut queues);
     reject_all(&driver.inner, &mut queues, "client is closed");
+    end_streams(&driver.inner);
     driver.set_state(ConnectionState::Closed);
+}
+
+/// Drop every sender, so `changed()`, streams and feeds end.
+fn end_streams(inner: &ClientInner) {
+    *inner.subs.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    *inner.presence.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    *inner.feeds.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
 }
 
 enum TokenResult {
@@ -110,7 +154,10 @@ enum TokenResult {
 
 /// Resolve the token, aborting if `close()` advanced the generation meanwhile.
 async fn resolve_token(inner: &ClientInner, epoch: u64) -> TokenResult {
-    let token = (inner.get_token)().await;
+    let token = tokio::select! {
+        token = (inner.get_token)() => token,
+        () = closed(inner) => return TokenResult::Shutdown,
+    };
     if inner.closed.load(Ordering::SeqCst) || inner.generation.load(Ordering::SeqCst) != epoch {
         return TokenResult::Shutdown;
     }
@@ -147,18 +194,29 @@ fn apply_offline(inner: &Arc<ClientInner>, cmd: Cmd, queues: &mut PendingQueues)
     }
 }
 
-/// Apply every command already waiting in the channel, returning whether any
-/// of them should wake the driver.
-fn drain_offline(driver: &mut Driver, queues: &mut PendingQueues) -> bool {
-    let mut poked = false;
+/// What [`drain_offline`] found besides the calls it queued.
+#[derive(Default)]
+struct Drained {
+    /// `connect()` was among the commands.
+    woken: bool,
+    /// `close()` was among them, so no later command will say so again.
+    shutdown: bool,
+}
+
+/// Apply every command already waiting in the channel.
+fn drain_offline(driver: &mut Driver, queues: &mut PendingQueues) -> Drained {
+    let mut drained = Drained::default();
     while let Ok(cmd) = driver.cmd_rx.try_recv() {
-        // `close()` also sets the flag `drive` checks, so nothing is lost here.
-        if matches!(cmd, Cmd::Shutdown) {
-            break;
+        match cmd {
+            Cmd::Shutdown => drained.shutdown = true,
+            Cmd::Wake => drained.woken = true,
+            cmd => {
+                apply_offline(&driver.inner, cmd, queues);
+            }
         }
-        poked |= apply_offline(&driver.inner, cmd, queues);
     }
-    poked
+    drained.shutdown |= driver.inner.closed.load(Ordering::SeqCst);
+    drained
 }
 
 /// Block after a rejected credential, returning `true` to redial or `false` to
@@ -260,7 +318,10 @@ async fn run_session(
         protocol_version: Some(crate::wire::PROTOCOL_VERSION),
     };
     let frame = serde_json::to_string(&auth).unwrap_or_default();
-    if sink.send(WsMessage::Text(frame.into())).await.is_err() {
+    if send_frame(&driver.inner, &mut sink, WsMessage::Text(frame.into()))
+        .await
+        .is_err()
+    {
         return SessionOutcome::Reconnect;
     }
 
@@ -285,7 +346,10 @@ async fn run_session(
                     }
                 }
                 Some(Ok(WsMessage::Ping(p))) => {
-                    if sink.send(WsMessage::Pong(p)).await.is_err() {
+                    if send_frame(&driver.inner, &mut sink, WsMessage::Pong(p))
+                        .await
+                        .is_err()
+                    {
                         return Err(AuthFail::Reconnect);
                     }
                 }
@@ -312,7 +376,6 @@ async fn run_session(
         return SessionOutcome::Shutdown;
     }
 
-    *attempt = 0;
     driver.set_user(Some(user));
     driver.set_state(ConnectionState::Connected);
 
@@ -331,7 +394,7 @@ async fn run_session(
             query_id: query_id.clone(),
             query: Box::new(query.clone()),
         };
-        if send_text(&mut sink, &frame).await.is_err() {
+        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
             return SessionOutcome::Reconnect;
         }
     }
@@ -376,7 +439,7 @@ async fn run_session(
             room: room.clone(),
             state: state.clone(),
         };
-        if send_text(&mut sink, &frame).await.is_err() {
+        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
             return SessionOutcome::Reconnect;
         }
     }
@@ -391,18 +454,20 @@ async fn run_session(
         .unwrap_or_else(|p| p.into_inner())
         .replay_frames();
     for frame in &feed_frames {
-        if send_text(&mut sink, frame).await.is_err() {
+        if send_text(&driver.inner, &mut sink, frame).await.is_err() {
             return SessionOutcome::Reconnect;
         }
     }
 
     // Flush calls queued while disconnected, oldest first.
     while let Some(call) = queues.unsent.pop_front() {
-        if let Err(call) = deliver_call(&mut sink, call, queues).await {
+        if let Err(call) = deliver_call(&driver.inner, &mut sink, call, queues).await {
             queues.unsent.push_front(call);
             return SessionOutcome::Reconnect;
         }
     }
+    // Only now: a session that dies during the replay must keep backing off.
+    *attempt = 0;
 
     let mut liveness = Liveness::new(driver.inner.config.heartbeat);
     let mut ticker = interval(driver.inner.config.heartbeat);
@@ -413,14 +478,14 @@ async fn run_session(
             biased;
             cmd = driver.cmd_rx.recv() => match cmd {
                 Some(Cmd::Shutdown) | None => {
-                    let _ = sink.close().await;
+                    let _ = timeout(CLOSE_DEADLINE, sink.close()).await;
                     return SessionOutcome::Shutdown;
                 }
                 Some(Cmd::Wake) => {}
                 Some(Cmd::Subscribe { query_id, query }) => {
                     if sent_subs.insert(query_id.clone()) {
                         let frame = ClientMessage::Subscribe { query_id, query };
-                        if send_text(&mut sink, &frame).await.is_err() {
+                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                     }
@@ -429,13 +494,13 @@ async fn run_session(
                     if maybe_unsubscribe(&driver.inner, &query_id) {
                         sent_subs.remove(&query_id);
                         let frame = ClientMessage::Unsubscribe { query_id };
-                        if send_text(&mut sink, &frame).await.is_err() {
+                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                     }
                 }
                 Some(call @ (Cmd::Mutate(_) | Cmd::Schedule(_) | Cmd::Workflow(_))) => {
-                    if let Err(call) = deliver_call(&mut sink, call, queues).await {
+                    if let Err(call) = deliver_call(&driver.inner, &mut sink, call, queues).await {
                         queues.unsent.push_back(call);
                         return SessionOutcome::Reconnect;
                     }
@@ -457,7 +522,7 @@ async fn run_session(
                                 ClientMessage::FeedSubscribe { feed_id: b, .. },
                             ) if a == b
                         ))
-                        && send_text(&mut sink, &frame).await.is_err()
+                        && send_text(&driver.inner, &mut sink, &frame).await.is_err()
                     {
                         return SessionOutcome::Reconnect;
                     }
@@ -470,13 +535,13 @@ async fn run_session(
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&feed_id);
                     let frame = ClientMessage::FeedUnsubscribe { feed_id };
-                    if send_text(&mut sink, &frame).await.is_err() {
+                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                         return SessionOutcome::Reconnect;
                     }
                 }
                 Some(Cmd::FeedAck { feed_id, seq }) => {
                     let frame = ClientMessage::FeedAck { feed_id, seq };
-                    if send_text(&mut sink, &frame).await.is_err() {
+                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                         return SessionOutcome::Reconnect;
                     }
                 }
@@ -485,7 +550,7 @@ async fn run_session(
                     // may have already sent this room's join.
                     if sent_rooms.insert(room.clone()) {
                         let frame = ClientMessage::Presence { room, state };
-                        if send_text(&mut sink, &frame).await.is_err() {
+                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                     }
@@ -496,7 +561,7 @@ async fn run_session(
                     // dropped and the room was not re-joined).
                     if sent_rooms.contains(&room) {
                         let frame = ClientMessage::PresenceState { room, state, ttl_ms };
-                        if send_text(&mut sink, &frame).await.is_err() {
+                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                     }
@@ -510,7 +575,7 @@ async fn run_session(
                     // client's `if (authenticated) send(...)` gate.
                     if sent_rooms.remove(&room) {
                         let frame = ClientMessage::LeavePresence { room };
-                        if send_text(&mut sink, &frame).await.is_err() {
+                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                     }
@@ -538,7 +603,7 @@ async fn run_session(
                         room,
                         state: cached,
                     };
-                    if send_text(&mut sink, &frame).await.is_err() {
+                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                         return SessionOutcome::Reconnect;
                     }
                 }
@@ -557,7 +622,10 @@ async fn run_session(
                     }
                 }
                 Some(Ok(WsMessage::Ping(p))) => {
-                    if sink.send(WsMessage::Pong(p)).await.is_err() {
+                    if send_frame(&driver.inner, &mut sink, WsMessage::Pong(p))
+                        .await
+                        .is_err()
+                    {
                         return SessionOutcome::Reconnect;
                     }
                 }
@@ -574,10 +642,15 @@ async fn run_session(
             },
             _ = ticker.tick() => {
                 if liveness.timed_out() {
-                    let _ = sink.send(WsMessage::Close(None)).await;
+                    let _ = timeout(CLOSE_DEADLINE, sink.send(WsMessage::Close(None))).await;
                     return SessionOutcome::Reconnect;
                 }
-                let _ = send_text(&mut sink, &ClientMessage::Ping).await;
+                if send_text(&driver.inner, &mut sink, &ClientMessage::Ping)
+                    .await
+                    .is_err()
+                {
+                    return SessionOutcome::Reconnect;
+                }
             }
         }
     }
@@ -595,18 +668,23 @@ enum AuthFail {
 
 /// Send one queued or fresh call. `Err` hands it back when the send failed, so
 /// the caller re-queues it for the next auth.
-async fn deliver_call<S>(sink: &mut S, call: Cmd, queues: &mut PendingQueues) -> Result<(), Cmd>
+async fn deliver_call<S>(
+    inner: &ClientInner,
+    sink: &mut S,
+    call: Cmd,
+    queues: &mut PendingQueues,
+) -> Result<(), Cmd>
 where
     S: Sink<WsMessage> + Unpin,
 {
     match call {
-        Cmd::Mutate(q) => deliver_mutate(sink, *q, &mut queues.mutate)
+        Cmd::Mutate(q) => deliver_mutate(inner, sink, *q, &mut queues.mutate)
             .await
             .map_err(|q| Cmd::Mutate(Box::new(q))),
-        Cmd::Schedule(q) => deliver_schedule(sink, *q, &mut queues.schedule)
+        Cmd::Schedule(q) => deliver_schedule(inner, sink, *q, &mut queues.schedule)
             .await
             .map_err(|q| Cmd::Schedule(Box::new(q))),
-        Cmd::Workflow(q) => deliver_workflow(sink, *q, &mut queues.workflow)
+        Cmd::Workflow(q) => deliver_workflow(inner, sink, *q, &mut queues.workflow)
             .await
             .map_err(|q| Cmd::Workflow(Box::new(q))),
         _ => Ok(()),
@@ -615,6 +693,7 @@ where
 
 /// Serialize + send a mutate frame, registering its reply on success.
 async fn deliver_mutate<S>(
+    inner: &ClientInner,
     sink: &mut S,
     q: QueuedMutate,
     pending: &mut HashMap<String, MutReply>,
@@ -627,31 +706,22 @@ where
         idempotency_key: q.idempotency_key.clone(),
         txn: q.txn.clone(),
     };
-    if send_text(sink, &frame).await.is_err() {
+    if send_text(inner, sink, &frame).await.is_err() {
         return Err(q);
     }
     pending.insert(q.mut_id, q.reply);
     Ok(())
 }
 
-/// Serialize + send a schedule/list/manage frame, registering its reply on
-/// success. `Err(q)` means the send failed (same contract as
-/// [`deliver_mutate`]).
-async fn deliver_schedule<S>(
-    sink: &mut S,
-    q: QueuedSchedule,
-    pending: &mut HashMap<String, SchedReply>,
-) -> Result<(), QueuedSchedule>
-where
-    S: Sink<WsMessage> + Unpin,
-{
-    let frame = match &q.msg {
+/// The wire frame for a schedule call.
+pub(super) fn schedule_frame(schedule_id: &str, msg: &ScheduleMsg) -> ClientMessage {
+    match msg {
         ScheduleMsg::Schedule {
             when,
             txn,
             external,
         } => ClientMessage::Schedule {
-            schedule_id: q.schedule_id.clone(),
+            schedule_id: schedule_id.to_string(),
             when: when.clone(),
             txn: txn.clone(),
             // `true` opts the job out of internal execution: an application
@@ -660,31 +730,71 @@ where
             external: if *external { Some(true) } else { None },
         },
         ScheduleMsg::Cancel { id } => ClientMessage::CancelSchedule {
-            schedule_id: q.schedule_id.clone(),
+            schedule_id: schedule_id.to_string(),
             id: id.clone(),
         },
         ScheduleMsg::Pause { id } => ClientMessage::PauseSchedule {
-            schedule_id: q.schedule_id.clone(),
+            schedule_id: schedule_id.to_string(),
             id: id.clone(),
         },
         ScheduleMsg::Resume { id } => ClientMessage::ResumeSchedule {
-            schedule_id: q.schedule_id.clone(),
+            schedule_id: schedule_id.to_string(),
             id: id.clone(),
         },
         ScheduleMsg::List => ClientMessage::ListSchedules {
-            schedule_id: q.schedule_id.clone(),
+            schedule_id: schedule_id.to_string(),
         },
-    };
-    if send_text(sink, &frame).await.is_err() {
+    }
+}
+
+/// Serialize + send a schedule/list/manage frame, registering its reply on
+/// success. `Err(q)` means the send failed (same contract as
+/// [`deliver_mutate`]).
+async fn deliver_schedule<S>(
+    inner: &ClientInner,
+    sink: &mut S,
+    q: QueuedSchedule,
+    pending: &mut HashMap<String, SchedReply>,
+) -> Result<(), QueuedSchedule>
+where
+    S: Sink<WsMessage> + Unpin,
+{
+    let frame = schedule_frame(&q.schedule_id, &q.msg);
+    if send_text(inner, sink, &frame).await.is_err() {
         return Err(q);
     }
     pending.insert(q.schedule_id, q.reply);
     Ok(())
 }
 
+/// The wire frame for a workflow call.
+pub(super) fn workflow_frame(workflow_id: &str, msg: &WorkflowMsg) -> ClientMessage {
+    match msg {
+        WorkflowMsg::Start { spec } => ClientMessage::StartWorkflow {
+            workflow_id: workflow_id.to_string(),
+            spec: spec.clone(),
+        },
+        WorkflowMsg::Cancel { id } => ClientMessage::CancelWorkflow {
+            workflow_id: workflow_id.to_string(),
+            id: id.clone(),
+        },
+        WorkflowMsg::Signal { id, name, payload } => ClientMessage::SignalWorkflow {
+            workflow_id: workflow_id.to_string(),
+            id: id.clone(),
+            name: name.clone(),
+            payload: payload.clone(),
+        },
+        WorkflowMsg::List { status } => ClientMessage::ListWorkflows {
+            workflow_id: workflow_id.to_string(),
+            status: *status,
+        },
+    }
+}
+
 /// Serialize + send a workflow frame, registering its reply on success.
 /// `Err(q)` means the send failed (same contract as [`deliver_mutate`]).
 async fn deliver_workflow<S>(
+    inner: &ClientInner,
     sink: &mut S,
     q: QueuedWorkflow,
     pending: &mut HashMap<String, WfReply>,
@@ -692,56 +802,66 @@ async fn deliver_workflow<S>(
 where
     S: Sink<WsMessage> + Unpin,
 {
-    let frame = match &q.msg {
-        WorkflowMsg::Start { spec } => ClientMessage::StartWorkflow {
-            workflow_id: q.workflow_id.clone(),
-            spec: spec.clone(),
-        },
-        WorkflowMsg::Cancel { id } => ClientMessage::CancelWorkflow {
-            workflow_id: q.workflow_id.clone(),
-            id: id.clone(),
-        },
-        WorkflowMsg::Signal { id, name, payload } => ClientMessage::SignalWorkflow {
-            workflow_id: q.workflow_id.clone(),
-            id: id.clone(),
-            name: name.clone(),
-            payload: payload.clone(),
-        },
-        WorkflowMsg::List { status } => ClientMessage::ListWorkflows {
-            workflow_id: q.workflow_id.clone(),
-            status: *status,
-        },
-    };
-    if send_text(sink, &frame).await.is_err() {
+    let frame = workflow_frame(&q.workflow_id, &q.msg);
+    if send_text(inner, sink, &frame).await.is_err() {
         return Err(q);
     }
     pending.insert(q.workflow_id, q.reply);
     Ok(())
 }
 
+/// Resolves once `close()` has been called.
+async fn closed(inner: &ClientInner) {
+    let mut status = inner.status_tx.subscribe();
+    let _ = status
+        .wait_for(|s| s.state == ConnectionState::Closed)
+        .await;
+}
+
+/// Send one frame. A peer that stops reading stalls the send, which would
+/// starve the heartbeat and `close()`, so both bound it. The caller must drop
+/// the sink on `Err`: the frame may be left half written.
+async fn send_frame<S>(inner: &ClientInner, sink: &mut S, frame: WsMessage) -> Result<(), ()>
+where
+    S: Sink<WsMessage> + Unpin,
+{
+    let deadline = inner.config.heartbeat.saturating_mul(2);
+    tokio::select! {
+        sent = timeout(deadline, sink.send(frame)) => match sent {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(()),
+        },
+        () = closed(inner) => Err(()),
+    }
+}
+
 /// Serialize a client message and send it as a text frame. Generic over the sink
 /// so the concrete tungstenite type is never named (it would pull
 /// `tokio::net::TcpStream`, needing the `net` feature).
-async fn send_text<S>(sink: &mut S, msg: &ClientMessage) -> Result<(), ()>
+async fn send_text<S>(inner: &ClientInner, sink: &mut S, msg: &ClientMessage) -> Result<(), ()>
 where
     S: Sink<WsMessage> + Unpin,
 {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
-    sink.send(WsMessage::Text(text.into()))
-        .await
-        .map_err(|_| ())
+    send_frame(inner, sink, WsMessage::Text(text.into())).await
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 impl Driver {
+    /// `Closed` is final: the check runs under the watch lock, so a state
+    /// racing `close()` cannot be published after it.
     fn set_state(&self, state: ConnectionState) {
-        let mut status = self.inner.status_tx.borrow().clone();
-        status.state = state;
-        if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
-            status.user = None;
-        }
-        self.inner.status_tx.send_replace(status);
+        self.inner.status_tx.send_if_modified(|status| {
+            if state != ConnectionState::Closed && self.inner.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            status.state = state;
+            if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
+                status.user = None;
+            }
+            true
+        });
     }
 
     fn set_user(&self, user: Option<AuthedUser>) {

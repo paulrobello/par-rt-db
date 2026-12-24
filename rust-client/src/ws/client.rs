@@ -1,4 +1,6 @@
-use super::driver::{Driver, canonical_key, drive, sync_url};
+use super::driver::{
+    Driver, canonical_key, check_frame_size, drive, schedule_frame, sync_url, workflow_frame,
+};
 use super::server_msg::apply_optimistic;
 use super::state::{
     ClientInner, ClientStatus, Cmd, Config, ConnectionState, GetToken, OptimisticState,
@@ -11,7 +13,8 @@ use crate::feed::{ChangeFeed, ChangeFeedOptions, FeedMaps, FeedState};
 use crate::mutation::{StepResult, Transaction};
 use crate::query::Query;
 use crate::wire::{
-    PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec, WorkflowStatus,
+    ClientMessage, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec,
+    WorkflowStatus,
 };
 use std::fmt;
 use std::future::Future;
@@ -24,6 +27,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[derive(Clone)]
 pub struct RtDbClient {
     inner: Arc<ClientInner>,
+    /// Shared by handles only, never by the driver.
+    _last_handle: Arc<CloseOnDrop>,
+}
+
+/// Closes the client when the last handle's `Arc` to it goes away.
+struct CloseOnDrop(Arc<ClientInner>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// A live-query handle returned by [`RtDbClient::subscribe`]. Drop to unsubscribe:
@@ -216,7 +230,10 @@ impl RtDbClient {
             inner: inner.clone(),
             cmd_rx,
         }));
-        Self { inner }
+        Self {
+            _last_handle: Arc::new(CloseOnDrop(inner.clone())),
+            inner,
+        }
     }
 
     /// Ask the driver to (re)connect now. `new` already dials, so this is only
@@ -236,11 +253,7 @@ impl RtDbClient {
     /// Stop the driver, reject every in-flight/queued mutation, and drop the
     /// socket. Idempotent. The driver task winds down on its own (detached).
     pub fn close(&self) {
-        if !self.inner.closed.swap(true, Ordering::SeqCst) {
-            self.inner.generation.fetch_add(1, Ordering::SeqCst);
-            let _ = self.inner.cmd_tx.send(Cmd::Shutdown);
-            self.set_state(ConnectionState::Closed);
-        }
+        self.inner.close();
     }
 
     /// Whether [`close`](Self::close) has been called.
@@ -272,11 +285,18 @@ impl RtDbClient {
         // wire intent after releasing it.
         let (rx, query_id, wire_query) = {
             let mut maps = self.inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(sub) = maps.by_key.get(&key) {
+            if self.is_closed() {
+                let (_, rx) = watch::channel(Snapshot::Pending);
+                (rx, String::new(), query)
+            } else if let Some(sub) = maps.by_key.get(&key) {
                 sub.refcount.fetch_add(1, Ordering::Relaxed);
                 let query_id = sub.query_id.clone();
                 let wire_query = sub.query.clone();
-                let rx = sub.tx.subscribe();
+                let mut rx = sub.tx.subscribe();
+                // A late subscriber has not seen the value already held.
+                if !matches!(*rx.borrow(), Snapshot::Pending) {
+                    rx.mark_changed();
+                }
                 (rx, query_id, wire_query)
             } else {
                 let query_id = format!(
@@ -328,7 +348,10 @@ impl RtDbClient {
                 .presence
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = maps.by_room.get(room) {
+            if self.is_closed() {
+                let (_, rx) = watch::channel(PresenceSnapshot::Pending);
+                (rx, false)
+            } else if let Some(existing) = maps.by_room.get(room) {
                 // Refresh the cached join state so a reconnect replays with the
                 // latest value (mirrors the TS client's joinedRooms.set on join).
                 if let Some(s) = &state {
@@ -371,11 +394,12 @@ impl RtDbClient {
             self.inner.feed_counter.fetch_add(1, Ordering::Relaxed)
         );
         let (state, rx) = FeedState::new(feed_id.clone(), opts);
-        self.inner
-            .feeds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(state);
+        {
+            let mut feeds = self.inner.feeds.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.is_closed() {
+                feeds.insert(state);
+            }
+        }
         let _ = self.inner.cmd_tx.send(Cmd::FeedOpen {
             feed_id: feed_id.clone(),
         });
@@ -465,6 +489,11 @@ impl RtDbClient {
             "mut-{}",
             self.inner.mut_counter.fetch_add(1, Ordering::Relaxed)
         );
+        check_frame_size(&ClientMessage::Mutate {
+            mut_id: mut_id.clone(),
+            idempotency_key: idempotency_key.map(str::to_string),
+            txn: txn.clone(),
+        })?;
         if self.inner.config.optimistic_updates {
             apply_optimistic(&self.inner, &mut_id, txn);
         }
@@ -557,6 +586,7 @@ impl RtDbClient {
             "sch-{}",
             self.inner.sched_counter.fetch_add(1, Ordering::Relaxed)
         );
+        check_frame_size(&schedule_frame(&schedule_id, &msg))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .inner
@@ -652,6 +682,7 @@ impl RtDbClient {
             "wf-{}",
             self.inner.wf_counter.fetch_add(1, Ordering::Relaxed)
         );
+        check_frame_size(&workflow_frame(&workflow_id, &msg))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .inner
@@ -665,23 +696,17 @@ impl RtDbClient {
             .await
             .map_err(|_| RtDbError::internal("client is closed"))?
     }
-
-    fn set_state(&self, state: ConnectionState) {
-        let mut status = self.inner.status_tx.borrow().clone();
-        status.state = state;
-        if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
-            status.user = None;
-        }
-        self.inner.status_tx.send_replace(status);
-    }
 }
 
-impl Drop for RtDbClient {
-    fn drop(&mut self) {
-        // Stop the driver only when the last handle goes away. `strong_count == 2`
-        // means this `Arc` plus the driver's clone — no other handles exist.
-        if Arc::strong_count(&self.inner) <= 2 {
-            self.close();
+impl ClientInner {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            let _ = self.cmd_tx.send(Cmd::Shutdown);
+            self.status_tx.send_modify(|status| {
+                status.state = ConnectionState::Closed;
+                status.user = None;
+            });
         }
     }
 }

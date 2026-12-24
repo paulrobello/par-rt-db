@@ -170,7 +170,9 @@ pub(crate) struct RevokeTokenRequest<'a> {
 /// `admin::tokens::UpdateTokenRequest` (`deny_unknown_fields`).
 #[derive(Serialize)]
 pub(crate) struct UpdateTokenRequest<'a> {
-    pub(crate) tables: &'a [String],
+    /// Absent = unchanged, empty = unrestricted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tables: Option<&'a [String]>,
     /// Absent = unchanged, `null` = clear, string = set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) owner: Option<Option<&'a str>>,
