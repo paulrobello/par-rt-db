@@ -1139,8 +1139,8 @@ export class RtDbClient {
         // The server answers every pre-auth rejection with `authErr`; only
         // these two codes condemn the credential (its 4401 close set).
         if (msg.error.code === "UNAUTHORIZED" || msg.error.code === "FORBIDDEN") {
-          this.setAuthState("unauthenticated");
-          this.socket?.close(4401, "authErr");
+          // Terminal from the frame on: the close code can be lost (1006).
+          this.rejectCredential();
         } else {
           this.socket?.close(CLOSE_APP_DROP, "authErr");
         }
@@ -1418,6 +1418,10 @@ export class RtDbClient {
   }
 
   private handleClose(code: number): void {
+    if (code === 4401) {
+      this.rejectCredential();
+      return;
+    }
     // Everything below can run user code (rejections revert optimistic overlays,
     // state changes notify). A connect()/setToken()/close() from there advances
     // the generation and owns the client from then on.
@@ -1428,7 +1432,7 @@ export class RtDbClient {
     // Delta fold state is per-connection: a reconnect re-joins every room
     // (flushOnAuth) and the server restarts each with a full snapshot.
     this.presenceFold.clear();
-    if (this.offline && code !== 4401 && !this.stopped) {
+    if (this.offline && !this.stopped) {
       // Map insertion order is call order. Pending entries precede the tail
       // that has not yet been sent, including a drop during replay.
       this.offlineQueue.unshift(...this.pendingMutates.values());
@@ -1440,12 +1444,6 @@ export class RtDbClient {
     // Same for in-flight schedule and workflow requests: they are never auto-resent.
     this.rejectPendingSchedules("connection closed before the schedule was acknowledged");
     this.rejectPendingWorkflows("connection closed before the workflow call was acknowledged");
-    if (code === 4401) {
-      this.preAuthFailures = 0;
-      this.setAuthState("unauthenticated");
-      this.setConnState("idle"); // an explicit connect() (e.g. after re-login) may revive
-      return;
-    }
     if (this.stopped) {
       this.setConnState("closed");
       return;
@@ -1477,6 +1475,26 @@ export class RtDbClient {
     // Even in "unreachable" the retry continues — the state is a surfaced
     // signal for the app to render, not a stop.
     this.scheduleReconnect();
+  }
+
+  /** The server condemned the credential: drop the socket and land idle. Only an
+   * explicit connect() or setToken() dials again. */
+  private rejectCredential(): void {
+    this.clearTimers();
+    this.detachSocket(4401, "authErr");
+    const gen = ++this.generation;
+    this.presenceFold.clear();
+    this.preAuthFailures = 0;
+    this.rejectPendingMutates("connection closed before the mutation was acknowledged");
+    this.rejectPendingSchedules("connection closed before the schedule was acknowledged");
+    this.rejectPendingWorkflows("connection closed before the workflow call was acknowledged");
+    if (gen !== this.generation) {
+      return;
+    }
+    this.setConnState("idle");
+    if (gen === this.generation) {
+      this.setAuthState("unauthenticated");
+    }
   }
 
   /** Rejects only in-flight (sent, unacked) mutations; never-sent ones stay queued. */

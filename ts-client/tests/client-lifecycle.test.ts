@@ -203,4 +203,34 @@ describe("round-7 client lifecycle", () => {
     expect(sockets.length).toBe(2);
     expect(sockets[1].closed).toBe(false);
   });
+
+  it("F20: setToken() inside the unauthenticated callback keeps its new socket", async () => {
+    const { client, sockets } = make();
+    let done = false;
+    client.onAuthChange((s) => {
+      if (s === "unauthenticated" && !done) {
+        done = true;
+        client.setToken("fresh");
+      }
+    });
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(unauthorized);
+    await tick();
+    expect(sockets.length).toBe(2);
+    expect(sockets[1].closed).toBe(false);
+    expect(client.getConnectionState()).toBe("connecting");
+  });
+
+  it("F16: authErr UNAUTHORIZED stays terminal when the close code is lost (1006)", async () => {
+    const { client, sockets, runTimers } = make({}, 1006);
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(unauthorized);
+    await tick();
+    runTimers();
+    expect(sockets.length).toBe(1);
+    expect(client.getConnectionState()).toBe("idle");
+    expect(client.getAuthState()).toBe("unauthenticated");
+  });
 });

@@ -736,6 +736,7 @@ describe("RtDbClient auth-unreachable signal", () => {
     });
     expect(client.getAuthState()).toBe("unauthenticated");
     // The next four pre-auth closes do not trip the signal (counter reset).
+    client.connect();
     for (let i = 0; i < 4; i++) {
       sockets[sockets.length - 1].close(1006, "");
       expect(client.getAuthState()).toBe("authenticating");

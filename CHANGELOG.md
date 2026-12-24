@@ -17,6 +17,12 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **ts-client `setToken()` works from the `unauthenticated` callback** (F20): the rejected connection's cleanup closed the newly dialed socket, or overwrote its state with `idle`.
+
+- **ts-client treats a rejected credential as terminal when the frame arrives** (F16): `UNAUTHORIZED`/`FORBIDDEN` depended on the `4401` close code surviving, so an unclean socket death after `authErr` redialed with the same credential.
+
+- **ts-client `setToken()` works from the `unauthenticated` callback** (F20): the rejected connection's cleanup closed the newly dialed socket, or overwrote its state with `idle`.
+
 - **ts-client keeps a socket opened from a state callback** (F8): `connect()` inside the `unreachable` or `reconnecting` callback was followed by the stale reconnect timer, which tore the healthy socket down and rejected its in-flight calls.
 
 - **ts-client reports `reconnecting` during backoff** (F17): the connection state stayed `connected` after a drop, and `connect()` did nothing until the backoff timer fired. It now dials at once.
