@@ -207,6 +207,7 @@ class _PresenceRoom:
     version: int = 0
     closed: bool = False
     handle_count: int = 0
+    joined: bool = False  # join frame claimed on the current session
     #: Last ``presenceDelta`` ``seq`` folded into ``members`` (``None`` = no
     #: delta applied since the latest snapshot). A gap signals a missed delta:
     #: the folded list is dropped and the room re-joined to force a fresh
@@ -227,6 +228,7 @@ class _Feed:
     last_seq: int | None = None
     epoch: str | None = None
     closed: bool = False
+    joined: bool = False  # feedSubscribe claimed on the current session
     queue: asyncio.Queue[ChangeBatch | RtDbError | None] = field(default_factory=asyncio.Queue)
 
 
@@ -432,6 +434,7 @@ class RtDbClient:
                 await self._schedule_reconnect(gen)
             return
         self._ws = ws
+        self._reset_session_marks()
         self._set_state(ConnectionState.CONNECTED)
         self._attempt = 0
         self._last_pong = self._now()
@@ -549,12 +552,23 @@ class RtDbClient:
             with contextlib.suppress(_PeerClosed):
                 await ws.send(frame)  # the read loop drives reconnection
 
+    def _reset_session_marks(self) -> None:
+        for sub in self._subs_by_id.values():
+            sub.subscribed = False
+        for room in self._presence_by_room.values():
+            room.joined = False
+        for feed in self._feeds.values():
+            feed.joined = False
+
     async def _flush_on_auth(self) -> None:
         # Re-establish every active query, then flush queued mutations/schedules.
         # Maps are empty in Task 2; the loops simply don't execute.
+        # Each replay loop awaits between entries, so an entry may have been
+        # dropped or sent by its caller since the snapshot; claim before sending.
         for sub in list(self._subs_by_id.values()):
-            await self._send(sub.frame)
-            sub.subscribed = True
+            if self._subs_by_id.get(sub.query_id) is sub and not sub.subscribed:
+                sub.subscribed = True
+                await self._send(sub.frame)
         for mp in list(self._pending_mut.values()):
             if not mp.sent:
                 mp.sent = True
@@ -569,11 +583,15 @@ class RtDbClient:
                 await self._send(wp.frame)
         # ENH-015: replay one join per joined room, using the latest join_state
         # (a pre-auth update_presence advances it, so the replay stays fresh).
-        for room in list(self._presence_by_room):
-            await self._send(_presence_join_frame(room, self._presence_by_room[room].join_state))
+        for room in list(self._presence_by_room.values()):
+            if self._presence_by_room.get(room.room) is room and not room.joined:
+                room.joined = True
+                await self._send(_presence_join_frame(room.room, room.join_state))
         # Resume every change feed from its last processed seq.
         for feed in list(self._feeds.values()):
-            await self._send(_feed_subscribe_frame(feed))
+            if self._feeds.get(feed.feed_id) is feed and not feed.joined:
+                feed.joined = True
+                await self._send(_feed_subscribe_frame(feed))
 
     # --- dispatch (forward-compatible; Tasks 3-4 fill the maps) --------
 
@@ -974,6 +992,7 @@ class RtDbClient:
             rm = _PresenceRoom(room=room, join_state=state)
             self._presence_by_room[room] = rm
             if self._state is ConnectionState.CONNECTED:
+                rm.joined = True
                 asyncio.get_running_loop().create_task(
                     self._send(_presence_join_frame(room, state))
                 )
@@ -999,7 +1018,8 @@ class RtDbClient:
         if rm is None:
             return  # not joined — mirrors the live server ignoring a non-member
         rm.join_state = state
-        if self._state is ConnectionState.CONNECTED:
+        # The server rejects a non-member's update; an unsent join carries the state.
+        if rm.joined and self._state is ConnectionState.CONNECTED:
             frame = _ClientPresenceState(room=room, state=state, ttl_ms=ttl_ms).model_dump_json(
                 by_alias=True
             )
@@ -1015,7 +1035,7 @@ class RtDbClient:
             return
         rm.closed = True
         self._notify_presence(rm)
-        if self._state is ConnectionState.CONNECTED:
+        if rm.joined and self._state is ConnectionState.CONNECTED:
             asyncio.get_running_loop().create_task(
                 self._send(_ClientLeavePresence(room=room).model_dump_json(by_alias=True))
             )
@@ -1127,6 +1147,7 @@ class RtDbClient:
             return ChangeFeed(self, feed)
         self._feeds[feed.feed_id] = feed
         if self._state is ConnectionState.CONNECTED:
+            feed.joined = True
             asyncio.get_running_loop().create_task(self._send(_feed_subscribe_frame(feed)))
         return ChangeFeed(self, feed)
 
@@ -1137,6 +1158,7 @@ class RtDbClient:
         feed.queue.put_nowait(None)
         if (
             self._feeds.pop(feed.feed_id, None) is not None
+            and feed.joined
             and self._state is ConnectionState.CONNECTED
         ):
             frame = _ClientFeedUnsubscribe(feed_id=feed.feed_id).model_dump_json(by_alias=True)

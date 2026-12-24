@@ -27,6 +27,8 @@ references in server entries are relative to `server/src/`.
 
 - **Go admin stream survives a failed redial**: a reconnect that failed with anything but 401/403 crashed the process with a nil pointer. It now keeps retrying, ends with `UNAUTHORIZED`/`FORBIDDEN` when the key is rejected, gives each dial 15 s, reads frames over 32 KiB, and closes its connection when it stops.
 
+- **Python client joins each room and feed once per session**: one added while the post-auth replay was running could be joined twice, and `leave_presence` in that window dropped the connection with a `KeyError`. A room, feed or query dropped during the replay is no longer left subscribed on the server, and a presence update made before the join is sent now travels in the join.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed
