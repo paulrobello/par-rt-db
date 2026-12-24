@@ -49,9 +49,10 @@ use crate::txn::WriteSet;
 
 use decide::{Decision, decide};
 use liveness::{
-    all_token_keys, apply_principal_liveness, apply_session_liveness, apply_token_scope,
-    end_out_of_scope, end_out_of_scope_with, out_of_scope_keys, principal_liveness,
-    principal_may_push, session_liveness, session_may_push, token_may_push, token_scope,
+    OWNER_CHANGED_MSG, all_token_keys, apply_principal_liveness, apply_session_liveness,
+    apply_token_scope, end_out_of_scope, end_out_of_scope_with, out_of_scope_keys,
+    principal_liveness, principal_may_push, session_liveness, session_may_push, token_may_push,
+    token_scope,
 };
 
 pub type ConnId = u64;
@@ -530,11 +531,7 @@ impl SubscriptionManager {
         };
         let mut db_subs = shard.lock().await;
         for key in all_token_keys(&db_subs, token_id) {
-            end_out_of_scope_with(
-                &mut db_subs,
-                &key,
-                "token owner scope changed; re-subscribe",
-            );
+            end_out_of_scope_with(&mut db_subs, &key, OWNER_CHANGED_MSG);
         }
     }
 

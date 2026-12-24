@@ -183,7 +183,8 @@ fn query_in_scope(tables: Option<&[String]>, query: &crate::query::Query) -> boo
 /// no longer permit the base table or a lookup table.
 #[derive(Default)]
 pub(super) struct TokenScope {
-    denied: HashSet<(ConnId, String)>,
+    /// Each subscription to end, with the `subscribeErr` text saying why.
+    denied: HashMap<(ConnId, String), &'static str>,
     /// The allowlist lookup failed: machine-token pushes are suppressed this
     /// pass (fail closed) while the subscriptions are retained.
     unknown: bool,
@@ -205,7 +206,7 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
         Err(error) => {
             tracing::warn!(error = %error, "token scope lookup failed; suppressing machine-token pushes this pass");
             return TokenScope {
-                denied: HashSet::new(),
+                denied: HashMap::new(),
                 unknown: true,
             };
         }
@@ -220,7 +221,7 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
         Err(error) => {
             tracing::warn!(error = %error, "token owner-scope lookup failed; suppressing machine-token pushes this pass");
             return TokenScope {
-                denied: HashSet::new(),
+                denied: HashMap::new(),
                 unknown: true,
             };
         }
@@ -237,7 +238,15 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
             let owner_changed = live_owner
                 .get(token_id)
                 .is_some_and(|live| *live != entry.principal_ctx.owner_scope);
-            (out_of_tables || owner_changed).then(|| key.clone())
+            // A lost table is the stronger reason: re-subscribing cannot help.
+            let reason = if out_of_tables {
+                OUT_OF_SCOPE_MSG
+            } else if owner_changed {
+                OWNER_CHANGED_MSG
+            } else {
+                return None;
+            };
+            Some((key.clone(), reason))
         })
         .collect();
     TokenScope {
@@ -250,6 +259,10 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
 /// narrowing, and the mixed fan-out recheck). `adv_r3_token_scope` pins this
 /// exact wording — keep it for every table-scope path.
 pub(super) const OUT_OF_SCOPE_MSG: &str = "token is not scoped for this table";
+
+/// Error text for a subscription admitted under an owner scope the token no
+/// longer has; re-subscribing runs it under the new one.
+pub(super) const OWNER_CHANGED_MSG: &str = "token owner scope changed; re-subscribe";
 
 /// Ends a subscription whose scope the token no longer covers, with the same
 /// `subscribeErr` FORBIDDEN a fresh subscribe gets. `msg` lets the owner-scope
@@ -276,8 +289,8 @@ pub(super) fn end_out_of_scope(entries: &mut DbSubs, key: &(ConnId, String)) {
 }
 
 pub(super) fn apply_token_scope(entries: &mut DbSubs, scope: &TokenScope) {
-    for key in &scope.denied {
-        end_out_of_scope(entries, key);
+    for (key, msg) in &scope.denied {
+        end_out_of_scope_with(entries, key, msg);
     }
 }
 

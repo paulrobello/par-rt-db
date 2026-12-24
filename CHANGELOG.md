@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **An owner-scope PATCH now says so on every replica** (RT-460): the fan-out re-check ended the subscription with "token is not scoped for this table", the table-allowlist wording. It now answers "token owner scope changed; re-subscribe", as the replica that handled the PATCH does.
+
 - **`idempotency_fingerprint` sorts object keys itself**: it relied on serde_json's sorted maps, so a consumer enabling `preserve_order` got a key-order-dependent fingerprint. The default-feature text is unchanged.
 
 - **Owner-scoped tokens can no longer list every owner's schedules and workflow runs** (RT-440): `POST /api/schedules`, `POST /api/workflows/list` and their `/sync` twins returned all rows to a token with an `owner` and no table allowlist. They now answer `FORBIDDEN`, as schedule management and workflow cancel already did.

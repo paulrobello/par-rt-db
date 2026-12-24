@@ -91,7 +91,7 @@ fn owners(result: &Value) -> Vec<String> {
 }
 
 /// The next frame must end `query_id` with FORBIDDEN.
-async fn assert_ended(ws: &mut WsClient, query_id: &str) {
+async fn assert_ended(ws: &mut WsClient, query_id: &str) -> String {
     match ws.recv_timeout(WAIT).await {
         Some(ServerMessage::SubscribeErr {
             query_id: id,
@@ -99,6 +99,7 @@ async fn assert_ended(ws: &mut WsClient, query_id: &str) {
         }) => {
             assert_eq!(id, query_id);
             assert_eq!(error.code, ErrorCode::Forbidden);
+            error.message
         }
         other => panic!("expected subscribeErr for {query_id}, got {other:?}"),
     }
@@ -181,7 +182,11 @@ async fn rt420_peer_replica_owner_patch_ends_sub_at_next_fan_out() -> anyhow::Re
     cluster
         .mutate_http(ReplicaId::A, insert_note("bob", "b1"))
         .await;
-    assert_ended(&mut ws, "q1").await;
+    // RT-460: the fan-out path names the owner change, not the table allowlist.
+    assert_eq!(
+        assert_ended(&mut ws, "q1").await,
+        "token owner scope changed; re-subscribe"
+    );
     assert_silent(&mut ws).await;
 
     // A re-subscribe on the same socket is scoped and stays live.
