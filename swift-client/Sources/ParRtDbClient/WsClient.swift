@@ -1074,20 +1074,23 @@ public actor RtDbClient {
         return await flushFamily(workflows, on: transport)
     }
 
-    /// Flush one family's queue. Each call is registered as pending BEFORE its
-    /// send; on a failed send it stays at the queue head (order preserved) for
-    /// the next session.
+    /// Flush one family's queue. Each call moves from the queue to pending
+    /// BEFORE its send — `close()` can drain both across that await — and on a
+    /// failed send returns to the queue head (order preserved) unless something
+    /// else already settled it.
     private func flushFamily(
         _ family: OpFamily<some OpCall>, on transport: any WebSocketTransport
     ) async -> Bool {
-        while let call = family.queued.first {
+        while !family.queued.isEmpty {
+            let call = family.queued.removeFirst()
             family.pending[call.id] = call
             let frame = try? Self.frame(call.message())
             guard let frame, await (try? transport.send(frame)) != nil else {
-                family.unpendIfUnacked(call.id)
+                if family.pending.removeValue(forKey: call.id) != nil {
+                    family.queued.insert(call, at: 0)
+                }
                 return false
             }
-            family.queued.removeFirst()
         }
         return true
     }
@@ -1454,14 +1457,6 @@ private final class OpFamily<Call: OpCall> {
         let id = "\(prefix)\(counter)"
         counter += 1
         return id
-    }
-
-    /// Drop a flushed call's pending registration on a failed send — no-op if
-    /// the reply already raced the send's return (the entry is gone).
-    func unpendIfUnacked(_ id: String) {
-        if pending[id] != nil {
-            pending.removeValue(forKey: id)
-        }
     }
 
     /// Reject every pending (sent, unacked) call of this family.

@@ -2406,3 +2406,70 @@ extension WsClientTests {
         await client.close()
     }
 }
+
+// MARK: - Close during the post-auth flush
+
+/// `send` of mutate frames suspends until `open()`; it then succeeds.
+actor GatedSendTransport: WebSocketTransport {
+    private(set) var sent: [String] = []
+    private(set) var blocked = false
+    private var gate: CheckedContinuation<Void, Never>?
+    private let inner = FakeTransport()
+
+    func connect(to _: URL) async throws {}
+    func send(_ text: String) async throws {
+        if text.contains(#""type":"mutate""#) {
+            blocked = true
+            await withCheckedContinuation { gate = $0 }
+        }
+        sent.append(text)
+    }
+
+    func receive() async throws -> String {
+        try await inner.receive()
+    }
+
+    func close(code _: UInt16) async {}
+    func open() {
+        gate?.resume()
+        gate = nil
+    }
+
+    func release(_ frame: String) async {
+        await inner.release(frame)
+    }
+}
+
+extension WsClientTests {
+    private func insertTxn(_ value: JSONValue) throws -> Transaction {
+        try JSONDecoder().decode(
+            Transaction.self,
+            from: JSONEncoder().encode(
+                JSONValue.object(["steps": .array([.object([
+                    "op": .string("insert"), "table": .string("items"),
+                    "doc": .object(["n": value]),
+                ])])])
+            )
+        )
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func closeWhileFlushingQueuedMutationRejectsWithoutCrashing() async throws {
+        let transport = GatedSendTransport()
+        let client = RtDbClient(
+            url: "ws://rtdb.test", db: "app", getToken: { "tok" },
+            transportFactory: { _ in transport }, scheduler: ManualScheduler(), random: { 0 }
+        )
+        let txn = try insertTxn(.int(1))
+        let call = Task { try await client.mutate(txn) }
+        try await waitUntil("queued") { await client.queuedMutationCountForTesting() == 1 }
+        await client.connect()
+        await transport.release(authOkFrame)
+        try await waitUntil("mutate send blocked") { await transport.blocked }
+        await client.close()
+        await transport.open()
+        await #expect(throws: RtDbError.self) { _ = try await call.value }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await client.status().state == .closed)
+    }
+}
