@@ -2,6 +2,9 @@ package dev.parrtdb.ws
 
 import dev.parrtdb.errors.ErrorCode
 import dev.parrtdb.errors.RtDbException
+import dev.parrtdb.transport.JdkTransport
+import dev.parrtdb.transport.WsSession
+import dev.parrtdb.transport.WsTransport
 import dev.parrtdb.wire.ChangeOp
 import dev.parrtdb.wire.ClientMessage
 import dev.parrtdb.wire.ErrorEnvelope
@@ -17,9 +20,7 @@ import dev.parrtdb.wire.WireJson
 import dev.parrtdb.wire.WorkflowInfo
 import dev.parrtdb.wire.WorkflowSpec
 import dev.parrtdb.wire.WorkflowStatus
-import dev.parrtdb.transport.JdkTransport
-import dev.parrtdb.transport.WsSession
-import dev.parrtdb.transport.WsTransport
+import java.io.IOException
 import java.net.http.HttpClient
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -442,7 +443,7 @@ class RtDbWsClient(
             }
             try {
                 // A failed send is fine while reconnecting: the replay re-sends the subscribe frame.
-                try { send(ClientMessage.Subscribe(id, query)) } catch (e: WsClosedException) { if (synchronized(lock) { closed }) throw e }
+                try { send(ClientMessage.Subscribe(id, query)) } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in sub.updates) emit(v)
             } finally {
                 synchronized(lock) { subs.remove(id) }
@@ -473,7 +474,7 @@ class RtDbWsClient(
             try {
                 try {
                     send(ClientMessage.FeedSubscribe(id, since, feedEpoch, feed.tables))
-                } catch (e: WsClosedException) {
+                } catch (e: IOException) {
                     if (synchronized(lock) { closed }) throw e
                 }
                 for (b in feed.batches) {

@@ -169,4 +169,51 @@ class WsLifecycleTest {
         c.close()
         assertTrue(n >= 3, "token calls=$n, second onError=$second, live flow $state")
     }
+
+    @Test
+    fun `subscribe survives IOException from a dying socket`() = go {
+        val s = Sess(failSends = true)
+        val next = Sess()
+        val c = RtDbWsClient("ws://x", "app", { "t" }, opts(), Net { n -> if (n == 1) s else next })
+        c.connect()
+        val r = async { runCatching { c.subscribe(Query(table = "items")).first() } }
+        delay(100)
+        s.drop()
+        val out = withTimeoutOrNull(500) { r.await() }
+        val replayed = next.sent.tryReceive().getOrNull() to next.sent.tryReceive().getOrNull()
+        c.close()
+        assertTrue(out == null, "flow ended with ${out?.exceptionOrNull()} instead of waiting for the replay; frames on new socket=$replayed")
+    }
+
+    @Test
+    fun `watchChanges survives IOException from a dying socket`() = go {
+        val s = Sess(failSends = true)
+        val c = RtDbWsClient("ws://x", "app", { "t" }, opts(), Net { n -> if (n == 1) s else Sess() })
+        c.connect()
+        val r = async { runCatching { c.watchChanges().first() } }
+        delay(100)
+        s.drop()
+        val out = withTimeoutOrNull(500) { r.await() }
+        c.close()
+        assertTrue(out == null, "flow ended with ${out?.exceptionOrNull()} instead of waiting for the replay")
+    }
+
+    /** Real JDK transport: the peer vanishes without a close frame, then the app subscribes before the next heartbeat. */
+    @Test
+    fun `jdk subscribe on a dropped socket`() = runBlocking(Dispatchers.Default) {
+        FakeWsServer().use { srv ->
+            val c = RtDbWsClient(srv.url, "app", { "t" }, WsOptions(backoffBaseMs = 50, heartbeatMs = 3000))
+            val d = async { c.connect() }
+            srv.next(); srv.send(OK); d.await()
+            srv.dropClient()
+            val out = ArrayList<String>()
+            repeat(5) {
+                val f = async { runCatching { c.subscribe(Query(table = "items")).first() } }
+                delay(100)
+                out += if (f.isActive) { f.cancel(); "waiting" } else f.await().exceptionOrNull().toString()
+            }
+            c.close()
+            assertTrue(out.all { it == "waiting" }, "flows: $out")
+        }
+    }
 }

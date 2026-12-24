@@ -46,6 +46,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin keeps reconnecting when `tokens()` or the transport throws `CancellationException`** (F18): any non-timeout cancellation ended the manager although it was not cancelled, leaving live flows waiting forever.
 
+- **Kotlin `subscribe` and `watchChanges` survive a send on a dying socket** (F19): the transports throw a plain `IOException` there, which ended the flow instead of waiting for the replay.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed
