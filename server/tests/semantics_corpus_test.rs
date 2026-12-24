@@ -553,7 +553,8 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
                 return;
             }
         };
-        if frozen && db::is_read_only(pool, &db_name).await.unwrap_or(false) {
+        // The committer checks the freeze itself, after its replay lookup.
+        if keyed.is_none() && frozen && db::is_read_only(pool, &db_name).await.unwrap_or(false) {
             let e = RtDbError::read_only();
             assert_error_code(&e, expect, case_name);
             return; // a frozen op has no `then` follow-up

@@ -1,0 +1,71 @@
+{
+  "name": "idempotency-key-replays-on-readonly-freeze",
+  "$comment": "The read-only freeze is checked after the idempotency lookup: a keyed retry of a transaction that committed before the freeze still replays its result, while a new write fails with READ_ONLY (readonly-freeze-rejects-txn).",
+  "dbReadOnly": true,
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "title": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_order",
+            "fields": [
+              "order"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "idempotencyKey": "k1",
+    "priorTxn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "tasks",
+          "doc": {
+            "title": "first",
+            "order": 1
+          }
+        }
+      ]
+    },
+    "txn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "tasks",
+          "doc": {
+            "title": "first",
+            "order": 1
+          }
+        }
+      ]
+    }
+  },
+  "expect": [
+    {}
+  ],
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "tasks",
+      "count": true
+    },
+    "expect": 1
+  }
+}
