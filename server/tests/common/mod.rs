@@ -318,7 +318,15 @@ pub async fn test_state() -> Arc<AppState> {
 /// `tests/rate_limit_test.rs` to exercise the per-token and per-db fixed-window
 /// limiter without touching env vars: the limiter reads `state.runtime.hot`,
 /// so the ceilings are set on the hot seed before constructing AppState.
+///
+/// The limiter counts per wall-clock minute, so a test whose calls straddle a
+/// minute gets a fresh allowance. Near the end of one, this waits for the next.
 pub async fn test_state_with_rate_limits(per_token_rpm: u32, per_db_rpm: u32) -> Arc<AppState> {
+    const HEADROOM_MS: i64 = 5_000;
+    let left = 60_000 - rtdb_server::db::now_ms() % 60_000;
+    if left < HEADROOM_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(left as u64)).await;
+    }
     let config = test_config();
     let mut hot = test_hot();
     hot.per_token_rpm = per_token_rpm;
