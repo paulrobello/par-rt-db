@@ -124,28 +124,29 @@ pub(super) async fn revoke_token(
 /// contract mint and `authorize_table` already share. Unknown fields are
 /// rejected with the RT-017 strictness; `expiresAt`/`readOnly`/capability
 /// edits are deliberately out of scope (rotate those by re-minting).
-/// Preserves the PATCH `owner` field's three states: absent → `None`
-/// (unchanged), `null` → `Some(None)` (clear), string → `Some(Some(v))`
-/// (set). A bare `Option::deserialize` would collapse `null` into absent and
-/// make clearing impossible.
-fn deserialize_owner_edit<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+/// Preserves a PATCH field's three states: absent → `None` (unchanged, via
+/// `serde(default)`), `null` → `Some(None)` (clear), a value → `Some(Some(v))`.
+/// A bare `Option::deserialize` would collapse `null` into absent, which for
+/// `tables` widens the token to unrestricted.
+fn deserialize_edit<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
 {
-    Option::<String>::deserialize(d).map(Some)
+    Option::<T>::deserialize(d).map(Some)
 }
 
+/// PATCH body; at least one of the two fields must be present.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct UpdateTokenRequest {
-    /// Required, but `null` and `[]` both mean no restriction (the same
+    /// Absent = unchanged; `null` and `[]` both mean no restriction (the same
     /// reading mint-token gives them).
-    #[serde(deserialize_with = "Option::deserialize")]
-    tables: Option<Vec<String>>,
-    /// PA-008: optional owner-scope edit. Absent = unchanged (old callers
-    /// never send it); `null` = clear (back to legacy full-row access);
-    /// a string = set. `deny_unknown_fields` keeps RT-017 strictness.
-    #[serde(default, deserialize_with = "deserialize_owner_edit")]
+    #[serde(default, deserialize_with = "deserialize_edit")]
+    tables: Option<Option<Vec<String>>>,
+    /// PA-008 owner scope. Absent = unchanged; `null` = clear (back to
+    /// full-row access); a string = set.
+    #[serde(default, deserialize_with = "deserialize_edit")]
     owner: Option<Option<String>>,
 }
 
@@ -157,9 +158,21 @@ pub(super) async fn update_token(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
     ApiPath(token_id): ApiPath<String>,
-    ApiJson(body): ApiJson<UpdateTokenRequest>,
+    ApiJson(body): ApiJson<serde_json::Value>,
 ) -> Result<Json<TokenRow>, RtDbError> {
-    let tables = body.tables.filter(|tables| !tables.is_empty());
+    // Decoded here so a shape error never echoes serde's text to the client.
+    let body: UpdateTokenRequest = serde_json::from_value(body).map_err(|error| {
+        tracing::debug!(error = %error, "invalid update-token body");
+        RtDbError::bad_request(
+            "invalid request body: only `tables` (array of strings or null) and \
+             `owner` (string or null) are accepted",
+        )
+    })?;
+    if body.tables.is_none() && body.owner.is_none() {
+        return Err(RtDbError::bad_request("missing field: tables or owner"));
+    }
+    let edit_tables = body.tables.is_some();
+    let tables = body.tables.flatten().filter(|tables| !tables.is_empty());
     let new_owner = body.owner.as_ref().and_then(|o| o.as_deref());
     let db_name: Option<(String,)> =
         sqlx::query_as("SELECT db_name FROM rtdb_auth.machine_tokens WHERE id = $1")
@@ -192,7 +205,7 @@ pub(super) async fn update_token(
     );
     let row: Option<TokenRowDb> = sqlx::query_as(
         "UPDATE rtdb_auth.machine_tokens \
-         SET tables = $2, \
+         SET tables = CASE WHEN $5::boolean THEN $2::text[] ELSE tables END, \
              owner = CASE WHEN $3::text IS NULL AND $4::boolean THEN NULL ELSE COALESCE($3, owner) END \
          WHERE id = $1 \
          RETURNING id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner",
@@ -201,6 +214,7 @@ pub(super) async fn update_token(
     .bind(&tables)
     .bind(new_owner)
     .bind(body.owner.is_some()) // true only when the field was present (set or clear)
+    .bind(edit_tables)
     .fetch_optional(&state.pool)
     .await?;
     let Some((

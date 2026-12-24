@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **`PATCH /admin/token` accepts an owner-only edit** (IMP-097): a body without `tables` was a `400` carrying serde's text. `tables` is now absent = unchanged, `null`/`[]` = unrestricted, applied in the same `UPDATE` as `owner`; a body with neither field answers `missing field: tables or owner`, and shape errors name the accepted fields.
+
 - **An owner-scope PATCH now says so on every replica** (RT-460): the fan-out re-check ended the subscription with "token is not scoped for this table", the table-allowlist wording. It now answers "token owner scope changed; re-subscribe", as the replica that handled the PATCH does.
 
 - **`idempotency_fingerprint` sorts object keys itself**: it relied on serde_json's sorted maps, so a consumer enabling `preserve_order` got a key-order-dependent fingerprint. The default-feature text is unchanged.

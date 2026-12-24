@@ -613,3 +613,45 @@ async fn rt061_ws_scoped_token_cannot_list_or_cancel_out_of_scope_workflow_runs(
     assert_eq!(ack["ok"], json!(true), "{ack}");
     Ok(())
 }
+
+/// IMP-097: an owner-only PATCH leaves the allowlist alone (absent is not
+/// `null`), and a shape error names the fields instead of serde's text.
+#[tokio::test]
+async fn imp097_owner_only_patch_keeps_the_table_allowlist() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let db = db.as_str().to_string();
+    let minted = mint(
+        addr,
+        json!({"db": db, "name": "svc", "tables": ["projects"]}),
+    )
+    .await;
+    let token_id = minted["tokenId"].as_str().expect("tokenId");
+    let path = format!("/admin/token/{token_id}");
+
+    for (body, owner) in [
+        (json!({"owner": "alice"}), json!("alice")),
+        (json!({"owner": null}), Value::Null),
+    ] {
+        let resp = admin_patch(addr, &path, body.clone()).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{body}");
+        let reply: Value = resp.json().await?;
+        assert_eq!(reply["tables"], json!(["projects"]), "{body}: {reply}");
+        assert_eq!(reply["owner"], owner, "{body}: {reply}");
+    }
+
+    let resp = admin_patch(addr, &path, json!({})).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let reply: Value = resp.json().await?;
+    assert_eq!(reply["message"], json!("missing field: tables or owner"));
+
+    for body in [json!({"tables": "projects"}), json!({"readOnly": true})] {
+        let resp = admin_patch(addr, &path, body.clone()).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{body}");
+        let reply: Value = resp.json().await?;
+        let message = reply["message"].as_str().expect("message");
+        assert!(message.starts_with("invalid request body"), "{reply}");
+    }
+    Ok(())
+}

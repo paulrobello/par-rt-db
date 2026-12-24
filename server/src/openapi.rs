@@ -1299,13 +1299,17 @@ fn surface_schemas() -> Value {
         "SignedUrl": {"type": "object", "required": ["url"], "properties": {"url": string_schema(), "expiresAt": int_schema()}},
         "UpdateTokenRequest": {
             "type": "object",
-            "required": ["tables"],
+            "minProperties": 1,
             "additionalProperties": false,
             "properties": {
                 "tables": {
                     "type": ["array", "null"],
                     "items": string_schema(),
-                    "description": "Replacement table allowlist. Null or an empty array removes the restriction."
+                    "description": "Replacement table allowlist. Null or an empty array removes the restriction; absent leaves it unchanged."
+                },
+                "owner": {
+                    "type": ["string", "null"],
+                    "description": "Owner scope. Null clears it; absent leaves it unchanged."
                 }
             }
         },
