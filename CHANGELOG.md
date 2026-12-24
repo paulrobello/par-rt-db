@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **ts-client bounds the auth handshake** (F6): a socket that opened and then sent nothing stayed `connecting` forever, and `connect()` could not retry it. Each dial now has 15 s to reach `authOk` before it is dropped and redialed with backoff.
+
 - **ts-client asks `getToken` again on every dial** (F7): the first result, `null` included, was cached for the life of the client, so `connect()` after a sign-out or a token rotation never re-read it. Only `setToken()` pins a credential now. A `getToken` that rejects on a redial reuses the last token.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.

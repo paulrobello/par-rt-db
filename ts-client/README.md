@@ -279,6 +279,9 @@ spinner. The client keeps retrying in the background — the state is a
 signal, not a stop — and an `authOk`, a credential rejection, or a fresh
 `connect()` / `setToken()` clears it.
 
+Each dial has 15 seconds to reach `authOk`. A socket that stays silent past
+that is dropped and redialed with backoff, like any other close.
+
 A handshake `authErr` is a credential rejection only for `UNAUTHORIZED` and
 `FORBIDDEN` (as is a `4401` close): the client lands `"unauthenticated"` and
 stops reconnecting. Any other code (rate limit, unknown database, unsupported

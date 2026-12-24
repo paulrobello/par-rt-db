@@ -72,6 +72,34 @@ function make(opts: Record<string, unknown> = {}, peerCode?: number) {
 }
 
 describe("round-7 client lifecycle", () => {
+  it("F6: a silent handshake hits a deadline, closes and redials", async () => {
+    const delays: number[] = [];
+    const timers: Array<() => void> = [];
+    const { client, sockets } = make({
+      setTimeoutImpl: (fn: () => void, ms: number) => {
+        delays.push(ms);
+        timers.push(fn);
+        return timers.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutImpl: () => {},
+    });
+    client.connect();
+    sockets[0].open();
+    expect(delays).toEqual([15_000]);
+    timers[0](); // the deadline
+    expect(sockets[0].closed).toBe(true);
+    timers[1](); // the backoff redial
+    expect(sockets.length).toBe(2);
+  });
+
+  it("F6: a completed handshake disarms the deadline", () => {
+    const { client, sockets, timers } = make();
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    expect(timers.size).toBe(0);
+  });
+
   it("F7: connect() after a null getToken asks getToken again", () => {
     let stored: string | null = null;
     const { client, sockets } = make({ getToken: () => stored });

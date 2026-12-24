@@ -5,6 +5,7 @@ import type {
 } from "./client-change-feed.js";
 import { iterateChanges, onFeedFrame, sendFeedSubscribe } from "./client-change-feed.js";
 import {
+  AUTH_TIMEOUT_MS,
   CLOSE_APP_DROP,
   DEFAULT_AUTH_UNREACHABLE_AFTER,
   DEFAULT_BACKOFF,
@@ -284,6 +285,8 @@ export class RtDbClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPongAt = 0;
+  /** Deadline for the current dial to reach `authOk`. */
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * SEC-001 phase 2: true when no `getToken` was supplied — the browser's
    * HttpOnly session cookie authenticates the WS upgrade, so the client dials
@@ -1068,6 +1071,16 @@ export class RtDbClient {
     }
     const socket = this.factory(`${httpToWs(this.options.url)}/sync`);
     this.socket = socket;
+    // An open but silent peer never fires onclose, and connect() is a no-op
+    // while "connecting", so an unbounded handshake could never be retried.
+    this.authTimer = this.setTimeoutImpl(() => {
+      if (this.socket !== socket || this.connState === "connected") {
+        return;
+      }
+      // A dead peer may never complete the close handshake: do not wait for it.
+      this.detachSocket(CLOSE_APP_DROP, "auth timeout");
+      this.handleClose(CLOSE_APP_DROP);
+    }, AUTH_TIMEOUT_MS);
     // Keep a surfaced "unreachable" across retry dials — flipping back to
     // "authenticating" one backoff after the signal would erase it. Only a
     // authOk, a credential rejection, or a fresh connect()/setToken() clears it.
@@ -1111,6 +1124,7 @@ export class RtDbClient {
     }
     switch (msg.type) {
       case "authOk":
+        this.clearAuthTimer();
         this.setConnState("connected");
         this.reconnectAttempt = 0;
         this.preAuthFailures = 0;
@@ -1405,6 +1419,7 @@ export class RtDbClient {
 
   private handleClose(code: number): void {
     this.socket = null;
+    this.clearAuthTimer();
     this.clearHeartbeat();
     // Delta fold state is per-connection: a reconnect re-joins every room
     // (flushOnAuth) and the server restarts each with a full snapshot.
@@ -1544,7 +1559,9 @@ export class RtDbClient {
     socket.onclose = null;
     socket.onmessage = null;
     socket.onopen = null;
-    socket.onerror = null;
+    // Not null: some implementations (`ws`) raise an unhandled error when a
+    // still-connecting socket is closed with no error listener.
+    socket.onerror = () => {};
     try {
       socket.close(code, reason);
     } catch {
@@ -1596,7 +1613,15 @@ export class RtDbClient {
     }
   }
 
+  private clearAuthTimer(): void {
+    if (this.authTimer) {
+      this.clearTimeoutImpl(this.authTimer);
+      this.authTimer = null;
+    }
+  }
+
   private clearTimers(): void {
+    this.clearAuthTimer();
     this.clearHeartbeat();
     this.clearReconnectTimer();
   }
