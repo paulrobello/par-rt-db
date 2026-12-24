@@ -220,7 +220,11 @@ class RtDbWsClient(
                 if (synchronized(lock) { closed }) return
                 try {
                     c = establish()
-                    synchronized(lock) { if (closed) { return } else conn = c }
+                    val closedMeanwhile = synchronized(lock) { if (!closed) conn = c; closed }
+                    if (closedMeanwhile) {
+                        withContext(NonCancellable) { c.close() }
+                        return
+                    }
                     replay(c)
                     break
                 } catch (e: TimeoutCancellationException) {

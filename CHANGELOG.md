@@ -38,6 +38,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin `close()` during `connect()` no longer leaves a live socket** (F16): `connect()` stored the new session on a closed client and returned normally, and later requests hung. It now closes the session and throws `IllegalStateException`.
 
+- **Kotlin closes the session a redial opens while the client is closing** (U1).
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed
