@@ -146,7 +146,10 @@ enum TokenResult {
 
 /// Resolve the token, aborting if `close()` advanced the generation meanwhile.
 async fn resolve_token(inner: &ClientInner, epoch: u64) -> TokenResult {
-    let token = (inner.get_token)().await;
+    let token = tokio::select! {
+        token = (inner.get_token)() => token,
+        () = closed(inner) => return TokenResult::Shutdown,
+    };
     if inner.closed.load(Ordering::SeqCst) || inner.generation.load(Ordering::SeqCst) != epoch {
         return TokenResult::Shutdown;
     }

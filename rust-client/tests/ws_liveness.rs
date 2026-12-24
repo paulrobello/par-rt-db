@@ -1015,3 +1015,12 @@ async fn rev4_close_reverts_overlays_of_calls_still_on_the_channel() {
     assert_rejected(call, "client is closed").await;
     assert_eq!(sub.value::<Value>().unwrap(), Some(rows));
 }
+
+#[tokio::test]
+async fn rev6_close_resolves_calls_while_the_token_is_pending() {
+    let client = RtDbClient::new("ws://127.0.0.1:9", "db", std::future::pending);
+    let call = spawn_mutate(&client, "k1");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.close();
+    assert_rejected(call, "client is closed").await;
+}
