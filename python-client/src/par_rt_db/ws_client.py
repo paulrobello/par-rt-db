@@ -162,7 +162,7 @@ class _MutPending:
     future: asyncio.Future
     frame: str
     id: str = ""  # the mutId correlation key; ``_reject_inflight`` pops by this
-    sent: bool = False  # True once the frame is on the wire (in-flight)
+    sent: bool = False  # True once claimed for sending (set before the send await)
 
 
 @dataclass
@@ -718,8 +718,8 @@ class RtDbClient:
     # --- mutations + schedule ops (Task 4) -----------------------------
     #
     # At-most-once: each call registers a future keyed by its correlation id
-    # (``mut-{n}`` / ``sch-{n}``). When CONNECTED the frame is sent immediately
-    # and the entry is marked ``sent=True`` (in-flight); when not connected the
+    # (``mut-{n}`` / ``sch-{n}``). When CONNECTED the entry is claimed
+    # (``sent=True``) and then sent, never resent; when not connected the
     # entry stays ``sent=False`` (queued) and ``_flush_on_auth`` sends it on the
     # next ``authOk``. A reconnectable drop rejects only in-flight entries; a
     # ``close()`` rejects all of them.
@@ -881,7 +881,14 @@ class RtDbClient:
     def _on_mutate_ok(self, msg: Any) -> None:
         mp = self._pending_mut.pop(msg.mut_id, None)
         if mp is not None and not mp.future.done():
-            mp.future.set_result([_STEP_RESULT_ADAPTER.validate_python(r) for r in msg.results])
+            # The entry is already popped: a raise here would leave the
+            # caller waiting with nothing left to reject it.
+            try:
+                results = [_STEP_RESULT_ADAPTER.validate_python(r) for r in msg.results]
+            except ValidationError as e:
+                mp.future.set_exception(RtDbError(ErrorCode.INTERNAL, f"invalid step result: {e}"))
+            else:
+                mp.future.set_result(results)
         # No revert: the reconciling queryUpdate(s) arrive and supersede any
         # overlay. Just drop the reverse-index entry — those overlays are no
         # longer rollback-eligible.

@@ -336,3 +336,18 @@ def test_replayed_results_do_not_alias_the_cache():
     edit(replay, "edited by replay caller")
     replay.clear()
     assert c.mutate(txn("a"), "k") == expected
+
+
+async def test_malformed_step_result_rejects_the_mutate_and_keeps_the_session():
+    conn = FakeConn()
+    client, dials = multi([conn])
+    try:
+        await connected(client, conn)
+        m = asyncio.create_task(client.mutate(txn()))
+        await _wait_until(lambda: count(conn, "mutate") == 1)
+        await conn.deliver('{"type":"mutateOk","mutId":"mut-1","results":[{"id":1}]}')
+        with pytest.raises(RtDbError, match="invalid step result"):
+            await asyncio.wait_for(m, 1.0)
+        assert len(dials) == 1
+    finally:
+        await client.close()

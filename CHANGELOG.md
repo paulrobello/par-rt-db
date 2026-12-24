@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **A malformed step result no longer strands a Python `mutate`** (PY-F4): the pending entry was removed before the results were validated, so a validation error left the await with nothing to settle it. The call now raises `INTERNAL`.
+
 - **The Python client's `update_token` can edit the owner scope alone** (IMP-097 follow-up): `tables` is now optional. Omitted leaves the allowlist unchanged, and `None` or `[]` removes the restriction. Positional calls are unaffected.
 
 - **Editing a result from the Python in-memory engine no longer changes later replays** (PY-F18): a keyed replay returned the cached list itself. The cache is now copied in and out.
