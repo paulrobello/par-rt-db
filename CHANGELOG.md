@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **go-client can send an owner-only token edit** (IMP-097): `AdminClient.UpdateTokenOwner` patches `owner` without `tables`, leaving the allowlist unchanged. `UpdateToken`/`UpdateTokenWithOptions` still send `tables` as a full replace.
+
 - **go-client in-memory idempotent replay no longer shares memory with callers** (F15): step results are deep-copied when cached and on every replay.
 
 - **go-client in-memory idempotency fingerprint matches the server for `-0` and wide integers** (F14): integer literals that are `-0` or outside i64/u64 canonicalize as floats, so `-0` equals `0` and `100000000000000000000` equals `1e20`, as on the server.

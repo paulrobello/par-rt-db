@@ -123,7 +123,8 @@ func (c *AdminClient) UpdateToken(ctx context.Context, tokenID string, tables []
 }
 
 // UpdateTokenWithOptions is UpdateToken plus the optional owner-scope edit.
-// tables is still a full replace.
+// tables is still a full replace: a nil slice sends null, which removes the
+// restriction. Use UpdateTokenOwner to leave tables unchanged.
 func (c *AdminClient) UpdateTokenWithOptions(ctx context.Context, tokenID string, tables []string, opts UpdateTokenOptions) (*TokenInfo, error) {
 	body := struct {
 		Tables []string `json:"tables"`
@@ -132,6 +133,18 @@ func (c *AdminClient) UpdateTokenWithOptions(ctx context.Context, tokenID string
 	var out TokenInfo
 	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
 		body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateTokenOwner: PATCH /admin/token/{tokenID} {owner} → the updated
+// TokenInfo. Only the owner scope changes; the table allowlist is left as it
+// is. A nil owner clears the scope (full-row access again).
+func (c *AdminClient) UpdateTokenOwner(ctx context.Context, tokenID string, owner *string) (*TokenInfo, error) {
+	var out TokenInfo
+	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
+		map[string]any{"owner": owner}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

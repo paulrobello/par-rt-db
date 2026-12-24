@@ -837,6 +837,27 @@ func TestUpdateTokenWithOptionsOwnerBody(t *testing.T) {
 	}
 }
 
+func TestUpdateTokenOwnerOmitsTables(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		owner *string
+		body  string
+	}{
+		{"set", wantStr("alice"), `{"owner":"alice"}`},
+		{"clear", nil, `{"owner":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &capture{t: t, method: "PATCH", path: "/admin/token/t1", body: &tc.body,
+				status: 200, respBody: `{"id":"t1","name":"ci","createdAt":1,"revoked":false,` +
+					`"expiresAt":null,"readOnly":false,"tables":["items"],"owner":null}`}
+			client := stub(t, c.handler)
+			if _, err := client.UpdateTokenOwner(context.Background(), "t1", tc.owner); err != nil {
+				t.Fatalf("UpdateTokenOwner: %v", err)
+			}
+		})
+	}
+}
+
 func TestTokenInfoOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
