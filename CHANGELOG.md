@@ -17,6 +17,10 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **ts-client keeps a socket opened from a state callback** (F8): `connect()` inside the `unreachable` or `reconnecting` callback was followed by the stale reconnect timer, which tore the healthy socket down and rejected its in-flight calls.
+
+- **ts-client reports `reconnecting` during backoff** (F17): the connection state stayed `connected` after a drop, and `connect()` did nothing until the backoff timer fired. It now dials at once.
+
 - **ts-client bounds the auth handshake** (F6): a socket that opened and then sent nothing stayed `connecting` forever, and `connect()` could not retry it. Each dial now has 15 s to reach `authOk` before it is dropped and redialed with backoff.
 
 - **ts-client asks `getToken` again on every dial** (F7): the first result, `null` included, was cached for the life of the client, so `connect()` after a sign-out or a token rotation never re-read it. Only `setToken()` pins a credential now. A `getToken` that rejects on a redial reuses the last token.

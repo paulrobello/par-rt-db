@@ -1418,6 +1418,10 @@ export class RtDbClient {
   }
 
   private handleClose(code: number): void {
+    // Everything below can run user code (rejections revert optimistic overlays,
+    // state changes notify). A connect()/setToken()/close() from there advances
+    // the generation and owns the client from then on.
+    const gen = this.generation;
     this.socket = null;
     this.clearAuthTimer();
     this.clearHeartbeat();
@@ -1454,11 +1458,22 @@ export class RtDbClient {
     } else {
       this.preAuthFailures += 1;
     }
+    if (gen !== this.generation) {
+      return;
+    }
+    // Left as "connected"/"connecting", connect() would be a no-op all backoff.
+    this.setConnState("reconnecting");
+    if (gen !== this.generation) {
+      return;
+    }
     this.setAuthState(
       this.authUnreachableAfter > 0 && this.preAuthFailures >= this.authUnreachableAfter
         ? "unreachable"
         : "authenticating",
     );
+    if (gen !== this.generation) {
+      return;
+    }
     // Even in "unreachable" the retry continues — the state is a surfaced
     // signal for the app to render, not a stop.
     this.scheduleReconnect();

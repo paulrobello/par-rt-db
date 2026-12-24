@@ -141,4 +141,66 @@ describe("round-7 client lifecycle", () => {
     sockets[1].open();
     expect(sockets[1].sent[0].token).toBe("tok");
   });
+
+  it("F17: the connection state leaves 'connected' when the socket drops", () => {
+    const { client, sockets } = make();
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    sockets[0].drop(1006);
+    expect(client.getConnectionState()).toBe("reconnecting");
+  });
+
+  it("F17: connect() during backoff dials at once", () => {
+    const { client, sockets } = make();
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    sockets[0].drop(1006);
+    client.connect();
+    expect(sockets.length).toBe(2);
+  });
+
+  it("F8: connect() inside the unreachable callback is not torn down by a stale timer", async () => {
+    const { client, sockets, runTimers } = make({ authUnreachableAfterAttempts: 2 });
+    let once = false;
+    client.onAuthChange((state) => {
+      if (state === "unreachable" && !once) {
+        once = true;
+        client.connect();
+      }
+    });
+    client.connect();
+    sockets[0].drop(1006);
+    runTimers();
+    sockets[1].drop(1006);
+    expect(sockets.length).toBe(3);
+    sockets[2].open();
+    sockets[2].deliver(authOk);
+    runTimers();
+    await tick();
+    expect(sockets.length).toBe(3);
+    expect(sockets[2].closed).toBe(false);
+  });
+
+  it("F8: connect() inside the reconnecting callback is not torn down by a stale timer", () => {
+    const { client, sockets, runTimers } = make();
+    let once = false;
+    client.onConnectionChange((state) => {
+      if (state === "reconnecting" && !once) {
+        once = true;
+        client.connect();
+      }
+    });
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver(authOk);
+    sockets[0].drop(1006);
+    expect(sockets.length).toBe(2);
+    sockets[1].open();
+    sockets[1].deliver(authOk);
+    runTimers();
+    expect(sockets.length).toBe(2);
+    expect(sockets[1].closed).toBe(false);
+  });
 });
