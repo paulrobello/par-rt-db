@@ -859,6 +859,14 @@ public actor RtDbClient {
             of: Result<Reply, RtDbError>.self, bufferingPolicy: .unbounded
         )
         let call = makeCall(id, continuation)
+        // Refused here, not at send time: an unencodable call (a non-finite
+        // number) that reaches a queue reads as a dead socket on every flush.
+        do {
+            _ = try Self.frame(call.message())
+        } catch {
+            revertOverlays(forMutId: id)
+            throw RtDbError(code: .badRequest, message: "request cannot be encoded: \(error)")
+        }
         if let transport = currentTransport, state == .connected,
            !(offlineQueueable && config.offlineQueue && drainingOfflineQueue) {
             // Registered BEFORE the send: a reply that races the send's return

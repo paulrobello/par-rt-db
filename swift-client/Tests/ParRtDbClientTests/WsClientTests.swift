@@ -2473,3 +2473,39 @@ extension WsClientTests {
         #expect(await client.status().state == .closed)
     }
 }
+
+// MARK: - Unencodable calls
+
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func unencodableCallsThrowInsteadOfQueueing() async throws {
+        let fake = FakeTransport()
+        var config = RtDbClientConfig()
+        config.heartbeatMs = 0
+        let client = makeClient(fake: fake, scheduler: ManualScheduler(), config: config)
+        let txn = Transaction(steps: [.insert(table: "items", doc: ["n": .double(.nan)])])
+        let failure = ErrorBox()
+        let call = Task {
+            do {
+                _ = try await client.mutate(txn)
+            } catch {
+                failure.set(error)
+            }
+        }
+        try await waitUntil("refused or queued") {
+            let queued = await client.queuedMutationCountForTesting()
+            return failure.value != nil || queued == 1
+        }
+        #expect((failure.value as? RtDbError)?.code == .badRequest)
+        #expect(await client.queuedMutationCountForTesting() == 0)
+        await client.close()
+        await call.value
+    }
+}
+
+private final class ErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var error: (any Error)?
+    var value: (any Error)? { lock.withLock { error } }
+    func set(_ newValue: any Error) { lock.withLock { error = newValue } }
+}

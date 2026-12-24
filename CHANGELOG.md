@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Swift client: an unencodable mutation, schedule or workflow call now throws `BAD_REQUEST`** (F10): a value JSON cannot carry, such as `.double(.nan)`, was queued, and every flush treated the encoding failure as a dead socket, reconnecting at a constant rate forever.
+
 - **Swift client: `close()` during the post-auth flush no longer crashes the process** (F1): a queued mutation, schedule or workflow call whose send was in flight was removed twice (`Fatal error: Can't remove first element from an empty collection`). The call now leaves the queue before the send, and `close()` rejects it.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
