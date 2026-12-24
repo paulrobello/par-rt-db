@@ -43,6 +43,29 @@ references in server entries are relative to `server/src/`.
 - **ts-client bounds the auth handshake** (F6): a socket that opened and then sent nothing stayed `connecting` forever, and `connect()` could not retry it. Each dial now has 15 s to reach `authOk` before it is dropped and redialed with backoff.
 
 - **ts-client asks `getToken` again on every dial** (F7): the first result, `null` included, was cached for the life of the client, so `connect()` after a `null` result or a token rotation never re-read it. Only `setToken()` pins a credential now. A `getToken` that rejects or throws on a redial reuses the last token.
+- **A malformed step result no longer strands a Python `mutate`** (PY-F4): the pending entry was removed before the results were validated, so a validation error left the await with nothing to settle it. The call now raises `INTERNAL`.
+
+- **The Python client's `update_token` can edit the owner scope alone** (IMP-097 follow-up): `tables` is now optional. Omitted leaves the allowlist unchanged, and `None` or `[]` removes the restriction. Positional calls are unaffected.
+
+- **Editing a result from the Python in-memory engine no longer changes later replays** (PY-F18): a keyed replay returned the cached list itself. The cache is now copied in and out.
+
+- **The Python in-memory engine treats an empty idempotency key as no key** (PY-F14), like the server: a second mutation under `""` replayed the first, or raised `IDEMPOTENCY_MISMATCH`.
+
+- **`close()` during the Python client's handshake closes the socket** (PY-F13): cancellation before `authOk` skipped every close path and leaked the connection.
+
+- **Unsubscribing a Python subscription handle twice no longer ends another handle's subscription** (PY-F11): each call released the shared refcount. Release is now once per handle, and a handle whose subscription already died cannot release a newer one for the same query.
+
+- **Python client iterators now end on `close()`** (PY-F9): `async for` over a subscription, presence room or change feed stayed parked forever, including on a handle created after the close.
+
+- **The Python client sends a call once when it is made during the post-auth flush** (PY-F5): a frame was marked sent only after its send returned, so the flush and the caller could both send it. It is now claimed first, which also means a call blocked in send when the connection drops is rejected instead of left waiting (PY-U1).
+
+- **A result the Python subscription's model rejects no longer drops the connection** (PY-F4): the validation error escaped into the session, stranding in-flight calls and redialing forever. It now goes to that subscription alone, which recovers on its next valid result, and every session error rejects in-flight calls.
+
+- **A raising `get_token` no longer kills the Python client** (PY-F3): one exception ended the driver task silently, leaving status `reconnecting` and queued calls waiting forever. It is now logged and retried with the same backoff as a failed dial.
+
+- **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
+
+- **Python client calls made after `close()` now fail** (PY-F2): `mutate`, the schedule ops and the workflow ops queued a call nothing would ever flush or reject, so the await never returned. They now raise `INTERNAL` "client closed".
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
 

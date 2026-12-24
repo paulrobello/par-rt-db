@@ -3524,3 +3524,44 @@ async def test_async_export_db_stream_raises_error_envelope() -> None:
             async with c.export_db_stream("x"):
                 pytest.fail("must not yield on error status")
     assert ei.value.code == ErrorCode.FORBIDDEN
+
+
+# --- update_token: tables is optional (absent = unchanged) -------------------
+
+_TABLES_PATCHES: list[tuple[dict[str, Any], dict[str, Any]]] = [
+    ({"owner": "alice"}, {"owner": "alice"}),
+    ({"owner": None}, {"owner": None}),
+    ({"tables": None}, {"tables": None}),
+    ({"tables": []}, {"tables": []}),
+    ({"tables": ["users"], "owner": "alice"}, {"tables": ["users"], "owner": "alice"}),
+]
+
+
+@pytest.mark.parametrize(("kwargs", "expected"), _TABLES_PATCHES)
+def test_update_token_sends_only_the_edited_fields(
+    kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_OWNER_ROW)
+
+    with _sync_client(handler) as c:
+        c.update_token("tid", **kwargs)
+    assert captured["body"] == expected
+
+
+@pytest.mark.parametrize(("kwargs", "expected"), _TABLES_PATCHES)
+async def test_async_update_token_sends_only_the_edited_fields(
+    kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_OWNER_ROW)
+
+    async with _async_client(handler) as c:
+        await c.update_token("tid", **kwargs)
+    assert captured["body"] == expected

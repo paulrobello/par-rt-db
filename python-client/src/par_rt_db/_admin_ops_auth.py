@@ -4,7 +4,7 @@ grants (host-machine-auth), interactive sessions, and user merges. Split from
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from ._admin_request import (
     _AdminRequest,
@@ -59,9 +59,14 @@ def _op_revoke_token(token_id: str) -> _AdminRequest:
 
 
 def _op_update_token(
-    token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+    token_id: str,
+    tables: list[str] | None | object = _UNSET,
+    *,
+    owner: str | None | object = _UNSET,
 ) -> _AdminRequest:
-    body: dict[str, Any] = {"tables": list(tables)}
+    body: dict[str, Any] = {}
+    if tables is not _UNSET:
+        body["tables"] = None if tables is None else list(cast("list[str]", tables))
     if owner is not _UNSET:
         body["owner"] = owner
     return _AdminRequest(

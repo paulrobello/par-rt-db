@@ -1697,6 +1697,7 @@ class _InMemoryStoreCore:
         with the cached results (idempotency); with a different transaction it
         raises ``IDEMPOTENCY_MISMATCH``. On any step error the whole txn rolls
         back atomically and reactive subscriptions see nothing."""
+        mut_id = mut_id or None  # the server treats "" as no key
         fingerprint = "" if mut_id is None else _idempotency_fingerprint(txn)
         if mut_id is not None:
             cached = self._idempotency.get(mut_id)
@@ -1706,7 +1707,7 @@ class _InMemoryStoreCore:
                         ErrorCode.IDEMPOTENCY_MISMATCH,
                         f"idempotency key '{mut_id}' was already used with a different payload",
                     )
-                return cached[1]
+                return deepcopy(cached[1])
         # Per-database read-only freeze (corpus ``dbReadOnly`` cases): mirrors
         # the server committer's Mutate arm — the gate sits after the
         # idempotency-replay lookup.
@@ -1718,7 +1719,7 @@ class _InMemoryStoreCore:
             )
         results = self._execute_transaction(txn)
         if mut_id is not None:
-            self._idempotency[mut_id] = (fingerprint, list(results))
+            self._idempotency[mut_id] = (fingerprint, deepcopy(results))
         return results
 
     def _execute_transaction(self, txn: Transaction) -> list[StepResult]:

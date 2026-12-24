@@ -1172,12 +1172,17 @@ class RtDbAdminClient:
         self._executor.run(_op_revoke_token(token_id))
 
     def update_token(
-        self, token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+        self,
+        token_id: str,
+        tables: list[str] | None | object = _UNSET,
+        *,
+        owner: str | None | object = _UNSET,
     ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo`.
 
-        ``tables`` is an in-place FULL replace of the token's table allowlist
-        (not a merge); ``[]`` is the documented no-restriction form. The
+        ``tables`` omitted leaves the table allowlist unchanged; otherwise it
+        is an in-place FULL replace (not a merge), and ``None`` or ``[]`` means
+        no restriction. At least one of ``tables`` and ``owner`` is required. The
         change is live on open connections (WS principals re-read the
         allowlist per op). An unknown ``token_id`` fails with ``not_found``;
         unknown body fields are rejected (400). The record's ``expiresAt``/
@@ -2100,7 +2105,11 @@ class AsyncRtDbAdminClient:
         await self._executor.run(_op_revoke_token(token_id))
 
     async def update_token(
-        self, token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+        self,
+        token_id: str,
+        tables: list[str] | None | object = _UNSET,
+        *,
+        owner: str | None | object = _UNSET,
     ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo` (async).
 

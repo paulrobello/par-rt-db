@@ -162,7 +162,7 @@ class _MutPending:
     future: asyncio.Future
     frame: str
     id: str = ""  # the mutId correlation key; ``_reject_inflight`` pops by this
-    sent: bool = False  # True once the frame is on the wire (in-flight)
+    sent: bool = False  # True once claimed for sending (set before the send await)
 
 
 @dataclass
@@ -340,12 +340,32 @@ class RtDbClient:
             self._task = None
         self._set_state(ConnectionState.CLOSED)
         self._reject_all_pending("client closed")
+        self._end_streams()
+
+    def _end_streams(self) -> None:
+        """Finish every subscription, presence and change-feed iterator."""
+        for sub in list(self._subs_by_id.values()):
+            sub.closed = True
+            self._notify(sub)
+        self._subs_by_key.clear()
+        self._subs_by_id.clear()
+        for room in list(self._presence_by_room.values()):
+            room.closed = True
+            self._notify_presence(room)
+        self._presence_by_room.clear()
+        for feed in list(self._feeds.values()):
+            self._close_feed(feed)
 
     # --- driver ---------------------------------------------------------
 
     async def _drive(self) -> None:
         while not self._closed:
-            token = await self._get_token()
+            try:
+                token = await self._get_token()
+            except Exception:
+                _logger.exception("get_token failed; will retry")
+                await self._schedule_reconnect(self._generation)
+                continue
             if self._closed:
                 return
             if token is None:
@@ -380,23 +400,12 @@ class RtDbClient:
             await _safe_close(ws)
             return
         try:
-            await self._send_raw(ws, _auth_frame(token, self._db))
-            outcome = await self._await_auth(ws, gen)
-            if outcome != "authOk":
+            try:
+                await self._serve(ws, token, gen)
+            finally:
+                # close() can cancel mid-handshake, before self._ws is set.
+                self._ws = None
                 await _safe_close(ws)
-                if outcome == "terminal":
-                    self._set_state(ConnectionState.IDLE)
-                    self._reject_all_pending("authentication failed")
-                    self._closed = True  # terminal: stop the loop
-                else:
-                    await self._schedule_reconnect(gen)
-                return
-            self._ws = ws
-            self._set_state(ConnectionState.CONNECTED)
-            self._attempt = 0
-            self._last_pong = self._now()
-            await self._flush_on_auth()
-            await self._run_session(ws, gen)
         except _PeerClosed as e:
             await self._on_peer_closed(e.code, gen)
         except Exception:
@@ -405,7 +414,29 @@ class RtDbClient:
             # rather than tear down the client. logger.exception surfaces the
             # traceback so a real defect isn't silently swallowed (QA-005).
             _logger.exception("ws session error; scheduling reconnect (gen=%s)", gen)
+            self._ws = None
+            self._reject_inflight("connection closed before acknowledgment")
             await self._schedule_reconnect(gen)
+
+    async def _serve(self, ws: Connection, token: str, gen: int) -> None:
+        """Handshake on an open socket, then run the session until it drops."""
+        await self._send_raw(ws, _auth_frame(token, self._db))
+        outcome = await self._await_auth(ws, gen)
+        if outcome != "authOk":
+            await _safe_close(ws)
+            if outcome == "terminal":
+                self._set_state(ConnectionState.IDLE)
+                self._reject_all_pending("authentication failed")
+                self._closed = True  # terminal: stop the loop
+            else:
+                await self._schedule_reconnect(gen)
+            return
+        self._ws = ws
+        self._set_state(ConnectionState.CONNECTED)
+        self._attempt = 0
+        self._last_pong = self._now()
+        await self._flush_on_auth()
+        await self._run_session(ws, gen)
 
     async def _await_auth(self, ws: Connection, gen: int) -> str:
         deadline = self._now() + _AUTH_DEADLINE
@@ -526,16 +557,16 @@ class RtDbClient:
             sub.subscribed = True
         for mp in list(self._pending_mut.values()):
             if not mp.sent:
-                await self._send(mp.frame)
                 mp.sent = True
+                await self._send(mp.frame)
         for sp in list(self._pending_sched.values()):
             if not sp.sent:
-                await self._send(sp.frame)
                 sp.sent = True
+                await self._send(sp.frame)
         for wp in list(self._pending_wf.values()):
             if not wp.sent:
-                await self._send(wp.frame)
                 wp.sent = True
+                await self._send(wp.frame)
         # ENH-015: replay one join per joined room, using the latest join_state
         # (a pre-auth update_presence advances it, so the replay stays fresh).
         for room in list(self._presence_by_room):
@@ -607,6 +638,9 @@ class RtDbClient:
 
             frame = _ClientSubscribe(query_id=qid, query=qd).model_dump_json(by_alias=True)
             sub = _Sub(query_id=qid, key=key, frame=frame, terminal=terminal, model=model, query=qd)
+            if self._state is ConnectionState.CLOSED:
+                sub.closed = True
+                return Subscription(self, sub)
             self._subs_by_key[key] = sub
             self._subs_by_id[qid] = sub
             if self._state is ConnectionState.CONNECTED:
@@ -615,14 +649,14 @@ class RtDbClient:
         sub.refcount += 1
         return Subscription(self, sub)
 
-    def _decref(self, key: str) -> None:
+    def _decref(self, sub: _Sub) -> None:
         """Drop one handle on a subscription; send ``unsubscribe`` when the last leaves."""
-        sub = self._subs_by_key.get(key)
-        if sub is None:
+        # A dead shape may have been re-subscribed under the same key.
+        if self._subs_by_key.get(sub.key) is not sub:
             return
         sub.refcount -= 1
         if sub.refcount <= 0:
-            self._subs_by_key.pop(key, None)
+            self._subs_by_key.pop(sub.key, None)
             self._subs_by_id.pop(sub.query_id, None)
             sub.closed = True
             self._notify(sub)
@@ -638,10 +672,20 @@ class RtDbClient:
             return
         # Reconcile: the authoritative result supersedes any in-flight overlay;
         # record it as the new projection base (raw — pre-model-validation).
-        sub.server_last = msg.result
         sub.optimistic_active = False
-        sub.value = parse_result(sub.model, sub.terminal, msg.result)
-        sub.version += 1
+        try:
+            value = parse_result(sub.model, sub.terminal, msg.result)
+        except Exception as e:
+            # One subscription's model mismatch must not tear down the shared
+            # session. No projection base until a result validates again.
+            _logger.warning("ws result for %s rejected by its model", sub.query_id, exc_info=True)
+            sub.server_last = None
+            sub.error = RtDbError(ErrorCode.INTERNAL, f"result rejected by model: {e}")
+        else:
+            sub.server_last = msg.result
+            sub.error = None
+            sub.value = value
+            sub.version += 1
         self._notify(sub)
 
     def _on_subscribe_err(self, msg: Any) -> None:
@@ -674,8 +718,8 @@ class RtDbClient:
     # --- mutations + schedule ops (Task 4) -----------------------------
     #
     # At-most-once: each call registers a future keyed by its correlation id
-    # (``mut-{n}`` / ``sch-{n}``). When CONNECTED the frame is sent immediately
-    # and the entry is marked ``sent=True`` (in-flight); when not connected the
+    # (``mut-{n}`` / ``sch-{n}``). When CONNECTED the entry is claimed
+    # (``sent=True``) and then sent, never resent; when not connected the
     # entry stays ``sent=False`` (queued) and ``_flush_on_auth`` sends it on the
     # next ``authOk``. A reconnectable drop rejects only in-flight entries; a
     # ``close()`` rejects all of them.
@@ -701,6 +745,7 @@ class RtDbClient:
             RtDbError: The server's ``mutateErr`` envelope, or rejection when
                 the client is closed.
         """
+        self._raise_if_closed()
         self._counter += 1
         mid = f"mut-{self._counter}"
         txn_dict = txn.model_dump(by_alias=True, mode="json")
@@ -716,11 +761,18 @@ class RtDbClient:
         await self._dispatch_send(mid, self._pending_mut)
         return await fut
 
+    def _raise_if_closed(self) -> None:
+        # Nothing flushes or rejects a call registered after close().
+        if self._state is ConnectionState.CLOSED:
+            raise RtDbError(ErrorCode.INTERNAL, "client closed")
+
     async def _dispatch_send(self, key: str, table: dict[str, Any]) -> None:
         entry = table[key]
-        if self._state is ConnectionState.CONNECTED:
-            await self._send(entry.frame)
+        if self._state is ConnectionState.CONNECTED and not entry.sent:
+            # Claimed before the await: the flush must not send it a second
+            # time, and a drop while blocked in send must reject it.
             entry.sent = True
+            await self._send(entry.frame)
         # else: queued; ``_flush_on_auth`` sends it on the next authOk.
 
     async def schedule(
@@ -794,6 +846,7 @@ class RtDbClient:
         self, kind: Literal["list"], *, status: WorkflowStatus | None = ...
     ) -> list[WorkflowInfo]: ...
     async def _wf_op(self, kind: str, **fields: Any) -> Any:
+        self._raise_if_closed()
         self._counter += 1
         wid = f"wf-{self._counter}"
         frame = _build_wf_frame(kind, wid, fields)
@@ -816,6 +869,7 @@ class RtDbClient:
     @overload
     async def _sched_op(self, kind: Literal["list"]) -> list[ScheduleInfo]: ...
     async def _sched_op(self, kind: str, **fields: Any) -> Any:
+        self._raise_if_closed()
         self._counter += 1
         sid = f"sch-{self._counter}"
         frame = _build_sched_frame(kind, sid, fields)
@@ -827,7 +881,14 @@ class RtDbClient:
     def _on_mutate_ok(self, msg: Any) -> None:
         mp = self._pending_mut.pop(msg.mut_id, None)
         if mp is not None and not mp.future.done():
-            mp.future.set_result([_STEP_RESULT_ADAPTER.validate_python(r) for r in msg.results])
+            # The entry is already popped: a raise here would leave the
+            # caller waiting with nothing left to reject it.
+            try:
+                results = [_STEP_RESULT_ADAPTER.validate_python(r) for r in msg.results]
+            except ValidationError as e:
+                mp.future.set_exception(RtDbError(ErrorCode.INTERNAL, f"invalid step result: {e}"))
+            else:
+                mp.future.set_result(results)
         # No revert: the reconciling queryUpdate(s) arrive and supersede any
         # overlay. Just drop the reverse-index entry — those overlays are no
         # longer rollback-eligible.
@@ -906,6 +967,8 @@ class RtDbClient:
         replays it on ``authOk``. Handle ``.unsubscribe()`` only detaches the
         listener; call :meth:`leave_presence` to actually leave the room.
         """
+        if self._state is ConnectionState.CLOSED:
+            return Presence(self, _PresenceRoom(room=room, closed=True))
         rm = self._presence_by_room.get(room)
         if rm is None:
             rm = _PresenceRoom(room=room, join_state=state)
@@ -1059,6 +1122,9 @@ class RtDbClient:
             last_seq=since,
             epoch=feed_epoch,
         )
+        if self._state is ConnectionState.CLOSED:
+            self._close_feed(feed)
+            return ChangeFeed(self, feed)
         self._feeds[feed.feed_id] = feed
         if self._state is ConnectionState.CONNECTED:
             asyncio.get_running_loop().create_task(self._send(_feed_subscribe_frame(feed)))
@@ -1215,6 +1281,7 @@ class Subscription:
         self._client = client
         self._sub = sub
         self._iter_version = 0
+        self._released = False
 
     def current(self) -> Any | None:
         """Most recently delivered value, or ``None`` before the first update."""
@@ -1226,7 +1293,10 @@ class Subscription:
 
     def unsubscribe(self) -> None:
         """Drop this handle; sends the server ``unsubscribe`` when the last one leaves."""
-        self._client._decref(self._sub.key)
+        if self._released:
+            return
+        self._released = True
+        self._client._decref(self._sub)
 
     async def __aenter__(self) -> Subscription:
         return self
