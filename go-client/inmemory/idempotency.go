@@ -34,8 +34,15 @@ func canonicalizeNumbers(v wire.JSONValue) wire.JSONValue {
 	const maxExact = 1 << 53
 	switch t := v.(type) {
 	case wire.Number:
-		if !strings.ContainsAny(string(t), ".eE") {
-			return t
+		// serde_json keeps an integer literal only when it fits i64 or u64;
+		// -0 and anything wider parse as floats there.
+		if s := string(t); s != "-0" && !strings.ContainsAny(s, ".eE") {
+			if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return t
+			}
+			if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return t
+			}
 		}
 		f, err := strconv.ParseFloat(string(t), 64)
 		if err != nil {

@@ -6,6 +6,7 @@ package inmemory
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -52,7 +53,7 @@ func ApplyTxn(s *Store, txn wire.Transaction, mutID string) ([]wire.StepResult, 
 				return nil, rtdberrors.New(rtdberrors.CodeIdempotencyMismatch,
 					"idempotency key '"+mutID+"' was already used with a different payload")
 			}
-			return cached.results, nil
+			return cloneStepResults(cached.results), nil
 		}
 	}
 	// Per-database read-only freeze (corpus dbReadOnly cases): mirrors the
@@ -65,7 +66,7 @@ func ApplyTxn(s *Store, txn wire.Transaction, mutID string) ([]wire.StepResult, 
 	}
 	results, err := executeTransaction(s, txn)
 	if err == nil && mutID != "" {
-		s.idempotency[mutID] = idempotentResult{fingerprint: fingerprint, results: results}
+		s.idempotency[mutID] = idempotentResult{fingerprint: fingerprint, results: cloneStepResults(results)}
 	}
 	// Subscriber callbacks flush OUTSIDE the lock (rust fires outside the
 	// borrow): a re-entering callback would self-deadlock the mutex.
@@ -78,6 +79,37 @@ func ApplyTxn(s *Store, txn wire.Transaction, mutID string) ([]wire.StepResult, 
 		return nil, err
 	}
 	return results, nil
+}
+
+// cloneStepResults deep-copies results so neither the first caller nor a
+// replay can edit the cached ones.
+func cloneStepResults(in []wire.StepResult) []wire.StepResult {
+	if in == nil {
+		return nil
+	}
+	out := make([]wire.StepResult, len(in))
+	for i, r := range in {
+		r.ID = clonePtr(r.ID)
+		r.Inserted = clonePtr(r.Inserted)
+		r.Patched = clonePtr(r.Patched)
+		r.Truncated = clonePtr(r.Truncated)
+		r.Deleted = clonePtr(r.Deleted)
+		r.Cancelled = clonePtr(r.Cancelled)
+		r.ScheduleID = clonePtr(r.ScheduleID)
+		r.WorkflowID = clonePtr(r.WorkflowID)
+		r.IDs = slices.Clone(r.IDs)
+		r.InsertedMany = slices.Clone(r.InsertedMany)
+		out[i] = r
+	}
+	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func countSteps(txn wire.Transaction) int {

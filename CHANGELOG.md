@@ -93,6 +93,17 @@ references in server entries are relative to `server/src/`.
 - **Rust client: `close()` during a handshake the server rejects now ends in `Closed`** (F2): the driver consumed the shutdown command and waited forever, so `changed()` hung. A state racing `close()` can no longer be published after `Closed`.
 
 - **Rust client: a call over the 64 KiB frame cap is rejected instead of resent forever** (F1): the server drops the socket on such a frame, so the client re-queued it on every session and blocked every later call. `mutate`, schedule and workflow calls now answer `BAD_REQUEST` before queueing, and the reconnect backoff resets only after the queued replay completes.
+- **go-client follow-ups** (F4, F6, F7): a re-join that fails keeps the room's folded member list; a presence resync or feed unsubscribe no longer writes from the read pump, where a stalled write would have suspended the heartbeat check; a replay skips a query whose last handle already closed.
+
+- **go-client websocket calls and subscriptions** (F4, F5, F6, F8, F9, F10, F11): a cancelled or expired call context no longer closes the shared socket or waits behind another caller's write; presence rooms are re-joined after a reconnect; a failed `Subscribe` or `JoinPresence` leaves nothing registered; `Client.Close` closes every subscription channel and later `Subscribe` calls fail; a `Subscribe` racing the last `Close` no longer gets a closed handle; an abandoned call drops its pending-reply entry. **Behavior change:** identical queries still share one server subscription, but each `Subscribe` now returns its own handle and channel, seeded with the current snapshot (previously the same `*Subscription`).
+
+- **go-client websocket lifecycle** (F1, F2, F3, F7, F12, F13): server frames up to 64 MiB are accepted (the 32 KiB library default killed the connection on any larger result, looping forever); every connection loss backs off, and the delay resets only after a session lasts 5s; token, dial and auth are bounded at 15s per attempt and `Close` cancels them; a peer that sends nothing for two heartbeats is redialed; `Close` wakes a `Connect` or redial sleeping in backoff; a second `Connect` on a running client is an error.
+
+- **go-client can send an owner-only token edit** (IMP-097): `AdminClient.UpdateTokenOwner` patches `owner` without `tables`, leaving the allowlist unchanged. `UpdateToken`/`UpdateTokenWithOptions` still send `tables` as a full replace.
+
+- **go-client in-memory idempotent replay no longer shares memory with callers** (F15): step results are deep-copied when cached and on every replay.
+
+- **go-client in-memory idempotency fingerprint matches the server for `-0` and wide integers** (F14): integer literals that are `-0` or outside i64/u64 canonicalize as floats, so `-0` equals `0` and `100000000000000000000` equals `1e20`, as on the server.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
 

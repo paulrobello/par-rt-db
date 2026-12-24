@@ -143,6 +143,17 @@ for snap := range sub.Updates() {
 }
 ```
 
+Identical queries share one server subscription, but each `Subscribe` returns
+its own handle and channel, starting with the current snapshot. Channels close
+on `Subscription.Close` or `Client.Close`. Presence rooms are re-joined after a
+reconnect. A call whose context ends returns at once, though its frame may still
+be sent.
+
+A connection that sends nothing for two heartbeats is dropped and redialed,
+and the backoff only returns to its base after a session has lasted 5s. Each
+connection attempt (token, dial, auth) is bounded at 15s, `Close` ends a
+`Connect` in progress, and a second `Connect` on a running client is an error.
+
 `Connect` retries failed attempts (token provider, dial, or a transient
 `authErr` code) with exponential backoff until one succeeds or `ctx` is done,
 so pass a context with a deadline to bound the wait. It returns at once only

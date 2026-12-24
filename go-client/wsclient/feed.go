@@ -97,6 +97,10 @@ func (c *Client) WatchChanges(ctx context.Context, opts FeedOptions) (*Feed, err
 	c.feedsMu.Unlock()
 	if err := c.sendFrame(ctx, frame); err != nil {
 		c.removeFeed(f.id)
+		// the caller gave up mid-write, so the frame may still arrive
+		if ctx.Err() != nil {
+			go f.sendUnsubscribe()
+		}
 		return nil, err
 	}
 	go f.pump()
@@ -141,7 +145,7 @@ func (f *Feed) Close() {
 		return
 	}
 	if frame, err := json.Marshal(wire.ClientFeedUnsubscribe{FeedID: f.id}); err == nil {
-		f.client.sendFrameBestEffort(context.Background(), "feedUnsubscribe", frame)
+		f.client.sendFrameBestEffort(f.client.ctx, "feedUnsubscribe", frame)
 	}
 }
 
@@ -184,7 +188,7 @@ func (f *Feed) onEvents(m wire.ServerFeedEvents) {
 		f.mu.Unlock()
 		f.fail(rtdberrors.New(rtdberrors.CodeCursorExpired,
 			"feedEpoch changed ("+f.epoch+" -> "+m.FeedEpoch+"): the database was replaced; resync"))
-		f.sendUnsubscribe()
+		go f.sendUnsubscribe()
 		return
 	}
 	f.epoch = m.FeedEpoch
@@ -226,7 +230,7 @@ func (f *Feed) fail(err error) {
 
 func (f *Feed) sendUnsubscribe() {
 	if frame, err := json.Marshal(wire.ClientFeedUnsubscribe{FeedID: f.id}); err == nil {
-		f.client.sendFrameBestEffort(context.Background(), "feedUnsubscribe", frame)
+		f.client.sendFrameBestEffort(f.client.ctx, "feedUnsubscribe", frame)
 	}
 }
 
@@ -265,7 +269,7 @@ func (f *Feed) pump() {
 			return
 		}
 		if frame, err := json.Marshal(wire.ClientFeedAck{FeedID: f.id, Seq: qb.max}); err == nil {
-			f.client.sendFrameBestEffort(context.Background(), "feedAck", frame)
+			f.client.sendFrameBestEffort(f.client.ctx, "feedAck", frame)
 		}
 	}
 }

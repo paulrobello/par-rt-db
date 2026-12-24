@@ -278,11 +278,12 @@ func (c *Client) ListWorkflows(ctx context.Context, status *wire.WorkflowStatus)
 // --- reply correlation ---
 
 type pendingReply struct {
-	ch chan wire.ServerMessage
+	ch   chan wire.ServerMessage
+	drop func() // removes the entry when the caller stops waiting
 }
 
 func (c *Client) expectReply(corrID string) *pendingReply {
-	p := &pendingReply{ch: make(chan wire.ServerMessage, 1)}
+	p := &pendingReply{ch: make(chan wire.ServerMessage, 1), drop: func() { c.dropReply(corrID) }}
 	c.subsMu.Lock()
 	if c.replies == nil {
 		c.replies = map[string]*pendingReply{}
@@ -302,6 +303,7 @@ func (p *pendingReply) await(ctx context.Context) (wire.ServerMessage, error) {
 		}
 		return m, nil
 	case <-ctx.Done():
+		p.drop()
 		return nil, ctx.Err()
 	}
 }
@@ -392,16 +394,68 @@ func (c *Client) recordJoin(room string, state wire.JSONValue) {
 	c.presenceFolds[room] = &presenceFold{}
 }
 
+// replayPresence re-joins every room on a fresh connection, resetting each
+// fold baseline as a join does. The write lock spans the snapshot so a
+// concurrent LeavePresence cannot be overtaken by the join it undoes.
+func (c *Client) replayPresence(ctx context.Context, tr transport) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.presenceMu.Lock()
+	frames := make([][]byte, 0, len(c.presenceJoins))
+	for room, state := range c.presenceJoins {
+		c.presenceFolds[room] = &presenceFold{}
+		if frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state}); err == nil {
+			frames = append(frames, frame)
+		}
+	}
+	c.presenceMu.Unlock()
+	for _, frame := range frames {
+		_ = tr.Write(ctx, frame)
+	}
+}
+
 // JoinPresence joins a room with a state blob; presenceSnapshot frames
 // arrive for every member change, presenceDelta frames (protocol v3+) for
-// later increments.
+// later increments. The room is re-joined after every reconnect until
+// LeavePresence; a join that returns an error is not.
 func (c *Client) JoinPresence(ctx context.Context, room string, state wire.JSONValue) error {
-	c.recordJoin(room, state)
 	frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
 	if err != nil {
 		return err
 	}
-	return c.sendFrame(ctx, frame)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.presenceMu.Lock()
+	previous, rejoin := c.presenceJoins[room]
+	fold := c.presenceFolds[room]
+	c.presenceMu.Unlock()
+	// record before sending so an immediate reply finds the fold
+	c.recordJoin(room, state)
+	if err := c.sendFrame(ctx, frame); err != nil {
+		c.presenceMu.Lock()
+		if rejoin {
+			c.presenceJoins[room] = previous
+		} else {
+			delete(c.presenceJoins, room)
+		}
+		// the server never saw this join, so later deltas still apply to
+		// the old member list
+		if fold != nil {
+			c.presenceFolds[room] = fold
+		} else {
+			delete(c.presenceFolds, room)
+		}
+		c.presenceMu.Unlock()
+		// the caller gave up mid-write, so the join may still arrive
+		if !rejoin && ctx.Err() != nil {
+			if leave, lerr := json.Marshal(wire.ClientLeavePresence{Room: room}); lerr == nil {
+				go c.sendFrameBestEffort(c.ctx, "leavePresence", leave)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // LeavePresence leaves a room and drops its join/fold state.
@@ -491,7 +545,7 @@ func (c *Client) foldPresenceDelta(m wire.ServerPresenceDelta) (string, []wire.P
 			state := c.presenceJoins[m.Room]
 			c.presenceMu.Unlock()
 			if frame, err := json.Marshal(wire.ClientPresence{Room: m.Room, State: state}); err == nil {
-				c.sendFrameBestEffort(context.Background(), "presence", frame)
+				go c.sendFrameBestEffort(c.ctx, "presence", frame)
 			}
 			return m.Room, nil
 		}

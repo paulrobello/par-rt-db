@@ -60,71 +60,100 @@ func (e *AuthError) terminal() bool {
 	return false
 }
 
-// Subscription is one live query.
+// Subscription is one handle on a live query.
 type Subscription struct {
+	*liveQuery
+	closed  bool // guarded by mu
+	updates chan Snapshot
+}
+
+// liveQuery is the server-side subscription shared by identical queries.
+type liveQuery struct {
 	queryID string
 	key     string // canonical query key for dedupe
 	client  *Client
 	q       wire.Query
 
+	// mu is taken after client.subsMu when both are held.
 	mu      sync.Mutex
 	refs    int
-	closed  bool
-	updates chan Snapshot
+	last    Snapshot // seeds a handle that joins late
+	handles map[*Subscription]struct{}
 }
 
 // updatesChanCap bounds the snapshot buffer.
 const updatesChanCap = 64
 
-// Subscribe registers a live query; the first Pending snapshot is
-// delivered immediately. Identical queries (canonical JSON equality) share
-// ONE server-side subscription; each Subscribe acquires one handle of the
-// shared refcount.
+// Subscribe registers a live query. Identical queries (canonical JSON
+// equality) share ONE server-side subscription, but each call returns its own
+// handle and channel, starting with the query's current snapshot (Pending
+// until the server answers). The channel closes on Subscription.Close or
+// Client.Close. An error means nothing stays registered.
 func (c *Client) Subscribe(ctx context.Context, q wire.Query) (*Subscription, error) {
 	key, err := canonicalKey(q)
 	if err != nil {
 		return nil, err
 	}
-	// One critical section across the dedupe check AND registration: two
-	// concurrent identical Subscribes must not both miss the check and
-	// double-register (the second registration would overwrite byKey, so the
-	// first handle's Close would delete the second's dedupe entry).
-	c.subsMu.Lock()
-	// Checked under subsMu so a handle is either refused here or seen by
-	// failAuth; it can never be registered and left waiting.
-	if ae := c.authFailure(); ae != nil {
-		c.subsMu.Unlock()
-		return nil, ae
-	}
-	if existing := c.byKey[key]; existing != nil {
-		existing.mu.Lock()
-		existing.refs++
-		existing.mu.Unlock()
-		c.subsMu.Unlock()
-		return existing, nil
-	}
 	id := newID()
-	sub := &Subscription{
-		queryID: id,
-		key:     key,
-		client:  c,
-		q:       q,
-		refs:    1,
-		updates: make(chan Snapshot, updatesChanCap),
-	}
-	sub.deliver(Snapshot{Kind: SnapshotPending})
-	// register before sending so an immediate queryUpdate is not dropped (M5)
-	c.subs[id] = sub
-	c.byKey[key] = sub
-	c.subsMu.Unlock()
 	frame, err := json.Marshal(wire.ClientSubscribe{QueryID: id, Query: q})
 	if err != nil {
 		return nil, err
 	}
+	// One critical section across the dedupe check AND registration: two
+	// concurrent identical Subscribes must not both miss the check and
+	// double-register.
+	c.subsMu.Lock()
+	// Checked under subsMu so a handle is either refused here or seen by
+	// failAuth and Close; it can never be registered and left waiting.
+	if ae := c.authFailure(); ae != nil {
+		c.subsMu.Unlock()
+		return nil, ae
+	}
+	if c.isClosed() {
+		c.subsMu.Unlock()
+		return nil, errClosed
+	}
+	if existing := c.byKey[key]; existing != nil {
+		h := existing.newHandle()
+		c.subsMu.Unlock()
+		return h, nil
+	}
+	lq := &liveQuery{
+		queryID: id,
+		key:     key,
+		client:  c,
+		q:       q,
+		last:    Snapshot{Kind: SnapshotPending},
+		handles: map[*Subscription]struct{}{},
+	}
+	sub := lq.newHandle()
+	// register before sending so an immediate queryUpdate is not dropped (M5)
+	c.subs[id] = lq
+	c.byKey[key] = lq
+	c.subsMu.Unlock()
 	if err := c.sendFrame(ctx, frame); err != nil {
+		if sub.release() {
+			// the caller gave up mid-write, so the frame may still arrive
+			if ctx.Err() != nil {
+				go lq.unsubscribe()
+			}
+		} else {
+			// handles that joined meanwhile still need the server side
+			go c.sendFrameBestEffort(c.ctx, "subscribe", frame)
+		}
 		return nil, err
 	}
 	return sub, nil
+}
+
+func (lq *liveQuery) newHandle() *Subscription {
+	lq.mu.Lock()
+	defer lq.mu.Unlock()
+	h := &Subscription{liveQuery: lq, updates: make(chan Snapshot, updatesChanCap)}
+	h.updates <- lq.last
+	lq.handles[h] = struct{}{}
+	lq.refs++
+	return h
 }
 
 // Updates yields snapshots until the subscription closes.
@@ -132,40 +161,83 @@ func (s *Subscription) Updates() <-chan Snapshot {
 	return s.updates
 }
 
-// Close drops one handle; the last one unsubscribes server-side.
+// Close drops this handle; the last one unsubscribes server-side.
 func (s *Subscription) Close() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
+	if s.release() {
+		s.unsubscribe()
 	}
-	s.refs--
-	if s.refs > 0 {
-		s.mu.Unlock()
-		return
-	}
-	s.closed = true
-	close(s.updates)
-	s.mu.Unlock()
-	frame, err := json.Marshal(wire.ClientUnsubscribe{QueryID: s.queryID})
-	if err == nil {
-		s.client.sendFrameBestEffort(context.Background(), "unsubscribe", frame)
-	}
-	s.client.subsMu.Lock()
-	delete(s.client.subs, s.queryID)
-	delete(s.client.byKey, s.key)
-	s.client.subsMu.Unlock()
 }
 
-// deliver pushes a snapshot without blocking the read pump. The send (and
-// the closed check) happen under s.mu so a concurrent Close can never race
-// a send on the closed channel (C3): Close closes under the same lock.
-func (s *Subscription) deliver(snap Snapshot) {
+// release closes this handle and reports whether it was the query's last one,
+// in which case the query is already unregistered.
+func (s *Subscription) release() bool {
+	c := s.client
+	c.subsMu.Lock()
+	defer c.subsMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
+	s.closed = true
+	close(s.updates)
+	delete(s.handles, s)
+	s.refs--
+	if s.refs > 0 {
+		return false
+	}
+	delete(c.subs, s.queryID)
+	delete(c.byKey, s.key)
+	return true
+}
+
+func (lq *liveQuery) unsubscribe() {
+	if frame, err := json.Marshal(wire.ClientUnsubscribe{QueryID: lq.queryID}); err == nil {
+		lq.client.sendFrameBestEffort(lq.client.ctx, "unsubscribe", frame)
+	}
+}
+
+func (c *Client) liveQueries() []*liveQuery {
+	c.subsMu.Lock()
+	defer c.subsMu.Unlock()
+	live := make([]*liveQuery, 0, len(c.subs))
+	for _, lq := range c.subs {
+		live = append(live, lq)
+	}
+	return live
+}
+
+// closeSubscriptions closes every handle's channel (client shutdown).
+func (c *Client) closeSubscriptions() {
+	c.subsMu.Lock()
+	defer c.subsMu.Unlock()
+	for _, lq := range c.subs {
+		lq.mu.Lock()
+		for h := range lq.handles {
+			h.closed = true
+			close(h.updates)
+		}
+		clear(lq.handles)
+		lq.refs = 0
+		lq.mu.Unlock()
+	}
+	clear(c.subs)
+	clear(c.byKey)
+}
+
+// deliver pushes a snapshot to every handle without blocking the read pump.
+// Sends happen under mu, the lock a handle is closed under, so a send can
+// never race a close (C3).
+func (lq *liveQuery) deliver(snap Snapshot) {
+	lq.mu.Lock()
+	defer lq.mu.Unlock()
+	lq.last = snap
+	for h := range lq.handles {
+		h.push(snap)
+	}
+}
+
+func (s *Subscription) push(snap Snapshot) {
 	select {
 	case s.updates <- snap:
 	default:
@@ -182,19 +254,28 @@ func (s *Subscription) deliver(snap Snapshot) {
 }
 
 // resubscribe re-sends the subscribe frame on a replayed connection.
-func (s *Subscription) resubscribe(ctx context.Context, tr transport) {
-	frame, err := json.Marshal(wire.ClientSubscribe{QueryID: s.queryID, Query: s.query()})
+func (lq *liveQuery) resubscribe(ctx context.Context, tr transport) {
+	frame, err := json.Marshal(wire.ClientSubscribe{QueryID: lq.queryID, Query: lq.query()})
 	if err != nil {
+		return
+	}
+	lq.client.writeMu.Lock()
+	defer lq.client.writeMu.Unlock()
+	// the last handle may have closed (and unsubscribed) since the snapshot
+	lq.mu.Lock()
+	orphaned := lq.refs == 0
+	lq.mu.Unlock()
+	if orphaned {
 		return
 	}
 	_ = tr.Write(ctx, frame)
 }
 
 // query returns the stored wire query (kept for replay).
-func (s *Subscription) query() wire.Query {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.q
+func (lq *liveQuery) query() wire.Query {
+	lq.mu.Lock()
+	defer lq.mu.Unlock()
+	return lq.q
 }
 
 // canonicalKey marshals the query — encoding/json sorts map keys, so the
