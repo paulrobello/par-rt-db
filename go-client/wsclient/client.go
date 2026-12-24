@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -23,6 +24,14 @@ import (
 
 // closeAuthFailed is the server's close code for a rejected credential.
 const closeAuthFailed = 4401
+
+// handshakeTimeout bounds one connection attempt (token, dial and auth) and
+// the replay that follows a redial. A var so tests can shorten it.
+var handshakeTimeout = 15 * time.Second
+
+// stableUptime is how long a session must last before the next loss starts
+// over at the base backoff.
+const stableUptime = 5 * time.Second
 
 // ErrConnectionLost fails every call that was waiting for a reply when the
 // connection dropped or the client was closed. The server may or may not have
@@ -51,7 +60,13 @@ type Client struct {
 	backoff   reconnectBackoff
 	heartbeat time.Duration
 
+	// ctx ends when Close runs; it bounds everything the client does on its
+	// own behalf.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu      sync.Mutex
+	running bool // a Connect is in progress or the manager was started
 	conn    transport
 	closed  bool
 	authErr *AuthError // set once: the credential was rejected on redial
@@ -136,7 +151,10 @@ func WithErrorHandler(fn func(error)) Option {
 // NewClient builds a ws client; Connect must be called before use.
 func NewClient(wsURL, db string, tokens TokenProvider, opts ...Option) *Client {
 	cfg := (&clientConfig{}).apply(opts)
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
+		ctx:       ctx,
+		cancel:    cancel,
 		url:       wsURL,
 		db:        db,
 		tokens:    tokens,
@@ -153,39 +171,67 @@ func NewClient(wsURL, db string, tokens TokenProvider, opts ...Option) *Client {
 // retried on the reconnect backoff until ctx is done, so bound ctx to limit
 // the wait. An *AuthError with code UNAUTHORIZED or FORBIDDEN is returned
 // immediately. When ctx ends first, the error wraps both ctx.Err() and the
-// last attempt's error.
+// last attempt's error. Each attempt is bounded at 15s, and Close ends a
+// Connect in progress. A Client connects once: a second Connect while one is
+// running or after one succeeded is an error.
 func (c *Client) Connect(ctx context.Context) error {
 	if c.isClosed() {
-		return errors.New("wsclient: client is closed")
+		return errClosed
 	}
 	if ae := c.authFailure(); ae != nil {
 		return ae
 	}
+	c.mu.Lock()
+	if c.running {
+		c.mu.Unlock()
+		return errors.New("wsclient: already connected or connecting")
+	}
+	c.running = true
+	c.mu.Unlock()
+	started := false
+	defer func() {
+		if !started {
+			c.mu.Lock()
+			c.running = false
+			c.mu.Unlock()
+		}
+	}()
+	actx, stop := c.withLifecycle(ctx)
+	defer stop()
 	delay := c.backoff.base
 	for {
-		tr, err := c.dialAuthenticated(ctx)
+		tr, err := c.dialAuthenticated(actx)
 		if err == nil {
 			c.mu.Lock()
 			if c.closed {
 				c.mu.Unlock()
 				tr.Close()
-				return errors.New("wsclient: client is closed")
+				return errClosed
 			}
 			c.conn = tr
 			// under mu so Close cannot reach wg.Wait before this Add
 			c.wg.Add(1)
 			c.mu.Unlock()
-			go c.manager(context.WithoutCancel(ctx))
+			started = true
+			// the manager outlives ctx: only Close ends it
+			mctx, mstop := c.withLifecycle(context.WithoutCancel(ctx))
+			go func() {
+				defer mstop()
+				c.manager(mctx)
+			}()
 			return nil
 		}
 		var ae *AuthError
 		if errors.As(err, &ae) && ae.terminal() {
 			return err
 		}
+		if c.isClosed() {
+			return errClosed
+		}
 		c.onError2(err)
-		if !c.sleepInterruptible(ctx, delay) {
+		if !c.sleepInterruptible(actx, delay) {
 			if c.isClosed() {
-				return errors.New("wsclient: client is closed")
+				return errClosed
 			}
 			return fmt.Errorf("wsclient: connect: %w (last attempt: %w)", ctx.Err(), err)
 		}
@@ -193,8 +239,22 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 }
 
+var errClosed = errors.New("wsclient: client is closed")
+
+// withLifecycle derives a context that also ends when the client closes.
+func (c *Client) withLifecycle(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	unhook := context.AfterFunc(c.ctx, cancel)
+	return ctx, func() {
+		unhook()
+		cancel()
+	}
+}
+
 // dialAuthenticated makes one connection attempt: token, dial, handshake.
 func (c *Client) dialAuthenticated(ctx context.Context) (transport, error) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	tok, err := c.tokens(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("wsclient: token: %w", err)
@@ -286,33 +346,23 @@ func (c *Client) manager(ctx context.Context) {
 				continue
 			}
 		}
-		delay = c.backoff.base
 		tr = c.current()
 		if tr == nil {
 			continue
 		}
-		// heartbeat: send a ping frame on cadence; write errors surface as
-		// connection loss through the same path (I1).
+		established := time.Now()
+		var lastInbound atomic.Int64 // unix nanos; 0 while dispatching
+		lastInbound.Store(established.UnixNano())
 		hbCtx, cancelHB := context.WithCancel(ctx)
 		hbDone := make(chan struct{})
 		go func() {
 			defer close(hbDone)
-			ticker := time.NewTicker(c.heartbeat)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-hbCtx.Done():
-					return
-				case <-ticker.C:
-					ping, err := json.Marshal(wire.ClientPing{})
-					if err == nil {
-						c.sendFrameBestEffort(hbCtx, "ping", ping)
-					}
-				}
-			}
+			c.heartbeatLoop(hbCtx, tr, &lastInbound)
 		}()
-		err := c.readPump(ctx, tr)
+		err := c.readPump(ctx, tr, &lastInbound)
 		cancelHB()
+		// close before anything else so a stalled writer releases the lock
+		_ = tr.Close()
 		<-hbDone
 		// clear before failing: a call registered after failReplies must not
 		// find the dead connection and wait on it
@@ -321,6 +371,42 @@ func (c *Client) manager(ctx context.Context) {
 		c.onError2(err)
 		if c.isClosed() || ctx.Err() != nil {
 			return
+		}
+		// a server that accepts auth and then drops must not be redialed at
+		// full speed
+		if time.Since(established) >= stableUptime {
+			delay = c.backoff.base
+		}
+		if !c.sleepInterruptible(ctx, delay) {
+			return
+		}
+		delay = c.delayAfter(delay)
+	}
+}
+
+// heartbeatLoop pings on the heartbeat cadence and drops a connection that has
+// delivered nothing for two beats.
+func (c *Client) heartbeatLoop(ctx context.Context, tr transport, lastInbound *atomic.Int64) {
+	ticker := time.NewTicker(c.heartbeat)
+	defer ticker.Stop()
+	ping, err := json.Marshal(wire.ClientPing{})
+	if err != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			last := lastInbound.Load()
+			if last != 0 && time.Since(time.Unix(0, last)) > 2*c.heartbeat {
+				_ = tr.Close()
+				return
+			}
+			// bounded so a stalled write cannot stop the liveness check
+			pctx, cancel := context.WithTimeout(ctx, c.heartbeat)
+			c.sendFrameBestEffort(pctx, "ping", ping)
+			cancel()
 		}
 	}
 }
@@ -332,6 +418,8 @@ func (c *Client) sleepInterruptible(ctx context.Context, d time.Duration) bool {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		return false
+	case <-c.ctx.Done():
 		return false
 	case <-timer.C:
 		return !c.isClosed()
@@ -426,17 +514,18 @@ func (c *Client) clearConn() {
 	c.mu.Unlock()
 }
 
-func (c *Client) readPump(ctx context.Context, tr transport) error {
+func (c *Client) readPump(ctx context.Context, tr transport, lastInbound *atomic.Int64) error {
 	for {
 		_, data, err := tr.Read(ctx)
 		if err != nil {
 			return err
 		}
+		lastInbound.Store(0)
 		msg, err := wire.UnmarshalServerMessage(data)
-		if err != nil {
-			continue // malformed frame: drop, keep the session
+		if err == nil { // a malformed frame is dropped; the session stays
+			c.dispatch(ctx, msg)
 		}
-		c.dispatch(ctx, msg)
+		lastInbound.Store(time.Now().UnixNano())
 	}
 }
 
@@ -470,8 +559,7 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 			s.deliver(Snapshot{Kind: SnapshotError, Err: envelopeToRtDb(m.Error)})
 		}
 	case wire.ServerPong:
-		// liveness proof; the heartbeat writer treats any successful read
-		// loop iteration as healthy.
+		// liveness is tracked on every inbound frame by readPump.
 	default:
 		// mutate/schedule/presence replies surface via their own surfaces.
 	}
@@ -497,6 +585,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.cancel()
 	tr := c.conn
 	c.conn = nil
 	c.mu.Unlock()

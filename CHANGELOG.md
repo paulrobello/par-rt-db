@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **go-client websocket lifecycle** (F1, F2, F3, F7, F12, F13): server frames up to 64 MiB are accepted (the 32 KiB library default killed the connection on any larger result, looping forever); every connection loss backs off, and the delay resets only after a session lasts 5s; token, dial and auth are bounded at 15s per attempt and `Close` cancels them; a peer that sends nothing for two heartbeats is redialed; `Close` wakes a `Connect` or redial sleeping in backoff; a second `Connect` on a running client is an error.
+
 - **go-client can send an owner-only token edit** (IMP-097): `AdminClient.UpdateTokenOwner` patches `owner` without `tables`, leaving the allowlist unchanged. `UpdateToken`/`UpdateTokenWithOptions` still send `tables` as a full replace.
 
 - **go-client in-memory idempotent replay no longer shares memory with callers** (F15): step results are deep-copied when cached and on every replay.

@@ -51,11 +51,17 @@ func (t *wsTransport) Close() error {
 	return t.conn.CloseNow()
 }
 
+// readLimit caps one server frame. coder/websocket defaults to 32 KiB, which
+// an ordinary query result exceeds; 64 MiB is the rust client's (tungstenite)
+// default.
+const readLimit = 64 << 20
+
 // dial opens a /sync websocket.
 func dial(ctx context.Context, wsURL string) (transport, error) {
 	conn, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	conn.SetReadLimit(readLimit)
 	return &wsTransport{conn: conn}, nil
 }
