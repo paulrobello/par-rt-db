@@ -85,23 +85,37 @@ pub(super) async fn drive(mut driver: Driver) {
         match run_session(&mut driver, epoch, token, &mut queues, &mut attempt).await {
             SessionOutcome::AuthFailed => {
                 // Calls made during the handshake are still in the channel.
-                // They share the rejection, and keep their claim to a redial.
-                // Drain before publishing `Idle`, so a call made by someone who
-                // has seen that state is never counted among them.
-                let poked = drain_offline(&mut driver, &mut queues);
+                // They share the rejection; only an explicit `connect()` among
+                // them redials. Drain before publishing `Idle`, so a call made
+                // by someone who has seen that state is never counted here.
+                let drained = drain_offline(&mut driver, &mut queues);
                 reject_all(&driver.inner, &mut queues, "authentication failed");
+                if drained.shutdown {
+                    break;
+                }
                 driver.set_state(ConnectionState::Idle);
-                if !poked && !wait_while_rejected(&mut driver, &mut queues).await {
+                if !drained.woken && !wait_while_rejected(&mut driver, &mut queues).await {
                     break;
                 }
             }
             SessionOutcome::Reconnect => {
+                // Calls made during the dial queue without cutting the backoff
+                // short. Drained before publishing `Reconnecting` for the same
+                // reason as above.
+                let drained = drain_offline(&mut driver, &mut queues);
+                if drained.shutdown {
+                    break;
+                }
                 driver.set_state(ConnectionState::Reconnecting);
                 reject_inflight(
                     &driver.inner,
                     &mut queues,
                     "connection closed before acknowledgment",
                 );
+                if drained.woken {
+                    attempt += 1;
+                    continue;
+                }
                 match backoff_wait(&mut driver, &mut queues, attempt).await {
                     WaitResult::Shutdown => break,
                     WaitResult::Retry => {
@@ -163,18 +177,29 @@ fn apply_offline(inner: &Arc<ClientInner>, cmd: Cmd, queues: &mut PendingQueues)
     }
 }
 
-/// Apply every command already waiting in the channel, returning whether any
-/// of them should wake the driver.
-fn drain_offline(driver: &mut Driver, queues: &mut PendingQueues) -> bool {
-    let mut poked = false;
+/// What [`drain_offline`] found besides the calls it queued.
+#[derive(Default)]
+struct Drained {
+    /// `connect()` was among the commands.
+    woken: bool,
+    /// `close()` was among them, so no later command will say so again.
+    shutdown: bool,
+}
+
+/// Apply every command already waiting in the channel.
+fn drain_offline(driver: &mut Driver, queues: &mut PendingQueues) -> Drained {
+    let mut drained = Drained::default();
     while let Ok(cmd) = driver.cmd_rx.try_recv() {
-        // `close()` also sets the flag `drive` checks, so nothing is lost here.
-        if matches!(cmd, Cmd::Shutdown) {
-            break;
+        match cmd {
+            Cmd::Shutdown => drained.shutdown = true,
+            Cmd::Wake => drained.woken = true,
+            cmd => {
+                apply_offline(&driver.inner, cmd, queues);
+            }
         }
-        poked |= apply_offline(&driver.inner, cmd, queues);
     }
-    poked
+    drained.shutdown |= driver.inner.closed.load(Ordering::SeqCst);
+    drained
 }
 
 /// Block after a rejected credential, returning `true` to redial or `false` to
@@ -762,13 +787,19 @@ where
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 impl Driver {
+    /// `Closed` is final: the check runs under the watch lock, so a state
+    /// racing `close()` cannot be published after it.
     fn set_state(&self, state: ConnectionState) {
-        let mut status = self.inner.status_tx.borrow().clone();
-        status.state = state;
-        if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
-            status.user = None;
-        }
-        self.inner.status_tx.send_replace(status);
+        self.inner.status_tx.send_if_modified(|status| {
+            if state != ConnectionState::Closed && self.inner.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            status.state = state;
+            if matches!(state, ConnectionState::Idle | ConnectionState::Closed) {
+                status.user = None;
+            }
+            true
+        });
     }
 
     fn set_user(&self, user: Option<AuthedUser>) {

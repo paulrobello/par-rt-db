@@ -807,3 +807,112 @@ async fn rev11_oversize_threshold() {
         "never resolved within 4s, KiB: {looping:?}"
     );
 }
+
+#[tokio::test]
+async fn rev1a_close_during_a_rejected_handshake_ends_closed() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    client.close();
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(client.status().state, ConnectionState::Closed);
+}
+
+#[tokio::test]
+async fn rev1b_client_dropped_during_a_rejected_handshake_ends_its_subscriptions() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    assert_eq!(recv(&mut ws).await["type"], "subscribe");
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    drop(client);
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    timeout(Duration::from_secs(3), sub.changed())
+        .await
+        .expect("driver leaked: changed() never reports the client is gone")
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn rev1c_control_client_dropped_during_an_accepted_handshake() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    assert_eq!(recv(&mut ws).await["type"], "subscribe");
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    drop(client);
+    auth_ok(&mut ws).await;
+    timeout(Duration::from_secs(3), sub.changed())
+        .await
+        .expect("driver leaked")
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn rev9_closed_is_the_last_state_published_after_close() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let mut ws = accept_dial(&listener).await;
+    client.close();
+    let mut status = client.status_receiver();
+    assert_eq!(status.borrow_and_update().state, ConnectionState::Closed);
+    let log = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while timeout(Duration::from_millis(500), status.changed())
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            seen.push(status.borrow_and_update().state);
+        }
+        seen
+    });
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    let seen = log.await.unwrap();
+    assert!(
+        seen.iter().all(|s| *s == ConnectionState::Closed),
+        "published after Closed: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn rev2_calls_buffered_during_a_handshake_do_not_skip_later_backoffs() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let mut ws = accept_dial(&listener).await;
+    let _calls: Vec<_> = (0..20).map(|_| spawn_mutate(&client, "k")).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    auth_err(&mut ws, "OVERLOADED", 4400).await;
+    let mut redials = 0;
+    while let Ok(Ok((stream, _))) = timeout(Duration::from_secs(1), listener.accept()).await {
+        redials += 1;
+        let mut ws = accept_async(stream).await.unwrap();
+        recv(&mut ws).await;
+        auth_err(&mut ws, "OVERLOADED", 4400).await;
+    }
+    assert!(
+        redials <= 1,
+        "{redials} immediate redials under a 60s backoff"
+    );
+}
+
+#[tokio::test]
+async fn rev8_rejected_credential_is_not_redialed_when_a_subscribe_was_pending() {
+    let (listener, client) =
+        client_with_backoff(Duration::from_millis(20), Duration::from_millis(100)).await;
+    let _sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_err(&mut ws, "UNAUTHORIZED", 4401).await;
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "the rejected credential was dialed again"
+    );
+}
