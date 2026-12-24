@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Unsubscribing a Python subscription handle twice no longer ends another handle's subscription** (PY-F11): each call released the shared refcount. Release is now once per handle, and a handle whose subscription already died cannot release a newer one for the same query.
+
 - **Python client iterators now end on `close()`** (PY-F9): `async for` over a subscription, presence room or change feed stayed parked forever, including on a handle created after the close.
 
 - **The Python client sends a call once when it is made during the post-auth flush** (PY-F5): a frame was marked sent only after its send returned, so the flush and the caller could both send it. It is now claimed first, which also means a call blocked in send when the connection drops is rejected instead of left waiting (PY-U1).

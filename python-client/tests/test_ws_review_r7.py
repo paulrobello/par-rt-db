@@ -247,3 +247,40 @@ async def test_handles_created_after_close_are_already_ended():
     await client.connect()
     await client.close()
     await asyncio.wait_for(asyncio.gather(*(_drain(i) for i in _iterables(client))), 1.0)
+
+
+# --- F11: releasing a handle twice -------------------------------------------
+
+
+async def test_double_unsubscribe_keeps_other_handle():
+    conn = FakeConn()
+    client, _ = multi([conn])
+    try:
+        await connected(client, conn)
+        q = TableQuery("items").collect()
+        other = client.subscribe(q)
+        async with client.subscribe(q) as mine:
+            mine.unsubscribe()
+        await asyncio.sleep(0.02)
+        assert not other._sub.closed and count(conn, "unsubscribe") == 0
+    finally:
+        await client.close()
+
+
+async def test_stale_handle_cannot_release_a_newer_subscription():
+    conn = FakeConn()
+    client, _ = multi([conn])
+    try:
+        await connected(client, conn)
+        q = TableQuery("items").collect()
+        stale = client.subscribe(q)
+        await conn.deliver(
+            '{"type":"subscribeErr","queryId":"sub-1","error":{"code":"INTERNAL","message":"x"}}'
+        )
+        await _wait_until(lambda: stale.error() is not None)
+        fresh = client.subscribe(q)
+        stale.unsubscribe()
+        await asyncio.sleep(0.02)
+        assert not fresh._sub.closed and count(conn, "unsubscribe") == 0
+    finally:
+        await client.close()

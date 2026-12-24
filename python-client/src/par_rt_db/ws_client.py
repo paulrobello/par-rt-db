@@ -640,14 +640,14 @@ class RtDbClient:
         sub.refcount += 1
         return Subscription(self, sub)
 
-    def _decref(self, key: str) -> None:
+    def _decref(self, sub: _Sub) -> None:
         """Drop one handle on a subscription; send ``unsubscribe`` when the last leaves."""
-        sub = self._subs_by_key.get(key)
-        if sub is None:
+        # A dead shape may have been re-subscribed under the same key.
+        if self._subs_by_key.get(sub.key) is not sub:
             return
         sub.refcount -= 1
         if sub.refcount <= 0:
-            self._subs_by_key.pop(key, None)
+            self._subs_by_key.pop(sub.key, None)
             self._subs_by_id.pop(sub.query_id, None)
             sub.closed = True
             self._notify(sub)
@@ -1265,6 +1265,7 @@ class Subscription:
         self._client = client
         self._sub = sub
         self._iter_version = 0
+        self._released = False
 
     def current(self) -> Any | None:
         """Most recently delivered value, or ``None`` before the first update."""
@@ -1276,7 +1277,10 @@ class Subscription:
 
     def unsubscribe(self) -> None:
         """Drop this handle; sends the server ``unsubscribe`` when the last one leaves."""
-        self._client._decref(self._sub.key)
+        if self._released:
+            return
+        self._released = True
+        self._client._decref(self._sub)
 
     async def __aenter__(self) -> Subscription:
         return self
