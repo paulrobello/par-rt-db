@@ -232,4 +232,31 @@ class WsLifecycleTest {
         c.close()
         assertEquals("subscribe waiting=true presence=waiting", "subscribe waiting=$a presence=$p")
     }
+
+    @Test
+    fun `silent peer is detected`() = go {
+        val s = Sess()
+        val net = Net { n -> if (n == 1) s else Sess() }
+        val c = RtDbWsClient("ws://x", "app", { "t" }, opts(hb = 20), net)
+        c.connect()
+        delay(1000)
+        val n = net.dials.get()
+        c.close()
+        assertTrue(n > 1, "about 50 unanswered pings, dials=$n")
+    }
+
+    @Test
+    fun `a peer that answers pings is kept`() = go {
+        FakeWsServer().use { srv ->
+            val c = RtDbWsClient(srv.url, "app", { "t" }, opts(hb = 100, auth = 5000))
+            val d = async { c.connect() }
+            srv.next()
+            srv.send(OK)
+            d.await()
+            delay(1000)
+            val n = srv.connections
+            c.close()
+            assertEquals(1, n)
+        }
+    }
 }

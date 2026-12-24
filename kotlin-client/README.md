@@ -148,7 +148,8 @@ ws.close()
 ```
 
 A lost connection is redialed with exponential backoff and live subscriptions are
-replayed. If a redial is rejected with `UNAUTHORIZED` or `FORBIDDEN`, the client
+replayed. A connection that delivers no frame for three `heartbeatMs` intervals
+(at least 500 ms) counts as lost. If a redial is rejected with `UNAUTHORIZED` or `FORBIDDEN`, the client
 stops reconnecting: live flows fail with that `RtDbException`, later calls throw
 it, and you build a new client with a valid credential. Any other `authErr` code
 on a redial is retried, and so is a redial whose handshake (token fetch, dial

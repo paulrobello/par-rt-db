@@ -47,7 +47,7 @@ import kotlinx.serialization.json.JsonElement
 /** One `feedEvents` frame's new ops (already deduplicated, in seq order) with the server's log head. */
 data class ChangeFeedBatch(val feedEpoch: String, val ops: List<ChangeOp>, val head: Long)
 
-/** Tunables for [RtDbWsClient]. */
+/** Tunables for [RtDbWsClient]. A connection with no inbound frame for three [heartbeatMs] (at least 500 ms) is redialed. */
 data class WsOptions(
     val backoffBaseMs: Long = 500,
     val backoffMaxMs: Long = 15_000,
@@ -76,6 +76,12 @@ fun syncUrl(baseUrl: String): String {
 
 /** The server's close code for a rejected credential. */
 private const val CLOSE_AUTH_FAILED = 4401
+
+/** Heartbeat intervals without an inbound frame after which the connection is dropped. */
+private const val SILENT_BEATS = 3
+
+/** Keeps a very short heartbeat from dropping a healthy peer whose round trip outlasts three beats. */
+private const val MIN_SILENCE_MS = 500L
 
 /** A handshake rejection that condemns the credential: no redial can succeed with it. */
 private class CredentialRejected(code: ErrorCode, message: String, retryAfter: Double? = null) :
@@ -269,12 +275,16 @@ class RtDbWsClient(
 
     /** Reads frames until the socket ends; returns the loss reason. */
     private suspend fun pump(c: WsSession): Throwable {
+        val silenceMs = (options.heartbeatMs.coerceAtMost(Long.MAX_VALUE / SILENT_BEATS) * SILENT_BEATS).coerceAtLeast(MIN_SILENCE_MS)
         try {
-            for (text in c.incoming) {
+            while (true) {
+                // Every ping is answered, so this much silence means the peer is gone.
+                val frame = withTimeoutOrNull(silenceMs) { c.incoming.receiveCatching() }
+                    ?: return WsClosedException(1006, "no frame from the server in $silenceMs ms")
+                val text = frame.getOrNull() ?: return frame.exceptionOrNull() ?: WsClosedException(1006, "connection closed")
                 val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { continue }
                 dispatch(msg)
             }
-            return WsClosedException(1006, "connection closed")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {

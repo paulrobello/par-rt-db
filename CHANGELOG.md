@@ -50,6 +50,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin `presence` collected while reconnecting waits for the replay** (F20): the failed join send ended the flow.
 
+- **Kotlin detects a silent peer** (F21): the heartbeat ignored missing pongs and only noticed an already-closed socket. A connection with no inbound frame for three heartbeat intervals is now redialed.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

@@ -77,7 +77,12 @@ class FakeWsServer : AutoCloseable {
                 0x9 -> writeFrame(o, 0xA, payload)
                 0x1, 0x0 -> {
                     msg.write(payload)
-                    if (fin) { received.add(msg.toString(Charsets.UTF_8)); msg.reset() }
+                    if (fin) {
+                        val text = msg.toString(Charsets.UTF_8)
+                        msg.reset()
+                        received.add(text)
+                        if (text == """{"type":"ping"}""") writeFrame(o, 0x1, """{"type":"pong"}""".toByteArray())
+                    }
                 }
             }
         }
