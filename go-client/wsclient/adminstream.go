@@ -40,7 +40,8 @@ type AdminStreamFrame struct {
 
 // AdminStreamEvent is one channel delivery from StreamAdmin: exactly one of
 // Frame or Err is non-nil. Err is terminal — the stream ends after it
-// (close 4401: the credential stopped validating mid-stream, SEC-006).
+// (close 4401: the credential stopped validating mid-stream, SEC-006; or a
+// reconnect handshake rejected with 401/403).
 type AdminStreamEvent struct {
 	Frame *AdminStreamFrame
 	Err   error
@@ -81,11 +82,12 @@ func NewAdminStreamClient(baseURL, adminKey string) *AdminStreamClient {
 // GET /admin/ops/recent.
 //
 // Terminal errors arrive as AdminStreamEvent{Err} and end the stream: a
-// close 4401 (credential revoked mid-stream) is UNAUTHORIZED and is NOT
-// retried — a revoked key is not a transient blip. Transport loss and
-// unexpected closes reconnect on the wsclient's exponential backoff and
-// continue streaming (every reconnect replays up to 200 ring events, so
-// duplicates after a blip are expected). Cancel ctx to stop; the channel
+// close 4401 (credential revoked mid-stream) is UNAUTHORIZED, and a
+// reconnect rejected with 401/403 is UNAUTHORIZED/FORBIDDEN. Neither is
+// retried — a revoked key is not a transient blip. Transport loss,
+// unexpected closes, and any other failed redial reconnect on the
+// wsclient's exponential backoff and continue streaming (every reconnect
+// replays up to 200 ring events, so duplicates after a blip are expected). Cancel ctx to stop; the channel
 // closes when the stream ends. A rejected initial handshake (401/403 or
 // another non-101 status) is returned from this call itself as the client
 // error type, classified by status like rust upgrade_error: 401 →
@@ -115,24 +117,22 @@ func (c *AdminStreamClient) StreamAdmin(ctx context.Context, db, table *string) 
 				}})
 				return
 			}
-			// Transport loss or unexpected close: reconnect on backoff.
-			if !sleepCtx(ctx, backoff) {
-				return
-			}
-			backoff *= 2
-			if backoff > streamBackoffMax {
-				backoff = streamBackoffMax
-			}
-			tr, err = adminDial(ctx, wsURL, c.adminKey)
-			if err != nil {
-				if status := dialStatus(err); status == 401 || status == 403 {
-					sendEvent(ctx, ch, AdminStreamEvent{Err: &rtdberrors.RtDbError{
-						Code:    rtdberrors.CodeUnauthorized,
-						Message: "admin stream upgrade rejected with status " + strconv.Itoa(status),
-					}})
+			// Transport loss or unexpected close: redial on backoff.
+			for {
+				if !sleepCtx(ctx, backoff) {
 					return
 				}
-				continue
+				backoff = min(backoff*2, streamBackoffMax)
+				tr, err = adminDial(ctx, wsURL, c.adminKey)
+				if err == nil {
+					break
+				}
+				// adminDial returns an RtDbError only for a rejected key.
+				var rejected *rtdberrors.RtDbError
+				if errors.As(err, &rejected) {
+					sendEvent(ctx, ch, AdminStreamEvent{Err: rejected})
+					return
+				}
 			}
 			backoff = streamBackoffBase
 		}
@@ -144,6 +144,8 @@ func (c *AdminStreamClient) StreamAdmin(ctx context.Context, db, table *string) 
 // unparseable frames are skipped (never fatal), and sends respect ctx so a
 // consumer that stopped reading cannot leak the goroutine.
 func streamLoop(ctx context.Context, tr *websocket.Conn, ch chan<- AdminStreamEvent) error {
+	// A cancel that lands outside Read leaves the conn open otherwise.
+	defer func() { _ = tr.CloseNow() }()
 	for {
 		_, data, err := tr.Read(ctx)
 		if err != nil {
@@ -163,6 +165,8 @@ func streamLoop(ctx context.Context, tr *websocket.Conn, ch chan<- AdminStreamEv
 // body-envelope decode needs the handshake body — coder/websocket keeps
 // only the status, so classification never depends on it).
 func adminDial(ctx context.Context, wsURL, token string) (*websocket.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	hdr := http.Header{}
 	hdr.Set("Authorization", "Bearer "+token)
 	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
@@ -179,6 +183,7 @@ func adminDial(ctx context.Context, wsURL, token string) (*websocket.Conn, error
 		}
 		return nil, fmt.Errorf("admin stream connect failed: %w", err)
 	}
+	conn.SetReadLimit(readLimit)
 	return conn, nil
 }
 

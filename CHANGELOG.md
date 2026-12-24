@@ -25,6 +25,8 @@ references in server entries are relative to `server/src/`.
 
 - **ts-client bounds `getToken`**: a token callback that never settled left the client `connecting` forever, on redials too. The 15 s handshake deadline now covers the callback, and an attempt that exceeds it is retried with backoff. A prompt that can take longer than 15 s must finish before `connect()`, or `getToken` is called again.
 
+- **Go admin stream survives a failed redial**: a reconnect that failed with anything but 401/403 crashed the process with a nil pointer. It now keeps retrying, ends with `UNAUTHORIZED`/`FORBIDDEN` when the key is rejected, gives each dial 15 s, reads frames over 32 KiB, and closes its connection when it stops.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed
