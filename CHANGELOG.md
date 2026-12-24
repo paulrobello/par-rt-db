@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **The Python client's `update_token` can edit the owner scope alone** (IMP-097 follow-up): `tables` is now optional. Omitted leaves the allowlist unchanged, and `None` or `[]` removes the restriction. Positional calls are unaffected.
+
 - **Editing a result from the Python in-memory engine no longer changes later replays** (PY-F18): a keyed replay returned the cached list itself. The cache is now copied in and out.
 
 - **The Python in-memory engine treats an empty idempotency key as no key** (PY-F14), like the server: a second mutation under `""` replayed the first, or raised `IDEMPOTENCY_MISMATCH`.

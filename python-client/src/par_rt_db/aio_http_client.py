@@ -773,7 +773,11 @@ class RtDbAsyncHttpClient(_HttpClientBase):
         await self._admin_executor.run(_op_revoke_token(token_id))
 
     async def update_token(
-        self, token_id: str, tables: list[str], *, owner: str | None | object = _UNSET
+        self,
+        token_id: str,
+        tables: list[str] | None | object = _UNSET,
+        *,
+        owner: str | None | object = _UNSET,
     ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → ``TokenInfo`` (async).
 
