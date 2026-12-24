@@ -1217,6 +1217,10 @@ subscriptions.
   behavior is unchanged. A cache may keep the response only until `exp`. A
   bearer-authorized
   `GET /api/storage/{db}/{id}/signed-url` mints them.
+- **Owner-scoped tokens** (PA-008) reach only blobs whose `owner_id` is their
+  scope or their own `machine:{token_id}`, on every authed route
+  (`enforce_scoped_blob`). `storage::list` applies the same rule in SQL, so
+  paging counts visible rows only.
 - **HTTP `Range` requests** (ENH-016, `serve_bytes` in `http_api/storage.rs`):
   `Range: bytes=...` → `206 Partial Content` with `Content-Range`/
   `Content-Length` + `Accept-Ranges: bytes`; out-of-bounds → `416 Range Not

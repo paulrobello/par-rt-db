@@ -488,3 +488,180 @@ async fn patch_owner_sets_clears_and_leaves_absent_untouched() {
     assert_eq!(status, StatusCode::OK, "clear: {body}");
     assert_eq!(body.get("owner"), None, "cleared scope is absent: {body}");
 }
+
+impl Harness {
+    async fn upload(&self, token: &str, body: &str) -> String {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}/api/storage/{}", self.addr, self.name))
+            .bearer_auth(token)
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("upload");
+        let (status, body) = split(resp).await;
+        assert_eq!(status, StatusCode::OK, "upload: {body}");
+        body["id"].as_str().expect("id").to_string()
+    }
+
+    async fn blob_status(&self, method: reqwest::Method, token: &str, path: &str) -> StatusCode {
+        reqwest::Client::new()
+            .request(
+                method,
+                format!("http://{}/api/storage/{}/{path}", self.addr, self.name),
+            )
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("blob request")
+            .status()
+    }
+
+    async fn blob_ids(&self, token: &str, query: &str) -> Vec<String> {
+        let resp = reqwest::Client::new()
+            .get(format!(
+                "http://{}/api/storage/{}{query}",
+                self.addr, self.name
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("list");
+        let (status, body) = split(resp).await;
+        assert_eq!(status, StatusCode::OK, "list: {body}");
+        body["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .map(|f| f["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+}
+
+/// Blobs follow the owner scope on every route: list, serve, metadata,
+/// signed-URL mint and delete.
+#[tokio::test]
+async fn scoped_token_reaches_only_its_scopes_blobs() {
+    use reqwest::Method;
+    let h = harness(json!({ "tables": { "docs": owner_table() } })).await;
+    let alice = h.mint(json!([]), Some("alice")).await;
+    let alice_reminted = h.mint(json!([]), Some("alice")).await;
+    let bob = h.mint(json!([]), Some("bob")).await;
+    let legacy = h.mint(json!([]), None).await;
+
+    let mine = h.upload(&alice, "alice blob").await;
+    let bobs = h.upload(&bob, "bob blob").await;
+    let machine = h.upload(&legacy, "machine blob").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/admin/db/{}/storage", h.addr, h.name))
+        .bearer_auth("test-admin-key")
+        .body("unowned blob")
+        .send()
+        .await
+        .expect("admin upload");
+    let (status, body) = split(resp).await;
+    assert_eq!(status, StatusCode::OK, "admin upload: {body}");
+    let unowned = body["id"].as_str().expect("id").to_string();
+
+    for token in [&alice, &alice_reminted] {
+        assert_eq!(h.blob_ids(token, "").await, std::slice::from_ref(&mine));
+        for path in [
+            mine.clone(),
+            format!("{mine}/metadata"),
+            format!("{mine}/signed-url"),
+        ] {
+            assert_eq!(
+                h.blob_status(Method::GET, token, &path).await,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        for foreign in [&bobs, &machine, &unowned] {
+            for path in [
+                foreign.to_string(),
+                format!("{foreign}/metadata"),
+                format!("{foreign}/signed-url"),
+            ] {
+                assert_eq!(
+                    h.blob_status(Method::GET, token, &path).await,
+                    StatusCode::FORBIDDEN,
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                h.blob_status(Method::DELETE, token, foreign).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    // An unscoped token keeps its db-wide reads and its old delete rule.
+    let mut all = h.blob_ids(&legacy, "").await;
+    all.sort();
+    let mut want = vec![mine.clone(), bobs.clone(), machine.clone(), unowned.clone()];
+    want.sort();
+    assert_eq!(all, want);
+    assert_eq!(
+        h.blob_status(Method::DELETE, &legacy, &unowned).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.blob_status(Method::DELETE, &alice_reminted, &mine).await,
+        StatusCode::OK
+    );
+    assert!(h.blob_ids(&alice, "").await.is_empty());
+}
+
+/// Hidden blobs neither shorten a page nor shift the offset.
+#[tokio::test]
+async fn scoped_blob_pages_skip_hidden_rows() {
+    let h = harness(json!({ "tables": { "docs": owner_table() } })).await;
+    let alice = h.mint(json!([]), Some("alice")).await;
+    let bob = h.mint(json!([]), Some("bob")).await;
+    let mut mine = Vec::new();
+    for i in 0..3 {
+        mine.push(h.upload(&alice, &format!("alice {i}")).await);
+        h.upload(&bob, &format!("bob {i}")).await;
+    }
+    let mut paged = Vec::new();
+    for offset in 0..3 {
+        let page = h
+            .blob_ids(&alice, &format!("?limit=1&offset={offset}"))
+            .await;
+        assert_eq!(page.len(), 1, "offset {offset}");
+        paged.extend(page);
+    }
+    paged.sort();
+    mine.sort();
+    assert_eq!(paged, mine);
+}
+
+/// A token given a scope after it uploaded keeps those uploads.
+#[tokio::test]
+async fn token_scoped_later_keeps_its_own_uploads() {
+    let h = harness(json!({ "tables": { "docs": owner_table() } })).await;
+    let resp = admin_post(
+        h.addr,
+        "/admin/mint-token",
+        json!({ "db": h.name, "name": "t" }),
+    )
+    .await;
+    let (_, minted) = split(resp).await;
+    let token = minted["token"].as_str().expect("token");
+    let early = h.upload(token, "before the scope").await;
+    let (_, listed) = split(admin_get(h.addr, &format!("/admin/tokens?db={}", h.name)).await).await;
+    let id = listed["tokens"][0]["id"].as_str().expect("token id");
+    let resp = reqwest::Client::new()
+        .patch(format!("http://{}/admin/token/{id}", h.addr))
+        .bearer_auth("test-admin-key")
+        .json(&json!({ "owner": "alice" }))
+        .send()
+        .await
+        .expect("patch");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let late = h.upload(token, "after the scope").await;
+    let mut ids = h.blob_ids(token, "").await;
+    ids.sort();
+    let mut want = vec![early, late];
+    want.sort();
+    assert_eq!(ids, want);
+}

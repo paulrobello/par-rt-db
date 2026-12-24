@@ -39,7 +39,7 @@ pub(super) async fn admin_storage_list(
         return Err(RtDbError::not_found("unknown database"));
     }
     storage::ensure_table_cached(&state.pool, &db).await?;
-    let files = storage::list(&state.pool, &db, 1000, 0).await?;
+    let files = storage::list(&state.pool, &db, storage::ListVisibility::All, 1000, 0).await?;
     Ok(Json(AdminStorageListResponse { files }))
 }
 

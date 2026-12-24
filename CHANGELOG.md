@@ -19,6 +19,8 @@ references in server entries are relative to `server/src/`.
 
 - **Migrations now write to the change feed**: `POST /admin/db/{db}/migrate` logged nothing, so `GET /api/db/{db}/changes` and `feedSubscribe` consumers kept documents of a dropped table and stale copies of rewritten ones. Each rewritten document is now logged with its new body and each document of a dropped table as a delete. An owner-scoped token also gets the delete when a migration drops the table, drops the `ownerField` or gives the row to another owner.
 
+- **Owner-scoped tokens are confined to their own files**: such a token could list, read and sign every blob in the database and delete unowned ones. It now reaches only blobs of its `owner` or its own uploads, on every storage route and for share grants, and its uploads belong to that `owner`. `GET /api/storage/{db}` also skips hidden files before paging, so pages are no longer short.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

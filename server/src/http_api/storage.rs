@@ -74,7 +74,13 @@ pub(crate) async fn upload_handler(
     // references held by consumers survive token churn.
     let owner_id: Option<String> = match &principal {
         Principal::User { user_id, .. } => Some(user_id.clone()),
-        Principal::Machine { token_id, .. } => Some(format!("machine:{token_id}")),
+        // PA-008: an owner-scoped upload belongs to the scope, as an inserted
+        // row does, so a re-minted token of the same owner still reaches it.
+        Principal::Machine {
+            owner_scope: Some(scope),
+            ..
+        } => Some(scope.clone()),
+        Principal::Machine { token_id, .. } => Some(machine_owner(token_id)),
     };
     // ENH-021: stream the request body straight into the chunked storage path.
     // 1 MiB at a time is resident — N concurrent uploads is N × 1 MiB, not N ×
@@ -427,7 +433,40 @@ fn public_cache_control(signed_exp_ms: Option<i64>) -> String {
     }
 }
 
-/// Per-row READ authorization: `blob_owner == None` allows every caller;
+/// The self-describing owner stamp of an unscoped machine token's uploads.
+fn machine_owner(token_id: &str) -> String {
+    format!("machine:{token_id}")
+}
+
+/// PA-008: the only blob owners an owner-scoped token may reach, for reads and
+/// deletes alike: its scope, and what it uploaded itself before it was scoped.
+/// `None` for every other principal. Unowned and other machines' blobs are out
+/// of scope, matching the refusal of tables without an `ownerField`.
+fn scoped_blob_owners(principal: &Principal) -> Option<[String; 2]> {
+    match principal {
+        Principal::Machine {
+            token_id,
+            owner_scope: Some(scope),
+            ..
+        } => Some([scope.clone(), machine_owner(token_id)]),
+        _ => None,
+    }
+}
+
+/// The rule for an owner-scoped token, `None` when `principal` is not one.
+fn enforce_scoped_blob(
+    principal: &Principal,
+    blob_owner: &Option<String>,
+) -> Option<Result<(), RtDbError>> {
+    let owners = scoped_blob_owners(principal)?;
+    Some(match blob_owner {
+        Some(owner) if owners.contains(owner) => Ok(()),
+        _ => Err(RtDbError::forbidden("not the blob owner")),
+    })
+}
+
+/// Per-row READ authorization. An owner-scoped token is held to
+/// [`scoped_blob_owners`]. Otherwise `blob_owner == None` allows every caller;
 /// machine-owned rows (the self-describing `machine:` owner prefix, which
 /// OAuth user ids never carry) stay db-open to readers of every principal
 /// class, so a user reading a machine's blob keeps working, while user-owned
@@ -438,6 +477,9 @@ pub(crate) fn enforce_blob_owner(
     principal: &Principal,
     blob_owner: &Option<String>,
 ) -> Result<(), RtDbError> {
+    if let Some(verdict) = enforce_scoped_blob(principal, blob_owner) {
+        return verdict;
+    }
     match (blob_owner, principal) {
         (None, _) => Ok(()),
         (Some(_), Principal::Machine { .. }) => Ok(()),
@@ -452,17 +494,19 @@ pub(crate) fn enforce_blob_owner(
 /// (`machine:{token_id}`), an OAuth user only its own. Serve/metadata keep the
 /// db-open semantics of `enforce_blob_owner` (references held by consumers
 /// survive token churn). `None`-owner rows (pre-fix machine uploads, admin
-/// uploads) stay deletable by any db-scoped principal — legacy data, unchanged.
+/// uploads) stay deletable by any db-scoped principal — legacy data, unchanged —
+/// except an owner-scoped token, held to [`scoped_blob_owners`].
 fn enforce_blob_deletion(
     principal: &Principal,
     blob_owner: &Option<String>,
 ) -> Result<(), RtDbError> {
+    if let Some(verdict) = enforce_scoped_blob(principal, blob_owner) {
+        return verdict;
+    }
     match (blob_owner, principal) {
         (None, _) => Ok(()),
         (Some(owner), Principal::User { user_id, .. }) if owner == user_id => Ok(()),
-        (Some(owner), Principal::Machine { token_id, .. })
-            if *owner == format!("machine:{token_id}") =>
-        {
+        (Some(owner), Principal::Machine { token_id, .. }) if *owner == machine_owner(token_id) => {
             Ok(())
         }
         _ => Err(RtDbError::forbidden("not the blob owner")),
@@ -946,7 +990,8 @@ pub(crate) struct StorageListResponse {
 /// route (`authed` + rate limit). Per-file visibility follows the
 /// serve/metadata owner semantics (`enforce_blob_owner`): rows the principal
 /// could not fetch via `/metadata` are EXCLUDED rather than 403ing the whole
-/// listing — one foreign row must not fail an orphan sweep. `owner_id` never
+/// listing — one foreign row must not fail an orphan sweep. The exclusion runs
+/// in SQL, so hidden rows neither shorten a page nor shift `offset`. `owner_id` never
 /// serializes (`#[serde(skip)]`), matching the metadata route's redaction.
 pub(crate) async fn storage_list_handler(
     State(state): State<Arc<AppState>>,
@@ -959,11 +1004,13 @@ pub(crate) async fn storage_list_handler(
     storage::ensure_table_cached(&state.pool, &db).await?;
     let limit = parse_page_limit(&q)?;
     let offset = parse_page_offset(&q)?;
-    let files: Vec<storage::FileMeta> = storage::list(&state.pool, &db, limit, offset)
-        .await?
-        .into_iter()
-        .filter(|meta| enforce_blob_owner(&principal, &meta.owner_id).is_ok())
-        .collect();
+    let scoped = scoped_blob_owners(&principal);
+    let visible = match (&scoped, &principal) {
+        (Some(owners), _) => storage::ListVisibility::Owners(owners),
+        (None, Principal::User { user_id, .. }) => storage::ListVisibility::User(user_id),
+        (None, Principal::Machine { .. }) => storage::ListVisibility::All,
+    };
+    let files = storage::list(&state.pool, &db, visible, limit, offset).await?;
     Ok(Json(StorageListResponse { files }))
 }
 

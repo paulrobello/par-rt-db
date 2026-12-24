@@ -851,6 +851,17 @@ pub async fn get_meta(pool: &PgPool, db: &str, id: &str) -> Result<Option<FileMe
     Ok(row.map(storage_meta_to_file_meta))
 }
 
+/// Which rows [`list`] returns: the SQL form of the serve route's
+/// `enforce_blob_owner`, which must admit exactly the same rows.
+#[derive(Debug, Clone, Copy)]
+pub enum ListVisibility<'a> {
+    All,
+    /// Unowned, machine-owned and this user's own blobs.
+    User(&'a str),
+    /// Only blobs carrying one of these owners.
+    Owners(&'a [String]),
+}
+
 /// Lists file metadata in a database, newest-first, `limit` rows starting at
 /// `offset` (stable while no files are uploaded between pages). The `limit`
 /// ceiling of 1000 keeps a huge store from OOMing the operator listing surface
@@ -861,19 +872,34 @@ pub async fn get_meta(pool: &PgPool, db: &str, id: &str) -> Result<Option<FileMe
 pub async fn list(
     pool: &PgPool,
     db: &str,
+    visible: ListVisibility<'_>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<FileMeta>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    // Every arm names `$3`: Postgres cannot type a bound parameter no clause uses.
+    let (condition, owners): (&str, Vec<&str>) = match visible {
+        ListVisibility::All => ("$3::text[] IS NOT NULL", Vec::new()),
+        ListVisibility::User(user_id) => (
+            "owner_id IS NULL OR owner_id LIKE 'machine:%' OR owner_id = ANY($3)",
+            vec![user_id],
+        ),
+        ListVisibility::Owners(owners) => (
+            "owner_id = ANY($3)",
+            owners.iter().map(String::as_str).collect(),
+        ),
+    };
     let rows: Vec<StorageMetaRow> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT id, sha256, size, content_type, created_at, owner_id
          FROM \"{schema}\".storage
-         ORDER BY created_at DESC
+         WHERE {condition}
+         ORDER BY created_at DESC, id DESC
          LIMIT $1 OFFSET $2"
     )))
     .bind(limit)
     .bind(offset)
+    .bind(owners)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(storage_meta_to_file_meta).collect())
