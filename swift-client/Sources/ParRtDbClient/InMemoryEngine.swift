@@ -149,7 +149,7 @@ public final class InMemoryRtDbClient: MigrationStore {
     private let randomFn: @Sendable () -> Double
     var schema: SchemaDef?
     var tables: [String: RowStore] = [:]
-    private var idempotency: [String: [JSONValue]] = [:]
+    private var idempotency: [String: (fingerprint: JSONValue, results: [JSONValue])] = [:]
     private var subs: [EngineSubscription] = []
     var schedules: [String: ScheduledJob] = [:]
     private var scheduleOrder: [String] = []
@@ -326,12 +326,22 @@ public final class InMemoryRtDbClient: MigrationStore {
     }
 
     /// Executes a transaction and returns one result per step, in order
-    /// (store.ts `mutate`); `idempotencyKey` replays a cached result.
+    /// (store.ts `mutate`). A known `idempotencyKey` replays the cached result
+    /// for an equal transaction and throws `IDEMPOTENCY_MISMATCH` for a
+    /// different one.
     public func mutate(
         _ txn: Transaction, idempotencyKey: String? = nil
     ) throws -> [StepResult] {
+        let fingerprint = try idempotencyKey.map { _ in try idempotencyFingerprint(txn) }
         if let idempotencyKey, let cached = idempotency[idempotencyKey] {
-            return try cached.map(parseStepResult)
+            guard cached.fingerprint == fingerprint else {
+                throw RtDbError(
+                    code: .idempotencyMismatch,
+                    message: "idempotency key '\(idempotencyKey)' was already used "
+                        + "with a different payload"
+                )
+            }
+            return try cached.results.map(parseStepResult)
         }
         if readOnly {
             throw RtDbError(
@@ -341,8 +351,8 @@ public final class InMemoryRtDbClient: MigrationStore {
             )
         }
         let results = try executeTransaction(txn)
-        if let idempotencyKey {
-            idempotency[idempotencyKey] = results
+        if let idempotencyKey, let fingerprint {
+            idempotency[idempotencyKey] = (fingerprint, results)
         }
         return try results.map(parseStepResult)
     }

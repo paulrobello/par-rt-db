@@ -327,40 +327,17 @@ pub fn is_idempotency_replay(err: &RtDbError) -> bool {
     err.code == ErrorCode::Internal && err.message == IDEMPOTENCY_REPLAY_MSG
 }
 
-/// IMP-004: the request fingerprint stored alongside an idempotency key —
-/// the canonical serialization of the parsed transaction, so the same
+/// IMP-004: the request fingerprint stored alongside an idempotency key — the
+/// hash of [`par_rt_db_core::engine::idempotency_fingerprint`], so the same
 /// logical payload hashes identically on every replica and every replay.
 /// A key reused with a DIFFERENT fingerprint is `IDEMPOTENCY_MISMATCH`,
 /// never a stale replay.
 pub(crate) fn idempotency_payload_hash(txn: &Transaction) -> Result<String, RtDbError> {
-    let mut canonical = serde_json::to_value(txn).map_err(|err| {
+    let canonical = par_rt_db_core::engine::idempotency_fingerprint(txn).map_err(|err| {
         tracing::error!(error = %err, "failed to serialize transaction for fingerprinting");
         RtDbError::internal("failed to fingerprint transaction")
     })?;
-    canonicalize_numbers(&mut canonical);
-    Ok(crate::db::sha256_hex(&canonical.to_string()))
-}
-
-/// IMP-016: rewrites every integral float (`1.0`, `1e0`) as the integer it
-/// equals, so numerically equal JSON numbers fingerprint identically. Floats
-/// past 2^53 keep their float form, because they no longer map to one
-/// integer.
-fn canonicalize_numbers(value: &mut serde_json::Value) {
-    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
-    match value {
-        serde_json::Value::Number(n) => {
-            if let Some(f) = n.as_f64()
-                && n.is_f64()
-                && f.fract() == 0.0
-                && f.abs() < MAX_EXACT
-            {
-                *n = serde_json::Number::from(f as i64);
-            }
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(canonicalize_numbers),
-        serde_json::Value::Object(map) => map.values_mut().for_each(canonicalize_numbers),
-        _ => {}
-    }
+    Ok(crate::db::sha256_hex(&canonical))
 }
 
 /// The `IDEMPOTENCY_MISMATCH` envelope (IMP-004). `raw_key` is the caller's

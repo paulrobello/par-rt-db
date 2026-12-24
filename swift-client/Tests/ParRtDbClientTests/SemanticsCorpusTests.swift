@@ -175,6 +175,10 @@ struct SemanticsCase: Sendable, CustomStringConvertible {
     let pushErrorCode: String?
     let opQuery: JSONValue?
     let opTxn: JSONValue?
+    /// Runs `opTxn` under this idempotency key.
+    var opIdempotencyKey: String?
+    /// Runs first under the same key, so `opTxn` is the key's reuse.
+    var opPriorTxn: JSONValue?
     let opMigrate: JSONValue?
     /// nil only on a `pushError` case (which asserts the push, not a result).
     let expect: JSONValue?
@@ -291,7 +295,9 @@ private func loadCase(stem: String) throws -> SemanticsCase {
     }
     return try SemanticsCase(
         stem: stem, schema: schema, seed: seed, pushErrorCode: nil,
-        opQuery: op["query"], opTxn: op["txn"], opMigrate: op["migrate"],
+        opQuery: op["query"], opTxn: op["txn"],
+        opIdempotencyKey: op["idempotencyKey"]?.stringValue, opPriorTxn: op["priorTxn"],
+        opMigrate: op["migrate"],
         expect: required(object, "expect", stem),
         unordered: object["unordered"]?.boolValue ?? false,
         normalize: stringList(object["normalize"], "\(stem): normalize"),
@@ -627,7 +633,7 @@ private func executeOp(
             return .failure(RtDbError(code: .badRequest, message: "malformed transaction: \(error)"))
         }
         do {
-            return try .success(stepResultsJSON(client.mutate(txn)))
+            return try .success(stepResultsJSON(client.mutate(txn, idempotencyKey: corpusCase.opIdempotencyKey)))
         } catch let error as RtDbError {
             return .failure(error)
         }
@@ -700,6 +706,21 @@ private func armFreezeIfCase(_ client: InMemoryRtDbClient, _ corpusCase: Semanti
     client.readOnly = true
 }
 
+/// Bind the case's idempotency key to `op.priorTxn` before the op reuses it.
+private func runPriorTxnIfCase(
+    _ client: InMemoryRtDbClient, _ corpusCase: SemanticsCase, _ ids: [String: String]
+) throws {
+    guard let priorJson = corpusCase.opPriorTxn else { return }
+    guard let key = corpusCase.opIdempotencyKey else {
+        throw CorpusFailure("\(corpusCase.stem): op.priorTxn requires op.idempotencyKey")
+    }
+    let prior = try decodeWire(
+        Transaction.self, substitute(priorJson, ids, corpusCase.stem),
+        "\(corpusCase.stem): op.priorTxn"
+    )
+    _ = try client.mutate(prior, idempotencyKey: key)
+}
+
 /// A pushError case asserts the push itself fails with the pinned code
 /// (only the code, never the message) — nothing else executes. A schema that
 /// fails typed decoding (RT-066) is this client's push-time BAD_REQUEST.
@@ -746,6 +767,7 @@ private func runCase(_ corpusCase: SemanticsCase) throws {
     let tableNames = corpusCase.schema.tables.keys.sorted()
     let singleTable = tableNames.count == 1 ? tableNames[0] : nil
     let ids = try seedClient(client, corpusCase, singleTable)
+    try runPriorTxnIfCase(client, corpusCase, ids)
     armFreezeIfCase(client, corpusCase)
 
     let expect = try {

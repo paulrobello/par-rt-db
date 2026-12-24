@@ -27,16 +27,26 @@ internal class StepOut(val result: StepResult, val written: List<String> = empty
 
 /**
  * Executes [txn] atomically and returns one [StepResult] per step. A previously seen [mutId]
- * short-circuits with the cached results. Subscriber callbacks run after the lock is released.
+ * short-circuits with the cached results when [txn] is equal, and fails with
+ * IDEMPOTENCY_MISMATCH when it differs. Subscriber callbacks run after the lock is released.
  */
 fun applyTxn(s: Store, txn: Transaction, mutId: String?): List<StepResult> {
     var failure: RtDbException? = null
     var results: List<StepResult> = emptyList()
     val fires: List<NotifyFire>
+    val fingerprint = if (mutId.isNullOrEmpty()) "" else idempotencyFingerprint(txn)
     s.lock.lock()
     try {
         if (!mutId.isNullOrEmpty()) {
-            s.idempotency[mutId]?.let { return it }
+            s.idempotency[mutId]?.let {
+                if (it.fingerprint != fingerprint) {
+                    throw RtDbException(
+                        ErrorCode.IDEMPOTENCY_MISMATCH,
+                        "idempotency key '$mutId' was already used with a different payload",
+                    )
+                }
+                return it.results
+            }
         }
         if (s.readOnly) {
             throw RtDbException(
@@ -46,7 +56,7 @@ fun applyTxn(s: Store, txn: Transaction, mutId: String?): List<StepResult> {
         }
         try {
             results = executeTransaction(s, txn)
-            if (!mutId.isNullOrEmpty()) s.idempotency[mutId] = results
+            if (!mutId.isNullOrEmpty()) s.idempotency[mutId] = IdempotentResult(fingerprint, results)
         } catch (e: RtDbException) {
             failure = e
         }

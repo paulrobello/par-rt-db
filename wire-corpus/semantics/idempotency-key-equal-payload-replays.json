@@ -1,0 +1,70 @@
+{
+  "name": "idempotency-key-equal-payload-replays",
+  "$comment": "IMP-004/IMP-016: the same key with an equal transaction replays the first result and writes nothing. The payloads differ only in ways the fingerprint ignores: 1 versus 1.0 and object key order. The count of 1 proves the second transaction did not run.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "title": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_order",
+            "fields": [
+              "order"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "idempotencyKey": "k1",
+    "priorTxn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "tasks",
+          "doc": {
+            "title": "first",
+            "order": 1
+          }
+        }
+      ]
+    },
+    "txn": {
+      "steps": [
+        {
+          "table": "tasks",
+          "op": "insert",
+          "doc": {
+            "order": 1.0,
+            "title": "first"
+          }
+        }
+      ]
+    }
+  },
+  "expect": [
+    {}
+  ],
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "tasks",
+      "count": true
+    },
+    "expect": 1
+  }
+}

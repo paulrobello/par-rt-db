@@ -52,8 +52,9 @@ type Store struct {
 	autoIncrementCounters map[string]int64
 	// idCounter is the monotonic suffix of minted ids (see newIDLocked).
 	idCounter uint64
-	// mutID -> cached results; the idempotency short-circuit.
-	idempotency map[string][]wire.StepResult
+	// mutID -> transaction fingerprint and cached results; the idempotency
+	// short-circuit.
+	idempotency map[string]idempotentResult
 	// readOnly is the per-database read-only freeze (server
 	// PATCH /admin/db/{db}/readonly). While set, ApplyTxn fails with
 	// READ_ONLY after the idempotency-replay lookup; queries are unaffected.
@@ -95,7 +96,7 @@ func NewStore() *Store {
 		tables:                map[string]*TableDef{},
 		docs:                  map[rowKey]*StoredRow{},
 		autoIncrementCounters: map[string]int64{},
-		idempotency:           map[string][]wire.StepResult{},
+		idempotency:           map[string]idempotentResult{},
 		storage:               map[string]*StoredBlob{},
 	}
 }

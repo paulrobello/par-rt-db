@@ -722,6 +722,24 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def _canonicalize_numbers(value: Any) -> Any:
+    """Integral floats below 2^53 as ints, so ``1`` and ``1.0`` fingerprint
+    identically (server ``canonicalize_numbers``)."""
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
+        return int(value)
+    if isinstance(value, list):
+        return [_canonicalize_numbers(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _canonicalize_numbers(v) for k, v in value.items()}
+    return value
+
+
+def _idempotency_fingerprint(txn: Transaction) -> str:
+    """The text an idempotency key is bound to (server
+    ``idempotency_fingerprint``)."""
+    return _canonical(_canonicalize_numbers(txn.model_dump(by_alias=True, mode="json")))
+
+
 def _strip_doc_version(doc: dict[str, Any]) -> dict[str, Any]:
     """One result doc minus its volatile ``_version`` — the diff-comparison
     view only; pushed payloads always carry ``_version``."""
@@ -1560,8 +1578,9 @@ class _InMemoryStoreCore:
         # server's `nextval` is non-transactional, so a rolled-back txn still
         # consumes its number (monotonic, not gap-free) — same here.
         self._auto_counters: dict[str, int] = {}
-        # mut_id -> cached results (idempotency short-circuit).
-        self._idempotency: dict[str, list[StepResult]] = {}
+        # mut_id -> (transaction fingerprint, cached results), the idempotency
+        # short-circuit.
+        self._idempotency: dict[str, tuple[str, list[StepResult]]] = {}
         # Per-database read-only freeze (server ``PATCH /admin/db/{db}/readonly``).
         # While set, ``mutate`` fails with ``READ_ONLY`` after the
         # idempotency-replay lookup; queries are unaffected.
@@ -1674,13 +1693,20 @@ class _InMemoryStoreCore:
 
     def mutate(self, txn: Transaction, mut_id: str | None = None) -> list[StepResult]:
         """Execute a transaction and return one :class:`StepResult` per step, in
-        order. A ``mut_id`` seen before short-circuits with the cached results
-        (idempotency). On any step error the whole txn rolls back atomically and
-        reactive subscriptions see nothing."""
+        order. A ``mut_id`` seen before with an equal transaction short-circuits
+        with the cached results (idempotency); with a different transaction it
+        raises ``IDEMPOTENCY_MISMATCH``. On any step error the whole txn rolls
+        back atomically and reactive subscriptions see nothing."""
+        fingerprint = "" if mut_id is None else _idempotency_fingerprint(txn)
         if mut_id is not None:
             cached = self._idempotency.get(mut_id)
             if cached is not None:
-                return cached
+                if cached[0] != fingerprint:
+                    raise RtDbError(
+                        ErrorCode.IDEMPOTENCY_MISMATCH,
+                        f"idempotency key '{mut_id}' was already used with a different payload",
+                    )
+                return cached[1]
         # Per-database read-only freeze (corpus ``dbReadOnly`` cases): mirrors
         # the server committer's Mutate arm — the gate sits after the
         # idempotency-replay lookup.
@@ -1692,7 +1718,7 @@ class _InMemoryStoreCore:
             )
         results = self._execute_transaction(txn)
         if mut_id is not None:
-            self._idempotency[mut_id] = list(results)
+            self._idempotency[mut_id] = (fingerprint, list(results))
         return results
 
     def _execute_transaction(self, txn: Transaction) -> list[StepResult]:

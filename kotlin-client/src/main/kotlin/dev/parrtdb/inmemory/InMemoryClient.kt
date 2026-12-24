@@ -68,7 +68,7 @@ public class InMemoryClient(opts: InMemoryOptions = InMemoryOptions()) {
     /** Runs a one-shot query. */
     public fun query(q: Query): JsonElement = evalQuery(store, q)
 
-    /** Executes [txn] atomically; a repeated [idempotencyKey] replays the first results. */
+    /** Executes [txn] atomically; a repeated [idempotencyKey] replays the first results, or fails if [txn] differs. */
     public fun mutate(txn: Transaction, idempotencyKey: String? = null): List<StepResult> = applyTxn(store, txn, idempotencyKey)
 
     /** Plans and applies a declarative migration; with [dryRun] nothing commits. */

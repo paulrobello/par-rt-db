@@ -306,7 +306,7 @@ export class InMemoryRtDbClient {
    * Monotonic from 1; absent until the first stamp (a table that declares
    * no `autoIncrementField` never touches it). */
   private readonly autoCounters = new Map<string, bigint>();
-  private readonly idempotency = new Map<string, unknown[]>();
+  private readonly idempotency = new Map<string, { fingerprint: string; results: unknown[] }>();
   private readonly subs: Subscription[] = [];
   private readonly schedules = new Map<string, ScheduledJob>();
   private readonly workflows = new Map<string, WorkflowRun>();
@@ -470,10 +470,18 @@ export class InMemoryRtDbClient {
     },
   ): Promise<StepResult[]> {
     const idempotencyKey = opts?.idempotencyKey ?? opts?.mutId;
+    // JS has one number type, so `1` and `1.0` already share a canonical form.
+    const fingerprint = idempotencyKey ? canonical(txn) : "";
     if (idempotencyKey) {
       const cached = this.idempotency.get(idempotencyKey);
       if (cached) {
-        return parseStepResults(clone(cached));
+        if (cached.fingerprint !== fingerprint) {
+          throw new RtDbError(
+            "IDEMPOTENCY_MISMATCH",
+            `idempotency key '${idempotencyKey}' was already used with a different payload`,
+          );
+        }
+        return parseStepResults(clone(cached.results));
       }
     }
     if (this.readOnly) {
@@ -484,7 +492,7 @@ export class InMemoryRtDbClient {
     }
     const results = this.executeTransaction(txn);
     if (idempotencyKey) {
-      this.idempotency.set(idempotencyKey, clone(results));
+      this.idempotency.set(idempotencyKey, { fingerprint, results: clone(results) });
     }
     return parseStepResults(results);
   }

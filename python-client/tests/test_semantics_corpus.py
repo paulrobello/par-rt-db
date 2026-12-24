@@ -336,6 +336,12 @@ def _run_case(case: dict[str, Any]) -> None:
             )
             ids[label] = first["id"]
 
+    idempotency_key = case.get("op", {}).get("idempotencyKey")
+    if "priorTxn" in case.get("op", {}):
+        assert idempotency_key is not None, f"{name}: op.priorTxn requires op.idempotencyKey"
+        prior = Mutation.model_validate(_substitute(case["op"]["priorTxn"], ids, name))
+        client.mutate(prior, idempotency_key)
+
     # A frozen-db case arms the engine's freeze AFTER seeding (the seeds are
     # pre-freeze writes; the op runs against the frozen engine). Mirrors the
     # server runner's `dbReadOnly` handling.
@@ -370,7 +376,7 @@ def _run_case(case: dict[str, Any]) -> None:
                 raise AssertionError(f"{name}: unexpected malformed transaction: {err}") from err
             return
         try:
-            results = client.mutate(txn)
+            results = client.mutate(txn, idempotency_key)
         except RtDbError as err:
             if not expects_error:
                 raise AssertionError(

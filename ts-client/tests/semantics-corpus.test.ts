@@ -59,7 +59,15 @@ interface SemanticsCase {
   /** Present only on non-`pushError` cases (a `pushError` case's push IS the
    * whole case — no seed/op/then/expect). */
   seed?: unknown[];
-  op: { query?: QueryJson; txn?: TransactionJson; migrate?: MigrateRequestJson };
+  op: {
+    query?: QueryJson;
+    txn?: TransactionJson;
+    /** Runs `txn` under this idempotency key. */
+    idempotencyKey?: string;
+    /** Runs first under the same key, so `txn` is the key's reuse. */
+    priorTxn?: TransactionJson;
+    migrate?: MigrateRequestJson;
+  };
   expect?: unknown;
   /** Asserts the schema PUSH fails with this error code (code only, never the
    * message). A `pushError` case carries no seed/op/then/expect. */
@@ -344,6 +352,15 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
     }
   }
 
+  const idempotencyKey = caseData.op.idempotencyKey;
+  if (caseData.op.priorTxn !== undefined) {
+    if (idempotencyKey === undefined) {
+      throw new Error(`${caseName}: op.priorTxn requires op.idempotencyKey`);
+    }
+    const prior = substitute(caseData.op.priorTxn, ids, caseName) as TransactionJson;
+    await client.mutate(prior, { idempotencyKey });
+  }
+
   // A frozen-db case arms the engine's freeze AFTER seeding (the seeds are
   // pre-freeze writes; the op runs against the frozen engine).
   if (caseData.dbReadOnly === true) {
@@ -360,7 +377,7 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
   if (caseData.op.txn !== undefined) {
     const txn = substitute(caseData.op.txn, ids, caseName) as TransactionJson;
     try {
-      opResult = await client.mutate(txn);
+      opResult = await client.mutate(txn, idempotencyKey === undefined ? {} : { idempotencyKey });
     } catch (err) {
       if (expectErr === undefined) {
         throw new Error(

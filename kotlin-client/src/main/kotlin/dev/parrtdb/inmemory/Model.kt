@@ -143,7 +143,7 @@ class Store {
     internal var docs = LinkedHashMap<RowKey, StoredRow>()
     internal val autoIncrementCounters = HashMap<String, Long>()
     internal var idCounter = 0L
-    internal val idempotency = HashMap<String, List<StepResult>>()
+    internal val idempotency = HashMap<String, IdempotentResult>()
     internal var readOnly = false
     internal var scheduledJobs = ArrayList<ScheduledJob>()
     internal val subscribers = ArrayList<StoreSubscription>()

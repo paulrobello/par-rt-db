@@ -411,6 +411,20 @@ async fn run_case(case_name: &str, case: &Value) {
     let expects_error = expect.pointer("/error/code").is_some();
     let case_keys = normalize_keys(case, &DEFAULT_NORMALIZE.map(|s| s.to_string()), case_name);
 
+    let idempotency_key = case.pointer("/op/idempotencyKey").and_then(Value::as_str);
+    if let Some(prior_json) = case.pointer("/op/priorTxn") {
+        assert!(
+            idempotency_key.is_some(),
+            "{case_name}: op.priorTxn requires op.idempotencyKey"
+        );
+        let prior: Transaction = serde_json::from_value(substitute(prior_json, &ids, case_name))
+            .unwrap_or_else(|e| panic!("{case_name}: op.priorTxn does not parse: {e}"));
+        client
+            .mutate(&prior, idempotency_key)
+            .await
+            .unwrap_or_else(|e| panic!("{case_name}: op.priorTxn: {e:?}"));
+    }
+
     // A frozen-db case arms the engine's freeze here — after seeding (the
     // seeds are pre-freeze writes), before the op.
     if frozen {
@@ -434,7 +448,7 @@ async fn run_case(case_name: &str, case: &Value) {
                 return;
             }
         };
-        match client.mutate(&txn, None).await {
+        match client.mutate(&txn, idempotency_key).await {
             Ok(results) => serde_json::to_value(&results).expect("serialize step results"),
             Err(e) => {
                 if !expects_error {

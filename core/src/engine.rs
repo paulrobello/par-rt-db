@@ -44,6 +44,38 @@ pub fn transaction_deadline(txn: &Transaction) -> Result<Option<i64>, String> {
     Ok(earliest)
 }
 
+/// The text an idempotency key is bound to: the parsed transaction serialized
+/// with sorted object keys and with integral floats written as integers, so
+/// the same logical payload yields the same text everywhere. A key reused with
+/// a different fingerprint is `IDEMPOTENCY_MISMATCH`, never a replay.
+pub fn idempotency_fingerprint(txn: &Transaction) -> Result<String, serde_json::Error> {
+    let mut canonical = serde_json::to_value(txn)?;
+    canonicalize_numbers(&mut canonical);
+    Ok(canonical.to_string())
+}
+
+/// IMP-016: rewrites every integral float (`1.0`, `1e0`) as the integer it
+/// equals, so numerically equal JSON numbers fingerprint identically. Floats
+/// past 2^53 keep their float form, because they no longer map to one
+/// integer.
+fn canonicalize_numbers(value: &mut serde_json::Value) {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+    match value {
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && n.is_f64()
+                && f.fract() == 0.0
+                && f.abs() < MAX_EXACT
+            {
+                *n = serde_json::Number::from(f as i64);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(canonicalize_numbers),
+        serde_json::Value::Object(map) => map.values_mut().for_each(canonicalize_numbers),
+        _ => {}
+    }
+}
+
 /// Compares `old` to `new` and rejects any destructive change: a removed
 /// table, a removed field, a changed field type (except a safe literal-union
 /// widening — see [`is_widening_of`]), a removed index, or a changed index

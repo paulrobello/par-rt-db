@@ -33,14 +33,26 @@ const (
 )
 
 // ApplyTxn executes a transaction atomically and returns one StepResult per
-// step, in order. A mutID that has been seen before short-circuits with the
-// cached results. The Go mirror of rust mutate + execute_transaction.
+// step, in order. A mutID seen before with an equal transaction short-circuits
+// with the cached results; with a different one it fails with
+// IDEMPOTENCY_MISMATCH. The Go mirror of rust mutate + execute_transaction.
 func ApplyTxn(s *Store, txn wire.Transaction, mutID string) ([]wire.StepResult, error) {
+	var fingerprint string
+	if mutID != "" {
+		var err error
+		if fingerprint, err = idempotencyFingerprint(txn); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	if mutID != "" {
 		if cached, ok := s.idempotency[mutID]; ok {
 			s.mu.Unlock()
-			return cached, nil
+			if cached.fingerprint != fingerprint {
+				return nil, rtdberrors.New(rtdberrors.CodeIdempotencyMismatch,
+					"idempotency key '"+mutID+"' was already used with a different payload")
+			}
+			return cached.results, nil
 		}
 	}
 	// Per-database read-only freeze (corpus dbReadOnly cases): mirrors the
@@ -53,7 +65,7 @@ func ApplyTxn(s *Store, txn wire.Transaction, mutID string) ([]wire.StepResult, 
 	}
 	results, err := executeTransaction(s, txn)
 	if err == nil && mutID != "" {
-		s.idempotency[mutID] = results
+		s.idempotency[mutID] = idempotentResult{fingerprint: fingerprint, results: results}
 	}
 	// Subscriber callbacks flush OUTSIDE the lock (rust fires outside the
 	// borrow): a re-entering callback would self-deadlock the mutex.

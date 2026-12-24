@@ -15,6 +15,10 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **In-memory engines (all six clients)** answer `IDEMPOTENCY_MISMATCH` when an idempotency key is reused with a different transaction, as the server does; they replayed the first transaction's result. An equal transaction still replays, including one that differs only in `1` versus `1.0` or in object key order. The fingerprint text moved from the server into `par_rt_db_core::engine::idempotency_fingerprint`, unchanged, so the server and the Rust client share it. Semantics cases gain `op.idempotencyKey` and `op.priorTxn`, and `error-idempotency-key-different-payload` and `idempotency-key-equal-payload-replays` pin the rule in all seven runners.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

@@ -97,6 +97,7 @@ object SemanticsRunner {
         val ids = HashMap<String, String>()
         seed(client, name, root["seed"], singleTable, ids)
 
+        runPriorTxn(client, name, root["op"] as? JsonObject, ids)
         if ((root["dbReadOnly"] as? JsonPrimitive)?.content == "true") client.setReadOnly(true)
 
         val expect = root["expect"] ?: fail(name, "missing expect")
@@ -195,6 +196,15 @@ object SemanticsRunner {
             fail(name, "query does not parse: ${e.message}")
         }
 
+    private fun idempotencyKey(op: JsonObject): String? = (op["idempotencyKey"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    /** Binds the case's idempotency key to `op.priorTxn` before the op reuses it. */
+    private fun runPriorTxn(client: InMemoryClient, name: String, op: JsonObject?, ids: Map<String, String>) {
+        val raw = op?.get("priorTxn") ?: return
+        val key = idempotencyKey(op) ?: fail(name, "op.priorTxn requires op.idempotencyKey")
+        client.mutate(Transaction.fromJson(substitute(raw, ids, null)), key)
+    }
+
     private fun executeOp(client: InMemoryClient, name: String, op: JsonObject, ids: Map<String, String>): JsonElement {
         op["txn"]?.let { raw ->
             val txn =
@@ -203,7 +213,7 @@ object SemanticsRunner {
                 } catch (e: WireException) {
                     throw RtDbException(ErrorCode.BAD_REQUEST, "malformed transaction: ${e.message}")
                 }
-            return stepResultsToWire(client.mutate(txn))
+            return stepResultsToWire(client.mutate(txn, idempotencyKey(op)))
         }
         op["query"]?.let { raw ->
             var prev: String? = null

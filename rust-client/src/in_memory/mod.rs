@@ -372,9 +372,10 @@ pub struct InMemoryRtDbClient {
     /// Counter for storage-upload id minting (`f{++counter}` per
     /// `ts-client/src/in_memory.ts:647`).
     id_counter: u64,
-    /// `mut_id` → cached results. `mutate` reads/writes it for its idempotency
-    /// short-circuit; `push_schema` merges additively and does not clear it.
-    idempotency: HashMap<String, Vec<StepResult>>,
+    /// `mut_id` → (transaction fingerprint, cached results). `mutate`
+    /// reads/writes it for its idempotency short-circuit; `push_schema` merges
+    /// additively and does not clear it.
+    idempotency: HashMap<String, (String, Vec<StepResult>)>,
     /// Scheduled jobs (one-shot + cron). `tick` drains due non-paused entries
     /// by re-running `txn` through `execute_transaction`.
     schedules: Vec<ScheduledJob>,
@@ -628,11 +629,25 @@ impl InMemoryRtDbClient {
         txn: &Transaction,
         mut_id: Option<&str>,
     ) -> Result<Vec<StepResult>, RtDbError> {
-        if let Some(mid) = mut_id
-            && let Some(cached) = self.idempotency.get(mid)
-        {
-            return Ok(cached.clone());
-        }
+        let keyed = match mut_id {
+            Some(mid) => {
+                let fingerprint = par_rt_db_core::engine::idempotency_fingerprint(txn)
+                    .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
+                if let Some((stored, cached)) = self.idempotency.get(mid) {
+                    if *stored != fingerprint {
+                        return Err(RtDbError::new(
+                            ErrorCode::IdempotencyMismatch,
+                            format!(
+                                "idempotency key '{mid}' was already used with a different payload"
+                            ),
+                        ));
+                    }
+                    return Ok(cached.clone());
+                }
+                Some((mid, fingerprint))
+            }
+            None => None,
+        };
         // Per-database read-only freeze (corpus `dbReadOnly` cases): mirrors
         // the server committer's Mutate arm — the gate sits after the
         // idempotency-replay lookup.
@@ -644,8 +659,9 @@ impl InMemoryRtDbClient {
             ));
         }
         let results = self.execute_transaction(txn)?;
-        if let Some(mid) = mut_id {
-            self.idempotency.insert(mid.to_string(), results.clone());
+        if let Some((mid, fingerprint)) = keyed {
+            self.idempotency
+                .insert(mid.to_string(), (fingerprint, results.clone()));
         }
         Ok(results)
     }

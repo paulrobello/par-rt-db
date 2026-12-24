@@ -147,6 +147,9 @@ func RunSemanticsCase(tb caseTB, c *SemanticsCase) {
 		tb.Fatalf("%s: %v", name, err)
 	}
 
+	if err := runPriorTxn(tb, client, name, c.Raw["op"], ids); err != nil {
+		tb.Fatalf("%s: op.priorTxn: %v", name, err)
+	}
 	// A frozen-db case arms the engine's freeze AFTER seeding (the seeds are
 	// pre-freeze writes; the op runs against the frozen engine). Mirrors the
 	// server runner's dbReadOnly handling.
@@ -410,6 +413,38 @@ func parseSeedEntry(raw json.RawMessage, singleTable string) (table string, doc 
 	return singleTable, obj, "", nil
 }
 
+// runPriorTxn binds op.idempotencyKey to op.priorTxn before the op reuses the
+// key; a case without op.priorTxn is a no-op.
+func runPriorTxn(tb caseTB, client *inmemory.Client, name string, opRaw json.RawMessage, ids map[string]string) error {
+	tb.Helper()
+	var op struct {
+		IdempotencyKey string          `json:"idempotencyKey"`
+		PriorTxn       json.RawMessage `json:"priorTxn"`
+	}
+	if len(opRaw) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(opRaw, &op); err != nil {
+		return err
+	}
+	if len(op.PriorTxn) == 0 {
+		return nil
+	}
+	if op.IdempotencyKey == "" {
+		return fmt.Errorf("requires op.idempotencyKey")
+	}
+	tv, err := substituteJSON(mustValue(tb, name, op.PriorTxn), ids)
+	if err != nil {
+		return err
+	}
+	var prior wire.Transaction
+	if err := json.Unmarshal([]byte(Canonical(tv)), &prior); err != nil {
+		return err
+	}
+	_, err = client.Mutate(nil, prior, op.IdempotencyKey)
+	return err
+}
+
 // executeOp dispatches the query / txn / migrate op (README step 3-5).
 func executeOp(tb caseTB, client *inmemory.Client, store *inmemory.Store, name string, fields map[string]json.RawMessage, ids map[string]string) (wire.JSONValue, error) {
 	tb.Helper()
@@ -422,7 +457,13 @@ func executeOp(tb caseTB, client *inmemory.Client, store *inmemory.Store, name s
 		if err := json.Unmarshal([]byte(Canonical(tv)), &txn); err != nil {
 			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, fmt.Sprintf("%s: malformed transaction: %v", name, err))
 		}
-		results, err := client.Mutate(nil, txn, "")
+		var idempotencyKey string
+		if keyRaw, ok := fields["idempotencyKey"]; ok {
+			if err := json.Unmarshal(keyRaw, &idempotencyKey); err != nil {
+				tb.Fatalf("%s: op.idempotencyKey does not parse: %v", name, err)
+			}
+		}
+		results, err := client.Mutate(nil, txn, idempotencyKey)
 		if err != nil {
 			return nil, err
 		}

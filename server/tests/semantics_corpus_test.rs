@@ -491,6 +491,33 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
     let expects_error = expect.pointer("/error/code").is_some();
     let case_keys = normalize_keys(case, &DEFAULT_NORMALIZE.map(|s| s.to_string()), case_name);
 
+    // A keyed case goes through the committer, the only path that reads the
+    // dedup table. `op.priorTxn` binds the key before the op reuses it.
+    let idempotency_key = case.pointer("/op/idempotencyKey").and_then(Value::as_str);
+    let keyed = if idempotency_key.is_some() {
+        Some(test_state().await)
+    } else {
+        None
+    };
+    if let Some(prior_json) = case.pointer("/op/priorTxn") {
+        let state = keyed
+            .as_ref()
+            .unwrap_or_else(|| panic!("{case_name}: op.priorTxn requires op.idempotencyKey"));
+        let prior: Transaction = serde_json::from_value(substitute(prior_json, &ids, case_name))
+            .unwrap_or_else(|e| panic!("{case_name}: op.priorTxn does not parse: {e}"));
+        state
+            .realtime
+            .committers
+            .mutate(
+                &db_name,
+                idempotency_key.map(str::to_string),
+                prior,
+                principal.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{case_name}: op.priorTxn: {e:?}"));
+    }
+
     // A frozen-db case arms the real flag column after seeding (the seeds are
     // pre-freeze writes) and the txn path mirrors the committer's Mutate arm:
     // consult the same `db::is_read_only` gate helper the arm consults and
@@ -531,7 +558,22 @@ pub async fn run_case(pool: &sqlx::PgPool, case_name: &str, case: &Value) {
             assert_error_code(&e, expect, case_name);
             return; // a frozen op has no `then` follow-up
         }
-        match execute_txn(pool, &db_name, &schema, &txn, &principal, None).await {
+        let executed = match &keyed {
+            Some(state) => {
+                state
+                    .realtime
+                    .committers
+                    .mutate(
+                        &db_name,
+                        idempotency_key.map(str::to_string),
+                        txn,
+                        principal.clone(),
+                    )
+                    .await
+            }
+            None => execute_txn(pool, &db_name, &schema, &txn, &principal, None).await,
+        };
+        match executed {
             Ok(outcome) => Value::Array(outcome.results),
             Err(e) => {
                 if !expects_error {
