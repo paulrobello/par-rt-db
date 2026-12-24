@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import Counter
 
+import pytest
 import websockets
 
 from par_rt_db import AfterMs, Mutation
@@ -17,6 +18,19 @@ BIG = "x" * 6_000_000
 
 def txn(name):
     return Mutation.builder().insert("items", {"name": name}).build()
+
+
+async def _wait_send_blocked(client, timeout=3.0):
+    """Wait until the send lock is actually held (the real socket buffer filled).
+    A real loopback cannot be forced to block within a fixed sleep, so if it
+    never blocks within `timeout` the test cannot prove its point -> skip, never
+    fail (the deterministic coverage is test_ws_review_r7.py's fake-conn version)."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        if client._send_lock.locked():
+            return
+        await asyncio.sleep(0.02)
+    pytest.skip("send never blocked on the loopback buffer; see the fake-conn test")
 
 
 async def serve(resume, seen, *, abort_first=False):
@@ -53,8 +67,7 @@ async def test_real_calls_during_flush_sent_once():
     await asyncio.sleep(0)
     await client.connect()
     await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED)
-    await asyncio.sleep(0.3)
-    assert client._send_lock.locked(), "send is not blocked; the test proves nothing"
+    await _wait_send_blocked(client)
     tasks.append(asyncio.create_task(client.schedule(txn("job"), AfterMs(ms=1000))))
     await asyncio.sleep(0.1)
     resume.set()
@@ -74,8 +87,7 @@ async def test_real_mutate_blocked_then_dropped_settles():
     await client.connect()
     await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED)
     tasks = [asyncio.create_task(client.mutate(txn(BIG))) for _ in range(4)]
-    await asyncio.sleep(0.3)
-    assert client._send_lock.locked(), "send is not blocked; the test proves nothing"
+    await _wait_send_blocked(client)
     resume.set()
     await asyncio.sleep(2)
     done = [t.done() for t in tasks]
