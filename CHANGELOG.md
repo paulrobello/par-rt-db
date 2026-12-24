@@ -15,6 +15,8 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-23
+
 ### Fixed
 
 - **Swift client: an unencodable mutation, schedule or workflow call now throws `BAD_REQUEST`** (F10): a value JSON cannot carry, such as `.double(.nan)`, was queued, and every flush treated the encoding failure as a dead socket, reconnecting at a constant rate forever.
@@ -2636,7 +2638,8 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/paulrobello/par-rt-db/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/paulrobello/par-rt-db/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/paulrobello/par-rt-db/compare/v1.0.5...v1.1.0
 [1.0.5]: https://github.com/paulrobello/par-rt-db/compare/v1.0.4...v1.0.5
