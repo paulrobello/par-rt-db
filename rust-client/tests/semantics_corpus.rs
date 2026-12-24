@@ -412,6 +412,7 @@ async fn run_case(case_name: &str, case: &Value) {
     let case_keys = normalize_keys(case, &DEFAULT_NORMALIZE.map(|s| s.to_string()), case_name);
 
     let idempotency_key = case.pointer("/op/idempotencyKey").and_then(Value::as_str);
+    let mut prior_result = Value::Null;
     if let Some(prior_json) = case.pointer("/op/priorTxn") {
         assert!(
             idempotency_key.is_some(),
@@ -419,10 +420,11 @@ async fn run_case(case_name: &str, case: &Value) {
         );
         let prior: Transaction = serde_json::from_value(substitute(prior_json, &ids, case_name))
             .unwrap_or_else(|e| panic!("{case_name}: op.priorTxn does not parse: {e}"));
-        client
+        let results = client
             .mutate(&prior, idempotency_key)
             .await
             .unwrap_or_else(|e| panic!("{case_name}: op.priorTxn: {e:?}"));
+        prior_result = serde_json::to_value(&results).expect("serialize step results");
     }
 
     // A frozen-db case arms the engine's freeze here — after seeding (the
@@ -432,95 +434,111 @@ async fn run_case(case_name: &str, case: &Value) {
     }
 
     // Execute the op. Error cases assert the code and stop (no `then`).
-    let op_result: Value = if let Some(txn_json) = case.pointer("/op/txn") {
-        let txn: Transaction = match serde_json::from_value(substitute(txn_json, &ids, case_name)) {
-            Ok(txn) => txn,
-            Err(error) => {
-                assert!(
-                    expects_error,
-                    "{case_name}: unexpected malformed transaction: {error}"
-                );
-                assert_error_code(
-                    &RtDbError::new(ErrorCode::BadRequest, error.to_string()),
-                    expect,
-                    case_name,
-                );
-                return;
-            }
-        };
-        match client.mutate(&txn, idempotency_key).await {
-            Ok(results) => serde_json::to_value(&results).expect("serialize step results"),
-            Err(e) => {
-                if !expects_error {
-                    panic!(
-                        "{case_name}: unexpected txn error ({:?}): {}",
-                        e.code, e.message
-                    );
+    let op_result: Option<Value> = 'op: {
+        Some(if let Some(txn_json) = case.pointer("/op/txn") {
+            let txn: Transaction =
+                match serde_json::from_value(substitute(txn_json, &ids, case_name)) {
+                    Ok(txn) => txn,
+                    Err(error) => {
+                        assert!(
+                            expects_error,
+                            "{case_name}: unexpected malformed transaction: {error}"
+                        );
+                        assert_error_code(
+                            &RtDbError::new(ErrorCode::BadRequest, error.to_string()),
+                            expect,
+                            case_name,
+                        );
+                        return;
+                    }
+                };
+            match client.mutate(&txn, idempotency_key).await {
+                Ok(results) => serde_json::to_value(&results).expect("serialize step results"),
+                Err(e) => {
+                    if !expects_error {
+                        panic!(
+                            "{case_name}: unexpected txn error ({:?}): {}",
+                            e.code, e.message
+                        );
+                    }
+                    assert_error_code(&e, expect, case_name);
+                    break 'op None; // `then` still runs
                 }
-                assert_error_code(&e, expect, case_name);
-                return; // a failed op has no `then` follow-up
             }
-        }
-    } else if case.pointer("/op/query").is_some() {
-        match execute_query(
-            &client,
-            case.pointer("/op/query")
-                .expect("op.query presence checked above")
-                .clone(),
-            &ids,
-            case_name,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                if !expects_error {
-                    panic!(
-                        "{case_name}: unexpected query error ({:?}): {}",
-                        e.code, e.message
-                    );
+        } else if case.pointer("/op/query").is_some() {
+            match execute_query(
+                &client,
+                case.pointer("/op/query")
+                    .expect("op.query presence checked above")
+                    .clone(),
+                &ids,
+                case_name,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if !expects_error {
+                        panic!(
+                            "{case_name}: unexpected query error ({:?}): {}",
+                            e.code, e.message
+                        );
+                    }
+                    assert_error_code(&e, expect, case_name);
+                    break 'op None; // `then` still runs
                 }
-                assert_error_code(&e, expect, case_name);
-                return; // a failed op has no `then` follow-up
             }
-        }
-    } else if let Some(migrate_json) = case.pointer("/op/migrate") {
-        // The admin MigrateRequest wire shape (`{directives, dryRun}`),
-        // routed to the engine's migrate_schema (the InMemoryMigrate port):
-        // directive fold + derived-schema validation, then apply — persisted
-        // for real, or rolled back on `dryRun`. A follow-up `then` reads
-        // against the derived schema + data effects (the engine's live
-        // schema was swapped by the migrate).
-        let req: MigrateRequestOwned =
-            serde_json::from_value(substitute(migrate_json, &ids, case_name))
-                .unwrap_or_else(|e| panic!("{case_name}: op.migrate does not parse: {e}"));
-        match client.migrate_schema(&req.directives, req.dry_run) {
-            Ok(result) => serde_json::to_value(&result).expect("serialize MigrateResult"),
-            Err(e) => {
-                if !expects_error {
-                    panic!(
-                        "{case_name}: unexpected migrate error ({:?}): {}",
-                        e.code, e.message
-                    );
+        } else if let Some(migrate_json) = case.pointer("/op/migrate") {
+            // The admin MigrateRequest wire shape (`{directives, dryRun}`),
+            // routed to the engine's migrate_schema (the InMemoryMigrate port):
+            // directive fold + derived-schema validation, then apply — persisted
+            // for real, or rolled back on `dryRun`. A follow-up `then` reads
+            // against the derived schema + data effects (the engine's live
+            // schema was swapped by the migrate).
+            let req: MigrateRequestOwned =
+                serde_json::from_value(substitute(migrate_json, &ids, case_name))
+                    .unwrap_or_else(|e| panic!("{case_name}: op.migrate does not parse: {e}"));
+            match client.migrate_schema(&req.directives, req.dry_run) {
+                Ok(result) => serde_json::to_value(&result).expect("serialize MigrateResult"),
+                Err(e) => {
+                    if !expects_error {
+                        panic!(
+                            "{case_name}: unexpected migrate error ({:?}): {}",
+                            e.code, e.message
+                        );
+                    }
+                    assert_error_code(&e, expect, case_name);
+                    break 'op None; // `then` still runs
                 }
-                assert_error_code(&e, expect, case_name);
-                return; // a failed op has no `then` follow-up
             }
-        }
-    } else {
-        panic!("{case_name}: op must carry `query`, `txn`, or `migrate`");
+        } else {
+            panic!("{case_name}: op must carry `query`, `txn`, or `migrate`");
+        })
     };
 
-    assert!(
-        !expects_error,
-        "{case_name}: expected error {:?}, got success {op_result}",
-        expect["error"]["code"]
-    );
-    let unordered = case
-        .get("unordered")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    assert_result(case_name, op_result, case, &case_keys, unordered);
+    if let Some(op_result) = op_result {
+        assert!(
+            !expects_error,
+            "{case_name}: expected error {:?}, got success {op_result}",
+            expect["error"]["code"]
+        );
+        let unordered = case
+            .get("unordered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if case.get("expect").and_then(Value::as_str) == Some("$prior") {
+            assert!(
+                !prior_result.is_null(),
+                "{case_name}: $prior needs op.priorTxn"
+            );
+            assert_eq!(
+                op_result, prior_result,
+                "{case_name}: replay differs from priorTxn"
+            );
+        } else {
+            assert_result(case_name, op_result, case, &case_keys, unordered);
+        }
+    }
 
-    // Follow-up read after a successful op (write-then-read visibility cases).
+    // Follow-up read (write-then-read visibility, or what an error left behind).
     if let Some(then) = case.get("then") {
         let q_json = substitute(
             then.get("query")

@@ -337,10 +337,11 @@ def _run_case(case: dict[str, Any]) -> None:
             ids[label] = first["id"]
 
     idempotency_key = case.get("op", {}).get("idempotencyKey")
+    prior_result: Any = None
     if "priorTxn" in case.get("op", {}):
         assert idempotency_key is not None, f"{name}: op.priorTxn requires op.idempotencyKey"
         prior = Mutation.model_validate(_substitute(case["op"]["priorTxn"], ids, name))
-        client.mutate(prior, idempotency_key)
+        prior_result = [_step_result_json(r) for r in client.mutate(prior, idempotency_key)]
 
     # A frozen-db case arms the engine's freeze AFTER seeding (the seeds are
     # pre-freeze writes; the op runs against the frozen engine). Mirrors the
@@ -368,6 +369,8 @@ def _run_case(case: dict[str, Any]) -> None:
     # sentinel (README step 4): run the cursor-less query, take its nextCursor
     # (fail loudly if there is none), then run the real query with it —
     # `expect` describes the SECOND page.
+    failed = False
+    op_result: Any = None
     if "txn" in op:
         try:
             txn = Mutation.model_validate(_substitute(op["txn"], ids, name))
@@ -383,8 +386,9 @@ def _run_case(case: dict[str, Any]) -> None:
                     f"{name}: unexpected txn error ({err.code.value}): {err.message}"
                 ) from err
             _assert_error_code(err, expect, name)
-            return  # a failed op has no `then` follow-up
-        op_result: Any = [_step_result_json(r) for r in results]
+            failed = True
+        else:
+            op_result = [_step_result_json(r) for r in results]
     elif "migrate" in op:
         # An `op.migrate` case routes the admin MigrateRequest wire body
         # through the engine's migrate (apply-persisted unless `dryRun`, so a
@@ -406,8 +410,9 @@ def _run_case(case: dict[str, Any]) -> None:
                     f"{name}: unexpected migrate error ({err.code.value}): {err.message}"
                 ) from err
             _assert_error_code(err, expect, name)
-            return  # a failed op has no `then` follow-up
-        op_result = result.model_dump(by_alias=True, mode="json")
+            failed = True
+        else:
+            op_result = result.model_dump(by_alias=True, mode="json")
     else:
         q_json = _substitute(op["query"], ids, name)
         assert isinstance(q_json, dict), f"{name}: op.query must be an object"
@@ -429,14 +434,20 @@ def _run_case(case: dict[str, Any]) -> None:
                     f"{name}: unexpected query error ({err.code.value}): {err.message}"
                 ) from err
             _assert_error_code(err, expect, name)
-            return  # a failed op has no `then` follow-up
+            failed = True
 
-    assert not expects_error, (
-        f"{name}: expected error {expect['error']['code']}, got success {op_result!r}"
-    )
-    _assert_result(name, op_result, case, case_keys, bool(case.get("unordered", False)))
+    # A failed op already had its code asserted; `then` still runs after it.
+    if not failed:
+        assert not expects_error, (
+            f"{name}: expected error {expect['error']['code']}, got success {op_result!r}"
+        )
+        if expect == "$prior":
+            _assert_result(name, op_result, {**case, "expect": prior_result}, [], False)
+        else:
+            unordered = bool(case.get("unordered", False))
+            _assert_result(name, op_result, case, case_keys, unordered)
 
-    # Follow-up read after a successful op (write-then-read visibility cases).
+    # Follow-up read (write-then-read visibility, or what an error left behind).
     then = case.get("then")
     if then is not None:
         assert isinstance(then, dict) and "query" in then, f"{name}: then requires query"

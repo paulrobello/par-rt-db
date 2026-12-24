@@ -97,23 +97,31 @@ object SemanticsRunner {
         val ids = HashMap<String, String>()
         seed(client, name, root["seed"], singleTable, ids)
 
-        runPriorTxn(client, name, root["op"] as? JsonObject, ids)
+        val priorResult = runPriorTxn(client, name, root["op"] as? JsonObject, ids)
         if ((root["dbReadOnly"] as? JsonPrimitive)?.content == "true") client.setReadOnly(true)
 
         val expect = root["expect"] ?: fail(name, "missing expect")
         val wantErr = errorCode(expect)
         val normalize = normalizeKeys(root)
         val op = root["op"] as? JsonObject ?: fail(name, "missing op")
-        val result: JsonElement =
+        // Null once the op failed with the expected code; `then` still runs.
+        val result: JsonElement? =
             try {
                 executeOp(client, name, op, ids)
             } catch (e: RtDbException) {
                 if (wantErr == null) fail(name, "unexpected op error: $e")
                 assertCode(name, e, wantErr)
-                return Outcome.Executed
+                null
             }
-        if (wantErr != null) fail(name, "expected error $wantErr, got success ${Compare.canonical(result)}")
-        assertResult(name, result, expect, normalize, flag(root, "unordered"), flag(root, "expect_next_cursor"))
+        if (result != null) {
+            if (wantErr != null) fail(name, "expected error $wantErr, got success ${Compare.canonical(result)}")
+            if ((expect as? JsonPrimitive)?.takeIf { it.isString }?.content == "\$prior") {
+                val prior = priorResult ?: fail(name, "expect \$prior requires op.priorTxn")
+                assertResult(name, result, prior, emptyList(), false, false)
+            } else {
+                assertResult(name, result, expect, normalize, flag(root, "unordered"), flag(root, "expect_next_cursor"))
+            }
+        }
 
         (root["then"] as? JsonObject)?.let { then ->
             val q = substitute(then["query"] ?: fail(name, "then requires query"), ids, null)
@@ -199,10 +207,10 @@ object SemanticsRunner {
     private fun idempotencyKey(op: JsonObject): String? = (op["idempotencyKey"] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     /** Binds the case's idempotency key to `op.priorTxn` before the op reuses it. */
-    private fun runPriorTxn(client: InMemoryClient, name: String, op: JsonObject?, ids: Map<String, String>) {
-        val raw = op?.get("priorTxn") ?: return
+    private fun runPriorTxn(client: InMemoryClient, name: String, op: JsonObject?, ids: Map<String, String>): JsonElement? {
+        val raw = op?.get("priorTxn") ?: return null
         val key = idempotencyKey(op) ?: fail(name, "op.priorTxn requires op.idempotencyKey")
-        client.mutate(Transaction.fromJson(substitute(raw, ids, null)), key)
+        return stepResultsToWire(client.mutate(Transaction.fromJson(substitute(raw, ids, null)), key))
     }
 
     private fun executeOp(client: InMemoryClient, name: String, op: JsonObject, ids: Map<String, String>): JsonElement {

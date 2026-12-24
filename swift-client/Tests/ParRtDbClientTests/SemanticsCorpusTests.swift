@@ -709,8 +709,8 @@ private func armFreezeIfCase(_ client: InMemoryRtDbClient, _ corpusCase: Semanti
 /// Bind the case's idempotency key to `op.priorTxn` before the op reuses it.
 private func runPriorTxnIfCase(
     _ client: InMemoryRtDbClient, _ corpusCase: SemanticsCase, _ ids: [String: String]
-) throws {
-    guard let priorJson = corpusCase.opPriorTxn else { return }
+) throws -> JSONValue? {
+    guard let priorJson = corpusCase.opPriorTxn else { return nil }
     guard let key = corpusCase.opIdempotencyKey else {
         throw CorpusFailure("\(corpusCase.stem): op.priorTxn requires op.idempotencyKey")
     }
@@ -718,7 +718,7 @@ private func runPriorTxnIfCase(
         Transaction.self, substitute(priorJson, ids, corpusCase.stem),
         "\(corpusCase.stem): op.priorTxn"
     )
-    _ = try client.mutate(prior, idempotencyKey: key)
+    return try stepResultsJSON(client.mutate(prior, idempotencyKey: key))
 }
 
 /// A pushError case asserts the push itself fails with the pinned code
@@ -767,7 +767,7 @@ private func runCase(_ corpusCase: SemanticsCase) throws {
     let tableNames = corpusCase.schema.tables.keys.sorted()
     let singleTable = tableNames.count == 1 ? tableNames[0] : nil
     let ids = try seedClient(client, corpusCase, singleTable)
-    try runPriorTxnIfCase(client, corpusCase, ids)
+    let priorResult = try runPriorTxnIfCase(client, corpusCase, ids)
     armFreezeIfCase(client, corpusCase)
 
     let expect = try {
@@ -779,9 +779,9 @@ private func runCase(_ corpusCase: SemanticsCase) throws {
     let expectErr = errorCodeOf(expect)
     let caseKeys = corpusCase.normalize ?? defaultNormalize
 
-    // Execute the op. An expected-error case asserts the code and stops (no
-    // `then` follow-up); an unexpected error fails loudly.
-    let opResult: JSONValue
+    // Execute the op. An expected-error case asserts the code; an unexpected
+    // error fails loudly.
+    let opResult: JSONValue?
     switch try executeOp(client, corpusCase, ids) {
     case let .failure(error):
         guard let want = expectErr else {
@@ -790,24 +790,35 @@ private func runCase(_ corpusCase: SemanticsCase) throws {
             )
         }
         try assertErrorCode(error, want, caseName)
-        return // a failed op has no `then` follow-up
+        opResult = nil
     case let .success(value):
         opResult = value
     }
 
-    if let want = expectErr {
-        throw CorpusFailure(
-            "\(caseName): expected error \(want), got success \(opResult.debugString)"
-        )
+    if let opResult {
+        if let want = expectErr {
+            throw CorpusFailure(
+                "\(caseName): expected error \(want), got success \(opResult.debugString)"
+            )
+        }
+        if expect.stringValue == "$prior" {
+            guard let priorResult else {
+                throw CorpusFailure("\(caseName): expect $prior requires op.priorTxn")
+            }
+            try assertResult(caseName, opResult, Expectation(
+                expect: priorResult, expectNextCursor: nil, keys: [], unordered: false
+            ))
+        } else {
+            try assertResult(caseName, opResult, Expectation(
+                expect: expect,
+                expectNextCursor: corpusCase.expectNextCursor,
+                keys: caseKeys,
+                unordered: corpusCase.unordered
+            ))
+        }
     }
-    try assertResult(caseName, opResult, Expectation(
-        expect: expect,
-        expectNextCursor: corpusCase.expectNextCursor,
-        keys: caseKeys,
-        unordered: corpusCase.unordered
-    ))
 
-    // Follow-up read after a successful op (write-then-read visibility cases).
+    // Follow-up read (write-then-read visibility, or what an error left behind).
     guard let then = corpusCase.thenBlock else {
         return
     }

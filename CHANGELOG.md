@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
+
 - **An owner-scoped change feed now delivers the removal of the token's own rows** (RT-421): deletes were all omitted, so a scoped consumer kept phantom rows for good while `nextSeq` advanced past them. The log records each row's previous `ownerField` (new server-side column `changes.pre_owner`, added in place to existing databases, never serialized); deletes and reassignments away from the scope arrive as `delete` with no doc. TTL expiry on a table with `onDelete` children now reaches the change feed at all: that reaper branch published taps but wrote no log rows, and each expired row and its cascade now commit in one transaction. Deletes logged before this release stay omitted from scoped feeds.
 
 - **`upsert` no longer counts rows the caller cannot see** (RT-480): on a non-unique or partial unique index the lookup ignored `ownerField`, `authorize` and the token owner scope, so 0, 1 and 2 foreign matches answered insert, `404` and `matched multiple`. Hidden rows are now absent from the lookup and the step inserts. This changes the previous `404` for an upsert onto a hidden row on such an index; a full unique index keeps it.

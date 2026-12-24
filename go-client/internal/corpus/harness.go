@@ -147,7 +147,8 @@ func RunSemanticsCase(tb caseTB, c *SemanticsCase) {
 		tb.Fatalf("%s: %v", name, err)
 	}
 
-	if err := runPriorTxn(tb, client, name, c.Raw["op"], ids); err != nil {
+	priorResult, err := runPriorTxn(tb, client, name, c.Raw["op"], ids)
+	if err != nil {
 		tb.Fatalf("%s: op.priorTxn: %v", name, err)
 	}
 	// A frozen-db case arms the engine's freeze AFTER seeding (the seeds are
@@ -189,15 +190,17 @@ func RunSemanticsCase(tb caseTB, c *SemanticsCase) {
 		if !expectsError {
 			tb.Fatalf("%s: unexpected op error: %v", name, err)
 		}
+		// `then` still runs: it checks what the failed op left behind.
 		assertErrorCode(tb, name, err, wantErrCode)
-		return // a failed op has no then follow-up
-	}
-	if expectsError {
+	} else if expectsError {
 		tb.Fatalf("%s: expected error %s, got success %s", name, wantErrCode, Canonical(opResult))
+	} else if string(expectRaw) == `"$prior"` {
+		assertResult(tb, name, opResult, priorResult, nil, false, false)
+	} else {
+		assertResult(tb, name, opResult, expectTree, caseKeys, boolField(c.Raw, "unordered"), boolField(c.Raw, "expect_next_cursor"))
 	}
-	assertResult(tb, name, opResult, expectTree, caseKeys, boolField(c.Raw, "unordered"), boolField(c.Raw, "expect_next_cursor"))
 
-	// Follow-up read after a successful op.
+	// Follow-up read.
 	if thenRaw, ok := c.Raw["then"]; ok {
 		var then map[string]json.RawMessage
 		if err := json.Unmarshal(thenRaw, &then); err != nil {
@@ -415,34 +418,37 @@ func parseSeedEntry(raw json.RawMessage, singleTable string) (table string, doc 
 
 // runPriorTxn binds op.idempotencyKey to op.priorTxn before the op reuses the
 // key; a case without op.priorTxn is a no-op.
-func runPriorTxn(tb caseTB, client *inmemory.Client, name string, opRaw json.RawMessage, ids map[string]string) error {
+func runPriorTxn(tb caseTB, client *inmemory.Client, name string, opRaw json.RawMessage, ids map[string]string) (wire.JSONValue, error) {
 	tb.Helper()
 	var op struct {
 		IdempotencyKey string          `json:"idempotencyKey"`
 		PriorTxn       json.RawMessage `json:"priorTxn"`
 	}
 	if len(opRaw) == 0 {
-		return nil
+		return nil, nil
 	}
 	if err := json.Unmarshal(opRaw, &op); err != nil {
-		return err
+		return nil, err
 	}
 	if len(op.PriorTxn) == 0 {
-		return nil
+		return nil, nil
 	}
 	if op.IdempotencyKey == "" {
-		return fmt.Errorf("requires op.idempotencyKey")
+		return nil, fmt.Errorf("requires op.idempotencyKey")
 	}
 	tv, err := substituteJSON(mustValue(tb, name, op.PriorTxn), ids)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var prior wire.Transaction
 	if err := json.Unmarshal([]byte(Canonical(tv)), &prior); err != nil {
-		return err
+		return nil, err
 	}
-	_, err = client.Mutate(nil, prior, op.IdempotencyKey)
-	return err
+	results, err := client.Mutate(nil, prior, op.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return stepResultsToWire(results), nil
 }
 
 // executeOp dispatches the query / txn / migrate op (README step 3-5).

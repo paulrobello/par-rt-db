@@ -51,15 +51,7 @@
       ]
     }
   },
-  "expect": [
-    {}
-  ],
-  "normalize": [
-    "_id",
-    "_creationTime",
-    "_version",
-    "id"
-  ],
+  "expect": "$prior",
   "then": {
     "query": {
       "table": "tasks",

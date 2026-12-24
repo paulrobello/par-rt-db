@@ -353,12 +353,13 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
   }
 
   const idempotencyKey = caseData.op.idempotencyKey;
+  let priorResult: unknown;
   if (caseData.op.priorTxn !== undefined) {
     if (idempotencyKey === undefined) {
       throw new Error(`${caseName}: op.priorTxn requires op.idempotencyKey`);
     }
     const prior = substitute(caseData.op.priorTxn, ids, caseName) as TransactionJson;
-    await client.mutate(prior, { idempotencyKey });
+    priorResult = await client.mutate(prior, { idempotencyKey });
   }
 
   // A frozen-db case arms the engine's freeze AFTER seeding (the seeds are
@@ -374,6 +375,7 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
   // sentinel (README step 4): run the cursor-less query, take its nextCursor,
   // then run the real query with it. `expect` describes the SECOND page.
   let opResult: unknown;
+  let failed = false;
   if (caseData.op.txn !== undefined) {
     const txn = substitute(caseData.op.txn, ids, caseName) as TransactionJson;
     try {
@@ -385,7 +387,7 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
         );
       }
       assertErrorCode(err, expectErr, caseName);
-      return; // a failed op has no `then` follow-up
+      failed = true;
     }
   } else if (caseData.op.query !== undefined) {
     let q = substitute(caseData.op.query, ids, caseName) as QueryJson;
@@ -411,7 +413,7 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
         );
       }
       assertErrorCode(err, expectErr, caseName);
-      return; // a failed op has no `then` follow-up
+      failed = true;
     }
   } else if (caseData.op.migrate !== undefined) {
     // An `op.migrate` case runs the admin MigrateRequest through the engine's
@@ -429,20 +431,25 @@ async function runCase(caseName: string, caseData: SemanticsCase): Promise<void>
         );
       }
       assertErrorCode(err, expectErr, caseName);
-      return; // a failed op has no `then` follow-up
+      failed = true;
     }
   } else {
     throw new Error(`${caseName}: op must carry \`query\`, \`txn\`, or \`migrate\``);
   }
 
-  if (expectErr !== undefined) {
+  if (failed) {
+    // The code is asserted; `then` still checks what the failed op left behind.
+  } else if (expectErr !== undefined) {
     throw new Error(
       `${caseName}: expected error ${expectErr}, got success ${JSON.stringify(opResult)}`,
     );
+  } else if (caseData.expect === "$prior") {
+    assertResult(caseName, opResult, { ...caseData, expect: priorResult }, [], false);
+  } else {
+    assertResult(caseName, opResult, caseData, caseKeys, caseData.unordered ?? false);
   }
-  assertResult(caseName, opResult, caseData, caseKeys, caseData.unordered ?? false);
 
-  // Follow-up read after a successful op (write-then-read visibility cases).
+  // Follow-up read (write-then-read visibility, or what an error left behind).
   if (caseData.then !== undefined) {
     const q = substitute(caseData.then.query, ids, caseName) as QueryJson;
     const actual = await client.query({ json: q });

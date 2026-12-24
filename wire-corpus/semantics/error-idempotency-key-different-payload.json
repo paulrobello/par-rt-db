@@ -55,5 +55,12 @@
     "error": {
       "code": "IDEMPOTENCY_MISMATCH"
     }
+  },
+  "then": {
+    "query": {
+      "table": "tasks",
+      "count": true
+    },
+    "expect": 1
   }
 }
