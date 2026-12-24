@@ -40,6 +40,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin closes the session a redial opens while the client is closing** (U1).
 
+- **Kotlin `authTimeoutMs` bounds the whole handshake** (F17): only the wait for the auth reply was covered, so a hung `tokens()` or dial stopped reconnection for good. A socket that opens after the JDK transport's dial was abandoned is now aborted.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

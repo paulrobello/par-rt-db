@@ -1,5 +1,6 @@
 package dev.parrtdb.net
 
+import dev.parrtdb.transport.JdkTransport
 import dev.parrtdb.transport.WsSession
 import dev.parrtdb.transport.WsTransport
 import dev.parrtdb.wire.Query
@@ -8,12 +9,19 @@ import dev.parrtdb.wire.WireJson
 import dev.parrtdb.ws.RtDbWsClient
 import dev.parrtdb.ws.WsClosedException
 import dev.parrtdb.ws.WsOptions
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -67,5 +75,66 @@ class WsLifecycleTest {
         delay(200)
         val m = withTimeoutOrNull(1000) { runCatching { c.mutate(Transaction(emptyList())) } }
         assertTrue(r.isFailure && s.closed, "connect()=$r after close(); socket closed=${s.closed}; mutate afterwards=${m ?: "hung 1s"}")
+    }
+
+    @Test
+    fun `redial whose dial hangs is retried`() = go {
+        val s = Sess()
+        val net = Net { n -> if (n == 2) awaitCancellation() else if (n == 1) s else Sess() }
+        val c = RtDbWsClient("ws://x", "app", { "t" }, opts(), net)
+        c.connect()
+        s.drop()
+        delay(1500)
+        val n = net.dials.get()
+        c.close()
+        assertTrue(n >= 3, "dials=$n after 1.5s with authTimeoutMs=200")
+    }
+
+    /** Real JDK transport: a redial reaches a host that accepts TCP but never answers the upgrade. */
+    @Test
+    fun `jdk redial into a black hole`() = runBlocking(Dispatchers.Default) {
+        val hole = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        FakeWsServer().use { srv ->
+            val jdk = JdkTransport()
+            val dials = AtomicInteger()
+            val t = object : WsTransport {
+                override suspend fun connect(url: String, headers: Map<String, String>): WsSession =
+                    if (dials.incrementAndGet() == 2) jdk.connect("ws://127.0.0.1:${hole.localPort}/sync", headers) else jdk.connect(url, headers)
+            }
+            val c = RtDbWsClient(srv.url, "app", { "t" }, WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, authTimeoutMs = 300), t)
+            val d = async { c.connect() }
+            srv.next(); srv.send(OK); d.await()
+            srv.sendClose(1001)
+            delay(4000)
+            val n = dials.get()
+            c.close()
+            hole.close()
+            assertTrue(n >= 3, "dials=$n, 4s after the drop with authTimeoutMs=300")
+        }
+    }
+
+    /** Real JDK transport: the 101 arrives after the dial was abandoned. */
+    @Test
+    fun `a socket that opens after the handshake timeout is closed`() = go {
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { srv ->
+            val sawEof = CompletableDeferred<Boolean>()
+            thread(isDaemon = true) {
+                val s = srv.accept()
+                s.soTimeout = 5000
+                val inp = s.getInputStream()
+                val head = StringBuilder()
+                while (!head.endsWith("\r\n\r\n")) head.append(inp.read().toChar())
+                val key = Regex("(?i)Sec-WebSocket-Key:\\s*(\\S+)").find(head)!!.groupValues[1]
+                val accept = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray()))
+                Thread.sleep(600)
+                s.getOutputStream().write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n".toByteArray())
+                s.getOutputStream().flush()
+                sawEof.complete(runCatching { while (inp.read() >= 0) {} }.exceptionOrNull() !is SocketTimeoutException)
+            }
+            val c = RtDbWsClient("ws://127.0.0.1:${srv.localPort}/sync", "app", { "t" }, opts())
+            assertTrue(runCatching { c.connect() }.isFailure)
+            assertTrue(sawEof.await(), "the late socket stayed open")
+            c.close()
+        }
     }
 }

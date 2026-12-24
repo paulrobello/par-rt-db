@@ -52,6 +52,7 @@ data class WsOptions(
     val backoffBaseMs: Long = 500,
     val backoffMaxMs: Long = 15_000,
     val heartbeatMs: Long = 20_000,
+    /** Bounds one whole handshake: token fetch, dial and auth reply. */
     val authTimeoutMs: Long = 10_000,
     /**
      * Observes connection-loss and reconnect-failure reasons. A terminal credential rejection
@@ -171,30 +172,40 @@ class RtDbWsClient(
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
+    /** One handshake (token, dial, auth) bounded by [WsOptions.authTimeoutMs]; a failed one leaves no socket open. */
     private suspend fun establish(): WsSession {
-        val token = tokens()
-        val c = transport.connect(wsUrl)
+        var session: WsSession? = null
         try {
-            c.send(ClientMessage.Auth(token, db, PROTOCOL_VERSION).toJson().let { WireJson.encode(it) })
-            val first =
-                try {
-                    withTimeout(options.authTimeoutMs) { c.incoming.receive() }
-                } catch (e: WsClosedException) {
-                    if (e.code != CLOSE_AUTH_FAILED) throw e
-                    throw CredentialRejected(ErrorCode.UNAUTHORIZED, "connection closed during the auth handshake (4401)")
-                }
-            when (val m = ServerMessage.fromJson(WireJson.parse(first))) {
-                is ServerMessage.AuthOk -> return c
-                is ServerMessage.AuthErr -> {
-                    val e = m.error.toException()
-                    if (e.code != ErrorCode.UNAUTHORIZED && e.code != ErrorCode.FORBIDDEN) throw e
-                    throw CredentialRejected(e.code, e.message, e.retryAfter)
-                }
-                else -> throw WsClosedException(1002, "unexpected frame before authOk")
+            return withTimeout(options.authTimeoutMs) {
+                val token = tokens()
+                val c = transport.connect(wsUrl)
+                session = c
+                authenticate(c, token)
+                c
             }
         } catch (e: Throwable) {
-            withContext(NonCancellable) { c.close() }
+            session?.let { withContext(NonCancellable) { it.close() } }
             throw e
+        }
+    }
+
+    private suspend fun authenticate(c: WsSession, token: String) {
+        c.send(ClientMessage.Auth(token, db, PROTOCOL_VERSION).toJson().let { WireJson.encode(it) })
+        val first =
+            try {
+                c.incoming.receive()
+            } catch (e: WsClosedException) {
+                if (e.code != CLOSE_AUTH_FAILED) throw e
+                throw CredentialRejected(ErrorCode.UNAUTHORIZED, "connection closed during the auth handshake (4401)")
+            }
+        when (val m = ServerMessage.fromJson(WireJson.parse(first))) {
+            is ServerMessage.AuthOk -> return
+            is ServerMessage.AuthErr -> {
+                val e = m.error.toException()
+                if (e.code != ErrorCode.UNAUTHORIZED && e.code != ErrorCode.FORBIDDEN) throw e
+                throw CredentialRejected(e.code, e.message, e.retryAfter)
+            }
+            else -> throw WsClosedException(1002, "unexpected frame before authOk")
         }
     }
 
