@@ -215,3 +215,35 @@ async def test_mutate_blocked_in_send_when_connection_drops_settles():
         assert count(c2, "mutate") == 0
     finally:
         await client.close()
+
+
+# --- F9: iterators end on close() --------------------------------------------
+
+
+async def _drain(iterable):
+    async for _ in iterable:
+        pass
+
+
+def _iterables(client):
+    return [
+        client.subscribe(TableQuery("items").collect()),
+        client.presence("r"),
+        client.watch_changes(),
+    ]
+
+
+async def test_iterators_end_on_close():
+    client, _ = make_client(FakeConn())
+    await client.connect()
+    tasks = [asyncio.create_task(_drain(i)) for i in _iterables(client)]
+    await asyncio.sleep(0.02)
+    await client.close()
+    await asyncio.wait_for(asyncio.gather(*tasks), 1.0)
+
+
+async def test_handles_created_after_close_are_already_ended():
+    client, _ = make_client(FakeConn())
+    await client.connect()
+    await client.close()
+    await asyncio.wait_for(asyncio.gather(*(_drain(i) for i in _iterables(client))), 1.0)

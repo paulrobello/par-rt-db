@@ -340,6 +340,21 @@ class RtDbClient:
             self._task = None
         self._set_state(ConnectionState.CLOSED)
         self._reject_all_pending("client closed")
+        self._end_streams()
+
+    def _end_streams(self) -> None:
+        """Finish every subscription, presence and change-feed iterator."""
+        for sub in list(self._subs_by_id.values()):
+            sub.closed = True
+            self._notify(sub)
+        self._subs_by_key.clear()
+        self._subs_by_id.clear()
+        for room in list(self._presence_by_room.values()):
+            room.closed = True
+            self._notify_presence(room)
+        self._presence_by_room.clear()
+        for feed in list(self._feeds.values()):
+            self._close_feed(feed)
 
     # --- driver ---------------------------------------------------------
 
@@ -614,6 +629,9 @@ class RtDbClient:
 
             frame = _ClientSubscribe(query_id=qid, query=qd).model_dump_json(by_alias=True)
             sub = _Sub(query_id=qid, key=key, frame=frame, terminal=terminal, model=model, query=qd)
+            if self._state is ConnectionState.CLOSED:
+                sub.closed = True
+                return Subscription(self, sub)
             self._subs_by_key[key] = sub
             self._subs_by_id[qid] = sub
             if self._state is ConnectionState.CONNECTED:
@@ -933,6 +951,8 @@ class RtDbClient:
         replays it on ``authOk``. Handle ``.unsubscribe()`` only detaches the
         listener; call :meth:`leave_presence` to actually leave the room.
         """
+        if self._state is ConnectionState.CLOSED:
+            return Presence(self, _PresenceRoom(room=room, closed=True))
         rm = self._presence_by_room.get(room)
         if rm is None:
             rm = _PresenceRoom(room=room, join_state=state)
@@ -1086,6 +1106,9 @@ class RtDbClient:
             last_seq=since,
             epoch=feed_epoch,
         )
+        if self._state is ConnectionState.CLOSED:
+            self._close_feed(feed)
+            return ChangeFeed(self, feed)
         self._feeds[feed.feed_id] = feed
         if self._state is ConnectionState.CONNECTED:
             asyncio.get_running_loop().create_task(self._send(_feed_subscribe_frame(feed)))
