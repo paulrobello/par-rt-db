@@ -755,6 +755,17 @@ struct AdminClientTests {
         #expect(updated.owner == "bob")
     }
 
+    @Test func updateTokenOwnerOnlyOmitsTables() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["owner"], "tables must be absent: \(body)")
+            let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"tables":["t1"],"owner":"alice"}"#
+            return (200, Data(row.utf8))
+        }
+        let updated = try await makeAdminClient().updateToken("t1", owner: "alice")
+        #expect(updated.tables == ["t1"])
+    }
+
     @Test func updateTokenClearsOwnerWithExplicitNull() async throws {
         StubProtocol.handler = { request in
             let body = try jsonObjectBody(request)

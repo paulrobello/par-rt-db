@@ -2441,13 +2441,13 @@ actor GatedSendTransport: WebSocketTransport {
 }
 
 extension WsClientTests {
-    fileprivate func insertTxn(_ value: JSONValue) throws -> Transaction {
+    private func insertTxn(_ value: JSONValue) throws -> Transaction {
         try JSONDecoder().decode(
             Transaction.self,
             from: JSONEncoder().encode(
                 JSONValue.object(["steps": .array([.object([
                     "op": .string("insert"), "table": .string("items"),
-                    "doc": .object(["n": value]),
+                    "doc": .object(["n": value])
                 ])])])
             )
         )

@@ -374,15 +374,16 @@ public actor RtDbAdminClient {
         )
     }
 
-    /// `PATCH /admin/token/{tokenId}` `{tables, owner?}` → the updated token record
-    /// (the same shape `listTokens` returns per token) — an in-place full
-    /// replace of the table allowlist; an empty array is the documented
-    /// no-restriction form. `owner` is a tri-state: nil leaves the owner
+    /// `PATCH /admin/token/{tokenId}` `{tables?, owner?}` → the updated token record
+    /// (the same shape `listTokens` returns per token). A non-nil `tables` is
+    /// an in-place full replace of the table allowlist, where an empty array is
+    /// the documented no-restriction form; nil leaves it alone. At least one of
+    /// the two must be given. `owner` is a tri-state: nil leaves the owner
     /// scope alone, `.some(nil)` (JSON `null`) clears it, and a string sets
     /// it; setting or clearing revokes the token's subscriptions. The change
     /// is live on open connections.
     public func updateToken(
-        _ tokenId: String, tables: [String], owner: String?? = nil
+        _ tokenId: String, tables: [String]? = nil, owner: String?? = nil
     ) async throws -> TokenInfo {
         try await patchJson(
             "update token", "/admin/token/\(encodePath(tokenId))",
@@ -1480,7 +1481,7 @@ private struct RevokeTokenRequest: Encodable {
 }
 
 private struct UpdateTokenRequest: Encodable {
-    let tables: [String]
+    let tables: [String]?
     let owner: String??
 
     enum CodingKeys: String, CodingKey {
@@ -1489,7 +1490,7 @@ private struct UpdateTokenRequest: Encodable {
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(tables, forKey: .tables)
+        try container.encodeIfPresent(tables, forKey: .tables)
         if let owner {
             try container.encode(owner, forKey: .owner)
         }

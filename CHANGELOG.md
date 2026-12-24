@@ -21,6 +21,8 @@ references in server entries are relative to `server/src/`.
 
 - **Swift client: an empty idempotency key is now no key** (F14): in the in-memory engine a second call under `""` replayed the first result or threw `IDEMPOTENCY_MISMATCH`, where the server applies both. With `offlineQueue` on, a mutation passed `""` now gets a minted key, so its replay is deduplicated.
 
+- **Swift client: `updateToken` can edit only the owner** (IMP-097): `tables` is now optional and omitted when nil, which the server reads as unchanged; `[]` still means unrestricted.
+
 - **Swift client: `close()` during the post-auth flush no longer crashes the process** (F1): a queued mutation, schedule or workflow call whose send was in flight was removed twice (`Fatal error: Can't remove first element from an empty collection`). The call now leaves the queue before the send, and `close()` rejects it.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
