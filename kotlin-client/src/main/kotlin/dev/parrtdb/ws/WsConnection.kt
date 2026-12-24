@@ -79,7 +79,15 @@ internal class WsConnection private constructor(private val ws: WebSocket, overr
             val ch = Channel<String>(Channel.UNLIMITED)
             val builder = http.newWebSocketBuilder()
             for ((k, v) in headers) builder.header(k, v)
-            val ws = builder.buildAsync(uri, Listener(ch)).await()
+            val opening = builder.buildAsync(uri, Listener(ch))
+            // A cancellation can land after the socket opened but before this coroutine resumed.
+            val ws =
+                try {
+                    opening.await()
+                } catch (e: Throwable) {
+                    opening.whenComplete { late, _ -> late?.abort() }
+                    throw e
+                }
             return WsConnection(ws, ch)
         }
     }

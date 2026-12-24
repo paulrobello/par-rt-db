@@ -2,6 +2,9 @@ package dev.parrtdb.ws
 
 import dev.parrtdb.errors.ErrorCode
 import dev.parrtdb.errors.RtDbException
+import dev.parrtdb.transport.JdkTransport
+import dev.parrtdb.transport.WsSession
+import dev.parrtdb.transport.WsTransport
 import dev.parrtdb.wire.ChangeOp
 import dev.parrtdb.wire.ClientMessage
 import dev.parrtdb.wire.ErrorEnvelope
@@ -17,9 +20,7 @@ import dev.parrtdb.wire.WireJson
 import dev.parrtdb.wire.WorkflowInfo
 import dev.parrtdb.wire.WorkflowSpec
 import dev.parrtdb.wire.WorkflowStatus
-import dev.parrtdb.transport.JdkTransport
-import dev.parrtdb.transport.WsSession
-import dev.parrtdb.transport.WsTransport
+import java.io.IOException
 import java.net.http.HttpClient
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -29,7 +30,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -41,17 +41,18 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 
 /** One `feedEvents` frame's new ops (already deduplicated, in seq order) with the server's log head. */
 data class ChangeFeedBatch(val feedEpoch: String, val ops: List<ChangeOp>, val head: Long)
 
-/** Tunables for [RtDbWsClient]. */
+/** Tunables for [RtDbWsClient]. A connection with no inbound frame for three [heartbeatMs] (at least 500 ms) is redialed. */
 data class WsOptions(
     val backoffBaseMs: Long = 500,
     val backoffMaxMs: Long = 15_000,
     val heartbeatMs: Long = 20_000,
+    /** Bounds one whole handshake: token fetch, dial and auth reply. */
     val authTimeoutMs: Long = 10_000,
     /**
      * Observes connection-loss and reconnect-failure reasons. A terminal credential rejection
@@ -75,6 +76,12 @@ fun syncUrl(baseUrl: String): String {
 
 /** The server's close code for a rejected credential. */
 private const val CLOSE_AUTH_FAILED = 4401
+
+/** Heartbeat intervals without an inbound frame after which the connection is dropped. */
+private const val SILENT_BEATS = 3
+
+/** Keeps a very short heartbeat from dropping a healthy peer whose round trip outlasts three beats. */
+private const val MIN_SILENCE_MS = 500L
 
 /** A handshake rejection that condemns the credential: no redial can succeed with it. */
 private class CredentialRejected(code: ErrorCode, message: String, retryAfter: Double? = null) :
@@ -130,12 +137,22 @@ class RtDbWsClient(
     private val feeds = HashMap<String, Feed>()
     private val pending = HashMap<String, CompletableDeferred<ServerMessage>>()
 
-    /** Dials, authenticates and starts the manager. Throws [RtDbException] on authErr. */
+    /** Dials, authenticates and starts the manager. Throws [RtDbException] on authErr and [WsClosedException] when the handshake times out. */
     suspend fun connect() {
         synchronized(lock) { check(!closed) { "client is closed" }; check(manager == null) { "already connected" } }
         val c = establish()
-        synchronized(lock) { conn = c }
-        manager = scope.launch { run(c) }
+        val closedMeanwhile =
+            synchronized(lock) {
+                if (!closed) {
+                    conn = c
+                    manager = scope.launch { run(c) }
+                }
+                closed
+            }
+        if (closedMeanwhile) {
+            withContext(NonCancellable) { c.close() }
+            error("client is closed")
+        }
     }
 
     /** Closes the connection, ends every subscription flow normally and cancels the manager. */
@@ -161,30 +178,43 @@ class RtDbWsClient(
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
+    /** One handshake (token, dial, auth) bounded by [WsOptions.authTimeoutMs]; a failed one leaves no socket open. */
     private suspend fun establish(): WsSession {
-        val token = tokens()
-        val c = transport.connect(wsUrl)
+        var session: WsSession? = null
         try {
-            c.send(ClientMessage.Auth(token, db, PROTOCOL_VERSION).toJson().let { WireJson.encode(it) })
-            val first =
-                try {
-                    withTimeout(options.authTimeoutMs) { c.incoming.receive() }
-                } catch (e: WsClosedException) {
-                    if (e.code != CLOSE_AUTH_FAILED) throw e
-                    throw CredentialRejected(ErrorCode.UNAUTHORIZED, "connection closed during the auth handshake (4401)")
-                }
-            when (val m = ServerMessage.fromJson(WireJson.parse(first))) {
-                is ServerMessage.AuthOk -> return c
-                is ServerMessage.AuthErr -> {
-                    val e = m.error.toException()
-                    if (e.code != ErrorCode.UNAUTHORIZED && e.code != ErrorCode.FORBIDDEN) throw e
-                    throw CredentialRejected(e.code, e.message, e.retryAfter)
-                }
-                else -> throw WsClosedException(1002, "unexpected frame before authOk")
-            }
+            return withTimeoutOrNull(options.authTimeoutMs) {
+                val token = tokens()
+                val c = transport.connect(wsUrl)
+                session = c
+                authenticate(c, token)
+                c
+            } ?: throw WsClosedException(1006, "handshake timed out after ${options.authTimeoutMs} ms")
         } catch (e: Throwable) {
-            withContext(NonCancellable) { c.close() }
-            throw e
+            session?.let { withContext(NonCancellable) { it.close() } }
+            if (e !is CancellationException) throw e
+            // Only the caller's own cancellation propagates; one raised by tokens() or the transport is a failed handshake.
+            currentCoroutineContext().ensureActive()
+            throw WsClosedException(1006, "handshake cancelled: ${e.message}", e)
+        }
+    }
+
+    private suspend fun authenticate(c: WsSession, token: String) {
+        c.send(ClientMessage.Auth(token, db, PROTOCOL_VERSION).toJson().let { WireJson.encode(it) })
+        val first =
+            try {
+                c.incoming.receive()
+            } catch (e: WsClosedException) {
+                if (e.code != CLOSE_AUTH_FAILED) throw e
+                throw CredentialRejected(ErrorCode.UNAUTHORIZED, "connection closed during the auth handshake (4401)")
+            }
+        when (val m = ServerMessage.fromJson(WireJson.parse(first))) {
+            is ServerMessage.AuthOk -> return
+            is ServerMessage.AuthErr -> {
+                val e = m.error.toException()
+                if (e.code != ErrorCode.UNAUTHORIZED && e.code != ErrorCode.FORBIDDEN) throw e
+                throw CredentialRejected(e.code, e.message, e.retryAfter)
+            }
+            else -> throw WsClosedException(1002, "unexpected frame before authOk")
         }
     }
 
@@ -210,20 +240,18 @@ class RtDbWsClient(
                 if (synchronized(lock) { closed }) return
                 try {
                     c = establish()
-                    synchronized(lock) { if (closed) { return } else conn = c }
+                    val closedMeanwhile = synchronized(lock) { if (!closed) conn = c; closed }
+                    if (closedMeanwhile) {
+                        withContext(NonCancellable) { c.close() }
+                        return
+                    }
                     replay(c)
                     break
-                } catch (e: TimeoutCancellationException) {
-                    // A CancellationException subclass: a handshake timeout is transient, unless this job was cancelled too.
-                    currentCoroutineContext().ensureActive()
-                    options.onError?.invoke(e)
-                    wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
-                } catch (e: CancellationException) {
-                    throw e
                 } catch (e: CredentialRejected) {
                     failRejected(e)
                     return
                 } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
                     options.onError?.invoke(e)
                     wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 }
@@ -247,12 +275,16 @@ class RtDbWsClient(
 
     /** Reads frames until the socket ends; returns the loss reason. */
     private suspend fun pump(c: WsSession): Throwable {
+        val silenceMs = (options.heartbeatMs.coerceAtMost(Long.MAX_VALUE / SILENT_BEATS) * SILENT_BEATS).coerceAtLeast(MIN_SILENCE_MS)
         try {
-            for (text in c.incoming) {
+            while (true) {
+                // Every ping is answered, so this much silence means the peer is gone.
+                val frame = withTimeoutOrNull(silenceMs) { c.incoming.receiveCatching() }
+                    ?: return WsClosedException(1006, "no frame from the server in $silenceMs ms")
+                val text = frame.getOrNull() ?: return frame.exceptionOrNull() ?: WsClosedException(1006, "connection closed")
                 val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { continue }
                 dispatch(msg)
             }
-            return WsClosedException(1006, "connection closed")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -421,7 +453,7 @@ class RtDbWsClient(
             }
             try {
                 // A failed send is fine while reconnecting: the replay re-sends the subscribe frame.
-                try { send(ClientMessage.Subscribe(id, query)) } catch (e: WsClosedException) { if (synchronized(lock) { closed }) throw e }
+                try { send(ClientMessage.Subscribe(id, query)) } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in sub.updates) emit(v)
             } finally {
                 synchronized(lock) { subs.remove(id) }
@@ -452,7 +484,7 @@ class RtDbWsClient(
             try {
                 try {
                     send(ClientMessage.FeedSubscribe(id, since, feedEpoch, feed.tables))
-                } catch (e: WsClosedException) {
+                } catch (e: IOException) {
                     if (synchronized(lock) { closed }) throw e
                 }
                 for (b in feed.batches) {
@@ -599,7 +631,8 @@ class RtDbWsClient(
             }
             replay?.let { ch.trySend(it) }
             try {
-                if (first) send(ClientMessage.Presence(room, state))
+                // As in subscribe: a failed join send is fine while reconnecting, the replay re-sends it.
+                if (first) try { send(ClientMessage.Presence(room, state)) } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in ch) emit(v)
             } finally {
                 val lastOut = synchronized(lock) {

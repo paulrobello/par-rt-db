@@ -84,6 +84,26 @@ references in server entries are relative to `server/src/`.
 - **In-memory engines (all six clients)** answer `IDEMPOTENCY_MISMATCH` when an idempotency key is reused with a different transaction, as the server does; they replayed the first transaction's result. An equal transaction still replays, including one that differs only in `1` versus `1.0` or in object key order. The fingerprint text moved from the server into `par_rt_db_core::engine::idempotency_fingerprint`, unchanged, so the server and the Rust client share it. Semantics cases gain `op.idempotencyKey` and `op.priorTxn`, and `error-idempotency-key-different-payload` and `idempotency-key-equal-payload-replays` pin the rule in all seven runners.
 - **ts-client docs** state that the server fingerprints a keyed transaction and rejects a different one with `IDEMPOTENCY_MISMATCH` (HTTP 409). The `mutate` comments and `docs/transaction-field-guards.md` said the opposite, and the HTTP client's comment sat on `mutateBatch`, which has no such options.
 
+- **Kotlin in-memory idempotency treats `-0` and integers past 64 bits as the server does** (F14): they were left in integer form, so a retry the server replays answered `IDEMPOTENCY_MISMATCH` in memory. (`517e9b1`)
+
+- **Kotlin `close()` during `connect()` no longer leaves a live socket** (F16): `connect()` stored the new session on a closed client and returned normally, and later requests hung. It now closes the session and throws `IllegalStateException`. (`978ddb1`)
+
+- **Kotlin closes the session a redial opens while the client is closing** (U1). (`fc60899`)
+
+- **Kotlin `authTimeoutMs` bounds the whole handshake** (F17): only the wait for the auth reply was covered, so a hung `tokens()` or dial stopped reconnection for good. The JDK transport also aborts a socket that opens just as its dial is cancelled. (`36a0424`)
+
+- **Kotlin handshake timeouts surface as `WsClosedException`** (F22): the first `connect()` threw `TimeoutCancellationException`, which `launch` treats as normal cancellation and drops. `onError` now receives the same type on a redial timeout. (`8f9ac04`)
+
+- **Kotlin keeps reconnecting when `tokens()` or the transport throws `CancellationException`** (F18): any non-timeout cancellation ended the manager although it was not cancelled, leaving live flows waiting forever. (`ffa443d`)
+
+- **Kotlin `subscribe` and `watchChanges` survive a send on a dying socket** (F19): the transports throw a plain `IOException` there, which ended the flow instead of waiting for the replay. (`db85145`)
+
+- **Kotlin `presence` collected while reconnecting waits for the replay** (F20): the failed join send ended the flow. (`26ab2e2`)
+
+- **Kotlin detects a silent peer** (F21): the heartbeat ignored missing pongs and only noticed an already-closed socket. A connection with no inbound frame for three heartbeat intervals is now redialed. (`ed3b31a`)
+
+- **Kotlin `updateToken` can edit the owner scope alone** (IMP-097): `tables` is now optional, and omitting it leaves the allowlist unchanged. (`77b510a`)
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed
