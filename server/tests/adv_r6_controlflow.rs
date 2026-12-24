@@ -199,3 +199,39 @@ async fn rt312_scoped_token_cannot_manage_scheduled_jobs() {
         assert_eq!(reply["ok"], json!(true), "{op}");
     }
 }
+
+/// RT-440: the list surfaces expose every owner's job and run bodies, so an
+/// owner-scoped token is refused on both transports.
+#[tokio::test]
+async fn rt440_scoped_token_cannot_list_schedules_or_workflows() {
+    let h = Harness::new().await;
+    h.schedule(json!({"type": "afterMs", "ms": 3_600_000}), false)
+        .await;
+    h.waiting_run().await;
+
+    h.refused("/api/schedules", json!({})).await;
+    h.refused("/api/workflows/list", json!({})).await;
+
+    let mut ws = WsClient::connect(h.addr, &h.name, &h.scoped).await;
+    ws.send(&ClientMessage::ListSchedules {
+        schedule_id: "l1".to_string(),
+    })
+    .await;
+    match ws.recv_timeout(Duration::from_secs(10)).await {
+        Some(ServerMessage::ScheduleErr { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::Forbidden);
+        }
+        other => panic!("expected ScheduleErr, got {other:?}"),
+    }
+    ws.send(&ClientMessage::ListWorkflows {
+        workflow_id: "l2".to_string(),
+        status: None,
+    })
+    .await;
+    match ws.recv_timeout(Duration::from_secs(10)).await {
+        Some(ServerMessage::StartWorkflowErr { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::Forbidden);
+        }
+        other => panic!("expected StartWorkflowErr, got {other:?}"),
+    }
+}

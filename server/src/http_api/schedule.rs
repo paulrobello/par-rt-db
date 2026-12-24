@@ -317,8 +317,9 @@ pub(crate) async fn authorize_job_scope(
     Ok(())
 }
 
-/// RT-061: the schedules a principal may see. A tables-restricted machine
-/// token sees only jobs whose every step targets a table on its allowlist;
+/// The schedules a principal may see. An owner-scoped token is refused: a job
+/// carries its whole txn and no owner, so every row would be a foreign one
+/// (RT-440). RT-061: a tables-restricted machine token sees only jobs whose every step targets a table on its allowlist;
 /// every other principal sees them all. A stored txn that no longer parses is
 /// hidden from a restricted token (fail closed).
 pub(crate) async fn list_schedules_scoped(
@@ -327,6 +328,7 @@ pub(crate) async fn list_schedules_scoped(
     db: &str,
 ) -> Result<Vec<ScheduleInfo>, RtDbError> {
     let ctx = crate::auth::principal_ctx_live(&state.pool, principal).await?;
+    crate::auth::refuse_owner_scope_control_flow(&ctx)?;
     let mut schedules = scheduler::list_guarded(state, db).await?;
     if !ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) {
         return Ok(schedules);
