@@ -261,6 +261,13 @@ func (lq *liveQuery) resubscribe(ctx context.Context, tr transport) {
 	}
 	lq.client.writeMu.Lock()
 	defer lq.client.writeMu.Unlock()
+	// the last handle may have closed (and unsubscribed) since the snapshot
+	lq.mu.Lock()
+	orphaned := lq.refs == 0
+	lq.mu.Unlock()
+	if orphaned {
+		return
+	}
 	_ = tr.Write(ctx, frame)
 }
 

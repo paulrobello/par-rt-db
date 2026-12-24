@@ -428,6 +428,7 @@ func (c *Client) JoinPresence(ctx context.Context, room string, state wire.JSONV
 	}
 	c.presenceMu.Lock()
 	previous, rejoin := c.presenceJoins[room]
+	fold := c.presenceFolds[room]
 	c.presenceMu.Unlock()
 	// record before sending so an immediate reply finds the fold
 	c.recordJoin(room, state)
@@ -437,6 +438,12 @@ func (c *Client) JoinPresence(ctx context.Context, room string, state wire.JSONV
 			c.presenceJoins[room] = previous
 		} else {
 			delete(c.presenceJoins, room)
+		}
+		// the server never saw this join, so later deltas still apply to
+		// the old member list
+		if fold != nil {
+			c.presenceFolds[room] = fold
+		} else {
 			delete(c.presenceFolds, room)
 		}
 		c.presenceMu.Unlock()
@@ -538,7 +545,7 @@ func (c *Client) foldPresenceDelta(m wire.ServerPresenceDelta) (string, []wire.P
 			state := c.presenceJoins[m.Room]
 			c.presenceMu.Unlock()
 			if frame, err := json.Marshal(wire.ClientPresence{Room: m.Room, State: state}); err == nil {
-				c.sendFrameBestEffort(c.ctx, "presence", frame)
+				go c.sendFrameBestEffort(c.ctx, "presence", frame)
 			}
 			return m.Room, nil
 		}

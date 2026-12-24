@@ -117,3 +117,44 @@ func TestFailedJoinIsNotRemembered(t *testing.T) {
 		t.Fatalf("failed join would be replayed: %v", c.presenceJoins)
 	}
 }
+
+func TestFailedRejoinKeepsTheMemberList(t *testing.T) {
+	fp := newFakePeer(t)
+	c, conn := newConnectedClient(t, fp)
+	lists := make(chan []wire.PresenceMember, 8)
+	c.OnPresence(func(_ string, m []wire.PresenceMember) { lists <- m })
+	push := func(msg wire.ServerMessage) []wire.PresenceMember {
+		t.Helper()
+		b, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Write(context.Background(), websocket.MessageText, b)
+		select {
+		case m := <-lists:
+			return m
+		case <-time.After(2 * time.Second):
+			t.Fatal("no presence callback")
+			return nil
+		}
+	}
+	member := func(id string) wire.PresenceMember {
+		return wire.PresenceMember{ConnectionID: id, User: wire.AuthedUser{Kind: wire.UserKindMachine}, State: wire.Object{}}
+	}
+	if err := c.JoinPresence(context.Background(), "r", wire.Object{}); err != nil {
+		t.Fatal(err)
+	}
+	push(wire.ServerPresenceSnapshot{Room: "r", Members: []wire.PresenceMember{member("a"), member("b")}})
+	c.writeMu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := c.JoinPresence(ctx, "r", wire.Object{})
+	c.writeMu.Unlock()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("rejoin err = %v", err)
+	}
+	got := push(wire.ServerPresenceDelta{Room: "r", Seq: 1, Joined: []wire.PresenceMember{member("c")}})
+	if len(got) != 3 {
+		t.Fatalf("members after a failed re-join: %v", got)
+	}
+}

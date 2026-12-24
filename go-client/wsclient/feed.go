@@ -188,7 +188,7 @@ func (f *Feed) onEvents(m wire.ServerFeedEvents) {
 		f.mu.Unlock()
 		f.fail(rtdberrors.New(rtdberrors.CodeCursorExpired,
 			"feedEpoch changed ("+f.epoch+" -> "+m.FeedEpoch+"): the database was replaced; resync"))
-		f.sendUnsubscribe()
+		go f.sendUnsubscribe()
 		return
 	}
 	f.epoch = m.FeedEpoch

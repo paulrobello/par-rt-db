@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **go-client follow-ups** (F4, F6, F7): a re-join that fails keeps the room's folded member list; a presence resync or feed unsubscribe no longer writes from the read pump, where a stalled write would have suspended the heartbeat check; a replay skips a query whose last handle already closed.
+
 - **go-client websocket calls and subscriptions** (F4, F5, F6, F8, F9, F10, F11): a cancelled or expired call context no longer closes the shared socket or waits behind another caller's write; presence rooms are re-joined after a reconnect; a failed `Subscribe` or `JoinPresence` leaves nothing registered; `Client.Close` closes every subscription channel and later `Subscribe` calls fail; a `Subscribe` racing the last `Close` no longer gets a closed handle; an abandoned call drops its pending-reply entry. **Behavior change:** identical queries still share one server subscription, but each `Subscribe` now returns its own handle and channel, seeded with the current snapshot (previously the same `*Subscription`).
 
 - **go-client websocket lifecycle** (F1, F2, F3, F7, F12, F13): server frames up to 64 MiB are accepted (the 32 KiB library default killed the connection on any larger result, looping forever); every connection loss backs off, and the delay resets only after a session lasts 5s; token, dial and auth are bounded at 15s per attempt and `Close` cancels them; a peer that sends nothing for two heartbeats is redialed; `Close` wakes a `Connect` or redial sleeping in backoff; a second `Connect` on a running client is an error.
