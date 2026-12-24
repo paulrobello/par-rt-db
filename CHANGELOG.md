@@ -42,6 +42,8 @@ references in server entries are relative to `server/src/`.
 
 - **Kotlin `authTimeoutMs` bounds the whole handshake** (F17): only the wait for the auth reply was covered, so a hung `tokens()` or dial stopped reconnection for good. A socket that opens after the JDK transport's dial was abandoned is now aborted.
 
+- **Kotlin handshake timeouts surface as `WsClosedException`** (F22): the first `connect()` threw `TimeoutCancellationException`, which `launch` treats as normal cancellation and drops. `onError` now receives the same type on a redial timeout.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed

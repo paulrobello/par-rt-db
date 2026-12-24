@@ -17,7 +17,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
@@ -160,7 +159,7 @@ class WsClientTest {
             srv.send("""{"type":"queryUpdate","queryId":"$qid","result":[1]}""")
             assertEquals("[1]", WireJson.encode(got.await()))
             reported.receive() // the socket loss
-            assertTrue(reported.receive() is TimeoutCancellationException)
+            assertTrue(reported.receive() is dev.parrtdb.ws.WsClosedException)
             c.close()
         }
     }

@@ -137,4 +137,17 @@ class WsLifecycleTest {
             c.close()
         }
     }
+
+    @Test
+    fun `connect timeout is visible to the caller`() = go {
+        val c = RtDbWsClient("ws://x", "app", { "t" }, opts(), Net { Sess(authReply = false) })
+        var seen: Throwable? = null
+        supervisorScope {
+            val j = launch(CoroutineExceptionHandler { _, e -> seen = e }) { c.connect() }
+            j.join()
+        }
+        val e = runCatching { c.connect() }.exceptionOrNull()
+        c.close()
+        assertTrue(seen != null, "launch { connect() } ended with no exception reported; connect() threw ${e?.javaClass?.simpleName}, is CancellationException=${e is CancellationException}")
+    }
 }

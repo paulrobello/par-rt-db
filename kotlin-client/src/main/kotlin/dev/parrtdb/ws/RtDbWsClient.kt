@@ -29,7 +29,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -41,7 +40,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 
 /** One `feedEvents` frame's new ops (already deduplicated, in seq order) with the server's log head. */
@@ -131,7 +130,7 @@ class RtDbWsClient(
     private val feeds = HashMap<String, Feed>()
     private val pending = HashMap<String, CompletableDeferred<ServerMessage>>()
 
-    /** Dials, authenticates and starts the manager. Throws [RtDbException] on authErr. */
+    /** Dials, authenticates and starts the manager. Throws [RtDbException] on authErr and [WsClosedException] when the handshake times out. */
     suspend fun connect() {
         synchronized(lock) { check(!closed) { "client is closed" }; check(manager == null) { "already connected" } }
         val c = establish()
@@ -176,13 +175,13 @@ class RtDbWsClient(
     private suspend fun establish(): WsSession {
         var session: WsSession? = null
         try {
-            return withTimeout(options.authTimeoutMs) {
+            return withTimeoutOrNull(options.authTimeoutMs) {
                 val token = tokens()
                 val c = transport.connect(wsUrl)
                 session = c
                 authenticate(c, token)
                 c
-            }
+            } ?: throw WsClosedException(1006, "handshake timed out after ${options.authTimeoutMs} ms")
         } catch (e: Throwable) {
             session?.let { withContext(NonCancellable) { it.close() } }
             throw e
@@ -238,11 +237,6 @@ class RtDbWsClient(
                     }
                     replay(c)
                     break
-                } catch (e: TimeoutCancellationException) {
-                    // A CancellationException subclass: a handshake timeout is transient, unless this job was cancelled too.
-                    currentCoroutineContext().ensureActive()
-                    options.onError?.invoke(e)
-                    wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: CredentialRejected) {
