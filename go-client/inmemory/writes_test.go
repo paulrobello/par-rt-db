@@ -398,7 +398,7 @@ func TestApplyTxnIdempotencyReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
-	if len(first) != len(second) || first[0].ID != second[0].ID {
+	if len(first) != len(second) || *first[0].ID != *second[0].ID {
 		t.Fatalf("replay diverged: %+v vs %+v", first[0], second[0])
 	}
 	count := 0

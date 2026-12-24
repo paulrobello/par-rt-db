@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **go-client in-memory idempotent replay no longer shares memory with callers** (F15): step results are deep-copied when cached and on every replay.
+
 - **go-client in-memory idempotency fingerprint matches the server for `-0` and wide integers** (F14): integer literals that are `-0` or outside i64/u64 canonicalize as floats, so `-0` equals `0` and `100000000000000000000` equals `1e20`, as on the server.
 
 - **The two idempotency corpus cases now fail when the behavior is wrong** (F15-CORPUS): an error case may carry `then`, run after the error code is asserted, and `"expect": "$prior"` compares a replay with the `priorTxn` result, ids included. All seven runners implement both.
