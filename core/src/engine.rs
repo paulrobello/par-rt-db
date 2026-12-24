@@ -50,15 +50,16 @@ pub fn transaction_deadline(txn: &Transaction) -> Result<Option<i64>, String> {
 /// a different fingerprint is `IDEMPOTENCY_MISMATCH`, never a replay.
 pub fn idempotency_fingerprint(txn: &Transaction) -> Result<String, serde_json::Error> {
     let mut canonical = serde_json::to_value(txn)?;
-    canonicalize_numbers(&mut canonical);
+    canonicalize(&mut canonical);
     Ok(canonical.to_string())
 }
 
-/// IMP-016: rewrites every integral float (`1.0`, `1e0`) as the integer it
-/// equals, so numerically equal JSON numbers fingerprint identically. Floats
-/// past 2^53 keep their float form, because they no longer map to one
-/// integer.
-fn canonicalize_numbers(value: &mut serde_json::Value) {
+/// Sorts every object's keys, and (IMP-016) rewrites every integral float
+/// (`1.0`, `1e0`) as the integer it equals, so numerically equal JSON numbers
+/// fingerprint identically. Floats past 2^53 keep their float form, because
+/// they no longer map to one integer. The sort is explicit because a consumer
+/// enabling serde_json's `preserve_order` makes maps keep insertion order.
+fn canonicalize(value: &mut serde_json::Value) {
     const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
     match value {
         serde_json::Value::Number(n) => {
@@ -70,8 +71,15 @@ fn canonicalize_numbers(value: &mut serde_json::Value) {
                 *n = serde_json::Number::from(f as i64);
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(canonicalize_numbers),
-        serde_json::Value::Object(map) => map.values_mut().for_each(canonicalize_numbers),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(canonicalize),
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            map.extend(entries.into_iter().map(|(key, mut value)| {
+                canonicalize(&mut value);
+                (key, value)
+            }));
+        }
         _ => {}
     }
 }
@@ -376,6 +384,26 @@ mod deadline_tests {
         );
         assert!(
             serde_json::from_value::<Step>(serde_json::json!({ "op": "expectBefore" })).is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    /// The stored fingerprint text is compared across releases, so it is
+    /// pinned byte for byte. Run with `--features serde_json/preserve_order`
+    /// too: the text must not depend on how serde_json orders object keys.
+    #[test]
+    fn fingerprint_has_sorted_keys_under_any_map_order() {
+        let txn: Transaction = serde_json::from_str(
+            r#"{"steps":[{"table":"t","op":"insert","doc":{"z":1.0,"a":{"y":2,"b":[{"d":3,"c":4}]}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            idempotency_fingerprint(&txn).unwrap(),
+            r#"{"steps":[{"doc":{"a":{"b":[{"c":4,"d":3}],"y":2},"z":1},"op":"insert","table":"t"}]}"#
         );
     }
 }
