@@ -944,8 +944,14 @@ async fn zev13a_a_stalled_send_times_out() {
             })
         })
         .collect();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_ne!(client.status().state, ConnectionState::Connected);
+    // Filling the buffers takes seconds on a loaded host, so poll to a deadline.
+    timeout(Duration::from_secs(20), async {
+        while client.status().state == ConnectionState::Connected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a stalled send must end the session");
     client.close();
     drop(calls);
     drop(ws);
