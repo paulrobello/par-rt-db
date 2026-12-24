@@ -255,8 +255,27 @@ impl RtDbAdminClient {
             .patch_json(
                 &format!("/admin/token/{token_id}"),
                 &crate::wire::admin::UpdateTokenRequest {
-                    tables,
+                    tables: Some(tables),
                     owner: opts.owner.as_ref().map(|o| o.as_deref()),
+                },
+            )
+            .await?;
+        crate::http_common::deserialize::<crate::wire::admin::TokenInfo>(resp).await
+    }
+
+    /// `PATCH /admin/token/{tokenId}` `{owner}`: set (`Some`) or clear
+    /// (`None`) the owner scope and leave the table allowlist unchanged.
+    pub async fn update_token_owner(
+        &self,
+        token_id: &str,
+        owner: Option<&str>,
+    ) -> Result<crate::wire::admin::TokenInfo, RtDbError> {
+        let resp = self
+            .patch_json(
+                &format!("/admin/token/{token_id}"),
+                &crate::wire::admin::UpdateTokenRequest {
+                    tables: None,
+                    owner: Some(owner),
                 },
             )
             .await?;
