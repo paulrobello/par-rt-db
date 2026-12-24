@@ -197,7 +197,12 @@ with no HTTP layer, committer or second push. Each is pinned by a server test:
   mint/kind recording, per-table read filtering, foreign-row `NotFound`,
   ownership-transfer block, insert stamp/refuse, by-query scoping,
   ownerless-table refusal, legacy passthrough, schedule/workflow refusal, and
-  PATCH set/clear/absent.
+  PATCH set/clear/absent, and blob access on every storage route.
+- Migration rows on the change feed (2026-12-24) are visible only through
+  `GET /api/db/{db}/changes` and `feedSubscribe`, which the corpus has no op
+  for: the `migrate_*` tests in `server/tests/change_feed_scope_test.rs`.
+- The fixed `invalid JSON body` message is HTTP extractor behavior with an
+  unchanged code: `server/tests/error_envelope_test.rs::invalid_json_never_echoes_parser_text`.
 - IMP-067 / IMP-058 / IMP-062 (413 body cap, unknown admin body fields) are
   HTTP status behavior; `http-shapes.json` pins serialized shapes only:
   `server/tests/adv_r5_limits.rs::imp067_over_limit_json_body_is_payload_too_large`,

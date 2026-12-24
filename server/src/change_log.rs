@@ -231,6 +231,63 @@ pub(crate) async fn append(
     insert_rows(tx, pg_schema_name, rows).await
 }
 
+/// Advances the head by `count` and returns its value before that: the caller
+/// owns the `count` seqs after it.
+async fn reserve_seqs(
+    tx: &mut PgConnection,
+    pg_schema_name: &str,
+    count: usize,
+) -> Result<i64, RtDbError> {
+    let count = count as i64;
+    let (head,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{pg_schema_name}\".change_head SET seq = seq + $1 WHERE ok RETURNING seq"
+    )))
+    .bind(count)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(head - count)
+}
+
+/// Logs `rows` of `table`, as `(id, previous owner)`, as patches carrying the
+/// documents as they now stand. Postgres copies the bodies itself, so their
+/// size meets neither server memory nor the jsonb array limit.
+pub(crate) async fn insert_rewritten(
+    tx: &mut PgConnection,
+    pg_schema_name: &str,
+    table: &str,
+    owner_field: Option<&str>,
+    rows: &[(String, Option<String>)],
+) -> Result<(), RtDbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let before = reserve_seqs(tx, pg_schema_name, rows.len()).await?;
+    let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+    let owners: Vec<Option<&str>> = rows.iter().map(|(_, owner)| owner.as_deref()).collect();
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"{pg_schema_name}\".changes (seq, table_name, doc_id, kind, doc, ts, pre_owner)
+         SELECT $1 + u.n, $2, u.id, $3, t.doc, $4,
+                CASE WHEN t.doc->>$5::text IS DISTINCT FROM u.owner THEN u.owner END
+         FROM unnest($6::text[], $7::text[]) WITH ORDINALITY AS u(id, owner, n)
+         LEFT JOIN \"{pg_schema_name}\".\"{}\" t ON t.id = u.id",
+        crate::ddl::pg_table(table)
+    )))
+    .bind(before)
+    .bind(table)
+    .bind(kind_str(OpKind::Patch))
+    .bind(crate::db::now_ms())
+    .bind(owner_field)
+    .bind(ids)
+    .bind(owners)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted != rows.len() as u64 {
+        return Err(RtDbError::internal("change log row count mismatch"));
+    }
+    Ok(())
+}
+
 /// Stamps `rows` with the next seqs, in order, on the open transaction.
 pub(crate) async fn insert_rows(
     tx: &mut PgConnection,
@@ -240,13 +297,7 @@ pub(crate) async fn insert_rows(
     if rows.is_empty() {
         return Ok(());
     }
-    let count = rows.len() as i64;
-    let base: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE \"{pg_schema_name}\".change_head SET seq = seq + $1 WHERE ok RETURNING seq"
-    )))
-    .bind(count)
-    .fetch_one(&mut *tx)
-    .await?;
+    let before = reserve_seqs(tx, pg_schema_name, rows.len()).await?;
     let ts = crate::db::now_ms();
     // One statement for the whole write set: the rows travel as one jsonb
     // array and unnest back into columns. A 10_000-op txn (the
@@ -256,9 +307,7 @@ pub(crate) async fn insert_rows(
             .enumerate()
             .map(|(i, row)| {
                 serde_json::json!({
-                    // base is the head AFTER the increment; this call's rows
-                    // own seqs base-count+1 ..= base.
-                    "seq": base.0 - count + i as i64 + 1,
+                    "seq": before + i as i64 + 1,
                     "table": row.table, "id": row.id,
                     "kind": kind_str(row.kind), "doc": row.doc, "ts": ts,
                     "preOwner": row.pre_owner,

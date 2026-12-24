@@ -18,8 +18,8 @@ const (
 )
 
 // ChangeOp is one committed document op. Doc is the id's end-of-txn
-// post-image, or Null when the row carries no visible end state (a delete, a
-// txn-local insert+delete, or a payload-less migrate backfill) — the field is
+// post-image, or Null when the row carries no visible end state (a delete or a
+// txn-local insert+delete) — the field is
 // always present on the wire (no skip_serializing_if).
 type ChangeOp struct {
 	Seq   int64      `json:"seq"`

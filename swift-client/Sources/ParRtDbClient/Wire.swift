@@ -1185,7 +1185,7 @@ public struct BulkOpInfo: Equatable, Codable, Sendable {
 /// Mirrors server/src/change_log.rs::ChangeRow — one committed document
 /// change from `GET /api/db/{db}/changes`, camelCase. `doc` is the stored
 /// post-image and is ALWAYS present on the wire: JSON `null` (nil here) for
-/// `delete` and migrate-backfill ops, where the consumer re-fetches. No
+/// `delete` ops, where the consumer re-fetches. No
 /// unknown-field rejection (the server type is serialize-only).
 public struct ChangeOp: Equatable, Codable, Sendable {
     /// Log position; strictly increasing in commit order.

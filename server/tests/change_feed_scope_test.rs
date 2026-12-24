@@ -108,7 +108,7 @@ impl Harness {
     async fn feed(&self, since: i64) -> anyhow::Result<Vec<Value>> {
         let resp = reqwest::Client::new()
             .get(format!(
-                "http://{}/api/db/{}/changes?since={since}",
+                "http://{}/api/db/{}/changes?since={since}&limit=1000",
                 self.addr,
                 self.db.as_str()
             ))
@@ -504,5 +504,37 @@ async fn migrate_logs_every_row_of_a_large_table() -> anyhow::Result<()> {
     let page = h.feed(since + 2_000).await?;
     assert_eq!(page.len(), 500);
     assert!(page.iter().all(|op| op["kind"] == json!("delete")));
+    Ok(())
+}
+
+/// Post-images cross a statement boundary with contiguous seqs.
+#[tokio::test]
+async fn migrate_logs_every_rewritten_row_of_a_large_table() -> anyhow::Result<()> {
+    let h = Harness::new().await?;
+    let _guard = background_guard(&h.state);
+    let docs: Vec<Value> = (0..1_500).map(|_| json!({"owner": "alice"})).collect();
+    for chunk in docs.chunks(500) {
+        h.run(vec![
+            json!({"op": "insertMany", "table": "plain", "docs": chunk}),
+        ])
+        .await?;
+    }
+    let since = h.head().await?;
+    h.migrate(
+        json!([{"op": "renameField", "table": "plain", "from": "owner", "to": "uid"}]),
+        false,
+    )
+    .await?;
+    let mut ops = h.feed(since).await?;
+    ops.extend(h.feed(since + 1_000).await?);
+    let seqs: Vec<i64> = ops
+        .iter()
+        .map(|op| op["seq"].as_i64().expect("seq"))
+        .collect();
+    assert_eq!(seqs, (since + 1..=since + 1_500).collect::<Vec<_>>());
+    assert!(
+        ops.iter()
+            .all(|op| op["kind"] == json!("patch") && op["doc"] == json!({"uid": "alice"}))
+    );
     Ok(())
 }

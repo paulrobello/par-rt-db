@@ -1550,7 +1550,8 @@ The consumer contract:
   rewrite as a `patch` with its new body, and each document of a dropped table
   as a `delete` under the name the table had before the migration. A
   `renameTable` rewrites no document and logs nothing: resync the table under
-  its new name. `dropTable` also removes the name from token allowlists, so a
+  its new name. A migration that logs more than `changeLogMaxRows` documents
+  expires every cursor from before it. `dropTable` also removes the name from token allowlists, so a
   token restricted to named tables does not receive that table's deletes.
 - **`doc: null`** means no visible end state (delete, txn-local
   insert+delete): re-fetch the id; a 404

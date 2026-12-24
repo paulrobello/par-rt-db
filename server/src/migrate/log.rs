@@ -4,14 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::change_log::{LogRow, insert_rows};
+use crate::change_log::{LogRow, insert_rewritten, insert_rows};
 use crate::ddl::pg_table;
 use crate::error::RtDbError;
 use crate::schema::{SchemaDef, TableDef};
 use crate::txn::OpKind;
 
-/// Rows per read and insert, so a whole-table rewrite never holds every
-/// post-image in memory or in one statement.
+/// Ids per statement. No statement here carries a document body.
 const CHUNK: usize = 1_000;
 
 /// The live rows a migration rewrote or dropped, with the owner each had
@@ -103,7 +102,7 @@ impl MigrationLog {
     }
 
     /// Appends the rows on the migration's open transaction, after its last
-    /// directive: post-images are read back from the final tables. Deletes go
+    /// directive: post-images are copied from the final tables. Deletes go
     /// first, since a later rename can reuse a dropped table's name.
     pub(crate) async fn append(
         mut self,
@@ -125,39 +124,8 @@ impl MigrationLog {
                 .tables
                 .get(&table)
                 .and_then(|def| def.owner_field.as_deref());
-            let sql = format!(
-                "SELECT id, doc FROM \"{schema_name}\".\"{}\" WHERE id = ANY($1)",
-                pg_table(&table)
-            );
             for chunk in rows.chunks(CHUNK) {
-                let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
-                let mut docs: BTreeMap<String, serde_json::Value> =
-                    sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(
-                        sql.as_str(),
-                    ))
-                    .bind(&ids)
-                    .fetch_all(&mut **tx)
-                    .await?
-                    .into_iter()
-                    .collect();
-                let log_rows = chunk
-                    .iter()
-                    .map(|(id, before)| {
-                        let doc = docs.remove(id);
-                        let after =
-                            owner_field.and_then(|field| doc.as_ref()?.get(field)?.as_str());
-                        let pre_owner =
-                            before.clone().filter(|owner| after != Some(owner.as_str()));
-                        LogRow {
-                            table: table.clone(),
-                            id: id.clone(),
-                            kind: OpKind::Patch,
-                            doc,
-                            pre_owner,
-                        }
-                    })
-                    .collect();
-                insert_rows(tx, schema_name, log_rows).await?;
+                insert_rewritten(tx, schema_name, &table, owner_field, chunk).await?;
             }
         }
         Ok(())

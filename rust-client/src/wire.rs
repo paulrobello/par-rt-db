@@ -41,8 +41,8 @@ pub use par_rt_db_core::envelope::{AuthedUser, PresenceMember, UserKind};
 /// One committed change from the durable per-db change feed
 /// (`GET /api/db/{db}/changes`). Mirrors `server/src/change_log::ChangeRow`
 /// byte-for-byte (camelCase). `doc` is the written document's end-of-txn
-/// state; `None` means no visible end state (a delete, a txn-local
-/// insert+delete, or a payload-less backfill op) — the consumer re-fetches
+/// state; `None` means no visible end state (a delete or a txn-local
+/// insert+delete) — the consumer re-fetches
 /// the id, which resolves soft and hard deletes identically.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

@@ -308,9 +308,8 @@ export type ChangeOpKind = "insert" | "patch" | "replace" | "delete" | "upsert";
 
 /** One committed document op from `GET /api/db/{db}/changes`. `doc` is the
  * id's end-of-transaction post-image, or `null` when the id has no visible
- * end state (a delete — hard or soft —, a txn-local insert+delete, or a
- * payload-less migrate backfill); the consumer re-fetches the id and treats a
- * miss as a deletion. `ts` is the commit wall clock, epoch ms. */
+ * end state (a delete — hard or soft — or a txn-local insert+delete); the
+ * consumer re-fetches the id and treats a miss as a deletion. `ts` is the commit wall clock, epoch ms. */
 export interface ChangeOp {
   seq: number;
   table: string;
