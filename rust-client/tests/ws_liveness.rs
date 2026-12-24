@@ -985,3 +985,33 @@ async fn zev13b_close_interrupts_a_stalled_send() {
     }
     drop(ws);
 }
+
+#[tokio::test]
+async fn rev4_close_reverts_overlays_of_calls_still_on_the_channel() {
+    let (listener, client) = client_in_backoff(Config {
+        optimistic_updates: true,
+        ..Config::default()
+    })
+    .await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = recv(&mut ws).await;
+    let rows = json!([{"_id":"x"}]);
+    send(
+        &mut ws,
+        json!({"type":"queryUpdate","queryId":frame["queryId"],"result":rows}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    ws.close(None).await.unwrap();
+    wait_state(&client, ConnectionState::Reconnecting).await;
+    client.connect();
+    let mut ws = accept_dial(&listener).await;
+    let call = spawn_mutate(&client, "k1");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.close();
+    auth_ok(&mut ws).await;
+    assert_rejected(call, "client is closed").await;
+    assert_eq!(sub.value::<Value>().unwrap(), Some(rows));
+}

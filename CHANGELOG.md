@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **Rust client: `close()` reverts optimistic overlays of calls the driver had not yet read** (F9).
+
 - **Rust client: a stalled send no longer disables the heartbeat and `close()`** (F3): every send is bounded by twice the heartbeat interval and abandoned on `close()`.
 
 - **Rust client: a rejected credential is not redialed just because a call or subscription was already pending** (F10): only `connect()`, or a command issued after the rejection, redials.

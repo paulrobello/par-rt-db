@@ -131,6 +131,9 @@ pub(super) async fn drive(mut driver: Driver) {
         }
     }
 
+    // Calls still on the channel hold overlays too.
+    driver.cmd_rx.close();
+    drain_offline(&mut driver, &mut queues);
     reject_all(&driver.inner, &mut queues, "client is closed");
     driver.set_state(ConnectionState::Closed);
 }
