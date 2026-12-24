@@ -322,4 +322,27 @@ describe("round-7 in-memory idempotency", () => {
   });
 });
 
-describe("round-7 offline queue keys", () => {});
+describe("round-7 offline queue keys", () => {
+  it.each([
+    [true, /^off-/],
+    [false, undefined],
+  ] as const)(
+    "OQKEY: an empty idempotency key is no key (offlineQueue: %s)",
+    (offlineQueue, key) => {
+      for (const opts of [{ idempotencyKey: "" }, { mutId: "" }]) {
+        const { client, sockets } = make({ offlineQueue });
+        client.connect();
+        client.mutate({ steps: [] }, opts).catch(() => {});
+        sockets[0].open();
+        sockets[0].deliver(authOk);
+        const frame = sockets[0].sent[1] as { type: string; idempotencyKey?: string };
+        expect(frame.type).toBe("mutate");
+        if (key) {
+          expect(frame.idempotencyKey).toMatch(key);
+        } else {
+          expect(frame).not.toHaveProperty("idempotencyKey");
+        }
+      }
+    },
+  );
+});

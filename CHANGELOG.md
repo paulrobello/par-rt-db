@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Fixed
 
+- **ts-client treats an empty idempotency key as no key** (OQKEY): `""` went on the wire as the key, which the server ignores, so with `offlineQueue` on a replayed call could apply twice. The queue now mints a key for it.
+
 - **ts-client in-memory engine fills retry defaults before fingerprinting** (F19): a keyed `startWorkflow` that omitted `initialRetryMs`/`maxRetryMs` and one that spelled the defaults out answered `IDEMPOTENCY_MISMATCH`; the server replays them.
 
 - **ts-client rejects queued calls when the server rejects the credential** (F12): calls made before the rejection, offline-queued ones included, stayed queued and were sent under the next credential, which in cookie mode could be another user.

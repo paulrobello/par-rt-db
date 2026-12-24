@@ -530,7 +530,9 @@ export class RtDbClient {
       if (this.optimistic) {
         this.applyOptimistic(mutId, txn);
       }
-      const callerKey = opts?.idempotencyKey ?? opts?.mutId;
+      // `""` is no key, as on the server: sent as one, an offline replay of the
+      // call would not be deduplicated.
+      const callerKey = (opts?.idempotencyKey ?? opts?.mutId) || undefined;
       // ARC-133: only set `idempotencyKey` when it has a value. With
       // exactOptionalPropertyTypes the `?:` field cannot accept a literal
       // `undefined`, so the ?? chain must resolve to either a real key or
