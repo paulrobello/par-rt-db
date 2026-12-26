@@ -98,7 +98,7 @@ jobs:
         uses: ./.github/actions/free-runner-disk
 
       - name: Run drift checks
-        run: make env-drift-check dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check
+        run: make env-drift-check dockerfile-stub-check backup-persistence-check offsite-backup-check hostname-leak-check cli-docs-check
 
   lint:
     name: make fmt-check lint

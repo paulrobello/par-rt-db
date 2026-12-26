@@ -992,6 +992,34 @@ installs the pinned PostgreSQL 17 client (`postgresql-client-17`) so its
 and `GET /admin/backups` lists the dumps. PostgreSQL data persists separately
 in the `rtdb-pg` named volume.
 
+### Offsite copies
+
+The managed loop keeps its dumps on the database host. The offsite script ships
+the newest one to a second host each day. The script is
+`deploy/parrtdb-offsite-backup.sh`. It refuses a dump older than 26 hours or one
+that `pg_restore --list` cannot read, compares checksums after the copy, and
+keeps the newest 7 on the far side. It never prunes after a failed copy.
+
+Install it outside the deploy checkout, which every deploy resets:
+
+```sh
+install -m 755 deploy/parrtdb-offsite-backup.sh /usr/local/bin/parrtdb-offsite-backup
+install -d -m 755 /etc/par-rt-db
+install -m 600 deploy/offsite-backup.conf.example /etc/par-rt-db/offsite-backup.conf  # then edit
+install -m 644 deploy/offsite-backup.cron /etc/cron.d/rtdb-offsite-backup
+parrtdb-offsite-backup ship && parrtdb-offsite-backup check
+```
+
+Deploys do not update the installed copy, so reinstall it after changing the
+script. The destination needs `rsync`, `sha256sum` and a dedicated SSH key. To
+read a copy there, `pg_restore` must be version 17 or newer: older ones stop at
+`unsupported version in file header`.
+
+`parrtdb-offsite-backup check` exits non-zero when no dump from the last 26
+hours has been shipped, whatever the cause: cron, the script, the network or the
+server's own dump task. Run it from your monitoring. A cron job that only logs
+its errors can fail for months unseen.
+
 ### Manual trigger, download, delete
 
 - `POST /admin/backup` → `202 Accepted` — spawns one `pg_dump` **outside the

@@ -62,7 +62,7 @@ SWIFTLINT_VERSION = 0.65.1
 	dashboard-test \
 	python-client-install python-client-test python-client-lint python-client-fmt \
 	python-client-typecheck python-client-checkall rust-client-check-features rtdb-cli deploy \
-	env-drift-check dockerfile-stub-check backup-persistence-check publish-check cli-docs cli-docs-check \
+	env-drift-check dockerfile-stub-check backup-persistence-check offsite-backup-check publish-check cli-docs cli-docs-check \
 	swift-tool-versions-check changelog-check changelog-check-selftest doc-path-check doc-path-check-selftest \
 	rust-client-doc ts-client-doc python-client-doc swift-client-doc docs-api server-doc \
 	host-reserve host-release host-reservation-check \
@@ -750,6 +750,12 @@ dockerfile-stub-check:
 backup-persistence-check:
 	./scripts/backup-persistence-check.sh
 
+# Proves the offsite dump copy (deploy/parrtdb-offsite-backup.sh) with stubbed
+# docker, ssh and rsync: a stale, unreadable or corrupt dump is never recorded
+# as shipped.
+offsite-backup-check:
+	./scripts/offsite-backup-check.sh
+
 # Proves dev-db-clean.sql in a throwaway database on the dev Postgres: seeds a
 # test schema, pattern-matching rows and a non-matching sentinel, runs the real
 # clean, asserts the fixtures are gone and the sentinel survives. The shared
@@ -785,13 +791,13 @@ hostname-leak-check:
 ts-dist-preflight:
 	./scripts/ts-dist-preflight.sh
 
-checkall: ts-dist-preflight dev-db-startup-check env-drift-check changelog-check changelog-check-selftest dockerfile-stub-check backup-persistence-check hostname-leak-check cli-docs-check doc-path-check doc-path-check-selftest gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
+checkall: ts-dist-preflight dev-db-startup-check env-drift-check changelog-check changelog-check-selftest dockerfile-stub-check backup-persistence-check offsite-backup-check hostname-leak-check cli-docs-check doc-path-check doc-path-check-selftest gen-error-codes-ts-check gen-error-codes-rust-check gen-spec-index-column-types-check gen-spec-computed-stamping-check \
 	gen-spec-aggregate-terminals-check gen-spec-pagination-check gen-spec-validation-check gen-spec-cursor-encoding-check gen-spec-patch-semantics-check gen-spec-search-modes-check gen-spec-counter-ops-check gen-spec-filter-operators-check docs-api fmt-check lint typecheck test rust-client-check-features publish-check dev-db-clean-check
 	@mkdir -p target && echo "$(GATE_KEY)" > $(GATE_STAMP)
 
 # CI-parity gate (ARC-311). On Darwin `checkall` runs every leg of the
 # push-triggered jobs in .github/workflows/ci.yml: drift (env-drift-check,
-# dockerfile-stub-check, backup-persistence-check, hostname-leak-check,
+# dockerfile-stub-check, backup-persistence-check, offsite-backup-check, hostname-leak-check,
 # cli-docs-check), lint (fmt-check, lint), typecheck, test, features
 # (rust-client-check-features), docs (docs-api), and swift (the swift-client
 # legs inside fmt-check/lint/typecheck/test) — so the CI-parity gate is

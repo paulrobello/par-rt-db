@@ -1,0 +1,8 @@
+# Install as /etc/par-rt-db/offsite-backup.conf, root:root, mode 600.
+# Sourced by parrtdb-offsite-backup. Any default at the top of the script can be
+# overridden here too.
+DEST_HOST=backup.example.com
+DEST_DIR=/backups/par-rt-db
+SSH_KEY=/root/.ssh/id_ed25519_rtdb_offsite
+# A schema every good dump contains: db_<one of your databases>.
+REQUIRED_SCHEMA=db_example

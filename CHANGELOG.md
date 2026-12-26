@@ -15,6 +15,10 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Added
+
+- **Offsite backup script**: `deploy/parrtdb-offsite-backup.sh` copies the newest server dump to a second host, compares checksums and keeps the newest 7 there. Its `check` mode exits non-zero when no recent dump has been shipped, so monitoring can alert on it. Setup is in `deploy/README.md`, "Offsite copies".
+
 ## [1.1.3] - 2026-12-24
 
 ### Fixed
