@@ -15,7 +15,7 @@ if [ "$#" -eq 1 ]; then
   require_tag=1
 fi
 
-for tool in awk bun cargo curl grep npm uv uvx; do
+for tool in awk bun cargo grep npm uv uvx; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "publish-check: required command not found: $tool" >&2
     exit 1
@@ -27,17 +27,6 @@ if [ "$require_tag" -eq 1 ]; then
 else
   scripts/version-lockstep-check.sh
 fi
-
-cargo_version() {
-  awk '
-    /^\[package\][[:space:]]*$/ { in_package=1; next }
-    /^\[/ { in_package=0 }
-    in_package && /^version[[:space:]]*=/ {
-      v=$3; gsub(/["[:space:]]/, "", v); print v; found=1; exit
-    }
-    END { if (!found) exit 1 }
-  ' "$1"
-}
 
 cargo_publish_false() {
   awk '
@@ -59,33 +48,10 @@ for manifest in server/Cargo.toml cli/Cargo.toml; do
   fi
 done
 
-echo "publish-check: dry-running par-rt-db-core"
-cargo publish --dry-run --allow-dirty --manifest-path core/Cargo.toml
-
-core_version=$(cargo_version core/Cargo.toml)
-core_url="https://crates.io/api/v1/crates/par-rt-db-core/$core_version"
-if ! core_status=$(curl -sS -H 'User-Agent: par-rt-db-publish-check/1.0 (probello@gmail.com)' -o /dev/null -w '%{http_code}' "$core_url"); then
-  echo "publish-check: unable to query crates.io for par-rt-db-core $core_version" >&2
-  exit 1
-fi
-case "$core_status" in
-  200)
-    echo "publish-check: par-rt-db-core $core_version is on crates.io; dry-running rust client"
-    cargo publish --dry-run --allow-dirty --manifest-path rust-client/Cargo.toml
-    ;;
-  404)
-    echo "NOTICE: par-rt-db-core $core_version is not on crates.io; checking rust-client package contents without registry resolution"
-    cargo package --list --allow-dirty --manifest-path rust-client/Cargo.toml >/tmp/par-rt-db-rust-package-list
-    grep -q '^src/' /tmp/par-rt-db-rust-package-list || {
-      echo "publish-check: rust-client package contains no src/ files" >&2
-      exit 1
-    }
-    ;;
-  *)
-    echo "publish-check: crates.io returned HTTP $core_status for $core_url" >&2
-    exit 1
-    ;;
-esac
+# Both in one command, so the client is verified against this tree's core and
+# not the published one, which lacks any core API added since the last release.
+echo "publish-check: dry-running par-rt-db-core and par-rt-db-client"
+cargo publish --dry-run --allow-dirty -p par-rt-db-core -p par-rt-db-client
 
 echo "publish-check: building npm package"
 (
