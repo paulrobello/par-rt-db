@@ -15,6 +15,8 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
 ### Upgrade notes
 
 - **Tokens left with a stale insert rule are refused writes.** Renaming a table on 1.1.4 left a token's `insertValues` rule under the old name. Such a token is now refused every write to tables that declare the ruled field until the rule is replaced with `PATCH /admin/token/{tokenId}`. Before upgrading, look for tokens whose rule names a table missing from their `tables`.
@@ -76,7 +78,7 @@ references in server entries are relative to `server/src/`.
 - **Python retries a subscription** refused with `RATE_LIMITED` or `INTERNAL`, with backoff.
 - **TTL expiry in the in-memory engines** deletes nothing when a `restrict` child blocks it, as on the server. Swift also collects expired rows that were already soft-deleted.
 
-Commits: `76639ee` `af21bc1` `152ac87` `67c1326` `93fd422` `2b8c7e9` `ad51653` `0009b70` `5b537b5` `7aa2bb3` `c43b484` `38e1808` `7c0c995` `c7a5d8e` `ba8b165` `b1234ab` `06c87b3` `cbf22e1`
+Commits: `76639ee` `af21bc1` `152ac87` `67c1326` `93fd422` `2b8c7e9` `ad51653` `0009b70` `5b537b5` `7aa2bb3` `c43b484` `38e1808` `7c0c995` `c7a5d8e` `ba8b165` `b1234ab` `06c87b3` `cbf22e1` `8f72b74` `9433bab` `4a4770f` `2d0934a` `bc26f9c` `793b970` `7739167` `d35759d` `86dc3f0` `124132f` `640ef1c` `5b7e5bd`
 
 ## [1.1.4] - 2026-12-26
 
@@ -2733,7 +2735,8 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.4...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/paulrobello/par-rt-db/compare/v1.1.4...v1.2.0
 [1.1.4]: https://github.com/paulrobello/par-rt-db/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/paulrobello/par-rt-db/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/paulrobello/par-rt-db/compare/v1.1.1...v1.1.2
