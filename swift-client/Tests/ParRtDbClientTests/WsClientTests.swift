@@ -1720,11 +1720,10 @@ struct WsClientTests {
         // Send #1 is the auth frame — it passes the decorator's gate.
         await fake.release(authOkFrame)
         _ = try await waitUntilState(client, .connected)
-        // The mutate send fails (scripted): the frame never hits the wire, so
-        // the call re-queues for the next session instead of hanging in the
-        // pending table (rust re-queues on a failed mid-session send).
+        // The mutate send fails (scripted): the keyed call re-queues for the
+        // next session instead of hanging in the pending table.
         let txn = try oneInsertTxn(1)
-        let call = Task { try await client.mutate(txn) }
+        let call = Task { try await client.mutate(txn, idempotencyKey: "k") }
         try await waitUntilQueuedMutations(client, 1)
         #expect(await frames(ofType: "mutate", in: fake.sent).isEmpty)
         // Drop the session: the queued (never-sent) call survives.

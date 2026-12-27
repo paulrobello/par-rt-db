@@ -266,6 +266,11 @@ The queue is memory-only and is lost with the client process. HTTP mutations
 are unchanged. When disabled, the existing pre-auth buffer remains, but dropped
 in-flight mutations are not automatically replayed and no keys are minted.
 
+A send that fails may still have reached the server. With either setting, the
+call then fails with `connection closed before acknowledgment` unless it is a
+mutation carrying an idempotency key; schedule and workflow calls never carry
+one.
+
 ## DSL examples
 
 Numeric convention: the query and mutation builders take `Int` for numeric

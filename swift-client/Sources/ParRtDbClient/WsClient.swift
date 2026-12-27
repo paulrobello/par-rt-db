@@ -241,6 +241,10 @@ public actor RtDbClient {
         let queuedAtMs: UInt64
         var order: UInt64 = 0
 
+        var resendable: Bool {
+            idempotencyKey != nil
+        }
+
         func message() -> ClientMessage {
             .mutate(mutId: id, idempotencyKey: idempotencyKey, txn: txn)
         }
@@ -904,13 +908,11 @@ public actor RtDbClient {
             do {
                 try await transport.send(Self.frame(call.message()))
             } catch {
-                // Re-queue for the next session's replay (rust does the same).
-                // A failed async send may already have applied on the server:
-                // an offline-queue entry keeps its idempotency key, so its
-                // replay dedups. If the reply raced the failed send the entry
-                // is gone, and the existence check keeps this a no-op.
-                if family.pending[id] != nil {
-                    family.pending.removeValue(forKey: id)
+                // A failed async send may already have applied on the server,
+                // so only a keyed call waits for the next session's replay. If
+                // the reply raced the failed send the entry is gone, and the
+                // existence check keeps this a no-op.
+                if family.pending.removeValue(forKey: id) != nil, !failIfNotResendable(call) {
                     if offlineQueueable, let mutation = call as? MutationCall, config.offlineQueue {
                         // Only the mutation family is ever offlineQueueable.
                         let index = offlineQueue.firstIndex { $0.order > mutation.order }
@@ -1460,6 +1462,15 @@ extension RtDbClient {
         }
     }
 
+    /// A send that threw may still have delivered its frame, so a call without
+    /// an idempotency key fails here instead of going out a second time.
+    private func failIfNotResendable(_ call: some OpCall) -> Bool {
+        guard !call.resendable else { return false }
+        revertOverlays(forMutId: call.id)
+        call.fail(RtDbError(code: .internal, message: "connection closed before acknowledgment"))
+        return true
+    }
+
     /// The entry is registered as pending BEFORE its send. On a failed send it
     /// stays there, and the reconnect arm re-queues it at the front with its
     /// original idempotency key.
@@ -1477,8 +1488,9 @@ extension RtDbClient {
     }
 
     /// The call moves from the queue to pending BEFORE its send — `close()` can
-    /// drain both across that await — and on a failed send returns to the queue
-    /// head unless something else already settled it.
+    /// drain both across that await. On a failed send, unless something else
+    /// already settled it, a keyed call returns to the queue head and any other
+    /// fails.
     private func sendHead(
         _ family: OpFamily<some OpCall>, on transport: any WebSocketTransport
     ) async -> Bool {
@@ -1486,7 +1498,7 @@ extension RtDbClient {
         family.pending[call.id] = call
         let frame = try? Self.frame(call.message())
         guard let frame, await (try? transport.send(frame)) != nil else {
-            if family.pending.removeValue(forKey: call.id) != nil {
+            if family.pending.removeValue(forKey: call.id) != nil, !failIfNotResendable(call) {
                 family.queued.insert(call, at: 0)
             }
             return false
@@ -1503,10 +1515,18 @@ private protocol OpCall: Sendable {
     var id: String { get }
     /// Position in submission order, across all three families.
     var order: UInt64 { get set }
+    /// Whether the server can deduplicate a second delivery.
+    var resendable: Bool { get }
     /// The wire frame this call sends.
     func message() -> ClientMessage
     /// The rejection path — payload-free.
     func fail(_ error: RtDbError)
+}
+
+extension OpCall {
+    var resendable: Bool {
+        false
+    }
 }
 
 /// One op family's bookkeeping (rust: the driver's pending + unsent maps, one
