@@ -16,6 +16,13 @@ AUTH_OK = '{"type":"authOk","user":{"kind":"machine"}}'
 BIG = "x" * 6_000_000
 
 
+@pytest.fixture(autouse=True)
+def _allow_big_frames(monkeypatch):
+    # Only frames this large fill the loopback buffer. The client refuses them
+    # by default because the server would.
+    monkeypatch.setattr("par_rt_db.ws_client._MAX_FRAME_BYTES", 2 * len(BIG))
+
+
 def txn(name):
     return Mutation.builder().insert("items", {"name": name}).build()
 

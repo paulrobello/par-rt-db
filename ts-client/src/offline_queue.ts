@@ -104,17 +104,3 @@ export function offlineQueueStatus(
   }
   return { depth: offlineQueue.length, oldestAgeMs: now() - oldest };
 }
-
-export function flushOfflineQueue(
-  offlineQueue: QueuedMutate[],
-  canDispatch: () => boolean,
-  dispatch: (entry: QueuedMutate) => void,
-): void {
-  // Leave the tail queued if a send synchronously closes the socket.
-  while (canDispatch() && offlineQueue.length > 0) {
-    const entry = offlineQueue.shift();
-    if (entry) {
-      dispatch(entry);
-    }
-  }
-}

@@ -143,18 +143,23 @@ export function usePaginatedQuery<T>(
             paginate: { ...(c === "" ? {} : { cursor: c }), numItems: pageSize },
           },
         };
-        const off = client.subscribe<PaginatedResultJson>(q, (result) => {
-          setPages((prev) => {
-            const idx = prev.findIndex((p) => p.cursor === cursor);
-            if (idx < 0) {
-              return prev; // page dropped by reset/refetch — stale write
-            }
-            const next = prev.slice();
-            next[idx] = { cursor, result };
-            return next;
+        // A throw out of an effect unmounts the React tree.
+        try {
+          const off = client.subscribe<PaginatedResultJson>(q, (result) => {
+            setPages((prev) => {
+              const idx = prev.findIndex((p) => p.cursor === cursor);
+              if (idx < 0) {
+                return prev; // page dropped by reset/refetch — stale write
+              }
+              const next = prev.slice();
+              next[idx] = { cursor, result };
+              return next;
+            });
           });
-        });
-        subs.set(key, off);
+          subs.set(key, off);
+        } catch (error) {
+          console.error("usePaginatedQuery could not subscribe", error);
+        }
       }
     }
   }, [client, queryKey, pageSize, enabled, cursorsKey, refetchNonce]);
@@ -180,8 +185,8 @@ export function usePaginatedQuery<T>(
   const loading = enabled && pages.some((p) => p.result === null);
   const lastResult = pages.length > 0 ? pages[pages.length - 1].result : null;
   const hasNextPage = lastResult ? lastResult.nextCursor != null : false;
-  // The WS subscription surface has no error channel (`subscribeErr` simply
-  // drops the listener, leaving `result` null); surfaced for API parity.
+  // This hook passes no `onError` to `subscribe` (a failed page stays `null`);
+  // surfaced for API parity.
   const error: Error | null = null;
 
   return { data, loading, error, hasNextPage, loadMore, refetch };

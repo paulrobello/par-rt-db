@@ -26,6 +26,8 @@ export interface ChangeFeedSub {
   feedEpoch: string | undefined;
   onBatch: (ops: ChangeOp[], meta: ChangeBatchMeta) => void;
   onError: ((err: RtDbError) => void) | undefined;
+  /** Set for `changes()` iterators, which end when the client closes. */
+  onClose: (() => void) | undefined;
 }
 
 export function iterateChanges(
@@ -33,6 +35,7 @@ export function iterateChanges(
     opts: SubscribeChangesOptions,
     onBatch: (ops: ChangeOp[], meta: ChangeBatchMeta) => void,
     onError: (err: RtDbError) => void,
+    onClose: () => void,
   ) => () => void,
   opts: SubscribeChangesOptions,
 ): AsyncIterableIterator<{ ops: ChangeOp[]; meta: ChangeBatchMeta }> {
@@ -54,6 +57,10 @@ export function iterateChanges(
     },
     (err) => {
       failure = err;
+      notify();
+    },
+    () => {
+      done = true;
       notify();
     },
   );

@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import type { AuthState, ConnectionState, RtDbClient } from "./client.js";
@@ -111,8 +112,12 @@ export function useQuery<R>(query: RtQuery<R> | "skip"): R | undefined {
     // not shown under the new one; `subscribe` immediately replays a cached
     // value if this query already has one.
     setValue(undefined);
-    const off = client.subscribe(query, (next) => setValue(next));
-    return off;
+    // A throw out of an effect unmounts the React tree.
+    try {
+      return client.subscribe(query, (next) => setValue(next));
+    } catch (error) {
+      console.error("useQuery could not subscribe", error);
+    }
   }, [client, key]);
 
   return value;
@@ -137,7 +142,9 @@ export function usePresence(room: string): {
    */
   members: PresenceMember[];
   /**
-   * Updates the current client's presence state in the room.
+   * Updates the current client's presence state in the room. Throws
+   * `BAD_REQUEST` for a state too large to send, so call it from an event
+   * handler, or catch it when calling from an effect.
    */
   updatePresence: (state: unknown, ttlMs?: number) => void;
   /**
@@ -150,22 +157,40 @@ export function usePresence(room: string): {
 
   // `client` and `room` are both read inside the effect and listed as deps —
   // exhaustive. Changing `room` leaves the old room and joins the new.
+  // The client counts joins per room, so this hook may release only its own,
+  // once: a second release would drop another component's.
+  const release = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     setMembers([]);
-    const off = client.presence(room, undefined, setMembers);
-    return () => {
-      // Leave the room first (sends the wire frame AND drops local listeners),
-      // then run the snapshot unsub — a no-op once `leavePresence` cleared the set.
-      client.leavePresence(room);
+    release.current = null;
+    // A throw out of an effect unmounts the React tree.
+    let off: () => void;
+    try {
+      off = client.presence(room, undefined, setMembers);
+    } catch (error) {
+      console.error("usePresence could not join", error);
+      return;
+    }
+    const epoch = client.presenceEpoch(room);
+    let released = false;
+    const leave = () => {
+      if (released) return;
+      released = true;
+      if (client.presenceEpoch(room) === epoch) {
+        client.leavePresence(room);
+      }
       off();
     };
+    release.current = leave;
+    return leave;
   }, [client, room]);
 
   const updatePresence = useCallback(
     (state: unknown, ttlMs?: number) => client.updatePresence(room, state, ttlMs),
     [client, room],
   );
-  const leavePresence = useCallback(() => client.leavePresence(room), [client, room]);
+  const leavePresence = useCallback(() => release.current?.(), []);
 
   return { members, updatePresence, leavePresence };
 }

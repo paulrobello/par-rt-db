@@ -10,8 +10,12 @@ import {
   DEFAULT_AUTH_UNREACHABLE_AFTER,
   DEFAULT_BACKOFF,
   DEFAULT_HEARTBEAT_MS,
+  frameSizeError,
   httpToWs,
   isThenable,
+  REPLAY_BURST,
+  REPLAY_WINDOW_MS,
+  STABLE_SESSION_MS,
 } from "./client-transport.js";
 import { RtDbError } from "./errors.js";
 import type { TransformOpts, UploadInput } from "./http.js";
@@ -27,7 +31,6 @@ import type {
 } from "./offline_queue.js";
 import {
   DEFAULT_OFFLINE_QUEUE_TTL_MS,
-  flushOfflineQueue,
   mintOfflineKey,
   offlineQueueStatus,
   pruneOfflineQueue,
@@ -203,6 +206,10 @@ interface Subscription {
   serverLast?: unknown;
   /** True while `last` includes an unconfirmed optimistic overlay. */
   optimistic: boolean;
+  errorListeners: Set<(err: RtDbError) => void>;
+  /** Consecutive transient `subscribeErr`s, for the retry backoff. */
+  retries: number;
+  retryTimer: ReturnType<typeof setTimeout> | null;
 }
 
 /** Reactive WebSocket client: one connection, serialized subscriptions, correlated mutations. */
@@ -246,6 +253,11 @@ export class RtDbClient {
    * frames. A `leavePresence` removes the entry; an `updatePresence` updates
    * the cached state so a reconnect re-joins with the latest, not the original. */
   private readonly joinedRooms = new Map<string, unknown>();
+  private readonly presenceErrorListeners = new Map<string, Set<(err: RtDbError) => void>>();
+  /** Rooms this session has had a snapshot for, so their join is known good. */
+  private readonly confirmedRooms = new Set<string>();
+  /** How often each room's joins have been discarded. */
+  private readonly roomDrops = new Map<string, number>();
   /** Per-room count of outstanding `presence()` join interests. `leavePresence`
    *  only tears the room down (wire frame + `joinedRooms`/listener clear) when
    *  the LAST listener detaches, so two `usePresence(room)` hooks sharing a room
@@ -286,10 +298,19 @@ export class RtDbClient {
    */
   private generation = 0;
   private reconnectAttempt = 0;
+  /** When the current session reached `authOk`. */
+  private authedAt = 0;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPongAt = 0;
+  /** Frames still to send from the post-auth replay, plus everything asked for
+   * while it runs; `null` once drained. */
+  private replay: Array<() => void> | null = null;
+  private draining = false;
+  private replayTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Send times on this socket within the last `REPLAY_WINDOW_MS`. */
+  private sentAt: number[] = [];
   /** Deadline for the current attempt, `getToken` included, to reach `authOk`. */
   private authTimer: ReturnType<typeof setTimeout> | null = null;
   /** Generation of the attempt `authTimer` still bounds; an injected clear may
@@ -358,6 +379,7 @@ export class RtDbClient {
    */
   close(): void {
     this.stopped = true;
+    this.reconnectAttempt = 0;
     this.generation++;
     this.clearTimers();
     this.detachSocket(1000, "client closed");
@@ -366,6 +388,12 @@ export class RtDbClient {
     this.rejectAllMutates("client is closed");
     this.rejectAllSchedules("client is closed");
     this.rejectAllWorkflows("client is closed");
+    for (const [feedId, feed] of this.changeFeeds) {
+      if (feed.onClose) {
+        this.changeFeeds.delete(feedId);
+        feed.onClose();
+      }
+    }
     // Drop any overlay left by mutations that already resolved but whose
     // reconciling queryUpdate will now never arrive (no notify — the client is
     // closing). The state is reset to the last authoritative value.
@@ -457,18 +485,31 @@ export class RtDbClient {
    * Deduplicates identical queries under one server subscription. Returns
    * an unsubscribe function; the server subscription is torn down once its
    * last listener unsubscribes.
+   *
+   * A `subscribeErr` with code `RATE_LIMITED` or `INTERNAL` is retried with
+   * the reconnect backoff. Any other code ends the subscription: `onError`
+   * receives it, and a later `subscribe` of the query asks the server again.
    */
-  subscribe<R>(query: RtQuery<R>, onUpdate: (value: R) => void): () => void {
+  subscribe<R>(
+    query: RtQuery<R>,
+    onUpdate: (value: R) => void,
+    onError?: (err: RtDbError) => void,
+  ): () => void {
     const key = JSON.stringify(query.json);
     let sub = this.subsByKey.get(key);
     if (!sub) {
+      const queryId = `sub-${++this.counter}`;
+      assertFrameFits({ type: "subscribe", queryId, query: query.json });
       sub = {
-        queryId: `sub-${++this.counter}`,
+        queryId,
         query: query.json,
         key,
         listeners: new Set(),
         hasValue: false,
         optimistic: false,
+        errorListeners: new Set(),
+        retries: 0,
+        retryTimer: null,
       };
       this.subsByKey.set(key, sub);
       this.subsById.set(sub.queryId, sub);
@@ -478,17 +519,28 @@ export class RtDbClient {
     }
     const listener = onUpdate as (value: unknown) => void;
     sub.listeners.add(listener);
+    if (onError) {
+      sub.errorListeners.add(onError);
+    }
     if (sub.hasValue) {
       listener(sub.last);
     }
 
+    const owner = sub;
+    let released = false;
     return () => {
+      // A repeated call must not reach a newer subscription of the same query.
       const current = this.subsByKey.get(key);
-      if (!current) {
+      if (released || current !== owner) {
         return;
       }
+      released = true;
       current.listeners.delete(listener);
+      if (onError) {
+        current.errorListeners.delete(onError);
+      }
       if (current.listeners.size === 0) {
+        this.clearRetry(current);
         this.subsByKey.delete(key);
         this.subsById.delete(current.queryId);
         if (this.authState === "authenticated") {
@@ -532,12 +584,6 @@ export class RtDbClient {
         reject(new RtDbError("INTERNAL", "client is closed"));
         return;
       }
-      // Overlay the projected effect on every active subscription before the
-      // round-trip. Computed synchronously so `onUpdate` fires before this
-      // promise even resolves; reconciled (server wins) on the next queryUpdate.
-      if (this.optimistic) {
-        this.applyOptimistic(mutId, txn);
-      }
       // `""` is no key, as on the server: sent as one, an offline replay of the
       // call would not be deduplicated.
       const callerKey = (opts?.idempotencyKey ?? opts?.mutId) || undefined;
@@ -558,14 +604,29 @@ export class RtDbClient {
         reject,
         queuedAt: this.now(),
       };
-      if (this.authState === "authenticated" && this.socket) {
+      // Checked before the call is registered anywhere: the server drops the
+      // whole connection over it, and a queued copy would be resent forever.
+      const oversize = frameSizeError(mutateFrame(entry));
+      if (oversize) {
+        reject(oversize);
+        return;
+      }
+      // Overlay the projected effect on every active subscription before the
+      // round-trip. Computed synchronously so `onUpdate` fires before this
+      // promise even resolves; reconciled (server wins) on the next queryUpdate.
+      if (this.optimistic) {
+        this.applyOptimistic(mutId, txn);
+      }
+      if (this.authState === "authenticated" && this.socket && !this.replay) {
         this.dispatchMutate(entry);
       } else if (this.offline) {
         this.pruneOfflineQueue();
         this.offlineQueue.push(entry);
+        this.replay?.push(this.offlineJob(entry));
       } else {
         // Never sent yet: flush once on the next authOk. Not a retry.
         this.unsentMutates.push(entry);
+        this.replay?.push(this.mutateJob(entry));
       }
     });
   }
@@ -714,6 +775,11 @@ export class RtDbClient {
    * the room — call `leavePresence(room)` for that. Mirrors `subscribe`'s
    * send + register pattern, keyed by `room` instead of `queryId`.
    *
+   * `onError` receives every `presenceErr` for the room. One that arrives
+   * before the first snapshot refused the join: the room is then dropped and
+   * not replayed. A later one (a rate-limited `updatePresence`) leaves the
+   * membership and the member list as they are.
+   *
    * The join is recorded in `joinedRooms` and the wire frame is sent ONLY when
    * authenticated — same gate as `subscribe`. A pre-auth call buffers the join,
    * and `flushOnAuth` replays it on authOk (exactly how `subsByKey` replays
@@ -724,8 +790,13 @@ export class RtDbClient {
     room: string,
     state?: unknown,
     onUpdate?: (members: PresenceMember[]) => void,
+    onError?: (err: RtDbError) => void,
   ): () => void {
-    this.joinedRooms.set(room, state);
+    // A join without state keeps what this connection already published: the
+    // server would otherwise set it to null for every member.
+    const published = state === undefined ? this.joinedRooms.get(room) : state;
+    assertFrameFits({ type: "presence", room, state: published });
+    this.joinedRooms.set(room, published);
     this.presenceRefcounts.set(room, (this.presenceRefcounts.get(room) ?? 0) + 1);
     if (onUpdate) {
       let set = this.presenceListeners.get(room);
@@ -735,10 +806,21 @@ export class RtDbClient {
       }
       set.add(onUpdate);
     }
+    if (onError) {
+      let set = this.presenceErrorListeners.get(room);
+      if (!set) {
+        set = new Set();
+        this.presenceErrorListeners.set(room, set);
+      }
+      set.add(onError);
+    }
     if (this.authState === "authenticated") {
-      this.send({ type: "presence", room, state });
+      this.send({ type: "presence", room, state: published });
     }
     return () => {
+      if (onError) {
+        this.presenceErrorListeners.get(room)?.delete(onError);
+      }
       const set = this.presenceListeners.get(room);
       if (!set) {
         return;
@@ -750,6 +832,16 @@ export class RtDbClient {
     };
   }
 
+  /**
+   * Changes each time the room's joins are all discarded (the last leave, or a
+   * refused join). A holder whose value is stale must not call `leavePresence`:
+   * it would release a later caller's join.
+   * @internal
+   */
+  presenceEpoch(room: string): number {
+    return this.roomDrops.get(room) ?? 0;
+  }
+
   /** Broadcasts updated `state` for the current connection in `room`. The
    * server fans out a fresh `presenceSnapshot` to every member of the room.
    * Also updates the cached join state so a reconnect re-joins with the latest.
@@ -757,14 +849,15 @@ export class RtDbClient {
    * no member to update — but still updates `joinedRooms` so the buffered join
    * (if any) replays with the latest state on authOk. */
   updatePresence(room: string, state: unknown, ttlMs?: number): void {
+    const frame: ClientMessage =
+      ttlMs == null
+        ? { type: "presenceState", room, state }
+        : { type: "presenceState", room, state, ttlMs };
+    assertFrameFits(frame);
     if (this.joinedRooms.has(room)) {
       this.joinedRooms.set(room, state);
     }
     if (this.authState === "authenticated") {
-      const frame: ClientMessage =
-        ttlMs == null
-          ? { type: "presenceState", room, state }
-          : { type: "presenceState", room, state, ttlMs };
       this.send(frame);
     }
   }
@@ -790,10 +883,7 @@ export class RtDbClient {
       return;
     }
     // count === 1: last detach — tear down fully.
-    this.presenceRefcounts.delete(room);
-    this.joinedRooms.delete(room);
-    this.presenceListeners.delete(room);
-    this.presenceFold.delete(room);
+    this.dropRoom(room);
     if (this.authState === "authenticated") {
       this.send({ type: "leavePresence", room });
     }
@@ -816,6 +906,15 @@ export class RtDbClient {
     onBatch: (ops: ChangeOp[], meta: ChangeBatchMeta) => void,
     onError?: (err: RtDbError) => void,
   ): () => void {
+    return this.addChangeFeed(opts, onBatch, onError);
+  }
+
+  private addChangeFeed(
+    opts: SubscribeChangesOptions,
+    onBatch: (ops: ChangeOp[], meta: ChangeBatchMeta) => void,
+    onError?: (err: RtDbError) => void,
+    onClose?: () => void,
+  ): () => void {
     const feedId = `feed-${++this.counter}`;
     const sub: ChangeFeedSub = {
       feedId,
@@ -824,7 +923,13 @@ export class RtDbClient {
       feedEpoch: opts.feedEpoch,
       onBatch,
       onError,
+      onClose,
     };
+    if (onClose && this.stopped) {
+      onClose();
+      return () => {};
+    }
+    sendFeedSubscribe(sub, assertFrameFits);
     this.changeFeeds.set(feedId, sub);
     if (this.authState === "authenticated") {
       this.sendFeedSubscribe(sub);
@@ -839,14 +944,15 @@ export class RtDbClient {
   /**
    * Async-iterable wrapper over {@link subscribeChanges}: yields each delivered
    * batch. A `feedErr` rejects the pending/next `next()`; `return()` (or
-   * breaking out of `for await`) unsubscribes.
+   * breaking out of `for await`) unsubscribes. `close()` ends the iterator.
    */
   changes(opts: SubscribeChangesOptions = {}): AsyncIterableIterator<{
     ops: ChangeOp[];
     meta: ChangeBatchMeta;
   }> {
     return iterateChanges(
-      (options, onBatch, onError) => this.subscribeChanges(options, onBatch, onError),
+      (options, onBatch, onError, onClose) =>
+        this.addChangeFeed(options, onBatch, onError, onClose),
       opts,
     );
   }
@@ -874,40 +980,24 @@ export class RtDbClient {
         resolve: resolve as (value: unknown) => void,
         reject,
       };
-      if (this.authState === "authenticated" && this.socket) {
+      const oversize = frameSizeError(scheduleFrame(entry));
+      if (oversize) {
+        reject(oversize);
+        return;
+      }
+      if (this.authState === "authenticated" && this.socket && !this.replay) {
         this.dispatchSchedule(entry);
       } else {
         // Never sent yet: flush once on the next authOk. Not a retry.
         this.unsentSchedules.push(entry);
+        this.replay?.push(this.scheduleJob(entry));
       }
     });
   }
 
   private dispatchSchedule(entry: QueuedSchedule): void {
     this.pendingSchedules.set(entry.scheduleId, entry);
-    switch (entry.msg.kind) {
-      case "schedule":
-        this.send({
-          type: "schedule",
-          scheduleId: entry.scheduleId,
-          when: entry.msg.when,
-          txn: entry.msg.txn,
-          ...(entry.msg.external === true && { external: true as const }),
-        });
-        break;
-      case "cancel":
-        this.send({ type: "cancelSchedule", scheduleId: entry.scheduleId, id: entry.msg.id });
-        break;
-      case "pause":
-        this.send({ type: "pauseSchedule", scheduleId: entry.scheduleId, id: entry.msg.id });
-        break;
-      case "resume":
-        this.send({ type: "resumeSchedule", scheduleId: entry.scheduleId, id: entry.msg.id });
-        break;
-      case "list":
-        this.send({ type: "listSchedules", scheduleId: entry.scheduleId });
-        break;
-    }
+    this.send(scheduleFrame(entry));
   }
 
   /** Mints a `wf-${n}` correlation id and either dispatches (when authenticated)
@@ -925,40 +1015,23 @@ export class RtDbClient {
         resolve: resolve as (value: unknown) => void,
         reject,
       };
-      if (this.authState === "authenticated" && this.socket) {
+      const oversize = frameSizeError(workflowFrame(entry));
+      if (oversize) {
+        reject(oversize);
+        return;
+      }
+      if (this.authState === "authenticated" && this.socket && !this.replay) {
         this.dispatchWorkflow(entry);
       } else {
         this.unsentWorkflows.push(entry);
+        this.replay?.push(this.workflowJob(entry));
       }
     });
   }
 
   private dispatchWorkflow(entry: QueuedWorkflow): void {
     this.pendingWorkflows.set(entry.workflowId, entry);
-    switch (entry.msg.kind) {
-      case "start":
-        this.send({ type: "startWorkflow", workflowId: entry.workflowId, spec: entry.msg.spec });
-        break;
-      case "cancel":
-        this.send({ type: "cancelWorkflow", workflowId: entry.workflowId, id: entry.msg.id });
-        break;
-      case "signal":
-        this.send({
-          type: "signalWorkflow",
-          workflowId: entry.workflowId,
-          id: entry.msg.id,
-          name: entry.msg.name,
-          ...(entry.msg.payload === undefined ? {} : { payload: entry.msg.payload }),
-        });
-        break;
-      case "list":
-        this.send({
-          type: "listWorkflows",
-          workflowId: entry.workflowId,
-          ...(entry.msg.status === undefined ? {} : { status: entry.msg.status }),
-        });
-        break;
-    }
+    this.send(workflowFrame(entry));
   }
 
   /** Projects `txn` onto each subscription's last result and notifies listeners
@@ -1005,18 +1078,13 @@ export class RtDbClient {
     sub.last = value;
     sub.hasValue = true;
     for (const listener of sub.listeners) {
-      listener(value);
+      isolate(() => listener(value));
     }
   }
 
   private dispatchMutate(entry: QueuedMutate): void {
     this.pendingMutates.set(entry.mutId, entry);
-    this.send({
-      type: "mutate",
-      mutId: entry.mutId,
-      ...(entry.idempotencyKey === undefined ? {} : { idempotencyKey: entry.idempotencyKey }),
-      txn: entry.txn,
-    });
+    this.send(mutateFrame(entry));
   }
 
   private openSocket(): void {
@@ -1092,6 +1160,8 @@ export class RtDbClient {
     }
     const socket = this.factory(`${httpToWs(this.options.url)}/sync`);
     this.socket = socket;
+    this.sentAt = [];
+    this.confirmedRooms.clear();
     // Keep a surfaced "unreachable" across retry dials — flipping back to
     // "authenticating" one backoff after the signal would erase it. Only a
     // authOk, a credential rejection, or a fresh connect()/setToken() clears it.
@@ -1109,7 +1179,7 @@ export class RtDbClient {
       }
       // SEC-001 phase 2: cookie mode sends a tokenless Auth; the browser cookie
       // authenticates the upgrade.
-      this.send(
+      const auth: ClientMessage =
         this.token == null
           ? { type: "auth", db: this.options.db, protocolVersion: PROTOCOL_VERSION }
           : {
@@ -1117,8 +1187,13 @@ export class RtDbClient {
               token: this.token,
               db: this.options.db,
               protocolVersion: PROTOCOL_VERSION,
-            },
-      );
+            };
+      // No redial can deliver it, so treat it as a rejected credential.
+      if (frameSizeError(auth)) {
+        this.rejectCredential();
+        return;
+      }
+      this.send(auth);
     };
     socket.onmessage = (ev) => this.handleMessage(ev.data);
     socket.onclose = (ev) => this.handleClose(ev.code);
@@ -1151,18 +1226,25 @@ export class RtDbClient {
       return;
     }
     switch (msg.type) {
-      case "authOk":
+      case "authOk": {
         this.clearAuthTimer();
+        // Callbacks below can close() or setToken(); either replaces the socket,
+        // and the rest of this handshake then belongs to nobody.
+        const socket = this.socket;
         this.setConnState("connected");
-        this.reconnectAttempt = 0;
+        if (this.socket !== socket) break;
+        this.authedAt = this.now();
         this.preAuthFailures = 0;
         this.user = msg.user;
         // Resubscribe + flush unsent BEFORE notifying auth listeners, so a
         // listener that subscribes synchronously does not get a duplicate frame.
         this.flushOnAuth();
+        if (this.socket !== socket) break;
         this.setAuthState("authenticated");
+        if (this.socket !== socket) break;
         this.startHeartbeat();
         break;
+      }
       case "authErr":
         // The server answers every pre-auth rejection with `authErr`; only
         // these two codes condemn the credential (its 4401 close set).
@@ -1218,17 +1300,53 @@ export class RtDbClient {
         // Authoritative value: it wins over any optimistic overlay.
         sub.serverLast = msg.result;
         sub.optimistic = false;
+        sub.retries = 0;
         this.pushValue(sub, msg.result);
       }
       return;
     }
-    // A malformed query (e.g. unknown index) can never succeed. Remove it
-    // from BOTH maps so it is neither resent on reconnect nor left routing
-    // updates; listeners stay `undefined`.
     const sub = this.subsById.get(msg.queryId);
-    if (sub) {
-      this.subsById.delete(sub.queryId);
-      this.subsByKey.delete(sub.key);
+    if (!sub) {
+      return;
+    }
+    if (msg.error.code === "RATE_LIMITED" || msg.error.code === "INTERNAL") {
+      this.retrySubscribe(sub);
+      return;
+    }
+    // Any other code (an unknown index, lost access) will not pass on a retry.
+    // Remove it from BOTH maps so it is neither resent on reconnect nor left
+    // routing updates.
+    this.clearRetry(sub);
+    this.subsById.delete(sub.queryId);
+    this.subsByKey.delete(sub.key);
+    const error = RtDbError.fromEnvelope(msg.error);
+    for (const fn of sub.errorListeners) {
+      isolate(() => fn(error));
+    }
+  }
+
+  private retrySubscribe(sub: Subscription): void {
+    this.clearRetry(sub);
+    const delay = this.backoffDelay(sub.retries++);
+    sub.retryTimer = this.setTimeoutImpl(() => {
+      sub.retryTimer = null;
+      if (this.subsById.get(sub.queryId) === sub && this.authState === "authenticated") {
+        this.send({ type: "subscribe", queryId: sub.queryId, query: sub.query });
+      }
+    }, delay);
+  }
+
+  private clearRetry(sub: Subscription): void {
+    if (sub.retryTimer !== null) {
+      this.clearTimeoutImpl(sub.retryTimer);
+      sub.retryTimer = null;
+    }
+  }
+
+  /** A new session resubscribes everything, so pending retries are moot. */
+  private clearRetries(): void {
+    for (const sub of this.subsByKey.values()) {
+      this.clearRetry(sub);
     }
   }
 
@@ -1241,7 +1359,12 @@ export class RtDbClient {
       // Succeeded: a queryUpdate will reconcile the overlay, so just drop the
       // tracking — do not revert.
       this.optimisticOverlays.delete(msg.mutId);
-      pending?.resolve(parseStepResults(msg.results));
+      try {
+        pending?.resolve(parseStepResults(msg.results));
+      } catch (error) {
+        // The entry is already gone, so nothing else could settle the promise.
+        pending?.reject(new RtDbError("INTERNAL", `invalid step result: ${String(error)}`));
+      }
       return;
     }
     // Failed: the server never applied it, so roll the overlay back.
@@ -1332,6 +1455,7 @@ export class RtDbClient {
       // has joined — a non-member has no baseline to keep.
       if (this.joinedRooms.has(msg.room)) {
         this.presenceFold.set(msg.room, { members: msg.members, lastSeq: null });
+        this.confirmedRooms.add(msg.room);
       }
       this.notifyPresence(msg.room, msg.members);
       return;
@@ -1340,11 +1464,26 @@ export class RtDbClient {
       this.onPresenceDelta(msg.room, msg.seq, msg.joined, msg.left, msg.stateChanged);
       return;
     }
-    // The server rejected the join (e.g. presence not enabled). Drop local
-    // listeners so a stale room doesn't keep accumulating snapshots the
-    // caller can no longer act on.
-    this.presenceListeners.delete(msg.room);
-    this.presenceFold.delete(msg.room);
+    const listeners = [...(this.presenceErrorListeners.get(msg.room) ?? [])];
+    // With no snapshot yet the server refused the join (e.g. presence not
+    // enabled). Afterwards the membership still stands.
+    if (!this.confirmedRooms.has(msg.room)) {
+      this.dropRoom(msg.room);
+    }
+    const error = RtDbError.fromEnvelope(msg.error);
+    for (const fn of listeners) {
+      isolate(() => fn(error));
+    }
+  }
+
+  private dropRoom(room: string): void {
+    this.roomDrops.set(room, this.presenceEpoch(room) + 1);
+    this.presenceRefcounts.delete(room);
+    this.joinedRooms.delete(room);
+    this.presenceListeners.delete(room);
+    this.presenceErrorListeners.delete(room);
+    this.presenceFold.delete(room);
+    this.confirmedRooms.delete(room);
   }
 
   /** Fold one `presenceDelta` into the room's fold state and fan out the
@@ -1409,40 +1548,108 @@ export class RtDbClient {
     const set = this.presenceListeners.get(room);
     if (set) {
       for (const fn of set) {
-        fn(members);
+        isolate(() => fn(members));
       }
     }
   }
 
+  /** Queues every frame the new session is owed and sends what the server's
+   * rate limit allows now; the rest follows as the window frees. */
   private flushOnAuth(): void {
+    const jobs: Array<() => void> = [];
     for (const sub of this.subsByKey.values()) {
-      this.send({ type: "subscribe", queryId: sub.queryId, query: sub.query });
+      jobs.push(() => {
+        if (this.subsById.get(sub.queryId) === sub) {
+          this.send({ type: "subscribe", queryId: sub.queryId, query: sub.query });
+        }
+      });
     }
     for (const feed of this.changeFeeds.values()) {
-      this.sendFeedSubscribe(feed);
+      jobs.push(() => {
+        if (this.changeFeeds.get(feed.feedId) === feed) {
+          this.sendFeedSubscribe(feed);
+        }
+      });
     }
     // Replay buffered presence joins, mirroring subscription replay above.
-    for (const [room, state] of this.joinedRooms) {
-      this.send({ type: "presence", room, state });
+    for (const room of this.joinedRooms.keys()) {
+      jobs.push(() => {
+        if (this.joinedRooms.has(room)) {
+          this.send({ type: "presence", room, state: this.joinedRooms.get(room) });
+        }
+      });
     }
     this.pruneOfflineQueue();
-    flushOfflineQueue(
-      this.offlineQueue,
-      () => this.socket !== null,
-      (entry) => this.dispatchMutate(entry),
+    jobs.push(
+      ...this.offlineQueue.map((entry) => this.offlineJob(entry)),
+      ...this.unsentMutates.map((entry) => this.mutateJob(entry)),
+      ...this.unsentSchedules.map((entry) => this.scheduleJob(entry)),
+      ...this.unsentWorkflows.map((entry) => this.workflowJob(entry)),
     );
-    const queued = this.unsentMutates.splice(0);
-    for (const entry of queued) {
-      this.dispatchMutate(entry);
+    this.replay = jobs;
+    this.drainReplay();
+  }
+
+  private drainReplay(): void {
+    const jobs = this.replay;
+    // A send that drops the socket discards the queue mid-loop.
+    while (jobs && this.replay === jobs && jobs.length > 0) {
+      this.pruneSendTimes();
+      const oldest = this.sentAt[0];
+      if (oldest !== undefined && this.sentAt.length >= REPLAY_BURST) {
+        this.replayTimer = this.setTimeoutImpl(
+          () => {
+            this.replayTimer = null;
+            this.drainReplay();
+          },
+          oldest + REPLAY_WINDOW_MS - this.now(),
+        );
+        return;
+      }
+      this.draining = true;
+      try {
+        jobs.shift()?.();
+      } finally {
+        this.draining = false;
+      }
     }
-    const queuedSchedules = this.unsentSchedules.splice(0);
-    for (const entry of queuedSchedules) {
-      this.dispatchSchedule(entry);
+    if (this.replay === jobs) {
+      this.replay = null;
     }
-    const queuedWorkflows = this.unsentWorkflows.splice(0);
-    for (const entry of queuedWorkflows) {
-      this.dispatchWorkflow(entry);
+  }
+
+  private clearReplay(): void {
+    this.replay = null;
+    if (this.replayTimer !== null) {
+      this.clearTimeoutImpl(this.replayTimer);
+      this.replayTimer = null;
     }
+  }
+
+  private pruneSendTimes(): void {
+    const cutoff = this.now() - REPLAY_WINDOW_MS;
+    while (this.sentAt.length > 0 && (this.sentAt[0] as number) <= cutoff) {
+      this.sentAt.shift();
+    }
+  }
+
+  private offlineJob(entry: QueuedMutate): () => void {
+    return () => {
+      this.pruneOfflineQueue();
+      takeAndRun(this.offlineQueue, entry, () => this.dispatchMutate(entry));
+    };
+  }
+
+  private mutateJob(entry: QueuedMutate): () => void {
+    return () => takeAndRun(this.unsentMutates, entry, () => this.dispatchMutate(entry));
+  }
+
+  private scheduleJob(entry: QueuedSchedule): () => void {
+    return () => takeAndRun(this.unsentSchedules, entry, () => this.dispatchSchedule(entry));
+  }
+
+  private workflowJob(entry: QueuedWorkflow): () => void {
+    return () => takeAndRun(this.unsentWorkflows, entry, () => this.dispatchWorkflow(entry));
   }
 
   private handleClose(code: number): void {
@@ -1457,9 +1664,12 @@ export class RtDbClient {
     this.socket = null;
     this.clearAuthTimer();
     this.clearHeartbeat();
+    this.clearReplay();
+    this.clearRetries();
     // Delta fold state is per-connection: a reconnect re-joins every room
     // (flushOnAuth) and the server restarts each with a full snapshot.
     this.presenceFold.clear();
+    this.confirmedRooms.clear();
     if (this.offline && !this.stopped) {
       // Map insertion order is call order. Pending entries precede the tail
       // that has not yet been sent, including a drop during replay.
@@ -1479,8 +1689,13 @@ export class RtDbClient {
     if (this.authState === "authenticated") {
       // A drop AFTER a completed handshake is a connection blip — reconnect
       // from a clean counter. Only closes that never reached authOk count
-      // toward "unreachable" (a credential rejection returned above).
+      // toward "unreachable" (a credential rejection returned above). The
+      // backoff restarts only if the session lasted: a server that accepts and
+      // then drops would otherwise be redialed at the base delay forever.
       this.preAuthFailures = 0;
+      if (this.now() - this.authedAt >= STABLE_SESSION_MS) {
+        this.reconnectAttempt = 0;
+      }
     } else {
       this.preAuthFailures += 1;
     }
@@ -1512,7 +1727,9 @@ export class RtDbClient {
     this.detachSocket(4401, "authErr");
     const gen = ++this.generation;
     this.presenceFold.clear();
+    this.confirmedRooms.clear();
     this.preAuthFailures = 0;
+    this.reconnectAttempt = 0;
     // Queued calls too: sent after the next dial, they would run under a
     // credential they were not made with.
     this.rejectAllMutates("the server rejected the credential");
@@ -1633,15 +1850,18 @@ export class RtDbClient {
   }
 
   private scheduleReconnect(): void {
-    const attempt = this.reconnectAttempt++;
-    const raw = Math.min(this.backoff.maxMs, this.backoff.baseMs * 2 ** attempt);
-    const delay = raw * (0.5 + this.random() * 0.5);
+    const delay = this.backoffDelay(this.reconnectAttempt++);
     const gen = this.generation;
     this.reconnectTimer = this.setTimeoutImpl(() => {
       if (gen === this.generation && !this.stopped) {
         this.openSocket();
       }
     }, delay);
+  }
+
+  private backoffDelay(attempt: number): number {
+    const raw = Math.min(this.backoff.maxMs, this.backoff.baseMs * 2 ** attempt);
+    return raw * (0.5 + this.random() * 0.5);
   }
 
   private startHeartbeat(): void {
@@ -1688,6 +1908,8 @@ export class RtDbClient {
     this.clearAuthTimer();
     this.clearHeartbeat();
     this.clearReconnectTimer();
+    this.clearReplay();
+    this.clearRetries();
   }
 
   private setAuthState(state: AuthState): void {
@@ -1699,7 +1921,7 @@ export class RtDbClient {
       this.user = null;
     }
     for (const cb of this.authListeners) {
-      cb(this.authState, this.user);
+      isolate(() => cb(this.authState, this.user));
     }
   }
 
@@ -1709,11 +1931,102 @@ export class RtDbClient {
     }
     this.connState = state;
     for (const cb of this.connListeners) {
-      cb(this.connState);
+      isolate(() => cb(this.connState));
     }
   }
 
   private send(message: ClientMessage): void {
+    // The heartbeat must not wait behind a paced replay.
+    if (this.replay && !this.draining && message.type !== "ping") {
+      this.replay.push(() => this.transmit(message));
+      return;
+    }
+    this.transmit(message);
+  }
+
+  private transmit(message: ClientMessage): void {
+    this.pruneSendTimes();
+    this.sentAt.push(this.now());
     this.socket?.send(JSON.stringify(message));
+  }
+}
+
+/** Runs an application callback, so that its throw cannot abort the client's own
+ * bookkeeping (a reconnect, above all). */
+function isolate(callback: () => void): void {
+  try {
+    callback();
+  } catch (error) {
+    console.error("RtDbClient listener threw", error);
+  }
+}
+
+function assertFrameFits(frame: ClientMessage): void {
+  const error = frameSizeError(frame);
+  if (error) {
+    throw error;
+  }
+}
+
+function mutateFrame(entry: QueuedMutate): ClientMessage {
+  return {
+    type: "mutate",
+    mutId: entry.mutId,
+    ...(entry.idempotencyKey === undefined ? {} : { idempotencyKey: entry.idempotencyKey }),
+    txn: entry.txn,
+  };
+}
+
+function scheduleFrame({ scheduleId, msg }: QueuedSchedule): ClientMessage {
+  switch (msg.kind) {
+    case "schedule":
+      return {
+        type: "schedule",
+        scheduleId,
+        when: msg.when,
+        txn: msg.txn,
+        ...(msg.external === true && { external: true as const }),
+      };
+    case "cancel":
+      return { type: "cancelSchedule", scheduleId, id: msg.id };
+    case "pause":
+      return { type: "pauseSchedule", scheduleId, id: msg.id };
+    case "resume":
+      return { type: "resumeSchedule", scheduleId, id: msg.id };
+    case "list":
+      return { type: "listSchedules", scheduleId };
+  }
+}
+
+function workflowFrame({ workflowId, msg }: QueuedWorkflow): ClientMessage {
+  switch (msg.kind) {
+    case "start":
+      return { type: "startWorkflow", workflowId, spec: msg.spec };
+    case "cancel":
+      return { type: "cancelWorkflow", workflowId, id: msg.id };
+    case "signal":
+      return {
+        type: "signalWorkflow",
+        workflowId,
+        id: msg.id,
+        name: msg.name,
+        ...(msg.payload === undefined ? {} : { payload: msg.payload }),
+      };
+    case "list":
+      return {
+        type: "listWorkflows",
+        workflowId,
+        ...(msg.status === undefined ? {} : { status: msg.status }),
+      };
+  }
+}
+
+/** Runs `run` for an entry still in `list`, removing it. One already rejected or
+ * expired is skipped. */
+function takeAndRun<T>(list: T[], entry: T, run: () => void): void {
+  const at = list.indexOf(entry);
+  if (at >= 0) {
+    list.splice(at, 1);
+    run();
   }
 }

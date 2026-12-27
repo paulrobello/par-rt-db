@@ -293,6 +293,28 @@ under a later credential. Any other code (rate limit, unknown database, unsuppor
 protocol version, ...) is transient: the client redials with backoff, and the
 attempt counts toward `"unreachable"`.
 
+### Server limits and reconnects
+
+The server closes a connection that sends more than 200 frames in 10 seconds or
+a frame over 64 KiB. The client handles both:
+
+- After `authOk` it replays subscriptions, feeds, presence joins and queued
+  calls at no more than 150 frames per window. Calls made during the replay
+  follow it in call order.
+- A call whose frame exceeds 64 KiB fails with `BAD_REQUEST` before anything is
+  registered or queued: `mutate`, the schedule and workflow methods reject,
+  while `subscribe`, `subscribeChanges`, `presence` and `updatePresence` throw.
+  The React hooks never throw this from an effect: they log it with
+  `console.error` and stay empty. The `updatePresence` that `usePresence`
+  returns does throw.
+
+The reconnect backoff restarts only after a session has lasted 5 seconds.
+
+A `subscribeErr` with `RATE_LIMITED` or `INTERNAL` is retried with that backoff.
+Any other code ends the subscription and reaches the optional third argument,
+`subscribe(query, onUpdate, onError)`. A listener that throws is logged with
+`console.error` and does not stop the client.
+
 ## Node / CLI
 
 ```ts
@@ -660,6 +682,13 @@ function Cursors({ roomId }: { roomId: string }) {
 // updatePresence({ x: 120, y: 40, typing: true }) broadcasts on the next flush.
 ```
 
+Outside React, `presence(room, state, onUpdate, onError)` reports every
+`presenceErr` to `onError`. Before the first snapshot it means the join was
+refused and the room is dropped. Afterwards (a rate-limited `updatePresence`,
+say) the membership and member list stay. Joining again without `state` keeps
+the state already published. The hook's `leavePresence()` releases only that
+component's join.
+
 `InMemoryRtDbClient` mirrors `PresenceRooms` so app-level presence flows are
 exercisable in unit tests with no network. See FEATURE_MATRIX #25 and the
 top-level [`README.md`](../README.md#realtime-presence).
@@ -717,6 +746,10 @@ mid-stream `logId` change (the db was dropped and recreated — seqs restarted)
 are terminal: the error is thrown and the iteration ends, mirroring
 `rtdb changes --follow` — never a silent resync. Stop by breaking out of the
 `for await`, aborting `signal`, or calling `.stop()`.
+
+Over the WebSocket, `subscribeChanges(opts, onBatch, onError)` pushes the same
+feed. `changes(opts)` is its async-iterator form, which ends on `close()`. A
+callback subscription is kept and resumes after the next `connect()`.
 
 ## File storage
 

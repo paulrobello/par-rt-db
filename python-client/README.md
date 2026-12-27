@@ -266,6 +266,20 @@ return `None` to pause reconnects. Each `subscribe()` returns a `Subscription`
 that is both an async iterator (yields each new value) and exposes the latest
 value via `.current()`. Install with the `[ws]` extra (see Install above).
 
+The server closes a connection that sends more than 200 frames in 10 seconds or
+a frame over 64 KiB, so the client replays a new session at no more than 150
+frames per window (calls made meanwhile follow in order) and fails a call whose
+frame is too large with `BAD_REQUEST` before registering or queueing it
+(`subscribe`, `presence`, `update_presence` and `watch_changes` raise it too).
+It accepts server frames up to 64 MiB, drops a socket whose send stalls for
+twice the heartbeat, and restarts the reconnect backoff only after a session has
+lasted 5 seconds.
+
+A `presenceErr` before a room's first snapshot refused the join and ends the
+`Presence` iterator. A later one shows in `.error()` until the next snapshot and
+the room stays joined. Cancelling a call that has not been sent withdraws it.
+Subscriptions to one query with different `model` arguments are separate.
+
 ### Async HTTP / admin / storage (`[aio]` extra)
 
 `RtDbAsyncHttpClient` is a one-to-one async mirror of `RtDbHttpClient` over
