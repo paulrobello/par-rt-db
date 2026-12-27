@@ -100,6 +100,15 @@ impl Committers {
         woken
     }
 
+    /// True when a committer for `db` is running here, or another replica
+    /// holds its lease: writes may be queued in it that no read shows yet.
+    pub(crate) async fn may_hold_writes(&self, db: &str) -> Result<bool, RtDbError> {
+        if self.is_spawned(db).await {
+            return Ok(true);
+        }
+        Ok(self.multi_instance && lease_is_held(&self.pool, db_ownership_key(db)).await?)
+    }
+
     /// The unquiesced, registered members of `names` in the order given, with
     /// the side tables each one has.
     async fn wake_candidates(

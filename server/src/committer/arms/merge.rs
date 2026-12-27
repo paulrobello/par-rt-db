@@ -35,7 +35,7 @@ pub(in crate::committer) async fn handle_merge_users(
     real_id: &str,
 ) -> Result<crate::merge::MergeDbResult, RtDbError> {
     use crate::merge::{
-        FieldKind, MergeConflict, MergeDbResult, principal_bearing_fields, rewrite_doc,
+        MergeConflict, MergeDbResult, principal_bearing_fields, principal_predicate, rewrite_doc,
     };
 
     let schema = ctx.schemas.get(&ctx.pool, &ctx.db).await?;
@@ -54,29 +54,8 @@ pub(in crate::committer) async fn handle_merge_users(
         if fields.is_empty() {
             continue;
         }
-        let indexed = crate::ddl::indexed_fields(table_def);
         let table_ident = crate::ddl::pg_table(table_name);
-
-        // One predicate per principal-bearing field, OR-joined; each binds the
-        // anon uid once. Scalar fields use their typed f_ column when indexed,
-        // else the jsonb doc path; arrays use jsonb containment.
-        let mut predicates: Vec<String> = Vec::new();
-        let mut binds = 0usize;
-        for pf in &fields {
-            binds += 1;
-            let ph = format!("${binds}");
-            predicates.push(match pf.kind {
-                FieldKind::Scalar if indexed.contains(&pf.field) => {
-                    format!("\"{}\" = {ph}", crate::ddl::pg_col(&pf.field))
-                }
-                FieldKind::Scalar => {
-                    format!("\"doc\"->'{}' = to_jsonb({ph}::text)", pf.field)
-                }
-                FieldKind::Array => {
-                    format!("\"doc\"->'{}' @> to_jsonb({ph}::text)", pf.field)
-                }
-            });
-        }
+        let (predicate, binds) = principal_predicate(table_def, &fields);
         // RT-617: a soft-deleted row is restamped but never published or
         // logged; consumers were already told it is gone.
         let deleted = if table_def.soft_delete {
@@ -86,8 +65,7 @@ pub(in crate::committer) async fn handle_merge_users(
         };
         let sql = format!(
             "SELECT \"id\", \"doc\", \"created_at\", {deleted} \
-             FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE {}",
-            predicates.join(" OR ")
+             FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE {predicate}"
         );
         let mut query =
             sqlx::query_as::<_, (String, serde_json::Value, i64, bool)>(sqlx::AssertSqlSafe(sql));

@@ -199,6 +199,133 @@ pub(crate) fn rewrite_doc(
     changed
 }
 
+/// The `WHERE` clause matching every row of a table that [`rewrite_doc`] could
+/// change, soft-deleted rows included. Every placeholder takes the anon uid;
+/// the count of them is returned. The committer arm and the orchestrator's
+/// pre-check share it, so the check cannot look for less than the arm rewrites.
+pub(crate) fn principal_predicate(table: &TableDef, fields: &[PrincipalField]) -> (String, usize) {
+    let indexed = crate::ddl::indexed_fields(table);
+    let predicates: Vec<String> = fields
+        .iter()
+        .zip(1..)
+        .map(|(pf, n)| match pf.kind {
+            FieldKind::Scalar if indexed.contains(&pf.field) => {
+                format!("\"{}\" = ${n}", crate::ddl::pg_col(&pf.field))
+            }
+            FieldKind::Scalar => format!("\"doc\"->'{}' = to_jsonb(${n}::text)", pf.field),
+            FieldKind::Array => format!("\"doc\"->'{}' @> to_jsonb(${n}::text)", pf.field),
+        })
+        .collect();
+    (predicates.join(" OR "), fields.len())
+}
+
+/// What one database needs from [`merge_users`].
+enum Restamp {
+    /// Submit to the committer.
+    Committer,
+    /// The committer would rewrite nothing.
+    Nothing,
+    /// No schema, so no documents to restamp.
+    NoSchema,
+}
+
+/// Decides whether a database must go through its committer, by reads only.
+/// Any read error is returned: it never counts as nothing to merge.
+///
+/// A skip needs both: no committer that could hold queued writes, and a change
+/// log head that did not move while the reads ran. A committer can take a write
+/// and retire between two looks, and the head shows what it committed.
+async fn restamp_needed(
+    state: &crate::AppState,
+    db: &str,
+    anon_id: &str,
+) -> Result<Restamp, RtDbError> {
+    let committers = &state.realtime.committers;
+    if committers.may_hold_writes(db).await? {
+        return Ok(Restamp::Committer);
+    }
+    let before = change_head(&state.pool, db).await?;
+    let schema = crate::db::load_schema(&state.pool, db).await?;
+    if has_footprint(&state.pool, db, schema.as_ref(), anon_id).await?
+        || committers.may_hold_writes(db).await?
+    {
+        return Ok(Restamp::Committer);
+    }
+    // Read after the committer look: a committer that is gone by then has
+    // finished its writes.
+    if before.is_none() || change_head(&state.pool, db).await? != before {
+        return Ok(Restamp::Committer);
+    }
+    Ok(match schema {
+        Some(_) => Restamp::Nothing,
+        None => Restamp::NoSchema,
+    })
+}
+
+/// The change log's end and identity, or `None` when the database has no head
+/// to compare (created before the change log).
+async fn change_head(pool: &sqlx::PgPool, db: &str) -> Result<Option<(i64, String)>, RtDbError> {
+    let schema_name = crate::ddl::pg_schema(db);
+    match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT seq, log_id FROM \"{schema_name}\".change_head WHERE ok"
+    )))
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(head) => Ok(head),
+        Err(err) if has_sql_state(&err, "42P01") => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// True when `anon_id` owns a file or a restampable row in `db`.
+async fn has_footprint(
+    pool: &sqlx::PgPool,
+    db: &str,
+    schema: Option<&crate::schema::SchemaDef>,
+    anon_id: &str,
+) -> Result<bool, RtDbError> {
+    let schema_name = crate::ddl::pg_schema(db);
+    let files: Result<bool, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM \"{schema_name}\".\"storage\" WHERE \"owner_id\" = $1)"
+    )))
+    .bind(anon_id)
+    .fetch_one(pool)
+    .await;
+    match files {
+        // Files need the committer too: starting it upgrades a storage table
+        // from an earlier release, which the owner swap depends on. So does a
+        // table too old to be asked (42703, no `owner_id`).
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(err) if has_sql_state(&err, "42P01") => {}
+        Err(err) if has_sql_state(&err, "42703") => return Ok(true),
+        Err(err) => return Err(err.into()),
+    }
+    let Some(schema) = schema else {
+        return Ok(false);
+    };
+    for (table_name, table) in &schema.tables {
+        let fields = principal_bearing_fields(table);
+        if fields.is_empty() {
+            continue;
+        }
+        let (predicate, binds) = principal_predicate(table, &fields);
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{schema_name}\".\"{}\" WHERE {predicate})",
+            crate::ddl::pg_table(table_name)
+        );
+        let mut query = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql));
+        for _ in 0..binds {
+            query = query.bind(anon_id);
+        }
+        if query.fetch_one(pool).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Full-instance merge outcome across every database plus the auth/storage
 /// steps. Returned by `POST /admin/merge-users` and logged by the OAuth
 /// callback hook (Tasks 4–5).
@@ -235,7 +362,9 @@ impl MergeScope {
 }
 
 /// Anon→real merge, crash-safe by ordering (spec §"Merge order"):
-/// 1. document re-stamps per db, each inside that db's committer turn;
+/// 1. document re-stamps per db, each inside that db's committer turn. A db
+///    with nothing of the anon user's and no running committer is not
+///    submitted, so no committer is started for it;
 /// 2. storage blob owner swap per db (direct SQL — storage bypasses the
 ///    committer by design);
 /// 3. session re-point (`UPDATE ... SET user_id`, NOT delete — an open WS or
@@ -328,12 +457,24 @@ pub async fn merge_users(
         if !live_schemas.contains(&crate::ddl::pg_schema(&db)) {
             continue;
         }
-        match state
-            .realtime
-            .committers
-            .merge_users(&db, anon_id, real_id)
-            .await
-        {
+        let restamp = match restamp_needed(state, &db, anon_id).await {
+            Ok(Restamp::Committer) => {
+                state
+                    .realtime
+                    .committers
+                    .merge_users(&db, anon_id, real_id)
+                    .await
+            }
+            Ok(Restamp::Nothing) => Ok(MergeDbResult::default()),
+            // Falls through to the owner swap, as the committer's answer does.
+            Ok(Restamp::NoSchema) => Err(RtDbError::not_found("no schema pushed")),
+            // A failed check aborts like a failed scan, whatever its code.
+            Err(err) => match crate::db::database_exists(&state.pool, &db).await {
+                Ok(false) => continue,
+                Ok(true) | Err(_) => return Err(err),
+            },
+        };
+        match restamp {
             Ok(res) => {
                 report.dbs.insert(db.clone(), res);
             }
@@ -445,8 +586,12 @@ async fn repoint_blobs(
 /// Postgres `undefined_table` (42P01): the per-db storage relation does not
 /// exist yet (lazy-created on first upload).
 fn is_undefined_table(err: &sqlx::Error) -> bool {
+    has_sql_state(err, "42P01")
+}
+
+fn has_sql_state(err: &sqlx::Error, state: &str) -> bool {
     err.as_database_error()
-        .is_some_and(|d| d.code().is_some_and(|c| c == "42P01"))
+        .is_some_and(|d| d.code().is_some_and(|c| c == state))
 }
 
 #[cfg(test)]

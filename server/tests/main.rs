@@ -82,6 +82,7 @@ mod insert_values_token_test;
 mod json_schema_test;
 mod listener_recovery_test;
 mod lookup_test;
+mod merge_footprint_test;
 mod merge_test;
 mod migration_test;
 mod multi_instance_stage4_test;

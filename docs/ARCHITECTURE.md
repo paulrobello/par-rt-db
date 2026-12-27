@@ -1220,6 +1220,15 @@ reports the db as absent rather than a generic 500. Spec:
 ts-client exposes it as `useRtDbAuth().signInAnonymous()`; rust/python clients
 are machine-side and out of scope. See FEATURE_MATRIX #35.
 
+A merge submits to a database's committer only when something there needs it,
+so it does not start a committer, scheduler and reaper for every database.
+`merge::restamp_needed` skips one when the anonymous user owns no row and no
+file there, no committer is running for it here or on another replica, and the
+change log head is the same before and after those reads. The row check uses
+the committer arm's own predicate (`principal_predicate`). A database with files
+of theirs, a storage table without `owner_id`, or a missing change head goes
+through the committer, and a failed check aborts the merge.
+
 ### Active session management
 
 `admin/sessions.rs`, part of the FEATURE_MATRIX Admin control plane row:

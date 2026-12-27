@@ -59,6 +59,7 @@ references in server entries are relative to `server/src/`.
 - **Migrations**: `dropIndex` before `renameTable` in one batch dropped a column that was still needed. `renameTable` left index names behind, so the old table name could not be used again. Valid batches answered 500. `changeType` to an optional field kept `NOT NULL`, and pooled connections kept the old parameter type. Databases affected by earlier releases are repaired by the next push or migrate.
 - **Schema restore** logs a delete for each row of a table it drops, and rebuilds indexes and columns whose definition differs.
 - **Change feed**: large write sets and large pages no longer fail or wedge the feed, a page that races a trim expires instead of skipping ops, and `nextSeq` is never below a returned op. One op over 8 MB arrives on the WebSocket feed with `doc: null`.
+- **Account merge** no longer starts background tasks for databases where the anonymous user has no rows or files.
 - **Account merge** no longer fails when both accounts uploaded the same file, publishes soft-deleted documents as live, or writes to a quiesced database.
 - **TTL expiry** leaves children alone when a `restrict` rule keeps the parent, publishes the deletes of an interrupted sweep, and no longer loads whole documents for a cascade.
 - **A job is no longer stuck as `running`** when the check before it fires hits a database error.
