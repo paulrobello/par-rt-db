@@ -38,6 +38,7 @@ fn test_config() -> Config {
         anonymous_session_ttl_days: 1,
         quota_cache_ttl_secs: 60,
         db_idle_reclaim_secs: 0,
+        wake_sweep_interval_secs: 0,
         cookie_secure: false,
         trusted_proxy: false,
         shutdown_drain_ms: 30_000,

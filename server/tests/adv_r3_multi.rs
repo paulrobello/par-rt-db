@@ -23,6 +23,8 @@ fn spawn_server(port: u16, public_url: &str, admin_key: &str, capture_stderr: bo
         .env("RTDB_ADMIN_KEY", admin_key)
         .env("RTDB_PUBLIC_URL", public_url)
         .env("RTDB_PORT", port.to_string())
+        // The sweep would run other tests' jobs on the shared Postgres.
+        .env("RTDB_WAKE_SWEEP_INTERVAL_SECS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(if capture_stderr {

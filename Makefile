@@ -867,10 +867,10 @@ bench: dev-db-up ts-client-build
 	echo "=== bench: building rtdb-server (release) ==="; \
 	cargo build --release --manifest-path server/Cargo.toml --bin rtdb-server; \
 	echo "=== bench: starting server on :8300 (owner or shadow) ==="; \
-	RTDB_PORT=8300 RTDB_MULTI_INSTANCE=true ./target/release/rtdb-server & \
+	RTDB_PORT=8300 RTDB_MULTI_INSTANCE=true RTDB_WAKE_SWEEP_INTERVAL_SECS=0 ./target/release/rtdb-server & \
 	SERVER1_PID=$$!; \
 	echo "=== bench: starting server on :8301 (owner or shadow) ==="; \
-	RTDB_PORT=8301 RTDB_MULTI_INSTANCE=true ./target/release/rtdb-server & \
+	RTDB_PORT=8301 RTDB_MULTI_INSTANCE=true RTDB_WAKE_SWEEP_INTERVAL_SECS=0 ./target/release/rtdb-server & \
 	SERVER2_PID=$$!; \
 	for port in 8300 8301; do \
 		echo "=== bench: waiting for :$$port/healthz ==="; \

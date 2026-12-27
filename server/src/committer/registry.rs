@@ -375,7 +375,7 @@ impl Committers {
                 tracing::warn!(
                     db = %db,
                     instance_id = %self.instance_id,
-                    "attempting ownership-lease takeover after no owner answered a forward"
+                    "attempting ownership-lease takeover: no owner answered a forward, or the wake sweep found the lease free"
                 );
                 let notified = notify.notified();
                 tokio::pin!(notified);

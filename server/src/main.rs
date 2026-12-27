@@ -249,6 +249,25 @@ async fn main() {
     let state = AppState::new(pool, config, hot);
     rtdb_server::log_spa_mode(state.config.static_dir.as_deref());
 
+    // Restarts and owner deaths leave due jobs and workflows with no tasks
+    // running them; the sweep runs beside serving, so readiness never waits.
+    if let Some(sweep) = state
+        .realtime
+        .committers
+        .spawn_wake_sweep(std::time::Duration::from_secs(
+            state.config.wake_sweep_interval_secs,
+        ))
+    {
+        let token = main_shutdown_token.clone();
+        main_bg_handles.push(tokio::spawn(async move {
+            let abort = sweep.abort_handle();
+            tokio::select! {
+                () = token.cancelled() => abort.abort(),
+                _ = sweep => {}
+            }
+        }));
+    }
+
     // The managed backup task (see the block above for why it waits for
     // `AppState`): each dump opens the shared schema gate's backup window so
     // schema DDL defers and in-flight DDL drains before the dump reads.

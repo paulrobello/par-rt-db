@@ -620,7 +620,7 @@ Published reference: https://paulrobello.github.io/par-rt-db/swift/
   server) and `wsSubscribeReceivesLiveUpdate` (WS subscription fed by a
   second writer's mutation). They follow the repo convention — opt-in via the
   `RTDB_TEST_SERVER_URL` + `RTDB_TEST_ADMIN_KEY` environment variables pointing
-  at a running dev server (`make dev-db-up` + `cd server && cargo run`); unset,
+  at a running dev server (`make dev-db-up` + `cd server && RTDB_WAKE_SWEEP_INTERVAL_SECS=0 cargo run`); unset,
   they are skipped cleanly.
 - From the repo root: `make swift-client-checkall` (fmt-check + fmt + lint +
   typecheck + test). The root sweeps include the same lines behind a Darwin

@@ -362,6 +362,27 @@ only at scheduler startup), and all three standalone start surfaces (WS
 `Committers::ensure_spawned` + `workflows::ensure_table` BEFORE insert, so a
 workflow started on a cold db (no per-db tasks yet) both starts and advances.
 
+**Wake sweep** (`committer/wake.rs`, RT-670, `RTDB_WAKE_SWEEP_INTERVAL_SECS`,
+default 60, 0 = off): the pollers exist only beside a spawned committer, so after
+a restart or an owner's death nothing runs a quiet database's due work. The
+server binary (never `AppState::new`, because test processes share a Postgres)
+sweeps at boot and then at the interval, beside serving. For each unquiesced
+database with no tasks here it reads the catalog and probes, creating nothing,
+for internal jobs `pending`/`running`, workflows
+`pending`/`waiting`/`running`, or an expired TTL row, and spawns a match
+through `channel_for`. Under multi-instance a database whose lease is held is
+left alone; a free lease is taken with `upgrade`, which retires a cached shadow,
+and `pg_try_advisory_lock` settles races between replicas. A running database is
+skipped without refreshing its idle clock, so idle reclaim still retires it.
+Spawns are paced in batches because the scheduler's startup DDL and
+`reset_running` run after `channel_for` returns. A probe or spawn failure is
+logged and the pass continues. With `RTDB_DB_IDLE_RECLAIM_SECS` shorter than the
+TTL sweep interval, a database woken only for expired rows can be reclaimed
+before the reaper first ticks; that interval pairing already stops TTL expiry on
+idle databases. An expired row the reaper cannot delete (a `restrict` child
+blocks it) likewise makes its database spawn and be reclaimed repeatedly while
+idle reclaim is on.
+
 **Task lifecycle**: the poller tasks (scheduler, mutation-log cleanup, TTL
 reaper, quota warmer) self-terminate when they detect their database has been
 deleted (a `db::database_exists` check on a poll error, after `DROP SCHEMA`

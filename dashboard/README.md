@@ -40,7 +40,8 @@ Run a local backend to develop against:
 
 ```bash
 make -C .. dev-db-up   # dev Postgres on 127.0.0.1:55434
-cd ../server && cargo run
+# 0: the dev database is shared with the tests; do not run their scheduled jobs.
+cd ../server && RTDB_WAKE_SWEEP_INTERVAL_SECS=0 cargo run
 ```
 
 ## Build

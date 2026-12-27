@@ -40,6 +40,7 @@ mod quiesce;
 mod registry;
 mod supervisor;
 mod taps;
+mod wake;
 
 /// Public re-export: integration tests exercise the over-cap branch by
 /// submitting `RunBulkDeleteStart` with a test-only tiny cap, which needs the

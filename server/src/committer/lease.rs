@@ -20,6 +20,22 @@ pub(in crate::committer) fn db_ownership_key(db: &str) -> i64 {
     u64::from_str_radix(&hex[..16], 16).unwrap_or(0) as i64
 }
 
+/// True when some backend of this Postgres database holds the advisory lock
+/// `key`.
+pub(in crate::committer) async fn lease_is_held(
+    pool: &PgPool,
+    key: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+         AND granted AND ((classid::bigint << 32) | objid::bigint) = $1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+    )
+    .bind(key)
+    .fetch_one(pool)
+    .await
+}
+
 /// ENH-022 Stage 4: acquire `db`'s single-writer ownership lease — a dedicated
 /// one-connection pool whose backend takes `pg_try_advisory_lock(key(db))`.
 /// The caller runs the db's committer ON this pool, so the lease and every
@@ -86,14 +102,7 @@ pub(in crate::committer) async fn acquire_ownership_lease(
             // (the lease is contested), not an internal error — the
             // shadow/takeover machinery relies on CONFLICT to retry or
             // demote.
-            let held: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
-                 AND granted AND ((classid::bigint << 32) | objid::bigint) = $1)",
-            )
-            .bind(key)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(true);
+            let held = lease_is_held(pool, key).await.unwrap_or(true);
             tracing::error!(
                 db,
                 error = %err,

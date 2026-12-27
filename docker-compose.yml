@@ -220,6 +220,9 @@ services:
       # db's per-db tasks live for the process once spawned. Non-zero retires a
       # db's tasks after this many idle seconds with no subs and no pending jobs.
       RTDB_DB_IDLE_RECLAIM_SECS: ${RTDB_DB_IDLE_RECLAIM_SECS:-0}
+      # How often (and at boot) databases with pending background work and no
+      # running tasks are started. 0 = off.
+      RTDB_WAKE_SWEEP_INTERVAL_SECS: ${RTDB_WAKE_SWEEP_INTERVAL_SECS:-60}
       # Upper bound (ms) on the graceful-shutdown drain; 30000 matches the
       # server's code default. 0 = wait forever. `stop_grace_period` (set
       # above) must exceed this plus the bounded post-serve cleanup, or

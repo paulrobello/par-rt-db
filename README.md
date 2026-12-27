@@ -203,6 +203,10 @@ export RTDB_DATABASE_URL='postgres://rtdb:rtdb@127.0.0.1:55434/rtdb'
 export RTDB_ADMIN_KEY="$(openssl rand -hex 32)"
 export RTDB_PUBLIC_URL='http://localhost:8300'
 
+# The dev database is shared with the test suite: keep the wake sweep from
+# running the scheduled jobs that test databases leave behind.
+export RTDB_WAKE_SWEEP_INTERVAL_SECS=0
+
 # 3. Run the server (listens on RTDB_PORT, default 8300).
 cd server && cargo run
 ```
@@ -1460,6 +1464,15 @@ former owner's token stays stale after any re-claim. Recurring external jobs
 advance to their next due instant on `complete`; `fail` is terminal (revive via
 `cancel` + re-create; `resume` only lifts `paused`).
 
+**Pending work survives restarts.** A database's scheduler runs beside its
+committer, which otherwise starts on first use. The server therefore sweeps at
+boot and then every `RTDB_WAKE_SWEEP_INTERVAL_SECS` (default 60) for databases
+with pending or interrupted scheduled jobs or workflows, or expired TTL rows,
+and starts them without any client request. Overdue work runs then: a one-shot
+once, a recurring job once, with the skipped occurrences added to
+`missedCount`. Quiesced databases are skipped. `0` turns the sweep off, and
+such work then waits for a client write.
+
 ### HTTP example: schedule a one-shot, then list
 
 ```bash
@@ -2258,6 +2271,13 @@ lease pool being dropped when the committer task exits, see
 `committer/lease.rs`, and not covered by a test). Without it, which is the
 default, a replica keeps every lease it has taken until the process exits, so
 the owned-databases term only grows.
+
+The wake sweep (`RTDB_WAKE_SWEEP_INTERVAL_SECS`, see [Scheduling](#scheduling))
+takes leases without waiting for traffic. Every database with pending jobs or
+workflows, or expired TTL rows, holds a lease connection from boot, and the
+first replica up may take most of them, so size the owned-databases term of each
+replica for all such databases. After an owner dies, a quiet database fails over
+within one sweep interval.
 
 Design and as-built notes:
 [`docs/superpowers/specs/2026-08-22-multi-instance-stage4-design.md`](docs/superpowers/specs/2026-08-22-multi-instance-stage4-design.md).

@@ -222,6 +222,9 @@ pub struct Config {
     /// next request respawns the tasks on demand. 0 preserves today's behavior
     /// (tasks live for the process once spawned). Boot-only (not hot-reloadable).
     pub db_idle_reclaim_secs: u64,
+    /// RTDB_WAKE_SWEEP_INTERVAL_SECS (default 60, 0 = off): how often the
+    /// server looks for databases with pending background work and no tasks.
+    pub wake_sweep_interval_secs: u64,
     /// RTDB_COOKIE_SECURE (default true). When true, the `Secure` attribute is
     /// set on every session/CSRF cookie unconditionally — a misconfigured proxy
     /// that drops `X-Forwarded-Proto` can no longer cause the cookie to be sent
@@ -354,6 +357,7 @@ impl Default for Config {
             anonymous_session_ttl_days: 1,
             quota_cache_ttl_secs: 60,
             db_idle_reclaim_secs: 0,
+            wake_sweep_interval_secs: 60,
             cookie_secure: true,
             trusted_proxy: false,
             trusted_proxy_cidrs: Vec::new(),
@@ -691,6 +695,7 @@ impl Config {
         // (default); a non-zero value retires a db's per-db tasks once it has
         // been client-idle this long with no live subs and no pending jobs.
         let db_idle_reclaim_secs = env_parsed("RTDB_DB_IDLE_RECLAIM_SECS", 0u64)?;
+        let wake_sweep_interval_secs = env_parsed("RTDB_WAKE_SWEEP_INTERVAL_SECS", 60u64)?;
 
         // SEC-120: cookie `Secure` attribute ships ON by default. An explicit
         // "false"/"0"/"no" (case-insensitive) is the local-http-dev escape
@@ -807,6 +812,7 @@ impl Config {
             anonymous_session_ttl_days,
             quota_cache_ttl_secs,
             db_idle_reclaim_secs,
+            wake_sweep_interval_secs,
             cookie_secure,
             trusted_proxy,
             trusted_proxy_cidrs,

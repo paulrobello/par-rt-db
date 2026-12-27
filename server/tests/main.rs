@@ -46,6 +46,7 @@ mod adv_r8_feed;
 mod adv_r8_migrate;
 mod adv_r8_purge_audit;
 mod adv_r8_storage;
+mod adv_r8_wake;
 mod aggregate_having_test;
 mod anonymous_auth_test;
 mod app_state_test;
