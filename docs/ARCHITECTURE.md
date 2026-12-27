@@ -110,6 +110,15 @@ is decided by which arm a request rides, not by who sent it:
   WS `SignalWorkflow`) never touch the Mutate arm, so each carries the same
   `db::is_read_only` check directly. They create *future* writes, so a frozen
   database refuses them; in-flight runs that are not waiting keep advancing.
+- **Quiesce is separate from the freeze**: every change to
+  `scheduled_txns` or `workflows` that a caller asks for (create, cancel,
+  pause, resume, external claim, signal, delete) runs in one transaction
+  opened by `txn::begin_quiesce_fenced`, inside the `scheduler` / `workflows`
+  function every transport shares, admin routes included. The fence takes the
+  shared quiesce key before any row lock, the order claims and the committer
+  use. Transaction steps that do the same are already inside the write fence.
+  External finalize is deliberately unfenced: it records work claimed before
+  the quiesce, and refusing it would run the job again.
 - **Admin plane**: schema push/migrate/restore, backups, import/export/clone,
   and the toggle itself stay usable while frozen (the admin document purge is
   the exception, since it deletes documents) — "pause writes during schema

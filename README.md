@@ -541,8 +541,8 @@ header reopens it. The operational contract:
    every write that was mid-flight has committed and everything else already
    queued has been rejected — that is drained: the database's last accepted
    write is durable and no new admission can succeed. Reads, subscriptions,
-   admin reads, and unrelated databases stay fully served (item 4 lists the
-   refused schema operations).
+   admin reads, and unrelated databases stay fully served (items 4 and 6 list the
+   other refused operations).
 3. **Release.** `DELETE` validates the generation while still holding the
    quiesce lease, so a stale header is `409` and can never release a newer
    session. State and generation persist across restart; an instance that
@@ -564,7 +564,17 @@ header reopens it. The operational contract:
    the log is over `RTDB_CHANGE_LOG_MAX_ROWS`; the next sweep after release
    trims it. Expired idempotency rows are still swept: a replay already
    ignores them.
-6. **Scope.** Single-instance only for now: under `RTDB_MULTI_INSTANCE` both
+6. **Jobs and workflows.** While quiesced, creating, cancelling, pausing and
+   resuming a schedule, claiming external jobs, and starting, cancelling,
+   signalling and deleting a workflow answer `409 READ_ONLY` and change
+   nothing, on the HTTP, WebSocket and admin surfaces alike. A call that
+   waits more than 10 s behind a long write answers `409 CONFLICT`; retry it.
+7. **Completion of claimed work** is still accepted: external `complete`,
+   `retry` and `fail` record the outcome of a job claimed before the quiesce,
+   because refusing it would run the job again. They write no documents and
+   create no job. A recurring or retried job goes back to `pending` and is
+   not claimed until release.
+8. **Scope.** Single-instance only for now: under `RTDB_MULTI_INSTANCE` both
    lifecycle endpoints return `409` until the quiesce generation is
    coordinated across replicas. The admission-fence machinery itself is
    instance-agnostic — a fence persisted out-of-band still excludes stale

@@ -136,6 +136,27 @@ pub(crate) async fn check_quiesce_admission(
 /// per-database quiesce key before answering `CONFLICT`.
 const FENCE_LOCK_TIMEOUT: &str = "10s";
 
+/// `READ_ONLY` when `db` is quiesced, otherwise the generation to fence at.
+pub(crate) async fn admit_unquiesced(pool: &sqlx::PgPool, db: &str) -> Result<i64, RtDbError> {
+    let (quiesced, generation) = crate::db::quiesce_admission(pool, db).await?;
+    if quiesced {
+        return Err(RtDbError::read_only());
+    }
+    Ok(generation)
+}
+
+/// A transaction that no quiesce can land inside. Take it before any row lock,
+/// and run every statement of the change on it.
+pub(crate) async fn begin_quiesce_fenced(
+    pool: &sqlx::PgPool,
+    db: &str,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, RtDbError> {
+    let generation = admit_unquiesced(pool, db).await?;
+    let mut tx = pool.begin().await?;
+    lock_quiesce_fenced(&mut tx, db, generation, true).await?;
+    Ok(tx)
+}
+
 /// Fences a transaction against quiesce: takes the per-database quiesce key
 /// for the rest of the transaction (`shared` for writers that may overlap) and
 /// rejects with `READ_ONLY` unless the database is open at `generation`.

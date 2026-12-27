@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn v1() -> Value {
+pub(crate) fn v1() -> Value {
     json!({"tables": {
         "items": {"fields": {"name": {"type": "string"}}, "indexes": []},
     }})
@@ -32,13 +32,21 @@ fn v2() -> Value {
     }})
 }
 
-async fn post(addr: SocketAddr, path: &str, body: Value) -> anyhow::Result<(u16, Value)> {
+pub(crate) async fn post(
+    addr: SocketAddr,
+    path: &str,
+    body: Value,
+) -> anyhow::Result<(u16, Value)> {
     let resp = tokio::time::timeout(Duration::from_secs(30), admin_post(addr, path, body)).await?;
     let status = resp.status().as_u16();
     Ok((status, resp.json().await?))
 }
 
-async fn push(addr: SocketAddr, db: &str, schema: Value) -> anyhow::Result<(u16, Value)> {
+pub(crate) async fn push(
+    addr: SocketAddr,
+    db: &str,
+    schema: Value,
+) -> anyhow::Result<(u16, Value)> {
     post(
         addr,
         "/admin/push-schema",
@@ -47,17 +55,17 @@ async fn push(addr: SocketAddr, db: &str, schema: Value) -> anyhow::Result<(u16,
     .await
 }
 
-fn assert_read_only((status, body): &(u16, Value)) {
+pub(crate) fn assert_read_only((status, body): &(u16, Value)) {
     assert_eq!(*status, 409, "{body}");
     assert_eq!(body["code"], json!("READ_ONLY"), "{body}");
 }
 
-fn assert_ok((status, body): &(u16, Value)) {
+pub(crate) fn assert_ok((status, body): &(u16, Value)) {
     assert_eq!(*status, 200, "{body}");
 }
 
 /// A database at `v1` then `v2`, so schema history holds a version to restore.
-async fn pushed_db(state: &Arc<AppState>, addr: SocketAddr) -> anyhow::Result<TestDb> {
+pub(crate) async fn pushed_db(state: &Arc<AppState>, addr: SocketAddr) -> anyhow::Result<TestDb> {
     let name = format!("t{}", uuid::Uuid::now_v7().simple());
     db::create_database(&state.pool, &name).await?;
     let db = wrap_test_db(name);
@@ -122,7 +130,7 @@ async fn insert_item(addr: SocketAddr, db: &str, token: &str, name: &str) -> any
     Ok(())
 }
 
-async fn mint(addr: SocketAddr, body: Value) -> anyhow::Result<String> {
+pub(crate) async fn mint(addr: SocketAddr, body: Value) -> anyhow::Result<String> {
     let (status, body) = post(addr, "/admin/mint-token", body).await?;
     assert_eq!(status, 200, "{body}");
     body["token"]
@@ -271,7 +279,7 @@ async fn trim_deletes_a_backlog_larger_than_one_batch() -> anyhow::Result<()> {
 /// transaction, after it passed admission. The test holds the key to park it
 /// there, and drives Postgres through `pool` because the app pool has one
 /// connection. Returns the operation's output and the quiesce generation.
-async fn quiesce_while_queued<T: Send + 'static>(
+pub(crate) async fn quiesce_while_queued<T: Send + 'static>(
     pool: &sqlx::PgPool,
     db: &str,
     operation: impl Future<Output = T> + Send + 'static,
@@ -408,7 +416,7 @@ async fn import_footprint(pool: &sqlx::PgPool, db: &str) -> anyhow::Result<Value
     Ok(footprint)
 }
 
-async fn empty_db(state: &Arc<AppState>) -> anyhow::Result<TestDb> {
+pub(crate) async fn empty_db(state: &Arc<AppState>) -> anyhow::Result<TestDb> {
     let name = format!("t{}", uuid::Uuid::now_v7().simple());
     db::create_database(&state.pool, &name).await?;
     Ok(wrap_test_db(name))

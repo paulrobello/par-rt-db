@@ -446,9 +446,9 @@ pub async fn insert(
     enqueuer: Option<&EnqueuerIdentity>,
     enqueuer_token: Option<&str>,
 ) -> Result<String, RtDbError> {
-    let mut conn = pool.acquire().await?;
-    insert_on(
-        &mut conn,
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
+    let id = insert_on(
+        &mut tx,
         db,
         kind,
         due_at,
@@ -460,7 +460,9 @@ pub async fn insert(
         enqueuer,
         enqueuer_token,
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// Whether the enqueue surface enforces the per-db read-only freeze. Interactive
@@ -515,6 +517,8 @@ pub async fn enqueue(
     crate::auth::refuse_owner_scope_control_flow(&ctx)?;
     crate::txn::authorize_txn_tables(&ctx, txn)?;
     crate::txn::authorize_deferred_inserts(&ctx, &state.pool, &state.schemas, db, txn).await?;
+    // Before the spawn, whose crash recovery rewrites claimed rows.
+    crate::txn::admit_unquiesced(&state.pool, db).await?;
     // Fire time runs on the per-db scheduler, which only exists once the
     // per-db tasks spawn — ensure that before insert or the job sits pending
     // forever on a cold db (no Mutate/Subscribe since creation). The spawned
@@ -724,12 +728,14 @@ pub async fn check_owner_of(
 pub async fn cancel(pool: &PgPool, db: &str, id: &str) -> Result<bool, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
     let res = sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM \"{schema}\".scheduled_txns WHERE id = $1"
     )))
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -764,13 +770,14 @@ pub async fn set_paused(
 ) -> Result<bool, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
     let res = if paused {
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE \"{schema}\".scheduled_txns SET status = 'paused'
              WHERE id = $1 AND status = 'pending'"
         )))
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
     } else {
         // Resume: recompute next fire for cron, shift from resume for
@@ -780,7 +787,7 @@ pub async fn set_paused(
              WHERE id = $1 AND status = 'paused'"
         )))
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let next = match row {
             Some((kind, Some(expr), tz, _)) if kind == "cron" => {
@@ -799,7 +806,7 @@ pub async fn set_paused(
                 )))
                 .bind(id)
                 .bind(next)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?
             }
             None => {
@@ -808,11 +815,12 @@ pub async fn set_paused(
                      WHERE id = $1"
                 )))
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?
             }
         }
     };
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -1059,7 +1067,7 @@ pub async fn claim_external(
     let restricted = worker.filter(|(ctx, _)| {
         ctx.tables.as_ref().is_some_and(|t| !t.is_empty()) || ctx.insert_values.is_some()
     });
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
     let candidates: Vec<(String, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT id, txn FROM \"{schema}\".scheduled_txns \
          WHERE external \

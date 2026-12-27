@@ -102,6 +102,7 @@ mod purge_test;
 mod query_combinations;
 mod query_introspect_test;
 mod query_test;
+mod quiesce_jobs_test;
 mod quiesce_schema_test;
 mod quota_test;
 mod rate_limit_test;

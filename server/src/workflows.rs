@@ -270,8 +270,10 @@ async fn insert_as(
         .unwrap_or(0)
         .min(i64::MAX as u64) as i64;
     let gate = now_ms().saturating_add(sleep_ms);
-    let mut conn = pool.acquire().await?;
-    insert_on(&mut conn, db, spec, gate, enqueuer, enqueuer_token).await
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
+    let id = insert_on(&mut tx, db, spec, gate, enqueuer, enqueuer_token).await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// Whether the start surface enforces the per-db read-only freeze. Mirrors
@@ -316,6 +318,8 @@ pub async fn start(
     crate::txn::authorize_deferred_spec_inserts(&ctx, &state.pool, &state.schemas, db, spec)
         .await?;
     reject_undeclared_tables(state, db, spec).await?;
+    // Before the spawn, whose crash recovery rewrites claimed rows.
+    crate::txn::admit_unquiesced(&state.pool, db).await?;
     // Steps fire from the per-db scheduler, which only exists once the per-db
     // tasks spawn — ensure that before insert or the run sits `pending`
     // forever on a cold db. The spawned scheduler's startup ensure is NOT
@@ -818,6 +822,7 @@ pub async fn deliver_signal(
     }
     let schema = pg_schema(db);
     let now = now_ms();
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
     let res = sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".workflows
             SET status = 'pending', sleep_until = $2, signal_payload = $3,
@@ -828,16 +833,17 @@ pub async fn deliver_signal(
     .bind(now)
     .bind(payload.unwrap_or(serde_json::Value::Null))
     .bind(name)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() > 0 {
+        tx.commit().await?;
         return Ok(SignalDelivery::Delivered);
     }
     let row: Option<(Option<String>, String)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT wait_name, status FROM \"{schema}\".workflows WHERE id = $1"
     )))
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     match row {
         None => Ok(SignalDelivery::NotFound),
@@ -953,6 +959,7 @@ pub async fn check_owner_of(
 pub async fn cancel(pool: &PgPool, db: &str, id: &str) -> Result<bool, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
     let res = sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".workflows
          SET status = 'cancelled', finished_at = $2, updated_at = $2,
@@ -961,8 +968,9 @@ pub async fn cancel(pool: &PgPool, db: &str, id: &str) -> Result<bool, RtDbError
     )))
     .bind(id)
     .bind(now_ms())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -1176,12 +1184,14 @@ pub async fn get(pool: &PgPool, db: &str, id: &str) -> Result<Option<WorkflowInf
 pub async fn delete(pool: &PgPool, db: &str, id: &str) -> Result<bool, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
     let res = sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM \"{schema}\".workflows WHERE id = $1"
     )))
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 

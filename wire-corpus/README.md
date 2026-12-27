@@ -204,6 +204,10 @@ with no HTTP layer, committer or second push. Each is pinned by a server test:
 - Migration rows on the change feed (2026-12-24) are visible only through
   `GET /api/db/{db}/changes` and `feedSubscribe`, which the corpus has no op
   for: the `migrate_*` tests in `server/tests/change_feed_scope_test.rs`.
+- Quiesce (round 8): the refusal of schedule and workflow changes on a
+  quiesced database is set up through the admin surface, which the corpus has
+  no op for, and no in-memory engine models quiesce:
+  `server/tests/quiesce_jobs_test.rs`.
 - The fixed `invalid JSON body` message is HTTP extractor behavior with an
   unchanged code: `server/tests/error_envelope_test.rs::invalid_json_never_echoes_parser_text`.
 - IMP-067 / IMP-058 / IMP-062 (413 body cap, unknown admin body fields) are
