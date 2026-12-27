@@ -162,6 +162,12 @@ pub async fn validate_token_restrictions(
         // A rule keyed by a name that no longer exists would restrict nothing.
         // Should a later rename or drop strand one anyway, authorization
         // fails closed (`txn::authorize_txn_inserts`).
+        if tables.is_empty() {
+            return Err(RtDbError::bad_request(
+                "insertValues needs an explicit tables list that names every ruled table: \
+                 null or [] (no restriction) cannot carry rules",
+            ));
+        }
         if !tables.contains(table) {
             return Err(RtDbError::bad_request(format!(
                 "insertValues table {table:?} must also be listed in tables"

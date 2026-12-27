@@ -651,7 +651,8 @@ step of the transaction runs, so nothing is written:
 Scheduled transactions and workflows are checked when they are created, and a scheduled job
 is checked again when it fires, as is a workflow before each step. Reads, other tables, and
 tokens without rules are unchanged.
-A ruled table must be listed in `tables`, and `field` must be declared and written by the
+A ruled table must be listed in `tables`, so a token with rules cannot leave `tables` `null`
+or `[]` (no restriction). `field` must be declared and written by the
 caller: not computed, `autoIncrementField` or `updatedAtField`. If a later schema push makes it
 one of those, or drops it, inserts on that table are refused.
 

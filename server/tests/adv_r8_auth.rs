@@ -837,3 +837,43 @@ async fn a_failed_release_of_a_run_is_retried() {
         h.run(&run).await
     );
 }
+
+/// IMP-118: rules with no table list get a message about the missing list, not
+/// one that asks for a single table to be added.
+#[tokio::test]
+async fn rules_without_a_table_list_are_refused_with_their_own_message() {
+    let h = harness(plain_schema()).await;
+    let want = json!(
+        "insertValues needs an explicit tables list that names every ruled table: \
+         null or [] (no restriction) cannot carry rules"
+    );
+    for tables in [None, Some(Value::Null), Some(json!([]))] {
+        let mut body = json!({ "db": h.db, "name": "t", "insertValues": rules() });
+        if let Some(tables) = &tables {
+            body["tables"] = tables.clone();
+        }
+        let (status, body) = split(admin_post(h.addr, "/admin/mint-token", body).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tables:?}: {body}");
+        assert_eq!(body["message"], want, "{tables:?}");
+    }
+    let (ruled, _) = h
+        .mint(json!({ "tables": ["events"], "insertValues": rules() }))
+        .await;
+    let (open, _) = h.mint(json!({})).await;
+    for (id, patch) in [
+        (&ruled, json!({ "tables": null })),
+        (&ruled, json!({ "tables": [] })),
+        (&open, json!({ "insertValues": rules() })),
+    ] {
+        let resp = reqwest::Client::new()
+            .patch(format!("http://{}/admin/token/{id}", h.addr))
+            .bearer_auth("test-admin-key")
+            .json(&patch)
+            .send()
+            .await
+            .expect("patch");
+        let (status, body) = split(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{patch}: {body}");
+        assert_eq!(body["message"], want, "{patch}");
+    }
+}
