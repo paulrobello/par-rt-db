@@ -324,20 +324,24 @@ pub(crate) fn compile_query_window<'a>(
                 .or_else(|| q.lte.as_ref().map(|v| ("lte", "<=", v)));
         for (kind, op, value) in [lower, upper].into_iter().flatten() {
             let pos = eq_len + range_binds.len() + 1;
-            range_where.push(format!("\"{col}\" {op} ${pos}"));
-            range_binds.push(eq_bind_for(field_type, value).map_err(|mut err| {
+            let bind = eq_bind_for(field_type, value).map_err(|mut err| {
                 if let Some(detail) = err.message.strip_prefix("eq value") {
                     err.message = format!("range bound '{kind}' on field '{field_name}'{detail}");
                 }
                 err
-            })?);
+            })?;
+            range_where.push(format!("\"{col}\" {op} ${pos}{}", bind.cast()));
+            range_binds.push(bind);
         }
     }
     let mut where_conditions: Vec<String> = match index_def {
         Some(idx) => idx.fields[..eq_len]
             .iter()
             .enumerate()
-            .map(|(i, field_name)| format!("\"{}\" = ${}", pg_col(field_name), i + 1))
+            .zip(&binds)
+            .map(|((i, field_name), bind)| {
+                format!("\"{}\" = ${}{}", pg_col(field_name), i + 1, bind.cast())
+            })
             .collect(),
         None => Vec::new(),
     };
@@ -1652,9 +1656,10 @@ impl SortCol<'_> {
                             "cursor value for an int64 column must be a decimal string",
                         )
                     })?;
-                    return Ok((format!("${pos}"), EqBind::I64(n)));
+                    return Ok((format!("${pos}::bigint"), EqBind::I64(n)));
                 }
-                Ok((format!("${pos}"), eq_bind_for(ft, value)?))
+                let bind = eq_bind_for(ft, value)?;
+                Ok((format!("${pos}{}", bind.cast()), bind))
             }
             SortCol::CreatedAt => {
                 let n = value.as_f64().ok_or_else(|| {

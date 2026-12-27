@@ -36,6 +36,19 @@ pub(crate) enum ColumnKind {
     Vector,
 }
 
+impl ColBind {
+    /// The cast a placeholder carries for this bind (see `EqBind::cast`).
+    fn cast(&self) -> &'static str {
+        match self {
+            ColBind::Text(_) => "",
+            ColBind::Num(_) => "::float8",
+            ColBind::Bool(_) => "::boolean",
+            ColBind::I64(_) => "::bigint",
+            ColBind::Vector(_) => "::vector",
+        }
+    }
+}
+
 /// One physical indexed column: its physical name (`f_<field>` or `v_<index>`),
 /// the doc field its value is read from, and its kind.
 pub(crate) struct TableColumn {
@@ -284,13 +297,10 @@ pub(crate) async fn do_insert(
     ];
     let mut placeholders = vec!["$1".to_string(), "$2".to_string(), "$3".to_string()];
     let mut idx = 3usize;
-    for c in &columns {
+    for (c, bind) in columns.iter().zip(&binds) {
         idx += 1;
         col_names.push(format!("\"{}\"", c.col));
-        let ph = match c.kind {
-            ColumnKind::Vector => format!("${idx}::vector"),
-            ColumnKind::Scalar(_) => format!("${idx}"),
-        };
+        let ph = format!("${idx}{}", bind.cast());
         placeholders.push(ph);
     }
 
@@ -337,12 +347,8 @@ pub(crate) async fn apply_update(
         "\"version\" = \"version\" + 1".to_string(),
     ];
     let mut idx = 2usize;
-    for c in &columns {
-        let cast = match c.kind {
-            ColumnKind::Vector => "::vector",
-            ColumnKind::Scalar(_) => "",
-        };
-        set_clauses.push(format!("\"{}\" = ${idx}{cast}", c.col));
+    for (c, bind) in columns.iter().zip(&binds) {
+        set_clauses.push(format!("\"{}\" = ${idx}{}", c.col, bind.cast()));
         idx += 1;
     }
     let id_placeholder = idx;
@@ -530,13 +536,10 @@ pub(crate) async fn insert_snapshot_row(
         "$4".to_string(),
     ];
     let mut idx = 4usize;
-    for c in &columns {
+    for (c, bind) in columns.iter().zip(&binds) {
         idx += 1;
         col_names.push(format!("\"{}\"", c.col));
-        let ph = match c.kind {
-            ColumnKind::Vector => format!("${idx}::vector"),
-            ColumnKind::Scalar(_) => format!("${idx}"),
-        };
+        let ph = format!("${idx}{}", bind.cast());
         placeholders.push(ph);
     }
 
@@ -672,7 +675,15 @@ pub(crate) async fn eq_lookup(
         .fields
         .iter()
         .enumerate()
-        .map(|(i, field_name)| format!("\"{}\" = ${}", pg_col(field_name), first_eq + i))
+        .zip(binds.iter().skip(first_eq - 1))
+        .map(|((i, field_name), bind)| {
+            format!(
+                "\"{}\" = ${}{}",
+                pg_col(field_name),
+                first_eq + i,
+                bind.cast()
+            )
+        })
         .collect();
     if !visibility.is_empty() {
         conditions.push(visibility);

@@ -458,7 +458,12 @@ with a `defaultDurationMs` backfills in the same transaction. The target is held
 `maxTablesPerDb` cap — an over-cap restore is `507 QUOTA_EXCEEDED` even when it does not
 grow the db. Data-loss caveat: restore reconciles
 schema SHAPE — dropping an index column preserves the `doc` jsonb data, so the only real data
-loss is `DROP TABLE` for tables absent from the target snapshot, and migrate data-transforms
+loss is `DROP TABLE` for tables absent from the target snapshot. Documents are not converted
+back: every stored value of a field whose type the restore changes (soft-deleted rows included)
+must already fit the restored type, or the whole restore is a `400` naming the table, field and
+document and nothing changes. Where an indexed column's type differs, the table's indexes are
+rebuilt from the documents, which takes time on a large table.
+Migrate data-transforms
 (`renameField`/`changeType`/…) applied after the captured snapshot are not rewound.
 
 ### Admin: dashboard operator surface

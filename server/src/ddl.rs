@@ -13,7 +13,9 @@ use sqlx::{AssertSqlSafe, PgPool};
 use crate::db::{database_exists, load_schema, validate_db_name};
 use crate::error::RtDbError;
 use crate::query::compile_filter_literal;
-use crate::schema::{FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, indexed_column_type};
+use crate::schema::{
+    FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, indexed_column_type, validate_value,
+};
 
 pub fn pg_table(user_table: &str) -> String {
     format!("t_{}", user_table.to_lowercase())
@@ -1497,6 +1499,115 @@ pub(crate) async fn drop_token_table(
     Ok(())
 }
 
+/// Rows read per statement by [`reject_unfit_rows`].
+const RESTORE_SCAN_CHUNK: i64 = 1_000;
+
+/// Prepares surviving tables whose column types a restore has to change.
+/// Stored documents keep whatever a later `changeType` made of them, so every
+/// value of a retyped field is checked against the target type, soft-deleted
+/// rows included, and one that does not fit refuses the restore. A table with a
+/// typed column of the wrong type is added to `diff` with all its indexes, so
+/// the additive pass rebuilds them and backfills from the documents. The column
+/// type is read from the catalog: an earlier restore could leave it behind the
+/// declared one.
+async fn plan_column_rebuild(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    current: &SchemaDef,
+    target: &SchemaDef,
+    diff: &mut ReconcileDiff,
+) -> Result<(), RtDbError> {
+    let columns: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text \
+         FROM information_schema.columns WHERE table_schema = $1",
+    )
+    .bind(pg_schema_name)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (table_name, table) in &target.tables {
+        let Some(old) = current.tables.get(table_name) else {
+            continue;
+        };
+        let physical = pg_table(table_name);
+        let mut wrong = Vec::new();
+        for field in indexed_fields(table) {
+            let (pg_type, nullable) = indexed_column_type(field_type(table, &field)?)?;
+            let column = pg_col(&field);
+            if columns.iter().any(|(t, c, data_type, is_nullable)| {
+                *t == physical
+                    && *c == column
+                    && (data_type != pg_type || (nullable && is_nullable == "NO"))
+            }) {
+                wrong.push(field);
+            }
+        }
+        for (field, ty) in &table.fields {
+            let rebuilt = wrong.contains(field);
+            // A computed entry this restore changes is re-stamped anyway. A
+            // rebuilt column is checked even so: it is backfilled first.
+            let restamped = table
+                .computed
+                .get(field)
+                .is_some_and(|expr| old.computed.get(field) != Some(expr));
+            if rebuilt || (old.fields.get(field) != Some(ty) && !restamped) {
+                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty).await?;
+            }
+        }
+        if wrong.is_empty() {
+            continue;
+        }
+        for index in &old.indexes {
+            let entry = (table_name.clone(), index.name.clone());
+            if diff.drop_indexes.contains(&entry) {
+                continue;
+            }
+            if index.search {
+                diff.drop_search_cols.push(entry.clone());
+            }
+            if index.vector.is_some() {
+                diff.drop_vector_cols.push(entry.clone());
+            }
+            diff.drop_indexes.push(entry);
+        }
+        for field in wrong {
+            diff.drop_columns.push((table_name.clone(), field));
+        }
+    }
+    Ok(())
+}
+
+async fn reject_unfit_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    table_name: &str,
+    field: &str,
+    ty: &FieldType,
+) -> Result<(), RtDbError> {
+    let physical = pg_table(table_name);
+    let mut after = String::new();
+    loop {
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, doc->$1::text FROM \"{pg_schema_name}\".\"{physical}\" \
+             WHERE id > $2 AND doc ? $1::text ORDER BY id LIMIT $3"
+        )))
+        .bind(field)
+        .bind(&after)
+        .bind(RESTORE_SCAN_CHUNK)
+        .fetch_all(&mut **tx)
+        .await?;
+        if let Some((id, _)) = rows.iter().find(|(_, v)| !validate_value(ty, v)) {
+            return Err(RtDbError::bad_request(format!(
+                "cannot restore: '{table_name}.{field}' of document {id} does not fit the \
+                 restored type; rewrite those values with a migrate, or restore another version"
+            )));
+        }
+        let Some((last, _)) = rows.into_iter().next_back() else {
+            return Ok(());
+        };
+        after = last;
+    }
+}
+
 /// Destructive reconcile: drop tables/columns/indexes in `current` but not
 /// `target`, add those in `target` but not `current`, inside the caller's tx.
 /// Returns the set of touched table names (for subscription fan-out). Does NOT
@@ -1518,10 +1629,11 @@ pub async fn reconcile_schema_destructive(
     target: &SchemaDef,
 ) -> Result<Vec<String>, RtDbError> {
     let pg_schema_name = pg_schema(db);
-    let diff = reconcile_diff(current, target);
+    let mut diff = reconcile_diff(current, target);
     let mut touched: HashSet<String> = HashSet::new();
 
     sync_index_names(tx, &pg_schema_name, current, target).await?;
+    plan_column_rebuild(tx, &pg_schema_name, current, target, &mut diff).await?;
 
     // Standalone sequences (no column dependency), so they can go first.
     for table in &diff.drop_sequences {

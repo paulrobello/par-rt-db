@@ -16,7 +16,7 @@ use crate::schema::{FieldType, TableDef, validate_filter_expr_fields};
 /// here so the offset arithmetic has one source of truth instead of being
 /// inlined (with the "compute pos, then push" ordering) across each leaf.
 fn push_filter_bind(start_pos: usize, binds: &mut Vec<EqBind>, bind: EqBind) -> String {
-    let placeholder = format!("${}", start_pos + binds.len());
+    let placeholder = format!("${}{}", start_pos + binds.len(), bind.cast());
     binds.push(bind);
     placeholder
 }

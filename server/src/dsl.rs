@@ -243,6 +243,21 @@ pub enum EqBind {
     I64(i64),
 }
 
+impl EqBind {
+    /// The cast a placeholder carries for this bind. sqlx caches prepared
+    /// statements by SQL text along with their parameter types, so the text has
+    /// to differ once a migration changes a column's type; without it a warm
+    /// connection sends the new encoding to the old parameter. Text stays bare.
+    pub(crate) fn cast(&self) -> &'static str {
+        match self {
+            EqBind::Text(_) => "",
+            EqBind::Num(_) => "::float8",
+            EqBind::Bool(_) => "::boolean",
+            EqBind::I64(_) => "::bigint",
+        }
+    }
+}
+
 /// Resolves `eq` (a prefix of `index`'s fields, 0..=all) into typed SQL binds.
 /// Arity beyond the index's field count is a `BadRequest`; exact-arity
 /// enforcement for Task 5's call sites happens in `eq_lookup`.

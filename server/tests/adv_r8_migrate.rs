@@ -762,6 +762,44 @@ async fn restore_across_a_field_rename_rebuilds_the_index() {
     }
 }
 
+/// RT-668: a restore that makes a field required again refuses while a row
+/// lacks it. `changeType` cannot go the other way.
+#[tokio::test]
+async fn restore_refuses_a_row_lacking_a_field_made_required_again() {
+    let def = |ty: Value| {
+        json!({ "fields": { "n": ty, "m": { "type": "optional", "inner": { "type": "string" } } },
+                "indexes": [{ "name": "by_n", "fields": ["n"] }] })
+    };
+    let h = H::new(json!({ "t": def(json!({ "type": "string" })) })).await;
+    let version = first_version(&h).await;
+    h.migrate(
+        json!([{ "op": "changeType", "table": "t", "field": "n", "cast": "toString",
+                       "to": { "type": "optional", "inner": { "type": "string" } } }]),
+    )
+    .await;
+    h.insert("t", json!({ "m": "x" })).await;
+    let (status, body) = try_restore(&h, version).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    h.insert("t", json!({})).await;
+}
+
+/// RT-668: a field that `changeType` makes optional can then be omitted.
+#[tokio::test]
+async fn change_type_to_optional_drops_the_column_not_null() {
+    let h = H::new(json!({ "t": {
+        "fields": { "n": { "type": "string" },
+                    "m": { "type": "optional", "inner": { "type": "string" } } },
+        "indexes": [{ "name": "by_n", "fields": ["n"] }]
+    } }))
+    .await;
+    h.migrate(
+        json!([{ "op": "changeType", "table": "t", "field": "n", "cast": "toString",
+                       "to": { "type": "optional", "inner": { "type": "string" } } }]),
+    )
+    .await;
+    h.insert("t", json!({ "m": "x" })).await;
+}
+
 // ---- RT-666: a retype a kept computed field cannot evaluate -----------------
 
 /// RT-666: the caller's batch is at fault, so it is a 400 and applies nothing.
@@ -821,6 +859,230 @@ async fn pushing_a_computed_field_stored_values_cannot_feed_is_a_bad_request() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+}
+
+// ---- RT-668: statements cached before a type change -------------------------
+
+/// Every write and read shape that binds a value against the typed column of
+/// `n`. Repeated so it lands on connections that already hold the statements.
+async fn exercise_n(h: &H, low: Value, high: Value) {
+    for _ in 0..4 {
+        let id = h.insert("t", json!({ "n": low })).await;
+        let (status, body) = h
+            .api(
+                "/api/mutate",
+                &h.token,
+                json!({ "txn": { "steps": [
+                    { "op": "patch", "table": "t", "id": id, "fields": { "n": high } },
+                    { "op": "deleteByQuery", "table": "t",
+                      "filter": { "op": "eq", "field": "n", "value": high } },
+                    { "op": "upsert", "table": "t", "index": "by_n", "eq": [high],
+                      "insert": { "n": high }, "patch": { "n": high } },
+                    { "op": "deleteByQuery", "table": "t",
+                      "filter": { "op": "eq", "field": "n", "value": low } }
+                ] } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "mutate {high}: {body}");
+        for query in [
+            json!({ "table": "t", "index": "by_n", "eq": [high] }),
+            json!({ "table": "t", "index": "by_n", "gte": low }),
+            json!({ "table": "t", "filter": { "op": "eq", "field": "n", "value": high } }),
+            json!({ "table": "t", "filter": { "op": "in", "field": "n", "values": [high] } }),
+            json!({ "table": "t", "index": "by_n", "distinct": true }),
+            json!({ "table": "t", "index": "by_n", "aggregate": { "op": "min" } }),
+        ] {
+            let (status, body) = h
+                .api("/api/query", &h.token, json!({ "query": query }))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        }
+        h.insert("t", json!({ "n": high })).await;
+        let page = |cursor: Value| {
+            let mut paginate = json!({ "numItems": 1 });
+            if !cursor.is_null() {
+                paginate["cursor"] = cursor;
+            }
+            json!({ "query": { "table": "t", "index": "by_n", "paginate": paginate } })
+        };
+        let (status, first) = h.api("/api/query", &h.token, page(Value::Null)).await;
+        assert_eq!(status, StatusCode::OK, "first page: {first}");
+        let cursor = first["result"]["nextCursor"].clone();
+        assert!(cursor.is_string(), "cursor: {first}");
+        let (status, body) = h.api("/api/query", &h.token, page(cursor)).await;
+        assert_eq!(status, StatusCode::OK, "second page: {body}");
+    }
+}
+
+/// RT-668: a connection that prepared a statement for the old column type must
+/// not decode the new type's binds with it.
+#[tokio::test]
+async fn warm_connections_survive_a_change_type() {
+    for (ty, cast, low, high) in [
+        ("number", "toNumber", json!(3), json!(7)),
+        ("int64", "toInt64", json!("3"), json!("7")),
+    ] {
+        let h = H::new(json!({ "t": {
+            "fields": { "n": { "type": "string" } },
+            "indexes": [{ "name": "by_n", "fields": ["n"] }]
+        } }))
+        .await;
+        exercise_n(&h, json!("3"), json!("7")).await;
+        h.migrate(json!([{ "op": "changeType", "table": "t", "field": "n",
+                           "to": { "type": ty }, "cast": cast }]))
+            .await;
+        exercise_n(&h, low, high).await;
+        h.migrate(json!([{ "op": "changeType", "table": "t", "field": "n",
+                           "to": { "type": "string" }, "cast": "toString" }]))
+            .await;
+        exercise_n(&h, json!("3"), json!("7")).await;
+    }
+}
+
+// ---- RT-668: restore rebuilds columns of the wrong type ---------------------
+
+async fn column_type(h: &H, table: &str, column: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT data_type::text FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+    )
+    .bind(format!("db_{}", h.name()))
+    .bind(format!("t_{table}"))
+    .bind(column)
+    .fetch_one(&h.state.pool)
+    .await
+    .expect("column")
+}
+
+async fn try_restore(h: &H, version: i64) -> (StatusCode, Value) {
+    split(
+        admin_post(
+            h.addr,
+            &format!("/admin/db/{}/schema/restore", h.name()),
+            json!({ "version": version, "confirm": h.name() }),
+        )
+        .await,
+    )
+    .await
+}
+
+fn typed(ty: &Value) -> Value {
+    json!({
+        "fields": {
+            "n": ty,
+            "title": { "type": "string" },
+            "emb": { "type": "vector", "dimensions": 3 }
+        },
+        "indexes": [
+            { "name": "by_n", "fields": ["n"] },
+            { "name": "find", "fields": ["title"], "search": true },
+            { "name": "near", "fields": ["emb"],
+              "vector": { "dimensions": 3, "filterFields": ["n"] } }
+        ]
+    })
+}
+
+/// RT-668: rows that fit the restored type are backfilled into a column of that
+/// type, and the indexes over it come back.
+#[tokio::test]
+async fn restore_rebuilds_a_retyped_indexed_column() {
+    let string = json!({ "type": "string" });
+    let int64 = json!({ "type": "int64" });
+    let optional = |inner: &Value| json!({ "type": "optional", "inner": inner });
+    for (before, after, cast, column) in [
+        (string.clone(), int64.clone(), "toInt64", "text"),
+        (int64.clone(), string.clone(), "toString", "bigint"),
+        (optional(&string), optional(&int64), "toInt64", "text"),
+    ] {
+        let h = H::new(json!({ "t": typed(&before) })).await;
+        let version = first_version(&h).await;
+        let doc = json!({ "n": "5", "title": "hello", "emb": [1.0, 0.0, 0.0] });
+        h.insert("t", doc.clone()).await;
+        h.migrate(json!([{ "op": "changeType", "table": "t", "field": "n",
+                           "to": after, "cast": cast }]))
+            .await;
+        restore(&h, version).await;
+        assert_eq!(column_type(&h, "t", "f_n").await, column, "{before}");
+        h.insert("t", doc).await;
+        for query in [
+            json!({ "table": "t", "index": "by_n", "eq": ["5"] }),
+            json!({ "table": "t", "search": { "index": "find", "query": "hello" } }),
+            json!({ "table": "t", "vectorSearch":
+                    { "index": "near", "vector": [1.0, 0.0, 0.0], "limit": 5,
+                      "filter": { "op": "eq", "field": "n", "value": "5" } } }),
+        ] {
+            let found = h.query(query.clone()).await;
+            assert_eq!(found.len(), 2, "{before} {query}: {found:?}");
+        }
+    }
+}
+
+/// RT-668: with the unfit rows gone the column takes the old type back, on
+/// connections that have run statements for both types.
+#[tokio::test]
+async fn restore_across_a_change_type_takes_the_old_type_back() {
+    let h = H::new(json!({ "t": {
+        "fields": { "n": { "type": "string" } },
+        "indexes": [{ "name": "by_n", "fields": ["n"] }]
+    } }))
+    .await;
+    let version = first_version(&h).await;
+    exercise_n(&h, json!("3"), json!("7")).await;
+    h.migrate(json!([{ "op": "changeType", "table": "t", "field": "n",
+                       "to": { "type": "number" }, "cast": "toNumber" }]))
+        .await;
+    exercise_n(&h, json!(3), json!(7)).await;
+    let (status, body) = h
+        .api(
+            "/api/mutate",
+            &h.token,
+            json!({ "txn": { "steps": [{ "op": "deleteByQuery", "table": "t",
+                    "filter": { "op": "gte", "field": "n", "value": 0 } }] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "clear: {body}");
+    restore(&h, version).await;
+    assert_eq!(column_type(&h, "t", "f_n").await, "text");
+    exercise_n(&h, json!("abc"), json!("xyz")).await;
+}
+
+/// RT-668: a row that does not fit the restored type, indexed or not, refuses
+/// the whole restore.
+#[tokio::test]
+async fn restore_refuses_rows_that_do_not_fit_the_restored_type() {
+    for indexes in [json!([{ "name": "by_n", "fields": ["n"] }]), json!([])] {
+        let def =
+            |ty: &str| json!({ "fields": { "n": { "type": ty } }, "indexes": indexes.clone() });
+        let h = H::new(json!({ "t": def("string") })).await;
+        let version = first_version(&h).await;
+        h.insert("t", json!({ "n": "1" })).await;
+        h.migrate(json!([{ "op": "changeType", "table": "t", "field": "n",
+                           "to": { "type": "number" }, "cast": "toNumber" }]))
+            .await;
+        let (status, body) = try_restore(&h, version).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{indexes}: {body}");
+        h.insert("t", json!({ "n": 2 })).await;
+        assert_eq!(h.query(json!({ "table": "t" })).await.len(), 2);
+    }
+}
+
+/// RT-668: a column an earlier restore left with the wrong type is judged by
+/// what is physically there.
+#[tokio::test]
+async fn restore_repairs_a_column_left_with_the_wrong_type() {
+    let string = json!({ "fields": { "n": { "type": "string" } },
+                         "indexes": [{ "name": "by_n", "fields": ["n"] }] });
+    let h = H::new(json!({ "t": string })).await;
+    let version = first_version(&h).await;
+    let db = h.name().to_string();
+    h.sql(format!(
+        "ALTER TABLE \"db_{db}\".\"t_t\" ALTER COLUMN \"f_n\" TYPE double precision \
+         USING NULL::double precision, ALTER COLUMN \"f_n\" DROP NOT NULL"
+    ))
+    .await;
+    restore(&h, version).await;
+    assert_eq!(column_type(&h, "t", "f_n").await, "text");
+    h.insert("t", json!({ "n": "abc" })).await;
 }
 
 // ---- RT-613: a restore that drops a table logs its deletes ------------------

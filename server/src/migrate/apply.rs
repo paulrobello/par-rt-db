@@ -605,7 +605,7 @@ async fn apply_change_type(
     // `doc ? '{field}'`, `doc->'{field}'`, and a jsonb_set path literal.
     require_field_ident(field)?;
     let t = pg_table(table);
-    let (pg_type, _nullable) = indexed_column_type(to).map_err(|_| {
+    let (pg_type, nullable) = indexed_column_type(to).map_err(|_| {
         RtDbError::bad_request(format!(
             "changeType target for {table}.{field} is not indexable"
         ))
@@ -697,6 +697,13 @@ async fn apply_change_type(
         )))
         .execute(&mut **tx)
         .await?;
+        if nullable {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE \"{schema_name}\".\"{t}\" ALTER COLUMN \"{col}\" DROP NOT NULL"
+            )))
+            .execute(&mut **tx)
+            .await?;
+        }
     }
     // ENH-028 invariant (stored computed value == expr over the doc): the
     // cast rewrote the stored values of `field`; every computed expression

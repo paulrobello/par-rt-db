@@ -494,7 +494,17 @@ graph LR
   undeclared `i_`/`tg_` index only when that index holds a name the current or
   target schema needs, or is unique over `f_` columns; any other is left in
   place and logged once per process. Nothing is dropped from a table while one
-  of its declared indexes is unaccounted for.
+  of its declared indexes is unaccounted for. A restore that rebuilds a typed column is the exception:
+  Postgres drops every index on that column, hand-made ones included.
+- **Restore does not convert documents back**: it refuses (`400`, whole restore
+  rolled back) when a stored value of a retyped field does not fit the restored
+  type, and `ddl::plan_column_rebuild` re-creates any typed column whose catalog
+  type differs from the target's, together with the table's indexes.
+- **Typed-column binds carry their type in the SQL text** (`$n::float8`,
+  `::bigint`, `::boolean`; text stays bare). sqlx caches prepared statements by
+  SQL text together with their parameter types, so without the cast a pooled
+  connection that ran a statement before a `changeType` sends the new encoding to
+  the old parameter and the request fails.
 - **Cascade delete + soft delete** (FM-33): an `id` field may declare
   `onDelete: cascade|restrict|setNull` (legal top-level or one `optional`
   deep) and a table may declare `softDelete` — both enforced **in the app layer
