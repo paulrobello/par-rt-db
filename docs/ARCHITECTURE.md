@@ -250,8 +250,26 @@ claims, upload finalization) wait for that pass, and the bounded ones answer
 release. A push takes `EXTENSION_LOCK_KEY` before the quiesce key: database
 create takes `EXTENSION_LOCK_KEY` then `BOOTSTRAP_LOCK_KEY`, and drop takes
 `BOOTSTRAP_LOCK_KEY` then the quiesce key, so the reverse order would let the
-three deadlock. Snapshot import pushes through the ungated `ddl::push_schema`
-and is not fenced.
+three deadlock.
+
+Snapshot import (`snapshot::import_lines`, so clone-db too) reads the
+generation at admission, streams the body without the key, and takes it just
+before the sequence repositioning and commit (`setval` survives a rollback).
+It holds row and table locks by then while a committer write takes the key
+first, so it only tries the lock, for up to 2 s, and answers `409 CONFLICT`
+instead of queueing into a deadlock.
+Its DDL runs on the document transaction (`ddl::begin_import_push`), so there
+is nothing to clean up after a refused or failed import; a separate commit
+would need cleanup that could itself be cut off, and could not restore an
+altered table. The extensions commit first, so `EXTENSION_LOCK_KEY` is not
+held while a client streams. The DDL pass takes a schema-gate permit, released
+before the body is read, so a stalled client holds no server-wide slot. The
+locks on the tables that pass altered are held until the import ends, and they
+block reads and `pg_dump`. Nothing else ends an open transaction whose client
+has gone quiet, so `JsonlLineReader` limits the wait for each chunk to the
+upload idle limit (60 s), answering `400 BAD_REQUEST`. A client that keeps
+sending slowly still holds them. clone-db feeds the reader from an export it
+has already read into memory.
 
 ### The two `evalExpr` arms and their boundaries
 

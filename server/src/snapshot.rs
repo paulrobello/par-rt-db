@@ -7,17 +7,20 @@
 
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::db::validate_db_name;
-use crate::ddl::{pg_schema, pg_table, push_schema, reposition_sequence};
+use crate::ddl::{begin_import_push, pg_schema, pg_table, reposition_sequence};
 use crate::error::RtDbError;
 use crate::metrics::{Metrics, QuotaKind};
 use crate::quota::UsageCache;
 use crate::schema::{SchemaDef, SchemaDefExt};
+use crate::schema_gate::SchemaGate;
+use crate::storage::UPLOAD_IDLE_TIMEOUT;
 use crate::txn::insert_snapshot_row;
 
 /// What a snapshot import is held to, read by the handler from the live
@@ -34,6 +37,9 @@ pub struct ImportQuotas {
     pub usage: Option<Arc<UsageCache>>,
     /// Registry a rejected import is counted on (`rtdb_quota_rejections_total`).
     pub metrics: Arc<Metrics>,
+    /// Admits the import's DDL pass as a push's is: capped, and deferred while
+    /// a backup runs. `None` skips admission.
+    pub schema_gate: Option<Arc<SchemaGate>>,
 }
 
 impl ImportQuotas {
@@ -43,12 +49,14 @@ impl ImportQuotas {
         hot: &crate::config::HotConfig,
         usage: Arc<UsageCache>,
         metrics: Arc<Metrics>,
+        schema_gate: Arc<SchemaGate>,
     ) -> Self {
         Self {
             max_tables_per_db: hot.max_tables_per_db,
             max_storage_bytes_per_db: hot.max_storage_bytes_per_db,
             usage: Some(usage),
             metrics,
+            schema_gate: Some(schema_gate),
         }
     }
 }
@@ -344,6 +352,7 @@ pub struct JsonlLineReader<S, B, E> {
     stream: S,
     buf: BytesMut,
     source_done: bool,
+    idle: Duration,
     _types: std::marker::PhantomData<fn() -> (B, E)>,
 }
 
@@ -359,6 +368,7 @@ where
         stream,
         buf: BytesMut::new(),
         source_done: false,
+        idle: UPLOAD_IDLE_TIMEOUT,
         _types: std::marker::PhantomData,
     }
 }
@@ -369,6 +379,12 @@ where
     B: AsRef<[u8]>,
     E: Display,
 {
+    /// Replaces the default 60 s limit on the wait for each next chunk.
+    pub fn with_idle_timeout(mut self, idle: Duration) -> Self {
+        self.idle = idle;
+        self
+    }
+
     /// Next JSONL line, or `None` at end of stream. Transport errors
     /// surface here as `RtDbError`s so the import aborts and rolls back.
     pub async fn next_line(&mut self) -> Result<Option<Vec<u8>>, RtDbError> {
@@ -398,7 +414,12 @@ where
                 }
                 return Ok(Some(self.buf.split().to_vec()));
             }
-            match self.stream.next().await {
+            // The import holds table locks while it waits here, so the gap
+            // between chunks is bounded. The import as a whole is not.
+            let next = tokio::time::timeout(self.idle, self.stream.next())
+                .await
+                .map_err(|_| RtDbError::bad_request("upload stalled: no data received"))?;
+            match next {
                 Some(Ok(chunk)) => {
                     self.buf.extend_from_slice(chunk.as_ref());
                 }
@@ -419,15 +440,18 @@ fn invalid_line(line: u64, error: &serde_json::Error) -> RtDbError {
 }
 
 /// Shared import core for both wire paths: consumes JSONL lines from `reader`,
-/// pushing the schema line via `ddl::push_schema`, replaying each `doc` line
-/// with `txn::insert_snapshot_row` (id/createdAt/version preserved), and
-/// stamping the change feed in bounded batches — flush once
-/// `STAMP_FLUSH_ROWS` rows or `STAMP_FLUSH_BYTES` bytes of raw line input
-/// have accumulated, whichever comes first. All doc writes and stamps run on
-/// ONE transaction: any error — malformed JSON, unknown table, oversized line,
-/// transport failure, a quota rejection — aborts and rolls back every inserted
-/// row. The schema push (DDL) commits before the transaction opens, matching
-/// the buffered path's long-standing behavior.
+/// pushing the schema line, replaying each `doc` line with
+/// `txn::insert_snapshot_row` (id/createdAt/version preserved), and stamping
+/// the change feed in bounded batches — flush once `STAMP_FLUSH_ROWS` rows or
+/// `STAMP_FLUSH_BYTES` bytes of raw line input have accumulated, whichever
+/// comes first. Schema, documents and stamps share ONE transaction: any error —
+/// malformed JSON, unknown table, oversized line, transport failure, a quota
+/// rejection, a quiesce — leaves the database as it was.
+///
+/// # Errors
+///
+/// `READ_ONLY` when the database is quiesced, or was quiesced while the body
+/// streamed.
 pub async fn import_lines<S, B, E>(
     pool: &PgPool,
     db: &str,
@@ -440,6 +464,12 @@ where
     E: Display,
 {
     validate_db_name(db)?;
+    // Admission: the body streams without the quiesce key, so the generation
+    // read here is rechecked before the commit.
+    let (quiesced, generation) = crate::db::quiesce_admission(pool, db).await?;
+    if quiesced {
+        return Err(RtDbError::read_only());
+    }
 
     // Skip leading blank lines before the schema line — the buffered path's
     // `lines().filter(!blank)` semantics.
@@ -462,7 +492,7 @@ where
         Err(err) => return Err(invalid_line(line_no, &err)),
     };
 
-    // The snapshot's schema enters through `ddl::push_schema`, which checks no
+    // The snapshot's schema enters through `ddl::begin_import_push`, which checks no
     // cap (the test harness relies on that), so import and clone built
     // databases that push-schema refuses. Checked here, before any DDL. The
     // target is guaranteed empty (see below), so the pre-change count is 0:
@@ -479,12 +509,16 @@ where
     // ARC-002 contract: the caller guarantees an EMPTY target — import_db
     // rejects a database that already holds documents; clone-db and backup
     // restore create fresh databases. Import itself does not enforce this.
-    let (applied, _) = push_schema(pool, db, schema).await?;
     let pg_schema_name = pg_schema(db);
+    // Both ensures below run before the import transaction opens.
+    if !crate::db::database_exists(pool, db).await? {
+        return Err(RtDbError::not_found("unknown database"));
+    }
     // A database created before RT-421 gains `changes.pre_owner` here, ahead
     // of the first append below.
     crate::change_log::ensure_table_cached(pool, db).await?;
-    let mut tx = pool.begin().await?;
+    let (applied, mut tx) =
+        begin_import_push(pool, db, schema, quotas.schema_gate.as_deref()).await?;
 
     let mut stamps = crate::txn::WriteSet::default();
     let mut stamp_rows: usize = 0;
@@ -568,6 +602,9 @@ where
     // once it commits.
     let imported_usage = check_import_storage(&mut tx, db, quotas).await?;
 
+    // Before the sequences: `setval` survives a rollback.
+    lock_quiesce_for_commit(&mut tx, db, generation).await?;
+
     // Imported rows replay counter values verbatim; reposition each declared
     // table's sequence past the imported max (forward-only — see
     // `reposition_sequence`) so post-restore inserts continue the numbering
@@ -584,6 +621,32 @@ where
     }
     Ok(applied)
 }
+
+/// Takes the quiesce key shared without ever queueing for it. The import
+/// already holds row and table locks here, and a committer write takes the key
+/// first and those locks second, so waiting would deadlock. The retries ride
+/// out the short exclusive hold of a scheduler or workflow claim.
+async fn lock_quiesce_for_commit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    generation: i64,
+) -> Result<(), RtDbError> {
+    for _ in 0..KEY_ATTEMPTS {
+        crate::db::ensure_quiesce_generation(tx, db, generation).await?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+            .bind(crate::db::quiesce_key(db))
+            .fetch_one(&mut **tx)
+            .await?;
+        if locked {
+            return crate::db::ensure_quiesce_generation(tx, db, generation).await;
+        }
+        tokio::time::sleep(KEY_RETRY).await;
+    }
+    Err(RtDbError::conflict("database is busy; retry the import"))
+}
+
+const KEY_ATTEMPTS: u32 = 40;
+const KEY_RETRY: Duration = Duration::from_millis(50);
 
 /// Storage half of an import's quotas: the target's measured size including
 /// the rows written so far, taken on the open import transaction so it sees

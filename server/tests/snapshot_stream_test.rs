@@ -422,10 +422,11 @@ async fn http_import_truncated_body_rolls_back() -> anyhow::Result<()> {
     let _ = stream.read_to_end(&mut sink).await;
 
     tokio::time::sleep(Duration::from_millis(1_000)).await;
-    assert_eq!(
-        projects_row_count(&state.pool, &target).await?,
-        0,
-        "a transport-truncated import must commit nothing"
+    assert!(
+        rtdb_server::db::load_schema(&state.pool, &target)
+            .await?
+            .is_none(),
+        "the schema rolls back with the rows"
     );
     let head = change_log::head(&state.pool, &target).await?;
     assert_eq!(head.seq, 0);
@@ -451,6 +452,11 @@ async fn http_import_rejects_oversized_line_as_bad_request() -> anyhow::Result<(
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
     let body: serde_json::Value = resp.json().await?;
     assert_eq!(body["code"], "BAD_REQUEST");
-    assert_eq!(projects_row_count(&state.pool, &target).await?, 0);
+    assert!(
+        rtdb_server::db::load_schema(&state.pool, &target)
+            .await?
+            .is_none(),
+        "the schema rolls back with the rows"
+    );
     Ok(())
 }

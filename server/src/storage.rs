@@ -293,7 +293,7 @@ pub async fn put_with_epoch(
 
 /// How long an upload may go without receiving a body byte before it is
 /// abandoned.
-const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Age past which an unfinished upload's chunks are presumed abandoned.
 const STAGED_CHUNK_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;

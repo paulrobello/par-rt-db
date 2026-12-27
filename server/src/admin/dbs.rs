@@ -276,6 +276,7 @@ fn import_quotas(state: &AppState) -> snapshot::ImportQuotas {
         &state.runtime.hot.load(),
         state.limits.quotas.clone(),
         state.runtime.metrics.clone(),
+        state.runtime.schema_gate.clone(),
     )
 }
 

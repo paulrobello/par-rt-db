@@ -875,8 +875,7 @@ async fn import_db_into_unknown_database_is_not_found() -> anyhow::Result<()> {
 // rejecting non-empty targets, so the failure now comes from a bad doc line
 // against an empty-but-pushed-schema target.)
 #[tokio::test]
-async fn import_db_doc_replay_failure_after_schema_commit_refreshes_schema_cache()
--> anyhow::Result<()> {
+async fn import_db_doc_replay_failure_rolls_the_schema_back() -> anyhow::Result<()> {
     let state = test_state().await;
     let pool = state.pool.clone();
     let addr = spawn_app(state.clone()).await;
@@ -892,9 +891,8 @@ async fn import_db_doc_replay_failure_after_schema_commit_refreshes_schema_cache
     );
 
     // The target stays EMPTY (ARC-002). The snapshot's schema line adds the
-    // `priority` field — its push_schema commits — and the doc line then names
-    // a table absent from that schema, forcing the doc-replay phase to fail
-    // after the schema has already committed.
+    // `priority` field, and the doc line then names a table absent from that
+    // schema, forcing the doc-replay phase to fail after the DDL ran.
     let mut new_schema = kanban_schema_json();
     new_schema["tables"]["projects"]["fields"]["priority"] =
         serde_json::json!({"type": "optional", "inner": {"type": "number"}});
@@ -915,18 +913,16 @@ async fn import_db_doc_replay_failure_after_schema_commit_refreshes_schema_cache
     let import_resp =
         admin_post_raw(addr, &format!("/admin/import-db?db={target_db}"), jsonl).await;
     // A doc line naming a table absent from the snapshot schema is NOT_FOUND
-    // (SchemaDefExt::table). The point of this test is the cache invalidation
-    // below, not the exact failure code.
+    // (SchemaDefExt::table). The point of this test is the schema below, not
+    // the exact failure code.
     assert_eq!(import_resp.status(), reqwest::StatusCode::NOT_FOUND);
     let body: serde_json::Value = import_resp.json().await?;
     assert_eq!(body["code"], "NOT_FOUND");
 
-    // A stale cache entry would still report the pre-import schema here; the
-    // fix invalidates it on the failed import so this reload reflects what the
-    // committed `push_schema` actually wrote to Postgres.
+    // The cache is invalidated on a failed import, so this reads Postgres.
     let refreshed_schema = state.schemas.get(&pool, &target_db).await?;
     assert!(
-        refreshed_schema.tables["projects"]
+        !refreshed_schema.tables["projects"]
             .fields
             .contains_key("priority")
     );
@@ -1101,10 +1097,11 @@ async fn import_db_over_the_storage_cap_is_rejected_and_commits_no_docs() -> any
             .contains("over the limit of 1048576"),
         "{body}"
     );
-    assert_eq!(
-        snapshot_row_count(&state.pool, target.as_str()).await?,
-        0,
-        "a rejected import commits no document"
+    assert!(
+        db::load_schema(&state.pool, target.as_str())
+            .await?
+            .is_none(),
+        "a rejected import commits neither schema nor document"
     );
 
     // With the cap lifted the same snapshot imports: the 507 was the cap.
@@ -1123,7 +1120,6 @@ async fn clone_db_of_an_over_cap_source_is_rejected() -> anyhow::Result<()> {
     let state = test_state().await;
     let addr = spawn_app(state.clone()).await;
 
-    // `true` where the rejection comes after the schema push has committed.
     let over_cap = [
         (
             "tables",
@@ -1132,7 +1128,6 @@ async fn clone_db_of_an_over_cap_source_is_rejected() -> anyhow::Result<()> {
                 max_tables_per_db: 3,
                 ..crate::common::test_hot()
             },
-            false,
         ),
         (
             "storage",
@@ -1141,10 +1136,9 @@ async fn clone_db_of_an_over_cap_source_is_rejected() -> anyhow::Result<()> {
                 max_storage_bytes_per_db: 1024 * 1024,
                 ..crate::common::test_hot()
             },
-            true,
         ),
     ];
-    for (label, jsonl, cap, schema_committed) in over_cap {
+    for (label, jsonl, cap) in over_cap {
         // The source is built while the cap that will refuse it is not set.
         let source = create_bare_db(&state).await;
         let resp = admin_post_raw(addr, &format!("/admin/import-db?db={source}"), jsonl).await;
@@ -1165,19 +1159,10 @@ async fn clone_db_of_an_over_cap_source_is_rejected() -> anyhow::Result<()> {
         );
         let body: serde_json::Value = resp.json().await?;
         assert_eq!(body["code"], "QUOTA_EXCEEDED", "{label}");
-        // The destination is created before the replay and left as any other
-        // failed clone leaves it: nothing at all when the table check refused
-        // the schema, the schema with no documents when the replay did.
+        // The destination is created before the replay and left as empty as
+        // it was created.
         let schema = db::load_schema(&state.pool, dest.as_str()).await?;
-        assert_eq!(schema.is_some(), schema_committed, "{label}");
-        if let Some(schema) = schema {
-            assert_eq!(schema.tables.len(), 1, "{label}");
-            assert_eq!(
-                snapshot_row_count(&state.pool, dest.as_str()).await?,
-                0,
-                "{label}: no document was copied"
-            );
-        }
+        assert!(schema.is_none(), "{label}");
     }
 
     // A source within the storage cap clones under that same cap.

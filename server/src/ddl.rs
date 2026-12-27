@@ -658,7 +658,6 @@ async fn execute_push(
     lock_timeout: Option<std::time::Duration>,
     quiesce_generation: Option<i64>,
 ) -> Result<(SchemaDef, std::collections::BTreeSet<String>), RtDbError> {
-    let pg_schema_name = pg_schema(db);
     let mut tx = pool.begin().await?;
     // Const-derived literal, never client input. The `s` suffix is
     // required: a bare number is milliseconds in Postgres time GUCs.
@@ -673,10 +672,7 @@ async fn execute_push(
     // Lock order: EXTENSION_LOCK_KEY, then the quiesce key. Database create
     // takes EXTENSION then BOOTSTRAP and drop takes BOOTSTRAP then the quiesce
     // key, so the reverse order here closes a cycle.
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(crate::db::EXTENSION_LOCK_KEY)
-        .execute(&mut *tx)
-        .await?;
+    ensure_extensions(&mut tx).await?;
     if let Some(generation) = quiesce_generation {
         crate::txn::lock_quiesce_fenced(&mut tx, db, generation, true).await?;
         // The fence leaves `lock_timeout` at its default.
@@ -701,27 +697,7 @@ async fn execute_push(
         .execute(&mut *tx)
         .await?;
 
-    if let Some(previous) = &previous {
-        sync_index_names(&mut tx, &pg_schema_name, previous, &schema).await?;
-        drop_stale_not_null(&mut tx, &pg_schema_name, previous).await?;
-    }
-    apply_schema_additive(&mut tx, &pg_schema_name, previous.as_ref(), &schema).await?;
-    reject_unbackfilled_required_fields(&mut tx, &pg_schema_name, previous.as_ref(), &schema)
-        .await?;
-    let table_names: Vec<String> = schema.tables.keys().cloned().collect();
-    disable_unresolved_webhooks(&mut tx, db, &table_names).await?;
-
-    let schema_json = serde_json::to_value(&schema).map_err(|err| {
-        tracing::error!(error = %err, db, "failed to serialize schema for storage");
-        RtDbError::internal("failed to store schema")
-    })?;
-    sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO \"{pg_schema_name}\".meta (key, value) VALUES ('schema', $1) \
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-    )))
-    .bind(schema_json)
-    .execute(&mut *tx)
-    .await?;
+    apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
 
     tx.commit().await?;
     Ok((schema, backfilled))
@@ -857,6 +833,95 @@ async fn disable_unresolved_webhooks(
         );
     }
     Ok(())
+}
+
+/// Holds EXTENSION_LOCK_KEY for the rest of the transaction: concurrent
+/// `IF NOT EXISTS` inserts race on `pg_extension_name_index`.
+async fn ensure_extensions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), RtDbError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::db::EXTENSION_LOCK_KEY)
+        .execute(&mut **tx)
+        .await?;
+    // Both are installed at database creation; this backfills databases
+    // created before pgvector (vector indexes) and pg_trgm (FM-30) shipped.
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// The additive DDL and `meta` upsert of a push, on the caller's transaction.
+async fn apply_push_ddl(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    previous: Option<&SchemaDef>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    let pg_schema_name = pg_schema(db);
+    if let Some(previous) = previous {
+        sync_index_names(tx, &pg_schema_name, previous, schema).await?;
+        drop_stale_not_null(tx, &pg_schema_name, previous).await?;
+    }
+    apply_schema_additive(tx, &pg_schema_name, previous, schema).await?;
+    reject_unbackfilled_required_fields(tx, &pg_schema_name, previous, schema).await?;
+    let table_names: Vec<String> = schema.tables.keys().cloned().collect();
+    disable_unresolved_webhooks(tx, db, &table_names).await?;
+
+    let schema_json = serde_json::to_value(schema).map_err(|err| {
+        tracing::error!(error = %err, db, "failed to serialize schema for storage");
+        RtDbError::internal("failed to store schema")
+    })?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{pg_schema_name}\".meta (key, value) VALUES ('schema', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+    )))
+    .bind(schema_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Snapshot import's push: applies `schema` and returns the still-open
+/// transaction, so the DDL commits or rolls back with the documents. The
+/// extensions commit on their own first, because holding EXTENSION_LOCK_KEY
+/// while a client streams the body would stall every push and database create.
+pub(crate) async fn begin_import_push(
+    pool: &PgPool,
+    db: &str,
+    schema: SchemaDef,
+    gate: Option<&crate::schema_gate::SchemaGate>,
+) -> Result<(SchemaDef, sqlx::Transaction<'static, sqlx::Postgres>), RtDbError> {
+    let (schema, previous) = match prepare_push(pool, db, schema).await? {
+        PreparedPush::NoOp(schema) => return Ok((schema, pool.begin().await?)),
+        PreparedPush::Apply {
+            schema, previous, ..
+        } => (schema, previous),
+    };
+    // The permit covers the DDL pass only: the transaction then stays open for
+    // as long as the client streams, and permits are server-wide.
+    let _ddl_permit = match gate {
+        Some(gate) => Some(gate.begin_ddl().await?),
+        None => None,
+    };
+    let mut tx = pool.begin().await?;
+    ensure_extensions(&mut tx).await?;
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(AssertSqlSafe(
+        crate::schema_gate::set_local_lock_timeout_sql(),
+    ))
+    .execute(&mut *tx)
+    .await?;
+    apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
+    sqlx::query("SET LOCAL lock_timeout = DEFAULT")
+        .execute(&mut *tx)
+        .await?;
+    Ok((schema, tx))
 }
 
 /// Validates `schema`, diffs it against whatever is currently pushed for `db`
