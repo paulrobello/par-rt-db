@@ -17,6 +17,8 @@ references in server entries are relative to `server/src/`.
 
 ### Added
 
+- **Insert rules on machine tokens**: `insertValues` on `POST /admin/mint-token` and `PATCH /admin/token/{tokenId}` limits which documents a token may insert into a table, by the value of one field. Anything else on that table is refused with 403 before any step runs. Tokens without rules are unchanged. All six admin clients can set, clear and read it. The rules are stored in a new `insert_values` column, added at boot. Python, Go and Kotlin admin clients of 1.1.3 or older may refuse to list or edit a token that has rules, because they reject unknown response fields, so update them first.
+
 - **Offsite backup script**: `deploy/parrtdb-offsite-backup.sh` copies the newest server dump to a second host, compares checksums and keeps the newest 7 there. Its `check` mode exits non-zero when no recent dump has been shipped, so monitoring can alert on it. Setup is in `deploy/README.md`, "Offsite copies".
 
 ## [1.1.3] - 2026-12-24

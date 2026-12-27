@@ -976,11 +976,16 @@ replica. Two alerts are worth wiring:
 `auth/`: per-database machine tokens and OAuth sessions (GitHub, Google,
 GitLab, Microsoft, Apple, and generic OIDC, each optional via the
 `OAuthProvider` trait). Machine tokens carry additive capability columns —
-`tables` allowlist, host `capability`, `schema_read`, and the PA-008 `owner`
+`tables` allowlist, host `capability`, `schema_read`, `insert_values`, and the PA-008 `owner`
 scope (an owner-scoped token is row-ruled to its ownerField equality on every
 covered table through the same gate sites as user row rules; the scope rides
 `PrincipalCtx` so forwarded writes enforce it, and `principal_ctx_live`
-re-reads it per op so a PATCH applies mid-connection). The WS handler **re-runs `authorize` on every Subscribe
+re-reads it per op so a PATCH applies mid-connection). `insert_values` holds
+per-table insert rules: `authorize_txn_inserts` walks the whole transaction,
+nested schedules and workflow specs included, before the first step runs. It is
+separate from `authorize_txn_tables` because list and claim surfaces use that
+one as a visibility filter, and an insert rule must not change what a token can
+read. The WS handler **re-runs `authorize` on every Subscribe
 and Mutate** — not just at connect — so revocation, allowlist changes, and
 session expiry take effect on open connections.
 

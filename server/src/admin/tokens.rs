@@ -9,7 +9,9 @@ use axum::extract::{Extension, State};
 
 use axum::http::HeaderMap;
 use par_rt_db_core::host_capability::HostCapability;
+use par_rt_db_core::insert_values::InsertValues;
 use serde::{Deserialize, Serialize};
+use sqlx::types::Json as SqlJson;
 
 use crate::error::RtDbError;
 use crate::http_api::ApiJson;
@@ -38,6 +40,10 @@ pub(super) struct MintTokenRequest {
     /// mints legacy semantics unchanged (not owner-scoped).
     #[serde(default)]
     owner: Option<String>,
+    /// Optional per-table insert rules; absent mints a token whose inserts are
+    /// not restricted by content.
+    #[serde(default)]
+    insert_values: Option<InsertValues>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +62,7 @@ pub(super) async fn mint_token(
         return Err(RtDbError::bad_request("unknown database"));
     }
     let tables = body.tables.filter(|tables| !tables.is_empty());
+    let insert_values = body.insert_values.filter(|rules| !rules.is_empty());
     auth::tokens::validate_token_restrictions(
         &state.pool,
         &body.db,
@@ -63,6 +70,7 @@ pub(super) async fn mint_token(
         body.expires_at,
         tables.as_deref(),
         body.owner.as_deref(),
+        insert_values.as_ref(),
     )
     .await?;
     let (token_id, token) = auth::tokens::mint_token_with_schema_read(
@@ -75,6 +83,7 @@ pub(super) async fn mint_token(
         body.host_capability.as_ref(),
         body.schema_read,
         body.owner.as_deref(),
+        insert_values.as_ref(),
     )
     .await?;
     Ok(Json(MintTokenResponse { token_id, token }))
@@ -136,7 +145,7 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
-/// PATCH body; at least one of the two fields must be present.
+/// PATCH body; at least one field must be present.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct UpdateTokenRequest {
@@ -148,6 +157,10 @@ pub(super) struct UpdateTokenRequest {
     /// full-row access); a string = set.
     #[serde(default, deserialize_with = "deserialize_edit")]
     owner: Option<Option<String>>,
+    /// Per-table insert rules. Absent = unchanged; `null` and `{}` = clear; an
+    /// object = replace all rules.
+    #[serde(default, deserialize_with = "deserialize_edit")]
+    insert_values: Option<Option<InsertValues>>,
 }
 
 /// Updates a machine token's `tables` allowlist in place and returns the
@@ -164,31 +177,58 @@ pub(super) async fn update_token(
     let body: UpdateTokenRequest = serde_json::from_value(body).map_err(|error| {
         tracing::debug!(error = %error, "invalid update-token body");
         RtDbError::bad_request(
-            "invalid request body: only `tables` (array of strings or null) and \
-             `owner` (string or null) are accepted",
+            "invalid request body: only `tables` (array of strings or null), \
+             `owner` (string or null) and `insertValues` (object of \
+             {field, values} per table, or null) are accepted",
         )
     })?;
-    if body.tables.is_none() && body.owner.is_none() {
-        return Err(RtDbError::bad_request("missing field: tables or owner"));
+    if body.tables.is_none() && body.owner.is_none() && body.insert_values.is_none() {
+        return Err(RtDbError::bad_request(
+            "missing field: tables, owner or insertValues",
+        ));
     }
     let edit_tables = body.tables.is_some();
     let tables = body.tables.flatten().filter(|tables| !tables.is_empty());
     let new_owner = body.owner.as_ref().and_then(|o| o.as_deref());
-    let db_name: Option<(String,)> =
-        sqlx::query_as("SELECT db_name FROM rtdb_auth.machine_tokens WHERE id = $1")
-            .bind(&token_id)
-            .fetch_optional(&state.pool)
-            .await?;
-    let Some((db_name,)) = db_name else {
+    let edit_rules = body.insert_values.is_some();
+    let new_rules = body
+        .insert_values
+        .flatten()
+        .filter(|rules| !rules.is_empty());
+    type StoredScope = (String, Option<Vec<String>>, Option<SqlJson<InsertValues>>);
+    let stored: Option<StoredScope> = sqlx::query_as(
+        "SELECT db_name, tables, insert_values FROM rtdb_auth.machine_tokens WHERE id = $1",
+    )
+    .bind(&token_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((db_name, stored_tables, stored_rules)) = stored else {
         return Err(RtDbError::not_found("unknown token id"));
+    };
+    // The rules and the allowlist constrain each other, so an edit of either
+    // is judged against the pair it would leave behind. Stored tables are left
+    // out of an owner-only edit: a since-dropped table must not block it.
+    let rules_after = if edit_rules {
+        new_rules.clone()
+    } else {
+        stored_rules.map(|SqlJson(rules)| rules)
+    };
+    let check_rules = (edit_tables || edit_rules)
+        .then_some(rules_after.as_ref())
+        .flatten();
+    let tables_after = if edit_tables || check_rules.is_none() {
+        tables.clone()
+    } else {
+        stored_tables
     };
     auth::tokens::validate_token_restrictions(
         &state.pool,
         &db_name,
         None,
         None,
-        tables.as_deref(),
+        tables_after.as_deref(),
         new_owner,
+        check_rules,
     )
     .await?;
     type TokenRowDb = (
@@ -202,19 +242,23 @@ pub(super) async fn update_token(
         Option<serde_json::Value>,
         bool,
         Option<String>,
+        Option<SqlJson<InsertValues>>,
     );
     let row: Option<TokenRowDb> = sqlx::query_as(
         "UPDATE rtdb_auth.machine_tokens \
          SET tables = CASE WHEN $5::boolean THEN $2::text[] ELSE tables END, \
-             owner = CASE WHEN $3::text IS NULL AND $4::boolean THEN NULL ELSE COALESCE($3, owner) END \
+             owner = CASE WHEN $3::text IS NULL AND $4::boolean THEN NULL ELSE COALESCE($3, owner) END, \
+             insert_values = CASE WHEN $7::boolean THEN $6::jsonb ELSE insert_values END \
          WHERE id = $1 \
-         RETURNING id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner",
+         RETURNING id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner, insert_values",
     )
     .bind(&token_id)
     .bind(&tables)
     .bind(new_owner)
     .bind(body.owner.is_some()) // true only when the field was present (set or clear)
     .bind(edit_tables)
+    .bind(new_rules.map(SqlJson))
+    .bind(edit_rules)
     .fetch_optional(&state.pool)
     .await?;
     let Some((
@@ -228,6 +272,7 @@ pub(super) async fn update_token(
         capability,
         schema_read,
         owner,
+        insert_values,
     )) = row
     else {
         return Err(RtDbError::not_found("unknown token id"));
@@ -259,6 +304,7 @@ pub(super) async fn update_token(
         tables,
         owner,
         host_capability,
+        insert_values: insert_values.map(|SqlJson(rules)| rules),
     }))
 }
 
@@ -343,6 +389,9 @@ pub(super) struct TokenRow {
     owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_capability: Option<HostCapability>,
+    /// Per-table insert rules, omitted when unset for the same reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insert_values: Option<InsertValues>,
 }
 
 #[derive(Serialize)]
@@ -388,9 +437,10 @@ pub(super) async fn list_tokens(
         Option<serde_json::Value>,
         bool,
         Option<String>,
+        Option<SqlJson<InsertValues>>,
     );
     let rows: Vec<TokenRowDb> = sqlx::query_as(
-        "SELECT id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner \
+        "SELECT id, name, created_at, revoked, expires_at, read_only, tables, capability, schema_read, owner, insert_values \
          FROM rtdb_auth.machine_tokens \
          WHERE db_name = $1 \
            AND CASE WHEN $2 IS NULL THEN true \
@@ -414,6 +464,7 @@ pub(super) async fn list_tokens(
         capability,
         schema_read,
         owner,
+        insert_values,
     ) in rows
     {
         // Stored capabilities were validated at mint time; a row that fails
@@ -434,6 +485,7 @@ pub(super) async fn list_tokens(
             tables,
             owner,
             host_capability,
+            insert_values: insert_values.map(|SqlJson(rules)| rules),
         });
     }
     Ok(Json(TokensResponse { tokens }))

@@ -75,6 +75,7 @@ async fn rate_budget_is_shared_across_replicas() -> anyhow::Result<()> {
 
     let principal = Principal::Machine {
         owner_scope: None,
+        insert_values: None,
         db: db.clone(),
         token_id: "stage4-rate-token".to_string(),
         read_only: false,
@@ -310,6 +311,7 @@ async fn forwarded_write_preserves_principal_on_owner() -> anyhow::Result<()> {
 
     let principal = PrincipalCtx {
         owner_scope: None,
+        insert_values: None,
         user_id: Some("user-fwd".to_string()),
         ..Default::default()
     };

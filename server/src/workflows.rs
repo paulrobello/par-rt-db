@@ -286,13 +286,19 @@ pub async fn start(
     // PA-008: workflow steps fire as bypass — starting a run would hand an
     // owner-scoped token a way out of its boundary. Refuse outright (the same
     // rule `scheduler::enqueue` applies to scheduled txns).
-    principal.map_or(Ok(()), |p| {
-        crate::auth::refuse_owner_scope_control_flow(&p.row_ctx())
-    })?;
+    // Read live: an open WebSocket's principal predates a token PATCH.
+    let ctx = match principal {
+        Some(principal) => crate::auth::principal_ctx_live(&state.pool, principal).await?,
+        None => crate::auth::PrincipalCtx::bypass(),
+    };
+    crate::auth::refuse_owner_scope_control_flow(&ctx)?;
     if freeze == FreezePolicy::Enforce && crate::db::is_read_only(&state.pool, db).await? {
         return Err(RtDbError::read_only());
     }
-    workflows_validate_and_scope(principal, spec)?;
+    validate_spec(spec)?;
+    crate::txn::authorize_spec_tables(&ctx, spec)?;
+    crate::txn::authorize_deferred_spec_inserts(&ctx, &state.pool, &state.schemas, db, spec)
+        .await?;
     reject_undeclared_tables(state, db, spec).await?;
     // Steps fire from the per-db scheduler, which only exists once the per-db
     // tasks spawn — ensure that before insert or the run sits `pending`
@@ -360,7 +366,7 @@ pub async fn signal_guarded(
     // RT-018: a table-scoped machine token may not drive a run whose steps
     // target tables outside its allowlist — the signal would cause
     // out-of-scope writes through the run's own principal. Same gate a
-    // scoped creator faced at start (workflows_validate_and_scope). Unknown
+    // scoped creator faced at start. Unknown
     // id falls through to deliver_signal's 404; a spec that no longer
     // parses fails closed.
     // Token PATCH: the allowlist is read live (same freshness the WS
@@ -391,6 +397,14 @@ pub async fn signal_guarded(
                     RtDbError::internal("failed to read workflow spec")
                 })?;
             crate::txn::authorize_spec_tables(&live_ctx, &spec)?;
+            crate::txn::authorize_deferred_spec_inserts(
+                &live_ctx,
+                &state.pool,
+                &state.schemas,
+                db,
+                &spec,
+            )
+            .await?;
         }
     }
     if crate::db::is_read_only(&state.pool, db).await? {
@@ -422,22 +436,6 @@ pub async fn list_guarded(
 ) -> Result<Vec<WorkflowInfo>, RtDbError> {
     ensure_table_cached(&state.pool, db).await?;
     list(&state.pool, db, status, 100).await
-}
-
-/// Shared submit-time validation + FM-29 recursive table-scope check over the
-/// caller's principal (the admin bypass when `None`), used by [`start`].
-fn workflows_validate_and_scope(
-    principal: Option<&crate::auth::Principal>,
-    spec: &WorkflowSpec,
-) -> Result<(), RtDbError> {
-    validate_spec(spec)?;
-    crate::txn::authorize_spec_tables(
-        &principal.map_or_else(
-            crate::auth::PrincipalCtx::bypass,
-            crate::auth::Principal::row_ctx,
-        ),
-        spec,
-    )
 }
 
 /// Rejects at submit what `execute_txn` would only reject when the step fires,

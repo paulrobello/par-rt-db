@@ -263,6 +263,7 @@ fn unique_notes_schema() -> SchemaDef {
 fn user_ctx(id: &str) -> PrincipalCtx {
     PrincipalCtx {
         owner_scope: None,
+        insert_values: None,
         user_id: Some(id.to_string()),
         email: None,
         ..Default::default()

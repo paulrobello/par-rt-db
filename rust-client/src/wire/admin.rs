@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use crate::schema::SchemaDef;
-use crate::wire::HostCapability;
+use crate::wire::{HostCapability, InsertValues};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
@@ -70,6 +70,9 @@ pub(crate) struct MintTokenRequest<'a> {
     /// Single-owner scope; absent mints a non-scoped token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) owner: Option<&'a str>,
+    /// Per-table insert rules; absent mints a token without them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) insert_values: Option<&'a InsertValues>,
 }
 
 /// Optional capabilities for [`crate::http::RtDbHttpClient::mint_token_with_options`].
@@ -95,6 +98,10 @@ pub struct MintTokenOptions {
     /// owner-scoped. The server requires non-empty, at most 128 characters,
     /// no control characters.
     pub owner: Option<String>,
+    /// `insertValues` on the wire: on each listed table the token may only
+    /// insert documents whose field holds one of the listed values. Every
+    /// table named here must also be in `tables`.
+    pub insert_values: Option<InsertValues>,
 }
 
 /// Optional edits for
@@ -104,6 +111,9 @@ pub struct UpdateTokenOptions {
     /// Tri-state: `None` leaves the owner scope unchanged, `Some(None)`
     /// (JSON `null`) clears it, `Some(Some(owner))` sets it.
     pub owner: Option<Option<String>>,
+    /// Tri-state: `None` leaves the insert rules unchanged, `Some(None)`
+    /// (JSON `null`) clears them, `Some(Some(rules))` replaces them all.
+    pub insert_values: Option<Option<InsertValues>>,
 }
 
 /// Optional fields for
@@ -169,6 +179,7 @@ pub(crate) struct RevokeTokenRequest<'a> {
 /// Borrowed HTTP body for `PATCH /admin/token/{tokenId}`. Mirrors server
 /// `admin::tokens::UpdateTokenRequest` (`deny_unknown_fields`).
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateTokenRequest<'a> {
     /// Absent = unchanged, empty = unrestricted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +187,9 @@ pub(crate) struct UpdateTokenRequest<'a> {
     /// Absent = unchanged, `null` = clear, string = set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) owner: Option<Option<&'a str>>,
+    /// Absent = unchanged, `null` = clear, object = replace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) insert_values: Option<Option<&'a InsertValues>>,
 }
 
 #[derive(Serialize)]
@@ -305,6 +319,10 @@ pub struct TokenInfo {
     /// Defaults to `None` for older servers that omit the field.
     #[serde(default)]
     pub owner: Option<String>,
+    /// The token's per-table insert rules. The server omits the field when
+    /// there are none.
+    #[serde(default)]
+    pub insert_values: Option<InsertValues>,
 }
 
 // ---- interactive sessions (GET/DELETE /admin/sessions) ------------------

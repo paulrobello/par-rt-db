@@ -17,11 +17,16 @@ from .admin_models import (
     _UNSET,
     EnrollmentGrant,
     HostCapability,
+    InsertRule,
     MergeReport,
     MintedToken,
     SessionInfo,
     TokenInfo,
 )
+
+
+def _insert_values_json(rules: dict[str, InsertRule]) -> dict[str, Any]:
+    return {table: rule.model_dump(by_alias=True, mode="json") for table, rule in rules.items()}
 
 
 def _op_mint_token(
@@ -34,6 +39,7 @@ def _op_mint_token(
     host_capability: HostCapability | None = None,
     schema_read: bool = False,
     owner: str | None = None,
+    insert_values: dict[str, InsertRule] | None = None,
 ) -> _AdminRequest:
     body: dict[str, Any] = {"db": db, "name": name, "readOnly": read_only}
     if expires_at is not None:
@@ -46,6 +52,8 @@ def _op_mint_token(
         body["schemaRead"] = True
     if owner is not None:
         body["owner"] = owner
+    if insert_values is not None:
+        body["insertValues"] = _insert_values_json(insert_values)
     return _AdminRequest("POST", "/admin/mint-token", {"json": body}, _parse_model(MintedToken))
 
 
@@ -63,12 +71,19 @@ def _op_update_token(
     tables: list[str] | None | object = _UNSET,
     *,
     owner: str | None | object = _UNSET,
+    insert_values: dict[str, InsertRule] | None | object = _UNSET,
 ) -> _AdminRequest:
     body: dict[str, Any] = {}
     if tables is not _UNSET:
         body["tables"] = None if tables is None else list(cast("list[str]", tables))
     if owner is not _UNSET:
         body["owner"] = owner
+    if insert_values is not _UNSET:
+        body["insertValues"] = (
+            None
+            if insert_values is None
+            else _insert_values_json(cast("dict[str, InsertRule]", insert_values))
+        )
     return _AdminRequest(
         "PATCH",
         f"/admin/token/{token_id}",

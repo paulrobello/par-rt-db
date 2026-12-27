@@ -690,6 +690,7 @@ async fn reaper_bypasses_per_row_owner_auth() {
             },
             PrincipalCtx {
                 owner_scope: None,
+                insert_values: None,
                 user_id: Some("alice".to_string()),
                 email: None,
                 ..Default::default()

@@ -1,5 +1,6 @@
 //! Write-path row authorization: check_owner, verify_authorize_doc, the authorize_*_tables table-scope checks, and row-visibility helpers (ARC-008 split; pure move from the former single-file `txn.rs`).
 
+use par_rt_db_core::insert_values::InsertRule;
 use sqlx::PgConnection;
 
 use crate::auth::{PrincipalCtx, authorize_owner_scope_table, authorize_table};
@@ -270,6 +271,131 @@ pub(crate) fn authorize_txn_tables(ctx: &PrincipalCtx, txn: &Transaction) -> Res
     }
     Ok(())
 }
+
+/// Applies the machine token's insert rules to every step in `txn`, nested
+/// `Schedule` and `StartWorkflow` payloads included, because those fire later
+/// as the bypass principal. Runs before a transaction's first step.
+///
+/// On a table with a rule the token may only insert documents carrying an
+/// accepted value. Every other document write there is refused, since any of
+/// them could change the ruled field. Preconditions stay allowed. A delete on
+/// another table is refused too when its `onDelete` effects reach a ruled one.
+///
+/// Kept apart from [`authorize_txn_tables`], which the list and claim surfaces
+/// also use to decide what a token may see.
+pub(crate) fn authorize_txn_inserts(
+    ctx: &PrincipalCtx,
+    schema: &SchemaDef,
+    txn: &Transaction,
+) -> Result<(), RtDbError> {
+    let Some(rules) = &ctx.insert_values else {
+        return Ok(());
+    };
+    for step in &txn.steps {
+        match step {
+            Step::Schedule { txn, .. } => authorize_txn_inserts(ctx, schema, txn)?,
+            Step::StartWorkflow { spec } => authorize_spec_inserts(ctx, schema, spec)?,
+            _ => {}
+        }
+        if let Step::Delete { table, .. } | Step::DeleteByQuery { table, .. } = step
+            && !rules.contains_key(table)
+            && let Some(child) =
+                crate::txn::on_delete_reaches(schema, table, |t| rules.contains_key(t))
+        {
+            return Err(RtDbError::forbidden(format!(
+                "token is not scoped for this delete, which changes rows of table: {child}"
+            )));
+        }
+        let Some((table, rule)) = step.table().and_then(|t| Some((t, rules.get(t)?))) else {
+            continue;
+        };
+        match step {
+            Step::Insert { doc, .. } => check_insert(table, rule, doc)?,
+            Step::InsertMany { docs, .. } => {
+                for doc in docs {
+                    check_insert(table, rule, doc)?;
+                }
+            }
+            Step::ExpectVersion { .. }
+            | Step::ExpectFields { .. }
+            | Step::ExpectAbsent { .. }
+            | Step::ExpectNoMatch { .. } => {}
+            _ => {
+                return Err(RtDbError::forbidden(format!(
+                    "token is only scoped to insert into this table: {table}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`authorize_txn_inserts`] over every step txn of a workflow spec.
+fn authorize_spec_inserts(
+    ctx: &PrincipalCtx,
+    schema: &SchemaDef,
+    spec: &crate::protocol::WorkflowSpec,
+) -> Result<(), RtDbError> {
+    for txn in spec.steps.iter().filter_map(|step| step.txn.as_ref()) {
+        authorize_txn_inserts(ctx, schema, txn)?;
+    }
+    Ok(())
+}
+
+/// [`authorize_txn_inserts`] for work that runs later as the bypass principal.
+/// Loads the schema only for a token that has rules.
+pub(crate) async fn authorize_deferred_inserts(
+    ctx: &PrincipalCtx,
+    pool: &sqlx::PgPool,
+    schemas: &crate::db::SchemaCache,
+    db: &str,
+    txn: &Transaction,
+) -> Result<(), RtDbError> {
+    if ctx.insert_values.is_none() {
+        return Ok(());
+    }
+    authorize_txn_inserts(ctx, &*schemas.get(pool, db).await?, txn)
+}
+
+/// [`authorize_deferred_inserts`] for a workflow spec.
+pub(crate) async fn authorize_deferred_spec_inserts(
+    ctx: &PrincipalCtx,
+    pool: &sqlx::PgPool,
+    schemas: &crate::db::SchemaCache,
+    db: &str,
+    spec: &crate::protocol::WorkflowSpec,
+) -> Result<(), RtDbError> {
+    if ctx.insert_values.is_none() {
+        return Ok(());
+    }
+    authorize_spec_inserts(ctx, &*schemas.get(pool, db).await?, spec)
+}
+
+fn check_insert(
+    table: &str,
+    rule: &InsertRule,
+    doc: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), RtDbError> {
+    let value = doc.get(&rule.field);
+    if value
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| rule.values.iter().any(|allowed| allowed == v))
+    {
+        return Ok(());
+    }
+    let shown = match value {
+        None => "(missing)".to_string(),
+        Some(serde_json::Value::String(s)) => s.chars().take(MAX_SHOWN_VALUE_CHARS).collect(),
+        Some(_) => "(not a string)".to_string(),
+    };
+    Err(RtDbError::forbidden(format!(
+        "token is not scoped for this {table} {}: {shown}",
+        rule.field
+    )))
+}
+
+/// Longest part of a refused value echoed back to the caller, in characters.
+const MAX_SHOWN_VALUE_CHARS: usize = 64;
 
 /// Rejects a deferred txn naming a table `schema` does not declare, nested
 /// payloads included, with the error a direct write to that table gives. Call

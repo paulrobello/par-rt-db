@@ -198,6 +198,9 @@ with no HTTP layer, committer or second push. Each is pinned by a server test:
   ownership-transfer block, insert stamp/refuse, by-query scoping,
   ownerless-table refusal, legacy passthrough, schedule/workflow refusal, and
   PATCH set/clear/absent, and blob access on every storage route.
+- Insert rules on machine tokens (`insertValues`, 2026-12-26) are set through
+  the admin surface, which the corpus has no op for (and engines run as
+  bypass): `server/tests/insert_values_token_test.rs`.
 - Migration rows on the change feed (2026-12-24) are visible only through
   `GET /api/db/{db}/changes` and `feedSubscribe`, which the corpus has no op
   for: the `migrate_*` tests in `server/tests/change_feed_scope_test.rs`.

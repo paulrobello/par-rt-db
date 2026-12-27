@@ -188,6 +188,7 @@ async fn revoke_token(addr: &SocketAddr, state: &Arc<AppState>, db: &str, token:
     let token_id = match principal {
         Principal::Machine {
             owner_scope: None,
+            insert_values: None,
             token_id,
             db: token_db,
             ..

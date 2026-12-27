@@ -3565,3 +3565,26 @@ async def test_async_update_token_sends_only_the_edited_fields(
     async with _async_client(handler) as c:
         await c.update_token("tid", **kwargs)
     assert captured["body"] == expected
+
+
+def test_insert_values_mint_edit_and_decode() -> None:
+    from par_rt_db.admin_models import InsertRule
+
+    rules = {"events": InsertRule(field="kind", values=["gate_result"])}
+    wire = {"events": {"field": "kind", "values": ["gate_result"]}}
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if request.method == "POST":
+            return httpx.Response(200, json={"tokenId": "t", "token": "s"})
+        extra = {"insertValues": body["insertValues"]} if body["insertValues"] else {}
+        return httpx.Response(200, json={**_OWNER_ROW, **extra})
+
+    with _sync_client(handler) as client:
+        client.mint_token("db", "n", tables=["events"], insert_values=rules)
+        assert client.update_token("t", insert_values=rules).insert_values == rules
+        assert client.update_token("t", insert_values=None).insert_values is None
+    assert bodies[0]["insertValues"] == wire
+    assert bodies[1:] == [{"insertValues": wire}, {"insertValues": None}]

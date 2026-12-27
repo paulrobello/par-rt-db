@@ -370,10 +370,10 @@ curl -s -X DELETE "$RTDB_URL/api/db/mydb/share-grants/<64-hex>" -H "Authorizatio
 | `GET /admin/db/{db}/schema/history` | Bearer admin key | Lists schema-change snapshots newest-first (`?limit=`/`?offset=`). See [Schema change history](#schema-change-history). |
 | `GET /admin/db/{db}/schema/history/{version}` | Bearer admin key | Returns one full schema snapshot by version. |
 | `POST /admin/db/{db}/schema/restore` | Bearer admin key | Reconciles the db to a prior snapshot's shape. Body `{ version, confirm }`, `confirm` = db name. The target is held to the absolute `maxTablesPerDb` cap — over-cap restore is `507 QUOTA_EXCEEDED` (restore may shrink the db, never land over cap; `0` = unlimited). |
-| `POST /admin/mint-token` | Bearer admin key | Mints a machine token scoped to one database. An optional `hostCapability` (e.g. `{"type":"parMeshV1","host":"macdaddy"}`) mints a host-restricted credential instead of an unrestricted one; omitting it keeps legacy semantics. See [Host machine authorization](#host-machine-authorization). `tables` entries that the database schema does not declare, a `name` that is empty, over 128 characters or contains control characters, and an `expiresAt` that is not in the future are each a `400`; an empty `tables` array means no restriction. An optional `owner` (same shape rules as `name`) mints an owner-scoped token: it sees and touches only rows whose `ownerField` value equals the scope on every table it covers, is refused on tables without an `ownerField`, and cannot schedule transactions or start workflows (those fire as bypass); omitting `owner` keeps legacy full-row semantics. Schema validation reads a snapshot, not a serialized transaction: a concurrent `renameTable` (or drop) can move a name between validation and the token row's commit, which leaves that allowlist entry matching nothing — `authorize` then denies (fails closed) until the token is re-PATCHed. |
+| `POST /admin/mint-token` | Bearer admin key | Mints a machine token scoped to one database. An optional `hostCapability` (e.g. `{"type":"parMeshV1","host":"macdaddy"}`) mints a host-restricted credential instead of an unrestricted one; omitting it keeps legacy semantics. See [Host machine authorization](#host-machine-authorization). `tables` entries that the database schema does not declare, a `name` that is empty, over 128 characters or contains control characters, and an `expiresAt` that is not in the future are each a `400`; an empty `tables` array means no restriction. An optional `owner` (same shape rules as `name`) mints an owner-scoped token: it sees and touches only rows whose `ownerField` value equals the scope on every table it covers, is refused on tables without an `ownerField`, and cannot schedule transactions or start workflows (those fire as bypass); omitting `owner` keeps legacy full-row semantics. An optional `insertValues` limits what the token may insert, see [Insert rules](#insert-rules). Schema validation reads a snapshot, not a serialized transaction: a concurrent `renameTable` (or drop) can move a name between validation and the token row's commit, which leaves that allowlist entry matching nothing — `authorize` then denies (fails closed) until the token is re-PATCHed. |
 | `POST /admin/revoke-token` | Bearer admin key | Revokes a machine token by its id. |
-| `PATCH /admin/token/{tokenId}` | Bearer admin key | Edits a machine token's `tables` allowlist and/or `owner` scope in place — `{ "tables": ["t1", "t2"], "owner": "u1" }`. At least one field is required and an absent field is unchanged. For `tables`, `[]` or `null` is the no-restriction form and every name must be declared in the database schema (`400` otherwise; snapshot-time validation, the same concurrent-DDL fails-closed note as mint) — without minting a replacement or rotating the secret. Returns the updated record (the same shape `GET /admin/tokens` lists); unknown id is `404`, unknown fields are a `400` (RT-017 strictness). The change is live: WebSocket principals re-read the allowlist per operation, HTTP resolves fresh per request. Narrowing `tables` also ends the token's live subscriptions on de-scoped tables with `subscribeErr` `FORBIDDEN`, and fan-out re-checks the live allowlist before every push; on a replica other than the one that handled the PATCH, the subscription ends at that replica's next fan-out (a write to that table), not immediately. `expiresAt`/`readOnly`/capability edits are out of scope — rotate those by re-minting. An optional tri-state `owner` edits the PA-008 owner scope in place: absent = unchanged, `null` = clear (back to full-row access), a string = set; a scope change also ends the token's live subscriptions so clients re-subscribe under the new scope. |
-| `GET /admin/tokens?db=` | Bearer admin key | Lists machine tokens for a database (no secrets); each row carries `hostCapability` when the token has one and `owner` when the token is owner-scoped (absent = legacy kind). Optional `&neverExpires=true` lists only never-expiring tokens (`false` only tokens with an expiry) — the rotation audit for credentials minted with `expiresAt` omitted (SEC-003). |
+| `PATCH /admin/token/{tokenId}` | Bearer admin key | Edits a machine token's `tables` allowlist, `owner` scope and/or `insertValues` rules in place — `{ "tables": ["t1", "t2"], "owner": "u1" }`. At least one field is required and an absent field is unchanged. For `tables`, `[]` or `null` is the no-restriction form and every name must be declared in the database schema (`400` otherwise; snapshot-time validation, the same concurrent-DDL fails-closed note as mint) — without minting a replacement or rotating the secret. Returns the updated record (the same shape `GET /admin/tokens` lists); unknown id is `404`, unknown fields are a `400` (RT-017 strictness). The change is live: WebSocket principals re-read the allowlist per operation, HTTP resolves fresh per request. Narrowing `tables` also ends the token's live subscriptions on de-scoped tables with `subscribeErr` `FORBIDDEN`, and fan-out re-checks the live allowlist before every push; on a replica other than the one that handled the PATCH, the subscription ends at that replica's next fan-out (a write to that table), not immediately. `expiresAt`/`readOnly`/capability edits are out of scope — rotate those by re-minting. An optional tri-state `owner` edits the PA-008 owner scope in place: absent = unchanged, `null` = clear (back to full-row access), a string = set; a scope change also ends the token's live subscriptions so clients re-subscribe under the new scope. An optional tri-state `insertValues` replaces all [insert rules](#insert-rules): absent = unchanged, `null` or `{}` = clear. The resulting `tables` and `insertValues` are checked together, so removing a ruled table from `tables` alone is a `400`. |
+| `GET /admin/tokens?db=` | Bearer admin key | Lists machine tokens for a database (no secrets); each row carries `hostCapability` when the token has one `owner` when the token is owner-scoped (absent = legacy kind) and `insertValues` when it has insert rules. Optional `&neverExpires=true` lists only never-expiring tokens (`false` only tokens with an expiry) — the rotation audit for credentials minted with `expiresAt` omitted (SEC-003). |
 | `POST /admin/enrollment-grants` | Bearer admin key | Creates a host machine authorization enrollment grant. Body `{db, name, capability, expiresAt, tokenExpiresAt?}` — `expiresAt` must be in the future and at most 15 minutes out. The response `{grantId, grant, db, capability, expiresAt}` returns the plaintext grant **exactly once**; only its SHA-256 digest is stored. Redeemed by the host via the public `POST /auth/enroll`. |
 | `POST /admin/revoke-enrollment-grant` | Bearer admin key | Revokes a pending enrollment grant by id (`{grantId}`); 404 for an unknown id. |
 | `GET /admin/allowlist?db=` | Bearer admin key | Lists the emails allowlisted for a database. |
@@ -621,6 +621,42 @@ false and permits only schema reads for the token's own database. It grants no d
 reads, writes, preview, restore, or other admin access. Token listings expose `schemaRead`.
 Revoked or expired tokens are refused on every request. Host-restricted machine capabilities
 remain denied even with the grant. Existing `readOnly` and `tables` restrictions are unchanged.
+
+#### Insert rules
+
+`insertValues` on a machine token limits what it may insert, table by table:
+
+```json
+{
+  "tables": ["reports", "events"],
+  "insertValues": { "events": { "field": "kind", "values": ["gate_result", "agent_wait"] } }
+}
+```
+
+On a table with a rule the token may only insert, and only documents whose `field` holds
+one of `values`. Everything else on that table is refused with `403 FORBIDDEN` before any
+step of the transaction runs, so nothing is written:
+
+- a value outside the list: `token is not scoped for this events kind: report_seen` (table,
+  field, then the value, `(missing)` or `(not a string)`)
+- any other document write, including upsert, patch, replace, delete and bulk delete:
+  `token is only scoped to insert into this table: events`
+- a delete elsewhere whose `onDelete` rules would delete or change rows of a ruled table:
+  `token is not scoped for this delete, which changes rows of table: events`
+
+Scheduled transactions and workflows are checked when they are created, and a scheduled job
+is checked again when it fires. Reads, other tables, and tokens without rules are unchanged.
+A ruled table must be listed in `tables`, and `field` must be declared and not computed.
+
+The list lives on the token itself: set it with `POST /admin/mint-token` or
+`PATCH /admin/token/{tokenId}`, read it with `GET /admin/tokens`. An edit applies at once on
+open connections. The server ships no rules of its own. The rule this was built for is in
+par-director's database, whose `events` table has one writer per kind:
+
+| Token | Kinds it may insert into `events` |
+| --- | --- |
+| specialist | `gate_result`, `gate_declined`, `disk_reclaim`, `agent_wait` |
+| director, sidecar | every kind (no rule) |
 
 #### Host machine authorization
 

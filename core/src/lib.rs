@@ -13,6 +13,7 @@ pub mod envelope;
 pub mod field_guard;
 pub mod fields;
 pub mod host_capability;
+pub mod insert_values;
 pub mod mutation;
 pub mod query;
 pub mod query_combinations;

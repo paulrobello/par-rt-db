@@ -556,6 +556,7 @@ pub(crate) async fn execute_txn_with_side(
             }
             TxnAdmission::Admitted => {}
         }
+        authorize_txn_inserts(ctx, schema, txn)?;
 
         let mut sctx = StepCtx {
             tx: &mut tx,
@@ -703,10 +704,13 @@ use admission::TxnAdmission;
 pub(crate) use admission::validate_idempotency_key;
 
 pub(crate) use auth::{
-    authorize_spec_tables, authorize_step, authorize_txn_tables, check_owner, check_owner_doc,
+    authorize_deferred_inserts, authorize_deferred_spec_inserts, authorize_spec_tables,
+    authorize_step, authorize_txn_inserts, authorize_txn_tables, check_owner, check_owner_doc,
     doc_visible_to,
 };
-pub(crate) use cascade::{CascadeCaller, CascadeCtx, delete_row_cascade, has_on_delete_children};
+pub(crate) use cascade::{
+    CascadeCaller, CascadeCtx, delete_row_cascade, has_on_delete_children, on_delete_reaches,
+};
 pub(crate) use row_ops::{
     apply_patch, apply_update, do_expect_version, do_insert, do_patch, do_replace, do_soft_delete,
     eq_lookup, insert_snapshot_row,

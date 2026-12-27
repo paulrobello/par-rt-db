@@ -110,11 +110,16 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
 
     /**
      * Edits the machine token in place. [tables] is a full replace and an empty list is the
-     * documented no-restriction form; a null [tables] or [owner] leaves that field unchanged, and at
+     * documented no-restriction form; a null argument leaves that field unchanged, and at
      * least one must be given. The change is live on open connections. Returns the updated record, the same shape
      * [listTokens] lists.
      */
-    suspend fun updateToken(tokenId: String, tables: List<String>? = null, owner: OwnerEdit? = null): TokenInfo =
+    suspend fun updateToken(
+        tokenId: String,
+        tables: List<String>? = null,
+        owner: OwnerEdit? = null,
+        insertValues: InsertValuesEdit? = null,
+    ): TokenInfo =
         TokenInfo.fromJson(
             core.json(
                 "PATCH",
@@ -126,6 +131,12 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
                             null -> null
                             OwnerEdit.Clear -> JsonNull
                             is OwnerEdit.Scope -> jsonStr(owner.owner)
+                        },
+                    "insertValues" to
+                        when (insertValues) {
+                            null -> null
+                            InsertValuesEdit.Clear -> JsonNull
+                            is InsertValuesEdit.Replace -> insertValuesToJson(insertValues.rules)
                         },
                 ),
             ),

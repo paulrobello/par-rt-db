@@ -116,6 +116,8 @@ data class TokenInfo(
     val schemaRead: Boolean = false,
     /** The owner the token is scoped to; null = not owner-scoped. */
     val owner: String? = null,
+    /** Insert rules by table name; null = none. */
+    val insertValues: Map<String, InsertRule>? = null,
 ) {
     companion object {
         fun fromJson(e: JsonElement) =
@@ -125,6 +127,7 @@ data class TokenInfo(
                     it.strs("tables"), it.opt("hostCapability")?.let { h -> HostCapability.fromJson(h) },
                     it.b("schemaRead"),
                     it.optStr("owner"),
+                    it.opt("insertValues")?.let { _ -> it.objOf("insertValues").mapValues { r -> InsertRule.fromJson(r.value) } },
                 )
             }
     }

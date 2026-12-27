@@ -201,6 +201,7 @@ fn update_token_request_serializes_owner_tri_state() {
         let request = UpdateTokenRequest {
             tables: Some(&tables),
             owner,
+            insert_values: None,
         };
         assert_eq!(serde_json::to_value(&request).unwrap(), expected);
     }
@@ -227,6 +228,7 @@ async fn update_token_with_options_sends_owner() {
             &["items".to_string()],
             &crate::wire::admin::UpdateTokenOptions {
                 owner: Some(Some("alice".to_string())),
+                ..Default::default()
             },
         )
         .await
@@ -611,6 +613,7 @@ async fn mint_token_with_options_posts_capabilities() {
                 tables: Some(vec!["users".to_string()]),
                 host_capability: None,
                 owner: None,
+                insert_values: None,
             },
         )
         .await
@@ -730,6 +733,7 @@ fn mint_token_request_serializes_wire_shape() {
         tables: None,
         host_capability: None,
         owner: None,
+        insert_values: None,
     };
     assert_eq!(
         serde_json::to_value(&full).unwrap(),
@@ -747,6 +751,7 @@ fn mint_token_request_serializes_wire_shape() {
         tables: Some(&tables),
         host_capability: None,
         owner: None,
+        insert_values: None,
     };
     assert_eq!(
         serde_json::to_value(&scoped).unwrap(),
@@ -769,6 +774,7 @@ fn mint_token_request_serializes_wire_shape() {
         tables: None,
         host_capability: None,
         owner: None,
+        insert_values: None,
     };
     assert_eq!(
         serde_json::to_value(&partial).unwrap(),
@@ -789,6 +795,7 @@ fn mint_token_request_serializes_wire_shape() {
         tables: None,
         host_capability: Some(&cap),
         owner: None,
+        insert_values: None,
     };
     assert_eq!(
         serde_json::to_value(&host_scoped).unwrap(),
@@ -814,6 +821,7 @@ fn mint_token_request_serializes_schema_read_only_when_set() {
             tables: None,
             host_capability: None,
             owner: None,
+            insert_values: None,
         };
         let body = serde_json::to_value(&request).unwrap();
         let expected = match schema_read {
@@ -3494,4 +3502,77 @@ async fn quiesce_generation_guards_reopening() {
             .unwrap()
             .quiesced
     );
+}
+
+fn insert_rules() -> crate::wire::InsertValues {
+    [(
+        "events".to_string(),
+        crate::wire::InsertRule {
+            field: "kind".to_string(),
+            values: vec!["gate_result".to_string()],
+        },
+    )]
+    .into()
+}
+
+#[tokio::test]
+async fn insert_values_are_minted_edited_and_listed() {
+    let rules = json!({"events": {"field": "kind", "values": ["gate_result"]}});
+    let row = |extra: serde_json::Value| {
+        let mut row = json!({
+            "id": "tid", "name": "ci", "createdAt": 1, "revoked": false,
+            "expiresAt": null, "readOnly": false, "tables": ["events"]
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        row
+    };
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/admin/mint-token"))
+        .and(body_partial_json(json!({"insertValues": rules})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"tokenId": "tid", "token": "secret"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (body, reply) in [
+        (
+            json!({"insertValues": rules}),
+            row(json!({"insertValues": rules})),
+        ),
+        (json!({"insertValues": null}), row(json!({}))),
+    ] {
+        Mock::given(method("PATCH"))
+            .and(path("/admin/token/tid"))
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    client
+        .mint_token_with_options(
+            "app",
+            "ci",
+            &crate::wire::admin::MintTokenOptions {
+                tables: Some(vec!["events".to_string()]),
+                insert_values: Some(insert_rules()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let set = client
+        .update_token_insert_values("tid", Some(&insert_rules()))
+        .await
+        .unwrap();
+    assert_eq!(set.insert_values, Some(insert_rules()));
+    let cleared = client
+        .update_token_insert_values("tid", None)
+        .await
+        .unwrap();
+    assert_eq!(cleared.insert_values, None);
 }

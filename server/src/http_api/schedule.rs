@@ -194,6 +194,7 @@ pub(crate) async fn run_finalize_op(
         })?;
         let ctx = principal.row_ctx();
         crate::txn::authorize_txn_tables(&ctx, &txn)?;
+        crate::txn::authorize_deferred_inserts(&ctx, &state.pool, &state.schemas, db, &txn).await?;
     }
     scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
     Ok(Json(ManageResponse { ok: true }))
@@ -313,6 +314,7 @@ pub(crate) async fn authorize_job_scope(
             RtDbError::internal("failed to read scheduled txn")
         })?;
         crate::txn::authorize_txn_tables(&ctx, &txn)?;
+        crate::txn::authorize_deferred_inserts(&ctx, &state.pool, &state.schemas, db, &txn).await?;
     }
     Ok(())
 }

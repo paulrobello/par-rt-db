@@ -141,6 +141,23 @@ describe("RtDbAdminClient", () => {
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ tables: [] });
   });
 
+  it("insertValues is sent on mint and edited alone", async () => {
+    const rules = { events: { field: "kind", values: ["gate_result"] } };
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({ id: "tok1" }));
+    const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });
+
+    await admin.mintToken("dbx", "n", { tables: ["events"], insertValues: rules });
+    await admin.updateToken("tok1", undefined, undefined, rules);
+    await admin.updateToken("tok1", undefined, undefined, null);
+
+    const bodies = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(bodies).toStrictEqual([
+      { db: "dbx", name: "n", tables: ["events"], insertValues: rules },
+      { insertValues: rules },
+      { insertValues: null },
+    ]);
+  });
+
   it("mintToken sends owner and returns the minted token", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ tokenId: "id5", token: "s5" }));
     const admin = new RtDbAdminClient({ url: "http://h:8300", adminKey: "k", fetch: fetchMock });

@@ -101,6 +101,7 @@ from .admin_models import (
     HotConfig,
     HotConfigPatch,
     HotSources,
+    InsertRule,
     LatencyStats,
     MetricsSnapshot,
     MigrateResult,
@@ -174,6 +175,7 @@ __all__ = [
     "HotConfigPatch",
     "HotSources",
     "HostCapability",
+    "InsertRule",
     "LatencyStats",
     "MetricsSnapshot",
     "MigrateResult",
@@ -864,6 +866,7 @@ class RtDbHttpClient(_HttpClientBase):
         read_only: bool = False,
         tables: list[str] | None = None,
         owner: str | None = None,
+        insert_values: dict[str, InsertRule] | None = None,
     ) -> MintedToken:
         """``POST /admin/mint-token`` with capability fields → ``{tokenId, token}``.
 
@@ -877,6 +880,7 @@ class RtDbHttpClient(_HttpClientBase):
                 read_only=read_only,
                 tables=tables,
                 owner=owner,
+                insert_values=insert_values,
             )
         )
 
@@ -890,12 +894,15 @@ class RtDbHttpClient(_HttpClientBase):
         tables: list[str] | None | object = _UNSET,
         *,
         owner: str | None | object = _UNSET,
+        insert_values: dict[str, InsertRule] | None | object = _UNSET,
     ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → ``TokenInfo``.
 
         See :meth:`par_rt_db.admin.RtDbAdminClient.update_token` for semantics.
         """
-        return self._admin_executor.run(_op_update_token(token_id, tables, owner=owner))
+        return self._admin_executor.run(
+            _op_update_token(token_id, tables, owner=owner, insert_values=insert_values)
+        )
 
     def export_db(self, db: str) -> str:
         """``GET /admin/export-db?db=<db>`` → the database snapshot as JSONL text."""

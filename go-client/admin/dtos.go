@@ -19,7 +19,8 @@ import (
 // HostCapability nil omits the hostCapability key entirely — the legacy
 // wire form; a set pointer attaches host-machine authorization. Owner nil
 // mints a token that is not owner-scoped; a set pointer limits the token to
-// rows owned by that value.
+// rows owned by that value. InsertValues restricts inserts by content on the
+// tables it names, which must also be in Tables.
 type MintTokenOptions struct {
 	ExpiresAt      *int64               `json:"expiresAt,omitempty"`
 	ReadOnly       *bool                `json:"readOnly,omitempty"`
@@ -27,7 +28,18 @@ type MintTokenOptions struct {
 	Tables         []string             `json:"tables,omitempty"`
 	HostCapability *wire.HostCapability `json:"hostCapability,omitempty"`
 	Owner          *string              `json:"owner,omitempty"`
+	InsertValues   InsertValues         `json:"insertValues,omitempty"`
 }
+
+// InsertRule limits a token on one table: it may only insert documents whose
+// Field holds one of Values, and may make no other document write there.
+type InsertRule struct {
+	Field  string   `json:"field"`
+	Values []string `json:"values"`
+}
+
+// InsertValues is a machine token's insert rules, keyed by table name.
+type InsertValues map[string]InsertRule
 
 // OwnerNull is UpdateTokenOptions.Owner's "clear the owner scope" value; nil
 // omits the key (leaves the scope unchanged).
@@ -149,7 +161,7 @@ type DbStats struct {
 // TokenInfo is one row of ListTokens. HostCapability is absent-optional on
 // the wire (the server skip-serializes it for legacy tokens): nil here means
 // the token carries no host capability. Owner nil means the token is not
-// owner-scoped.
+// owner-scoped. InsertValues nil means the token has no insert rules.
 type TokenInfo struct {
 	ID             string               `json:"id"`
 	Name           string               `json:"name"`
@@ -161,6 +173,7 @@ type TokenInfo struct {
 	Tables         []string             `json:"tables"`
 	HostCapability *wire.HostCapability `json:"hostCapability,omitempty"`
 	Owner          *string              `json:"owner"`
+	InsertValues   InsertValues         `json:"insertValues,omitempty"`
 }
 
 // SessionInfo is one active interactive session from ListSessions.

@@ -880,3 +880,33 @@ func TestTokenInfoOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestInsertValuesMintEditAndDecode(t *testing.T) {
+	rules := InsertValues{"events": {Field: "kind", Values: []string{"gate_result"}}}
+	const wireRules = `{"events":{"field":"kind","values":["gate_result"]}}`
+	mint := &capture{t: t, method: "POST", path: "/admin/mint-token",
+		body:   wantStr(`{"db":"app","name":"ci","tables":["events"],"insertValues":` + wireRules + `}`),
+		status: 200, respBody: `{"tokenId":"t1","token":"k"}`}
+	if _, err := stub(t, mint.handler).MintTokenWithOptions(context.Background(), "app", "ci",
+		MintTokenOptions{Tables: []string{"events"}, InsertValues: rules}); err != nil {
+		t.Fatalf("MintTokenWithOptions: %v", err)
+	}
+	const row = `{"id":"t1","name":"ci","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"tables":["events"]`
+	for _, tc := range []struct {
+		rules InsertValues
+		body  string
+		reply string
+	}{
+		{rules, `{"insertValues":` + wireRules + `}`, row + `,"insertValues":` + wireRules + `}`},
+		{nil, `{"insertValues":null}`, row + `}`},
+	} {
+		c := &capture{t: t, method: "PATCH", path: "/admin/token/t1", body: &tc.body, status: 200, respBody: tc.reply}
+		got, err := stub(t, c.handler).UpdateTokenInsertValues(context.Background(), "t1", tc.rules)
+		if err != nil {
+			t.Fatalf("UpdateTokenInsertValues: %v", err)
+		}
+		if len(got.InsertValues) != len(tc.rules) || got.InsertValues["events"].Field != tc.rules["events"].Field {
+			t.Fatalf("InsertValues = %v, want %v", got.InsertValues, tc.rules)
+		}
+	}
+}

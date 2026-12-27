@@ -86,6 +86,7 @@ async fn resolve_bearer_threads_capabilities_and_expiry() {
     match p {
         Principal::Machine {
             owner_scope: None,
+            insert_values: None,
             read_only,
             tables,
             ..

@@ -215,7 +215,7 @@ pub enum ForwardWrite {
     Mutate {
         idempotency_key: Option<String>,
         txn: Transaction,
-        principal: PrincipalCtx,
+        principal: Box<PrincipalCtx>,
         admission_epoch: Option<i64>,
     },
     Migrate {
@@ -522,7 +522,7 @@ async fn execute_as_owner(
                     CommitterRequest::Mutate {
                         idempotency_key,
                         txn,
-                        principal_ctx: principal,
+                        principal_ctx: *principal,
                         admission_epoch,
                         enqueued_at: std::time::Instant::now(),
                         reply,
@@ -885,17 +885,18 @@ mod tests {
             ForwardWrite::Mutate {
                 idempotency_key: Some("k".into()),
                 txn: txn.clone(),
-                principal: PrincipalCtx {
+                principal: Box::new(PrincipalCtx {
                     user_id: Some("u1".into()),
                     email: Some("u1@example.com".into()),
                     token_id: None,
                     tables: None,
                     host_capability: None,
                     owner_scope: None,
+                    insert_values: None,
                     enqueuer: None,
                     admin: false,
                     session_hash: None,
-                },
+                }),
                 admission_epoch: None,
             },
             ForwardWrite::MergeUsers {

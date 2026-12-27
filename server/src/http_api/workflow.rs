@@ -97,6 +97,8 @@ pub(crate) async fn authorize_run_scope(
             RtDbError::internal("failed to read workflow spec")
         })?;
         crate::txn::authorize_spec_tables(&ctx, &spec)?;
+        crate::txn::authorize_deferred_spec_inserts(&ctx, &state.pool, &state.schemas, db, &spec)
+            .await?;
     }
     Ok(())
 }

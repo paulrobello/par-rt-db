@@ -150,6 +150,18 @@ func (c *AdminClient) UpdateTokenOwner(ctx context.Context, tokenID string, owne
 	return &out, nil
 }
 
+// UpdateTokenInsertValues: PATCH /admin/token/{tokenID} {insertValues} → the
+// updated TokenInfo. rules replaces all insert rules, and nil or empty clears
+// them. The table allowlist and the owner scope are left as they are.
+func (c *AdminClient) UpdateTokenInsertValues(ctx context.Context, tokenID string, rules InsertValues) (*TokenInfo, error) {
+	var out TokenInfo
+	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
+		map[string]any{"insertValues": rules}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // AllowlistAdd: POST /admin/allowlist {db, action:"add", email} → {ok:true}.
 func (c *AdminClient) AllowlistAdd(ctx context.Context, db, email string) error {
 	return c.allowlist(ctx, db, "add", email)

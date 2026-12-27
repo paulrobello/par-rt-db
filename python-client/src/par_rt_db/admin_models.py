@@ -101,6 +101,15 @@ class AdminMember(_Wire):
     github_id: int | None = None
 
 
+class InsertRule(_Wire):
+    """One table's insert rule on a machine token: the token may only insert
+    documents whose ``field`` holds one of ``values``, and may make no other
+    document write on that table."""
+
+    field: str
+    values: list[str]
+
+
 class TokenInfo(_Wire):
     """``GET /admin/tokens`` row — ``{id, name, createdAt, revoked, expiresAt,
     readOnly, tables, schemaRead, hostCapability?, owner}``.
@@ -115,7 +124,8 @@ class TokenInfo(_Wire):
     row with ``exclude_none`` never sees the new key.
 
     ``owner`` is the token's owner scope. A current server always sends it,
-    ``null`` marking a non-scoped token.
+    ``null`` marking a non-scoped token. ``insertValues`` is the token's insert
+    rules by table name, absent when there are none.
     """
 
     id: str
@@ -128,6 +138,7 @@ class TokenInfo(_Wire):
     schema_read: bool = False
     host_capability: HostCapability | None = None
     owner: str | None = None
+    insert_values: dict[str, InsertRule] | None = None
 
 
 class SessionInfo(_Wire):

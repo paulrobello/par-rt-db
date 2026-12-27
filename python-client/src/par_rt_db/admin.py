@@ -270,6 +270,7 @@ from .admin_models import (
     FileMetadata,
     HostCapability,
     HotConfigPatch,
+    InsertRule,
     MergeReport,
     MetricsSnapshot,
     MigrateResult,
@@ -1141,6 +1142,7 @@ class RtDbAdminClient:
         host_capability: HostCapability | None = None,
         schema_read: bool = False,
         owner: str | None = None,
+        insert_values: dict[str, InsertRule] | None = None,
     ) -> MintedToken:
         """``POST /admin/mint-token`` → :class:`MintedToken`.
 
@@ -1153,6 +1155,8 @@ class RtDbAdminClient:
         only when ``True`` — its absence mints a token without admin schema
         introspection. Older servers ignore the unknown field either way.
         ``owner`` is omitted when ``None``, minting a non-scoped token.
+        ``insert_values`` restricts inserts by content on the tables it names,
+        which must also be in ``tables``.
         """
         return self._executor.run(
             _op_mint_token(
@@ -1164,6 +1168,7 @@ class RtDbAdminClient:
                 host_capability=host_capability,
                 schema_read=schema_read,
                 owner=owner,
+                insert_values=insert_values,
             )
         )
 
@@ -1177,12 +1182,13 @@ class RtDbAdminClient:
         tables: list[str] | None | object = _UNSET,
         *,
         owner: str | None | object = _UNSET,
+        insert_values: dict[str, InsertRule] | None | object = _UNSET,
     ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo`.
 
         ``tables`` omitted leaves the table allowlist unchanged; otherwise it
         is an in-place FULL replace (not a merge), and ``None`` or ``[]`` means
-        no restriction. At least one of ``tables`` and ``owner`` is required. The
+        no restriction. At least one field is required. The
         change is live on open connections (WS principals re-read the
         allowlist per op). An unknown ``token_id`` fails with ``not_found``;
         unknown body fields are rejected (400). The record's ``expiresAt``/
@@ -1190,9 +1196,12 @@ class RtDbAdminClient:
         re-minting.
 
         ``owner`` edits the owner scope: omitted leaves it unchanged, ``None``
-        sends ``null`` (clears it), a string sets it.
+        sends ``null`` (clears it), a string sets it. ``insert_values`` works the
+        same way and replaces all insert rules.
         """
-        return self._executor.run(_op_update_token(token_id, tables, owner=owner))
+        return self._executor.run(
+            _op_update_token(token_id, tables, owner=owner, insert_values=insert_values)
+        )
 
     def list_tokens(self, db: str) -> list[TokenInfo]:
         """``GET /admin/tokens?db=<db>`` → ``[TokenInfo, ...]``.
@@ -2082,6 +2091,7 @@ class AsyncRtDbAdminClient:
         host_capability: HostCapability | None = None,
         schema_read: bool = False,
         owner: str | None = None,
+        insert_values: dict[str, InsertRule] | None = None,
     ) -> MintedToken:
         """``POST /admin/mint-token`` → :class:`MintedToken` (async).
 
@@ -2097,6 +2107,7 @@ class AsyncRtDbAdminClient:
                 host_capability=host_capability,
                 schema_read=schema_read,
                 owner=owner,
+                insert_values=insert_values,
             )
         )
 
@@ -2110,12 +2121,15 @@ class AsyncRtDbAdminClient:
         tables: list[str] | None | object = _UNSET,
         *,
         owner: str | None | object = _UNSET,
+        insert_values: dict[str, InsertRule] | None | object = _UNSET,
     ) -> TokenInfo:
         """``PATCH /admin/token/{token_id}`` ``{tables}`` → :class:`TokenInfo` (async).
 
         See :meth:`RtDbAdminClient.update_token` for semantics.
         """
-        return await self._executor.run(_op_update_token(token_id, tables, owner=owner))
+        return await self._executor.run(
+            _op_update_token(token_id, tables, owner=owner, insert_values=insert_values)
+        )
 
     async def list_tokens(self, db: str) -> list[TokenInfo]:
         """``GET /admin/tokens?db=<db>`` → ``[TokenInfo, ...]`` (async)."""

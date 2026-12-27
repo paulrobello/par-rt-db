@@ -63,7 +63,24 @@ pub(crate) async fn bulk_delete_handler(
     check_http_rate_limits(&state, &principal, &body.db, 1).await?;
     // FM-28: the same table-scope gate a mutate step enforces at execution,
     // applied at submit so an out-of-scope token cannot even freeze ids.
-    crate::auth::authorize_table(&principal.row_ctx(), &body.table)?;
+    let ctx = principal.row_ctx();
+    crate::auth::authorize_table(&ctx, &body.table)?;
+    // The chunks delete as the bypass principal, so the token's insert rules
+    // are only checked here.
+    crate::txn::authorize_deferred_inserts(
+        &ctx,
+        &state.pool,
+        &state.schemas,
+        &body.db,
+        &crate::dsl::Transaction {
+            steps: vec![crate::dsl::Step::DeleteByQuery {
+                table: body.table.clone(),
+                filter: body.filter.clone(),
+                limit: None,
+            }],
+        },
+    )
+    .await?;
 
     let (reply, reply_rx) = oneshot::channel();
     state

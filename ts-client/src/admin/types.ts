@@ -138,6 +138,8 @@ export interface TokenInfo {
    *  The server omits the key entirely (`skip_serializing_if`) for legacy
    *  tokens — absent, never `null`. */
   hostCapability?: HostCapability;
+  /** Per-table insert rules; the server omits the key when there are none. */
+  insertValues?: InsertValues;
 }
 /** One active interactive session from `GET /admin/sessions`. `tokenHash` is a
  *  non-reversible sha256 digest (the plaintext token is never stored), safe to
@@ -177,6 +179,14 @@ export interface MergeReport {
   sessionsRepointed: number;
   anonDeleted: boolean;
 }
+/** On its table, a token may only insert documents whose `field` holds one of
+ *  `values`, and may make no other document write there. */
+export interface InsertRule {
+  field: string;
+  values: string[];
+}
+/** A machine token's insert rules, keyed by table name. */
+export type InsertValues = Record<string, InsertRule>;
 /** Optional capabilities for `mintToken`. Omitted fields fall back to server
  *  defaults (full access: no expiry, read-write, all tables). */
 export interface MintTokenOptions {
@@ -191,6 +201,8 @@ export interface MintTokenOptions {
   /** Scope the token to one owner's rows: non-empty, at most 128 characters,
    *  no control characters. Absent mints a non-scoped token. */
   owner?: string;
+  /** Per-table insert rules. Every table named here must also be in `tables`. */
+  insertValues?: InsertValues;
 }
 
 /** Request body for `createEnrollmentGrant` (POST /admin/enrollment-grants).

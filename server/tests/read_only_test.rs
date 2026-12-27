@@ -81,6 +81,7 @@ async fn revoke_machine_token(
     let token_id = match principal {
         rtdb_server::auth::Principal::Machine {
             owner_scope: None,
+            insert_values: None,
             token_id,
             db: token_db,
             ..

@@ -766,6 +766,39 @@ struct AdminClientTests {
         #expect(updated.tables == ["t1"])
     }
 
+    @Test func insertValuesMintEditAndClear() async throws {
+        let rules = ["events": InsertRule(field: "kind", values: ["gate_result"])]
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            let sent = body["insertValues"] as? [String: [String: Any]]
+            try demand(sent?["events"]?["field"] as? String == "kind", "bad rules: \(body)")
+            try demand(sent?["events"]?["values"] as? [String] == ["gate_result"], "bad values: \(body)")
+            return (200, Data(#"{"tokenId":"t1","token":"s"}"#.utf8))
+        }
+        _ = try await makeAdminClient().mintToken(
+            "app", name: "ci", options: MintTokenOptions(tables: ["events"], insertValues: rules)
+        )
+
+        let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"tables":["events"]"#
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["insertValues"], "only insertValues: \(body)")
+            let reply = row + #","insertValues":{"events":{"field":"kind","values":["gate_result"]}}}"#
+            return (200, Data(reply.utf8))
+        }
+        let updated = try await makeAdminClient().updateToken("t1", insertValues: rules)
+        #expect(updated.insertValues == rules)
+
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["insertValues"], "only insertValues: \(body)")
+            try demand(body["insertValues"] is NSNull, "must be null: \(body)")
+            return (200, Data((row + "}").utf8))
+        }
+        let cleared = try await makeAdminClient().updateToken("t1", insertValues: .some(nil))
+        #expect(cleared.insertValues == nil)
+    }
+
     @Test func updateTokenClearsOwnerWithExplicitNull() async throws {
         StubProtocol.handler = { request in
             let body = try jsonObjectBody(request)

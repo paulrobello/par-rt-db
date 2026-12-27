@@ -37,7 +37,7 @@ pub(in crate::committer) fn forward_write_of(
         } => Some(crate::forward::ForwardWrite::Mutate {
             idempotency_key: idempotency_key.clone(),
             txn: txn.clone(),
-            principal: principal_ctx.clone(),
+            principal: Box::new(principal_ctx.clone()),
             admission_epoch: *admission_epoch,
         }),
         CommitterRequest::RunMigrate { request, .. } => {

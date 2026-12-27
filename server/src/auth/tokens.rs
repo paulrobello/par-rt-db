@@ -4,8 +4,10 @@
 //! db-level gate.
 
 use sqlx::PgPool;
+use sqlx::types::Json;
 
 use par_rt_db_core::host_capability::HostCapability;
+use par_rt_db_core::insert_values::InsertValues;
 
 use crate::db::{new_id, now_ms, random_token, sha256_hex};
 use crate::error::RtDbError;
@@ -28,7 +30,7 @@ pub async fn mint_token_with_capability(
     capability: Option<&HostCapability>,
 ) -> Result<(String /* id */, String /* plaintext */), RtDbError> {
     mint_token_with_schema_read(
-        pool, db, name, expires_at, read_only, tables, capability, false, None,
+        pool, db, name, expires_at, read_only, tables, capability, false, None, None,
     )
     .await
 }
@@ -46,6 +48,7 @@ pub async fn mint_token_with_schema_read(
     capability: Option<&HostCapability>,
     schema_read: bool,
     owner: Option<&str>,
+    insert_values: Option<&InsertValues>,
 ) -> Result<(String, String), RtDbError> {
     let id = new_id();
     let token = random_token();
@@ -60,8 +63,8 @@ pub async fn mint_token_with_schema_read(
 
     sqlx::query(
         "INSERT INTO rtdb_auth.machine_tokens \
-         (id, db_name, name, token_hash, revoked, created_at, expires_at, read_only, tables, capability, schema_read, owner) \
-         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11)",
+         (id, db_name, name, token_hash, revoked, created_at, expires_at, read_only, tables, capability, schema_read, owner, insert_values) \
+         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(&id)
     .bind(db)
@@ -74,6 +77,7 @@ pub async fn mint_token_with_schema_read(
     .bind(capability_json)
     .bind(schema_read)
     .bind(owner)
+    .bind(insert_values.map(Json))
     .execute(pool)
     .await?;
 
@@ -88,7 +92,8 @@ const MAX_TOKEN_NAME_CHARS: usize = 128;
 /// no control characters (rejected, never truncated), `expires_at` must lie in
 /// the future, and every `tables` entry must be declared in `db`'s pushed
 /// schema. `None` skips the corresponding check, and an empty `tables` slice
-/// means no restriction exactly like `None`.
+/// means no restriction exactly like `None`. Every `insert_values` rule must name
+/// a table that is also in `tables`, a declared field and at least one value.
 ///
 /// The schema check reads a snapshot outside the committer's serialization, so
 /// a concurrent `renameTable` (or drop) can move a name between validation and
@@ -103,6 +108,7 @@ pub async fn validate_token_restrictions(
     expires_at: Option<i64>,
     tables: Option<&[String]>,
     owner: Option<&str>,
+    insert_values: Option<&InsertValues>,
 ) -> Result<(), RtDbError> {
     if let Some(name) = name {
         if name.trim().is_empty() {
@@ -139,19 +145,42 @@ pub async fn validate_token_restrictions(
             ));
         }
     }
-    if let Some(tables) = tables
-        && !tables.is_empty()
-    {
-        let schema = crate::db::load_schema(pool, db).await?;
-        for table in tables {
-            if !schema
-                .as_ref()
-                .is_some_and(|s| s.tables.contains_key(table))
-            {
-                return Err(RtDbError::bad_request(format!(
-                    "unknown table {table:?}: not declared in the database schema"
-                )));
-            }
+    let tables = tables.unwrap_or_default();
+    if tables.is_empty() && insert_values.is_none() {
+        return Ok(());
+    }
+    let schema = crate::db::load_schema(pool, db).await?;
+    let table_def = |table: &str| schema.as_ref().and_then(|s| s.tables.get(table));
+    for table in tables {
+        if table_def(table).is_none() {
+            return Err(RtDbError::bad_request(format!(
+                "unknown table {table:?}: not declared in the database schema"
+            )));
+        }
+    }
+    for (table, rule) in insert_values.into_iter().flatten() {
+        // A rule keyed by a name that no longer exists would restrict nothing.
+        // Requiring the same name in `tables` makes a table rename close the
+        // token out instead.
+        if !tables.contains(table) {
+            return Err(RtDbError::bad_request(format!(
+                "insertValues table {table:?} must also be listed in tables"
+            )));
+        }
+        // A computed field is overwritten after the check, so the caller's
+        // value there proves nothing.
+        if !table_def(table).is_some_and(|def| {
+            def.fields.contains_key(&rule.field) && !def.computed.contains_key(&rule.field)
+        }) {
+            return Err(RtDbError::bad_request(format!(
+                "insertValues field {:?} is not a declared, caller-written field of table {table:?}",
+                rule.field
+            )));
+        }
+        if rule.values.is_empty() {
+            return Err(RtDbError::bad_request(format!(
+                "insertValues for table {table:?} must list at least one value"
+            )));
         }
     }
     Ok(())
@@ -171,44 +200,34 @@ pub async fn mint_token(
     mint_token_with_capability(pool, db, name, expires_at, read_only, tables, None).await
 }
 
-/// The token PATCH's liveness half (admin in-place scope updates): the
-/// token row's CURRENT `tables` allowlist, read fresh so a PATCH applies to
-/// principals already resolved on open connections — the same per-op
-/// freshness `authorize` gives revocation/expiry. `Ok(None)` = the row is
-/// gone (a racing revoke; `authorize` handles the denial), `Ok(Some(list))`
-/// carries the row's value where an inner `None` is the unrestricted form.
-pub async fn live_tables(
-    pool: &PgPool,
-    token_id: &str,
-) -> Result<Option<Option<Vec<String>>>, RtDbError> {
-    let row: Option<(Option<Vec<String>>,)> =
-        sqlx::query_as("SELECT tables FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked")
-            .bind(token_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(tables,)| tables))
+/// The PATCH-able restrictions of a machine token.
+#[derive(sqlx::FromRow)]
+pub struct LiveScope {
+    /// The table allowlist; `None` is the unrestricted form.
+    pub tables: Option<Vec<String>>,
+    /// The PA-008 owner scope.
+    pub owner: Option<String>,
+    /// The per-table insert rules.
+    pub insert_values: Option<Json<InsertValues>>,
 }
 
-/// [`live_tables`] twin for the PA-008 owner scope: the token row's CURRENT
-/// owner restriction, read fresh so a PATCH applies to principals already
-/// resolved on open connections — the same per-op freshness `live_tables`
-/// gives the allowlist. `Ok(None)` = the row is gone (a racing revoke;
-/// `authorize` handles the denial), `Ok(Some(None))` = not owner-scoped,
-/// `Ok(Some(Some(owner)))` = the live scope.
-pub async fn live_owner(
-    pool: &PgPool,
-    token_id: &str,
-) -> Result<Option<Option<String>>, RtDbError> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT owner FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked")
-            .bind(token_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(owner,)| owner))
+/// The token row's CURRENT restrictions, read fresh so a PATCH applies to
+/// principals already resolved on open connections — the same per-op freshness
+/// `authorize` gives revocation/expiry. `Ok(None)` = the row is gone (a racing
+/// revoke; `authorize` handles the denial). A stored rule that does not decode
+/// is an error, so the operation is refused.
+pub async fn live_scope(pool: &PgPool, token_id: &str) -> Result<Option<LiveScope>, RtDbError> {
+    Ok(sqlx::query_as(
+        "SELECT tables, owner, insert_values FROM rtdb_auth.machine_tokens \
+         WHERE id = $1 AND NOT revoked",
+    )
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await?)
 }
 
-/// [`live_tables`] for a batch of tokens in one round trip: the CURRENT
-/// allowlist of every non-revoked token in `token_ids`. A token that is
+/// The table half of [`live_scope`] for a batch of tokens in one round trip: the
+/// CURRENT allowlist of every non-revoked token in `token_ids`. A token that is
 /// revoked or gone is absent from the map.
 pub async fn live_tables_many(
     pool: &PgPool,

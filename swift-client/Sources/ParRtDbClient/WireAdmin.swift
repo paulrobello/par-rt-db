@@ -128,6 +128,20 @@ public struct MintedToken: Equatable, Codable, Sendable {
     }
 }
 
+/// On its table, a token may only insert documents whose `field` holds one of
+/// `values`, and may make no other document write there.
+public struct InsertRule: Equatable, Codable, Sendable {
+    /// The document field the rule reads.
+    public var field: String
+    /// The accepted string values.
+    public var values: [String]
+
+    public init(field: String, values: [String]) {
+        self.field = field
+        self.values = values
+    }
+}
+
 /// Optional capabilities for
 /// `RtDbAdminClient.mintToken(_:name:options:)`. Every field is optional;
 /// the default is a full-access mint (no expiry, read-write, all tables) —
@@ -147,11 +161,14 @@ public struct MintTokenOptions: Equatable, Sendable {
     /// Single-owner row boundary (`owner` on the wire). nil mints a token
     /// that is not owner-scoped (the key stays absent).
     public var owner: String?
+    /// Insert rules by table name (`insertValues` on the wire). Every table
+    /// named here must also be in `tables`.
+    public var insertValues: [String: InsertRule]?
 
     public init(
         expiresAt: Int64? = nil, readOnly: Bool? = nil, tables: [String]? = nil,
         hostCapability: HostCapability? = nil, schemaRead: Bool? = nil,
-        owner: String? = nil
+        owner: String? = nil, insertValues: [String: InsertRule]? = nil
     ) {
         self.expiresAt = expiresAt
         self.readOnly = readOnly
@@ -159,6 +176,7 @@ public struct MintTokenOptions: Equatable, Sendable {
         self.tables = tables
         self.hostCapability = hostCapability
         self.owner = owner
+        self.insertValues = insertValues
     }
 }
 
@@ -189,6 +207,8 @@ public struct TokenInfo: Equatable, Codable, Sendable {
     /// The single owner the token is scoped to; nil (wire `null`) = not
     /// owner-scoped. Defaults nil for older servers.
     public var owner: String?
+    /// Insert rules by table name; nil (key absent) = none.
+    public var insertValues: [String: InsertRule]?
 
     public init(
         id: String,
@@ -200,7 +220,8 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         tables: [String]? = nil,
         hostCapability: HostCapability? = nil,
         schemaRead: Bool = false,
-        owner: String? = nil
+        owner: String? = nil,
+        insertValues: [String: InsertRule]? = nil
     ) {
         self.id = id
         self.name = name
@@ -212,11 +233,12 @@ public struct TokenInfo: Equatable, Codable, Sendable {
         self.tables = tables
         self.hostCapability = hostCapability
         self.owner = owner
+        self.insertValues = insertValues
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, createdAt, revoked, expiresAt, readOnly, schemaRead, tables
-        case hostCapability, owner
+        case hostCapability, owner, insertValues
     }
 
     public init(from decoder: Decoder) throws {
@@ -233,6 +255,9 @@ public struct TokenInfo: Equatable, Codable, Sendable {
             HostCapability.self, forKey: .hostCapability
         )
         owner = try container.decodeIfPresent(String.self, forKey: .owner)
+        insertValues = try container.decodeIfPresent(
+            [String: InsertRule].self, forKey: .insertValues
+        )
     }
 }
 

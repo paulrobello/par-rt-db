@@ -24,7 +24,7 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 /// DDL (and its locks) only ever runs on a genuinely stale or fresh cluster.
 /// Bump the version when changing the DDL of its bootstrap fn, or the new
 /// statements will be skipped on already-bootstrapped clusters.
-const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "12";
+const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "13";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
 // v2 (IMP-039): additive rotation columns on rtdb.webhooks.
 const WEBHOOKS_BOOTSTRAP_VERSION: &str = "3";
@@ -516,6 +516,14 @@ async fn machine_token_tables(conn: &mut PgConnection) -> Result<(), RtDbError> 
     sqlx::query("ALTER TABLE rtdb_auth.machine_tokens ADD COLUMN IF NOT EXISTS owner TEXT NULL")
         .execute(&mut *conn)
         .await?;
+
+    // Per-table insert rules: NULL means the token's inserts are not
+    // restricted by content.
+    sqlx::query(
+        "ALTER TABLE rtdb_auth.machine_tokens ADD COLUMN IF NOT EXISTS insert_values JSONB NULL",
+    )
+    .execute(&mut *conn)
+    .await?;
 
     // Host machine authorization (Task 1): the token's optional host
     // capability as JSONB. NULL means legacy full-access semantics — every

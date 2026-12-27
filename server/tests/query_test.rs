@@ -5177,6 +5177,7 @@ async fn projection_keeps_owner_and_collaborator_authorization() -> anyhow::Resu
 
     let owner_ctx = PrincipalCtx {
         owner_scope: None,
+        insert_values: None,
         user_id: Some("alice".to_string()),
         ..Default::default()
     };
@@ -5199,6 +5200,7 @@ async fn projection_keeps_owner_and_collaborator_authorization() -> anyhow::Resu
             &projection_query("notes", serde_json::json!({}), &[]),
             &PrincipalCtx {
                 owner_scope: None,
+                insert_values: None,
                 user_id: Some(user_id.to_string()),
                 ..Default::default()
             },

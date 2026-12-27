@@ -644,7 +644,10 @@ async fn imp097_owner_only_patch_keeps_the_table_allowlist() -> anyhow::Result<(
     let resp = admin_patch(addr, &path, json!({})).await;
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
     let reply: Value = resp.json().await?;
-    assert_eq!(reply["message"], json!("missing field: tables or owner"));
+    assert_eq!(
+        reply["message"],
+        json!("missing field: tables, owner or insertValues")
+    );
 
     for body in [json!({"tables": "projects"}), json!({"readOnly": true})] {
         let resp = admin_patch(addr, &path, body.clone()).await;

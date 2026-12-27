@@ -22,6 +22,7 @@ use sqlx::PgPool;
 use sqlx::types::Json;
 
 use par_rt_db_core::host_capability::HostCapability;
+use par_rt_db_core::insert_values::InsertValues;
 
 use crate::db::{new_id, now_ms, sha256_hex};
 use crate::error::RtDbError;
@@ -50,6 +51,9 @@ pub enum Principal {
         /// boundary). Captured once at resolution; the live value re-reads
         /// per-op through `principal_ctx_live` (token PATCH).
         owner_scope: Option<String>,
+        /// The token's per-table insert rules (`txn::authorize_txn_inserts`).
+        /// `None` means inserts are not restricted by content.
+        insert_values: Option<InsertValues>,
     },
     User {
         user_id: String,
@@ -166,6 +170,7 @@ pub async fn resolve_enqueuer(
                 tables: None,
                 host_capability: None,
                 owner_scope: None,
+                insert_values: None,
                 enqueuer: Some(enqueuer.clone()),
                 admin: false,
                 session_hash: None,
@@ -188,6 +193,7 @@ pub async fn resolve_enqueuer(
             tables: None,
             host_capability: None,
             owner_scope: None,
+            insert_values: None,
             enqueuer: Some(enqueuer.clone()),
             admin: false,
             session_hash: None,
@@ -269,7 +275,7 @@ pub async fn db_admits_email(pool: &PgPool, db: &str, email: &str) -> Result<boo
 pub async fn resolve_bearer(pool: &PgPool, token: &str) -> Result<Principal, RtDbError> {
     let hash = sha256_hex(token);
 
-    // `(id, db_name, read_only, tables, capability, owner, expires_at)`. `expires_at`
+    // `(id, db_name, read_only, tables, capability, owner, insert_values, expires_at)`. `expires_at`
     // is read here only so the row shape matches the SELECT — it is NOT
     // threaded onto the Principal; `authorize` re-queries it live per-op.
     // `capability` decodes through the strict `HostCapability` deserializer
@@ -282,17 +288,28 @@ pub async fn resolve_bearer(pool: &PgPool, token: &str) -> Result<Principal, RtD
         Option<Vec<String>>,
         Option<Json<HostCapability>>,
         Option<String>,
+        Option<Json<InsertValues>>,
         Option<i64>,
     );
     let machine: Option<MachineRow> = sqlx::query_as(
-        "SELECT id, db_name, read_only, tables, capability, owner, expires_at \
+        "SELECT id, db_name, read_only, tables, capability, owner, insert_values, expires_at \
              FROM rtdb_auth.machine_tokens WHERE token_hash = $1 AND NOT revoked",
     )
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
 
-    if let Some((token_id, db, read_only, tables, capability, owner_scope, _expires_at)) = machine {
+    if let Some((
+        token_id,
+        db,
+        read_only,
+        tables,
+        capability,
+        owner_scope,
+        insert_values,
+        _expires_at,
+    )) = machine
+    {
         return Ok(Principal::Machine {
             db,
             token_id,
@@ -300,6 +317,7 @@ pub async fn resolve_bearer(pool: &PgPool, token: &str) -> Result<Principal, RtD
             tables,
             host_capability: capability.map(|Json(cap)| cap),
             owner_scope,
+            insert_values: insert_values.map(|Json(rules)| rules),
         });
     }
 
@@ -477,6 +495,11 @@ pub struct PrincipalCtx {
     /// upgraded before cutover: old owners ignore this restriction).
     #[serde(default)]
     pub owner_scope: Option<String>,
+    /// The machine token's per-table insert rules, carried so a forwarded
+    /// write is judged by the same rules. The same rollout caveat as
+    /// `host_capability` applies.
+    #[serde(default)]
+    pub insert_values: Option<InsertValues>,
     /// SEC-001: the durable enqueuer identity carried on a fire context so a
     /// `Schedule`/`StartWorkflow` step inside a user's mutate enqueues the
     /// background row AS THAT USER. `None` for bypass/machine contexts (and
@@ -526,6 +549,7 @@ impl PrincipalCtx {
             tables: None,
             host_capability: None,
             owner_scope: None,
+            insert_values: None,
             enqueuer: None,
             admin: false,
             session_hash: None,
@@ -561,6 +585,7 @@ impl Principal {
                 tables: None,
                 host_capability: None,
                 owner_scope: None,
+                insert_values: None,
                 enqueuer: self.enqueuer(),
                 admin: false,
                 session_hash: session_hash.clone(),
@@ -570,6 +595,7 @@ impl Principal {
                 tables,
                 host_capability,
                 owner_scope,
+                insert_values,
                 ..
             } => PrincipalCtx {
                 user_id: None,
@@ -578,6 +604,7 @@ impl Principal {
                 tables: tables.clone(),
                 host_capability: host_capability.clone(),
                 owner_scope: owner_scope.clone(),
+                insert_values: insert_values.clone(),
                 enqueuer: None,
                 admin: false,
                 session_hash: None,
@@ -682,7 +709,7 @@ pub fn refuse_owner_scope_control_flow(ctx: &PrincipalCtx) -> Result<(), RtDbErr
     Ok(())
 }
 
-/// The per-op PrincipalCtx with the machine token's `tables` allowlist read
+/// The per-op PrincipalCtx with the machine token's PATCH-able scope read
 /// LIVE (the token PATCH, admin in-place scope updates): `row_ctx` captures
 /// the allowlist once at resolution, which would leave an open WS connection
 /// pinned to the pre-PATCH scope until reconnect. Callers run this after
@@ -695,10 +722,11 @@ pub async fn principal_ctx_live(
 ) -> Result<PrincipalCtx, RtDbError> {
     let mut ctx = principal.row_ctx();
     if let Principal::Machine { token_id, .. } = principal
-        && let Some(tables) = tokens::live_tables(pool, token_id).await?
+        && let Some(live) = tokens::live_scope(pool, token_id).await?
     {
-        ctx.tables = tables;
-        ctx.owner_scope = tokens::live_owner(pool, token_id).await?.flatten();
+        ctx.tables = live.tables;
+        ctx.owner_scope = live.owner;
+        ctx.insert_values = live.insert_values.map(|Json(rules)| rules);
     }
     Ok(ctx)
 }
@@ -1147,6 +1175,7 @@ mod tests {
             tables: None,
             host_capability: None,
             owner_scope: None,
+            insert_values: None,
         };
         let user = authed_user(&principal);
         assert_eq!(user.kind, UserKind::Machine);

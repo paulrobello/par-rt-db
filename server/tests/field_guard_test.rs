@@ -142,6 +142,7 @@ fn chunk(name: &str) -> Step {
 fn user(id: &str) -> PrincipalCtx {
     PrincipalCtx {
         owner_scope: None,
+        insert_values: None,
         user_id: Some(id.into()),
         email: None,
         token_id: None,
@@ -297,6 +298,7 @@ async fn field_guard_visibility_and_scopes_match_existing_preconditions() {
     }
     let scoped = PrincipalCtx {
         owner_scope: None,
+        insert_values: None,
         tables: Some(vec!["chunks".into()]),
         ..PrincipalCtx::bypass()
     };

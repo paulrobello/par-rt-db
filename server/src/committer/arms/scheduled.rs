@@ -35,8 +35,14 @@ pub(in crate::committer) async fn handle_scheduled(
     // job's steps no longer fit the token's CURRENT tables — the
     // enqueue-time FM-28 gate re-run against live state.
     if let Some(token_id) = enqueuer_token.as_deref() {
-        let live: Option<(bool, Option<Vec<String>>)> = sqlx::query_as(
-            "SELECT (expires_at IS NULL OR expires_at > $2), tables              FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked",
+        type LiveToken = (
+            bool,
+            Option<Vec<String>>,
+            Option<sqlx::types::Json<par_rt_db_core::insert_values::InsertValues>>,
+        );
+        let live: Option<LiveToken> = sqlx::query_as(
+            "SELECT (expires_at IS NULL OR expires_at > $2), tables, insert_values \
+             FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked",
         )
         .bind(token_id)
         .bind(now_ms())
@@ -45,19 +51,32 @@ pub(in crate::committer) async fn handle_scheduled(
         let refuse: Option<&'static str> = match live {
             // `None` = no un-revoked row: revoked or deleted.
             None => Some("enqueuer token revoked or deleted"),
-            Some((false, _)) => Some("enqueuer token expired"),
-            Some((true, tables)) => match tables.filter(|t| !t.is_empty()) {
-                None => None,
-                Some(tables) => {
-                    let token_ctx = crate::auth::PrincipalCtx {
-                        tables: Some(tables),
-                        ..crate::auth::PrincipalCtx::bypass()
-                    };
-                    crate::txn::authorize_txn_tables(&token_ctx, &txn)
-                        .err()
-                        .map(|_| "enqueuer token scope narrowed; job tables no longer authorized")
+            Some((false, ..)) => Some("enqueuer token expired"),
+            Some((true, tables, insert_values)) => {
+                let token_ctx = crate::auth::PrincipalCtx {
+                    tables,
+                    insert_values: insert_values.map(|rules| rules.0),
+                    ..crate::auth::PrincipalCtx::bypass()
+                };
+                if crate::txn::authorize_txn_tables(&token_ctx, &txn).is_err() {
+                    Some("enqueuer token scope narrowed; job tables no longer authorized")
+                } else {
+                    match crate::txn::authorize_deferred_inserts(
+                        &token_ctx,
+                        &ctx.pool,
+                        &ctx.schemas,
+                        &ctx.db,
+                        &txn,
+                    )
+                    .await
+                    {
+                        Err(err) if err.code == crate::error::ErrorCode::Forbidden => {
+                            Some("enqueuer token scope narrowed; job inserts no longer authorized")
+                        }
+                        other => other.map(|()| None)?,
+                    }
                 }
-            },
+            }
         };
         if let Some(reason) = refuse {
             let _ = scheduler::mark_error(&ctx.pool, &ctx.db, &id, reason).await;

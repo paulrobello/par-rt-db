@@ -283,6 +283,7 @@ pub use par_rt_db_core::wire::FilterExpr;
 /// single-definition reason as [`FilterExpr`]: the server validates it, the
 /// Rust client carries it, and neither can drift from the other.
 pub use par_rt_db_core::host_capability::HostCapability;
+pub use par_rt_db_core::insert_values::{InsertRule, InsertValues};
 
 /// HTTP request/response bodies for the public enrollment surface
 /// (`POST /auth/enroll`) — the redemption side of host machine

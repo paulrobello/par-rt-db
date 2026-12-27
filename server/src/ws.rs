@@ -1170,14 +1170,14 @@ async fn authorize_op(
 /// revocation for longer than the offending op. Other denials (`Forbidden`
 /// for a db the token never had, etc.) answer in place without closing.
 enum AuthzOutcome {
-    Ok(PrincipalCtx, bool),
+    Ok(Box<PrincipalCtx>, bool),
     Reply(RtDbError),
     Closed,
 }
 
 async fn authorize_or_close(fctx: &FrameCtx<'_>) -> AuthzOutcome {
     match authorize_op(&fctx.state.pool, fctx.principal, fctx.db).await {
-        Ok((ctx, admin)) => AuthzOutcome::Ok(ctx, admin),
+        Ok((ctx, admin)) => AuthzOutcome::Ok(Box::new(ctx), admin),
         Err(error) if error.code == ErrorCode::Unauthorized => {
             terminate(fctx.out_tx, error);
             AuthzOutcome::Closed
@@ -1238,7 +1238,7 @@ async fn handle_subscribe(
     // connection instead of leaving a fan-out session alive on it.
     let db = fctx.db;
     let (principal_ctx, _admin) = match authorize_or_close(fctx).await {
-        AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
+        AuthzOutcome::Ok(ctx, admin) => (*ctx, admin),
         AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
             return false;
@@ -1342,7 +1342,7 @@ async fn handle_mutate(
     // RT-008: UNAUTHORIZED here is a revoked/expired credential — close the
     // connection instead of leaving a fan-out session alive on it.
     let (principal_ctx, admin) = match authorize_or_close(fctx).await {
-        AuthzOutcome::Ok(ctx, admin) => (ctx, admin),
+        AuthzOutcome::Ok(ctx, admin) => (*ctx, admin),
         AuthzOutcome::Reply(error) => {
             let _ = out_tx.send(ServerMessage::MutateErr { mut_id, error });
             return false;

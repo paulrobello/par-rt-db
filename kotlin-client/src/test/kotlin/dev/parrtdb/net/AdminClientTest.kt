@@ -5,6 +5,8 @@ import dev.parrtdb.admin.AuditQuery
 import dev.parrtdb.admin.CreateWebhookOptions
 import dev.parrtdb.admin.Directive
 import dev.parrtdb.admin.HotConfigPatch
+import dev.parrtdb.admin.InsertRule
+import dev.parrtdb.admin.InsertValuesEdit
 import dev.parrtdb.admin.MintTokenOptions
 import dev.parrtdb.admin.OwnerEdit
 import dev.parrtdb.admin.StorageSignedUrls
@@ -182,6 +184,26 @@ class AdminClientTest {
             srv.reply(200, """{"id":"t1","name":"svc","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"schemaRead":false,"tables":[]}""")
             a.updateToken("t1", emptyList())
             assertEquals("""{"tables":[]}""", srv.requests.last().body)
+        }
+    }
+
+    @Test
+    fun `insert values encode on mint and patch and decode when present`() = run10 {
+        TestHttpServer().use { srv ->
+            val a = AdminClient(srv.baseUrl, "k")
+            val rules = mapOf("events" to InsertRule("kind", listOf("gate_result")))
+            val wire = """{"events":{"field":"kind","values":["gate_result"]}}"""
+            srv.reply(200, """{"tokenId":"t1","token":"secret"}""")
+            a.mintToken("app", "ci", MintTokenOptions(tables = listOf("events"), insertValues = rules))
+            assertEquals("""{"db":"app","name":"ci","tables":["events"],"insertValues":$wire}""", srv.requests.last().body)
+
+            val row = """"id":"t1","name":"svc","createdAt":1,"revoked":false,"expiresAt":null,"readOnly":false,"schemaRead":false,"tables":["events"]"""
+            srv.reply(200, """{$row,"insertValues":$wire}""")
+            assertEquals(rules, a.updateToken("t1", insertValues = InsertValuesEdit.Replace(rules)).insertValues)
+            assertEquals("""{"insertValues":$wire}""", srv.requests.last().body)
+            srv.reply(200, """{$row}""")
+            assertNull(a.updateToken("t1", insertValues = InsertValuesEdit.Clear).insertValues)
+            assertEquals("""{"insertValues":null}""", srv.requests.last().body)
         }
     }
 

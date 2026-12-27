@@ -473,6 +473,7 @@ async fn scoped_token_cannot_enqueue_forbidden_table() -> anyhow::Result<()> {
 
     let scoped = PrincipalCtx {
         owner_scope: None,
+        insert_values: None,
         user_id: None,
         email: None,
         token_id: None,

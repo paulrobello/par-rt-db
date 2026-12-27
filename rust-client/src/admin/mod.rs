@@ -182,7 +182,8 @@ impl RtDbAdminClient {
             .await
     }
 
-    /// `POST /admin/mint-token` `{db, name, expiresAt?, readOnly?, schemaRead?, tables?, hostCapability?, owner?}` →
+    /// `POST /admin/mint-token` `{db, name, expiresAt?, readOnly?, schemaRead?, tables?, hostCapability?, owner?,
+    /// insertValues?}` →
     /// `{tokenId, token}`. Fields left `None` on
     /// [`MintTokenOptions`](crate::wire::admin::MintTokenOptions) are omitted
     /// from the body so the server applies its defaults (no expiry, read-write,
@@ -205,6 +206,7 @@ impl RtDbAdminClient {
                     tables: opts.tables.as_deref(),
                     host_capability: opts.host_capability.as_ref(),
                     owner: opts.owner.as_deref(),
+                    insert_values: opts.insert_values.as_ref(),
                 },
             )
             .await?;
@@ -241,7 +243,7 @@ impl RtDbAdminClient {
         .await
     }
 
-    /// `PATCH /admin/token/{tokenId}` `{tables, owner?}`:
+    /// `PATCH /admin/token/{tokenId}` `{tables, owner?, insertValues?}`:
     /// [`update_token`](Self::update_token) plus the optional edits in
     /// [`UpdateTokenOptions`](crate::wire::admin::UpdateTokenOptions).
     /// `tables` is still a full replace.
@@ -257,6 +259,7 @@ impl RtDbAdminClient {
                 &crate::wire::admin::UpdateTokenRequest {
                     tables: Some(tables),
                     owner: opts.owner.as_ref().map(|o| o.as_deref()),
+                    insert_values: opts.insert_values.as_ref().map(Option::as_ref),
                 },
             )
             .await?;
@@ -276,6 +279,27 @@ impl RtDbAdminClient {
                 &crate::wire::admin::UpdateTokenRequest {
                     tables: None,
                     owner: Some(owner),
+                    insert_values: None,
+                },
+            )
+            .await?;
+        crate::http_common::deserialize::<crate::wire::admin::TokenInfo>(resp).await
+    }
+
+    /// `PATCH /admin/token/{tokenId}` `{insertValues}`: replace (`Some`) or
+    /// clear (`None`) the insert rules and leave the other fields unchanged.
+    pub async fn update_token_insert_values(
+        &self,
+        token_id: &str,
+        insert_values: Option<&crate::wire::InsertValues>,
+    ) -> Result<crate::wire::admin::TokenInfo, RtDbError> {
+        let resp = self
+            .patch_json(
+                &format!("/admin/token/{token_id}"),
+                &crate::wire::admin::UpdateTokenRequest {
+                    tables: None,
+                    owner: None,
+                    insert_values: Some(insert_values),
                 },
             )
             .await?;

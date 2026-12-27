@@ -59,6 +59,8 @@ export type {
   MergeDbResult,
   MergeReport,
   MetricsSnapshot,
+  InsertRule,
+  InsertValues,
   MintTokenOptions,
   OpEvent,
   OpEventKind,

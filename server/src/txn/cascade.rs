@@ -47,6 +47,41 @@ pub(crate) fn has_on_delete_children(schema: &SchemaDef, parent: &str) -> bool {
     })
 }
 
+/// The first table accepted by `is_ruled` whose rows deleting a `parent` row
+/// could delete or null out, following `cascade` children transitively.
+/// `restrict` changes nothing, and a soft delete never cascades.
+pub(crate) fn on_delete_reaches<'a>(
+    schema: &'a SchemaDef,
+    parent: &str,
+    is_ruled: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    let mut pending = vec![parent];
+    while let Some(table) = pending.pop() {
+        if !seen.insert(table) || schema.tables.get(table).is_none_or(|td| td.soft_delete) {
+            continue;
+        }
+        for (child, child_def) in &schema.tables {
+            for action in child_def
+                .fields
+                .values()
+                .filter_map(|ty| on_delete_ref(ty, table))
+            {
+                if action == OnDeleteAction::Restrict {
+                    continue;
+                }
+                if is_ruled(child) {
+                    return Some(child);
+                }
+                if action == OnDeleteAction::Cascade {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Who the initiating delete acts for, and therefore which children the
 /// `onDelete` walk may touch (RT-150/RT-151). The rule: a delete can be
 /// *blocked* by a child its caller cannot see (`restrict` stays a

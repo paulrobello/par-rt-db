@@ -362,7 +362,7 @@ public actor RtDbAdminClient {
                 db: db, name: name, expiresAt: options.expiresAt,
                 readOnly: options.readOnly, tables: options.tables,
                 hostCapability: options.hostCapability, schemaRead: options.schemaRead,
-                owner: options.owner
+                owner: options.owner, insertValues: options.insertValues
             )
         )
     }
@@ -374,20 +374,22 @@ public actor RtDbAdminClient {
         )
     }
 
-    /// `PATCH /admin/token/{tokenId}` `{tables?, owner?}` → the updated token record
-    /// (the same shape `listTokens` returns per token). A non-nil `tables` is
+    /// `PATCH /admin/token/{tokenId}` `{tables?, owner?, insertValues?}` → the updated
+    /// token record (the same shape `listTokens` returns per token). A non-nil `tables` is
     /// an in-place full replace of the table allowlist, where an empty array is
-    /// the documented no-restriction form; nil leaves it alone. At least one of
-    /// the two must be given. `owner` is a tri-state: nil leaves the owner
+    /// the documented no-restriction form; nil leaves it alone. At least one
+    /// field must be given. `owner` is a tri-state: nil leaves the owner
     /// scope alone, `.some(nil)` (JSON `null`) clears it, and a string sets
-    /// it; setting or clearing revokes the token's subscriptions. The change
-    /// is live on open connections.
+    /// it; setting or clearing revokes the token's subscriptions.
+    /// `insertValues` is a tri-state too and replaces all insert rules. The
+    /// change is live on open connections.
     public func updateToken(
-        _ tokenId: String, tables: [String]? = nil, owner: String?? = nil
+        _ tokenId: String, tables: [String]? = nil, owner: String?? = nil,
+        insertValues: [String: InsertRule]?? = nil
     ) async throws -> TokenInfo {
         try await patchJson(
             "update token", "/admin/token/\(encodePath(tokenId))",
-            UpdateTokenRequest(tables: tables, owner: owner)
+            UpdateTokenRequest(tables: tables, owner: owner, insertValues: insertValues)
         )
     }
 
@@ -1454,9 +1456,11 @@ private struct MintTokenRequest: Encodable {
     let hostCapability: HostCapability?
     let schemaRead: Bool?
     let owner: String?
+    let insertValues: [String: InsertRule]?
 
     enum CodingKeys: String, CodingKey {
         case db, name, expiresAt, readOnly, tables, hostCapability, schemaRead, owner
+        case insertValues
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1469,6 +1473,7 @@ private struct MintTokenRequest: Encodable {
         try container.encodeIfPresent(hostCapability, forKey: .hostCapability)
         try container.encodeIfPresent(schemaRead, forKey: .schemaRead)
         try container.encodeIfPresent(owner, forKey: .owner)
+        try container.encodeIfPresent(insertValues, forKey: .insertValues)
     }
 }
 
@@ -1483,9 +1488,10 @@ private struct RevokeTokenRequest: Encodable {
 private struct UpdateTokenRequest: Encodable {
     let tables: [String]?
     let owner: String??
+    let insertValues: [String: InsertRule]??
 
     enum CodingKeys: String, CodingKey {
-        case tables, owner
+        case tables, owner, insertValues
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1493,6 +1499,9 @@ private struct UpdateTokenRequest: Encodable {
         try container.encodeIfPresent(tables, forKey: .tables)
         if let owner {
             try container.encode(owner, forKey: .owner)
+        }
+        if let insertValues {
+            try container.encode(insertValues, forKey: .insertValues)
         }
     }
 }
