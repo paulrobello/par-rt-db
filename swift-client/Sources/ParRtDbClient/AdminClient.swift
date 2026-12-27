@@ -378,14 +378,13 @@ public actor RtDbAdminClient {
     /// token record (the same shape `listTokens` returns per token). A non-nil `tables` is
     /// an in-place full replace of the table allowlist, where an empty array is
     /// the documented no-restriction form; nil leaves it alone. At least one
-    /// field must be given. `owner` is a tri-state: nil leaves the owner
-    /// scope alone, `.some(nil)` (JSON `null`) clears it, and a string sets
-    /// it; setting or clearing revokes the token's subscriptions.
-    /// `insertValues` is a tri-state too and replaces all insert rules. The
-    /// change is live on open connections.
+    /// field must be given. `owner` is `.unchanged`, `.clear` (JSON `null`,
+    /// removing the owner scope) or `.set`; setting or clearing revokes the
+    /// token's subscriptions. `insertValues` takes the same three forms and
+    /// replaces all insert rules. The change is live on open connections.
     public func updateToken(
-        _ tokenId: String, tables: [String]? = nil, owner: String?? = nil,
-        insertValues: [String: InsertRule]?? = nil
+        _ tokenId: String, tables: [String]? = nil, owner: FieldEdit<String> = .unchanged,
+        insertValues: FieldEdit<[String: InsertRule]> = .unchanged
     ) async throws -> TokenInfo {
         try await patchJson(
             "update token", "/admin/token/\(encodePath(tokenId))",
@@ -679,7 +678,7 @@ public actor RtDbAdminClient {
     /// enabled?, rotateSecret?}` → the updated `Webhook`. Each present field
     /// overwrites the stored value; nil fields are unchanged. `table` is a
     /// tri-state on the wire: omitted leaves the filter alone, JSON null
-    /// (`WebhookEditOptions.table = .some(nil)`) clears it to all-tables,
+    /// (`WebhookEditOptions.table = .clear`) clears it to all-tables,
     /// and a string sets it.
     public func editWebhook(
         _ db: String, id: Int64, options: WebhookEditOptions
@@ -1487,8 +1486,8 @@ private struct RevokeTokenRequest: Encodable {
 
 private struct UpdateTokenRequest: Encodable {
     let tables: [String]?
-    let owner: String??
-    let insertValues: [String: InsertRule]??
+    let owner: FieldEdit<String>
+    let insertValues: FieldEdit<[String: InsertRule]>
 
     enum CodingKeys: String, CodingKey {
         case tables, owner, insertValues
@@ -1497,12 +1496,8 @@ private struct UpdateTokenRequest: Encodable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(tables, forKey: .tables)
-        if let owner {
-            try container.encode(owner, forKey: .owner)
-        }
-        if let insertValues {
-            try container.encode(insertValues, forKey: .insertValues)
-        }
+        try container.encode(owner, forKey: .owner)
+        try container.encode(insertValues, forKey: .insertValues)
     }
 }
 

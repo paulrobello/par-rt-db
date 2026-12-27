@@ -1941,17 +1941,39 @@ public struct CreateWebhookOptions: Equatable, Encodable, Sendable {
     }
 }
 
+/// A partial-update field that can also be cleared. There is deliberately no
+/// `nil` literal form: with a double optional, a nil variable meant "clear",
+/// which on a token removed a restriction.
+public enum FieldEdit<Value: Equatable & Sendable>: Equatable, Sendable {
+    /// Omit the field, leaving the server's value alone.
+    case unchanged
+    /// Send JSON `null`.
+    case clear
+    /// Replace the value.
+    case set(Value)
+}
+
+extension KeyedEncodingContainer {
+    mutating func encode(_ edit: FieldEdit<some Encodable>, forKey key: Key) throws {
+        switch edit {
+        case .unchanged: break
+        case .clear: try encodeNil(forKey: key)
+        case let .set(value): try encode(value, forKey: key)
+        }
+    }
+}
+
 /// Options for `RtDbAdminClient.editWebhook(_:id:options:)`. Every field is
-/// optional — nil means "leave unchanged". `table` is a tri-state: nil
-/// leaves the filter alone, `.some(nil)` (serialized as JSON `null`) clears
-/// it to all-tables, and `.some(t)` sets it. `rotateSecret = true`
+/// optional — nil means "leave unchanged". `table` is a `FieldEdit`:
+/// `.unchanged` leaves the filter alone, `.clear` (serialized as JSON `null`)
+/// clears it to all-tables, and `.set(t)` sets it. `rotateSecret = true`
 /// generates a fresh server-side signing secret (SEC-115); the secret value
 /// itself is never accepted from the client.
 public struct WebhookEditOptions: Equatable, Encodable, Sendable {
     /// New target URL; nil leaves it unchanged.
     public var url: String?
-    /// Tri-state: skip / clear to all-tables / set.
-    public var table: String??
+    /// Skip / clear to all-tables / set.
+    public var table: FieldEdit<String>
     /// New event set; nil leaves it unchanged.
     public var events: [String]?
     /// Enable/disable; nil leaves it unchanged.
@@ -1961,7 +1983,7 @@ public struct WebhookEditOptions: Equatable, Encodable, Sendable {
 
     public init(
         url: String? = nil,
-        table: String?? = nil,
+        table: FieldEdit<String> = .unchanged,
         events: [String]? = nil,
         enabled: Bool? = nil,
         rotateSecret: Bool? = nil
@@ -1980,11 +2002,7 @@ public struct WebhookEditOptions: Equatable, Encodable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(url, forKey: .url)
-        // The tri-state: outer nil omits the key entirely; an inner nil
-        // serializes as JSON null (the server's deserialize_some clear).
-        if let table {
-            try container.encode(table, forKey: .table)
-        }
+        try container.encode(table, forKey: .table)
         try container.encodeIfPresent(events, forKey: .events)
         try container.encodeIfPresent(enabled, forKey: .enabled)
         try container.encodeIfPresent(rotateSecret, forKey: .rotateSecret)

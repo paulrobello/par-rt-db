@@ -18,6 +18,11 @@ let authFailedCloseCode: UInt16 = 4401
 /// bounding it.
 let connectTimeoutMs: UInt64 = 15000
 
+/// How long a session must stay authenticated before the reconnect backoff
+/// restarts from the base (go-client `stableUptime`). Resetting at `authOk`
+/// redials an accept-then-drop server at full speed.
+let stableUptimeMs: UInt64 = 5000
+
 // MARK: - Public types
 
 /// Tunables for `RtDbClient`. Defaults mirror the rust client's `Config`.
@@ -178,6 +183,8 @@ public actor RtDbClient {
     private var statusContinuations: [UUID: AsyncStream<ClientStatus>.Continuation] = [:]
     /// Bookkeeping for the heartbeat: virtual/epoch time of the last pong.
     private var lastPongMs: UInt64?
+    /// Scheduler time of the current session's `authOk`; nil before it.
+    private var authOkAtMs: UInt64?
 
     /// Task 14's dispatch seam: handlers for every inbound `ServerMessage`
     /// that is not lifecycle-owned (authOk/authErr/pong).
@@ -214,6 +221,9 @@ public actor RtDbClient {
     /// Cleared at each session start; replay (and any join that raced it)
     /// repopulates it.
     var sentPresenceRooms: Set<String> = []
+    /// Rooms that received a snapshot on the current session. A `presenceErr`
+    /// for one of them reports a refused frame, not a refused join.
+    var confirmedPresenceRooms: Set<String> = []
 
     /// A mutate call awaiting its turn (rust `QueuedMutate`): queued while
     /// unauthenticated or re-queued when a send failed mid-session; moved to
@@ -229,6 +239,7 @@ public actor RtDbClient {
         /// offline queue's TTL and age observability — measured from the call,
         /// across reconnects (not from the send).
         let queuedAtMs: UInt64
+        var order: UInt64 = 0
 
         func message() -> ClientMessage {
             .mutate(mutId: id, idempotencyKey: idempotencyKey, txn: txn)
@@ -248,12 +259,17 @@ public actor RtDbClient {
     /// server's dedup table. `MutationCall.queuedAtMs` (the original call's
     /// clock reading) seeds the TTL and age observability across reconnects.
     private var offlineQueue: [MutationCall] = []
-    /// True while the post-authOk replay is draining `offlineQueue`. The ts
-    /// client's flush is synchronous so a `mutate()` issued during replay can
-    /// never overtake the queue on the wire; here each send is an `await`, so
-    /// new calls append to the queue behind the drain until it finishes —
-    /// strict call order survives the actor's interleaving.
-    private var drainingOfflineQueue = false
+    /// True from `authOk` until the replay has sent everything. Meanwhile
+    /// live calls only register and the replay sends them, so a new call
+    /// cannot overtake an older one on the wire.
+    var replaying = false
+    /// Frames about something already sent (unsubscribe, leave, presence
+    /// update, feed ack) that arrived while `replaying`.
+    var deferredFrames: [ClientMessage] = []
+    /// Query ids and feed ids sent on the current session.
+    var sentQueryIds: Set<String> = []
+    var sentFeedIds: Set<String> = []
+    private var callOrder: UInt64 = 0
 
     /// The typed success payload of a schedule-family reply (rust
     /// `ScheduleOutcome`).
@@ -276,6 +292,7 @@ public actor RtDbClient {
     private struct ScheduleCall: OpCall {
         let id: String
         let request: ScheduleRequest
+        var order: UInt64 = 0
         let continuation: AsyncStream<Result<ScheduleReply, RtDbError>>.Continuation
 
         func message() -> ClientMessage {
@@ -310,6 +327,7 @@ public actor RtDbClient {
     private struct WorkflowCall: OpCall {
         let id: String
         let request: WorkflowRequest
+        var order: UInt64 = 0
         let continuation: AsyncStream<Result<WorkflowReply, RtDbError>>.Continuation
 
         func message() -> ClientMessage {
@@ -558,8 +576,9 @@ public actor RtDbClient {
                 pruneOfflineQueue()
             }
             rejectInflightOperations(reason: "connection closed before acknowledgment")
-            // Still .connected here only if this session got authOk.
-            if state == .connected {
+            // A backwards wall clock reads as unstable rather than trapping.
+            let nowMs = scheduler.now()
+            if let since = authOkAtMs, nowMs >= since, nowMs - since >= stableUptimeMs {
                 attempt = 0
             }
             setState(.reconnecting)
@@ -600,11 +619,16 @@ public actor RtDbClient {
         if terminal || generation != gen {
             return .shutdown
         }
-        let transport = transportFactory(url)
+        // No redial can deliver an oversize credential.
+        if (try? Self.checkedFrame(Self.authMessage(token: token, db: db))) == nil {
+            return .authFailed
+        }
+        let transport = CountedTransport(transportFactory(url), scheduler: scheduler)
         currentTransport = transport
+        authOkAtMs = nil
         defer {
             currentTransport = nil
-            drainingOfflineQueue = false
+            replaying = false
         }
 
         guard await dial(transport, url: url) else { return .reconnect }
@@ -629,37 +653,43 @@ public actor RtDbClient {
                 await transport.close(code: 1000)
                 return .shutdown
             }
-            self.user = user
-            lastPongMs = scheduler.now()
-            // Fresh per-session presence-join tracker (rust's run_session-
-            // local `sent_rooms`): replay repopulates it just below. A join
-            // racing the replays may send its own frame first — the replay's
-            // set-insert then dedups it.
-            sentPresenceRooms.removeAll()
-            drainingOfflineQueue = config.offlineQueue
-            setState(.connected)
-            // Task 14 (rust run_session post-authOk): re-establish every live
-            // subscription, then replay joined presence rooms, then flush the
-            // ops queued while unauthenticated.
-            guard
-                await replaySubscriptions(on: transport),
-                await replayPresenceRooms(on: transport),
-                await replayFeeds(on: transport),
-                await flushQueuedOps(on: transport)
-            else {
-                return .reconnect
-            }
+            begin(user: user)
         }
+        return await serve(on: transport, gen: gen)
+    }
 
-        // Receive + heartbeat run until either ends (rust's session select).
-        // The first child to finish decides the outcome; the loser is
-        // cancelled and the transport closed so the group can always drain.
-        return await withTaskGroup(of: SessionOutcome.self) { group in
+    /// Reset the per-session state and publish `.connected`.
+    private func begin(user: AuthedUser) {
+        self.user = user
+        lastPongMs = scheduler.now()
+        authOkAtMs = scheduler.now()
+        sentPresenceRooms.removeAll()
+        confirmedPresenceRooms.removeAll()
+        sentQueryIds.removeAll()
+        sentFeedIds.removeAll()
+        deferredFrames.removeAll()
+        replaying = true
+        setState(.connected)
+    }
+
+    /// Replay, receive and heartbeat run side by side (rust's session
+    /// select). The first child to report an outcome decides it; a finished
+    /// replay reports none. The rest are cancelled and the transport closed
+    /// so the group can always drain.
+    private func serve(on transport: CountedTransport, gen: Int) async -> SessionOutcome {
+        await withTaskGroup(of: SessionOutcome?.self) { group in
+            group.addTask { await self.replay(on: transport, gen: gen) }
             group.addTask { await self.receiveLoop(transport: transport) }
             if self.config.heartbeatMs > 0 {
                 group.addTask { await self.heartbeatLoop(transport: transport, gen: gen) }
             }
-            let winner = await group.next() ?? .shutdown
+            var winner = SessionOutcome.shutdown
+            while let result = await group.next() {
+                if let outcome = result {
+                    winner = outcome
+                    break
+                }
+            }
             group.cancelAll()
             await transport.close(code: 1000)
             while await group.next() != nil {}
@@ -690,13 +720,7 @@ public actor RtDbClient {
     /// the local backstop. nil when the deadline fired.
     private func authenticate(on transport: any WebSocketTransport, token: String) async -> HandshakeResult? {
         do {
-            try await transport.send(
-                Self.frame(
-                    ClientMessage.auth(
-                        token: token, db: db, protocolVersion: WireProtocol.version
-                    )
-                )
-            )
+            try await transport.send(Self.frame(Self.authMessage(token: token, db: db)))
         } catch {
             return .reconnect
         }
@@ -710,6 +734,10 @@ public actor RtDbClient {
         } catch {
             return .reconnect
         }
+    }
+
+    private static func authMessage(token: String, db: String) -> ClientMessage {
+        .auth(token: token, db: db, protocolVersion: WireProtocol.version)
     }
 
     /// The handshake loop: frames until authOk/authErr, a close, or an
@@ -822,9 +850,6 @@ public actor RtDbClient {
         // — before the send, so subscribers see the overlay before the caller
         // awaits (rust applies in `mutate` before dispatching the command).
         let id = mutations.nextId()
-        if config.optimisticUpdates {
-            applyOptimistic(mutId: id, txn: txn)
-        }
         // With the offline queue enabled a key is ALWAYS present — the
         // caller's when supplied, otherwise a client-minted one — so a
         // replayed entry can never double-apply against the server's dedup
@@ -832,6 +857,11 @@ public actor RtDbClient {
         // The server reads "" as no key, so it must not stand in for one here.
         let callerKey = idempotencyKey.flatMap { $0.isEmpty ? nil : $0 }
         let effectiveKey = callerKey ?? (config.offlineQueue ? "off-\(UUID().uuidString)" : nil)
+        // Refused before the overlay: a refusal must not apply or revert one.
+        try Self.checkedFrame(.mutate(mutId: id, idempotencyKey: effectiveKey, txn: txn))
+        if config.optimisticUpdates {
+            applyOptimistic(mutId: id, txn: txn)
+        }
         let queuedAtMs = scheduler.now()
         return try await submitOp(mutations, id: id, offlineQueueable: true) { id, continuation in
             MutationCall(
@@ -860,40 +890,40 @@ public actor RtDbClient {
         let (stream, continuation) = AsyncStream<Result<Reply, RtDbError>>.makeStream(
             of: Result<Reply, RtDbError>.self, bufferingPolicy: .unbounded
         )
-        let call = makeCall(id, continuation)
+        var call = makeCall(id, continuation)
+        callOrder += 1
+        call.order = callOrder
         // Refused here, not at send time: an unencodable call (a non-finite
-        // number) that reaches a queue reads as a dead socket on every flush.
-        do {
-            _ = try Self.frame(call.message())
-        } catch {
-            revertOverlays(forMutId: id)
-            throw RtDbError(code: .badRequest, message: "request cannot be encoded: \(error)")
-        }
-        if let transport = currentTransport, state == .connected,
-           !(offlineQueueable && config.offlineQueue && drainingOfflineQueue) {
+        // number) or an oversize one that reaches a queue reads as a dead
+        // socket on every flush.
+        try Self.checkedFrame(call.message())
+        if let transport = currentTransport, state == .connected, !replaying {
             // Registered BEFORE the send: a reply that races the send's return
             // finds its entry and is buffered, never dropped.
             family.pending[id] = call
             do {
                 try await transport.send(Self.frame(call.message()))
             } catch {
-                // The frame never hit the wire: re-queue for the next session's
-                // flush (rust re-queues on a failed mid-session send). If the
-                // reply somehow raced the failed send, the entry is gone — the
-                // existence check keeps this a no-op.
+                // Re-queue for the next session's replay (rust does the same).
+                // A failed async send may already have applied on the server:
+                // an offline-queue entry keeps its idempotency key, so its
+                // replay dedups. If the reply raced the failed send the entry
+                // is gone, and the existence check keeps this a no-op.
                 if family.pending[id] != nil {
                     family.pending.removeValue(forKey: id)
                     if offlineQueueable, let mutation = call as? MutationCall, config.offlineQueue {
                         // Only the mutation family is ever offlineQueueable.
-                        offlineQueue.append(mutation)
+                        let index = offlineQueue.firstIndex { $0.order > mutation.order }
+                        offlineQueue.insert(mutation, at: index ?? offlineQueue.endIndex)
                     } else {
-                        family.queued.append(call)
+                        let index = family.queued.firstIndex { $0.order > call.order }
+                        family.queued.insert(call, at: index ?? family.queued.endIndex)
                     }
                 }
             }
         } else if offlineQueueable, config.offlineQueue {
             // Opt-in offline queue: the call waits for the next successful
-            // auth — or the in-progress replay's drain — replaying in call
+            // auth — or the in-progress replay — going out in call
             // order under its original idempotency key. Enqueue is a prune
             // point.
             if let mutation = call as? MutationCall, config.offlineQueue {
@@ -938,35 +968,6 @@ public actor RtDbClient {
             entry.fail(RtDbError(code: .internal, message: "offline mutation queue TTL expired"))
             return true
         }
-    }
-
-    /// Drain the offline queue, in call order, registering each call as
-    /// pending BEFORE its send. On a failed send the entry stays registered —
-    /// the session dies (the send failure closes it) and the reconnect arm
-    /// re-queues it at the front with its original key. Runs only in the
-    /// session task (post-authOk), so it can never outlive its transport; the
-    /// `generation` guard additionally stops a late actor wakeup from
-    /// continuing a superseded session's drain.
-    private func flushOfflineQueue(on transport: any WebSocketTransport) async -> Bool {
-        guard !drainingOfflineQueue else { return true }
-        drainingOfflineQueue = true
-        defer { drainingOfflineQueue = false }
-        let gen = generation
-        while !terminal, generation == gen, state == .connected {
-            pruneOfflineQueue()
-            guard !offlineQueue.isEmpty else { return true }
-            let entry = offlineQueue.removeFirst()
-            mutations.pending[entry.id] = entry
-            do {
-                try await transport.send(Self.frame(entry.message()))
-            } catch {
-                // A failed async send may already have applied on the server.
-                // Keep it pending for the reconnect arm to requeue with its key.
-                await transport.close(code: 4000)
-                return false
-            }
-        }
-        return false
     }
 
     // MARK: Task 14 — scheduler ops
@@ -1072,38 +1073,6 @@ public actor RtDbClient {
     }
 
     // MARK: Task 14 — session wiring
-
-    /// Send every op queued while unauthenticated, in queue order. Each call
-    /// is registered as pending BEFORE its send; on a failed send it stays at
-    /// the queue head (order preserved) for the next session.
-    private func flushQueuedOps(on transport: any WebSocketTransport) async -> Bool {
-        drainingOfflineQueue = false
-        guard await flushOfflineQueue(on: transport),
-              await flushFamily(mutations, on: transport), await flushFamily(schedules, on: transport)
-        else { return false }
-        return await flushFamily(workflows, on: transport)
-    }
-
-    /// Flush one family's queue. Each call moves from the queue to pending
-    /// BEFORE its send — `close()` can drain both across that await — and on a
-    /// failed send returns to the queue head (order preserved) unless something
-    /// else already settled it.
-    private func flushFamily(
-        _ family: OpFamily<some OpCall>, on transport: any WebSocketTransport
-    ) async -> Bool {
-        while !family.queued.isEmpty {
-            let call = family.queued.removeFirst()
-            family.pending[call.id] = call
-            let frame = try? Self.frame(call.message())
-            guard let frame, await (try? transport.send(frame)) != nil else {
-                if family.pending.removeValue(forKey: call.id) != nil {
-                    family.queued.insert(call, at: 0)
-                }
-                return false
-            }
-        }
-        return true
-    }
 
     /// Route one inbound non-lifecycle `ServerMessage` (rust
     /// `apply_server_message`) to its family handler: query updates to their
@@ -1351,14 +1320,6 @@ public actor RtDbClient {
         return UInt64(Double(raw) * (0.5 + random() * 0.5))
     }
 
-    static func frame(_ message: ClientMessage) throws -> String {
-        let data = try JSONEncoder().encode(message)
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw RtDbError(code: .internal, message: "encoded frame is not UTF-8")
-        }
-        return text
-    }
-
     private static func decodeServerMessage(_ text: String) -> ServerMessage? {
         try? JSONDecoder().decode(ServerMessage.self, from: Data(text.utf8))
     }
@@ -1433,12 +1394,115 @@ public actor RtDbClient {
     }
 }
 
+// MARK: - Post-auth replay
+
+extension RtDbClient {
+    /// Re-establish the session's state, then send the queued calls, one frame
+    /// at a time until nothing is left, within the replay budget. Each frame is chosen just before it
+    /// goes out, so a cancel or a new call made meanwhile is honoured. Returns
+    /// `.reconnect` when a send failed, otherwise nil.
+    private func replay(on transport: CountedTransport, gen: Int) async -> SessionOutcome? {
+        while !Task.isCancelled, !terminal, generation == gen, state == .connected {
+            let delay = transport.replayDelay()
+            if delay > 0, hasUnsentFrames() {
+                // Choose nothing before the wait: a cancel made during it
+                // must still be honoured.
+                await scheduler.sleep(delay)
+                continue
+            }
+            let sent: Bool
+            if let message = nextSessionFrame() {
+                sent = await (try? transport.send(Self.frame(message))) != nil
+            } else if let result = await sendNextCall(on: transport) {
+                sent = result
+            } else {
+                // No suspension since both came up empty, so nothing is missed.
+                replaying = false
+                return nil
+            }
+            if !sent {
+                return .reconnect
+            }
+        }
+        return nil
+    }
+
+    private func hasUnsentFrames() -> Bool {
+        !deferredFrames.isEmpty
+            || subscriptionsByKey.values.contains { !sentQueryIds.contains($0.queryId) }
+            || presenceOrder.contains { !sentPresenceRooms.contains($0) }
+            || feedStates.keys.contains { !sentFeedIds.contains($0) }
+            || !offlineQueue.isEmpty || !mutations.queued.isEmpty
+            || !schedules.queued.isEmpty || !workflows.queued.isEmpty
+    }
+
+    private func nextSessionFrame() -> ClientMessage? {
+        if !deferredFrames.isEmpty {
+            return deferredFrames.removeFirst()
+        }
+        return nextSubscribeFrame() ?? nextPresenceFrame() ?? nextFeedFrame()
+    }
+
+    /// Send the oldest queued call. nil when no call is queued.
+    private func sendNextCall(on transport: any WebSocketTransport) async -> Bool? {
+        pruneOfflineQueue()
+        let offline = offlineQueue.first?.order ?? .max
+        let mutation = mutations.queued.first?.order ?? .max
+        let schedule = schedules.queued.first?.order ?? .max
+        let workflow = workflows.queued.first?.order ?? .max
+        let oldest = min(offline, mutation, schedule, workflow)
+        switch oldest {
+        case .max: return nil
+        case offline: return await sendOfflineHead(on: transport)
+        case mutation: return await sendHead(mutations, on: transport)
+        case schedule: return await sendHead(schedules, on: transport)
+        default: return await sendHead(workflows, on: transport)
+        }
+    }
+
+    /// The entry is registered as pending BEFORE its send. On a failed send it
+    /// stays there, and the reconnect arm re-queues it at the front with its
+    /// original idempotency key.
+    private func sendOfflineHead(on transport: any WebSocketTransport) async -> Bool {
+        let entry = offlineQueue.removeFirst()
+        mutations.pending[entry.id] = entry
+        do {
+            try await transport.send(Self.frame(entry.message()))
+            return true
+        } catch {
+            // A failed async send may already have applied on the server.
+            await transport.close(code: 4000)
+            return false
+        }
+    }
+
+    /// The call moves from the queue to pending BEFORE its send — `close()` can
+    /// drain both across that await — and on a failed send returns to the queue
+    /// head unless something else already settled it.
+    private func sendHead(
+        _ family: OpFamily<some OpCall>, on transport: any WebSocketTransport
+    ) async -> Bool {
+        let call = family.queued.removeFirst()
+        family.pending[call.id] = call
+        let frame = try? Self.frame(call.message())
+        guard let frame, await (try? transport.send(frame)) != nil else {
+            if family.pending.removeValue(forKey: call.id) != nil {
+                family.queued.insert(call, at: 0)
+            }
+            return false
+        }
+        return true
+    }
+}
+
 /// One op call's shared surface — the three families (mutation, schedule,
 /// workflow) differ only in their reply payload and wire frame; correlation,
 /// frame construction, and rejection are identical.
 private protocol OpCall: Sendable {
     /// The correlation id the call travels (and is replied to) under.
     var id: String { get }
+    /// Position in submission order, across all three families.
+    var order: UInt64 { get set }
     /// The wire frame this call sends.
     func message() -> ClientMessage
     /// The rejection path — payload-free.

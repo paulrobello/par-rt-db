@@ -156,8 +156,12 @@ private final class LoopbackWsServer: @unchecked Sendable {
     private var handshaken = false
     private var closed = false
 
-    init(closeCode: UInt16) {
+    /// Payload size of a text frame sent ahead of the close; 0 sends none.
+    private let textFrameBytes: Int
+
+    init(closeCode: UInt16, textFrameBytes: Int = 0) {
         self.closeCode = closeCode
+        self.textFrameBytes = textFrameBytes
     }
 
     var port: UInt16 {
@@ -255,6 +259,12 @@ private final class LoopbackWsServer: @unchecked Sendable {
             content: Data([0x8A, UInt8(payload.count)] + payload),
             completion: .contentProcessed { _ in }
         )
+        if textFrameBytes > 0 {
+            var frame = Data([0x81, 127])
+            withUnsafeBytes(of: UInt64(textFrameBytes).bigEndian) { frame.append(contentsOf: $0) }
+            frame.append(Data(repeating: UInt8(ascii: "a"), count: textFrameBytes))
+            connection.send(content: frame, completion: .contentProcessed { _ in })
+        }
         let code = closeCode
         connection.send(
             content: Data([0x88, 0x02, UInt8(code >> 8), UInt8(code & 0xFF)]),
@@ -408,7 +418,7 @@ final class ManualScheduler: WScheduler, @unchecked Sendable {
 // MARK: - Lifecycle fixtures
 
 /// The authOk frame every lifecycle test uses to complete a handshake.
-private let authOkFrame = #"{"type":"authOk","user":{"kind":"machine","email":null,"name":null}}"#
+let authOkFrame = #"{"type":"authOk","user":{"kind":"machine","email":null,"name":null}}"#
 
 /// getToken behavior + call counter. @unchecked Sendable: `value`/`calls` are
 /// only ever touched while holding `lock`.
@@ -507,7 +517,7 @@ private struct Task14Doc: Codable, Equatable, Sendable {
 
 /// A connected client on a fresh fake — the common prefix of Task 14 tests.
 /// `scheduler` is exposed because reconnect tests advance it past backoffs.
-private struct Task14Harness: Sendable {
+struct Task14Harness: Sendable {
     let fake: FakeTransport
     let client: RtDbClient
     let scheduler: ManualScheduler
@@ -686,6 +696,22 @@ struct WsClientTests {
         }
     }
 
+    /// The server's outbound frames reach 16 MiB; URLSession's default
+    /// receive cap is 1 MiB.
+    @Test(.timeLimit(.minutes(1)))
+    func urlSessionTransportReceivesLargeFrames() async throws {
+        let size = 8 << 20
+        let server = LoopbackWsServer(closeCode: 1000, textFrameBytes: size)
+        try await server.start()
+        defer { server.stop() }
+        let transport = URLSessionWebSocketTransport()
+        let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)/sync"))
+        try await transport.connect(to: url)
+        let frame = try await transport.receive()
+        #expect(frame.utf8.count == size)
+        await transport.close(code: 1000)
+    }
+
     // MARK: WS client lifecycle (Task 13)
 
     /// Client under test: FakeTransport I/O, ManualScheduler clock, and an
@@ -693,7 +719,7 @@ struct WsClientTests {
     /// is exactly 0.5 — every recorded backoff sleep is half its raw delay.
     /// (Each session also records a 15 s connect-timeout sleep that is
     /// cancelled the moment the instant fake dial completes.)
-    private func makeClient(
+    func makeClient(
         fake: FakeTransport,
         scheduler: ManualScheduler,
         getToken: @escaping @Sendable () async -> String? = { "tok" },
@@ -710,7 +736,7 @@ struct WsClientTests {
     /// Bounded poll (5 s ceiling, 5 ms real ticks) until `condition` holds —
     /// a timeout throws WaiterTimeout (naming the stalled condition) rather
     /// than stalling the test forever.
-    private func waitUntil(
+    func waitUntil(
         _ what: String,
         _ condition: @Sendable () async -> Bool
     ) async throws {
@@ -742,7 +768,7 @@ struct WsClientTests {
         }
     }
 
-    private func waitUntilState(_ client: RtDbClient, _ target: WsState) async throws -> ClientStatus {
+    func waitUntilState(_ client: RtDbClient, _ target: WsState) async throws -> ClientStatus {
         try await waitUntil("state \(target)") {
             await client.status().state == target
         }
@@ -1261,11 +1287,11 @@ struct WsClientTests {
     }
 
     /// Frames of one wire type, in send order.
-    private func frames(ofType type: String, in sent: [String]) -> [String] {
+    func frames(ofType type: String, in sent: [String]) -> [String] {
         sent.filter { $0.contains(#""type":"\#(type)""#) }
     }
 
-    private func connectedClient(
+    func connectedClient(
         config: RtDbClientConfig = RtDbClientConfig()
     ) async throws -> Task14Harness {
         let fake = FakeTransport()
@@ -2408,6 +2434,7 @@ extension WsClientTests {
         }
         await fake.release(authOkFrame)
         _ = try await waitUntilState(client, .connected)
+        scheduler.advance(stableUptimeMs)
         await fake.enqueueClose(nil)
         try await waitUntil("backoff sleep after the good session") {
             scheduler.sleepRequests.count >= 12
@@ -2452,7 +2479,7 @@ actor GatedSendTransport: WebSocketTransport {
 }
 
 extension WsClientTests {
-    private func insertTxn(_ value: JSONValue) throws -> Transaction {
+    func insertTxn(_ value: JSONValue) throws -> Transaction {
         try JSONDecoder().decode(
             Transaction.self,
             from: JSONEncoder().encode(
@@ -2514,7 +2541,7 @@ extension WsClientTests {
     }
 }
 
-private final class ErrorBox: @unchecked Sendable {
+final class ErrorBox: @unchecked Sendable {
     private let lock = NSLock()
     private var error: (any Error)?
     var value: (any Error)? { lock.withLock { error } }

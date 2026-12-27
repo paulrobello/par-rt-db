@@ -755,6 +755,17 @@ struct AdminClientTests {
         #expect(updated.owner == "bob")
     }
 
+    /// Only `.clear` may remove a token restriction. An optional variable no
+    /// longer type-checks here, so a nil one cannot be sent as `null`.
+    @Test func updateTokenUnchangedLeavesRestrictionsAlone() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["tables"], "restrictions must be absent: \(body)")
+            return (200, Data(#"{"id":"t1","name":"ci","createdAt":5,"revoked":false}"#.utf8))
+        }
+        _ = try await makeAdminClient().updateToken("t1", tables: [], owner: .unchanged, insertValues: .unchanged)
+    }
+
     @Test func updateTokenOwnerOnlyOmitsTables() async throws {
         StubProtocol.handler = { request in
             let body = try jsonObjectBody(request)
@@ -762,7 +773,7 @@ struct AdminClientTests {
             let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"tables":["t1"],"owner":"alice"}"#
             return (200, Data(row.utf8))
         }
-        let updated = try await makeAdminClient().updateToken("t1", owner: "alice")
+        let updated = try await makeAdminClient().updateToken("t1", owner: .set("alice"))
         #expect(updated.tables == ["t1"])
     }
 
@@ -786,7 +797,7 @@ struct AdminClientTests {
             let reply = row + #","insertValues":{"events":{"field":"kind","values":["gate_result"]}}}"#
             return (200, Data(reply.utf8))
         }
-        let updated = try await makeAdminClient().updateToken("t1", insertValues: rules)
+        let updated = try await makeAdminClient().updateToken("t1", insertValues: .set(rules))
         #expect(updated.insertValues == rules)
 
         StubProtocol.handler = { request in
@@ -795,7 +806,7 @@ struct AdminClientTests {
             try demand(body["insertValues"] is NSNull, "must be null: \(body)")
             return (200, Data((row + "}").utf8))
         }
-        let cleared = try await makeAdminClient().updateToken("t1", insertValues: .some(nil))
+        let cleared = try await makeAdminClient().updateToken("t1", insertValues: .clear)
         #expect(cleared.insertValues == nil)
     }
 
@@ -807,7 +818,7 @@ struct AdminClientTests {
             let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"owner":null}"#
             return (200, Data(row.utf8))
         }
-        let updated = try await makeAdminClient().updateToken("t1", tables: [], owner: .some(nil))
+        let updated = try await makeAdminClient().updateToken("t1", tables: [], owner: .clear)
         #expect(updated.owner == nil)
     }
 
@@ -819,7 +830,7 @@ struct AdminClientTests {
             let row = #"{"id":"t1","name":"ci","createdAt":5,"revoked":false,"owner":"alice"}"#
             return (200, Data(row.utf8))
         }
-        let updated = try await makeAdminClient().updateToken("t1", tables: [], owner: "alice")
+        let updated = try await makeAdminClient().updateToken("t1", tables: [], owner: .set("alice"))
         #expect(updated.owner == "alice")
     }
 
@@ -1337,9 +1348,21 @@ struct AdminClientTests {
         _ = try await client.createWebhook("app", options: CreateWebhookOptions(url: "https://x/hook"))
     }
 
+    @Test func editWebhookUnchangedLeavesTheTableFilterAlone() async throws {
+        StubProtocol.handler = { request in
+            let body = try jsonObjectBody(request)
+            try demand(Set(body.keys) == ["enabled"], "table must be absent: \(body)")
+            let row = #"{"id":7,"db":"app","url":"https://x/hook","events":["*"],"createdAt":9,"enabled":false}"#
+            return (200, Data(row.utf8))
+        }
+        _ = try await makeAdminClient().editWebhook(
+            "app", id: 7, options: WebhookEditOptions(table: .unchanged, enabled: false)
+        )
+    }
+
     @Test func editWebhookTriStatesTheTableFilter() async throws {
         let client = makeAdminClient()
-        // Some(Some) sets the filter; Some(nil) clears it via JSON null.
+        // .set sets the filter; .clear removes it via JSON null.
         StubProtocol.handler = { request in
             try demand(request.httpMethod == "PUT", "expected PUT")
             try demand(request.url?.path == "/admin/db/app/webhooks/7", "path mismatch")
@@ -1354,7 +1377,7 @@ struct AdminClientTests {
             )
         }
         var webhook = try await client.editWebhook(
-            "app", id: 7, options: WebhookEditOptions(table: .some("users"))
+            "app", id: 7, options: WebhookEditOptions(table: .set("users"))
         )
         #expect(webhook.table == "users")
         #expect(webhook.enabled)
@@ -1373,13 +1396,13 @@ struct AdminClientTests {
             )
         }
         webhook = try await client.editWebhook(
-            "app", id: 7, options: WebhookEditOptions(table: .some(nil))
+            "app", id: 7, options: WebhookEditOptions(table: .clear)
         )
         #expect(webhook.table == nil)
 
         StubProtocol.handler = { request in
             let body = try jsonObjectBody(request)
-            try demand(body["table"] == nil, "nil table must be omitted entirely: \(body)")
+            try demand(body["table"] == nil, "an unchanged table must be omitted: \(body)")
             try demand((body["rotateSecret"] as? Bool) == true, "rotateSecret mismatch: \(body)")
             return (
                 200,

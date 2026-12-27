@@ -74,6 +74,9 @@ public struct URLSessionWebSocketTransport: WebSocketTransport {
             with: url,
             protocols: subprotocol.map { [$0] } ?? []
         )
+        // URLSession fails the receive above 1 MiB by default, and the replay
+        // then asks for the same result again. The server sends up to 16 MiB.
+        task.maximumMessageSize = 64 << 20
         state.replaceTask(task)?.cancel(with: .normalClosure, reason: nil)
         task.resume()
         // No delegate is attached to the (possibly injected) session, so

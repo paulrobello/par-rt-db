@@ -11,8 +11,11 @@ public enum PresenceSnapshot: Equatable, Sendable {
     case pending
     /// The latest member list from a `presenceSnapshot`.
     case members([PresenceMember])
-    /// The server rejected the join (e.g. presence not enabled), or the
-    /// client refused a `state` it cannot encode (`.badRequest`).
+    /// The server rejected the join (e.g. presence not enabled) or a later
+    /// frame for the room (e.g. `.rateLimited`), or the client refused a
+    /// `state` it cannot encode or a frame over the server's 64 KiB limit
+    /// (`.badRequest`). After a successful join the
+    /// membership stands: a later delta or snapshot publishes `.members` again.
     case rejected(RtDbError)
 }
 
@@ -77,6 +80,11 @@ struct PresenceSink: Sendable {
         continuation.yield(snapshot)
     }
 
+    /// Yield `error` on the stream without replacing the latest snapshot.
+    func report(_ error: RtDbError) {
+        continuation.yield(.rejected(error))
+    }
+
     func finish() {
         continuation.finish()
     }
@@ -112,14 +120,17 @@ extension RtDbClient {
     /// Stopping the returned handle's stream stops listening but does NOT
     /// leave the room; call `leavePresence(room:)` for that, mirroring the TS
     /// client where the returned unsubscribe only removes the listener. A
-    /// `state` that cannot be encoded (a non-finite number) is not joined: the
-    /// returned handle is `.rejected` and its stream finishes.
+    /// `state` that cannot be encoded (a non-finite number), or a join over
+    /// the 64 KiB frame limit, is not joined: the returned handle is
+    /// `.rejected` and its stream finishes.
     public func presence(room: String, state: JSONValue? = nil) async -> PresenceHandle {
         let (stream, continuation) = AsyncStream<PresenceSnapshot>.makeStream(
             of: PresenceSnapshot.self, bufferingPolicy: .bufferingNewest(16)
         )
         let sink = PresenceSink(box: LatestPresenceBox(.pending), continuation: continuation)
-        if let error = Self.presenceEncodingError(.presence(room: room, state: state)) {
+        // A room name must fit the leave frame too, which is longer than the join.
+        if let error = Self.presenceRefusal(.presence(room: room, state: state))
+            ?? Self.presenceRefusal(.leavePresence(room: room)) {
             sink.deliver(.rejected(error))
             sink.finish()
             return PresenceHandle(box: sink.box, stream: stream)
@@ -148,7 +159,8 @@ extension RtDbClient {
         // replay that already joined skips. Best-effort — a failed send means
         // the session is dying; the entry stays registered and the next
         // session's replay covers it.
-        if let transport = currentTransport, self.state == .connected, sentPresenceRooms.insert(room).inserted {
+        if let transport = currentTransport, self.state == .connected, !replaying,
+           sentPresenceRooms.insert(room).inserted {
             await sendBestEffort(
                 "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
             )
@@ -178,7 +190,7 @@ extension RtDbClient {
     public func updatePresence(room: String, state: JSONValue, ttlMs: UInt64? = nil) async {
         guard var entry = presenceRooms[room] else { return }
         let update = ClientMessage.presenceState(room: room, state: state, ttlMs: ttlMs)
-        if let error = Self.presenceEncodingError(update) {
+        if let error = Self.presenceRefusal(update) {
             // Not stored in `latest`: the membership still stands, and deltas
             // fold only onto a `.members` view.
             for sink in entry.sinks {
@@ -190,8 +202,8 @@ extension RtDbClient {
         presenceRooms[room] = entry
         // Relay only while joined on this session (rust's Cmd::PresenceUpdate
         // arm checks `sent_rooms`).
-        if sentPresenceRooms.contains(room), let transport = currentTransport, self.state == .connected {
-            await sendBestEffort("presenceState", update, on: transport)
+        if sentPresenceRooms.contains(room) {
+            await sendControl("presenceState", update)
         }
     }
 
@@ -208,22 +220,23 @@ extension RtDbClient {
             }
         }
         presenceOrder.removeAll { $0 == room }
+        confirmedPresenceRooms.remove(room)
         // Only send leavePresence if this room was joined on this session
         // (rust's Cmd::PresenceLeave arm): a leave issued while disconnected
         // must not fire on the next session — the room was never joined there.
-        if sentPresenceRooms.remove(room) != nil, let transport = currentTransport, state == .connected {
-            await sendBestEffort("leavePresence", .leavePresence(room: room), on: transport)
+        if sentPresenceRooms.remove(room) != nil {
+            await sendControl("leavePresence", .leavePresence(room: room))
         }
     }
 
-    /// Checked before a state is cached: an unencodable one that reaches the
+    /// Checked before a state is cached: a refused one that reaches the
     /// replay reads as a dead socket on every session.
-    private static func presenceEncodingError(_ message: ClientMessage) -> RtDbError? {
+    private static func presenceRefusal(_ message: ClientMessage) -> RtDbError? {
         do {
-            _ = try frame(message)
+            try checkedFrame(message)
             return nil
         } catch {
-            return RtDbError(code: .badRequest, message: "presence state cannot be encoded: \(error)")
+            return error as? RtDbError
         }
     }
 
@@ -242,30 +255,18 @@ extension RtDbClient {
     /// mirroring the join path — a failed send means the session is dying
     /// and the next session's replay covers it.
     private func resendPresenceJoin(room: String) async {
-        guard let transport = currentTransport, state == .connected else { return }
-        await sendBestEffort(
-            "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
-        )
+        await sendControl("presence", .presence(room: room, state: presenceRooms[room]?.state))
     }
 
-    /// Replay `presence` join frames for every joined room, in join order,
-    /// each with the latest cached state (rust run_session's presence replay)
-    /// — the server lost this connection's presence on disconnect, so a
-    /// fresh join frame is required (not `presenceState`). Rooms already
-    /// joined on this session (a `presence` call that raced the replay) are
-    /// deduped via `sentPresenceRooms`. False when a send failed — the
-    /// session is dying; the caller returns `.reconnect` and the next session
-    /// replays again.
-    func replayPresenceRooms(on transport: any WebSocketTransport) async -> Bool {
+    /// The next joined room, in join order, without a join frame on this
+    /// session (the server lost this connection's presence on disconnect), with
+    /// its latest cached state; it is marked sent.
+    func nextPresenceFrame() -> ClientMessage? {
         for room in presenceOrder {
             guard let entry = presenceRooms[room], sentPresenceRooms.insert(room).inserted else { continue }
-            do {
-                try await transport.send(Self.frame(.presence(room: room, state: entry.state)))
-            } catch {
-                return false
-            }
+            return .presence(room: room, state: entry.state)
         }
-        return true
+        return nil
     }
 
     /// Route a `presenceSnapshot`/`presenceDelta`/`presenceErr` frame to its
@@ -283,6 +284,7 @@ extension RtDbClient {
             presenceRoom.latest = .members(members)
             presenceRoom.lastSeq = nil
             presenceRooms[room] = presenceRoom
+            confirmedPresenceRooms.insert(room)
             for sink in presenceRoom.sinks {
                 sink.deliver(.members(members))
             }
@@ -291,11 +293,19 @@ extension RtDbClient {
                 room: room, seq: seq, joined: joined, left: left, stateChanged: stateChanged
             )
         case let .presenceErr(room, error):
+            guard var presenceRoom = presenceRooms[room] else { return }
+            // After the join a refusal concerns one frame: replacing `latest`
+            // would stop the delta fold, which only applies to `.members`.
+            if confirmedPresenceRooms.contains(room) {
+                for sink in presenceRoom.sinks {
+                    sink.report(error)
+                }
+                return
+            }
             // The server rejected the join (e.g. presence not enabled).
             // Surface the error on the room's handles; the room stays
             // registered (rust keeps the map entry — a later snapshot can
             // still arrive if the server changes its mind).
-            guard var presenceRoom = presenceRooms[room] else { return }
             presenceRoom.latest = .rejected(error)
             presenceRooms[room] = presenceRoom
             for sink in presenceRoom.sinks {

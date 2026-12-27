@@ -45,39 +45,43 @@ extension RtDbClient {
             of: ChangeFeedBatch.self, throwing: Error.self, bufferingPolicy: .unbounded
         )
         let feedId = "feed-\(UUID().uuidString)"
+        // Replays fill in the cursor and the server's 16-character epoch, so
+        // size the frame at its largest.
+        do {
+            try Self.checkedFrame(.feedSubscribe(
+                feedId: feedId, since: Int64.max,
+                feedEpoch: feedEpoch ?? String(repeating: "0", count: 16), tables: tables
+            ))
+        } catch {
+            continuation.finish(throwing: error)
+            return stream
+        }
         feedStates[feedId] = ChangeFeedState(
             tables: tables, epoch: feedEpoch, lastSeq: since, continuation: continuation
         )
         continuation.onTermination = { [weak self] _ in
             Task { await self?.cancelFeed(feedId) }
         }
-        if let transport = currentTransport, state == .connected {
-            _ = await sendFeedSubscribe(feedId, on: transport)
+        if let transport = currentTransport, state == .connected, !replaying {
+            sentFeedIds.insert(feedId)
+            await sendBestEffort(
+                "feedSubscribe",
+                .feedSubscribe(feedId: feedId, since: since, feedEpoch: feedEpoch, tables: tables),
+                on: transport
+            )
         }
         return stream
     }
 
-    private func sendFeedSubscribe(_ feedId: String, on transport: any WebSocketTransport) async -> Bool {
-        guard let feed = feedStates[feedId] else { return true }
-        let message = ClientMessage.feedSubscribe(
-            feedId: feedId, since: feed.lastSeq, feedEpoch: feed.epoch, tables: feed.tables
-        )
-        do {
-            try await transport.send(Self.frame(message))
-            return true
-        } catch {
-            return false
+    /// The next live feed not yet subscribed on this session, with its resume
+    /// cursor; it is marked sent.
+    func nextFeedFrame() -> ClientMessage? {
+        for (feedId, feed) in feedStates where sentFeedIds.insert(feedId).inserted {
+            return .feedSubscribe(
+                feedId: feedId, since: feed.lastSeq, feedEpoch: feed.epoch, tables: feed.tables
+            )
         }
-    }
-
-    /// Re-send `feedSubscribe` for every live feed with its resume cursor (the
-    /// server dropped this connection's feeds on disconnect). False when a send
-    /// failed, so the caller reconnects.
-    func replayFeeds(on transport: any WebSocketTransport) async -> Bool {
-        for feedId in Array(feedStates.keys) {
-            guard await sendFeedSubscribe(feedId, on: transport) else { return false }
-        }
-        return true
+        return nil
     }
 
     func onFeedEvents(feedId: String, epoch: String, ops: [ChangeOp], head: Int64) async {
@@ -102,8 +106,8 @@ extension RtDbClient {
         if !fresh.isEmpty {
             feed.continuation.yield(ChangeFeedBatch(feedEpoch: epoch, ops: fresh, head: head))
         }
-        if let acked = ops.map(\.seq).max(), let transport = currentTransport, state == .connected {
-            await sendBestEffort("feedAck", .feedAck(feedId: feedId, seq: acked), on: transport)
+        if let acked = ops.map(\.seq).max() {
+            await sendControl("feedAck", .feedAck(feedId: feedId, seq: acked))
         }
     }
 
@@ -113,8 +117,8 @@ extension RtDbClient {
 
     private func cancelFeed(_ feedId: String) async {
         guard feedStates.removeValue(forKey: feedId) != nil else { return }
-        if let transport = currentTransport, state == .connected {
-            await sendBestEffort("feedUnsubscribe", .feedUnsubscribe(feedId: feedId), on: transport)
+        if sentFeedIds.remove(feedId) != nil {
+            await sendControl("feedUnsubscribe", .feedUnsubscribe(feedId: feedId))
         }
     }
 

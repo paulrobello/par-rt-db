@@ -166,7 +166,8 @@ extension RtDbClient {
     /// mints the wire queryId, the rest attach to it. The handle exists
     /// immediately (`.pending`); the first `queryUpdate` flips it to `.value`.
     /// While disconnected the shape is registered and (re)sent on the next
-    /// successful auth.
+    /// successful auth. Throws `.badRequest` when the query cannot be encoded
+    /// or its frame exceeds the server's 64 KiB limit.
     public func subscribe<T: Codable & Sendable>(
         _ query: Query,
         as _: T.Type = T.self
@@ -203,13 +204,15 @@ extension RtDbClient {
             subscriptionsByKey[key] = entry
         } else {
             let queryId = "sub-\(subCounter)"
+            try Self.checkedFrame(.subscribe(queryId: queryId, query: query))
             subCounter += 1
             subscriptionsByKey[key] = SubscriptionEntry(
                 queryId: queryId, query: query, refcount: 1, latest: .pending, sinks: [sink]
             )
             queryIdToKey[queryId] = key
             subscriptionOrder.append(key)
-            if let transport = currentTransport, state == .connected {
+            if let transport = currentTransport, state == .connected, !replaying {
+                sentQueryIds.insert(queryId)
                 // Best-effort: a failed send means the session is dying — the
                 // entry stays registered and the next session's replay covers
                 // it (the rust driver replays from `subs`, same as here).
@@ -249,9 +252,9 @@ extension RtDbClient {
         subscriptionsByKey.removeValue(forKey: key)
         queryIdToKey.removeValue(forKey: entry.queryId)
         subscriptionOrder.removeAll { $0 == key }
-        if let transport = currentTransport, state == .connected {
-            // Best-effort — the server drops the shape with the socket anyway.
-            await sendBestEffort("unsubscribe", .unsubscribe(queryId: entry.queryId), on: transport)
+        // Only a shape the server has heard of needs dropping.
+        if sentQueryIds.remove(entry.queryId) != nil {
+            await sendControl("unsubscribe", .unsubscribe(queryId: entry.queryId))
         }
     }
 
@@ -286,23 +289,15 @@ extension RtDbClient {
         }
     }
 
-    /// Replay `subscribe` frames for every live shape, in registration order
-    /// (rust run_session's subs replay). False when a send failed — the
-    /// session is dying; the caller returns `.reconnect` and the next session
-    /// replays again.
-    func replaySubscriptions(on transport: any WebSocketTransport) async -> Bool {
+    /// The next live shape, in registration order, not yet subscribed on this
+    /// session; it is marked sent.
+    func nextSubscribeFrame() -> ClientMessage? {
         for key in subscriptionOrder {
-            // A last-cancel may have dropped the shape mid-replay.
-            guard let entry = subscriptionsByKey[key] else { continue }
-            do {
-                try await transport.send(
-                    Self.frame(.subscribe(queryId: entry.queryId, query: entry.query))
-                )
-            } catch {
-                return false
-            }
+            guard let entry = subscriptionsByKey[key], sentQueryIds.insert(entry.queryId).inserted
+            else { continue }
+            return .subscribe(queryId: entry.queryId, query: entry.query)
         }
-        return true
+        return nil
     }
 
     // MARK: Optimistic updates (wiring for projectOptimisticUpdate)

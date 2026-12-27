@@ -131,6 +131,19 @@ and never redials. An `authErr` with any other code (rate limit, unknown
 database, unsupported protocol version, and so on) is transient: the client
 moves to `.reconnecting` and redials on the normal backoff.
 
+The reconnect backoff restarts from its base only after a session has stayed
+authenticated for 5 seconds, so a server that accepts and then drops is redialed
+at a growing delay.
+
+The server accepts frames up to 64 KiB. A larger call, subscription, presence
+join or update, or change feed is refused locally with `.badRequest` and is
+never registered or queued; an oversize token closes the client.
+
+The server closes a connection that sends more than 200 frames in 10 s, so the
+replay after a reconnect sends at most 150 per 11 s. A client with many
+subscriptions and queued calls takes several windows to catch up, and calls
+made meanwhile go out after the older ones.
+
 ```swift
 import ParRtDbClient
 import ParRtDbUI
@@ -199,6 +212,9 @@ Presence rooms (ENH-015): `presence(room:state:)` joins (or attaches to) a
 room and returns a `PresenceHandle` whose `current`/`stream` carry
 `PresenceSnapshot` — `.pending` until the first `presenceSnapshot`, then
 `.members([PresenceMember])`, or `.rejected` if the server refuses the join.
+A later `presenceErr` (for example `RATE_LIMITED` on a burst of updates) is
+yielded on `stream` as `.rejected` while the membership stands and `current`
+keeps the member list.
 Joined rooms replay with their freshest state on every reconnect;
 `updatePresence(room:state:ttlMs:)` broadcasts a new per-connection state
 (`ttlMs` heartbeats the state; nil means no expiry) and
@@ -498,6 +514,11 @@ if preview.schema.tables["tasks"] != nil {   // dry-run derives the shape, commi
 
 let metrics = try await admin.metrics()            // counters, gauges, latency percentiles
 let tokens = try await admin.listTokens("myapp")   // minted machine tokens
+
+// Partial updates that can clear a field take a FieldEdit: .unchanged (the
+// default), .clear (JSON null) or .set(value).
+_ = try await admin.updateToken(tokens[0].id, owner: .set("alice"))
+_ = try await admin.updateToken(tokens[0].id, owner: .clear)   // drops the owner scope
 ```
 
 The `Migration` builder queues every directive kind — `renameField`,
