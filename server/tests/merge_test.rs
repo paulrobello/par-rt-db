@@ -5,7 +5,7 @@
 //! Task 3: `merge::merge_users` orchestrates the per-db committer merges plus
 //! storage owner swap, session re-point, and the guarded anon-row delete.
 
-use crate::common::{test_state, wrap_test_db};
+use crate::common::{TestDb, include_in_merges, test_state, wrap_test_db};
 use rtdb_server::AppState;
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db;
@@ -47,10 +47,7 @@ fn owned_schema(unique_owner_title: bool) -> SchemaDef {
     .expect("parse owned schema")
 }
 
-async fn owned_db(
-    state: &Arc<AppState>,
-    unique_owner_title: bool,
-) -> anyhow::Result<crate::common::TestDb> {
+async fn owned_db(state: &Arc<AppState>, unique_owner_title: bool) -> anyhow::Result<TestDb> {
     let name = format!("t{}", uuid::Uuid::now_v7().simple());
     db::create_database(&state.pool, &name).await?;
     let db = wrap_test_db(name);
@@ -197,6 +194,121 @@ fn computed_owner_schema() -> SchemaDef {
     .expect("parse computed owner schema")
 }
 
+/// The default scope is every registered database. Runs on its own Postgres
+/// database, where no other test's databases exist to be visited.
+#[tokio::test]
+async fn merge_users_without_a_scope_walks_every_registered_database() -> anyhow::Result<()> {
+    let pg_db = format!("t{}", uuid::Uuid::now_v7().simple());
+    let mut config = crate::common::test_config();
+    let base_url = config.database_url.trim_end_matches('/').to_string();
+    let server = &base_url[..base_url.rfind('/').expect("database url has a path")];
+    let base_pool = crate::common::test_pool(&base_url).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{pg_db}\"")))
+        .execute(&base_pool)
+        .await?;
+
+    let result: anyhow::Result<()> = async {
+        config.database_url = format!("{server}/{pg_db}");
+        config.merge_scope = Default::default();
+        let pool = crate::common::test_pool(&config.database_url).await?;
+        db::bootstrap(&pool).await?;
+        let state = AppState::new(pool, config, crate::common::test_hot());
+        let names = [1, 2].map(|_| format!("t{}", uuid::Uuid::now_v7().simple()));
+        for name in &names {
+            db::create_database(&state.pool, name).await?;
+            push_schema(&state.pool, name, owned_schema(false)).await?;
+        }
+        for (uid, is_anon) in [("anon_all", true), ("real_all", false)] {
+            sqlx::query(
+                "INSERT INTO rtdb_auth.users (id, login, anonymous, created_at) \
+                 VALUES ($1, $1, $2, $3)",
+            )
+            .bind(uid)
+            .bind(is_anon)
+            .bind(db::now_ms())
+            .execute(&state.pool)
+            .await?;
+        }
+
+        let report = rtdb_server::merge::merge_users(&state, "anon_all", "real_all").await?;
+
+        let mut walked: Vec<&String> = report.dbs.keys().collect();
+        walked.sort();
+        assert_eq!(walked, names.iter().collect::<Vec<_>>());
+        state
+            .background
+            .shutdown(std::time::Duration::from_secs(5))
+            .await;
+        state.pool.close().await;
+        Ok(())
+    }
+    .await;
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE \"{pg_db}\" WITH (FORCE)"
+    )))
+    .execute(&base_pool)
+    .await?;
+    result
+}
+
+/// Tests share one Postgres. A merge that visits another test's database starts
+/// its committer here, and with it that database's scheduler.
+#[tokio::test]
+async fn merge_users_in_a_test_touches_only_databases_the_test_created() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let own = owned_db(&state, false).await?;
+    // Another test's database: registered without joining this test's merge
+    // scope, and seeded through its own state so `state` never spawns it.
+    let other_state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&other_state.pool, &name).await?;
+    let other = TestDb(name);
+    push_schema(&other_state.pool, &other, owned_schema(false)).await?;
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    let (anon, real) = (format!("anon_{id}"), format!("real_{id}"));
+    for (uid, is_anon) in [(&anon, true), (&real, false)] {
+        sqlx::query(
+            "INSERT INTO rtdb_auth.users (id, login, anonymous, created_at) \
+             VALUES ($1, $1, $2, $3)",
+        )
+        .bind(uid)
+        .bind(is_anon)
+        .bind(db::now_ms())
+        .execute(&state.pool)
+        .await?;
+    }
+    for (writer, target) in [(&state, &own), (&other_state, &other)] {
+        writer
+            .realtime
+            .committers
+            .mutate(
+                target,
+                None,
+                insert_doc(
+                    "docs",
+                    json!({ "title": "a", "owner": anon, "editors": [] }),
+                ),
+                PrincipalCtx::bypass(),
+            )
+            .await?;
+    }
+
+    let report = rtdb_server::merge::merge_users(&state, &anon, &real).await?;
+
+    let mut touched = Vec::new();
+    for name in db::list_databases(&state.pool).await? {
+        if state.realtime.committers.is_spawned(&name).await {
+            touched.push(name);
+        }
+    }
+    assert_eq!(touched, vec![own.as_str().to_string()]);
+    assert_eq!(report.dbs.keys().collect::<Vec<_>>(), vec![own.as_str()]);
+    assert_eq!(owned_doc_count(&state.pool, &own, &real).await, 1);
+    assert_eq!(owned_doc_count(&state.pool, &other, &anon).await, 1);
+    Ok(())
+}
+
 /// `merge::merge_users` iterates every `rtdb_auth.databases` row. Aborted test
 /// runs leak rows whose backing schema is gone (RAII never fires on SIGKILL),
 /// and each stale row cost a full committer spawn plus ensure-table DDL round
@@ -246,10 +358,8 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
         Ok(())
     }
 
-    // The regression guard is a DIFFERENTIAL, not a wall-clock: a full merge
-    // legitimately costs real work per LIVE sibling-test db (spawns, schema
-    // scans, storage swaps) and that cost swings with machine load and
-    // parallel-test population. Run the same merge twice — baseline before
+    // The regression guard is a DIFFERENTIAL, not a wall-clock: the cost of
+    // one merge swings with machine load. Run the same merge twice — baseline before
     // the stale rows exist, then with 50 of them — and bound only the DELTA.
     // Pre-fix each stale row cost a committer spawn + failed DDL round trips
     // (~0.2–0.3s each, and worse: its INTERNAL error aborted the whole
@@ -303,10 +413,13 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
 
         // 50 leaked-row shapes: registry rows whose `db_<name>` schema does
         // not exist. Inserted directly (never via create_database) and NOT
-        // wrapped in TestDb — they have nothing to drop.
+        // wrapped in TestDb — they have nothing to drop. They must be in the
+        // merge scope, or the walk never reaches the schema-less skip.
         for i in 0..50 {
+            let stale = format!("stale{i}{}", &suffix[..10]);
+            include_in_merges(&stale);
             sqlx::query("INSERT INTO rtdb_auth.databases (name, created_at) VALUES ($1, $2)")
-                .bind(format!("stale{i}{}", &suffix[..10]))
+                .bind(stale)
                 .bind(db::now_ms())
                 .execute(&state.pool)
                 .await?;
@@ -335,10 +448,7 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
         )
     });
 
-    // The real db was still merged and reported. Sibling tests run in
-    // parallel against the shared registry and their live dbs legitimately
-    // appear (as zero-restamp entries) — but no STALE name may: nothing is
-    // restamped in a schema-less db.
+    // The real db was still merged and reported; no schema-less one was.
     assert!(report.dbs.contains_key(db.as_str()));
     assert!(
         report.dbs.keys().all(|name| !name.starts_with("stale")),
@@ -350,6 +460,15 @@ async fn merge_users_skips_stale_registry_rows_without_paying_a_committer_spawn(
         report.sessions_repointed, 0,
         "the anon rows were created directly, not via sessions"
     );
+
+    // The timing above cannot see a cheap spawn; this can.
+    for i in 0..50 {
+        let stale = format!("stale{i}{}", &suffix[..10]);
+        assert!(
+            !state.realtime.committers.is_spawned(&stale).await,
+            "{stale} has no schema and must not get a committer"
+        );
+    }
 
     // Clean up: these rows were inserted outside RAII on purpose.
     sqlx::query("DELETE FROM rtdb_auth.databases WHERE name LIKE $1")
@@ -693,11 +812,10 @@ async fn merge_users_publishes_committed_restamps_when_it_aborts_mid_way() -> an
 async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -> anyhow::Result<()>
 {
     // This test deliberately leaves a registered db with a broken physical
-    // table (RENAME) while the db stays alive. On the shared test PG database
-    // that state is visible to every concurrently-running orchestrator test
-    // (merge_users walks ALL registered dbs) and could leak via the async
-    // cleanup worker — so it runs on its own throwaway PG database, dropped
-    // synchronously before the test returns.
+    // table (RENAME) while the db stays alive. A merge from a build without a
+    // merge scope walks every registered db on the shared test Postgres, and
+    // the broken one could leak via the async cleanup worker — so it runs on
+    // its own throwaway PG database, dropped synchronously before return.
     let pg_db = format!("t{}", uuid::Uuid::now_v7().simple());
     let base_url = std::env::var("RTDB_TEST_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".into());
@@ -718,6 +836,7 @@ async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -
     let result: anyhow::Result<()> = async {
         let name = format!("t{}", uuid::Uuid::now_v7().simple());
         db::create_database(&state.pool, &name).await?;
+        include_in_merges(&name);
         let db = name;
         // BTreeMap order: "alpha" merges (and commits) before "beta"'s scan fails.
         let schema: SchemaDef = serde_json::from_value(json!({

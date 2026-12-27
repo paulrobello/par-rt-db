@@ -2,8 +2,8 @@
 //! fields from a table def, the doc rewrite, and the cross-database
 //! orchestration. See docs/superpowers/specs/2026-08-14-anon-merge-design.md.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::RtDbError;
 use crate::query::FilterExpr;
@@ -211,6 +211,29 @@ pub struct MergeReport {
     pub anon_deleted: bool,
 }
 
+/// Which registered databases [`merge_users`] walks: all of them, always, in
+/// a server build. Tests share one Postgres and a merge starts a database's
+/// scheduler in the calling process, so test builds can narrow it. No
+/// environment variable or request may set this.
+#[derive(Clone, Debug, Default)]
+pub struct MergeScope(Option<Arc<Mutex<BTreeSet<String>>>>);
+
+impl MergeScope {
+    /// Only the registered databases also named in `names`, read at merge time.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn limited_to(names: Arc<Mutex<BTreeSet<String>>>) -> Self {
+        Self(Some(names))
+    }
+
+    fn narrow(&self, registered: &mut Vec<String>) {
+        if let Some(names) = &self.0 {
+            let names = names.lock().unwrap_or_else(PoisonError::into_inner);
+            registered.retain(|db| names.contains(db));
+        }
+    }
+}
+
 /// Anon→real merge, crash-safe by ordering (spec §"Merge order"):
 /// 1. document re-stamps per db, each inside that db's committer turn;
 /// 2. storage blob owner swap per db (direct SQL — storage bypasses the
@@ -271,7 +294,8 @@ pub async fn merge_users(
     }
 
     let mut report = MergeReport::default();
-    let dbs = crate::db::list_databases(&state.pool).await?;
+    let mut dbs = crate::db::list_databases(&state.pool).await?;
+    state.config.merge_scope.narrow(&mut dbs);
     // Skip registry rows whose backing schema is gone before touching the
     // committer. Such rows leak from aborted runs (RAII never fires on
     // SIGKILL) or from a schema dropped outside `delete-db`, and per stale

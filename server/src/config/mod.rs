@@ -71,6 +71,8 @@ pub enum LogFormat {
 /// `rtdb_config` row.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Not read from the environment. See [`crate::merge::MergeScope`].
+    pub merge_scope: crate::merge::MergeScope,
     pub port: u16,            // RTDB_PORT, default 8300
     pub database_url: String, // RTDB_DATABASE_URL (required)
     pub admin_key: String,    // RTDB_ADMIN_KEY (required)
@@ -321,6 +323,7 @@ const DEFAULT_LISTENER_DOWN_DEGRADED_MS: u64 = 30_000;
 impl Default for Config {
     fn default() -> Self {
         Self {
+            merge_scope: crate::merge::MergeScope::default(),
             port: 8300,
             database_url: String::new(),
             admin_key: String::new(),
@@ -776,6 +779,7 @@ impl Config {
         )?;
 
         Ok(Self {
+            merge_scope: crate::merge::MergeScope::default(),
             port,
             database_url,
             admin_key,

@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rtdb_server::config::HotConfig;
+use rtdb_server::merge::MergeScope;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::{
     AppState, build_router,
@@ -209,8 +212,25 @@ pub fn unique_instance_id(label: &str) -> String {
     format!("{label}-{suffix}")
 }
 
+thread_local! {
+    /// The databases this test thread created. `merge_users` from a state built
+    /// on this thread walks only these.
+    static OWN_DBS: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+}
+
+/// Lets this test's merges walk `name`. `fresh_db` and `wrap_test_db` already
+/// call it; only a database registered without them needs it.
+pub fn include_in_merges(name: &str) {
+    OWN_DBS.with(|dbs| {
+        dbs.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_string());
+    });
+}
+
 pub fn test_config() -> Config {
     Config {
+        merge_scope: OWN_DBS.with(|dbs| MergeScope::limited_to(dbs.clone())),
         port: 0,
         admin_key: "test-admin-key".into(),
         public_url: "http://localhost:0".into(),
@@ -647,6 +667,7 @@ pub async fn fresh_db(state: &Arc<AppState>) -> TestDb {
         .expect("push kanban schema");
 
     ensure_cleanup_worker(&state.config.database_url);
+    include_in_merges(&name);
     TestDb(name)
 }
 
@@ -782,6 +803,7 @@ impl Drop for TestDb {
 /// because it needs a non-kanban schema or a bare (schema-less) database.
 pub fn wrap_test_db(name: String) -> TestDb {
     ensure_cleanup_worker(&test_config().database_url);
+    include_in_merges(&name);
     TestDb(name)
 }
 
