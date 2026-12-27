@@ -231,6 +231,19 @@ async fn invalid_json_never_echoes_parser_text() -> anyhow::Result<()> {
     }
     assert!(generic > 40, "only {generic} routes parsed the body");
 
+    // This route decodes through `serde_json::Value` first, so the sweep above
+    // would not notice if its message drifted from the common one.
+    let resp = client
+        .patch(format!("http://{addr}/admin/token/no-such-id"))
+        .bearer_auth("test-admin-key")
+        .header(CONTENT_TYPE, "application/json")
+        .body("{\"tables\":")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["message"], "invalid JSON body", "{body}");
+
     // A well-formed body still learns which field is wrong.
     let resp = client
         .post(format!("http://{addr}/api/query"))

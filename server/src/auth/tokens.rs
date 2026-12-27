@@ -160,8 +160,10 @@ pub async fn validate_token_restrictions(
     }
     for (table, rule) in insert_values.into_iter().flatten() {
         // A rule keyed by a name that no longer exists would restrict nothing.
-        // Should a later rename or drop strand one anyway, authorization
-        // fails closed (`txn::authorize_txn_inserts`).
+        // Migrate and schema restore move or remove a rule with its table. A
+        // rule stranded anyway (by an older server, or a PATCH racing a rename
+        // or another PATCH, since none of this is locked) fails closed at
+        // authorization (`txn::authorize_txn_inserts`).
         if tables.is_empty() {
             return Err(RtDbError::bad_request(
                 "insertValues needs an explicit tables list that names every ruled table: \

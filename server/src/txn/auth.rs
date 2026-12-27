@@ -291,9 +291,10 @@ pub(crate) fn authorize_txn_inserts(
     let Some(rules) = &ctx.insert_values else {
         return Ok(());
     };
-    // A rule whose table is off the allowlist was stranded by a table rename or
-    // drop. Its rows may now live under another name, so every table declaring
-    // the ruled field is closed to writes until the token is re-PATCHed.
+    // A rule whose table is off the allowlist is stranded (see
+    // `auth::tokens::validate_token_restrictions`). Its rows may now live under
+    // another name, so every table declaring the ruled field is closed to
+    // writes until the token is re-PATCHed.
     let orphaned: Vec<&str> = rules
         .iter()
         .filter(|(table, _)| !ctx.tables.as_ref().is_some_and(|t| t.contains(table)))

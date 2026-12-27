@@ -661,8 +661,10 @@ or `[]` (no restriction). `field` must be declared and written by the
 caller: not computed, `autoIncrementField` or `updatedAtField`. If a later schema push makes it
 one of those, or drops it, inserts on that table are refused.
 
-A token whose rule names a table missing from its `tables` (a table rename or drop left it
-behind) is refused every write to tables that declare the ruled field, until the rule is
+A table rename carries its rule and a drop removes it. A token whose rule names a table
+missing from its `tables` (left behind by an earlier server version, or by a `PATCH` racing a
+rename or another `PATCH`) is
+refused every write to tables that declare the ruled field, until the rule is
 replaced with `PATCH /admin/token/{tokenId}`. Reads and other tables keep working.
 
 The list lives on the token itself: set it with `POST /admin/mint-token` or
