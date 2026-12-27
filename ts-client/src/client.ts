@@ -214,14 +214,13 @@ interface Subscription {
 
 /**
  * One `presence()` join. Calling it stops listening without leaving the room.
- * After a refused join it does nothing.
+ * Once the room has been left altogether it does nothing.
  */
 export interface PresenceHandle {
   (): void;
   /**
-   * Stops listening and releases this join only, once. Unlike
-   * `leavePresence(room)`, it cannot release a join made after this one was
-   * refused. The room is left with its last join.
+   * Stops listening and releases this join only, once, so calling it again
+   * never releases another caller's. The room is left with its last join.
    */
   leave(): void;
 }
@@ -261,13 +260,16 @@ export class RtDbClient {
    * registered set for `msg.room`, mirroring how `subsById` routes `queryUpdate`
    * to per-`queryId` handlers. `leavePresence` drops the whole set (the server
    * stops sending snapshots for that room once the connection has left). */
-  private readonly presenceListeners = new Map<string, Set<(members: PresenceMember[]) => void>>();
+  private readonly presenceListeners = new Map<
+    string,
+    Holders<(members: PresenceMember[]) => void>
+  >();
   /** Joined rooms + their last state, so `flushOnAuth` can re-send every join
    * after a reconnect/authOk — mirroring how `subsByKey` re-sends `subscribe`
    * frames. A `leavePresence` removes the entry; an `updatePresence` updates
    * the cached state so a reconnect re-joins with the latest, not the original. */
   private readonly joinedRooms = new Map<string, unknown>();
-  private readonly presenceErrorListeners = new Map<string, Set<(err: RtDbError) => void>>();
+  private readonly presenceErrorListeners = new Map<string, Holders<(err: RtDbError) => void>>();
   /** Rooms this session has had a snapshot for, so their join is known good. */
   private readonly confirmedRooms = new Set<string>();
   /** Rooms with a `presenceErr` before any snapshot, which may have refused the
@@ -799,7 +801,7 @@ export class RtDbClient {
    * before the first snapshot may have refused the join, or only an update sent
    * right behind it: a snapshot that still arrives is delivered as usual,
    * `leavePresence` still leaves, the room is not replayed on reconnect, and the
-   * next `presence` call for it starts over, detaching the earlier handles. A
+   * next `presence` call for it sends a new join that earlier handles share. A
    * later one (a rate-limited `updatePresence`) leaves the membership and the
    * member list as they are.
    *
@@ -817,50 +819,34 @@ export class RtDbClient {
   ): PresenceHandle {
     // A join without state keeps what this connection already published: the
     // server would otherwise set it to null for every member.
-    const refused = this.refusedRooms.has(room);
-    const published = state === undefined && !refused ? this.joinedRooms.get(room) : state;
+    const published = state === undefined ? this.joinedRooms.get(room) : state;
     assertFrameFits({ type: "presence", room, state: published });
-    if (refused) {
-      this.dropRoom(room);
-    }
+    this.refusedRooms.delete(room);
     this.joinedRooms.set(room, published);
     this.presenceRefcounts.set(room, (this.presenceRefcounts.get(room) ?? 0) + 1);
     if (onUpdate) {
-      let set = this.presenceListeners.get(room);
-      if (!set) {
-        set = new Set();
-        this.presenceListeners.set(room, set);
-      }
-      set.add(onUpdate);
+      hold(this.presenceListeners, room, onUpdate);
     }
     if (onError) {
-      let set = this.presenceErrorListeners.get(room);
-      if (!set) {
-        set = new Set();
-        this.presenceErrorListeners.set(room, set);
-      }
-      set.add(onError);
+      hold(this.presenceErrorListeners, room, onError);
     }
-    // Changes each time the room's joins are all discarded (the last leave, or a
-    // refused join), after which this handle holds nothing.
+    // Changes each time the room is left altogether, after which this handle
+    // holds nothing.
     const epoch = this.roomDrops.get(room) ?? 0;
     if (this.authState === "authenticated") {
       this.send({ type: "presence", room, state: published });
     }
+    let stopped = false;
     const off = () => {
-      if ((this.roomDrops.get(room) ?? 0) !== epoch) {
+      if (stopped || (this.roomDrops.get(room) ?? 0) !== epoch) {
         return;
+      }
+      stopped = true;
+      if (onUpdate) {
+        release(this.presenceListeners, room, onUpdate);
       }
       if (onError) {
-        this.presenceErrorListeners.get(room)?.delete(onError);
-      }
-      const set = this.presenceListeners.get(room);
-      if (!set) {
-        return;
-      }
-      set.delete(onUpdate as (members: PresenceMember[]) => void);
-      if (set.size === 0) {
-        this.presenceListeners.delete(room);
+        release(this.presenceErrorListeners, room, onError);
       }
     };
     let left = false;
@@ -905,9 +891,8 @@ export class RtDbClient {
    *  state on the final detach so a buffered pre-auth join does not replay after
    *  the caller has left.
    *
-   *  It names only the room, so after a refused join it releases whichever join
-   *  came next. A caller whose join may have been refused uses the `leave()` of
-   *  its own {@link PresenceHandle} instead. */
+   *  It names only the room, so a repeated call releases another caller's join.
+   *  The `leave()` of a {@link PresenceHandle} releases its own, once. */
   leavePresence(room: string): void {
     const count = this.presenceRefcounts.get(room) ?? 0;
     if (count > 1) {
@@ -1502,7 +1487,7 @@ export class RtDbClient {
       this.onPresenceDelta(msg.room, msg.seq, msg.joined, msg.left, msg.stateChanged);
       return;
     }
-    const listeners = [...(this.presenceErrorListeners.get(msg.room) ?? [])];
+    const listeners = [...(this.presenceErrorListeners.get(msg.room)?.keys() ?? [])];
     // With a snapshot the membership stands. Without one it may or may not.
     if (this.joinedRooms.has(msg.room) && !this.confirmedRooms.has(msg.room)) {
       this.refusedRooms.add(msg.room);
@@ -1585,7 +1570,7 @@ export class RtDbClient {
   private notifyPresence(room: string, members: PresenceMember[]): void {
     const set = this.presenceListeners.get(room);
     if (set) {
-      for (const fn of set) {
+      for (const fn of set.keys()) {
         isolate(() => fn(members));
       }
     }
@@ -2046,6 +2031,28 @@ export class RtDbClient {
     this.pruneSendTimes();
     this.sentAt.push(this.now());
     this.socket?.send(JSON.stringify(message));
+  }
+}
+
+/** A room's callbacks, each with the number of handles holding it. */
+type Holders<F> = Map<F, number>;
+
+function hold<F>(rooms: Map<string, Holders<F>>, room: string, callback: F): void {
+  const holders: Holders<F> = rooms.get(room) ?? new Map();
+  holders.set(callback, (holders.get(callback) ?? 0) + 1);
+  rooms.set(room, holders);
+}
+
+function release<F>(rooms: Map<string, Holders<F>>, room: string, callback: F): void {
+  const holders = rooms.get(room);
+  const count = holders?.get(callback);
+  if (!holders || count === undefined) {
+    return;
+  }
+  if (count > 1) {
+    holders.set(callback, count - 1);
+  } else if (holders.delete(callback) && holders.size === 0) {
+    rooms.delete(room);
   }
 }
 

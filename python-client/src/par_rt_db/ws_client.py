@@ -236,6 +236,10 @@ class _PresenceRoom:
     #: A ``presenceErr`` came before any snapshot, refusing the join or only a
     #: frame behind it: kept, not replayed, and joined afresh by the next join.
     failed: bool = False
+    #: Counts those errors, so an iterator waiting through one still ends when
+    #: the next join has already cleared ``failed``.
+    failures: int = 0
+    failure: RtDbError | None = None
     #: Last ``presenceDelta`` ``seq`` folded into ``members`` (``None`` = no
     #: delta applied since the latest snapshot). A gap signals a missed delta:
     #: the folded list is dropped and the room re-joined to force a fresh
@@ -1220,16 +1224,21 @@ class RtDbClient:
             return Presence(self, _PresenceRoom(room=room, closed=True))
         _check_frame_size(_presence_join_frame(room, state))
         rm = self._presence_by_room.get(room)
-        if rm is None or rm.failed:
+        join = rm is None or rm.failed
+        if rm is None:
             rm = _PresenceRoom(room=room, join_state=state)
             self._presence_by_room[room] = rm
-            if self._state is ConnectionState.CONNECTED:
-                rm.joined = True
-                self._post_membership(room, _presence_join_frame(room, state))
         elif state is not None:
             # Refresh the cached join state so a reconnect replays the freshest
             # value (parity with rust-client/ts-client on re-join).
             rm.join_state = state
+        if join:
+            # A marked room keeps its entry: earlier handles share the new join.
+            rm.failed = rm.joined = False
+            rm.error = None
+            if self._state is ConnectionState.CONNECTED:
+                rm.joined = True
+                self._post_membership(room, _presence_join_frame(room, rm.join_state))
         rm.handle_count += 1
         return Presence(self, rm)
 
@@ -1329,6 +1338,8 @@ class RtDbClient:
             _logger.warning("ws presence error for room %s: %s", rm.room, rm.error)
             return
         rm.failed = True
+        rm.failures += 1
+        rm.failure = rm.error
         self._notify_presence(rm)
 
     def _decref_presence(self, room: _PresenceRoom) -> None:
@@ -1652,17 +1663,21 @@ class Presence:
         if self._closed:
             raise StopAsyncIteration
         async with room.cond:
+            failures = room.failures
             while (
                 not self._closed
                 and room.version <= self._iter_version
+                and room.failures == failures
                 and not room.failed
                 and not room.closed
             ):
                 await room.cond.wait()
         if self._closed or room.closed:
             raise StopAsyncIteration
-        if room.failed and room.error is not None:
-            error = room.error
+        error = room.error if room.failed else None
+        if room.failures != failures:
+            error = room.failure
+        if error is not None:
             # The server may still hold the membership: ending must release it.
             self.leave()
             raise error

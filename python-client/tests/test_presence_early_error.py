@@ -59,7 +59,7 @@ async def test_a_marked_room_is_not_replayed_and_a_new_join_starts_over():
     client, _ = build([first, second], now=clock.now, sleep=clock.sleep)
     try:
         await up(client, first)
-        client.presence("r", "bad")
+        first_join = client.presence("r", "bad")
         await first.deliver(REFUSED)
         await settle()
         await first.close(1006)
@@ -69,11 +69,14 @@ async def test_a_marked_room_is_not_replayed_and_a_new_join_starts_over():
         assert frames(second, "presence") == []
         later = client.presence("r")
         await settle()
-        assert frames(second, "presence") == [{"type": "presence", "room": "r"}]
+        assert frames(second, "presence") == [{"type": "presence", "room": "r", "state": "bad"}]
         await second.deliver(SNAPSHOT)
         await settle()
         assert later.current()
         later.leave()
+        await settle()
+        assert frames(second, "leavePresence") == []
+        first_join.leave()
         await settle()
         assert len(frames(second, "leavePresence")) == 1
     finally:

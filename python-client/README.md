@@ -289,8 +289,10 @@ including a join made after yours was refused.
 
 A `presenceErr` before a room's first snapshot may mean the join was refused, or
 only that an update sent right behind it was. It shows in `.error()`, the room is
-not replayed on reconnect, the next `presence()` call for it sends a fresh join,
-and a snapshot that still arrives clears it. An `async for` waiting at that point
+not replayed on reconnect, the next `presence()` call for it sends a new join,
+and a snapshot that still arrives clears it. Earlier handles stay attached to the
+new join and count until released. A join without `state` keeps the published
+state, so pass a new `state` if the old one caused the refusal. An `async for` waiting at that point
 raises the error and releases its handle's join, leaving the room if no other
 handle holds it. A later `presenceErr` shows in `.error()` until the next
 snapshot and the room stays joined. Cancelling a call that has not been sent withdraws it.

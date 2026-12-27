@@ -692,17 +692,19 @@ Outside React, `presence(room, state, onUpdate, onError)` reports every
 `presenceErr` to `onError`. Before the first snapshot it may mean the join was
 refused, or only that an update sent right behind it was: a snapshot that still
 arrives is delivered, `leave()` and `leavePresence(room)` still leave, the room
-is not replayed on reconnect, and the next `presence` call for it sends a fresh
-join and detaches the earlier handles. Afterwards (a rate-limited
+is not replayed on reconnect, and the next `presence` call for it sends a new
+join. Earlier handles stay attached and receive its snapshots, and each still
+counts until it is released. As with any second join, one without `state` keeps
+the published state, so pass a new `state` if the old one caused the refusal. Afterwards (a rate-limited
 `updatePresence`, say) the membership and member list stay. Joining again without `state` keeps
 the state already published. The hook's `leavePresence()` releases only that
 component's join.
 
 `presence()` returns a `PresenceHandle`: calling it stops listening, and its
 `leave()` also releases that join, once. The room is left with its last join.
-`leavePresence(room)` names only the room, so after a refused join it releases
-whichever join came next. Use `leave()` wherever a join can be refused or a room
-is shared.
+`leavePresence(room)` names only the room, so a repeated call releases another
+caller's join. Use `leave()` wherever a room is shared. A join that got an early
+`presenceErr` still counts until it is released.
 
 `InMemoryRtDbClient` mirrors `PresenceRooms` so app-level presence flows are
 exercisable in unit tests with no network. See FEATURE_MATRIX #25 and the

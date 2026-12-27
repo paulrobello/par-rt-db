@@ -140,9 +140,12 @@ describe("an early presenceErr", () => {
     expect(next.of("presence")).toEqual([]);
     const seen: unknown[] = [];
     client.presence("r", undefined, (m) => seen.push(m));
-    expect(next.of("presence")).toEqual([{ type: "presence", room: "r" }]);
+    expect(next.of("presence")).toEqual([{ type: "presence", room: "r", state: "bad" }]);
     next.deliver(snapshot);
     expect(seen).toEqual([members]);
+    // Both joins count, as two ordinary joins of one room do.
+    client.leavePresence("r");
+    expect(next.of("leavePresence")).toEqual([]);
     client.leavePresence("r");
     expect(next.of("leavePresence").length).toBe(1);
   });
