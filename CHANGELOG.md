@@ -15,6 +15,52 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Tokens left with a stale insert rule are refused writes.** Renaming a table on 1.1.4 left a token's `insertValues` rule under the old name. Such a token is now refused every write to tables that declare the ruled field until the rule is replaced with `PATCH /admin/token/{tokenId}`. Before upgrading, look for tokens whose rule names a table missing from their `tables`.
+- **Revoked and narrowed tokens stop their stored work.** Workflows are re-checked before every step, and jobs scheduled by a fired job are now covered too. A run or job stored before the upgrade without a token id keeps running, so cancel it by hand if its token must no longer write.
+- **Overdue scheduled work runs right after the first boot.** Databases that no client has written to since an earlier restart may hold overdue jobs and sleeping workflows. They now start on their own: a one-shot job runs once, and a recurring job runs once with the skipped runs added to `missedCount`. Cancel jobs you no longer want before upgrading. Under `RTDB_MULTI_INSTANCE`, each such database holds a lease connection from boot.
+- **Mixed versions and rollback**: the unique index behind upload deduplication is dropped at boot, so a 1.1.4 server on an upgraded database answers streamed uploads with a 500. Upgrade all replicas together.
+- **The `rtdb.audit_log` table is created at every boot**, also with auditing off. The server does not start if it cannot create it.
+- **Reinstall `deploy/parrtdb-offsite-backup.sh`** on the host that runs it. Its first run claims `DEST_DIR` for this deployment (`DEPLOYMENT_ID`, default the host name).
+
+### Changed
+
+- **Breaking, Swift admin client**: `updateToken(owner:insertValues:)` and `WebhookEditOptions.table` take a `FieldEdit` (`.unchanged`, `.clear`, `.set(value)`). A nil variable used to clear the restriction silently.
+- **Swift client no longer resends a call whose send failed** unless it is a mutation with an idempotency key. It fails with `connection closed before acknowledgment`, because the server may already have run it.
+- **`changes()` without `since` starts at the oldest retained op** in the TypeScript, Python, Swift and Kotlin clients. They used to send `since=0`, which answers `CURSOR_EXPIRED` once the log has been trimmed. Go adds `ChangesFrom` and `AdminChangesFrom`, Rust adds `changes_from`. In TypeScript, `feed.cursor` is `undefined` until the first page. The Kotlin JVM signatures changed, so recompile callers.
+- **A heartbeat of zero disables the heartbeat** in every client. Go, Kotlin and Rust used to fail or misbehave.
+- **Token create and `PATCH` refuse insert rules that can never match**: a field whose type cannot hold a string, a value the type cannot hold, and `autoIncrementField` or `updatedAtField`. Rules without an explicit `tables` list get their own message.
+- **Schema restore refuses with 400** when a stored value does not fit the restored type. A migration that renames onto a name differing only in case from another table or field is also a 400, in the server and in all six in-memory engines.
+- **Uploads and downloads that stall for 60 seconds are dropped.**
+
+### Security
+
+- **Bulk delete applies the token's owner scope**: an owner-scoped token could delete rows in tables without an `ownerField`, and other owners' rows through cascades.
+- **`cancelSchedule` and `cancelWorkflow` steps check the creator and the token's scope**, as the cancel routes do. They could cancel anyone's work.
+- **Insert rules follow migrations**: `renameTable` left the renamed table unrestricted. Renames now carry the rule, and dropped tables remove it.
+- **Insert rules hold in three more cases**: when the ruled field becomes computed or server-stamped, when a token sets an expiry that would delete ruled rows, and when an external worker claims a job it may not finish.
+- **Stored work is checked against its token's current rights**: every workflow step, jobs created by a fired job, and jobs of a token that later gained an `owner`.
+
+### Fixed
+
+- **Scheduled jobs, workflows and TTL expiry survive a restart**: a database's background tasks started only when a client wrote to it, so a cron on a quiet database stopped at every deploy, and so did the work of a replica that died. The server now looks for such databases at boot and every `RTDB_WAKE_SWEEP_INTERVAL_SECS` (default 60, 0 turns it off).
+- **Slow uploads and downloads no longer block a database**: one stalled streamed upload stopped every write, and enough unread downloads of a large file, public ones included, used up the connection pool.
+- **Purge works with auditing off**: `POST /admin/db/{db}/purge` answered 500 because its audit table did not exist.
+- **Migrations**: `dropIndex` before `renameTable` in one batch dropped a column that was still needed. `renameTable` left index names behind, so the old table name could not be used again. Valid batches answered 500. `changeType` to an optional field kept `NOT NULL`, and pooled connections kept the old parameter type. Databases affected by earlier releases are repaired by the next push or migrate.
+- **Schema restore** logs a delete for each row of a table it drops, and rebuilds indexes and columns whose definition differs.
+- **Change feed**: large write sets and large pages no longer fail or wedge the feed, a page that races a trim expires instead of skipping ops, and `nextSeq` is never below a returned op. One op over 8 MB arrives on the WebSocket feed with `doc: null`.
+- **Account merge** no longer fails when both accounts uploaded the same file, publishes soft-deleted documents as live, or writes to a quiesced database.
+- **TTL expiry** leaves children alone when a `restrict` rule keeps the parent, publishes the deletes of an interrupted sweep, and no longer loads whole documents for a cascade.
+- **A job is no longer stuck as `running`** when the check before it fires hits a database error.
+- **All six clients reconnect safely**: the replay after a reconnect stays under the server's limit of 200 frames in 10 s, a frame over 64 KiB is refused locally instead of causing a reconnect loop, the backoff resets only after a 5 s session, and a later `presenceErr` no longer ends the room. Swift and Python accept server frames over 1 MiB.
+- **Client fixes**: TypeScript hooks and listeners no longer break each other when one throws or leaves. Go returns the server's refusal from `ListSchedules` and gains `PatchToken` for one-request token edits. Kotlin delivers flows collected before `connect()` and survives a cancelled send. Python withdraws a cancelled call that was not sent.
+- **A slow sign-in handshake closes with 4400** instead of being reported as a rejected credential.
+- **Offsite backup script** skips and reports a dump dated in the future, reports a failed prune, reads the whole dump before copying it, and refuses to run twice at once or into another deployment's directory.
+- **Invalid cursors and snapshots** no longer return parser text.
+
+Commits: `76639ee` `af21bc1` `152ac87` `67c1326` `93fd422` `2b8c7e9` `ad51653` `0009b70` `5b537b5` `7aa2bb3` `c43b484` `38e1808` `7c0c995` `c7a5d8e` `ba8b165` `b1234ab` `06c87b3` `cbf22e1`
+
 ## [1.1.4] - 2026-12-26
 
 ### Added
