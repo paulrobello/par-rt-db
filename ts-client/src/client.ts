@@ -212,6 +212,20 @@ interface Subscription {
   retryTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/**
+ * One `presence()` join. Calling it stops listening without leaving the room.
+ * After a refused join it does nothing.
+ */
+export interface PresenceHandle {
+  (): void;
+  /**
+   * Stops listening and releases this join only, once. Unlike
+   * `leavePresence(room)`, it cannot release a join made after this one was
+   * refused. The room is left with its last join.
+   */
+  leave(): void;
+}
+
 /** Reactive WebSocket client: one connection, serialized subscriptions, correlated mutations. */
 export class RtDbClient {
   private readonly options: RtDbClientOptions;
@@ -256,6 +270,9 @@ export class RtDbClient {
   private readonly presenceErrorListeners = new Map<string, Set<(err: RtDbError) => void>>();
   /** Rooms this session has had a snapshot for, so their join is known good. */
   private readonly confirmedRooms = new Set<string>();
+  /** Rooms with a `presenceErr` before any snapshot, which may have refused the
+   * join or only a frame behind it: kept, not replayed, and joined afresh. */
+  private readonly refusedRooms = new Set<string>();
   /** How often each room's joins have been discarded. */
   private readonly roomDrops = new Map<string, number>();
   /** Per-room count of outstanding `presence()` join interests. `leavePresence`
@@ -304,13 +321,16 @@ export class RtDbClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPongAt = 0;
-  /** Frames still to send from the post-auth replay, plus everything asked for
-   * while it runs; `null` once drained. */
+  /** Frames waiting for the rate window: the post-auth replay, or live frames
+   * once the window filled, plus everything asked for behind them; `null` once
+   * drained. */
   private replay: Array<() => void> | null = null;
   private draining = false;
   private replayTimer: ReturnType<typeof setTimeout> | null = null;
   /** Send times on this socket within the last `REPLAY_WINDOW_MS`. */
   private sentAt: number[] = [];
+  /** The `presenceState` frame waiting per room, which a newer one replaces. */
+  private readonly waitingPresence = new Map<string, { frame: ClientMessage }>();
   /** Deadline for the current attempt, `getToken` included, to reach `authOk`. */
   private authTimer: ReturnType<typeof setTimeout> | null = null;
   /** Generation of the attempt `authTimer` still bounds; an injected clear may
@@ -617,16 +637,16 @@ export class RtDbClient {
       if (this.optimistic) {
         this.applyOptimistic(mutId, txn);
       }
-      if (this.authState === "authenticated" && this.socket && !this.replay) {
+      if (this.canDispatch()) {
         this.dispatchMutate(entry);
       } else if (this.offline) {
         this.pruneOfflineQueue();
         this.offlineQueue.push(entry);
-        this.replay?.push(this.offlineJob(entry));
+        this.waitTurn(this.offlineJob(entry));
       } else {
-        // Never sent yet: flush once on the next authOk. Not a retry.
+        // Never sent yet: flush once, when the session or the window allows.
         this.unsentMutates.push(entry);
-        this.replay?.push(this.mutateJob(entry));
+        this.waitTurn(this.mutateJob(entry));
       }
     });
   }
@@ -771,14 +791,17 @@ export class RtDbClient {
    * Joins presence room `room`, optionally with initial `state`. When `onUpdate`
    * is supplied, it fires on every inbound `presenceSnapshot` for this room
    * (including the first one the server sends on join, which lists the current
-   * members). Returns an unsubscribe that stops listening but does NOT leave
-   * the room — call `leavePresence(room)` for that. Mirrors `subscribe`'s
+   * members). Returns a {@link PresenceHandle}: calling it stops listening but
+   * does NOT leave the room — call its `leave()` for that. Mirrors `subscribe`'s
    * send + register pattern, keyed by `room` instead of `queryId`.
    *
    * `onError` receives every `presenceErr` for the room. One that arrives
-   * before the first snapshot refused the join: the room is then dropped and
-   * not replayed. A later one (a rate-limited `updatePresence`) leaves the
-   * membership and the member list as they are.
+   * before the first snapshot may have refused the join, or only an update sent
+   * right behind it: a snapshot that still arrives is delivered as usual,
+   * `leavePresence` still leaves, the room is not replayed on reconnect, and the
+   * next `presence` call for it starts over, detaching the earlier handles. A
+   * later one (a rate-limited `updatePresence`) leaves the membership and the
+   * member list as they are.
    *
    * The join is recorded in `joinedRooms` and the wire frame is sent ONLY when
    * authenticated — same gate as `subscribe`. A pre-auth call buffers the join,
@@ -791,11 +814,15 @@ export class RtDbClient {
     state?: unknown,
     onUpdate?: (members: PresenceMember[]) => void,
     onError?: (err: RtDbError) => void,
-  ): () => void {
+  ): PresenceHandle {
     // A join without state keeps what this connection already published: the
     // server would otherwise set it to null for every member.
-    const published = state === undefined ? this.joinedRooms.get(room) : state;
+    const refused = this.refusedRooms.has(room);
+    const published = state === undefined && !refused ? this.joinedRooms.get(room) : state;
     assertFrameFits({ type: "presence", room, state: published });
+    if (refused) {
+      this.dropRoom(room);
+    }
     this.joinedRooms.set(room, published);
     this.presenceRefcounts.set(room, (this.presenceRefcounts.get(room) ?? 0) + 1);
     if (onUpdate) {
@@ -814,10 +841,16 @@ export class RtDbClient {
       }
       set.add(onError);
     }
+    // Changes each time the room's joins are all discarded (the last leave, or a
+    // refused join), after which this handle holds nothing.
+    const epoch = this.roomDrops.get(room) ?? 0;
     if (this.authState === "authenticated") {
       this.send({ type: "presence", room, state: published });
     }
-    return () => {
+    const off = () => {
+      if ((this.roomDrops.get(room) ?? 0) !== epoch) {
+        return;
+      }
       if (onError) {
         this.presenceErrorListeners.get(room)?.delete(onError);
       }
@@ -830,16 +863,16 @@ export class RtDbClient {
         this.presenceListeners.delete(room);
       }
     };
-  }
-
-  /**
-   * Changes each time the room's joins are all discarded (the last leave, or a
-   * refused join). A holder whose value is stale must not call `leavePresence`:
-   * it would release a later caller's join.
-   * @internal
-   */
-  presenceEpoch(room: string): number {
-    return this.roomDrops.get(room) ?? 0;
+    let left = false;
+    const leave = () => {
+      if (left || (this.roomDrops.get(room) ?? 0) !== epoch) {
+        return;
+      }
+      left = true;
+      off();
+      this.leavePresence(room);
+    };
+    return Object.assign(off, { leave });
   }
 
   /** Broadcasts updated `state` for the current connection in `room`. The
@@ -870,7 +903,11 @@ export class RtDbClient {
    *  the server models one membership per conn+room, so the wire leave must fire
    *  once, not once per listener. Local state is cleared regardless of auth
    *  state on the final detach so a buffered pre-auth join does not replay after
-   *  the caller has left. */
+   *  the caller has left.
+   *
+   *  It names only the room, so after a refused join it releases whichever join
+   *  came next. A caller whose join may have been refused uses the `leave()` of
+   *  its own {@link PresenceHandle} instead. */
   leavePresence(room: string): void {
     const count = this.presenceRefcounts.get(room) ?? 0;
     if (count > 1) {
@@ -985,12 +1022,12 @@ export class RtDbClient {
         reject(oversize);
         return;
       }
-      if (this.authState === "authenticated" && this.socket && !this.replay) {
+      if (this.canDispatch()) {
         this.dispatchSchedule(entry);
       } else {
-        // Never sent yet: flush once on the next authOk. Not a retry.
+        // Never sent yet: flush once, when the session or the window allows.
         this.unsentSchedules.push(entry);
-        this.replay?.push(this.scheduleJob(entry));
+        this.waitTurn(this.scheduleJob(entry));
       }
     });
   }
@@ -1020,11 +1057,11 @@ export class RtDbClient {
         reject(oversize);
         return;
       }
-      if (this.authState === "authenticated" && this.socket && !this.replay) {
+      if (this.canDispatch()) {
         this.dispatchWorkflow(entry);
       } else {
         this.unsentWorkflows.push(entry);
-        this.replay?.push(this.workflowJob(entry));
+        this.waitTurn(this.workflowJob(entry));
       }
     });
   }
@@ -1456,6 +1493,7 @@ export class RtDbClient {
       if (this.joinedRooms.has(msg.room)) {
         this.presenceFold.set(msg.room, { members: msg.members, lastSeq: null });
         this.confirmedRooms.add(msg.room);
+        this.refusedRooms.delete(msg.room);
       }
       this.notifyPresence(msg.room, msg.members);
       return;
@@ -1465,10 +1503,9 @@ export class RtDbClient {
       return;
     }
     const listeners = [...(this.presenceErrorListeners.get(msg.room) ?? [])];
-    // With no snapshot yet the server refused the join (e.g. presence not
-    // enabled). Afterwards the membership still stands.
-    if (!this.confirmedRooms.has(msg.room)) {
-      this.dropRoom(msg.room);
+    // With a snapshot the membership stands. Without one it may or may not.
+    if (this.joinedRooms.has(msg.room) && !this.confirmedRooms.has(msg.room)) {
+      this.refusedRooms.add(msg.room);
     }
     const error = RtDbError.fromEnvelope(msg.error);
     for (const fn of listeners) {
@@ -1477,13 +1514,14 @@ export class RtDbClient {
   }
 
   private dropRoom(room: string): void {
-    this.roomDrops.set(room, this.presenceEpoch(room) + 1);
+    this.roomDrops.set(room, (this.roomDrops.get(room) ?? 0) + 1);
     this.presenceRefcounts.delete(room);
     this.joinedRooms.delete(room);
     this.presenceListeners.delete(room);
     this.presenceErrorListeners.delete(room);
     this.presenceFold.delete(room);
     this.confirmedRooms.delete(room);
+    this.refusedRooms.delete(room);
   }
 
   /** Fold one `presenceDelta` into the room's fold state and fan out the
@@ -1574,7 +1612,7 @@ export class RtDbClient {
     // Replay buffered presence joins, mirroring subscription replay above.
     for (const room of this.joinedRooms.keys()) {
       jobs.push(() => {
-        if (this.joinedRooms.has(room)) {
+        if (this.joinedRooms.has(room) && !this.refusedRooms.has(room)) {
           this.send({ type: "presence", room, state: this.joinedRooms.get(room) });
         }
       });
@@ -1620,6 +1658,7 @@ export class RtDbClient {
 
   private clearReplay(): void {
     this.replay = null;
+    this.waitingPresence.clear();
     if (this.replayTimer !== null) {
       this.clearTimeoutImpl(this.replayTimer);
       this.replayTimer = null;
@@ -1936,12 +1975,71 @@ export class RtDbClient {
   }
 
   private send(message: ClientMessage): void {
-    // The heartbeat must not wait behind a paced replay.
-    if (this.replay && !this.draining && message.type !== "ping") {
-      this.replay.push(() => this.transmit(message));
+    if (!this.socket) {
+      return;
+    }
+    // The heartbeat never waits.
+    if (message.type !== "ping" && !this.draining && (this.replay || this.windowFull())) {
+      this.hold(message);
       return;
     }
     this.transmit(message);
+  }
+
+  private windowFull(): boolean {
+    this.pruneSendTimes();
+    return this.sentAt.length >= REPLAY_BURST;
+  }
+
+  /** Whether a call can go out now, ahead of nothing. */
+  private canDispatch(): boolean {
+    return (
+      this.authState === "authenticated" &&
+      this.socket !== null &&
+      !this.replay &&
+      !this.windowFull()
+    );
+  }
+
+  /** Queues the job of a call that could not go out. Without a session there is
+   * no queue: `flushOnAuth` picks the call up. */
+  private waitTurn(job: () => void): void {
+    if (this.replay || (this.authState === "authenticated" && this.socket)) {
+      this.enqueue(job);
+    }
+  }
+
+  private hold(message: ClientMessage): void {
+    if (message.type === "presenceState") {
+      const { room } = message;
+      const waiting = this.waitingPresence.get(room);
+      if (waiting) {
+        waiting.frame = message;
+        return;
+      }
+      const slot = { frame: message as ClientMessage };
+      this.waitingPresence.set(room, slot);
+      this.enqueue(() => {
+        if (this.waitingPresence.get(room) === slot) {
+          this.waitingPresence.delete(room);
+        }
+        this.transmit(slot.frame);
+      });
+      return;
+    }
+    // A later update must not move ahead of this join or leave.
+    if (message.type === "presence" || message.type === "leavePresence") {
+      this.waitingPresence.delete(message.room);
+    }
+    this.enqueue(() => this.transmit(message));
+  }
+
+  private enqueue(job: () => void): void {
+    this.replay ??= [];
+    this.replay.push(job);
+    if (!this.draining && this.replayTimer === null) {
+      this.drainReplay();
+    }
   }
 
   private transmit(message: ClientMessage): void {

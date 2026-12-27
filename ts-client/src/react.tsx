@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AuthState, ConnectionState, RtDbClient } from "./client.js";
+import type { AuthState, ConnectionState, PresenceHandle, RtDbClient } from "./client.js";
 import type { StepResult } from "./mutation.js";
 import type { AuthedUser, PresenceMember, TransactionJson } from "./protocol.js";
 import type { RtQuery } from "./query.js";
@@ -157,33 +157,22 @@ export function usePresence(room: string): {
 
   // `client` and `room` are both read inside the effect and listed as deps —
   // exhaustive. Changing `room` leaves the old room and joins the new.
-  // The client counts joins per room, so this hook may release only its own,
-  // once: a second release would drop another component's.
   const release = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     setMembers([]);
     release.current = null;
     // A throw out of an effect unmounts the React tree.
-    let off: () => void;
+    let join: PresenceHandle;
     try {
-      off = client.presence(room, undefined, setMembers);
+      join = client.presence(room, undefined, setMembers);
     } catch (error) {
       console.error("usePresence could not join", error);
       return;
     }
-    const epoch = client.presenceEpoch(room);
-    let released = false;
-    const leave = () => {
-      if (released) return;
-      released = true;
-      if (client.presenceEpoch(room) === epoch) {
-        client.leavePresence(room);
-      }
-      off();
-    };
-    release.current = leave;
-    return leave;
+    // The client counts joins per room, so this hook releases only its own.
+    release.current = join.leave;
+    return join.leave;
   }, [client, room]);
 
   const updatePresence = useCallback(

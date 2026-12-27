@@ -89,7 +89,8 @@ mutate, and subscription re-run; machine tokens bypass):
 - `.ttl("expiresAt")` — declares a document-TTL field; the server's per-db
   reaper deletes rows whose field value is past. The optional second argument
   (`defaultDurationMs`) stamps the field at insert time when a document omits
-  it.
+  it. An expiry blocked by an `onDelete: "restrict"` child deletes nothing, in
+  `InMemoryRtDbClient` as on the server.
 - `.defaults({ status: "backlog" })` — declares field-level default values,
   stamped onto a **new** document that omits the key (insert / replace
   / upsert-insert only; `patch` never re-applies — clearing a field stays
@@ -298,9 +299,14 @@ attempt counts toward `"unreachable"`.
 The server closes a connection that sends more than 200 frames in 10 seconds or
 a frame over 64 KiB. The client handles both:
 
-- After `authOk` it replays subscriptions, feeds, presence joins and queued
-  calls at no more than 150 frames per window. Calls made during the replay
-  follow it in call order.
+- It counts every frame of a session (replay, live calls, pings) and sends no
+  more than 150 per 11 seconds. Further frames wait in call order and go out as
+  the window frees. Heartbeat pings never wait, and below the limit nothing is
+  delayed.
+- A waiting call has not been sent: `close()` rejects it, and after a dropped
+  connection it goes out on the next session like any queued call. With
+  `offlineQueue` it shows in `getOfflineQueueStatus()` and can expire. A waiting
+  `updatePresence` is replaced by a newer one for the same room.
 - A call whose frame exceeds 64 KiB fails with `BAD_REQUEST` before anything is
   registered or queued: `mutate`, the schedule and workflow methods reject,
   while `subscribe`, `subscribeChanges`, `presence` and `updatePresence` throw.
@@ -683,11 +689,20 @@ function Cursors({ roomId }: { roomId: string }) {
 ```
 
 Outside React, `presence(room, state, onUpdate, onError)` reports every
-`presenceErr` to `onError`. Before the first snapshot it means the join was
-refused and the room is dropped. Afterwards (a rate-limited `updatePresence`,
-say) the membership and member list stay. Joining again without `state` keeps
+`presenceErr` to `onError`. Before the first snapshot it may mean the join was
+refused, or only that an update sent right behind it was: a snapshot that still
+arrives is delivered, `leave()` and `leavePresence(room)` still leave, the room
+is not replayed on reconnect, and the next `presence` call for it sends a fresh
+join and detaches the earlier handles. Afterwards (a rate-limited
+`updatePresence`, say) the membership and member list stay. Joining again without `state` keeps
 the state already published. The hook's `leavePresence()` releases only that
 component's join.
+
+`presence()` returns a `PresenceHandle`: calling it stops listening, and its
+`leave()` also releases that join, once. The room is left with its last join.
+`leavePresence(room)` names only the room, so after a refused join it releases
+whichever join came next. Use `leave()` wherever a join can be refused or a room
+is shared.
 
 `InMemoryRtDbClient` mirrors `PresenceRooms` so app-level presence flows are
 exercisable in unit tests with no network. See FEATURE_MATRIX #25 and the

@@ -20,7 +20,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, NoReturn, Protocol, overload
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -166,6 +166,8 @@ class _Sub:
     version: int = 0
     subscribed: bool = False
     closed: bool = False
+    retries: int = 0  # consecutive transient ``subscribeErr``s, for the backoff
+    retry: asyncio.Task[None] | None = None
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
     # Optimistic-overlay bookkeeping (only read when the client is constructed
     # with ``optimistic_updates=True``). ``query`` is the wire dict (the
@@ -231,7 +233,9 @@ class _PresenceRoom:
     handle_count: int = 0
     joined: bool = False  # join frame claimed on the current session
     confirmed: bool = False  # a snapshot arrived on the current session
-    failed: bool = False  # the server refused the join
+    #: A ``presenceErr`` came before any snapshot, refusing the join or only a
+    #: frame behind it: kept, not replayed, and joined afresh by the next join.
+    failed: bool = False
     #: Last ``presenceDelta`` ``seq`` folded into ``members`` (``None`` = no
     #: delta applied since the latest snapshot). A gap signals a missed delta:
     #: the folded list is dropped and the room re-joined to force a fresh
@@ -316,10 +320,16 @@ class RtDbClient:
         self._send_lock = asyncio.Lock()
         self._ws: Connection | None = None
         self._last_pong = 0.0
-        #: Jobs still to send from the post-auth replay, plus everything asked
-        #: for while it runs; ``None`` once drained. A job returns its frame, or
-        #: ``None`` when there is no longer anything to send.
+        #: Jobs waiting for the rate window: the post-auth replay, or live
+        #: frames once the window filled, plus everything asked for behind
+        #: them; ``None`` once drained. A job returns its frame, or ``None``
+        #: when there is no longer anything to send.
         self._replay: collections.deque[Callable[[], str | None]] | None = None
+        self._queued = asyncio.Event()  # wakes the drain task
+        #: Live frames cleared to send that are not yet stamped in ``_sent_at``.
+        self._admitted = 0
+        #: The ``presenceState`` frame waiting per room, which a newer one replaces.
+        self._waiting_state: dict[str, list[str]] = {}
         #: Send times on this socket within the last ``_REPLAY_WINDOW``.
         self._sent_at: collections.deque[float] = collections.deque()
         # Populated by Tasks 3-4 (subscriptions, mutations, schedules):
@@ -379,6 +389,7 @@ class RtDbClient:
     def _end_streams(self) -> None:
         """Finish every subscription, presence and change-feed iterator."""
         for sub in list(self._subs_by_id.values()):
+            self._cancel_retry(sub)
             sub.closed = True
             self._notify(sub)
         self._subs_by_key.clear()
@@ -455,6 +466,7 @@ class RtDbClient:
     async def _serve(self, ws: Connection, token: str, gen: int) -> None:
         """Handshake on an open socket, then run the session until it drops."""
         self._replay = None
+        self._waiting_state.clear()
         self._sent_at.clear()
         auth = _auth_frame(token, self._db)
         try:
@@ -518,20 +530,14 @@ class RtDbClient:
         flush = asyncio.create_task(self._flush_on_auth(ws))
         code = 1000
         try:
-            waiting: set[asyncio.Task[Any]] = {reader, heartbeat, flush}
-            while True:
-                done, pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-                # A finished replay does not end the session; a failed one does.
-                if done != {flush} or flush.exception() is not None:
-                    break
-                waiting = pending
+            done, pending = await asyncio.wait(
+                {reader, heartbeat, flush}, return_when=asyncio.FIRST_COMPLETED
+            )
             for t in pending:
                 t.cancel()
             for t in done:
-                if t is flush:
-                    t.result()
-                else:
-                    code = t.result() if not t.cancelled() else code
+                # The drain task only ever finishes by raising.
+                code = t.result() if not t.cancelled() else code
         finally:
             # Guarantee no leaked subtasks on any exit, including close() cancellation.
             for t in (reader, heartbeat, flush):
@@ -599,24 +605,71 @@ class RtDbClient:
 
     # --- sends ----------------------------------------------------------
 
-    async def _send(self, frame: str) -> None:
+    def _window_open(self) -> bool:
+        """Whether a live frame may go out now, ahead of nothing."""
         if self._replay is not None:
-            self._replay.append(lambda: frame)
+            return False
+        self._prune_sent_at()
+        return len(self._sent_at) + self._admitted < _REPLAY_BURST
+
+    def _hold(self, job: Callable[[], str | None]) -> None:
+        if self._replay is None:
+            self._replay = collections.deque()
+        self._replay.append(job)
+        self._queued.set()
+
+    async def _send(self, frame: str) -> None:
+        if not self._window_open():
+            self._hold(lambda: frame)
             return
         ws = self._ws
         if ws is None:
             return
-        await self._send_raw(ws, frame)
+        self._admitted += 1
+        await self._send_raw(ws, frame, admitted=True)
 
     def _post(self, frame: str) -> None:
-        """Send from synchronous code, keeping call order during a replay."""
-        if self._replay is not None:
-            self._replay.append(lambda: frame)
-        else:
-            asyncio.get_running_loop().create_task(self._send(frame))
+        """Send from synchronous code, keeping call order."""
+        if not self._window_open():
+            self._hold(lambda: frame)
+            return
+        ws = self._ws
+        if ws is None:
+            return
+        # Counted now: a burst would otherwise all see the same empty window.
+        self._admitted += 1
+        asyncio.get_running_loop().create_task(self._send_raw(ws, frame, admitted=True))
 
-    async def _send_raw(self, ws: Connection, frame: str) -> None:
-        async with self._send_lock:
+    def _post_state(self, room: str, frame: str) -> None:
+        if self._window_open():
+            self._post(frame)
+            return
+        slot = self._waiting_state.get(room)
+        if slot is not None:
+            slot[0] = frame
+            return
+        slot = [frame]
+        self._waiting_state[room] = slot
+
+        def job() -> str:
+            if self._waiting_state.get(room) is slot:
+                del self._waiting_state[room]
+            return slot[0]
+
+        self._hold(job)
+
+    def _post_membership(self, room: str, frame: str) -> None:
+        """Send a join or leave, which no later state update may move ahead of."""
+        self._waiting_state.pop(room, None)
+        self._post(frame)
+
+    async def _send_raw(self, ws: Connection, frame: str, *, admitted: bool = False) -> None:
+        try:
+            await self._send_lock.acquire()
+        finally:
+            if admitted:
+                self._admitted -= 1
+        try:
             self._prune_sent_at()
             self._sent_at.append(self._now())
             # A peer that stops reading would otherwise hold the lock, and with
@@ -630,6 +683,8 @@ class RtDbClient:
                 await _safe_close(ws, 4000)
             except _PeerClosed:
                 pass  # the read loop drives reconnection
+        finally:
+            self._send_lock.release()
 
     def _prune_sent_at(self) -> None:
         cutoff = self._now() - _REPLAY_WINDOW
@@ -638,6 +693,8 @@ class RtDbClient:
 
     def _reset_session_marks(self) -> None:
         for sub in self._subs_by_id.values():
+            # The new session resubscribes everything.
+            self._cancel_retry(sub)
             sub.subscribed = False
         for room in self._presence_by_room.values():
             room.joined = False
@@ -678,7 +735,8 @@ class RtDbClient:
         return entry.frame
 
     def _replay_room(self, room: _PresenceRoom) -> str | None:
-        if self._presence_by_room.get(room.room) is not room or room.joined:
+        current = self._presence_by_room.get(room.room)
+        if current is not room or room.joined or room.failed:
             return None
         room.joined = True
         # The latest join_state: a pre-auth update_presence advances it.
@@ -690,20 +748,29 @@ class RtDbClient:
         feed.joined = True
         return _feed_subscribe_frame(feed)
 
-    async def _flush_on_auth(self, ws: Connection) -> None:
-        """Send the replay queue, pausing whenever the server's rate window is
-        full."""
-        jobs = self._replay
-        while jobs is not None and self._replay is jobs and jobs:
+    async def _flush_on_auth(self, ws: Connection) -> NoReturn:
+        """Drain the queue for the life of the session, pausing whenever the
+        server's rate window is full."""
+        while True:
+            jobs = self._replay
+            if not jobs:
+                self._replay = None
+                self._queued.clear()
+                await self._queued.wait()
+                continue
             self._prune_sent_at()
             if len(self._sent_at) >= _REPLAY_BURST:
                 await self._sleep(self._sent_at[0] + _REPLAY_WINDOW - self._now())
                 continue
+            if len(self._sent_at) + self._admitted >= _REPLAY_BURST:
+                # Frames cleared before the queue formed go first.
+                async with self._send_lock:
+                    pass
+                await asyncio.sleep(0)
+                continue
             frame = jobs.popleft()()
             if frame is not None:
                 await self._send_raw(ws, frame)
-        if self._replay is jobs:
-            self._replay = None
 
     # --- dispatch (forward-compatible; Tasks 3-4 fill the maps) --------
 
@@ -790,6 +857,7 @@ class RtDbClient:
         if sub.refcount <= 0:
             self._subs_by_key.pop(sub.key, None)
             self._subs_by_id.pop(sub.query_id, None)
+            self._cancel_retry(sub)
             sub.closed = True
             self._notify(sub)
             if sub.subscribed and self._state is ConnectionState.CONNECTED:
@@ -805,6 +873,7 @@ class RtDbClient:
         # Reconcile: the authoritative result supersedes any in-flight overlay;
         # record it as the new projection base (raw — pre-model-validation).
         sub.optimistic_active = False
+        sub.retries = 0
         try:
             value = parse_result(sub.model, sub.terminal, msg.result)
         except Exception as e:
@@ -824,11 +893,37 @@ class RtDbClient:
         sub = self._subs_by_id.get(msg.query_id)
         if sub is None:
             return
+        if msg.error.code in (ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL):
+            self._retry_subscribe(sub)
+            return
+        self._cancel_retry(sub)
         sub.error = RtDbError.from_envelope(msg.error.model_dump())
         # The shape is dead: drop it so a reconnect never re-subscribes it.
         self._subs_by_key.pop(sub.key, None)
         self._subs_by_id.pop(sub.query_id, None)
         self._notify(sub)
+
+    def _retry_subscribe(self, sub: _Sub) -> None:
+        self._cancel_retry(sub)
+        sub.subscribed = False  # the server holds no subscription now
+        delay = _backoff_delay(sub.retries, self._backoff_base, self._backoff_max, self._random())
+        sub.retries += 1
+        ws = self._ws
+
+        async def _resubscribe() -> None:
+            await self._sleep(delay)
+            sub.retry = None
+            if self._subs_by_id.get(sub.query_id) is sub and self._ws is ws and ws is not None:
+                sub.subscribed = True
+                self._post(sub.frame)
+
+        sub.retry = asyncio.get_running_loop().create_task(_resubscribe())
+
+    @staticmethod
+    def _cancel_retry(sub: _Sub) -> None:
+        if sub.retry is not None:
+            sub.retry.cancel()
+            sub.retry = None
 
     @staticmethod
     def _notify(sub: _Sub) -> None:
@@ -917,8 +1012,11 @@ class RtDbClient:
 
     async def _dispatch_send(self, key: str, table: dict[str, Any]) -> None:
         entry = table[key]
-        if self._replay is not None:
-            self._replay.append(functools.partial(self._claim_call, key, table))
+        waits = self._replay is not None or (
+            self._state is ConnectionState.CONNECTED and not self._window_open()
+        )
+        if waits:
+            self._hold(functools.partial(self._claim_call, key, table))
         elif self._state is ConnectionState.CONNECTED and not entry.sent:
             # Claimed before the await: the flush must not send it a second
             # time, and a drop while blocked in send must reject it.
@@ -1122,12 +1220,12 @@ class RtDbClient:
             return Presence(self, _PresenceRoom(room=room, closed=True))
         _check_frame_size(_presence_join_frame(room, state))
         rm = self._presence_by_room.get(room)
-        if rm is None:
+        if rm is None or rm.failed:
             rm = _PresenceRoom(room=room, join_state=state)
             self._presence_by_room[room] = rm
             if self._state is ConnectionState.CONNECTED:
                 rm.joined = True
-                self._post(_presence_join_frame(room, state))
+                self._post_membership(room, _presence_join_frame(room, state))
         elif state is not None:
             # Refresh the cached join state so a reconnect replays the freshest
             # value (parity with rust-client/ts-client on re-join).
@@ -1156,20 +1254,25 @@ class RtDbClient:
         rm.join_state = state
         # The server rejects a non-member's update; an unsent join carries the state.
         if rm.joined and self._state is ConnectionState.CONNECTED:
-            self._post(frame)
+            self._post_state(room, frame)
 
     def leave_presence(self, room: str) -> None:
         """Leave presence room ``room``: drops local state and (when
         authenticated) sends ``leavePresence``. Local state is cleared regardless
         of auth so a buffered pre-auth join does not replay after the caller has
-        already left — parity with the ts-client fix (T10)."""
+        already left — parity with the ts-client fix (T10).
+
+        It names only the room, so it releases every handle on it, including a
+        join made after yours was refused. A caller that shares a room, or whose
+        join may have been refused, uses :meth:`Presence.leave` instead."""
         rm = self._presence_by_room.pop(room, None)
         if rm is None:
             return
         rm.closed = True
         self._notify_presence(rm)
         if rm.joined and self._state is ConnectionState.CONNECTED:
-            self._post(_ClientLeavePresence(room=room).model_dump_json(by_alias=True))
+            frame = _ClientLeavePresence(room=room).model_dump_json(by_alias=True)
+            self._post_membership(room, frame)
 
     def _on_presence_snapshot(self, msg: Any) -> None:
         rm = self._presence_by_room.get(msg.room)
@@ -1177,6 +1280,7 @@ class RtDbClient:
             return
         rm.members = list(msg.members)
         rm.confirmed = True
+        rm.failed = False
         rm.error = None
         rm.last_seq = None
         rm.version += 1
@@ -1200,7 +1304,8 @@ class RtDbClient:
                 rm.members = None
                 rm.last_seq = None
                 if self._state is ConnectionState.CONNECTED:
-                    self._post(_presence_join_frame(msg.room, rm.join_state))
+                    frame = _presence_join_frame(msg.room, rm.join_state)
+                    self._post_membership(msg.room, frame)
                 return
         members = {m.connection_id: m for m in rm.members}
         for member in msg.joined:
@@ -1223,20 +1328,17 @@ class RtDbClient:
             # The membership stands (a rate-limited update, say): report only.
             _logger.warning("ws presence error for room %s: %s", rm.room, rm.error)
             return
-        # The join is dead: drop it so a reconnect never re-sends it.
         rm.failed = True
-        self._presence_by_room.pop(rm.room, None)
         self._notify_presence(rm)
 
-    def _decref_presence(self, room: str) -> None:
+    def _decref_presence(self, room: _PresenceRoom) -> None:
         """Drop one ``Presence`` handle on a room. Listener-only: the room stays
         joined (and snapshots keep routing to remaining handles) until
         ``leave_presence`` is called explicitly — parity with ts-client and
         rust-client. The unsubscribed handle is closed via its own ``closed`` flag."""
-        rm = self._presence_by_room.get(room)
-        if rm is None:
-            return
-        rm.handle_count -= 1
+        # A handle of a refused or left room must not count against a later one.
+        if self._presence_by_room.get(room.room) is room:
+            room.handle_count -= 1
 
     @staticmethod
     def _notify_presence(rm: _PresenceRoom) -> None:
@@ -1491,8 +1593,9 @@ class Presence:
     snapshot. Mirrors :class:`Subscription`'s shape.
 
     ``unsubscribe()`` only detaches this listener — the room stays joined and
-    subsequent snapshots keep routing to remaining handles. Call
-    :meth:`RtDbClient.leave_presence` to actually leave the room (parity with
+    subsequent snapshots keep routing to remaining handles. Call :meth:`leave`
+    to release this join, or :meth:`RtDbClient.leave_presence` to leave the room
+    for every handle (parity with
     the ts-client and rust-client). Closing the async context manager
     detaches the listener.
     """
@@ -1502,15 +1605,17 @@ class Presence:
         self._room = room
         self._iter_version = 0
         self._closed = False
+        self._left = False
 
     def current(self) -> list[PresenceMember] | None:
         """Latest member list, or ``None`` before the first ``presenceSnapshot``."""
         return self._room.members
 
     def error(self) -> RtDbError | None:
-        """The latest ``presenceErr``, else ``None``. One that refused the join
-        is terminal and the iterator raises it; one that arrives after the first
-        snapshot leaves the room joined and is cleared by the next snapshot."""
+        """The latest ``presenceErr``, else ``None``, cleared by the next
+        snapshot. One that arrives before the first snapshot may have refused
+        the join: an iterator waiting then raises it and releases this handle's
+        join."""
         return self._room.error
 
     def unsubscribe(self) -> None:
@@ -1518,7 +1623,19 @@ class Presence:
         if self._closed:
             return
         self._closed = True
-        self._client._decref_presence(self._room.room)
+        self._client._decref_presence(self._room)
+
+    def leave(self) -> None:
+        """Detach this listener and release its join, once. The room is left
+        when no other live handle holds it. After a refused join this does
+        nothing to a later join of the same room."""
+        if self._left:
+            return
+        self._left = True
+        self.unsubscribe()
+        room = self._room
+        if room.handle_count <= 0 and self._client._presence_by_room.get(room.room) is room:
+            self._client.leave_presence(room.room)
 
     async def __aenter__(self) -> Presence:
         return self
@@ -1545,7 +1662,10 @@ class Presence:
         if self._closed or room.closed:
             raise StopAsyncIteration
         if room.failed and room.error is not None:
-            raise room.error
+            error = room.error
+            # The server may still hold the membership: ending must release it.
+            self.leave()
+            raise error
         self._iter_version = room.version
         # current() is non-None here because version advanced past 0.
         return room.members or []

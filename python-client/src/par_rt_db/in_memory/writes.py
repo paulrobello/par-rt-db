@@ -133,6 +133,11 @@ else:
     _Core = object
 
 
+class _CascadeOverBudget(RtDbError):
+    """The ``CONFLICT`` of a walk that stopped at ``MAX_CASCADE_ROWS``: the one
+    failure whose partial work the TTL reaper keeps."""
+
+
 class _WritesEngine(_Core):
     """_WritesEngine: methods extracted verbatim from ``_InMemoryStoreCore``."""
 
@@ -748,7 +753,7 @@ class _WritesEngine(_Core):
             return
         visited.add((table_name, sid))
         if cascade_rows[0] >= _store.MAX_CASCADE_ROWS:
-            raise RtDbError(
+            raise _CascadeOverBudget(
                 ErrorCode.CONFLICT,
                 f"onDelete cascade exceeds the limit of {_store.MAX_CASCADE_ROWS} rows",
             )
@@ -795,7 +800,7 @@ class _WritesEngine(_Core):
                         child_table_def, child_table_name, field_name, sid, limit_one=False
                     ):
                         if cascade_rows[0] >= _store.MAX_CASCADE_ROWS:
-                            raise RtDbError(
+                            raise _CascadeOverBudget(
                                 ErrorCode.CONFLICT,
                                 f"onDelete cascade exceeds the limit of "
                                 f"{_store.MAX_CASCADE_ROWS} rows",

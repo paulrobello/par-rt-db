@@ -96,6 +96,7 @@ export type {
   ChangeBatchMeta,
   ConnectionState,
   OfflineQueueStatus,
+  PresenceHandle,
   RtDbClientOptions,
   SubscribeChangesOptions,
   WebSocketLike,

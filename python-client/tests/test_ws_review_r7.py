@@ -277,7 +277,7 @@ async def test_stale_handle_cannot_release_a_newer_subscription():
         q = TableQuery("items").collect()
         stale = client.subscribe(q)
         await conn.deliver(
-            '{"type":"subscribeErr","queryId":"sub-1","error":{"code":"INTERNAL","message":"x"}}'
+            '{"type":"subscribeErr","queryId":"sub-1","error":{"code":"FORBIDDEN","message":"x"}}'
         )
         await _wait_until(lambda: stale.error() is not None)
         fresh = client.subscribe(q)

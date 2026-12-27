@@ -277,6 +277,8 @@ interface CascadeCtx {
   visited: Set<string>;
   rows: number;
   touched: Set<string>;
+  /** Set when the walk stopped at `MAX_CASCADE_ROWS`. */
+  overBudget?: boolean;
 }
 
 /** The canonical a subscription diffs against for push decisions (a port of
@@ -986,34 +988,59 @@ export class InMemoryRtDbClient {
    * `now`, for every table that declares a `ttl`. Fires subscription fan-out
    * for touched tables (mirroring `executeTransaction`). Returns the count
    * removed. FM-33: the reaper always HARD-deletes — even rows on a softDelete
-   * table — expanding onDelete cascades (`forceHard`) with one shared visited
-   * set and budget across the sweep, like the server's reaper batch. */
+   * table — expanding onDelete cascades (`forceHard`). Like the server, each
+   * expired row is its own transaction: a failed expiry (a `restrict` child)
+   * changes nothing and is retried by the next tick, except one over the
+   * cascade budget, which keeps its progress so that it converges. */
   private reapTtl(now: number): number {
     const tables = this.schema?.tables;
     if (!tables) {
       return 0;
     }
     let removed = 0;
-    const ctx: CascadeCtx = { visited: new Set(), rows: 0, touched: new Set() };
-    for (const [tableName, rows] of this.tables) {
+    let visited = new Set<string>();
+    const touched = new Set<string>();
+    // By name: a rollback replaces the row maps.
+    for (const tableName of [...this.tables.keys()]) {
       const ttl = tables[tableName]?.ttl;
       if (!ttl) {
         continue;
       }
-      for (const row of [...rows.values()]) {
-        const v = row.doc[ttl.field];
-        if (typeof v === "number" && v < now) {
-          // An earlier expiry's cascade may already have removed this row.
-          if (!rows.has(row.id)) {
+      const cascades = Object.values(tables).some((def) =>
+        Object.values(def.fields).some((field) => onDeleteRef(field, tableName)),
+      );
+      for (const id of [...this.rowsFor(tableName).keys()]) {
+        const row = this.rowsFor(tableName).get(id);
+        // An earlier expiry's cascade may already have removed this row.
+        const v = row?.doc[ttl.field];
+        if (typeof v !== "number" || v >= now) {
+          continue;
+        }
+        const ctx: CascadeCtx = { visited: new Set(visited), rows: 0, touched: new Set() };
+        // Without onDelete children the delete cannot fail part-way.
+        const snapshot = cascades ? this.snapshotTables() : null;
+        try {
+          this.deleteRowCascade(tableName, id, ctx, true);
+          removed++;
+        } catch (error) {
+          if (!(error instanceof RtDbError)) {
+            throw error;
+          }
+          if (!ctx.overBudget) {
+            if (snapshot) {
+              this.restoreTables(snapshot);
+            }
             continue;
           }
-          this.deleteRowCascade(tableName, row.id, ctx, true);
-          removed++;
+        }
+        visited = ctx.visited;
+        for (const table of ctx.touched) {
+          touched.add(table);
         }
       }
     }
-    if (ctx.touched.size > 0) {
-      this.notifySubs(ctx.touched);
+    if (touched.size > 0) {
+      this.notifySubs(touched);
     }
     return removed;
   }
@@ -1453,6 +1480,7 @@ export class InMemoryRtDbClient {
     }
     ctx.visited.add(key);
     if (ctx.rows >= MAX_CASCADE_ROWS) {
+      ctx.overBudget = true;
       throw new RtDbError(
         "CONFLICT",
         `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
@@ -1497,6 +1525,7 @@ export class InMemoryRtDbClient {
           // and bump its version — one budget slot per child, like the server.
           for (const childId of childIds) {
             if (ctx.rows >= MAX_CASCADE_ROWS) {
+              ctx.overBudget = true;
               throw new RtDbError(
                 "CONFLICT",
                 `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,

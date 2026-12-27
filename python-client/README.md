@@ -267,17 +267,33 @@ that is both an async iterator (yields each new value) and exposes the latest
 value via `.current()`. Install with the `[ws]` extra (see Install above).
 
 The server closes a connection that sends more than 200 frames in 10 seconds or
-a frame over 64 KiB, so the client replays a new session at no more than 150
-frames per window (calls made meanwhile follow in order) and fails a call whose
+a frame over 64 KiB, so the client sends no more than 150 frames per 11 seconds,
+counting replay, live calls and pings. Further frames wait in call order and go
+out as the window frees; pings never wait. A waiting call has not been sent:
+`close()` rejects it and a new session sends it. A waiting `update_presence` is
+replaced by a newer one for the same room. The client also fails a call whose
 frame is too large with `BAD_REQUEST` before registering or queueing it
 (`subscribe`, `presence`, `update_presence` and `watch_changes` raise it too).
 It accepts server frames up to 64 MiB, drops a socket whose send stalls for
 twice the heartbeat, and restarts the reconnect backoff only after a session has
 lasted 5 seconds.
 
-A `presenceErr` before a room's first snapshot refused the join and ends the
-`Presence` iterator. A later one shows in `.error()` until the next snapshot and
-the room stays joined. Cancelling a call that has not been sent withdraws it.
+A `subscribeErr` with `RATE_LIMITED` or `INTERNAL` is retried with the reconnect
+backoff and does not reach the iterator. Any other code ends the subscription and
+raises.
+
+`Presence.unsubscribe()` only stops listening. `Presence.leave()` also releases
+that handle's join, once, and leaves the room when no other live handle holds it.
+`leave_presence(room)` names only the room and releases every handle on it,
+including a join made after yours was refused.
+
+A `presenceErr` before a room's first snapshot may mean the join was refused, or
+only that an update sent right behind it was. It shows in `.error()`, the room is
+not replayed on reconnect, the next `presence()` call for it sends a fresh join,
+and a snapshot that still arrives clears it. An `async for` waiting at that point
+raises the error and releases its handle's join, leaving the room if no other
+handle holds it. A later `presenceErr` shows in `.error()` until the next
+snapshot and the room stays joined. Cancelling a call that has not been sent withdraws it.
 Subscriptions to one query with different `model` arguments are separate.
 
 ### Async HTTP / admin / storage (`[aio]` extra)
@@ -593,6 +609,11 @@ On the wire, `onDelete` rides the id variant (omitted when unset) and
 and atomic with the txn. The in-memory harness mirrors all of it — including
 push-time validation with the server's exact messages — in
 `tests/test_cascade.py`.
+
+A TTL expiry is one transaction per expired row, on the server and in the
+in-memory harness. One blocked by a `restrict` child deletes and changes
+nothing. One over the cascade row budget keeps its progress and finishes on
+later sweeps.
 
 ## Transaction deadlines
 

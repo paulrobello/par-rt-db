@@ -35,6 +35,7 @@ from .store import (
 from .store import (
     _ScheduledJob as _ScheduledJob,
 )
+from .writes import _CascadeOverBudget
 
 if TYPE_CHECKING:
     from .store import _InMemoryStoreCore as _Core
@@ -154,20 +155,21 @@ class _ScheduleEngine(_Core):
         ``softDelete`` table; the reaper is the purge mechanism), and when some
         table declares an ``onDelete`` ref targeting the reaped table the expiry
         runs through :meth:`_delete_row_cascade` so children follow their
-        declared action. Mirror of server ``handle_reaper``'s bulk-vs-cascade
-        branch: ``visited`` is shared across the sweep (a row cascaded by an
-        earlier expiry is skipped) while the budget is fresh per initiating
-        row; a failing row is skipped and retried on the next sweep, not fatal."""
+        declared action. Like the server, each expired row is its own
+        transaction: a failed expiry (a ``restrict`` child) changes nothing and
+        is retried by the next sweep, except one over the cascade budget, which
+        keeps its progress so that it converges. The budget is fresh per row."""
         touched: set[str] = set()
         removed = 0
-        # Shared across the whole sweep: a row already hard-deleted (or
-        # stamped) by an earlier expiry's cascade is skipped, not an error.
-        # Locally scoped so a failed row retries on the NEXT sweep.
+        # A row already removed by an earlier expiry's cascade is skipped.
         sweep_visited: set[tuple[str, str]] = set()
         # Snapshot the items — popping mid-iteration would skip rows.
         for (table, doc_id), row in list(self._docs.items()):
             tdef = self._tables.get(table)
             if tdef is None or tdef.ttl is None:
+                continue
+            # An earlier expiry's cascade may already have removed this row.
+            if (table, doc_id) not in self._docs:
                 continue
             value = row.doc.get(tdef.ttl.field)
             if isinstance(value, (int, float)) and value < now:
@@ -176,17 +178,27 @@ class _ScheduleEngine(_Core):
                     for other in self._tables.values()
                     for ft in other.fields.values()
                 ):
+                    # Cascade writes replace rows, so a shallow copy restores them.
+                    snapshot = dict(self._docs)
+                    visited = set(sweep_visited)
+                    row_touched: set[str] = set()
+                    cascade_rows = [0]
                     try:
-                        self._delete_row_cascade(table, doc_id, sweep_visited, [0], True, touched)
+                        self._delete_row_cascade(
+                            table, doc_id, visited, cascade_rows, True, row_touched
+                        )
+                        removed += 1
+                    except _CascadeOverBudget:
+                        pass
                     except RtDbError:
-                        # Per-row failures are skipped and retried next sweep
-                        # (at-least-once, like the server's warn-and-continue);
-                        # cascade work before the failure stays, as server-side.
+                        self._docs = snapshot
                         continue
+                    sweep_visited = visited
+                    touched |= row_touched
                 else:
                     self._docs.pop((table, doc_id), None)
                     touched.add(table)
-                removed += 1
+                    removed += 1
         if touched:
             self._notify_subs(touched)
         return removed

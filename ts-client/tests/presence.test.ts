@@ -256,7 +256,7 @@ describe("RtDbClient presence", () => {
     expect(seen).toHaveLength(0); // listener gone: no delivery
   });
 
-  it("presenceErr drops local listeners for the room", () => {
+  it("an early presenceErr keeps the listeners for a snapshot that still comes", () => {
     const { client, sockets } = setupClient();
     client.connect();
     sockets[0].open();
@@ -270,14 +270,13 @@ describe("RtDbClient presence", () => {
       room: "doc:1",
       error: { code: "FORBIDDEN", message: "presence not enabled" },
     });
-    // Subsequent snapshots for that room must not reach the listener: the room
-    // is dead to this client until it rejoins.
+    // Only an update may have been refused, so the membership can still stand.
     sockets[0].deliver({
       type: "presenceSnapshot",
       room: "doc:1",
       members: [{ connectionId: "y", user: { kind: "user" }, state: null }],
     });
-    expect(seen).toHaveLength(0);
+    expect(seen).toHaveLength(1);
   });
 
   it("routes snapshots to the right room (per-room keying)", () => {
