@@ -297,6 +297,9 @@ pub async fn merge_users(
         .map(|(s,)| s)
         .collect()
     };
+    // RT-618: a quiesced database refuses its part. The others still merge,
+    // and the session re-point and anon delete wait for a retry.
+    let mut refused: Option<RtDbError> = None;
     for db in dbs {
         if !live_schemas.contains(&crate::ddl::pg_schema(&db)) {
             continue;
@@ -315,6 +318,10 @@ pub async fn merge_users(
             // can still hold storage blobs (uploads need no schema), so fall
             // through to the owner swap below.
             Err(err) if err.code == crate::error::ErrorCode::NotFound => {}
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => {
+                refused = Some(err);
+                continue;
+            }
             Err(err) => match crate::db::database_exists(&state.pool, &db).await {
                 // Db still there: a real merge failure — propagate.
                 Ok(true) => return Err(err),
@@ -337,19 +344,11 @@ pub async fn merge_users(
 
         // Storage owner swap. The table is lazy-created; a db with no uploads
         // yet has no relation — treat undefined_table (42P01) as zero rows.
-        let schema_name = crate::ddl::pg_schema(&db);
-        let swapped = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE \"{schema_name}\".\"storage\" SET \"owner_id\" = $1 WHERE \"owner_id\" = $2"
-        )))
-        .bind(real_id)
-        .bind(anon_id)
-        .execute(&state.pool)
-        .await;
-        match swapped {
-            Ok(res) => report.storage_repointed += res.rows_affected(),
-            Err(err) if is_undefined_table(&err) => {}
+        match repoint_blobs(&state.pool, &db, anon_id, real_id).await {
+            Ok(rows) => report.storage_repointed += rows,
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => refused = Some(err),
             Err(err) => match crate::db::database_exists(&state.pool, &db).await {
-                Ok(true) => return Err(err.into()),
+                Ok(true) => return Err(err),
                 Ok(false) => tracing::warn!(
                     db = %db,
                     error = %err,
@@ -363,6 +362,9 @@ pub async fn merge_users(
                 }
             },
         }
+    }
+    if let Some(err) = refused {
+        return Err(err);
     }
 
     let repointed = sqlx::query("UPDATE rtdb_auth.sessions SET user_id = $1 WHERE user_id = $2")
@@ -379,6 +381,41 @@ pub async fn merge_users(
     report.anon_deleted = deleted.rows_affected() == 1;
 
     Ok(report)
+}
+
+/// Re-homes `anon_id`'s blobs in `db` to `real_id`, fenced against quiesce
+/// (RT-618). A database holding none of them is not touched, quiesced or not.
+async fn repoint_blobs(
+    pool: &sqlx::PgPool,
+    db: &str,
+    anon_id: &str,
+    real_id: &str,
+) -> Result<u64, RtDbError> {
+    let schema_name = crate::ddl::pg_schema(db);
+    let (_, generation) = crate::db::quiesce_admission(pool, db).await?;
+    let owns: Result<bool, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM \"{schema_name}\".\"storage\" WHERE \"owner_id\" = $1)"
+    )))
+    .bind(anon_id)
+    .fetch_one(pool)
+    .await;
+    match owns {
+        Ok(true) => {}
+        Ok(false) => return Ok(0),
+        Err(err) if is_undefined_table(&err) => return Ok(0),
+        Err(err) => return Err(err.into()),
+    }
+    let mut tx = pool.begin().await?;
+    crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
+    let swapped = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema_name}\".\"storage\" SET \"owner_id\" = $1 WHERE \"owner_id\" = $2"
+    )))
+    .bind(real_id)
+    .bind(anon_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(swapped.rows_affected())
 }
 
 /// Postgres `undefined_table` (42P01): the per-db storage relation does not

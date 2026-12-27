@@ -177,13 +177,11 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
     )))
     .execute(&mut *tx)
     .await?;
-    // Content-addressed dedup: one blob per (sha256, owner) so re-uploaded
-    // bytes reuse the existing id/URL (ENH-008; RT-007 scope — identical
-    // bytes from a different principal store a fresh row with its own id,
-    // content type and delete authority). `ensure_table` migrates databases
-    // created before the owner scope by dropping the old sha256-only index.
+    // Content-addressed dedup lookup, per (sha256, owner) (ENH-008; RT-007
+    // scope). Not unique (RT-616): see `storage::ensure_table`, which also
+    // migrates databases created by earlier releases.
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE UNIQUE INDEX IF NOT EXISTS \"{schema_name}_storage_sha_owner_idx\"
+        "CREATE INDEX IF NOT EXISTS storage_sha_owner_lookup_idx
          ON \"{schema_name}\".storage (sha256, coalesce(owner_id::text, ''))"
     )))
     .execute(&mut *tx)
@@ -199,8 +197,15 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
             blob_id text NOT NULL,
             seq     int  NOT NULL,
             bytes   bytea NOT NULL,
+            staged_at bigint,
             PRIMARY KEY (blob_id, seq)
         )"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX IF NOT EXISTS storage_chunks_staged_idx
+         ON \"{schema_name}\".storage_chunks (staged_at) WHERE staged_at IS NOT NULL"
     )))
     .execute(&mut *tx)
     .await?;

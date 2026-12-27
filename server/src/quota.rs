@@ -31,15 +31,6 @@ pub struct UsageCache {
     // only for the brief insert after the async size query completes (never
     // held across .await).
     inner: Arc<RwLock<HashMap<String, StorageUsage>>>,
-    // RT-005: per-db upload serialization. An upload's quota check reads a
-    // baseline sampled at handler start plus its own running bytes — two
-    // overlapping uploads each sample the same pre-commit baseline and
-    // neither sees the other's bytes (the in-flight counter idea fails
-    // because a fast upload can complete and release before another's
-    // checks), so quota-tracked uploads serialize on this per-db lock
-    // instead. Arc<tokio Mutex>: the lock is HELD across the streamed body
-    // (needs async), and entries live for the process like the usage cache.
-    upload_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     // RT-125: the cross-replica subscription-count registry. Owned here so
     // the committer arms and the per-db quota warmer both reach it through
     // the `Arc<UsageCache>` they already hold.
@@ -56,7 +47,6 @@ impl UsageCache {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
-            upload_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sub_registry: Arc::new(SubRegistry::new()),
         }
     }
@@ -73,10 +63,8 @@ impl UsageCache {
     /// per-process cache cannot see another replica's committed uploads, so
     /// the baseline is always a fresh `SUM(size)` measure; the reading is
     /// still stored so sibling readers (stats, committer `enforce`) benefit.
-    /// The per-process upload lock still serializes same-replica uploads, so
-    /// a sequential second upload on another replica measures a baseline that
-    /// includes the first upload's committed bytes; only truly overlapping
-    /// cross-replica uploads race the measure, bounded by the overlap window.
+    /// This figure only rejects early: the upload's finalize transaction
+    /// re-measures under the exclusive quiesce key before it commits.
     pub async fn upload_baseline(
         &self,
         pool: &PgPool,
@@ -95,16 +83,6 @@ impl UsageCache {
         } else {
             self.current_usage(pool, db, ttl_secs).await
         }
-    }
-
-    /// The per-db upload lock for `db`: quota-tracked uploads hold it across
-    /// the whole streamed body, so a baseline sampled after acquisition
-    /// includes every byte any quota-tracked upload committed before it.
-    pub fn upload_lock(&self, db: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.upload_locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
     }
 
     /// Cached bytes if an entry exists and is younger than `ttl_secs`, else None.

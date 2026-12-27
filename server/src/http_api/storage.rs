@@ -82,28 +82,17 @@ pub(crate) async fn upload_handler(
         } => Some(scope.clone()),
         Principal::Machine { token_id, .. } => Some(machine_owner(token_id)),
     };
-    // ENH-021: stream the request body straight into the chunked storage path.
-    // 1 MiB at a time is resident — N concurrent uploads is N × 1 MiB, not N ×
+    // ENH-021: stream the request body into the chunked storage path.
+    // About 1 MiB at a time is resident — N concurrent uploads is N × 1 MiB, not N ×
     // filesize. The quota check closure runs on every chunk so an over-cap
     // upload aborts mid-stream and commits nothing (no orphaned chunks). The
     // size check (against `limit`) is enforced inside `put_stream` on every
     // chunk arrival.
-    // ENH-011 / ENH-021: per-db storage cap, enforced incrementally during the
-    // streaming upload. RT-005: quota-tracked uploads serialize on the per-db
-    // lock FIRST, then sample the baseline — a baseline sampled before the
-    // lock predates the previous quota-tracked upload's commit, and two
-    // overlapping uploads would each check against the same pre-commit used
-    // value (20 parallel uploads stored 7.6x the cap that way). Under the
-    // lock the per-chunk check is a pure in-memory `used + running > cap`
-    // (no DB work per chunk), and the awaited post-upload refresh inside the
-    // lock makes the next upload's baseline exact. Aborting mid-stream
-    // commits nothing (the txn rolls back).
+    // ENH-011 / ENH-021: per-db storage cap. The baseline sampled here only
+    // rejects early; the authoritative check runs inside the upload's finalize
+    // transaction, so overlapping uploads cannot each pass against the same
+    // pre-commit figure (RT-005). Nothing is locked while the body arrives.
     let storage_cap = state.runtime.hot.load().max_storage_bytes_per_db;
-    let upload_guard = if storage_cap > 0 {
-        Some(state.limits.quotas.upload_lock(&db).lock_owned().await)
-    } else {
-        None
-    };
     let baseline_used = if storage_cap > 0 {
         // RT-126: under multi-instance the per-process usage cache cannot see
         // another replica's committed uploads, so the baseline is a fresh
@@ -145,6 +134,7 @@ pub(crate) async fn upload_handler(
         content_type.as_deref(),
         owner_id.as_deref(),
         limit as u64,
+        storage_cap,
         quota_check,
         body_stream,
         Some(admission_epoch.0),
@@ -162,18 +152,13 @@ pub(crate) async fn upload_handler(
     }
     let result = result?;
     // ENH-011: post-upload refresh of the storage cache so the next check
-    // sees fresh bytes. RT-005: awaited while still holding the per-db
-    // upload lock, so the next quota-tracked upload's baseline (sampled
-    // after acquiring the lock) always includes this upload's committed
-    // bytes. One indexed size query per upload; a failure just leaves the
-    // entry stale (TTL-bounded self-heal).
+    // sees fresh bytes. A failure just leaves the entry stale (TTL-bounded).
     {
         let quotas = state.limits.quotas.clone();
         let pool = state.pool.clone();
         let db = db.clone();
         let _ = quotas.refresh(&pool, &db).await;
     }
-    drop(upload_guard);
     state.runtime.metrics.record_upload();
     Ok(Json(UploadResponse {
         id: result.id,
@@ -615,14 +600,18 @@ async fn serve_bytes(
             };
             match probe.0 {
                 storage::BlobLayout::Chunked => {
-                    // Stream chunks directly — no materialization. The
-                    // `stream_chunks` stream spawns a task that holds one
-                    // connection from the pool for the lifetime of the response;
-                    // axum drives the body stream to completion (and on client
-                    // disconnect the receiver drops, the sender errors, and the
-                    // task exits early — the connection returns to the pool).
-                    let chunk_stream =
-                        storage::stream_chunks(state.pool.clone(), db.to_string(), id.to_string());
+                    // Stream chunks directly — no materialization. A pool
+                    // connection is taken per chunk, never for the lifetime of
+                    // the response (RT-615).
+                    let size = storage::total_bytes(&state.pool, db, id)
+                        .await?
+                        .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+                    let chunk_stream = storage::stream_chunks(
+                        state.pool.clone(),
+                        db.to_string(),
+                        id.to_string(),
+                        size,
+                    );
                     Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, served_ct)

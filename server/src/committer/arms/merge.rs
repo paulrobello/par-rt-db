@@ -19,6 +19,8 @@ use crate::committer::*;
 /// before/after values so `fan_out`'s window checks see the doc crossing an
 /// eq boundary (a re-stamp is exactly that).
 ///
+/// Quiesce (RT-618): the fence refuses the first row with `READ_ONLY`.
+///
 /// Abort semantics: per-row transactions make restamps before a mid-merge
 /// failure (any non-conflict error) durable individually. The abort path
 /// therefore does NOT return early — it breaks out of the loops, publishes
@@ -42,6 +44,10 @@ pub(in crate::committer) async fn handle_merge_users(
     let mut write_set = WriteSet::default();
     let mut restamped = 0usize;
     let mut abort: Option<RtDbError> = None;
+    // RT-618: every row transaction is fenced on the generation read here, so
+    // a quiesced database is left alone. One with nothing to restamp still
+    // answers Ok.
+    let (_, generation) = crate::db::quiesce_admission(&ctx.pool, &ctx.db).await?;
 
     for (table_name, table_def) in &schema.tables {
         let fields = principal_bearing_fields(table_def);
@@ -71,12 +77,20 @@ pub(in crate::committer) async fn handle_merge_users(
                 }
             });
         }
+        // RT-617: a soft-deleted row is restamped but never published or
+        // logged; consumers were already told it is gone.
+        let deleted = if table_def.soft_delete {
+            "\"deleted_at\" IS NOT NULL"
+        } else {
+            "FALSE"
+        };
         let sql = format!(
-            "SELECT \"id\", \"doc\", \"created_at\" FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE {}",
+            "SELECT \"id\", \"doc\", \"created_at\", {deleted} \
+             FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE {}",
             predicates.join(" OR ")
         );
         let mut query =
-            sqlx::query_as::<_, (String, serde_json::Value, i64)>(sqlx::AssertSqlSafe(sql));
+            sqlx::query_as::<_, (String, serde_json::Value, i64, bool)>(sqlx::AssertSqlSafe(sql));
         for _ in 0..binds {
             query = query.bind(anon_id);
         }
@@ -101,7 +115,7 @@ pub(in crate::committer) async fn handle_merge_users(
         };
 
         let mut table_count = 0usize;
-        for (id, doc_value, created_at) in rows {
+        for (id, doc_value, created_at, soft_deleted) in rows {
             let serde_json::Value::Object(mut doc) = doc_value else {
                 continue;
             };
@@ -138,6 +152,14 @@ pub(in crate::committer) async fn handle_merge_users(
                     break;
                 }
             };
+            // Outside the block below: a fence that cannot get the key answers
+            // CONFLICT, which must not read as a unique-index collision.
+            if let Err(err) =
+                crate::txn::lock_quiesce_fenced(&mut tx, &ctx.db, generation, false).await
+            {
+                abort = Some(err);
+                break;
+            }
             let mut row_ws = WriteSet::default();
             // Rewrite + change-log stamp as one fallible unit: a failure at
             // either point rolls the row's transaction back wholesale.
@@ -151,6 +173,9 @@ pub(in crate::committer) async fn handle_merge_users(
                     &doc,
                 )
                 .await?;
+                if soft_deleted {
+                    return Ok(());
+                }
                 row_ws.touch(table_name, &id, OpKind::Patch);
                 row_ws.capture_doc(
                     table_name,

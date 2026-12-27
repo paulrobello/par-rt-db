@@ -132,6 +132,55 @@ pub(crate) async fn check_quiesce_admission(
     Ok(Some(generation))
 }
 
+/// How long a write outside the committer's mutate path waits for the
+/// per-database quiesce key before answering `CONFLICT`.
+const FENCE_LOCK_TIMEOUT: &str = "10s";
+
+/// Fences a transaction against quiesce: takes the per-database quiesce key
+/// for the rest of the transaction (`shared` for writers that may overlap) and
+/// rejects with `READ_ONLY` unless the database is open at `generation`.
+///
+/// A quiesce holds the key for as long as the database stays frozen, so the
+/// flag is checked before the wait as well as after it, and the wait is
+/// bounded for the window between the two.
+pub(crate) async fn lock_quiesce_fenced(
+    conn: &mut PgConnection,
+    db: &str,
+    generation: i64,
+    shared: bool,
+) -> Result<(), RtDbError> {
+    crate::db::ensure_quiesce_generation(conn, db, generation).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '{FENCE_LOCK_TIMEOUT}'"
+    )))
+    .execute(&mut *conn)
+    .await?;
+    let lock = if shared {
+        "SELECT pg_advisory_xact_lock_shared($1)"
+    } else {
+        "SELECT pg_advisory_xact_lock($1)"
+    };
+    sqlx::query(lock)
+        .bind(quiesce_key(db))
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            let timed_out = err
+                .as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|c| c == "55P03");
+            if timed_out {
+                RtDbError::conflict("database is busy; retry")
+            } else {
+                RtDbError::from(err)
+            }
+        })?;
+    sqlx::query("SET LOCAL lock_timeout = DEFAULT")
+        .execute(&mut *conn)
+        .await?;
+    crate::db::ensure_quiesce_generation(conn, db, generation).await
+}
+
 /// The in-transaction preamble: takes the per-database advisory xact lock,
 /// fences on the transport's admission epoch, and runs the first statement —
 /// which (combined branch) answers the statement-timeout `set_config`, the

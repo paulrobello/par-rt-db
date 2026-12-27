@@ -1103,7 +1103,13 @@ that db's committer turn (`CommitterRequest::RunMergeUsers`, op-feed/audit/
 webhook taps with `source = "merge"`), storage blob owner swap, session
 re-point (an open WS or stored SDK token promotes to the real principal on its
 next op), then a guarded anon-row delete; every step is idempotent, and any
-interruption is recovered by signing in again. `POST /admin/merge-users` (typed
+interruption is recovered by signing in again. A quiesced database that holds
+the anonymous user's rows or blobs is left untouched: the others merge, the
+merge answers `READ_ONLY` before the session re-point and the delete; the
+sign-in itself still succeeds (RT-618). A later sign-in retries only if it
+begins with the anonymous session token, so a client that has switched to the
+real session needs `POST /admin/merge-users`.
+Soft-deleted rows are restamped but not published or logged (RT-617). `POST /admin/merge-users` (typed
 confirm, 404 on a missing anon row) runs the merge synchronously as the
 operator escape hatch; `rtdb_merge_docs_total` counts restamped docs. The
 per-db iteration skips registry rows whose backing schema is gone (one bulk
@@ -1214,6 +1220,23 @@ authorize` triple. **`GET /storage/{id}` is the one unauthenticated route**
 directly — never the committer — because blobs don't touch document tables or
 subscriptions.
 
+A streamed upload holds no connection or lock while it waits for the body
+(RT-614). Each full 1 MiB is committed in its own short transaction, under the
+shared quiesce key, as a `storage_chunks` row with `staged_at` set; no
+`storage` row names it, so no route can reach it. Finalize takes the key
+exclusively, rechecks quiesce, the admission epoch and the storage cap, and
+writes the last chunk, the metadata row and the index row. A rejected or
+disconnected upload deletes its staged rows; a sweep (at `ensure_table` and at
+an upload's first staged chunk) removes rows older than 24 hours that a crash
+left. A body that sends nothing for 60 seconds is abandoned. Downloads of
+chunked blobs read one chunk per statement, so a slow client holds no
+connection; a send stalled for 60 seconds, or a blob deleted mid-download,
+aborts the response (RT-615).
+
+Dedup is a lookup per (sha256, owner) under the exclusive quiesce key, served
+by a non-unique index: an account merge can leave two blobs with the same pair,
+and both ids stay readable (RT-616).
+
 - **On-the-fly image transforms** (ENH-014, `image_transform.rs`) are a
   READ-TIME capability on both serve routes
   (`?w=&h=&fit=cover|contain|scale-down&q=&format=jpeg|png|auto`), gated by
@@ -1296,14 +1319,12 @@ a shared instance.
   heartbeat instead of aging out of the others' sums. The `upload_handler`
   path uses `current_usage` (TTL-bounded, measure-on-miss) for the exact
   `used + blob > cap` figure
-  since it is per-HTTP-request, not the serialized committer. Quota-tracked
-  uploads serialize on a per-db lock (`UsageCache::upload_lock`) held across the
-  streamed body, so each upload samples a baseline that includes every byte an
-  earlier upload committed (RT-005). Under `RTDB_MULTI_INSTANCE` the baseline
-  skips the per-process cache entirely (a sibling replica's committed bytes
-  are invisible to it) and is always a fresh `SUM(size)` measure (RT-126),
-  stored back so sibling readers benefit; the per-process upload lock still
-  serializes same-replica uploads. `delete-db`
+  since it is per-HTTP-request, not the serialized committer. That baseline only
+  rejects early: the upload's finalize transaction re-measures under the
+  exclusive quiesce key before committing, so overlapping uploads, on any
+  replica, cannot each pass against the same pre-commit figure (RT-005,
+  RT-126). The staged bytes of unfinished uploads are held to the same cap on
+  their own. `delete-db`
   evicts the entry. `handle_mutate` skips the check for a transaction whose
   every step is a `delete`, a `deleteByQuery` or a read-only precondition
   (`expect*`): it cannot grow the db, and refusing it left an over-cap db no

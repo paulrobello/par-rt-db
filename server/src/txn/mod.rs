@@ -701,7 +701,7 @@ mod stamp;
 mod steps;
 
 use admission::TxnAdmission;
-pub(crate) use admission::validate_idempotency_key;
+pub(crate) use admission::{lock_quiesce_fenced, validate_idempotency_key};
 
 pub(crate) use auth::{
     authorize_deferred_inserts, authorize_deferred_spec_inserts, authorize_spec_tables,
