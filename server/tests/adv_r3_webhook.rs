@@ -162,16 +162,17 @@ async fn rt067_hung_receiver_does_not_stall_other_webhooks() -> anyhow::Result<(
     let (hang_addr, hang_task) = spawn_hanging_receiver().await;
     let healthy = spawn_receiver(0).await;
     let slow_id = create_webhook(addr, &slow_db, &format!("http://{hang_addr}/slow")).await;
-    create_webhook(addr, &ok_db, &healthy.url).await;
+    let ok_id = create_webhook(addr, &ok_db, &healthy.url).await;
 
     for i in 0..10 {
         insert_project(addr, &slow_db, &format!("slow{i}")).await;
     }
     let victim = insert_project(addr, &ok_db, "victim").await;
 
-    let worker = tokio::spawn(rtdb_server::webhook::run_delivery_worker_with(
+    let worker = tokio::spawn(rtdb_server::webhook::run_delivery_worker_for(
         pool.clone(),
         true,
+        vec![slow_id, ok_id],
     ));
     let delivered = wait_until(Duration::from_secs(8), || async {
         healthy
@@ -434,5 +435,44 @@ async fn imp018_create_and_edit_reject_bad_bodies_and_store_normalized_url() -> 
         listed["webhooks"][0]["table"], "projects",
         "edit left it intact"
     );
+    Ok(())
+}
+
+// Tests share one outbox. A worker left unfiltered would send, and settle, the
+// queued deliveries of other tests.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_test_delivery_worker_leaves_other_webhooks_queued() -> anyhow::Result<()> {
+    let state = test_state_with_webhooks().await;
+    let pool = state.pool.clone();
+    let addr = spawn_app(state.clone()).await;
+    let own_db = fresh_db(&state).await;
+    let other_db = fresh_db(&state).await;
+    let own = spawn_receiver(0).await;
+    let other = spawn_receiver(0).await;
+    let own_id = create_webhook(addr, &own_db, &own.url).await;
+    let other_id = create_webhook(addr, &other_db, &other.url).await;
+    insert_project(addr, &other_db, "theirs").await;
+    insert_project(addr, &own_db, "mine").await;
+
+    let worker = tokio::spawn(rtdb_server::webhook::run_delivery_worker_for(
+        pool.clone(),
+        true,
+        vec![own_id],
+    ));
+    let delivered = wait_until(Duration::from_secs(8), || async {
+        row_status(&pool, own_id)
+            .await
+            .iter()
+            .all(|(_, status, _)| status == "delivered")
+    })
+    .await;
+    worker.abort();
+
+    assert!(delivered, "the worker's own webhook must be delivered");
+    assert!(other.state.seen.lock().await.is_empty());
+    let queued = row_status(&pool, other_id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].1, "pending");
     Ok(())
 }

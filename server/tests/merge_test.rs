@@ -14,6 +14,7 @@ use rtdb_server::error::ErrorCode;
 use rtdb_server::protocol::ServerMessage;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::subs::next_conn_id;
+use rtdb_server::test_databases::TestDatabases;
 use rtdb_server::txn::{Step, Transaction};
 use rtdb_server::ws::FrameRecvExt;
 use serde_json::{Value, json};
@@ -206,6 +207,8 @@ async fn merge_users_without_a_scope_walks_every_registered_database() -> anyhow
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{pg_db}\"")))
         .execute(&base_pool)
         .await?;
+    let mut physical = TestDatabases::new(&base_url);
+    physical.track(&pg_db);
 
     let result: anyhow::Result<()> = async {
         config.database_url = format!("{server}/{pg_db}");
@@ -244,11 +247,6 @@ async fn merge_users_without_a_scope_walks_every_registered_database() -> anyhow
     }
     .await;
 
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE \"{pg_db}\" WITH (FORCE)"
-    )))
-    .execute(&base_pool)
-    .await?;
     result
 }
 
@@ -827,6 +825,8 @@ async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{pg_db}\"")))
         .execute(&base_pool)
         .await?;
+    let mut physical = TestDatabases::new(&base_url);
+    physical.track(&pg_db);
     let mut config = crate::common::test_config();
     config.database_url = format!("{server}/{pg_db}");
     let pool = crate::common::test_pool(&config.database_url).await?;
@@ -991,14 +991,9 @@ async fn merge_users_aborts_on_scan_failure_and_publishes_committed_restamps() -
     .await;
 
     // Teardown runs even when the body errored: close the state's pool (its
-    // background tasks hold connections open), then force-drop the throwaway
-    // PG database so nothing leaks into later runs.
+    // background tasks hold connections open). `physical` then force-drops the
+    // throwaway PG database.
     state.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS \"{pg_db}\" WITH (FORCE)"
-    )))
-    .execute(&base_pool)
-    .await?;
     base_pool.close().await;
     result
 }

@@ -57,6 +57,8 @@ pub mod spec_corpus;
 mod state;
 pub mod storage;
 pub mod subs;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_databases;
 pub mod tracing_setup;
 pub mod txn;
 mod util;

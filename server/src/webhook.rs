@@ -1193,7 +1193,14 @@ pub async fn prune_delivered_deliveries(
 /// worker. Runs until the process exits (the task is `tokio::spawn`ed at boot
 /// when webhooks are enabled). `allow_http` is `Config::webhook_allow_http`.
 pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
-    delivery_loop(pool, allow_http, None).await;
+    delivery_loop(pool, allow_http, None, None).await;
+}
+
+/// Test support: [`run_delivery_worker_with`] limited to `webhook_ids`. Test
+/// processes share the outbox.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn run_delivery_worker_for(pool: PgPool, allow_http: bool, webhook_ids: Vec<i64>) {
+    delivery_loop(pool, allow_http, None, Some(webhook_ids)).await;
 }
 
 /// The `RTDB_MULTI_INSTANCE` form of [`run_delivery_worker_with`] (RT-224):
@@ -1202,7 +1209,7 @@ pub async fn run_delivery_worker_with(pool: PgPool, allow_http: bool) {
 /// ends.
 pub async fn run_leased_delivery_worker(pool: PgPool, allow_http: bool) {
     let lease = DeliveryLease::new(delivery_lease_key());
-    delivery_loop(pool, allow_http, Some(lease)).await;
+    delivery_loop(pool, allow_http, Some(lease), None).await;
 }
 
 /// Advisory-lock key of the delivery lease (advisory locks are already scoped
@@ -1274,7 +1281,12 @@ impl DeliveryLease {
     }
 }
 
-async fn delivery_loop(pool: PgPool, allow_http: bool, mut lease: Option<DeliveryLease>) {
+async fn delivery_loop(
+    pool: PgPool,
+    allow_http: bool,
+    mut lease: Option<DeliveryLease>,
+    only: Option<Vec<i64>>,
+) {
     let client = match build_delivery_client() {
         Ok(c) => c,
         Err(err) => {
@@ -1293,7 +1305,7 @@ async fn delivery_loop(pool: PgPool, allow_http: bool, mut lease: Option<Deliver
             tokio::time::sleep(WORKER_POLL_INTERVAL).await;
             continue;
         }
-        if let Err(err) = dispatcher.dispatch(None).await {
+        if let Err(err) = dispatcher.dispatch(only.as_deref()).await {
             tracing::warn!(error = %err, "webhook delivery drain failed");
         }
         if retention_ms > 0 && last_sweep.elapsed() >= RETENTION_SWEEP_INTERVAL {

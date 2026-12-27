@@ -66,12 +66,13 @@ async fn rt560_a_purge_is_audited_with_auditing_off() -> anyhow::Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{pg_db}\"")))
         .execute(&base)
         .await?;
+    let mut physical = rtdb_server::test_databases::TestDatabases::new(&base_url);
+    physical.track(&pg_db);
 
     let mut config = test_config();
     config.database_url = format!("{server}/{pg_db}");
     assert!(!config.audit_log_enabled);
-    // Spawned so a failed assertion still reaches the DROP below.
-    let outcome = tokio::spawn(async move {
+    let outcome: anyhow::Result<()> = async {
         let pool = connect_and_bootstrap_pooled(&config.database_url, 8).await?;
         // A deployment bootstrapped by a build that skipped the table.
         sqlx::raw_sql(
@@ -93,14 +94,9 @@ async fn rt560_a_purge_is_audited_with_auditing_off() -> anyhow::Result<()> {
         assert_eq!(insert_then_purge(&state).await?, ["purge"]);
         state.background.cancel();
         pool.close().await;
-        anyhow::Ok(())
-    })
+        Ok(())
+    }
     .await;
 
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS \"{pg_db}\" WITH (FORCE)"
-    )))
-    .execute(&base)
-    .await?;
-    outcome?
+    outcome
 }

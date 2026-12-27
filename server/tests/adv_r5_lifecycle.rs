@@ -28,6 +28,8 @@ async fn rt184_delete_takes_effect_without_share_grants_table() -> anyhow::Resul
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{pg_db}\"")))
         .execute(&base_pool)
         .await?;
+    let mut physical = rtdb_server::test_databases::TestDatabases::new(&base_url);
+    physical.track(&pg_db);
 
     let result: anyhow::Result<()> = async {
         let pool = test_pool(&format!("{server}/{pg_db}")).await?;
@@ -47,11 +49,6 @@ async fn rt184_delete_takes_effect_without_share_grants_table() -> anyhow::Resul
     }
     .await;
 
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE \"{pg_db}\" WITH (FORCE)"
-    )))
-    .execute(&base_pool)
-    .await?;
     result
 }
 

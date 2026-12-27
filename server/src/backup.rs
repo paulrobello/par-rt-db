@@ -628,6 +628,8 @@ pub(crate) struct BackupFile {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_databases::TestDatabases;
+
     #[tokio::test]
     async fn partial_dumps_are_unlisted_and_swept() {
         let dir = tempfile::tempdir().unwrap();
@@ -1001,60 +1003,6 @@ mod tests {
         );
     }
 
-    /// Best-effort RAII teardown for the physical Postgres databases a test
-    /// created (the dedicated dump source, any `rtdb_restored_*` target), so a
-    /// failed assertion does not leak them. `Drop` cannot await on the test's
-    /// runtime, so the drops run on a dedicated thread with its own runtime +
-    /// maintenance pool — a std-thread mirror of the cleanup worker in
-    /// tests/common/mod.rs. `WITH (FORCE)` so a restored-target pool still
-    /// winding down cannot block the drop. The names are quote-free by
-    /// construction (`t<32hex>` / `rtdb_restored_<stamp>`), so the quoted
-    /// identifier cannot be broken out of.
-    struct DropDbs {
-        base_url: String,
-        names: Vec<String>,
-    }
-
-    impl Drop for DropDbs {
-        fn drop(&mut self) {
-            let base_url = std::mem::take(&mut self.base_url);
-            let names = std::mem::take(&mut self.names);
-            std::thread::spawn(move || {
-                let rt = match tokio::runtime::Runtime::new() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        eprintln!("backup-test cleanup: runtime build failed: {e}");
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let pool = match sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(1)
-                        .connect(&base_url)
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(e) => {
-                            eprintln!("backup-test cleanup: connect failed: {e}");
-                            return;
-                        }
-                    };
-                    for name in names {
-                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
-                            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
-                        )))
-                        .execute(&pool)
-                        .await
-                        {
-                            eprintln!("backup-test cleanup: drop {name} failed: {e}");
-                        }
-                    }
-                    pool.close().await;
-                });
-            });
-        }
-    }
-
     /// End-to-end `perform_backup` against the dev Postgres, dumping a
     /// DEDICATED throwaway database — never the shared `rtdb` DB, which every
     /// concurrently-running test binary mutates (a pg_dump racing their DDL
@@ -1073,10 +1021,8 @@ mod tests {
         // test namespace if a hard kill leaks it.
         let src = format!("t{}", uuid::Uuid::now_v7().simple());
         createdb(&pg, &src).await;
-        let _dbs = DropDbs {
-            base_url: base_url.clone(),
-            names: vec![src.clone()],
-        };
+        let mut dbs = TestDatabases::new(&base_url);
+        dbs.track(&src);
 
         let src_url = url_with_db(&base_url, &src);
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1148,10 +1094,8 @@ mod tests {
         // `t<uuid-v7>` throwaway physical DB — see the backup test's note.
         let src = format!("t{}", uuid::Uuid::now_v7().simple());
         createdb(&pg, &src).await;
-        let mut dbs = DropDbs {
-            base_url: base_url.clone(),
-            names: vec![src.clone()],
-        };
+        let mut dbs = TestDatabases::new(&base_url);
+        dbs.track(&src);
 
         let src_url = url_with_db(&base_url, &src);
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1188,7 +1132,7 @@ mod tests {
         let target = restore_to_new_db(&src_url, &dir_path, &name)
             .await
             .expect("restore ok");
-        dbs.names.push(target.clone());
+        dbs.track(&target);
         assert_eq!(target, restore_target_name(&name));
         assert!(target.starts_with("rtdb_restored_"));
 
@@ -1253,7 +1197,7 @@ mod tests {
         let hot_target = restore_to_new_db(&src_url, &dir_path, &name2)
             .await
             .expect("restore of the second dump ok");
-        dbs.names.push(hot_target.clone());
+        dbs.track(&hot_target);
         let hpool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect(&url_with_db(&base_url, &hot_target))
