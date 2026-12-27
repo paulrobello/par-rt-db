@@ -62,8 +62,9 @@ pub struct ChangeOp {
 }
 
 /// One page of the change feed. `next_seq` is the cursor to resume from —
-/// the last returned op's seq ONLY on a full page, otherwise the log's end
-/// (`head`), so a filtered/short page still advances the consumer. `log_id`
+/// the last returned op's seq when the server's row or byte bound cut the
+/// page, otherwise the log's end (`head`). A page shorter than `limit` may be
+/// cut, so compare `next_seq` with `head`, never the op count. `log_id`
 /// is the log's identity: it changes when a db is dropped and recreated under
 /// the same name, which seqs alone cannot reveal (they restart at 0).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

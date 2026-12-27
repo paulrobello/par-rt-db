@@ -22,12 +22,13 @@ export async function loadDocumentHistory(
   let scanned = 0;
   let logId: string | undefined;
   let snapshotHead: number | undefined;
-  for (let pageNumber = 0; pageNumber < HISTORY_SCAN_LIMIT / PAGE_SIZE; pageNumber++) {
+  // Counted in ops, not pages: the server also cuts a page by bytes.
+  while (scanned < HISTORY_SCAN_LIMIT) {
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     const page: ChangeFeedResponse = await client.adminChanges(db, {
       ...(since === undefined ? {} : { since }),
       table,
-      limit: PAGE_SIZE,
+      limit: Math.min(PAGE_SIZE, HISTORY_SCAN_LIMIT - scanned),
     });
     if (logId !== undefined && logId !== page.logId) {
       throw new Error("The database was recreated during the scan. Load history again.");

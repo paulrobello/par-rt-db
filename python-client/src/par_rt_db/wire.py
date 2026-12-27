@@ -1141,7 +1141,7 @@ class ChangeOp(_Camel):
 class ChangeFeedResponse(_Camel):
     """``GET /api/db/{db}/changes`` response.
 
-    ``next_seq`` is the last returned op's ``seq`` only when the page is full;
+    ``next_seq`` is the last returned op's ``seq`` when the row or byte bound cut the page;
     otherwise the log is exhausted up to ``head`` and ``next_seq == head``, so
     the consumer loop ``while next_seq < head`` stays live on filtered and
     tail pages. ``log_id`` identifies the log instance — a change means the

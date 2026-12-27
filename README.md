@@ -500,7 +500,7 @@ Migrate data-transforms
 | `POST /admin/db/{db}/webhooks/{id}/deliveries/redeliver-failed` | Bearer admin key | Bulk form: re-enqueues every failed delivery of the webhook, returning the reset rows in delivery-id order (empty array when none). |
 | `GET /admin/metrics` | Bearer admin key | Live gauges and throughput. |
 | `GET /admin/ops/recent` | Bearer admin key | Recent document-mutation op feed (durable). |
-| `GET /admin/audit?db=&limit=&offset=` | Bearer admin key | Audit log entries (`ts_ms, db, table, op, doc_id, principal, source`) — empty unless `RTDB_AUDIT_LOG_ENABLED=true`. A purge is recorded either way, and its rows are readable once auditing is on. |
+| `GET /admin/audit?db=&limit=&offset=` | Bearer admin key | Audit log entries (`ts_ms, db, table, op, doc_id, principal, source`) — empty unless `RTDB_AUDIT_LOG_ENABLED=true`. A purge is recorded either way, and its rows are readable once auditing is on. Rows are kept forever unless `RTDB_AUDIT_LOG_RETENTION_DAYS` is above 0. |
 | `GET /admin/subscriptions` | Bearer admin key | Lists active subscriptions across all dbs (live query inspector). |
 | `GET /admin/presence` | Bearer admin key | Live per-room presence inspector: one row per room with member count, serialized-state bytes, and the oldest member's join age. In multi-instance mode, `memberCount`/`stateBytes` merge in gossiped peer membership (best-effort, never authoritative — `mergedWithPeers` discloses it); `localMemberCount` is always this replica's own count. Also surfaced as `presenceDetail` on `GET /admin/metrics`. |
 | `POST /admin/db/{db}/explain` | Bearer admin key | Query introspection (ENH-019): re-compiles a `Query` through the real path and returns `{sql, params, terminal, warnings}` — a plan, no rows. Body `analyze: true` additionally runs the compiled statement under `EXPLAIN (ANALYZE, FORMAT JSON)` through the server's own pool and returns the runtime plan as `plan` (executes the capped read once). |
@@ -821,6 +821,8 @@ operators tune on first boot:
 | `RTDB_SHARE_GRANTS_ENABLED` | no | `false` | Per-row public share grants: when `true`, a db-authorized caller can mint an unguessable single-row share token and an unauthenticated holder reads exactly the granted row or mints a signed URL for exactly the granted blob. **Risk:** enabling exposes grant-targeted content to the public internet — mint grants only for content meant for public sharing; the token is the credential (256-bit, stored only as a SHA-256 hash; revocation = `DELETE` or expiry). See [Per-row public share grants](#per-row-public-share-grants). |
 | `RTDB_WEBHOOK_SECRET_OVERLAP_MINUTES` | no | `1440` | Minutes after secret rotation during which deliveries include both signatures. `0` disables overlap. |
 | `RTDB_WEBHOOK_DELIVERY_RETENTION_DAYS` | no | `7` | Days to keep delivered rows. Failed rows are kept for 30 days. `0` disables pruning for both. |
+| `RTDB_AUDIT_LOG_ENABLED` | no | `false` | Record one `rtdb.audit_log` row per durable document write, and best-effort rows for some admin actions. |
+| `RTDB_AUDIT_LOG_RETENTION_DAYS` | no | `0` | Days to keep audit log rows. `0` keeps them forever. Above 0, the server sweeps at boot and then hourly, deleting older rows in batches, even with auditing off. Deleted rows cannot be recovered. Replicas sharing a database should agree: the shortest setting wins. |
 
 ### Topology and security
 
@@ -1634,8 +1636,11 @@ The consumer contract:
 - **Exactly once per cursor position.** Re-reading a cursor returns the same
   page (idempotent retries); every op has exactly one seq in commit order.
   Loop `while nextSeq < head`, then poll again later.
-- **`nextSeq` is the last returned seq only on a full page**; a short page
-  means the log is exhausted up to `head` and `nextSeq = head` — a filtered
+- **A page is bounded by `limit` and by document size** (about 8 MiB of JSON
+  text, plus the document that reaches it), so a page with fewer ops than
+  `limit` does not mean you are caught up. Compare `nextSeq` with `head`.
+- **`nextSeq` is the last returned seq when either bound cut the page**;
+  otherwise the log is exhausted up to `head` and `nextSeq = head` — a filtered
   (`table=`) page therefore still advances the consumer.
 - **Owner-scoped tokens** see only ops on rows in their scope. A delete of
   such a row, or a write that moves it to another owner, arrives as
@@ -2358,7 +2363,7 @@ plus an operator SPA and a CLI built on top of them:
 - [`go-client/`](go-client/README.md) — `github.com/paulrobello/par-rt-db/go-client` (Go 1.27+): wire + schema DSL + typed HTTP queries + reactive WS + admin client + the in-memory engine, stdlib-only outside `coder/websocket`.
 - [`kotlin-client/`](kotlin-client/README.md) — `dev.parrtdb:par-rt-db-kotlin-client` (Kotlin 2.x, JVM 17+ / Android minSdk 26): wire + query/mutation/schema DSL + HTTP + reactive WS (`Flow`) + admin client + the in-memory engine, over a pluggable transport (`JdkTransport` or OkHttp for Android).
 - [`dashboard/`](dashboard/README.md) — the operator console SPA (admin/operator UI served same-origin at `RTDB_STATIC_DIR`; consumes `ts-client`).
-- [`cli/`](cli/README.md) — `rtdb` operator/CI binary (wraps `par-rt-db-client`). `rtdb changes --db <db> [--since <seq>] [--limit <n>] [--follow]` prints one page of durable change ops as compact NDJSON, with the `nextSeq` cursor on stderr. Omit `--since` to report the current head; `--since 0` reads from the first op and expires once the log has been trimmed. `--follow` polls every two seconds until Ctrl-C; `CURSOR_EXPIRED` exits non-zero without silently resyncing. Supply `RTDB_URL` and `RTDB_TOKEN` (machine token).
+- [`cli/`](cli/README.md) — `rtdb` operator/CI binary (wraps `par-rt-db-client`). `rtdb changes --db <db> [--since <seq>] [--limit <n>] [--follow]` prints one page of durable change ops as compact NDJSON, with the `nextSeq` cursor on stderr. Omit `--since` to report the current head; `--since 0` reads from the first op and expires once the log has been trimmed. `--follow` reads on without waiting while the cursor is behind `head` (waiting out a rate limit), then polls every two seconds until Ctrl-C; `CURSOR_EXPIRED` exits non-zero without silently resyncing. Supply `RTDB_URL` and `RTDB_TOKEN` (machine token).
 
 [`FEATURE_MATRIX.md`](FEATURE_MATRIX.md) tracks parity vs. Convex, with per-row notes on which clients mirror each feature.
 

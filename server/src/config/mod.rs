@@ -110,6 +110,9 @@ pub struct Config {
     // op-feed (`OpFeed`) is always on; this is its durable counterpart.
     // RTDB_AUDIT_LOG_ENABLED (accepts "true"/"1"/"yes", case-insensitive).
     pub audit_log_enabled: bool,
+    /// `RTDB_AUDIT_LOG_RETENTION_DAYS`: audit rows older than this are swept.
+    /// 0, the default, keeps them forever.
+    pub audit_log_retention_days: u32,
     // Login-CSRF defense: bind the OAuth `state` to the initiating browser via a
     // double-submit nonce cookie set at /begin and verified at /callback. On by
     // default — only "false"/"0"/"no" (case-insensitive) disables it (break-glass,
@@ -338,6 +341,7 @@ impl Default for Config {
             slow_query_log_params: false,
             limits: LimitsConfig::default(),
             audit_log_enabled: false,
+            audit_log_retention_days: 0,
             oauth_login_csrf: true,
             webhooks_enabled: false,
             webhook_allow_http: false,
@@ -642,6 +646,7 @@ impl Config {
 
         // Audit log: default off (accepts "true"/"1"/"yes" to enable).
         let audit_log_enabled = env_bool("RTDB_AUDIT_LOG_ENABLED", false);
+        let audit_log_retention_days = env_parsed("RTDB_AUDIT_LOG_RETENTION_DAYS", 0u32)?;
 
         let oauth_login_csrf = env_bool_strict("RTDB_OAUTH_LOGIN_CSRF", true)?;
         if !oauth_login_csrf {
@@ -794,6 +799,7 @@ impl Config {
             slow_query_log_params,
             limits,
             audit_log_enabled,
+            audit_log_retention_days,
             oauth_login_csrf,
             webhooks_enabled,
             webhook_allow_http,
@@ -1102,6 +1108,7 @@ mod tests {
                 ("RTDB_COOKIE_SECURE", "maybe"),
                 ("RTDB_OAUTH_LOGIN_CSRF", "ture"),
                 ("RTDB_TTL_BATCH", "-1"),
+                ("RTDB_AUDIT_LOG_RETENTION_DAYS", "-1"),
             ]
             .into_iter()
             .map(|(key, value)| {

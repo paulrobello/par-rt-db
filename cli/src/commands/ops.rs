@@ -255,8 +255,23 @@ where
                 None,
                 if probe_head { Some(1) } else { limit },
             ) => {
-                page.map_err(change_error)?
+                page
             }
+        };
+        let page = match page {
+            // A tail reading a backlog can reach the server's rate limit.
+            Err(error) if follow && error.code == ErrorCode::RateLimited => {
+                tokio::select! {
+                    signal = &mut shutdown => {
+                        signal.context("waiting for Ctrl-C")?;
+                        writeln!(err, "{cursor}").context("writing nextSeq")?;
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(CHANGE_POLL_INTERVAL) => {}
+                }
+                continue;
+            }
+            page => page.map_err(change_error)?,
         };
         if log_id.as_ref().is_some_and(|id| id != &page.log_id) {
             return Err(change_error(RtDbError::new(
@@ -265,6 +280,7 @@ where
             )));
         }
         log_id = Some(page.log_id.clone());
+        let probed = probe_head;
         cursor = if probe_head {
             // The probe's historical ops are deliberately not emitted.
             probe_head = false;
@@ -275,6 +291,11 @@ where
         if !follow {
             writeln!(err, "{cursor}").context("writing nextSeq")?;
             return Ok(());
+        }
+        // A page is bounded by bytes as well as `limit`, so only `head` says
+        // whether more is waiting.
+        if !probed && !page.ops.is_empty() && cursor < page.head {
+            continue;
         }
         tokio::select! {
             signal = &mut shutdown => {
@@ -434,6 +455,75 @@ mod tests {
                 .contains("resync")
         );
         assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn changes_follow_does_not_wait_between_pages_while_behind_head() {
+        // Waiting after each of these would outlast the deadline.
+        let mut replies: Vec<_> = (1..=8)
+            .map(|seq| ("200 OK", change_page(&[seq], seq, 8)))
+            .collect();
+        replies.push((
+            "410 Gone",
+            serde_json::json!({"code":"CURSOR_EXPIRED", "message":"done"}),
+        ));
+        let (client, server) = change_server(replies).await;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        tokio::time::timeout(
+            DEADLINE,
+            poll_changes(
+                &client,
+                Some(0),
+                None,
+                true,
+                &mut out,
+                &mut err,
+                std::future::pending::<std::io::Result<()>>(),
+            ),
+        )
+        .await
+        .expect("deadline")
+        .expect_err("expired");
+        assert_eq!(server.await.expect("server").len(), 9);
+    }
+
+    #[tokio::test]
+    async fn changes_follow_waits_out_a_rate_limit_and_keeps_its_cursor() {
+        let (client, server) = change_server(vec![
+            ("200 OK", change_page(&[1], 1, 3)),
+            (
+                "429 Too Many Requests",
+                serde_json::json!({"code":"RATE_LIMITED", "message":"slow down"}),
+            ),
+            ("200 OK", change_page(&[3], 3, 3)),
+            (
+                "410 Gone",
+                serde_json::json!({"code":"CURSOR_EXPIRED", "message":"done"}),
+            ),
+        ])
+        .await;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let failure = tokio::time::timeout(
+            DEADLINE,
+            poll_changes(
+                &client,
+                Some(0),
+                None,
+                true,
+                &mut out,
+                &mut err,
+                std::future::pending::<std::io::Result<()>>(),
+            ),
+        )
+        .await
+        .expect("deadline")
+        .expect_err("expired");
+        assert!(failure.to_string().contains("CURSOR_EXPIRED"), "{failure}");
+        let requests = server.await.expect("server");
+        for (request, cursor) in requests.iter().zip([0, 1, 1, 3]) {
+            assert!(request.contains(&format!("since={cursor} ")), "{request}");
+        }
+        assert_eq!(String::from_utf8(out).expect("utf8").lines().count(), 2);
     }
 
     #[tokio::test]

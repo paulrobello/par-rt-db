@@ -99,12 +99,21 @@ describe("loadDocumentHistory", () => {
   it("reports bounded when the scan cap is exhausted before reaching head", async () => {
     const pages: ChangeFeedResponse[] = [];
     for (let i = 0; i < HISTORY_SCAN_LIMIT / 500; i++) {
-      pages.push(page({ ops: [op({ seq: i + 1, docId: "doc-1" })], nextSeq: i + 1 }));
+      const ops = Array.from({ length: 500 }, (_, n) => op({ seq: i * 500 + n + 1 }));
+      pages.push(page({ ops, nextSeq: (i + 1) * 500, head: 6000 }));
     }
-    // Every page advances nextSeq by 1 and never reaches head=100 within the
-    // 10-page (5000-op) cap -> bounded scan.
+    // 5000 ops scanned without reaching head=6000 -> bounded scan.
     const history = await loadDocumentHistory(makeClient(pages), "db1", "docs", "doc-1", signal);
     expect(history.bounded).toBe(true);
+  });
+
+  it("keeps paging when the server cuts pages short of the op cap", async () => {
+    const pages = Array.from({ length: 20 }, (_, i) =>
+      page({ ops: [op({ seq: i + 1 })], nextSeq: i + 1, head: 20 }),
+    );
+    const history = await loadDocumentHistory(makeClient(pages), "db1", "docs", "doc-1", signal);
+    expect(history.scanned).toBe(20);
+    expect(history.bounded).toBe(false);
   });
 
   it("rejects when the database is recreated mid-scan (logId changes)", async () => {

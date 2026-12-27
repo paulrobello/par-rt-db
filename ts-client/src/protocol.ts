@@ -320,7 +320,8 @@ export interface ChangeOp {
 }
 
 /** One page of the resumable per-db change feed. `nextSeq` is the cursor to
- * resume from: the last returned op's `seq` only when the page is full,
+ * resume from: the last returned op's `seq` when the server cut the page (by
+ * `limit` or by size, so the op count does not say which),
  * otherwise `head` (the log's current end) — so `while (nextSeq < head)`
  * stays live for filtered and tail pages alike. `logId` identifies the log
  * itself; a change means the db was dropped and recreated under the same

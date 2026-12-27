@@ -773,3 +773,127 @@ mod rt664 {
         Ok(())
     }
 }
+
+mod rt622_pages {
+    use super::rt625::{get, seqs, things};
+    use super::rt626::subscribe;
+    use super::*;
+    use crate::common::admin_get;
+    use crate::common::cluster::WsClient;
+    use rtdb_server::protocol::ServerMessage;
+
+    const MIB: usize = 1024 * 1024;
+
+    /// Compresses to almost nothing on disk, so the page bound has to be on
+    /// the decoded document.
+    async fn insert_pads(h: &Harness, count: usize, bytes: usize) -> anyhow::Result<()> {
+        let pad = "x".repeat(bytes);
+        for _ in 0..count {
+            h.insert("things", json!({"pad": pad})).await?;
+        }
+        Ok(())
+    }
+
+    /// Follows the cursor to the head, returning each page's seqs.
+    async fn follow(h: &Harness, admin: bool) -> anyhow::Result<Vec<Vec<i64>>> {
+        let mut pages = Vec::new();
+        let mut since = 0;
+        loop {
+            let body = if admin {
+                let route = format!("/admin/db/{}/changes?since={since}", h.db.as_str());
+                admin_get(h.addr, &route).await.json::<Value>().await?
+            } else {
+                get(h, &format!("?since={since}")).await?.1
+            };
+            let page = seqs(&body);
+            let next = body["nextSeq"].as_i64().expect("nextSeq");
+            let head = body["head"].as_i64().expect("head");
+            assert!(next > since, "the cursor must advance");
+            assert!(page.last().is_none_or(|last| next >= *last), "RT-626");
+            since = next;
+            pages.push(page);
+            if next >= head {
+                return Ok(pages);
+            }
+        }
+    }
+
+    /// RT-622: a page is bounded by document bytes as well as rows, and a page
+    /// cut short does not look like the end of the log.
+    #[tokio::test]
+    async fn rt622_a_page_is_bounded_by_bytes() -> anyhow::Result<()> {
+        let state = test_state().await;
+        let _guard = background_guard(&state);
+        let h = Harness::new(state, things()).await?;
+        insert_pads(&h, 12, MIB).await?;
+
+        for admin in [false, true] {
+            let pages = follow(&h, admin).await?;
+            assert!(
+                pages.iter().all(|page| (1..=8).contains(&page.len())),
+                "admin={admin}: {pages:?}"
+            );
+            assert_eq!(pages.concat(), (1..=12).collect::<Vec<i64>>());
+        }
+        Ok(())
+    }
+
+    /// RT-622: a document larger than the whole page budget still moves the
+    /// cursor, alone.
+    #[tokio::test]
+    async fn rt622_a_document_over_the_page_budget_travels_alone() -> anyhow::Result<()> {
+        let state = test_state().await;
+        let _guard = background_guard(&state);
+        let h = Harness::new(state, things()).await?;
+        insert_pads(&h, 2, 9 * MIB).await?;
+
+        for admin in [false, true] {
+            assert_eq!(follow(&h, admin).await?, [[1], [2]], "admin={admin}");
+        }
+        Ok(())
+    }
+
+    /// RT-622: rows the caller cannot see fill byte-cut pages; neither feed may
+    /// take such a page for the end of the log.
+    #[tokio::test]
+    async fn rt622_a_cut_page_filtered_to_nothing_is_not_the_end() -> anyhow::Result<()> {
+        let state = test_state().await;
+        let _guard = background_guard(&state);
+        let owned = json!({"things": {"fields": {
+            "owner": {"type": "string"}, "pad": {"type": "string"}
+        }, "ownerField": "owner"}});
+        let mut h = Harness::new(state, owned).await?;
+        let body: Value = admin_post(
+            h.addr,
+            "/admin/mint-token",
+            json!({"db": h.db.as_str(), "name": "r8-pages", "owner": "alice"}),
+        )
+        .await
+        .json()
+        .await?;
+        h.token = body["token"].as_str().expect("token").to_string();
+        let pad = "x".repeat(MIB);
+        for _ in 0..10 {
+            h.insert("things", json!({"owner": "bob", "pad": pad}))
+                .await?;
+        }
+        h.insert("things", json!({"owner": "alice", "pad": "mine"}))
+            .await?;
+
+        let (status, page) = get(&h, "?since=0").await?;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(seqs(&page), [11]);
+        assert_eq!(page["nextSeq"], json!(11));
+
+        let mut ws = WsClient::connect(h.addr, h.db.as_str(), &h.token).await;
+        ws.send(&subscribe(Some(0))).await;
+        match ws.recv_timeout(Duration::from_secs(10)).await {
+            Some(ServerMessage::FeedEvents { ops, .. }) => {
+                let got: Vec<i64> = ops.iter().map(|op| op.seq).collect();
+                assert_eq!(got, [11], "an empty frame would skip to head");
+            }
+            other => panic!("expected feedEvents, got {other:?}"),
+        }
+        Ok(())
+    }
+}

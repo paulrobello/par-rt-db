@@ -80,14 +80,10 @@ pub(super) async fn admin_changes(
     // Writes can commit between the head read and the page read (RT-626).
     let read_through = page.ops.last().map_or(head.seq, |op| head.seq.max(op.seq));
     // No per-table allowlist filter here: the admin gate already grants the
-    // whole database, so `nextSeq` follows the same full-page rule directly
-    // on the stored rows.
-    let next_seq = if page.ops.len() == limit as usize {
-        // A full page always has rows; fall back to head defensively rather
-        // than panicking the handler.
-        page.ops.last().map(|op| op.seq).unwrap_or(read_through)
-    } else {
-        read_through
+    // whole database, so `nextSeq` is taken directly from the stored rows.
+    let next_seq = match page.ops.last() {
+        Some(op) if page.more => op.seq,
+        _ => read_through,
     };
     Ok(Json(ChangeFeedResponse {
         ops: page.ops,

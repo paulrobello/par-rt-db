@@ -667,6 +667,7 @@ mod tests {
             slow_query_capacity: 200,
             slow_query_log_params: false,
             audit_log_enabled: false,
+            audit_log_retention_days: 0,
             oauth_login_csrf: true,
             webhooks_enabled: false,
             webhook_allow_http: false,

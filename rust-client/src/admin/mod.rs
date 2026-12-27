@@ -854,8 +854,8 @@ impl RtDbAdminClient {
     /// identical.
     ///
     /// Cursor semantics mirror `changes`: `since` returns ops with seq
-    /// strictly greater (default 0); a full page sets `next_seq` to the last
-    /// op's seq, a short page to the log head, so resuming with
+    /// strictly greater (default 0); a page cut by `limit` or by size sets
+    /// `next_seq` to the last op's seq, any other to the log head, so resuming with
     /// `next_seq` as the next `since` never re-reads. `table` restricts the
     /// page to one table (`next_seq`/`head` stay global); `limit` is the page
     /// size (server clamps 1..1000, default 500). An impossible cursor — older

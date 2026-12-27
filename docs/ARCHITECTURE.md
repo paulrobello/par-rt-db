@@ -1656,6 +1656,13 @@ directive records the previous owner before it runs and the post-images are
 read back from the final tables. A schema restore logs a delete per live row of
 each table it drops (`change_log::insert_table_deletes`, one `INSERT … SELECT`
 ahead of the `DROP TABLE`).
+A page read is bounded by bytes as well as rows (`change_log::PAGE_BYTES`;
+`ws_feed` passes its frame budget). The query walks the candidate seqs one at a
+time and stops at the bound, so rows past the cut are neither detoasted nor
+sent. It sums the JSON text length, which costs rendering each returned
+document once more in Postgres: `pg_column_size` is the compressed size and
+would bound nothing in the server. `Page::more`, not the op count, says whether
+the log was read to its end.
 Retention (`changeLogMaxRows`, trimmed by the per-db cleanup loop) keeps the
 newest rows only, so an empty `changes` table still means "nothing was ever
 committed". The trim deletes in batches, each its own transaction fenced
@@ -1732,6 +1739,10 @@ move — no behavior changed.
   the table on every deployment, because a purge records its rows there even
   with auditing off (RT-560); nothing else does then, and
   `GET /admin/audit?db=&limit=&offset=` reads it (empty when disabled).
+  `RTDB_AUDIT_LOG_RETENTION_DAYS` (default 0, keep forever) starts an hourly
+  server-wide sweep from `main` (`audit::sweep_expired`): batched deletes with
+  `SKIP LOCKED`, walking the `(db, ts_ms)` index one `db` at a time, so it needs
+  no new index and every replica may run it.
 - **Webhook/event delivery**: when `RTDB_WEBHOOKS_ENABLED` (boot, default off)
   is set, one `rtdb.webhook_deliveries` (outbox) row
   per matching `DocOp` (per `rtdb.webhooks` row filtered by db/table/events)

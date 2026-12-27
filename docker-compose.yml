@@ -180,6 +180,8 @@ services:
       # rtdb.audit_log row per DocOp at every durable tap site. Mirrors the
       # .env.example default.
       RTDB_AUDIT_LOG_ENABLED: ${RTDB_AUDIT_LOG_ENABLED:-false}
+      # Delete audit rows older than this many days. 0 = keep forever.
+      RTDB_AUDIT_LOG_RETENTION_DAYS: ${RTDB_AUDIT_LOG_RETENTION_DAYS:-0}
       # Per-IP rate limit on the public storage serve route (SEC-004 / SEC-112).
       # 0 = off. Shipped default is 600 RPM (10/sec) — deliberately looser
       # than the 300 code default (SEC-203) for gallery-heavy traffic; the

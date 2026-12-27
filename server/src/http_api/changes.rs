@@ -68,10 +68,11 @@ pub(crate) async fn changes_handler(
     let limit = query.limit.unwrap_or(500).clamp(1, 1000);
     // Same table-allowlist gate the write path and query executor use.
     let principal_ctx = principal.row_ctx();
-    // Keep reading until the filtered page is full or the log is exhausted: SDK
-    // iterators advance from returned ops only, so a page the filter emptied
-    // short of head would be re-requested forever.
+    // Keep reading until the filtered page is full, by rows or by bytes, or the
+    // log is exhausted: SDK iterators advance from returned ops only, so a page
+    // the filter emptied short of head would be re-requested forever.
     let mut ops = Vec::new();
+    let mut kept_bytes = 0;
     let mut cursor = since;
     // Writes can commit between the head read and a page read, so the last
     // row read may be past `head` (RT-626).
@@ -79,10 +80,17 @@ pub(crate) async fn changes_handler(
     // An omitted `since` names no position, so the first page cannot expire.
     let mut positioned = query.since.is_some();
     let mut size = limit;
+    let tables: Vec<String> = query.table.clone().into_iter().collect();
     let next_seq = loop {
-        let page =
-            crate::change_log::read_page(&state.pool, &db, cursor, query.table.as_deref(), size)
-                .await?;
+        let page = crate::change_log::read_page_tables(
+            &state.pool,
+            &db,
+            cursor,
+            &tables,
+            size,
+            crate::change_log::PAGE_BYTES - kept_bytes,
+        )
+        .await?;
         // Expired test BEFORE the table filter — a filtered page can be short
         // while trimmed rows sit between the cursor and the window.
         if let Some(min) = page.min_seq
@@ -96,26 +104,29 @@ pub(crate) async fn changes_handler(
                 ),
             ));
         }
-        if let Some(op) = page.ops.last() {
-            read_through = read_through.max(op.seq);
+        let last_read = page.ops.last().map(|op| op.seq);
+        if let Some(seq) = last_read {
+            read_through = read_through.max(seq);
         }
         let scoped_schema = scope_schema(&state.pool, &db, &principal_ctx).await?;
-        let unread_after = page
+        let mut full = false;
+        for op in page
             .ops
-            .last()
-            .map(|op| op.seq)
-            .filter(|_| page.ops.len() as i64 == size);
-        ops.extend(
-            page.ops
-                .into_iter()
-                .filter(|op| crate::auth::authorize_table(&principal_ctx, &op.table).is_ok())
-                .filter_map(|op| scope_change_row(scoped_schema.as_ref(), &principal_ctx, op)),
-        );
-        if ops.len() >= limit as usize {
-            ops.truncate(limit as usize);
+            .into_iter()
+            .filter(|op| crate::auth::authorize_table(&principal_ctx, &op.table).is_ok())
+            .filter_map(|op| scope_change_row(scoped_schema.as_ref(), &principal_ctx, op))
+        {
+            kept_bytes += op.doc_bytes;
+            ops.push(op);
+            full = ops.len() >= limit as usize || kept_bytes >= crate::change_log::PAGE_BYTES;
+            if full {
+                break;
+            }
+        }
+        if full {
             break ops.last().map_or(head.seq, |op| op.seq);
         }
-        let Some(seq) = unread_after else {
+        let Some(seq) = last_read.filter(|_| page.more) else {
             break read_through;
         };
         cursor = seq;
@@ -178,6 +189,7 @@ pub(crate) fn scope_change_row(
         Some(crate::change_log::ChangeRow {
             kind: crate::change_log::kind_str(crate::txn::OpKind::Delete).to_string(),
             doc: None,
+            doc_bytes: 0,
             ..op
         })
     } else {

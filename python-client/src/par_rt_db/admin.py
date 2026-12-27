@@ -873,9 +873,9 @@ class RtDbAdminClient:
 
         Same log and cursor semantics as :meth:`RtDbHttpClient.changes`: ops
         with ``seq > since``, oldest first (``None``, the default, starts at
-        the oldest retained op); a full page returns
-        ``next_seq`` = last op's seq, a short page means the log is
-        exhausted and ``next_seq == head`` — resume by passing ``next_seq``
+        the oldest retained op); a page cut by ``limit`` or by
+        size returns ``next_seq`` = last op's seq, any other
+        ``next_seq == head`` — resume by passing ``next_seq``
         as the next ``since`` and loop while ``next_seq < head``.
         ``table`` restricts the page to one table (``next_seq``/``head``
         stay global); ``limit`` defaults to 500 server-side, clamped to

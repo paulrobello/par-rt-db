@@ -70,7 +70,7 @@ func (o ChangeOp) MarshalJSON() ([]byte, error) {
 }
 
 // ChangeFeedResponse is one page of ops strictly after the requested cursor,
-// oldest first. NextSeq is the last returned seq only on a full page,
+// oldest first. NextSeq is the last returned seq when the row or byte bound cut the page,
 // otherwise Head; LogID changes when the db was dropped and recreated under
 // the same name (the consumer must resync).
 type ChangeFeedResponse struct {

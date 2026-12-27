@@ -325,8 +325,8 @@ public actor RtDbAdminClient {
     /// are identical.
     ///
     /// Cursor semantics mirror `changes`: `since` returns ops with `seq`
-    /// strictly greater (omitted: from the oldest retained op); a full page sets `nextSeq` to the last
-    /// op's `seq`, a short page to the log `head`, so resuming with
+    /// strictly greater (omitted: from the oldest retained op); a page cut by `limit` or by size sets
+    /// `nextSeq` to the last op's `seq`, any other to the log `head`, so resuming with
     /// `nextSeq` as the next `since` never re-reads. `table` restricts the
     /// page to one table (`nextSeq`/`head` stay global); `limit` is the page
     /// size (server default 500, clamped 1..1000). A given cursor, 0 included,

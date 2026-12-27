@@ -1012,8 +1012,8 @@ export class RtDbAdminClient {
    *  database — there is no per-table allowlist filtering. `since` returns ops
    *  with `seq > since` (omitted = from the oldest retained op); `table` restricts the page to one table
    *  (`nextSeq`/`head` stay global); `limit` is the page size (server default
-   *  500, clamped to 1000). A full page returns `nextSeq` = the last op's
-   *  `seq`; a short page returns `nextSeq` = `head` — resume by passing
+   *  500, clamped to 1000). A page cut by `limit` or by
+   *  size returns `nextSeq` = the last op's `seq`; any other returns `nextSeq` = `head` — resume by passing
    *  `nextSeq` as the next `since`. An impossible cursor (older than
    *  retention or ahead of the log) rejects with `CURSOR_EXPIRED` (410); an
    *  unknown db rejects with 404 `NOT_FOUND`. */

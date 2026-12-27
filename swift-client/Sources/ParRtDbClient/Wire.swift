@@ -1237,7 +1237,7 @@ public struct ChangeOp: Equatable, Codable, Sendable {
 
 /// Mirrors server/src/protocol.rs::ChangeFeedResponse — one page of the
 /// durable change feed, camelCase. `nextSeq` is the last returned op's `seq`
-/// only on a full page; otherwise the log is exhausted and `nextSeq == head`.
+/// when the row or byte bound cut the page; otherwise `nextSeq == head`.
 /// `logId` identifies the log instance so a consumer can detect a db dropped
 /// and recreated under the same name (seqs restart at 0, the id changes).
 public struct ChangeFeedResponse: Equatable, Codable, Sendable {

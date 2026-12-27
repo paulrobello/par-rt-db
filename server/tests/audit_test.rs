@@ -405,3 +405,59 @@ async fn audit_endpoint_filters_by_table_op_principal_source() -> anyhow::Result
 
     Ok(())
 }
+
+/// The retention sweep removes rows older than its cutoff, in every db and past
+/// one batch, and nothing else.
+#[tokio::test]
+async fn retention_sweep_removes_only_rows_older_than_the_cutoff() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let (a, b) = (fresh_db(&state).await, fresh_db(&state).await);
+    // The sweep is instance-wide: only rows before 1970 keep it off the rows
+    // of tests running beside this one. Keep it in this one test function.
+    const CUTOFF: i64 = -1_000_000;
+    let seed = |db: String, ts: i64, rows: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO rtdb.audit_log (ts_ms, db, tbl, doc_id, source) \
+                 SELECT $1, $2, 'things', n::text, 'mutate' FROM generate_series(1, $3) AS n",
+            )
+            .bind(ts)
+            .bind(db)
+            .bind(rows)
+            .execute(&pool)
+            .await
+        }
+    };
+    seed(a.as_str().to_string(), CUTOFF - 1, 2_500).await?;
+    seed(b.as_str().to_string(), CUTOFF - 1, 3).await?;
+    for ts in [CUTOFF, -1, 1_900_000_000_000] {
+        seed(a.as_str().to_string(), ts, 1).await?;
+    }
+
+    rtdb_server::audit::sweep_expired(&pool, CUTOFF).await?;
+
+    let remaining = |db: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT ts_ms FROM rtdb.audit_log WHERE db = $1 ORDER BY ts_ms",
+            )
+            .bind(db)
+            .fetch_all(&pool)
+            .await
+        }
+    };
+    assert_eq!(
+        remaining(a.as_str().to_string()).await?,
+        [CUTOFF, -1, 1_900_000_000_000]
+    );
+    assert!(remaining(b.as_str().to_string()).await?.is_empty());
+
+    sqlx::query("DELETE FROM rtdb.audit_log WHERE db = ANY($1)")
+        .bind(vec![a.as_str().to_string(), b.as_str().to_string()])
+        .execute(&pool)
+        .await?;
+    Ok(())
+}

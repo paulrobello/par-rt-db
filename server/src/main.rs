@@ -142,6 +142,20 @@ async fn main() {
         }));
     }
 
+    // Audit log retention, off by default. Not tied to `audit_log_enabled`:
+    // a purge writes audit rows either way.
+    if config.audit_log_retention_days > 0 {
+        let sweep =
+            rtdb_server::audit::run_retention_sweep(pool.clone(), config.audit_log_retention_days);
+        let token = main_shutdown_token.clone();
+        main_bg_handles.push(tokio::spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = sweep => {}
+            }
+        }));
+    }
+
     // Webhook registry + delivery outbox: only ensured when the feature is
     // enabled at boot. When on, also spawn the single delivery worker that
     // drains the outbox. The worker is best-effort (never panics on transient

@@ -188,8 +188,6 @@ async fn stream(
     let mut confirmed = false;
     // `(last seq, bytes)` of each unacked frame.
     let mut in_flight: VecDeque<(i64, usize)> = VecDeque::new();
-    // Rows per page read, shrunk while large documents fill a frame early.
-    let mut limit = BATCH;
     loop {
         // Backpressure: wait for the consumer to ack before sending more.
         loop {
@@ -214,9 +212,11 @@ async fn stream(
             change_log::Page {
                 ops: Vec::new(),
                 min_seq: change_log::min_seq(&state.pool, db).await?,
+                more: false,
             }
         } else {
-            change_log::read_page_tables(&state.pool, db, cursor, &effective, limit).await?
+            change_log::read_page_tables(&state.pool, db, cursor, &effective, BATCH, FRAME_BYTES)
+                .await?
         };
         if let Some(min) = page.min_seq
             && cursor + 1 < min
@@ -225,7 +225,7 @@ async fn stream(
                 "cursor {cursor} predates the retention window (oldest retained seq {min}) — resync: subscribe without since to read head, snapshot by query, then apply the ops after head"
             )));
         }
-        let full = page.ops.len() as i64 == limit;
+        let full = page.more;
         let last = page.ops.last().map(|op| op.seq);
         // RT-076: re-read the allowlist AFTER the page read, so any op still in
         // the page was committed before this read and a narrowing that
@@ -258,11 +258,6 @@ async fn stream(
             })
             .collect();
         let (bytes, truncated) = fit_frame(&mut ops);
-        limit = if truncated {
-            ops.len() as i64
-        } else {
-            (limit * 2).min(BATCH)
-        };
         let ops_last = ops.last().map(|op| op.seq);
         // An empty frame lets the consumer resume from `head`, so a full page
         // filtered down to nothing must not stand in as the confirmation.

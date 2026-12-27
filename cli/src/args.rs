@@ -212,7 +212,7 @@ pub(crate) enum Command {
         /// Page size (server default applies when omitted, capped at 1000).
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         limit: Option<i64>,
-        /// Keep polling every two seconds until Ctrl-C. Errors stop the tail.
+        /// Tail until Ctrl-C, polling every two seconds once caught up. Errors stop the tail.
         #[arg(long)]
         follow: bool,
     },

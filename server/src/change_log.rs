@@ -422,7 +422,15 @@ pub struct ChangeRow {
     /// scopes the feed for owner-scoped tokens and is never serialized.
     #[serde(skip)]
     pub pre_owner: Option<String>,
+    /// JSON text bytes of `doc`, what a page is budgeted by.
+    #[serde(skip)]
+    pub doc_bytes: usize,
 }
+
+/// Document bytes a page is cut at, as JSON text. The row that reaches it is
+/// still included, so a page always has one and holds at most this much plus
+/// one document (RT-622).
+pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A page of ops strictly after `since` (oldest first), plus the two cursor
 /// inputs the handler needs.
@@ -430,6 +438,9 @@ pub struct ChangeRow {
 pub struct Page {
     pub ops: Vec<ChangeRow>,
     pub min_seq: Option<i64>,
+    /// The row or byte bound ended the page, so rows may follow it. Only
+    /// `false` means the log was read to its end; the op count does not.
+    pub more: bool,
 }
 
 type ChangeColumns = (
@@ -440,6 +451,8 @@ type ChangeColumns = (
     Option<Value>,
     i64,
     Option<String>,
+    i64,
+    i64,
 );
 
 pub async fn read_page(
@@ -450,37 +463,63 @@ pub async fn read_page(
     limit: i64,
 ) -> Result<Page, RtDbError> {
     let tables: Vec<String> = table.map(str::to_string).into_iter().collect();
-    read_page_tables(pool, db, since, &tables, limit).await
+    read_page_tables(pool, db, since, &tables, limit, PAGE_BYTES).await
 }
 
-/// [`read_page`] with a multi-table filter: an empty `tables` slice means
-/// every table. Shared by the WebSocket change-feed channel (`ws_feed`).
+/// [`read_page`] with a multi-table filter and byte bound: an empty `tables`
+/// slice means every table. Shared by the WebSocket change-feed channel
+/// (`ws_feed`).
 pub async fn read_page_tables(
     pool: &PgPool,
     db: &str,
     since: i64,
     tables: &[String],
     limit: i64,
+    max_bytes: usize,
 ) -> Result<Page, RtDbError> {
     let schema = pg_schema(db);
-    let query = if tables.is_empty() {
-        format!(
-            "SELECT seq, table_name, doc_id, kind, doc, ts, pre_owner
-             FROM \"{schema}\".changes
-             WHERE seq > $1
-             ORDER BY seq LIMIT $2"
-        )
+    let filter = if tables.is_empty() {
+        ""
     } else {
-        format!(
-            "SELECT seq, table_name, doc_id, kind, doc, ts, pre_owner
-             FROM \"{schema}\".changes
-             WHERE seq > $1 AND table_name = ANY($3)
-             ORDER BY seq LIMIT $2"
-        )
+        "AND table_name = ANY($4)"
     };
+    // The walk renders one document at a time and stops at the byte bound, so
+    // rows past the cut are neither detoasted nor sent. Its size sum is the
+    // text length: `pg_column_size` is the compressed size, which bounds
+    // nothing. LATERAL ... LIMIT 1 keeps each step a primary-key probe.
+    let query = format!(
+        "WITH RECURSIVE ids AS MATERIALIZED (
+             SELECT array_agg(seq ORDER BY seq) AS seqs FROM (
+                 SELECT seq FROM \"{schema}\".changes
+                 WHERE seq > $1 {filter}
+                 ORDER BY seq LIMIT $2
+             ) AS candidates
+         ),
+         page (n, seq, bytes, total) AS (
+             SELECT 1, c.seq, c.bytes, c.bytes
+             FROM ids CROSS JOIN LATERAL (
+                 SELECT seq, coalesce(octet_length(doc::text), 0)::bigint AS bytes
+                 FROM \"{schema}\".changes WHERE seq = ids.seqs[1] LIMIT 1
+             ) AS c
+             UNION ALL
+             SELECT p.n + 1, c.seq, c.bytes, p.total + c.bytes
+             FROM page AS p CROSS JOIN ids CROSS JOIN LATERAL (
+                 SELECT seq, coalesce(octet_length(doc::text), 0)::bigint AS bytes
+                 FROM \"{schema}\".changes WHERE seq = ids.seqs[p.n + 1] LIMIT 1
+             ) AS c
+             WHERE p.total < $3
+         )
+         SELECT c.seq, c.table_name, c.doc_id, c.kind, c.doc, c.ts, c.pre_owner,
+                p.bytes, cardinality(ids.seqs)::bigint
+         FROM page AS p CROSS JOIN ids CROSS JOIN LATERAL (
+             SELECT * FROM \"{schema}\".changes WHERE seq = p.seq LIMIT 1
+         ) AS c
+         ORDER BY p.n"
+    );
     let mut q = sqlx::query_as::<_, ChangeColumns>(sqlx::AssertSqlSafe(query))
         .bind(since)
-        .bind(limit);
+        .bind(limit)
+        .bind(i64::try_from(max_bytes).unwrap_or(i64::MAX));
     if !tables.is_empty() {
         q = q.bind(tables.to_vec());
     }
@@ -488,20 +527,26 @@ pub async fn read_page_tables(
     // Read AFTER the page: a trim committed between the two statements then
     // expires the cursor instead of passing under an older minimum (RT-625).
     let min = min_seq(pool, db).await?;
+    let candidates = rows.first().map_or(0, |row| row.8);
+    let more = (rows.len() as i64) < candidates || candidates == limit;
     Ok(Page {
         ops: rows
             .into_iter()
-            .map(|(seq, table, doc_id, kind, doc, ts, pre_owner)| ChangeRow {
-                seq,
-                table,
-                doc_id,
-                kind,
-                doc,
-                ts,
-                pre_owner,
-            })
+            .map(
+                |(seq, table, doc_id, kind, doc, ts, pre_owner, bytes, _)| ChangeRow {
+                    seq,
+                    table,
+                    doc_id,
+                    kind,
+                    doc,
+                    ts,
+                    pre_owner,
+                    doc_bytes: usize::try_from(bytes).unwrap_or(0),
+                },
+            )
             .collect(),
         min_seq: min,
+        more,
     })
 }
 

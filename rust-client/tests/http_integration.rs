@@ -206,7 +206,7 @@ async fn change_feed_round_trip() {
         "inserts land in the feed with post-images: {:?}",
         page.ops
     );
-    // Short page (or filtered tail) ⇒ nextSeq == head, never a livelock.
+    // A page no bound cut (or a filtered tail) ⇒ nextSeq == head, never a livelock.
     assert_eq!(page.next_seq, page.head);
 
     // Re-reading the same cursor is idempotent.

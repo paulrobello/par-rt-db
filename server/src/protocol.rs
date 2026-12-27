@@ -129,8 +129,9 @@ pub enum OutcomeStatus {
 /// One page of the durable per-db change feed (`GET /api/db/{db}/changes`).
 /// `ops` carries rows strictly after the request's `since` cursor, oldest
 /// first; `nextSeq` is the cursor to resume from — the last returned op's seq
-/// ONLY on a full page, otherwise the log's end (a short page means the log
-/// is exhausted, and `nextSeq = since` would livock a filtered consumer).
+/// when the row or byte bound cut the page, otherwise the log's end (the log
+/// is exhausted, and `nextSeq = since` would livelock a filtered consumer).
+/// The op count says nothing about that: compare `nextSeq` with `head`.
 /// `head` is the log's current end and `logId` the log's identity, so a
 /// consumer can detect a db dropped and recreated under the same name (seqs
 /// restart at 0; the logId does not match). See the change-feed design spec.

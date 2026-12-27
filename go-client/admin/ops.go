@@ -92,8 +92,8 @@ func (c *AdminClient) OpsRecent(ctx context.Context, db string, table *string, n
 // Ops returned are strictly after since; table
 // restricts the page to one table while nextSeq/head stay global; limit 0
 // takes the server default (500, clamped 1..1000). Resume by passing the
-// previous NextSeq as since: a full page ends at NextSeq = last op seq, a
-// short page at NextSeq = head. A cursor older than retention or ahead of
+// previous NextSeq as since: a page cut by limit or by size ends at
+// NextSeq = last op seq, any other at NextSeq = head. A cursor older than retention or ahead of
 // the log surfaces CURSOR_EXPIRED (410), as does since = 0 once the first op
 // is trimmed (resync with AdminChangesFrom); an unknown database is NOT_FOUND
 // (404).
