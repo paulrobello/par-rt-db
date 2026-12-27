@@ -647,7 +647,8 @@ async fn prepare_push(
 /// lock, additive apply, `meta` upsert — in one committed transaction.
 /// `lock_timeout` pins a transaction-scoped cap on lock waits on the gated
 /// path (see `schema_gate::DDL_LOCK_TIMEOUT`); `None` preserves the ungated
-/// behavior unchanged.
+/// behavior unchanged. `quiesce_generation` fences the transaction against
+/// quiesce; `None` leaves it unfenced.
 async fn execute_push(
     pool: &PgPool,
     db: &str,
@@ -655,24 +656,36 @@ async fn execute_push(
     previous: Option<SchemaDef>,
     backfilled: std::collections::BTreeSet<String>,
     lock_timeout: Option<std::time::Duration>,
+    quiesce_generation: Option<i64>,
 ) -> Result<(SchemaDef, std::collections::BTreeSet<String>), RtDbError> {
     let pg_schema_name = pg_schema(db);
     let mut tx = pool.begin().await?;
-    if let Some(timeout) = lock_timeout {
-        // Const-derived literal, never client input. The `s` suffix is
-        // required: a bare number is milliseconds in Postgres time GUCs.
-        sqlx::query(AssertSqlSafe(format!(
-            "SET LOCAL lock_timeout = '{}s'",
-            timeout.as_secs()
-        )))
-        .execute(&mut *tx)
-        .await?;
+    // Const-derived literal, never client input. The `s` suffix is
+    // required: a bare number is milliseconds in Postgres time GUCs.
+    let set_lock_timeout =
+        lock_timeout.map(|t| format!("SET LOCAL lock_timeout = '{}s'", t.as_secs()));
+    if let Some(sql) = &set_lock_timeout {
+        sqlx::query(AssertSqlSafe(sql.as_str()))
+            .execute(&mut *tx)
+            .await?;
     }
 
+    // Lock order: EXTENSION_LOCK_KEY, then the quiesce key. Database create
+    // takes EXTENSION then BOOTSTRAP and drop takes BOOTSTRAP then the quiesce
+    // key, so the reverse order here closes a cycle.
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(crate::db::EXTENSION_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
+    if let Some(generation) = quiesce_generation {
+        crate::txn::lock_quiesce_fenced(&mut tx, db, generation, true).await?;
+        // The fence leaves `lock_timeout` at its default.
+        if let Some(sql) = &set_lock_timeout {
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
 
     // Covers databases created before pgvector shipped: ensure the extension is
     // present the first time a vector-index schema is pushed. No-op if already
@@ -867,7 +880,7 @@ pub async fn push_schema(
             schema,
             previous,
             backfilled,
-        } => execute_push(pool, db, schema, previous, backfilled, None).await,
+        } => execute_push(pool, db, schema, previous, backfilled, None, None).await,
     }
 }
 
@@ -878,12 +891,17 @@ pub async fn push_schema(
 /// during a backup), and runs under a transaction-scoped `lock_timeout` so a
 /// stuck table lock surfaces as an error instead of holding a pool
 /// connection. Returns whether DDL actually executed.
+///
+/// Quiesce: a push with anything to apply answers `READ_ONLY` on a quiesced
+/// database; one with nothing to apply succeeds.
 pub(crate) async fn push_schema_gated(
     pool: &PgPool,
     db: &str,
     schema: SchemaDef,
     gate: &crate::schema_gate::SchemaGate,
 ) -> Result<PushOutcome, RtDbError> {
+    // Read before `prepare_push` so the generation covers the schema it diffs.
+    let (quiesced, generation) = crate::db::quiesce_admission(pool, db).await?;
     match prepare_push(pool, db, schema).await? {
         PreparedPush::NoOp(schema) => Ok(PushOutcome {
             schema,
@@ -895,6 +913,9 @@ pub(crate) async fn push_schema_gated(
             previous,
             backfilled,
         } => {
+            if quiesced {
+                return Err(RtDbError::read_only());
+            }
             let _ddl_permit = gate.begin_ddl().await?;
             let (schema, backfilled) = execute_push(
                 pool,
@@ -903,6 +924,7 @@ pub(crate) async fn push_schema_gated(
                 previous,
                 backfilled,
                 Some(crate::schema_gate::DDL_LOCK_TIMEOUT),
+                Some(generation),
             )
             .await?;
             Ok(PushOutcome {

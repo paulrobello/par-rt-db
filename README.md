@@ -364,16 +364,16 @@ curl -s -X DELETE "$RTDB_URL/api/db/mydb/share-grants/<64-hex>" -H "Authorizatio
 | `POST /admin/create-db` | Bearer admin key | Creates a new database. Returns `{ ok, creationId }` — a stable identity minted at creation and never reused for a recreated name (also exposed as `creationId` on `GET /admin/dbs/{db}/stats`). If the database already exists, returns `409 CONFLICT`. |
 | `POST /admin/delete-db` | Bearer admin key | Deletes a database. Body `{ name, confirm, expectedCreationId? }` where `confirm` must equal the db name (typed guard). When `expectedCreationId` is given and differs from the db's current `creationId` (it was deleted and recreated), fails `CONFLICT` and deletes nothing; the check runs under the same row lock as the drop, so it is race-free. Retires the per-db committer/scheduler/reaper tasks cleanly. |
 | `POST /admin/clone-db` | Bearer admin key | Clones an existing database's schema and documents into a new db name (ids, `createdAt` and `version` preserved; storage blobs and scheduled jobs are not copied). Held to the per-db table and storage caps: a source that would put the clone over either is `507 QUOTA_EXCEEDED`, and the destination is left as an empty database to delete. |
-| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. |
+| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database, unless there is nothing to apply. |
 | `POST /admin/db/{db}/schema/preview` | Bearer admin key | Previews the DDL a `push-schema` would run, without applying. |
-| `POST /admin/db/{db}/migrate` | Bearer admin key | Runs an ordered `Directive` list (rename/coerce/remove/default-backfill) transactionally inside the committer; live queries, op feed, audit, and webhooks all fire. See [Schema migration](#schema-migration). |
+| `POST /admin/db/{db}/migrate` | Bearer admin key | Runs an ordered `Directive` list (rename/coerce/remove/default-backfill) transactionally inside the committer; live queries, op feed, audit, and webhooks all fire. See [Schema migration](#schema-migration). `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database (a `dryRun` migrate and a no-op push still answer). |
 | `GET /admin/dbs` | Bearer admin key | Lists all databases. |
 | `GET /admin/dbs/{db}/schema` | Bearer admin key | Returns the pushed schema for a database. |
 | `GET /admin/dbs/{db}/stats` | Bearer admin key | Per-table row counts and storage sizes; includes quota usage and caps (ENH-011). |
 | `GET /admin/db/{db}/schema/json-schema` | Bearer admin key | Compiles the pushed schema to a JSON Schema (draft 2020-12) document, one `$defs` entry per table, for external codegen/validation. Plain JSON, no envelope. See [JSON Schema export](#json-schema-export). |
 | `GET /admin/db/{db}/schema/history` | Bearer admin key | Lists schema-change snapshots newest-first (`?limit=`/`?offset=`). See [Schema change history](#schema-change-history). |
 | `GET /admin/db/{db}/schema/history/{version}` | Bearer admin key | Returns one full schema snapshot by version. |
-| `POST /admin/db/{db}/schema/restore` | Bearer admin key | Reconciles the db to a prior snapshot's shape. Body `{ version, confirm }`, `confirm` = db name. The target is held to the absolute `maxTablesPerDb` cap — over-cap restore is `507 QUOTA_EXCEEDED` (restore may shrink the db, never land over cap; `0` = unlimited). |
+| `POST /admin/db/{db}/schema/restore` | Bearer admin key | Reconciles the db to a prior snapshot's shape. Body `{ version, confirm }`, `confirm` = db name. The target is held to the absolute `maxTablesPerDb` cap — over-cap restore is `507 QUOTA_EXCEEDED` (restore may shrink the db, never land over cap; `0` = unlimited). `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database. |
 | `POST /admin/mint-token` | Bearer admin key | Mints a machine token scoped to one database. An optional `hostCapability` (e.g. `{"type":"parMeshV1","host":"macdaddy"}`) mints a host-restricted credential instead of an unrestricted one; omitting it keeps legacy semantics. See [Host machine authorization](#host-machine-authorization). `tables` entries that the database schema does not declare, a `name` that is empty, over 128 characters or contains control characters, and an `expiresAt` that is not in the future are each a `400`; an empty `tables` array means no restriction. An optional `owner` (same shape rules as `name`) mints an owner-scoped token: it sees and touches only rows whose `ownerField` value equals the scope on every table it covers, is refused on tables without an `ownerField`, and cannot schedule transactions or start workflows (those fire as bypass); omitting `owner` keeps legacy full-row semantics. An optional `insertValues` limits what the token may insert, see [Insert rules](#insert-rules). Schema validation reads a snapshot, not a serialized transaction: a concurrent `renameTable` (or drop) can move a name between validation and the token row's commit, which leaves that allowlist entry matching nothing — `authorize` then denies (fails closed) until the token is re-PATCHed. |
 | `POST /admin/revoke-token` | Bearer admin key | Revokes a machine token by its id. |
 | `PATCH /admin/token/{tokenId}` | Bearer admin key | Edits a machine token's `tables` allowlist, `owner` scope and/or `insertValues` rules in place — `{ "tables": ["t1", "t2"], "owner": "u1" }`. At least one field is required and an absent field is unchanged. For `tables`, `[]` or `null` is the no-restriction form and every name must be declared in the database schema (`400` otherwise; snapshot-time validation, the same concurrent-DDL fails-closed note as mint) — without minting a replacement or rotating the secret. Returns the updated record (the same shape `GET /admin/tokens` lists); unknown id is `404`, unknown fields are a `400` (RT-017 strictness). The change is live: WebSocket principals re-read the allowlist per operation, HTTP resolves fresh per request. Narrowing `tables` also ends the token's live subscriptions on de-scoped tables with `subscribeErr` `FORBIDDEN`, and fan-out re-checks the live allowlist before every push; on a replica other than the one that handled the PATCH, the subscription ends at that replica's next fan-out (a write to that table), not immediately. `expiresAt`/`readOnly`/capability edits are out of scope — rotate those by re-minting. An optional tri-state `owner` edits the PA-008 owner scope in place: absent = unchanged, `null` = clear (back to full-row access), a string = set; a scope change also ends the token's live subscriptions so clients re-subscribe under the new scope. An optional tri-state `insertValues` replaces all [insert rules](#insert-rules): absent = unchanged, `null` or `{}` = clear. The resulting `tables` and `insertValues` are checked together, so removing a ruled table from `tables` alone is a `400`. |
@@ -541,7 +541,8 @@ header reopens it. The operational contract:
    every write that was mid-flight has committed and everything else already
    queued has been rejected — that is drained: the database's last accepted
    write is durable and no new admission can succeed. Reads, subscriptions,
-   admin surfaces, and unrelated databases stay fully served.
+   admin reads, and unrelated databases stay fully served (item 4 lists the
+   refused schema operations).
 3. **Release.** `DELETE` validates the generation while still holding the
    quiesce lease, so a stale header is `409` and can never release a newer
    session. State and generation persist across restart; an instance that
@@ -549,7 +550,21 @@ header reopens it. The operational contract:
    `pg_try_advisory_lock` (the old owner's Postgres session ended with the
    process), so the operator can always release using the generation from
    `GET /admin/db/{db}/quiesce`.
-4. **Scope.** Single-instance only for now: under `RTDB_MULTI_INSTANCE` both
+4. **Schema operations.** While quiesced, `push-schema`, `migrate` and
+   `schema/restore` answer `409 READ_ONLY` and change nothing: no DDL, schema,
+   history, change-log rows or token scopes. Each rechecks the fence inside
+   the transaction that writes, so a quiesce landing mid-request refuses it
+   too. A `dryRun` migrate, `schema/preview` and schema reads keep working. A
+   `push-schema` with nothing to apply still answers `ok`; an unchanged
+   schema that has a `trgm` search index, or a column left `NOT NULL` by an
+   older version, has DDL to run and is refused. Release the quiesce before
+   changing the schema.
+5. **Change log.** The retention trim skips a quiesced database, so every
+   cursor that could be served when it was quiesced stays servable, even if
+   the log is over `RTDB_CHANGE_LOG_MAX_ROWS`; the next sweep after release
+   trims it. Expired idempotency rows are still swept: a replay already
+   ignores them.
+6. **Scope.** Single-instance only for now: under `RTDB_MULTI_INSTANCE` both
    lifecycle endpoints return `409` until the quiesce generation is
    coordinated across replicas. The admission-fence machinery itself is
    instance-agnostic — a fence persisted out-of-band still excludes stale
@@ -1648,6 +1663,7 @@ The consumer contract:
   via `/admin/config` `changeLogMaxRows`) or ahead of the log returns
   `410 CURSOR_EXPIRED` — an empty success would be silent data loss.
   `since` is a position, so `since=0` expires once the first op is trimmed.
+  A [quiesced](#per-database-quiescence-cutover) database is not trimmed.
 - **Resync after `CURSOR_EXPIRED`** in this order: request the feed with no
   `since` and keep its `head` and `logId`; re-read the data you mirror with
   queries; then resume with `since=head`. Taking `head` first means a write

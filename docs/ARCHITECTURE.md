@@ -239,6 +239,20 @@ publishes at the same tap sites — so the op-feed/audit/webhook "every durable
 write publishes here" guarantee extends to migrate (see `migrate/` and the
 2026-07-31 spec).
 
+### Schema operations and quiesce
+
+Push, migrate and schema restore read the quiesce generation at admission and
+recheck it in their DDL transaction (`txn::lock_quiesce_fenced`), taking the
+quiesce key shared, so writers that only share the key keep running beside a
+long DDL pass. Writers that take the key exclusively (scheduler and workflow
+claims, upload finalization) wait for that pass, and the bounded ones answer
+`409 CONFLICT` after 10 s. A dry-run migrate takes no key, which a quiesce holds until
+release. A push takes `EXTENSION_LOCK_KEY` before the quiesce key: database
+create takes `EXTENSION_LOCK_KEY` then `BOOTSTRAP_LOCK_KEY`, and drop takes
+`BOOTSTRAP_LOCK_KEY` then the quiesce key, so the reverse order would let the
+three deadlock. Snapshot import pushes through the ungated `ddl::push_schema`
+and is not fenced.
+
 ### The two `evalExpr` arms and their boundaries
 
 `evalExpr` is the one directive that evaluates an expression, and it has two
@@ -1644,7 +1658,10 @@ each table it drops (`change_log::insert_table_deletes`, one `INSERT … SELECT`
 ahead of the `DROP TABLE`).
 Retention (`changeLogMaxRows`, trimmed by the per-db cleanup loop) keeps the
 newest rows only, so an empty `changes` table still means "nothing was ever
-committed".
+committed". The trim deletes in batches, each its own transaction fenced
+against quiesce, and skips a quiesced database, because removing rows turns
+servable cursors into `CURSOR_EXPIRED`. The idempotency sweep in the same loop
+is not fenced: it removes only expired rows, which replay already ignores.
 
 ### The WebSocket change-feed channel reads the durable log, not the ring
 

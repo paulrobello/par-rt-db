@@ -510,20 +510,47 @@ pub async fn read_page_tables(
 /// head row and the newest row are never deleted, so an empty table keeps its
 /// "nothing was ever committed" meaning. Returns the rows deleted so the
 /// caller's sweep backoff can react.
+///
+/// A quiesced database keeps every row: a trim turns cursors that were
+/// servable into `CURSOR_EXPIRED`. Each batch commits on its own, so a large
+/// backlog never holds the quiesce key, which writes wait on, for one long
+/// delete.
 pub async fn trim_expired(pool: &PgPool, db: &str, max_rows: i64) -> Result<u64, RtDbError> {
     let head = head(pool, db).await?.seq;
     if head <= max_rows {
         return Ok(0);
     }
+    let (quiesced, generation) = crate::db::quiesce_admission(pool, db).await?;
+    if quiesced {
+        return Ok(0);
+    }
     let schema = pg_schema(db);
-    let res = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM \"{schema}\".changes WHERE seq <= $1"
-    )))
-    .bind(head - max_rows)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected())
+    let mut deleted = 0;
+    loop {
+        let mut tx = pool.begin().await?;
+        match crate::txn::lock_quiesce_fenced(&mut tx, db, generation, true).await {
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => return Ok(deleted),
+            fenced => fenced?,
+        }
+        let batch = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM \"{schema}\".changes WHERE seq <= LEAST($1, \
+             (SELECT MIN(seq) FROM \"{schema}\".changes) + $2 - 1)"
+        )))
+        .bind(head - max_rows)
+        .bind(TRIM_BATCH_ROWS)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        deleted += batch;
+        if batch == 0 {
+            return Ok(deleted);
+        }
+    }
 }
+
+/// Sequence span one trim transaction deletes.
+const TRIM_BATCH_ROWS: i64 = 10_000;
 
 #[cfg(test)]
 mod tests {

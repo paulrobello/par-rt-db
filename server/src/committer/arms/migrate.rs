@@ -24,6 +24,12 @@ pub(in crate::committer) async fn handle_migrate(
     ctx: &CommitterCtx,
     request: crate::migrate::MigrateRequest,
 ) -> Result<crate::migrate::MigrateResult, RtDbError> {
+    // A dry run commits nothing, so it previews a quiesced database too and
+    // never takes the quiesce key, which a quiesce holds until release.
+    let (quiesced, generation) = crate::db::quiesce_admission(&ctx.pool, &ctx.db).await?;
+    if quiesced && !request.dry_run {
+        return Err(RtDbError::read_only());
+    }
     let schema = crate::db::load_schema(&ctx.pool, &ctx.db)
         .await?
         .ok_or_else(|| RtDbError::not_found("database has no schema"))?;
@@ -62,6 +68,10 @@ pub(in crate::committer) async fn handle_migrate(
     // gated identically — it takes the same DDL locks before its rollback.
     let _ddl_permit = ctx.schema_gate.begin_ddl().await?;
     let mut tx = ctx.pool.begin().await?;
+    // Before the DDL timeout: the fence leaves `lock_timeout` at its default.
+    if !request.dry_run {
+        crate::txn::lock_quiesce_fenced(&mut tx, &ctx.db, generation, true).await?;
+    }
     sqlx::query(sqlx::AssertSqlSafe(
         crate::schema_gate::set_local_lock_timeout_sql(),
     ))

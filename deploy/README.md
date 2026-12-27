@@ -1095,6 +1095,8 @@ Runbook guidance:
   with either message above means "retry", not "failed" — schedule the
   retry (the deploy tooling should treat 409-with-backoff like a
   connection error, not a hard failure).
+- A `409` with code `READ_ONLY` from either route means the database is
+  quiesced. Retrying does not help until the quiesce is released.
 - Multi-instance note: only the lease owner executes DDL, so the owner's
   gate is the one that counts. Keep `RTDB_BACKUP_ENABLED` on the owner
   replica (or single instance) — a backup enabled on a non-owner replica

@@ -72,6 +72,10 @@ pub(in crate::committer) async fn handle_restore_schema(
     ctx: &CommitterCtx,
     target_version: i64,
 ) -> Result<i64, RtDbError> {
+    let (quiesced, generation) = crate::db::quiesce_admission(&ctx.pool, &ctx.db).await?;
+    if quiesced {
+        return Err(RtDbError::read_only());
+    }
     let current = crate::db::load_schema(&ctx.pool, &ctx.db)
         .await?
         .ok_or_else(|| RtDbError::not_found("database has no schema"))?;
@@ -98,6 +102,8 @@ pub(in crate::committer) async fn handle_restore_schema(
     // transaction-scoped lock_timeout, same as push/migrate.
     let _ddl_permit = ctx.schema_gate.begin_ddl().await?;
     let mut tx = ctx.pool.begin().await?;
+    // Before the DDL timeout: the fence leaves `lock_timeout` at its default.
+    crate::txn::lock_quiesce_fenced(&mut tx, &ctx.db, generation, true).await?;
     sqlx::query(sqlx::AssertSqlSafe(
         crate::schema_gate::set_local_lock_timeout_sql(),
     ))
