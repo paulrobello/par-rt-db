@@ -200,6 +200,9 @@ pub(crate) struct CascadeCtx<'a> {
     /// RT-150/RT-151: which principal the initiating delete acts for —
     /// drives child-visibility composition in every arm.
     pub(crate) caller: CascadeCaller<'a>,
+    /// Set when the walk stopped at [`MAX_CASCADE_ROWS`], the one failure
+    /// whose partial work the TTL reaper keeps (RT-624).
+    pub(crate) over_budget: bool,
 }
 
 /// Deletes row `id` of `table_name` expanding the app-level `onDelete` rules
@@ -245,6 +248,7 @@ pub(crate) fn delete_row_cascade<'a>(
             return Ok(());
         }
         if *cascade_rows >= MAX_CASCADE_ROWS {
+            ctx.over_budget = true;
             return Err(RtDbError::conflict(format!(
                 "onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"
             )));
@@ -252,11 +256,18 @@ pub(crate) fn delete_row_cascade<'a>(
         *cascade_rows += 1;
 
         if table_def.soft_delete && !ctx.force_hard {
-            let body = do_soft_delete(ctx.conn, ctx.pg_schema_name, table_name, id).await?;
+            let owner = do_soft_delete(
+                ctx.conn,
+                ctx.pg_schema_name,
+                table_name,
+                id,
+                table_def.owner_field.as_deref(),
+            )
+            .await?;
             ctx.write_set.touch(table_name, id, OpKind::Delete);
             // Stamped = deleted as far as every consumer is concerned: `after =
             // None` ⇒ `fan_out` always re-runs.
-            ctx.write_set.capture_delete(table_name, id, body);
+            ctx.write_set.capture_delete(table_name, id, owner);
             return Ok(());
         }
 
@@ -356,6 +367,7 @@ pub(crate) fn delete_row_cascade<'a>(
                                 continue;
                             }
                             if *cascade_rows >= MAX_CASCADE_ROWS {
+                                ctx.over_budget = true;
                                 return Err(RtDbError::conflict(format!(
                                     "onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"
                                 )));
@@ -392,16 +404,18 @@ pub(crate) fn delete_row_cascade<'a>(
         }
 
         let table_ident = pg_table(table_name);
-        let body: Option<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE \"id\" = $1 RETURNING \"doc\""
+        let owner: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE \"id\" = $1 \
+             RETURNING \"doc\"->>$2::text"
         )))
         .bind(id)
+        .bind(table_def.owner_field.as_deref())
         .fetch_optional(&mut *ctx.conn)
         .await?;
-        let body =
-            body.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))?;
+        let owner =
+            owner.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))?;
         ctx.write_set.touch(table_name, id, OpKind::Delete);
-        ctx.write_set.capture_delete(table_name, id, body);
+        ctx.write_set.capture_delete(table_name, id, owner);
         Ok(())
     })
 }

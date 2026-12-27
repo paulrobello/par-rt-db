@@ -250,14 +250,18 @@ where
                 writeln!(err, "{cursor}").context("writing nextSeq")?;
                 return Ok(());
             }
-            page = client.changes(cursor, None, if probe_head { Some(1) } else { limit }) => {
+            page = client.changes_from(
+                (!probe_head).then_some(cursor),
+                None,
+                if probe_head { Some(1) } else { limit },
+            ) => {
                 page.map_err(change_error)?
             }
         };
         if log_id.as_ref().is_some_and(|id| id != &page.log_id) {
             return Err(change_error(RtDbError::new(
                 ErrorCode::CursorExpired,
-                "change log identity changed; explicitly resync with --since 0",
+                "change log identity changed; resync from a new snapshot",
             )));
         }
         log_id = Some(page.log_id.clone());
@@ -453,7 +457,8 @@ mod tests {
         .expect("head");
         assert!(out.is_empty());
         assert_eq!(err, b"42\n");
-        assert!(server.await.expect("server")[0].contains("since=0&limit=1"));
+        // Position 0 is expired once the log has been trimmed (RT-623).
+        assert!(server.await.expect("server")[0].contains("/changes?limit=1 "));
     }
 
     fn op_json(db: &str, doc_id: &str) -> String {

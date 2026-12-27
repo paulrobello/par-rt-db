@@ -216,7 +216,7 @@ pub(crate) async fn append(
         // that kept the owner stores NULL, so a later `ownerField` rename
         // cannot turn it into a tombstone for a row that is still theirs.
         let pre_owner = owner_field.and_then(|field| {
-            let before = write_set.pre_image(&key)?.get(field)?.as_str()?;
+            let before = write_set.pre_owner(&key, field)?;
             let kept = after.and_then(|doc| doc.get(field)?.as_str()) == Some(before);
             (!kept).then(|| before.to_string())
         });
@@ -351,37 +351,58 @@ pub(crate) async fn insert_rows(
     }
     let before = reserve_seqs(tx, pg_schema_name, rows.len()).await?;
     let ts = crate::db::now_ms();
-    // One statement for the whole write set: the rows travel as one jsonb
-    // array and unnest back into columns. A 10_000-op txn (the
-    // MAX_AFFECTED_ROWS_PER_TXN ceiling) stays a single round trip.
-    let rows = Value::Array(
-        rows.into_iter()
-            .enumerate()
-            .map(|(i, row)| {
-                serde_json::json!({
-                    "seq": before + i as i64 + 1,
-                    "table": row.table, "id": row.id,
-                    "kind": kind_str(row.kind), "doc": row.doc, "ts": ts,
-                    "preOwner": row.pre_owner,
-                })
+    let mut rows = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            serde_json::json!({
+                "seq": before + i as i64 + 1,
+                "table": row.table, "id": row.id,
+                "kind": kind_str(row.kind), "doc": row.doc, "ts": ts,
+                "preOwner": row.pre_owner,
             })
-            .collect(),
-    );
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        // The CASE matters: a missing doc key or a JSON null must land as SQL
-        // NULL (no post-image), never as jsonb `null` — the consumer contract
-        // is `doc IS NULL`.
-        "INSERT INTO \"{pg_schema_name}\".changes (seq, table_name, doc_id, kind, doc, ts, pre_owner)
-         SELECT (r->>'seq')::bigint, r->>'table', r->>'id', r->>'kind',
-                (CASE WHEN r ? 'doc' AND jsonb_typeof(r->'doc') <> 'null'
-                      THEN r->'doc' END),
-                (r->>'ts')::bigint, r->>'preOwner'
-         FROM jsonb_array_elements($1::jsonb) AS r"
-    )))
-    .bind(rows)
-    .execute(&mut *tx)
-    .await?;
+            .to_string()
+        })
+        .peekable();
+    // Each statement's rows travel as one jsonb array and unnest back into
+    // columns. Postgres caps such an array at 256 MB, so a write set is split
+    // by bytes (RT-621); the seqs are already assigned in write order.
+    while let Some(batch) = next_batch(&mut rows, MAX_BATCH_BYTES) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            // The CASE matters: a missing doc key or a JSON null must land as
+            // SQL NULL (no post-image), never as jsonb `null` — the consumer
+            // contract is `doc IS NULL`.
+            "INSERT INTO \"{pg_schema_name}\".changes (seq, table_name, doc_id, kind, doc, ts, pre_owner)
+             SELECT (r->>'seq')::bigint, r->>'table', r->>'id', r->>'kind',
+                    (CASE WHEN r ? 'doc' AND jsonb_typeof(r->'doc') <> 'null'
+                          THEN r->'doc' END),
+                    (r->>'ts')::bigint, r->>'preOwner'
+             FROM jsonb_array_elements($1::text::jsonb) AS r"
+        )))
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?;
+    }
     Ok(())
+}
+
+/// JSON text bytes per change-log insert. The binary form of a number-heavy
+/// document is several times its text, so this stays far below the cap.
+const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Takes rows off the front into one JSON array of at most `max_bytes`, or of
+/// a single row that is larger than that by itself.
+fn next_batch<I: Iterator<Item = String>>(
+    rows: &mut std::iter::Peekable<I>,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut batch = format!("[{}", rows.next()?);
+    while let Some(row) = rows.next_if(|row| batch.len() + row.len() + 2 <= max_bytes) {
+        batch.push(',');
+        batch.push_str(&row);
+    }
+    batch.push(']');
+    Some(batch)
 }
 
 /// One committed change as the read path returns it. `doc` mirrors the stored
@@ -442,7 +463,6 @@ pub async fn read_page_tables(
     limit: i64,
 ) -> Result<Page, RtDbError> {
     let schema = pg_schema(db);
-    let min = min_seq(pool, db).await?;
     let query = if tables.is_empty() {
         format!(
             "SELECT seq, table_name, doc_id, kind, doc, ts, pre_owner
@@ -465,6 +485,9 @@ pub async fn read_page_tables(
         q = q.bind(tables.to_vec());
     }
     let rows = q.fetch_all(pool).await?;
+    // Read AFTER the page: a trim committed between the two statements then
+    // expires the cursor instead of passing under an older minimum (RT-625).
+    let min = min_seq(pool, db).await?;
     Ok(Page {
         ops: rows
             .into_iter()
@@ -520,6 +543,16 @@ mod tests {
         check(OpKind::Replace, "replace");
         check(OpKind::Delete, "delete");
         check(OpKind::Upsert, "upsert");
+    }
+
+    #[test]
+    fn batches_are_bounded_by_bytes_and_keep_order() {
+        let mut rows = ["11", "22", "3333333333", "4"]
+            .map(str::to_string)
+            .into_iter()
+            .peekable();
+        let batches: Vec<String> = std::iter::from_fn(|| next_batch(&mut rows, 7)).collect();
+        assert_eq!(batches, ["[11,22]", "[3333333333]", "[4]"]);
     }
 
     #[test]

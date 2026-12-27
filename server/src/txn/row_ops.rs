@@ -580,18 +580,20 @@ pub(crate) async fn do_soft_delete(
     pg_schema_name: &str,
     table_name: &str,
     id: &str,
-) -> Result<serde_json::Value, RtDbError> {
+    owner_field: Option<&str>,
+) -> Result<Option<String>, RtDbError> {
     let table_ident = pg_table(table_name);
-    let body: Option<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let owner: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
          SET \"deleted_at\" = now(), \"version\" = \"version\" + 1 \
          WHERE \"id\" = $1 AND \"deleted_at\" IS NULL \
-         RETURNING \"doc\""
+         RETURNING \"doc\"->>$2::text"
     )))
     .bind(id)
+    .bind(owner_field)
     .fetch_optional(&mut *conn)
     .await?;
-    body.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))
+    owner.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))
 }
 
 pub(crate) async fn do_expect_version(

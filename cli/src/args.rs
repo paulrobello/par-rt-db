@@ -206,7 +206,7 @@ pub(crate) enum Command {
         #[arg(long)]
         db: Option<String>,
         /// Resume strictly after this seq. Omit to start at the current head;
-        /// pass 0 to read the oldest retained ops.
+        /// pass 0 to read from the first op (expires once the log is trimmed).
         #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
         since: Option<i64>,
         /// Page size (server default applies when omitted, capped at 1000).

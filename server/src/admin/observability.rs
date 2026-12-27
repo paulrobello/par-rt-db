@@ -111,9 +111,9 @@ pub(super) struct AuditResponse {
 /// optional equality filters that combine with AND; an absent filter matches
 /// all rows. `limit` defaults to 100 and is capped at 1000; `offset` defaults
 /// to 0. When audit is disabled at boot (`!config.audit_log_enabled`) this
-/// short-circuits to an empty list — the `rtdb.audit_log` table may not exist,
-/// and an operator who turned audit off should not see stale rows from a
-/// previous enabled run either.
+/// short-circuits to an empty list: an operator who turned audit off should not
+/// see stale rows from a previous enabled run, and the purge rows written
+/// meanwhile (RT-560) become readable once it is on.
 pub(super) async fn audit_recent(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,

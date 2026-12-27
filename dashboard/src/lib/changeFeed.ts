@@ -17,14 +17,15 @@ export async function loadDocumentHistory(
   signal: AbortSignal,
 ): Promise<DocumentHistory> {
   const entries: ChangeOp[] = [];
-  let since = 0;
+  // Unset on the first page: the server then starts at the oldest retained op.
+  let since: number | undefined;
   let scanned = 0;
   let logId: string | undefined;
   let snapshotHead: number | undefined;
   for (let pageNumber = 0; pageNumber < HISTORY_SCAN_LIMIT / PAGE_SIZE; pageNumber++) {
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     const page: ChangeFeedResponse = await client.adminChanges(db, {
-      since,
+      ...(since === undefined ? {} : { since }),
       table,
       limit: PAGE_SIZE,
     });
@@ -37,7 +38,7 @@ export async function loadDocumentHistory(
     const head = snapshotHead;
     entries.push(...page.ops.filter((op) => op.docId === id && op.seq <= head));
     if (page.nextSeq >= snapshotHead) return { entries, scanned, bounded: false };
-    if (page.nextSeq <= since) throw new Error("Change feed cursor did not advance.");
+    if (page.nextSeq <= (since ?? 0)) throw new Error("Change feed cursor did not advance.");
     since = page.nextSeq;
   }
   return { entries, scanned, bounded: true };

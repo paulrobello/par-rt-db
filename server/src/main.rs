@@ -142,15 +142,6 @@ async fn main() {
         }));
     }
 
-    // Durable audit log table: only ensured when the feature is enabled at
-    // boot. When off the table is permitted to not exist, and the
-    // `GET /admin/audit` endpoint returns an empty list.
-    if config.audit_log_enabled {
-        db::ensure_audit_table(&pool).await.unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "failed to ensure rtdb.audit_log table");
-        });
-    }
-
     // Webhook registry + delivery outbox: only ensured when the feature is
     // enabled at boot. When on, also spawn the single delivery worker that
     // drains the outbox. The worker is best-effort (never panics on transient

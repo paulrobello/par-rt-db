@@ -212,6 +212,7 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
             visited: &mut visited,
             force_hard: false,
             caller: crate::txn::CascadeCaller::Principal(principal_ctx),
+            over_budget: false,
         };
         crate::txn::delete_row_cascade(&mut cctx, table_name, id, &mut cascade_rows).await?;
         deleted += 1;

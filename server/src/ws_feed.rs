@@ -14,11 +14,11 @@
 //! *processed* seq, so ops it received but never acked replay. Dedupe on
 //! `(feedEpoch, seq)`. The channel is read-side only: no write path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::ws::Outbound;
+use crate::ws::{MAX_OUT_BYTES, Outbound};
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -28,10 +28,19 @@ use crate::change_log::{self, ChangeRow};
 use crate::error::{ErrorCode, RtDbError};
 use crate::protocol::ServerMessage;
 
-/// Ops per `feedEvents` frame.
+/// Most ops per `feedEvents` frame.
 const BATCH: i64 = 500;
 /// Unacked ops allowed in flight before the sender pauses for a `feedAck`.
 const WINDOW: i64 = 4 * BATCH;
+/// Op bytes per `feedEvents` frame, under the 1 MiB message limit some
+/// WebSocket libraries default to. A larger op travels alone.
+const FRAME_BYTES: usize = 768 * 1024;
+/// Unacked op bytes allowed in flight before the sender pauses. Live queries
+/// share the connection's `MAX_OUT_BYTES`, so this stays well under it.
+const WINDOW_BYTES: usize = 4 * 1024 * 1024;
+/// An op larger than this is sent with `doc: null`, which consumers already
+/// resolve by re-fetching the id; its body would close the connection.
+const MAX_OP_BYTES: usize = MAX_OUT_BYTES / 2;
 /// Backstop poll when no op-feed wake-up arrives.
 const POLL: Duration = Duration::from_secs(1);
 
@@ -170,16 +179,28 @@ async fn stream(
     let mut cursor = req.since.unwrap_or(head.seq);
     if cursor > head.seq {
         return Err(expired(format!(
-            "cursor {cursor} is ahead of the log (head {}) — resync from 0",
+            "cursor {cursor} is ahead of the log (head {}) — resync by snapshot, subscribing without since",
             head.seq
         )));
     }
     let base = cursor;
     let mut sent_through = cursor;
     let mut confirmed = false;
+    // `(last seq, bytes)` of each unacked frame.
+    let mut in_flight: VecDeque<(i64, usize)> = VecDeque::new();
+    // Rows per page read, shrunk while large documents fill a frame early.
+    let mut limit = BATCH;
     loop {
         // Backpressure: wait for the consumer to ack before sending more.
-        while sent_through - (*ack_rx.borrow()).max(base) > WINDOW {
+        loop {
+            let acked = (*ack_rx.borrow()).max(base);
+            while in_flight.front().is_some_and(|(seq, _)| *seq <= acked) {
+                in_flight.pop_front();
+            }
+            let bytes: usize = in_flight.iter().map(|(_, bytes)| bytes).sum();
+            if sent_through - acked <= WINDOW && bytes < WINDOW_BYTES {
+                break;
+            }
             if ack_rx.changed().await.is_err() {
                 return Ok(());
             }
@@ -195,16 +216,16 @@ async fn stream(
                 min_seq: change_log::min_seq(&state.pool, db).await?,
             }
         } else {
-            change_log::read_page_tables(&state.pool, db, cursor, &effective, BATCH).await?
+            change_log::read_page_tables(&state.pool, db, cursor, &effective, limit).await?
         };
         if let Some(min) = page.min_seq
             && cursor + 1 < min
         {
             return Err(expired(format!(
-                "cursor {cursor} predates the retention window (oldest retained seq {min}) — resync from 0"
+                "cursor {cursor} predates the retention window (oldest retained seq {min}) — resync: subscribe without since to read head, snapshot by query, then apply the ops after head"
             )));
         }
-        let full = page.ops.len() as i64 == BATCH;
+        let full = page.ops.len() as i64 == limit;
         let last = page.ops.last().map(|op| op.seq);
         // RT-076: re-read the allowlist AFTER the page read, so any op still in
         // the page was committed before this read and a narrowing that
@@ -228,7 +249,7 @@ async fn stream(
         // refused and foreign owners' rows are invisible. `scope_change_row`
         // decides per op (the HTTP twin is RT-291).
         let scoped_schema = crate::http_api::changes::scope_schema(&state.pool, db, &ctx).await?;
-        let ops: Vec<ChangeRow> = page
+        let mut ops: Vec<ChangeRow> = page
             .ops
             .into_iter()
             .filter(|op| authorize_table(&ctx, &op.table).is_ok())
@@ -236,6 +257,12 @@ async fn stream(
                 crate::http_api::changes::scope_change_row(scoped_schema.as_ref(), &ctx, op)
             })
             .collect();
+        let (bytes, truncated) = fit_frame(&mut ops);
+        limit = if truncated {
+            ops.len() as i64
+        } else {
+            (limit * 2).min(BATCH)
+        };
         let ops_last = ops.last().map(|op| op.seq);
         // An empty frame lets the consumer resume from `head`, so a full page
         // filtered down to nothing must not stand in as the confirmation.
@@ -244,20 +271,22 @@ async fn stream(
                 feed_id: req.feed_id.clone(),
                 feed_epoch: head_now.log_id,
                 ops,
-                head: head_now.seq,
+                head: last.map_or(head_now.seq, |seq| head_now.seq.max(seq)),
             };
             if let Some(op) = ops_last {
                 sent_through = op;
+                in_flight.push_back((op, bytes));
             }
             if !out_tx.send(frame) {
                 return Ok(());
             }
             confirmed = true;
         }
-        if let Some(last) = last {
-            cursor = last;
+        // A truncated frame resumes after the last op it carried.
+        if let Some(seq) = if truncated { ops_last } else { last } {
+            cursor = seq;
         }
-        if full {
+        if full || truncated {
             continue;
         }
         tokio::select! {
@@ -269,6 +298,36 @@ async fn stream(
             _ = tokio::time::sleep(POLL) => {}
         }
     }
+}
+
+/// Cuts `ops` to the leading run that fits one frame, always keeping the
+/// first, and returns its size and whether anything was cut (RT-622).
+fn fit_frame(ops: &mut Vec<ChangeRow>) -> (usize, bool) {
+    let mut total = 0;
+    let mut keep = 0;
+    for op in ops.iter_mut() {
+        let mut size = wire_len(op);
+        if size > MAX_OP_BYTES {
+            tracing::warn!(
+                table = %op.table, doc_id = %op.doc_id, seq = op.seq, bytes = size,
+                "change feed op too large for a frame; sending it without its document"
+            );
+            op.doc = None;
+            size = wire_len(op);
+        }
+        if keep > 0 && total + size > FRAME_BYTES {
+            break;
+        }
+        total += size;
+        keep += 1;
+    }
+    let truncated = keep < ops.len();
+    ops.truncate(keep);
+    (total, truncated)
+}
+
+fn wire_len(op: &ChangeRow) -> usize {
+    serde_json::to_vec(op).map_or(0, |json| json.len())
 }
 
 /// RT-076: requested filter intersected with the token's allowlist; a request

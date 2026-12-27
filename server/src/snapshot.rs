@@ -403,14 +403,19 @@ where
                     self.buf.extend_from_slice(chunk.as_ref());
                 }
                 Some(Err(err)) => {
-                    return Err(RtDbError::bad_request(format!(
-                        "snapshot body read failed: {err}"
-                    )));
+                    tracing::warn!(error = %err, "snapshot body read failed");
+                    return Err(RtDbError::bad_request("snapshot body read failed"));
                 }
                 None => self.source_done = true,
             }
         }
     }
+}
+
+/// The parser's own text stays in the log (RT-628).
+fn invalid_line(line: u64, error: &serde_json::Error) -> RtDbError {
+    tracing::debug!(line, %error, "invalid snapshot line");
+    RtDbError::bad_request(format!("invalid snapshot line {line}"))
 }
 
 /// Shared import core for both wire paths: consumes JSONL lines from `reader`,
@@ -438,7 +443,9 @@ where
 
     // Skip leading blank lines before the schema line — the buffered path's
     // `lines().filter(!blank)` semantics.
+    let mut line_no: u64 = 0;
     let first = loop {
+        line_no += 1;
         match reader.next_line().await? {
             None => return Err(RtDbError::bad_request("snapshot is empty")),
             Some(line) if !is_blank(&line) => break line,
@@ -452,11 +459,7 @@ where
                 "snapshot must start with a schema line",
             ));
         }
-        Err(err) => {
-            return Err(RtDbError::bad_request(format!(
-                "invalid snapshot schema line: {err}"
-            )));
-        }
+        Err(err) => return Err(invalid_line(line_no, &err)),
     };
 
     // The snapshot's schema enters through `ddl::push_schema`, which checks no
@@ -492,11 +495,12 @@ where
             Some(line) => line,
             None => break,
         };
+        line_no += 1;
         if is_blank(&line) {
             continue;
         }
-        let parsed: SnapshotLine = serde_json::from_slice(&line)
-            .map_err(|err| RtDbError::bad_request(format!("invalid snapshot doc line: {err}")))?;
+        let parsed: SnapshotLine =
+            serde_json::from_slice(&line).map_err(|err| invalid_line(line_no, &err))?;
         let (table, id, doc, created_at, version, deleted_at) = match parsed {
             SnapshotLine::Doc {
                 table,

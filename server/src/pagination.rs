@@ -16,14 +16,16 @@ pub fn encode_cursor(values: &[Value]) -> Result<String, RtDbError> {
     Ok(BASE64.encode(json))
 }
 
+/// The decoder's own text stays in the log (RT-628).
+fn invalid_cursor(error: impl std::fmt::Display) -> RtDbError {
+    tracing::debug!(%error, "invalid cursor");
+    RtDbError::bad_request("invalid cursor")
+}
+
 /// Decode a cursor into an array of values
 pub fn decode_cursor(cursor: &str) -> Result<Vec<Value>, RtDbError> {
-    let json = BASE64
-        .decode(cursor)
-        .map_err(|e| RtDbError::bad_request(format!("invalid cursor base64: {e}")))?;
-    let json_str = std::str::from_utf8(&json)
-        .map_err(|e| RtDbError::bad_request(format!("invalid cursor utf-8: {e}")))?;
-    let values: Vec<Value> = serde_json::from_str(json_str)
-        .map_err(|e| RtDbError::bad_request(format!("invalid cursor json: {e}")))?;
+    let json = BASE64.decode(cursor).map_err(invalid_cursor)?;
+    let json_str = std::str::from_utf8(&json).map_err(invalid_cursor)?;
+    let values: Vec<Value> = serde_json::from_str(json_str).map_err(invalid_cursor)?;
     Ok(values)
 }

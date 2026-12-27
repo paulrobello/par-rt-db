@@ -23,8 +23,8 @@ use axum::http::HeaderMap;
 /// Query params for `GET /api/db/{db}/changes`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChangesQuery {
-    /// Return ops with `seq` strictly greater than this (default 0 = the
-    /// oldest retained row).
+    /// Return ops with `seq` strictly greater than this. Omitted starts at
+    /// the oldest retained row, whatever has been trimmed (RT-623).
     since: Option<i64>,
     /// Restrict the page to one table. `nextSeq`/`head` stay global.
     table: Option<String>,
@@ -60,7 +60,7 @@ pub(crate) async fn changes_handler(
         return Err(RtDbError::new(
             crate::error::ErrorCode::CursorExpired,
             format!(
-                "cursor {since} is ahead of the log (head {}) — the database was replaced or rewound; resync from 0",
+                "cursor {since} is ahead of the log (head {}) — the database was replaced or rewound; resync by omitting since",
                 head.seq
             ),
         ));
@@ -73,6 +73,11 @@ pub(crate) async fn changes_handler(
     // short of head would be re-requested forever.
     let mut ops = Vec::new();
     let mut cursor = since;
+    // Writes can commit between the head read and a page read, so the last
+    // row read may be past `head` (RT-626).
+    let mut read_through = head.seq;
+    // An omitted `since` names no position, so the first page cannot expire.
+    let mut positioned = query.since.is_some();
     let mut size = limit;
     let next_seq = loop {
         let page =
@@ -81,14 +86,18 @@ pub(crate) async fn changes_handler(
         // Expired test BEFORE the table filter — a filtered page can be short
         // while trimmed rows sit between the cursor and the window.
         if let Some(min) = page.min_seq
+            && std::mem::replace(&mut positioned, true)
             && cursor + 1 < min
         {
             return Err(RtDbError::new(
                 crate::error::ErrorCode::CursorExpired,
                 format!(
-                    "cursor {cursor} predates the retention window (oldest retained seq {min}) — resync from 0"
+                    "cursor {cursor} predates the retention window (oldest retained seq {min}) — resync: omit since to read head, snapshot by query, then resume from head"
                 ),
             ));
+        }
+        if let Some(op) = page.ops.last() {
+            read_through = read_through.max(op.seq);
         }
         let scoped_schema = scope_schema(&state.pool, &db, &principal_ctx).await?;
         let unread_after = page
@@ -107,7 +116,7 @@ pub(crate) async fn changes_handler(
             break ops.last().map_or(head.seq, |op| op.seq);
         }
         let Some(seq) = unread_after else {
-            break head.seq.max(cursor);
+            break read_through;
         };
         cursor = seq;
         size = 1000;
@@ -115,7 +124,7 @@ pub(crate) async fn changes_handler(
     Ok(Json(crate::protocol::ChangeFeedResponse {
         ops,
         next_seq,
-        head: head.seq,
+        head: read_through,
         log_id: head.log_id,
     }))
 }

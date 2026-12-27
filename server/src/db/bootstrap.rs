@@ -85,6 +85,12 @@ async fn stamp_bootstrap_version(
 /// automatically on commit or rollback. A current schema short-circuits before
 /// any transaction (see the bootstrap-version consts above).
 pub async fn bootstrap(pool: &PgPool) -> Result<(), RtDbError> {
+    bootstrap_auth(pool).await?;
+    // A purge writes its audit rows even with auditing off (RT-560).
+    ensure_audit_table(pool).await
+}
+
+async fn bootstrap_auth(pool: &PgPool) -> Result<(), RtDbError> {
     if read_bootstrap_version(pool, "rtdb_auth").await? == Some(RTDB_AUTH_BOOTSTRAP_VERSION.into())
     {
         return Ok(());
@@ -694,15 +700,19 @@ async fn hot_config_table(conn: &mut PgConnection) -> Result<(), RtDbError> {
     Ok(())
 }
 
-/// Creates the global `rtdb.audit_log` table idempotently. Called at boot only
-/// when `Config::audit_log_enabled` — the table is permitted to not exist when
-/// audit is off (and the admin endpoint then returns an empty list). One row
-/// per durable `DocOp`, written from the committer's two tap sites
-/// (`handle_mutate`/`handle_scheduled`); the durable counterpart to the
-/// ephemeral `OpFeed` ring. The `(db, ts_ms DESC)` index backs the
+/// Creates the global `rtdb.audit_log` table idempotently, on every
+/// deployment: purge audits unconditionally (RT-560), everything else writes
+/// here only when `Config::audit_log_enabled`. One row per durable `DocOp`,
+/// the durable counterpart to the ephemeral `OpFeed` ring. The `(db, ts_ms DESC)` index backs the
 /// `GET /admin/audit?db=...` newest-first scan without a full-table sort.
 pub async fn ensure_audit_table(pool: &PgPool) -> Result<(), RtDbError> {
-    if read_bootstrap_version(pool, "audit_log").await? == Some(AUDIT_LOG_BOOTSTRAP_VERSION.into())
+    // The recorded version alone does not prove the table is still there.
+    let present: bool = sqlx::query_scalar("SELECT to_regclass('rtdb.audit_log') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if present
+        && read_bootstrap_version(pool, "audit_log").await?
+            == Some(AUDIT_LOG_BOOTSTRAP_VERSION.into())
     {
         return Ok(());
     }

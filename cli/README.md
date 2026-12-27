@@ -547,7 +547,7 @@ Usage: rtdb changes [OPTIONS]
 
 Options:
       --db <DB>        Database name (falls back to the root --db or RTDB_DB)
-      --since <SINCE>  Resume strictly after this seq. Omit to start at the current head; pass 0 to read the oldest retained ops
+      --since <SINCE>  Resume strictly after this seq. Omit to start at the current head; pass 0 to read from the first op (expires once the log is trimmed)
       --limit <LIMIT>  Page size (server default applies when omitted, capped at 1000)
       --follow         Keep polling every two seconds until Ctrl-C. Errors stop the tail
   -h, --help           Print help

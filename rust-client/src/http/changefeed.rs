@@ -13,7 +13,8 @@ impl RtDbHttpClient {
     /// `GET /api/db/{db}/changes` — every committed document op strictly
     /// after `since`, oldest first, with post-image payloads. Machine-token
     /// scoped; a cursor older than the server's retention window (or ahead
-    /// of the log) errors with `ErrorCode::CursorExpired` — resync from 0.
+    /// of the log) errors with `ErrorCode::CursorExpired` — resync through
+    /// [`changes_from`](Self::changes_from) with `None`.
     /// Loop `while resp.next_seq < resp.head`; re-reading a cursor is
     /// idempotent. `table` restricts the page to one table (`next_seq`/`head`
     /// stay global); `limit` is the page size (server clamps to 1000).
@@ -23,11 +24,26 @@ impl RtDbHttpClient {
         table: Option<&str>,
         limit: Option<i64>,
     ) -> Result<crate::wire::ChangeFeedResponse, RtDbError> {
+        self.changes_from(Some(since), table, limit).await
+    }
+
+    /// [`changes`](Self::changes) with an optional cursor. `None` starts at
+    /// the oldest retained op and never answers `CursorExpired` for a trimmed
+    /// log, so it is how a consumer reads `head` to resync: take `head`,
+    /// snapshot by query, then resume from that `head`.
+    pub async fn changes_from(
+        &self,
+        since: Option<i64>,
+        table: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<crate::wire::ChangeFeedResponse, RtDbError> {
         let mut req = self
             .client
             .get(format!("{}/api/db/{}/changes", self.url, self.db))
-            .query(&[("since", since.to_string())])
             .authed(&self.token);
+        if let Some(since) = since {
+            req = req.query(&[("since", since.to_string())]);
+        }
         if let Some(table) = table {
             req = req.query(&[("table", table)]);
         }

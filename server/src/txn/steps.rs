@@ -529,14 +529,21 @@ pub(crate) async fn step_delete(
     if table_def.soft_delete {
         // FM-33: soft delete is a stamp, never a cascade trigger — a
         // soft-deleted parent leaves its children entirely untouched.
-        let body = do_soft_delete(sctx.tx, sctx.pg_schema_name, table, id).await?;
+        let owner = do_soft_delete(
+            sctx.tx,
+            sctx.pg_schema_name,
+            table,
+            id,
+            table_def.owner_field.as_deref(),
+        )
+        .await?;
         sctx.write_set.touch(table, id, OpKind::Delete);
         // Delete records no value: `after = None` marks it deleted so
         // `fan_out` always re-runs (deleted ⇒ affects). `before` is left
         // for the helper to freeze at the earliest capture if this same
         // id was touched earlier in the txn, and `created_at` likewise
         // (a delete never fetches the row).
-        sctx.write_set.capture_delete(table, id, body);
+        sctx.write_set.capture_delete(table, id, owner);
     } else {
         // FM-33: a hard delete expands the app-level `onDelete` rules
         // (cascade/restrict/setNull) inside this same sqlx tx.
@@ -550,6 +557,7 @@ pub(crate) async fn step_delete(
             visited: &mut visited,
             force_hard: false,
             caller: CascadeCaller::Principal(sctx.ctx),
+            over_budget: false,
         };
         delete_row_cascade(&mut cctx, table, id, &mut cascade_rows).await?;
     }
@@ -908,6 +916,7 @@ pub(crate) async fn step_delete_by_query(
             visited: &mut visited,
             force_hard: false,
             caller: CascadeCaller::Principal(sctx.ctx),
+            over_budget: false,
         };
         for id in &ids {
             delete_row_cascade(&mut cctx, table, id, &mut cascade_rows).await?;

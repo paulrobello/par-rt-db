@@ -184,11 +184,11 @@ pub struct WriteSet {
     pub ops: Vec<DocOp>,
     #[serde(skip)]
     pub doc_values: BTreeMap<(String, String), DocValues>,
-    /// The body of each row this transaction deleted without writing it first,
-    /// so `change_log::append` can record who owned it (RT-421). Kept apart
-    /// from `doc_values`, whose `before` drives `fan_out` skip decisions.
+    /// The owner of each row this transaction deleted without writing it first,
+    /// so `change_log::append` can record it (RT-421). Never the body: a
+    /// batch of deletes is bounded by rows, not bytes (RT-620).
     #[serde(skip)]
-    pub deleted_bodies: BTreeMap<(String, String), serde_json::Map<String, serde_json::Value>>,
+    pub deleted_owners: BTreeMap<(String, String), String>,
 }
 
 /// Per written `(table, id)`: the doc as it stood at txn START (`before`,
@@ -222,29 +222,27 @@ impl WriteSet {
         });
     }
 
-    /// Records a delete of `(table, id)` whose stored body was `body`.
-    pub(crate) fn capture_delete(&mut self, table: &str, id: &str, body: serde_json::Value) {
+    /// Records a delete of `(table, id)`, whose `ownerField` held `owner`.
+    pub(crate) fn capture_delete(&mut self, table: &str, id: &str, owner: Option<String>) {
         let key = (table.to_string(), id.to_string());
         // An earlier touch already holds the txn-start state (or shows the row
-        // was created here), so this body is not the pre-image.
+        // was created here), so this owner is not the pre-image's.
         if !self.doc_values.contains_key(&key)
-            && let serde_json::Value::Object(body) = body
+            && let Some(owner) = owner
         {
-            self.deleted_bodies.insert(key, body);
+            self.deleted_owners.insert(key, owner);
         }
         self.capture_doc(table, id, None, Some(None), None);
     }
 
-    /// The body of `key` as it stood when the transaction started, `None` when
-    /// the transaction created the row or never read it.
-    pub(crate) fn pre_image(
-        &self,
-        key: &(String, String),
-    ) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    /// Who owned `key` through `field` when the transaction started, `None`
+    /// when the transaction created the row or never read its owner.
+    pub(crate) fn pre_owner(&self, key: &(String, String), field: &str) -> Option<&str> {
         self.doc_values
             .get(key)
             .and_then(|values| values.before.as_ref())
-            .or_else(|| self.deleted_bodies.get(key))
+            .and_then(|before| before.get(field)?.as_str())
+            .or_else(|| self.deleted_owners.get(key).map(String::as_str))
     }
 
     /// Folds a later, separately committed write set into this one.

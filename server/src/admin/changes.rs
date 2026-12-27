@@ -56,7 +56,7 @@ pub(super) async fn admin_changes(
         return Err(RtDbError::new(
             crate::error::ErrorCode::CursorExpired,
             format!(
-                "cursor {since} is ahead of the log (head {}) — the database was replaced or rewound; resync from 0",
+                "cursor {since} is ahead of the log (head {}) — the database was replaced or rewound; resync by omitting since",
                 head.seq
             ),
         ));
@@ -67,29 +67,32 @@ pub(super) async fn admin_changes(
     // Expired test BEFORE the table filter — a filtered page can be short
     // while trimmed rows sit between the cursor and the window.
     if let Some(min) = page.min_seq
+        && query.since.is_some()
         && since + 1 < min
     {
         return Err(RtDbError::new(
             crate::error::ErrorCode::CursorExpired,
             format!(
-                "cursor {since} predates the retention window (oldest retained seq {min}) — resync from 0"
+                "cursor {since} predates the retention window (oldest retained seq {min}) — resync: omit since to read head, snapshot by query, then resume from head"
             ),
         ));
     }
+    // Writes can commit between the head read and the page read (RT-626).
+    let read_through = page.ops.last().map_or(head.seq, |op| head.seq.max(op.seq));
     // No per-table allowlist filter here: the admin gate already grants the
     // whole database, so `nextSeq` follows the same full-page rule directly
     // on the stored rows.
     let next_seq = if page.ops.len() == limit as usize {
         // A full page always has rows; fall back to head defensively rather
         // than panicking the handler.
-        page.ops.last().map(|op| op.seq).unwrap_or(head.seq)
+        page.ops.last().map(|op| op.seq).unwrap_or(read_through)
     } else {
-        head.seq
+        read_through
     };
     Ok(Json(ChangeFeedResponse {
         ops: page.ops,
         next_seq,
-        head: head.seq,
+        head: read_through,
         log_id: head.log_id,
     }))
 }

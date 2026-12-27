@@ -85,7 +85,7 @@ describe("loadDocumentHistory", () => {
     expect(history.bounded).toBe(false);
     expect(history.scanned).toBe(3);
     expect(client.adminChanges).toHaveBeenNthCalledWith(1, "db1", {
-      since: 0,
+      // A trimmed log answers 410 for position 0, so the first page names none.
       table: "docs",
       limit: 500,
     });

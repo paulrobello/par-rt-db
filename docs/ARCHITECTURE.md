@@ -521,7 +521,9 @@ graph LR
   terminal (incl. `get`/`search`/`vector`) composes `deleted_at IS NULL`,
   unique indexes widen their partial predicate to live rows only (and rebuild
   when the flag is added), the TTL reaper always hard-deletes (through the same
-  cascade walk, `force_hard`), and an `Undelete` step (wire `undelete`,
+  cascade walk, `force_hard`; an expiry that hits a `restrict` child rolls
+  its whole cascade back, and only an over-budget one keeps its partial work
+  so that it converges over several sweeps), and an `Undelete` step (wire `undelete`,
   softDelete tables only) clears the stamp — idempotent-`Ok` on an already-live
   row, patch-shaped `DocOp`.
 
@@ -1630,12 +1632,15 @@ the cursor (epoch match, not ahead of head, not before the oldest retained
 row), then loops: read a page of up to 500 ops after the cursor
 (`change_log::read_page_tables`, `table_name = ANY($tables)` over the
 `(table_name, seq)` index), drop rows the token's allowlist forbids, send a
-`feedEvents` frame, and advance the cursor. It sleeps on the op-feed broadcast
+`feedEvents` frame, and advance the cursor. A frame stops at about 768 KB of
+ops, so a page of large documents is sent over several iterations, each behind
+the same ack wait, authorization and allowlist re-read; an op over half of
+`MAX_OUT_BYTES` goes out with `doc: null`, since no frame could carry it. It sleeps on the op-feed broadcast
 as a wake-up hint (which also carries peer-replica writes under
 `RTDB_MULTI_INSTANCE`) with a 1 s poll as the backstop, so a missed broadcast
 costs latency, never correctness. `head` is read before each page so an empty
 frame's `head` is a safe resume cursor. The sender pauses once 2 000 ops are
-unacknowledged and resumes on `feedAck`. Principal authorization is re-run per
+unacknowledged, or 4 MB of frames, and resumes on `feedAck`. Principal authorization is re-run per
 batch, so a revoked token ends the stream with a `feedErr`. The channel never
 writes, so the single-committer invariant is untouched. The first frame after
 subscribe is always sent (possibly with no ops) so clients learn `feedEpoch`.
@@ -1667,8 +1672,9 @@ move — no behavior changed.
   IN the write's transaction on the mutate/scheduled/workflow paths (ENH-047,
   see the tap table above) — so the audit trail inherits the op-feed's "every
   durable write publishes here" guarantee AND atomicity with the write; the
-  ttl/migrate/merge arms write best-effort post-commit. The table is ensured
-  at boot only when enabled, and
+  ttl/migrate/merge arms write best-effort post-commit. `bootstrap` creates
+  the table on every deployment, because a purge records its rows there even
+  with auditing off (RT-560); nothing else does then, and
   `GET /admin/audit?db=&limit=&offset=` reads it (empty when disabled).
 - **Webhook/event delivery**: when `RTDB_WEBHOOKS_ENABLED` (boot, default off)
   is set, one `rtdb.webhook_deliveries` (outbox) row

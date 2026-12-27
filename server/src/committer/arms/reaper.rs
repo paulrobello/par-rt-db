@@ -27,7 +27,10 @@ pub(in crate::committer) async fn handle_reaper(
     let schema = ctx.schemas.get(&ctx.pool, &ctx.db).await?;
     let now = now_ms();
     let mut write_set = WriteSet::default();
-    for (table_name, table_def) in &schema.tables {
+    // A quiesce or admission fence ends the sweep early. It breaks out rather
+    // than returning, so the tail publishes what already committed (RT-627).
+    let mut interrupted = Ok(());
+    'tables: for (table_name, table_def) in &schema.tables {
         let Some(ttl) = &table_def.ttl else {
             continue;
         };
@@ -92,9 +95,14 @@ pub(in crate::committer) async fn handle_reaper(
                         .await
                         .is_err()
                 {
-                    break;
+                    break 'tables;
                 }
-                crate::db::ensure_admission_epoch(&mut tx, &ctx.db, admission_epoch).await?;
+                if let Err(e) =
+                    crate::db::ensure_admission_epoch(&mut tx, &ctx.db, admission_epoch).await
+                {
+                    interrupted = Err(e);
+                    break 'tables;
+                }
                 let mut cascade_rows = 0usize;
                 let mut row_ws = WriteSet::default();
                 let mut row_visited = visited.clone();
@@ -106,16 +114,17 @@ pub(in crate::committer) async fn handle_reaper(
                     visited: &mut row_visited,
                     force_hard: true,
                     caller: crate::txn::CascadeCaller::System,
+                    over_budget: false,
                 };
                 let outcome =
                     crate::txn::delete_row_cascade(&mut cctx, table_name, &id, &mut cascade_rows)
                         .await;
-                // A failed cascade still commits the work before the failure,
-                // so an over-budget one converges over several sweeps. A
-                // transaction Postgres has aborted can only be dropped.
-                let usable =
-                    outcome.is_ok() || sqlx::query("SELECT 1").execute(&mut *tx).await.is_ok();
-                if usable {
+                // An over-budget cascade commits the work before the limit, so
+                // it converges over several sweeps. Any other failure drops
+                // the transaction: a `restrict` child never goes away by
+                // itself, so its siblings must not be deleted (RT-624).
+                let keep = outcome.is_ok() || cctx.over_budget;
+                if keep {
                     let committed =
                         match crate::change_log::append(&mut tx, &pg_schema_name, &schema, &row_ws)
                             .await
@@ -144,9 +153,8 @@ pub(in crate::committer) async fn handle_reaper(
                     ) {
                         return Ok(());
                     }
-                    // Whatever committed above publishes below. The failed row
-                    // remains expired and retries on the next sweep
-                    // (at-least-once).
+                    // The failed row remains expired and retries on the next
+                    // sweep (at-least-once).
                     tracing::warn!(
                         db = %ctx.db, table = %table_name, doc_id = %id, error = %e,
                         "ttl reaper cascade failed"
@@ -185,25 +193,26 @@ pub(in crate::committer) async fn handle_reaper(
             .is_err()
         {
             let _ = tx.rollback().await;
-            return Ok(());
+            break;
         }
         if crate::db::ensure_admission_epoch(&mut tx, &ctx.db, admission_epoch)
             .await
             .is_err()
         {
             let _ = tx.rollback().await;
-            return Ok(());
+            break;
         }
-        let rows: Vec<(String, serde_json::Value)> =
+        let rows: Vec<(String, Option<String>)> =
             match sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE id IN (
                  SELECT id FROM \"{pg_schema_name}\".\"{table_ident}\"
                  WHERE \"{col}\" IS NOT NULL AND \"{col}\" < $1
                  ORDER BY \"{col}\" LIMIT $2
-             ) RETURNING id, doc"
+             ) RETURNING id, doc->>$3::text"
             )))
             .bind(now)
             .bind(ctx.ttl_batch)
+            .bind(table_def.owner_field.as_deref())
             .fetch_all(&mut *tx)
             .await
             {
@@ -229,9 +238,9 @@ pub(in crate::committer) async fn handle_reaper(
         }
         let mut batch_ws = WriteSet::default();
         let reclaimed = rows.len() as u64;
-        for (id, body) in rows {
+        for (id, owner) in rows {
             batch_ws.touch(table_name, &id, OpKind::Delete);
-            batch_ws.capture_delete(table_name, &id, body);
+            batch_ws.capture_delete(table_name, &id, owner);
         }
         if let Err(e) =
             crate::change_log::append(&mut tx, &pg_schema_name, &schema, &batch_ws).await
@@ -258,7 +267,7 @@ pub(in crate::committer) async fn handle_reaper(
         write_set.ops.append(&mut batch_ws.ops);
     }
     if write_set.ops.is_empty() {
-        return Ok(());
+        return interrupted;
     }
     // Four-tap publication (fan_out → op-feed → audit → webhook). No quota
     // refresh — the reaper only frees storage. `owner = None`, `source = "ttl"`
@@ -269,5 +278,5 @@ pub(in crate::committer) async fn handle_reaper(
     for _ in 0..write_set.ops.len() {
         ctx.metrics.record_ttl_expired();
     }
-    Ok(())
+    interrupted
 }

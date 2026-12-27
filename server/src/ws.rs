@@ -787,9 +787,15 @@ async fn authenticate(
                     refuse_oversize(socket, false).await;
                     return None;
                 }
+                // The client may hold a valid token that arrived late, so this
+                // must not read as a rejected credential (RT-664).
+                Err(_) => {
+                    reject_handshake(socket, RtDbError::bad_request("authentication timed out"))
+                        .await;
+                    return None;
+                }
                 _ => {
-                    // Timeout elapsed or the socket errored before a first data
-                    // frame was received.
+                    // The socket errored before a first data frame was received.
                     reject_handshake(socket, RtDbError::unauthorized("authentication required"))
                         .await;
                     return None;

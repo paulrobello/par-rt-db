@@ -287,7 +287,7 @@ JSON request bodies over the 2 MiB cap answer `413 PAYLOAD_TOO_LARGE` naming the
 | `POST /api/workflows/list` | Bearer token | Lists workflow runs for a database (`WorkflowInfo[]`, newest first; optional `status` filter). A table-scoped token sees only runs whose every step targets a table on its allowlist, on HTTP and the WebSocket twin alike. A run parked on an `awaitSignal` step without `timeoutMs` reports `sleepUntil` as `9223372036854775807` (`i64::MAX`), meaning no sleep is scheduled. |
 | `POST /api/workflows/{id}/cancel` | Bearer token | Cancels a non-terminal run → `{"cancelled": bool}` (`false` = unknown or already terminal — a no-op, not an error; the admin twin answers `{"ok": bool}`). For a table-scoped token the run's spec must lie inside the token's live allowlist (`403 FORBIDDEN` otherwise); the WebSocket twin follows the same rule. |
 | `POST /api/workflows/{id}/signal` | Bearer token | Delivers a named signal to a `waiting` run (`{db, name, payload?}` → `{"delivered": true}`; releases an `awaitSignal` step). 404 unknown id; 409 not waiting or name mismatch; payload capped at 64 KiB serialized. |
-| `GET /api/db/{db}/changes` | Bearer token | **Durable change feed** — machine tokens only. `?since=<seq>&table=<name>&limit=<n>` returns every committed document op strictly after the cursor (oldest first, post-images included, `doc:null` on deletes) plus `{nextSeq, head, logId}`. An impossible cursor is `410 CURSOR_EXPIRED` (resync from 0) — never silent data loss. An **owner-scoped** machine token (PA-008) sees the feed through its scope: ops on tables without an `ownerField` are omitted (the feed cannot 403 a stream the way `/api/query` does), and so are ops on rows the scope never held. Deletes of the token's **own** rows are delivered (`kind:"delete"`, `doc:null`), and a row reassigned to another owner arrives the same way, so a scoped consumer converges. The log records each row's previous owner for this; deletes logged before that was recorded stay omitted. See [Change feed](#change-feed). |
+| `GET /api/db/{db}/changes` | Bearer token | **Durable change feed** — machine tokens only. `?since=<seq>&table=<name>&limit=<n>` returns every committed document op strictly after the cursor (oldest first, post-images included, `doc:null` on deletes) plus `{nextSeq, head, logId}`. An impossible cursor is `410 CURSOR_EXPIRED` — never silent data loss. An omitted `since` starts at the oldest retained op. An **owner-scoped** machine token (PA-008) sees the feed through its scope: ops on tables without an `ownerField` are omitted (the feed cannot 403 a stream the way `/api/query` does), and so are ops on rows the scope never held. Deletes of the token's **own** rows are delivered (`kind:"delete"`, `doc:null`), and a row reassigned to another owner arrives the same way, so a scoped consumer converges. The log records each row's previous owner for this; deletes logged before that was recorded stay omitted. See [Change feed](#change-feed). |
 | `GET /api/db/{db}/schema` | Bearer token | The database's pushed `SchemaDef` — the machine-token twin of the admin schema read-back (serves tooling holding only a data-plane credential, e.g. `rtdb import --dry-run`). |
 
 ### File storage (HTTP-only, bypasses the committer)
@@ -496,7 +496,7 @@ Migrate data-transforms
 | `POST /admin/db/{db}/webhooks/{id}/deliveries/redeliver-failed` | Bearer admin key | Bulk form: re-enqueues every failed delivery of the webhook, returning the reset rows in delivery-id order (empty array when none). |
 | `GET /admin/metrics` | Bearer admin key | Live gauges and throughput. |
 | `GET /admin/ops/recent` | Bearer admin key | Recent document-mutation op feed (durable). |
-| `GET /admin/audit?db=&limit=&offset=` | Bearer admin key | Audit log entries (`ts_ms, db, table, op, doc_id, principal, source`) — only when `RTDB_AUDIT_LOG_ENABLED=true`; 404 otherwise. |
+| `GET /admin/audit?db=&limit=&offset=` | Bearer admin key | Audit log entries (`ts_ms, db, table, op, doc_id, principal, source`) — empty unless `RTDB_AUDIT_LOG_ENABLED=true`. A purge is recorded either way, and its rows are readable once auditing is on. |
 | `GET /admin/subscriptions` | Bearer admin key | Lists active subscriptions across all dbs (live query inspector). |
 | `GET /admin/presence` | Bearer admin key | Live per-room presence inspector: one row per room with member count, serialized-state bytes, and the oldest member's join age. In multi-instance mode, `memberCount`/`stateBytes` merge in gossiped peer membership (best-effort, never authoritative — `mergedWithPeers` discloses it); `localMemberCount` is always this replica's own count. Also surfaced as `presenceDetail` on `GET /admin/metrics`. |
 | `POST /admin/db/{db}/explain` | Bearer admin key | Query introspection (ENH-019): re-compiles a `Query` through the real path and returns `{sql, params, terminal, warnings}` — a plan, no rows. Body `analyze: true` additionally runs the compiled statement under `EXPLAIN (ANALYZE, FORMAT JSON)` through the server's own pool and returns the runtime plan as `plan` (executes the capped read once). |
@@ -873,7 +873,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |
 | `RATE_LIMITED`        | 429         | Per-token or per-db rate limit hit (HTTP and WS frames). Carries `retryAfter`. The WS connection stays open for this error; the separate per-connection frame-rate limit below closes it instead. |
 | `INTERNAL`            | 500         | Unexpected server error (generic message; detail logged via `tracing`). |
-| `CURSOR_EXPIRED`      | 410         | Change-feed cursor older than the retention window or ahead of the log; resync from `since=0` (see [Change feed](#change-feed)). |
+| `CURSOR_EXPIRED`      | 410         | Change-feed cursor older than the retention window or ahead of the log; omit `since`, snapshot, resume from `head` (see [Change feed](#change-feed)). |
 | `QUOTA_EXCEEDED`      | 507         | Per-database resource cap hit (tables / storage bytes / concurrent subscriptions — ENH-011). |
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`); client-plane document writes are rejected until it is unfrozen. |
 | `IDEMPOTENCY_MISMATCH` | 409        | An `idempotencyKey` was reused with a DIFFERENT payload: the dedup row's request fingerprint does not match this request, so replaying would answer the wrong mutation. The message names the key (escaped, truncated to 64 characters) and carries no token identity. Numerically equal JSON numbers (`1` and `1.0`) count as the same payload. The fix is a NEW key (or re-checking what was sent under the old one), not a retry. |
@@ -1056,7 +1056,8 @@ connection crosses one of these:
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
 | `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
 | Auth failure (bad, missing, or expired credentials) | — | `4401` |
-| First frame is not `auth` | 10 s handshake timeout | `4401` |
+| First frame is not `auth` | — | `4401` |
+| No `auth` frame at all | 10 s handshake timeout | `4400` (`authErr` `BAD_REQUEST`; the client redials) |
 
 Before closing, the server sends one error frame. A rejection before `authOk`
 and a credential that was revoked or expired since (`4401`) are `authErr`.
@@ -1569,8 +1570,8 @@ document inside the same Postgres transaction as the write, under a gap-free
 per-db sequence.
 
 ```bash
-# First poll (or full resync): the oldest retained ops.
-curl -s "http://localhost:8300/api/db/myapp/changes?since=0" \
+# First poll: omit since to start at the oldest retained op.
+curl -s "http://localhost:8300/api/db/myapp/changes" \
   -H "Authorization: Bearer $TOKEN"
 
 # Subsequent polls resume from the last acknowledged cursor.
@@ -1614,7 +1615,8 @@ The consumer contract:
   document of a table the restore drops as a `delete`, with the same
   retention limit as a migration.
 - **`doc: null`** means no visible end state (delete, txn-local
-  insert+delete): re-fetch the id; a 404
+  insert+delete), or on the WebSocket feed an op too large for a frame:
+  re-fetch the id; a 404
   (or an invisible soft-deleted row) resolves it as deleted.
 - **`logId`** changes if a database was dropped and recreated under the same
   name — seqs restart at 0 and the old cursor is meaningless; resync.
@@ -1622,6 +1624,13 @@ The consumer contract:
   (newest `RTDB_CHANGE_LOG_MAX_ROWS` rows kept, default 100 000, PATCHable
   via `/admin/config` `changeLogMaxRows`) or ahead of the log returns
   `410 CURSOR_EXPIRED` — an empty success would be silent data loss.
+  `since` is a position, so `since=0` expires once the first op is trimmed.
+- **Resync after `CURSOR_EXPIRED`** in this order: request the feed with no
+  `since` and keep its `head` and `logId`; re-read the data you mirror with
+  queries; then resume with `since=head`. Taking `head` first means a write
+  made during the snapshot is replayed, not lost. Rust has
+  `changes_from(None, ..)` and TS omits `since`; the other SDKs' `changes()`
+  always send one.
 - **Auth**: machine tokens only, filtered by the token's table allowlist the
   same way every other executor surface is. Read-only tokens are fine.
 - **Admin twin**: `GET /admin/db/{db}/changes` serves the same retained log
@@ -1667,6 +1676,11 @@ serves), so a resume cursor is honored across reconnects and server restarts.
   *processed* seq receives exactly the ops after it, so ops it received but
   never processed are redelivered. `(feedEpoch, op.seq)` is the stable identity:
   `feedEpoch` is the log's `logId`. The SDKs drop already-seen seqs for you.
+- **Frame size and flow control.** A frame carries up to 500 ops and about
+  768 KB of them, so a large backlog arrives as many frames. The server pauses
+  at 2000 unacked ops or 4 MB of unacked frames until a `feedAck` arrives. One
+  op over 8 MB is sent with its real `kind` and `doc: null`: re-fetch the id
+  (the HTTP feed still returns the body).
 - **Server-side table filter.** `tables` (omitted when empty = all) is applied
   in the log query, so non-matching ops are never sent. It is intersected with
   the token's table allowlist; a request naming only tables the token cannot
@@ -1678,8 +1692,10 @@ serves), so a resume cursor is honored across reconnects and server restarts.
   (`RTDB_CHANGE_LOG_MAX_ROWS`, default 100 000), not by the in-memory op-feed
   ring. A cursor older than the window, ahead of the log, or paired with a
   `feedEpoch` that does not match (database recreated) answers `feedErr` with
-  `CURSOR_EXPIRED` (the code the HTTP feed uses as `410`). Resync over
-  `GET /api/db/{db}/changes?since=0`, then open a new feed from its `nextSeq`.
+  `CURSOR_EXPIRED` (the code the HTTP feed uses as `410`). Resync by opening a
+  feed with no `since` (it starts at `head`, unlike the HTTP route, where an
+  omitted `since` is the oldest retained op), snapshotting by query once its
+  first frame arrives, then applying its ops.
 - **Soft deletes are `kind: "delete"` with `doc: null`.** A `delete` step on
   a `softDelete` table stamps the row's `deleted_at` column rather than
   editing the body, but the feed still publishes a `delete` op (`doc` null) —
@@ -2266,7 +2282,7 @@ plus an operator SPA and a CLI built on top of them:
 - [`go-client/`](go-client/README.md) — `github.com/paulrobello/par-rt-db/go-client` (Go 1.27+): wire + schema DSL + typed HTTP queries + reactive WS + admin client + the in-memory engine, stdlib-only outside `coder/websocket`.
 - [`kotlin-client/`](kotlin-client/README.md) — `dev.parrtdb:par-rt-db-kotlin-client` (Kotlin 2.x, JVM 17+ / Android minSdk 26): wire + query/mutation/schema DSL + HTTP + reactive WS (`Flow`) + admin client + the in-memory engine, over a pluggable transport (`JdkTransport` or OkHttp for Android).
 - [`dashboard/`](dashboard/README.md) — the operator console SPA (admin/operator UI served same-origin at `RTDB_STATIC_DIR`; consumes `ts-client`).
-- [`cli/`](cli/README.md) — `rtdb` operator/CI binary (wraps `par-rt-db-client`). `rtdb changes --db <db> [--since <seq>] [--limit <n>] [--follow]` prints one page of durable change ops as compact NDJSON, with the `nextSeq` cursor on stderr. Omit `--since` to start at the current head, or pass `--since 0` for the oldest retained ops. `--follow` polls every two seconds until Ctrl-C; `CURSOR_EXPIRED` exits non-zero without silently resyncing. Supply `RTDB_URL` and `RTDB_TOKEN` (machine token).
+- [`cli/`](cli/README.md) — `rtdb` operator/CI binary (wraps `par-rt-db-client`). `rtdb changes --db <db> [--since <seq>] [--limit <n>] [--follow]` prints one page of durable change ops as compact NDJSON, with the `nextSeq` cursor on stderr. Omit `--since` to report the current head; `--since 0` reads from the first op and expires once the log has been trimmed. `--follow` polls every two seconds until Ctrl-C; `CURSOR_EXPIRED` exits non-zero without silently resyncing. Supply `RTDB_URL` and `RTDB_TOKEN` (machine token).
 
 [`FEATURE_MATRIX.md`](FEATURE_MATRIX.md) tracks parity vs. Convex, with per-row notes on which clients mirror each feature.
 
