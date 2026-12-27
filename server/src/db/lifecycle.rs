@@ -445,10 +445,19 @@ fn map_duplicate_database_error(err: sqlx::Error) -> RtDbError {
 }
 
 pub async fn database_exists(pool: &PgPool, name: &str) -> Result<bool, RtDbError> {
+    database_exists_on(pool, name).await
+}
+
+/// [`database_exists`] on the caller's executor, for a caller that already
+/// holds a connection and must not wait on the pool for a second one.
+pub(crate) async fn database_exists_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    name: &str,
+) -> Result<bool, RtDbError> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT name FROM rtdb_auth.databases WHERE name = $1")
             .bind(name)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?;
     Ok(row.is_some())
 }

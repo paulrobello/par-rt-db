@@ -130,7 +130,10 @@ pub(in crate::committer) async fn handle_reaper(
                             .await
                         {
                             Ok(()) => tx.commit().await.map_err(RtDbError::from),
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                let _ = tx.rollback().await;
+                                Err(e)
+                            }
                         };
                     match committed {
                         Ok(()) => {
@@ -145,10 +148,14 @@ pub(in crate::committer) async fn handle_reaper(
                             continue;
                         }
                     }
+                } else {
+                    let _ = tx.rollback().await;
                 }
                 if let Err(e) = outcome {
+                    // On the held connection: waiting on the pool here can
+                    // wait on this sweep itself.
                     if matches!(
-                        crate::db::database_exists(&ctx.read_pool, &ctx.db).await,
+                        crate::db::database_exists_on(&mut *conn, &ctx.db).await,
                         Ok(false)
                     ) {
                         return Ok(());
@@ -202,8 +209,8 @@ pub(in crate::committer) async fn handle_reaper(
             let _ = tx.rollback().await;
             break;
         }
-        let rows: Vec<(String, Option<String>)> =
-            match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let deleted: Result<Vec<(String, Option<String>)>, _> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE id IN (
                  SELECT id FROM \"{pg_schema_name}\".\"{table_ident}\"
                  WHERE \"{col}\" IS NOT NULL AND \"{col}\" < $1
@@ -214,25 +221,27 @@ pub(in crate::committer) async fn handle_reaper(
             .bind(ctx.ttl_batch)
             .bind(table_def.owner_field.as_deref())
             .fetch_all(&mut *tx)
-            .await
-            {
-                Ok(rows) => rows,
-                Err(e) => {
-                    // A dropped db removes the schema mid-sweep; treat as a no-op
-                    // exit like the scheduler/cleanup tasks do. The dropped tx
-                    // rolls the whole batch back atomically.
-                    if matches!(
-                        crate::db::database_exists(&ctx.read_pool, &ctx.db).await,
-                        Ok(false)
-                    ) {
-                        return Ok(());
-                    }
-                    tracing::warn!(db = %ctx.db, table = %table_name, error = %e,
-                        "ttl reaper delete failed"
-                    );
-                    continue;
+            .await;
+        let rows = match deleted {
+            Ok(rows) => rows,
+            Err(e) => {
+                // A dropped db removes the schema mid-sweep; treat as a no-op
+                // exit like the scheduler/cleanup tasks do. The rollback
+                // undoes the whole batch and frees the connection before
+                // the check asks the pool for one.
+                let _ = tx.rollback().await;
+                if matches!(
+                    crate::db::database_exists(&ctx.read_pool, &ctx.db).await,
+                    Ok(false)
+                ) {
+                    return Ok(());
                 }
-            };
+                tracing::warn!(db = %ctx.db, table = %table_name, error = %e,
+                    "ttl reaper delete failed"
+                );
+                continue;
+            }
+        };
         if rows.is_empty() {
             continue;
         }

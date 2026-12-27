@@ -179,6 +179,7 @@ mod rt624 {
             json!({"op": "patch", "table": "parent", "id": control, "fields": {"at": 2}}),
         ])
         .await?;
+        let started = std::time::Instant::now();
 
         assert!(
             wait_until(WAIT, || async {
@@ -187,11 +188,63 @@ mod rt624 {
             .await,
             "the sweep never ran"
         );
+        // A poll queued on the pool can succeed long after the deadline, so
+        // `wait_until` alone does not see a sweep that stalled on it.
+        assert!(started.elapsed() < WAIT, "the sweep stalled on the pool");
         assert!(h.exists("parent", &held).await?, "the parent is restricted");
         assert!(
             h.exists("aItems", &item).await?,
             "the cascade before the restrict must roll back"
         );
+        Ok(())
+    }
+
+    /// RT-624: a failed batch delete must not ask the pool for a connection
+    /// while its transaction holds one.
+    #[tokio::test]
+    async fn rt624_a_failed_ttl_batch_does_not_stall_the_sweep() -> anyhow::Result<()> {
+        let state = test_state_with_ttl_sweep(1).await;
+        let _guard = background_guard(&state);
+        let expiring = || {
+            json!({"fields": {"at": {"type": "number"}},
+                   "indexes": [{"name": "by_at", "fields": ["at"]}],
+                   "ttl": {"field": "at"}})
+        };
+        let h = Harness::new(state, json!({"aHeld": expiring(), "bControl": expiring()})).await?;
+        let later = db::now_ms() + 3_600_000;
+        let held = h.insert("aHeld", json!({"at": later})).await?;
+        let control = h.insert("bControl", json!({"at": later})).await?;
+        let schema = rtdb_server::ddl::pg_schema(&h.db.0);
+        for statement in [
+            format!(
+                "CREATE FUNCTION \"{schema}\".refuse() RETURNS trigger LANGUAGE plpgsql
+                 AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER refuse BEFORE DELETE ON \"{schema}\".\"t_aheld\"
+                 FOR EACH ROW EXECUTE FUNCTION \"{schema}\".refuse()"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&h.state.pool)
+                .await?;
+        }
+        h.run(vec![
+            json!({"op": "patch", "table": "aHeld", "id": held, "fields": {"at": 1}}),
+            json!({"op": "patch", "table": "bControl", "id": control, "fields": {"at": 2}}),
+        ])
+        .await?;
+        let started = std::time::Instant::now();
+
+        assert!(
+            wait_until(WAIT, || async {
+                !h.exists("bControl", &control).await.unwrap_or(true)
+            })
+            .await,
+            "the sweep never ran"
+        );
+        assert!(started.elapsed() < WAIT, "the sweep stalled on the pool");
+        assert!(h.exists("aHeld", &held).await?, "the refused row stays");
         Ok(())
     }
 }

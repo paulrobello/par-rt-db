@@ -13,11 +13,11 @@ mod quiesce;
 pub use crate::util::{SchemaCache, new_id, new_random_id, now_ms, random_token, sha256_hex};
 pub use bootstrap::{EXTENSION_LOCK_KEY, bootstrap, ensure_audit_table, ensure_webhooks_tables};
 pub use connect::{connect_failure_message, is_auth_failure};
-pub(crate) use lifecycle::validate_db_name;
 pub use lifecycle::{
     create_database, creation_id, database_exists, drop_database, drop_database_if, is_read_only,
     list_databases, load_schema, set_read_only,
 };
+pub(crate) use lifecycle::{database_exists_on, validate_db_name};
 pub use quiesce::{
     acquire_quiesce_lock, admission_epoch, clear_quiesce, clear_quiesce_on_connection,
     ensure_admission_epoch, ensure_quiesce_generation, ensure_quiesce_open, is_quiesced,
