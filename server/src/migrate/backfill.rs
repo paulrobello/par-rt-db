@@ -13,6 +13,39 @@ use super::MigrateBind;
 use super::apply::table_def;
 use super::plan::require_field_ident;
 
+/// A data exception (class 22) from deriving values out of stored documents:
+/// the schema change asks for something those documents cannot give.
+fn is_data_exception(code: &str) -> bool {
+    code.starts_with("22")
+}
+
+/// [`is_data_exception`], or an expression whose operand types Postgres refuses
+/// (no such operator, mismatched or uncoercible types). Other class 42 codes,
+/// such as a missing column or permission, are server faults.
+fn is_expression_rejection(code: &str) -> bool {
+    is_data_exception(code) || matches!(code, "42804" | "42846" | "42883")
+}
+
+/// Maps a failure `rejected` recognises to the caller's 400.
+fn stored_values_rejected(
+    err: sqlx::Error,
+    rejected: fn(&str) -> bool,
+    table: &str,
+    what: &str,
+) -> RtDbError {
+    let code = err
+        .as_database_error()
+        .and_then(|db| db.code())
+        .filter(|code| rejected(code));
+    if let Some(code) = code {
+        tracing::warn!(error = %err, "stored values rejected by Postgres");
+        return RtDbError::bad_request(format!(
+            "stored documents of '{table}' cannot produce {what} (SQLSTATE {code})"
+        ));
+    }
+    RtDbError::from(err)
+}
+
 pub(super) fn computed_field_names(table: &TableDef) -> Vec<String> {
     table.computed.keys().cloned().collect()
 }
@@ -110,7 +143,10 @@ pub(super) async fn restamp_computed_fields(
                 MigrateBind::Json(v) => q.bind(sqlx::types::Json(v)),
             };
         }
-        q.execute(&mut **tx).await?;
+        q.execute(&mut **tx).await.map_err(|e| {
+            let what = format!("computed field '{field}'");
+            stored_values_rejected(e, is_expression_rejection, table_logical, &what)
+        })?;
     }
     Ok(())
 }
@@ -261,7 +297,10 @@ pub(super) async fn recompute_all_indexed(
     )))
     .bind(ids)
     .execute(&mut **tx)
-    .await?;
+    .await
+    .map_err(|e| {
+        stored_values_rejected(e, is_data_exception, table_logical, "its indexed columns")
+    })?;
     Ok(())
 }
 

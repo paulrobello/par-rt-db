@@ -548,6 +548,35 @@ async fn orphaned_index_from_an_earlier_version_is_removed() {
     assert_duplicates_allowed(&h, "accounts").await;
 }
 
+/// RT-611: a unique index over indexed fields still constrains, so it goes even
+/// when no declaration wants its name. One that also covers a server column
+/// was never a declared index's and stays.
+#[tokio::test]
+async fn only_a_unique_index_over_field_columns_is_dropped_as_surplus() {
+    let lookup = json!({
+        "fields": { "email": { "type": "string" } },
+        "indexes": [{ "name": "lookup", "fields": ["email"] }]
+    });
+    let h = H::new(json!({ "accounts": lookup })).await;
+    let db = h.name().to_string();
+    for (name, columns) in [
+        ("i_users_by_email", "\"f_email\""),
+        ("i_custom", "\"f_email\", \"created_at\""),
+    ] {
+        h.sql(format!(
+            "CREATE UNIQUE INDEX \"{name}\" ON \"db_{db}\".\"t_accounts\" ({columns})"
+        ))
+        .await;
+    }
+    let other = json!({ "fields": { "email": { "type": "string" } }, "indexes": [] });
+    h.push(json!({ "accounts": lookup, "other": other })).await;
+    assert_eq!(
+        h.index_names("t_accounts").await,
+        ["i_accounts_lookup", "i_custom"]
+    );
+    assert_duplicates_allowed(&h, "accounts").await;
+}
+
 /// RT-611: names an earlier version's table swap left crossed are sorted out.
 #[tokio::test]
 async fn crossed_index_names_are_untangled() {
@@ -666,6 +695,131 @@ async fn an_index_name_two_tables_want_mid_batch_loses_no_constraint() {
             .try_insert(&h.token, table, json!({ "email": "a@b" }))
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{batch}: {body}");
+    }
+}
+
+/// RT-611: a hand-made non-unique index enforces nothing and stays, through a
+/// push, a migrate and a restore.
+#[tokio::test]
+async fn a_hand_made_index_survives_push_migrate_and_restore() {
+    let h = H::new(json!({ "users": mail() })).await;
+    let version = first_version(&h).await;
+    let db = h.name().to_string();
+    h.sql(format!(
+        "CREATE INDEX \"i_custom\" ON \"db_{db}\".\"t_users\" (\"created_at\")"
+    ))
+    .await;
+    let want = ["i_custom", "i_users_by_email"];
+    h.push(json!({ "users": mail(), "other": mail() })).await;
+    assert_eq!(h.index_names("t_users").await, want, "push");
+    h.migrate(json!([{ "op": "dropTable", "name": "other" }]))
+        .await;
+    assert_eq!(h.index_names("t_users").await, want, "migrate");
+    restore(&h, version).await;
+    assert_eq!(h.index_names("t_users").await, want, "restore");
+}
+
+/// RT-611: a surplus index holding a name the pushed schema newly declares is
+/// replaced by the declared one.
+#[tokio::test]
+async fn a_surplus_index_with_a_newly_declared_name_is_replaced() {
+    let none = json!({ "fields": { "email": { "type": "string" } }, "indexes": [] });
+    let h = H::new(json!({ "users": none })).await;
+    let db = h.name().to_string();
+    h.sql(format!(
+        "CREATE INDEX \"i_users_by_email\" ON \"db_{db}\".\"t_users\" (\"created_at\")"
+    ))
+    .await;
+    h.push(json!({ "users": mail() })).await;
+    h.insert("users", json!({ "email": "a@b" })).await;
+    let (status, body) = h
+        .try_insert(&h.token, "users", json!({ "email": "a@b" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+// ---- RT-665: restore rebuilds an index whose definition differs -------------
+
+/// RT-665: restoring to before a `renameField` on an indexed field keeps the
+/// index, over the restored field.
+#[tokio::test]
+async fn restore_across_a_field_rename_rebuilds_the_index() {
+    for index in [
+        json!({ "name": "by_email", "fields": ["email"], "unique": true }),
+        json!({ "name": "by_email", "fields": ["email"], "search": true, "trgm": true }),
+    ] {
+        let def = json!({ "fields": { "email": { "type": "string" } }, "indexes": [index] });
+        let h = H::new(json!({ "users": def })).await;
+        let version = first_version(&h).await;
+        let before = h.index_names("t_users").await;
+        h.migrate(json!([
+            { "op": "renameField", "table": "users", "from": "email", "to": "mail" }
+        ]))
+        .await;
+        restore(&h, version).await;
+        assert_eq!(h.index_names("t_users").await, before, "{index}");
+        h.insert("users", json!({ "email": "a@b" })).await;
+    }
+}
+
+// ---- RT-666: a retype a kept computed field cannot evaluate -----------------
+
+/// RT-666: the caller's batch is at fault, so it is a 400 and applies nothing.
+#[tokio::test]
+async fn retyping_the_input_of_a_kept_computed_field_is_a_bad_request() {
+    let h = H::new(json!({ "calc": {
+        "fields": {
+            "x": { "type": "number" },
+            "c": { "type": "optional", "inner": { "type": "number" } }
+        },
+        "computed": { "c": { "op": "add",
+            "left": { "op": "field", "field": "x" },
+            "right": { "op": "literal", "value": 1 }
+        } },
+        "indexes": []
+    } }))
+    .await;
+    h.insert("calc", json!({ "x": 1 })).await;
+    let (status, body) = h
+        .try_migrate(json!([
+            { "op": "changeType", "table": "calc", "field": "x",
+              "to": { "type": "boolean" }, "cast": "toBoolean" }
+        ]))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let docs = h.query(json!({ "table": "calc" })).await;
+    assert_eq!(docs[0]["x"].as_f64(), Some(1.0), "{docs:?}");
+}
+
+/// RT-666: the same for a computed field a push adds over values it cannot
+/// read.
+#[tokio::test]
+async fn pushing_a_computed_field_stored_values_cannot_feed_is_a_bad_request() {
+    let field = json!({ "type": "optional", "inner": { "type": "number" } });
+    let sum = json!({ "op": "add",
+        "left": { "op": "field", "field": "x" },
+        "right": { "op": "literal", "value": 1 }
+    });
+    // The copy evaluates, and only its typed column refuses the value.
+    let copy = json!({ "op": "coalesce", "parts": [{ "op": "field", "field": "x" }] });
+    let by_c = json!([{ "name": "by_c", "fields": ["c"] }]);
+    for (expr, indexes) in [(sum, json!([])), (copy, by_c)] {
+        let before = json!({ "fields": { "x": { "type": "string" }, "c": field }, "indexes": [] });
+        let h = H::new(json!({ "calc": before })).await;
+        h.insert("calc", json!({ "x": "abc" })).await;
+        let mut after = before.clone();
+        after["computed"] = json!({ "c": expr });
+        after["indexes"] = indexes;
+        let (status, body) = split(
+            admin_post(
+                h.addr,
+                "/admin/push-schema",
+                json!({ "db": h.name(), "schema": { "tables": { "calc": after } } }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 }
 

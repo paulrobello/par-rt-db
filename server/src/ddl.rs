@@ -13,7 +13,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use crate::db::{database_exists, load_schema, validate_db_name};
 use crate::error::RtDbError;
 use crate::query::compile_filter_literal;
-use crate::schema::{FieldType, SchemaDef, SchemaDefExt, TableDef, indexed_column_type};
+use crate::schema::{FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, indexed_column_type};
 
 pub fn pg_table(user_table: &str) -> String {
     format!("t_{}", user_table.to_lowercase())
@@ -105,8 +105,29 @@ fn wanted_indexes(schema: &SchemaDef) -> Vec<WantedIndex> {
     wanted
 }
 
+/// Logs a kept surplus index the first time this process sees it.
+fn warn_surplus_index(pg_schema_name: &str, table: &str, name: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    let first = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((pg_schema_name.to_string(), name.to_string()));
+    if first {
+        tracing::warn!(
+            schema = %pg_schema_name,
+            index = %name,
+            table = %table,
+            "index is not declared by the schema; left in place"
+        );
+    }
+}
+
 /// Renames the indexes of `schema`'s tables to the names derived from their
-/// current table, and drops the surplus server-named ones.
+/// current table. A surplus server-named index is dropped only when it does
+/// harm: its name is one `schema` or `target` needs, or it is a unique index
+/// over `f_` columns, which enforces a constraint no longer declared. `target`
+/// is the schema the running push, migrate or restore arrives at.
 /// `renameTable` moves a table but not its indexes, and earlier versions left
 /// them that way, where they block the old table name from being declared again
 /// and escape `dropIndex`.
@@ -114,6 +135,7 @@ pub(crate) async fn sync_index_names(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
     schema: &SchemaDef,
+    target: &SchemaDef,
 ) -> Result<(), RtDbError> {
     let tables: Vec<String> = schema.tables.keys().map(|t| pg_table(t)).collect();
     let mut actual: Vec<(String, String, bool, Vec<String>)> = sqlx::query_as(
@@ -134,8 +156,11 @@ pub(crate) async fn sync_index_names(
     .fetch_all(&mut **tx)
     .await?;
     actual.retain(|(_, name, ..)| name.starts_with("i_") || name.starts_with("tg_"));
-    for (.., columns) in &mut actual {
-        columns.retain(|c| c != "created_at");
+    // The server appends `created_at` to non-unique indexes only.
+    for (_, _, unique, columns) in &mut actual {
+        if !*unique {
+            columns.retain(|c| c != "created_at");
+        }
     }
 
     let wanted = wanted_indexes(schema);
@@ -178,25 +203,35 @@ pub(crate) async fn sync_index_names(
         }
     }
 
+    let needed: HashSet<String> = wanted_indexes(target)
+        .into_iter()
+        .map(|w| w.name)
+        .chain(wanted.iter().map(|w| w.name.clone()))
+        .collect();
+
     let mut renames: Vec<(&str, &str)> = Vec::new();
-    for (at, (table, name, ..)) in actual.iter().enumerate() {
+    for (at, (table, name, unique, columns)) in actual.iter().enumerate() {
         match claimed.get(&at) {
             Some(target) if *target != name.as_str() => renames.push((name, target)),
             Some(_) => {}
             // Surplus only once every declared index on the table is accounted
             // for, so a failed match never takes a live constraint with it.
             None => {
-                let surplus = wanted
+                let accounted = wanted
                     .iter()
                     .filter(|w| w.table == *table && w.prefix == "i")
                     .all(|w| targets.contains(w.name.as_str()));
-                if surplus || wanted.iter().any(|w| w.name == *name) {
+                let constrains =
+                    *unique && !columns.is_empty() && columns.iter().all(|c| c.starts_with("f_"));
+                if accounted && (needed.contains(name) || constrains) {
                     tracing::warn!(index = %name, table = %table, "dropping undeclared index");
                     sqlx::query(AssertSqlSafe(format!(
                         "DROP INDEX \"{pg_schema_name}\".\"{name}\""
                     )))
                     .execute(&mut **tx)
                     .await?;
+                } else {
+                    warn_surplus_index(pg_schema_name, table, name);
                 }
             }
         }
@@ -646,7 +681,7 @@ async fn execute_push(
         .await?;
 
     if let Some(previous) = &previous {
-        sync_index_names(&mut tx, &pg_schema_name, previous).await?;
+        sync_index_names(&mut tx, &pg_schema_name, previous, &schema).await?;
     }
     apply_schema_additive(&mut tx, &pg_schema_name, previous.as_ref(), &schema).await?;
     reject_unbackfilled_required_fields(&mut tx, &pg_schema_name, previous.as_ref(), &schema)
@@ -1378,6 +1413,14 @@ pub(crate) struct ReconcileDiff {
     pub drop_sequences: Vec<String>,
 }
 
+/// Whether two declarations describe one physical index. `trgm` is left out:
+/// its twin is created or kept on its own.
+fn same_index(a: &IndexDef, b: &IndexDef) -> bool {
+    let mut b = b.clone();
+    b.trgm = a.trgm;
+    *a == b
+}
+
 pub(crate) fn reconcile_diff(current: &SchemaDef, target: &SchemaDef) -> ReconcileDiff {
     let mut drop_tables = Vec::new();
     let mut drop_indexes = Vec::new();
@@ -1409,10 +1452,8 @@ pub(crate) fn reconcile_diff(current: &SchemaDef, target: &SchemaDef) -> Reconci
                 for field in cur_indexed.difference(&tgt_indexed) {
                     drop_columns.push((table_name.clone(), field.to_string()));
                 }
-                let tgt_index_names: HashSet<&str> =
-                    tgt_table.indexes.iter().map(|i| i.name.as_str()).collect();
                 for idx in &cur_table.indexes {
-                    if !tgt_index_names.contains(idx.name.as_str()) {
+                    if !tgt_table.indexes.iter().any(|t| same_index(idx, t)) {
                         drop_indexes.push((table_name.clone(), idx.name.clone()));
                         if idx.search {
                             drop_search_cols.push((table_name.clone(), idx.name.clone()));
@@ -1480,7 +1521,7 @@ pub async fn reconcile_schema_destructive(
     let diff = reconcile_diff(current, target);
     let mut touched: HashSet<String> = HashSet::new();
 
-    sync_index_names(tx, &pg_schema_name, current).await?;
+    sync_index_names(tx, &pg_schema_name, current, target).await?;
 
     // Standalone sequences (no column dependency), so they can go first.
     for table in &diff.drop_sequences {
@@ -1563,8 +1604,15 @@ pub async fn reconcile_schema_destructive(
         touched.insert(table.clone());
     }
 
-    // Additive side: anything in target not in (post-drop) current.
-    apply_schema_additive(tx, &pg_schema_name, Some(current), target).await?;
+    // Additive side: anything in target not in (post-drop) current. An index
+    // dropped above for a changed definition must not count as present.
+    let mut kept = current.clone();
+    for (table, index_name) in &diff.drop_indexes {
+        if let Some(def) = kept.tables.get_mut(table) {
+            def.indexes.retain(|i| i.name != *index_name);
+        }
+    }
+    apply_schema_additive(tx, &pg_schema_name, Some(&kept), target).await?;
     reject_unbackfilled_required_fields(tx, &pg_schema_name, Some(current), target).await?;
     for table_name in target.tables.keys() {
         touched.insert(table_name.clone());

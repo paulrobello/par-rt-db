@@ -57,6 +57,8 @@ struct MigrateCtx<'a, 'c> {
     db: &'a str,
     old: &'a SchemaDef,
     derived: &'a SchemaDef,
+    /// The schema the whole batch arrives at.
+    target: &'a SchemaDef,
     fx: &'a mut MigrationEffects,
 }
 
@@ -77,7 +79,7 @@ pub async fn apply_migration(
         .await?
         .ok_or_else(|| RtDbError::internal("no schema stored for database"))?;
     // Index names an earlier version left behind would escape `dropIndex`.
-    sync_index_names(tx, &schema_name, &old).await?;
+    sync_index_names(tx, &schema_name, &old, derived).await?;
     let mut working = old;
     let mut fx = MigrationEffects::default();
     for (at, d) in directives.iter().enumerate() {
@@ -92,6 +94,7 @@ pub async fn apply_migration(
             db,
             old: &working,
             derived: &step,
+            target: derived,
             fx: &mut fx,
         };
         let report = apply_one(&mut ctx, d).await?;
@@ -299,7 +302,7 @@ async fn apply_rename_table(
         )))
         .execute(&mut **tx)
         .await?;
-        sync_index_names(tx, schema_name, ctx.derived).await?;
+        sync_index_names(tx, schema_name, ctx.derived, ctx.target).await?;
     }
     // Insert rules are keyed by table name: a rule left under the old name
     // would restrict nothing.

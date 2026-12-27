@@ -490,8 +490,11 @@ graph LR
 - **Physical index names**: `i_<table>_<index>` (and `tg_` for a trigram twin)
   are derived from the current table name, so `renameTable` renames them with the
   table. `ddl::sync_index_names` also runs at the start of every migrate, restore and
-  schema-changing push: it repairs names left by releases that renamed only the table, and
-  drops server-named indexes no declaration owns.
+  schema-changing push: it repairs names left by releases that renamed only the table. It drops an
+  undeclared `i_`/`tg_` index only when that index holds a name the current or
+  target schema needs, or is unique over `f_` columns; any other is left in
+  place and logged once per process. Nothing is dropped from a table while one
+  of its declared indexes is unaccounted for.
 - **Cascade delete + soft delete** (FM-33): an `id` field may declare
   `onDelete: cascade|restrict|setNull` (legal top-level or one `optional`
   deep) and a table may declare `softDelete` — both enforced **in the app layer
