@@ -5,8 +5,8 @@ use super::server_msg::apply_optimistic;
 use super::state::{
     ClientInner, ClientStatus, Cmd, Config, ConnectionState, GetToken, OptimisticState,
     PresenceMaps, PresenceRoomState, PresenceSnapshot, QueuedMutate, QueuedSchedule,
-    QueuedWorkflow, ScheduleMsg, ScheduleOutcome, Snapshot, SubMaps, SubState, WorkflowMsg,
-    WorkflowOutcome,
+    QueuedWorkflow, ScheduleMsg, ScheduleOutcome, Snapshot, SubMaps, SubState, Tuning, UpdateError,
+    WorkflowMsg, WorkflowOutcome,
 };
 use crate::error::RtDbError;
 use crate::feed::{ChangeFeed, ChangeFeedOptions, FeedMaps, FeedState};
@@ -129,6 +129,7 @@ impl Drop for Subscription {
 /// explicit leave.
 pub struct Presence {
     rx: watch::Receiver<PresenceSnapshot>,
+    update_error: UpdateError,
     room: String,
 }
 
@@ -163,7 +164,15 @@ impl Presence {
         }
     }
 
-    /// Wait for the next snapshot change. Resolves `Err` once the room (or the
+    /// The latest error the server returned after the room was joined (e.g.
+    /// `RATE_LIMITED` on an update). The membership and member list stand. The
+    /// next full snapshot or reconnect clears it.
+    pub fn update_error(&self) -> Option<RtDbError> {
+        let error = self.update_error.lock();
+        error.unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Wait for the next snapshot change or update error. Resolves `Err` once the room (or the
     /// client) is gone so a poll loop can terminate.
     pub async fn changed(&mut self) -> Result<(), RtDbError> {
         if self.rx.changed().await.is_err() {
@@ -179,6 +188,7 @@ impl Clone for Presence {
     fn clone(&self) -> Self {
         Self {
             rx: self.rx.clone(),
+            update_error: self.update_error.clone(),
             room: self.room.clone(),
         }
     }
@@ -214,6 +224,20 @@ impl RtDbClient {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<String>> + Send + 'static,
     {
+        Self::with_tuning(url, db, get_token, config, Tuning::default())
+    }
+
+    pub(super) fn with_tuning<F, Fut>(
+        url: &str,
+        db: &str,
+        get_token: F,
+        config: Config,
+        tuning: Tuning,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<String>> + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
         let (status_tx, _status_rx) = watch::channel(ClientStatus::default());
         let get_token: GetToken = Box::new(move || Box::pin(get_token()));
@@ -222,6 +246,7 @@ impl RtDbClient {
             url: sync_url(url),
             db: db.to_string(),
             config,
+            tuning,
             get_token,
             cmd_tx,
             status_tx,
@@ -363,7 +388,7 @@ impl RtDbClient {
     /// call [`leave_presence`](Self::leave_presence) for that, mirroring the TS
     /// client where the returned unsubscribe only removes the listener.
     pub fn presence(&self, room: &str, state: Option<serde_json::Value>) -> Presence {
-        let (rx, is_new) = {
+        let (rx, update_error, is_new) = {
             let mut maps = self
                 .inner
                 .presence
@@ -371,11 +396,11 @@ impl RtDbClient {
                 .unwrap_or_else(|p| p.into_inner());
             if self.is_closed() {
                 let (_, rx) = watch::channel(PresenceSnapshot::Pending);
-                (rx, false)
+                (rx, UpdateError::default(), false)
             } else if let Err(error) = check_join_frames(room, state.as_ref()) {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 tx.send_replace(PresenceSnapshot::Error(error));
-                (rx, false)
+                (rx, UpdateError::default(), false)
             } else if let Some(existing) = maps.by_room.get(room) {
                 // Refresh the cached join state so a reconnect replays with the
                 // latest value (mirrors the TS client's joinedRooms.set on join).
@@ -383,7 +408,7 @@ impl RtDbClient {
                     *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
                 }
                 let rx = existing.tx.subscribe();
-                (rx, false)
+                (rx, existing.update_error.clone(), false)
             } else {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 let st = Arc::new(PresenceRoomState {
@@ -391,9 +416,12 @@ impl RtDbClient {
                     state: Mutex::new(state.clone()),
                     last_seq: Mutex::new(None),
                     tx,
+                    confirmed: AtomicBool::new(false),
+                    update_error: UpdateError::default(),
                 });
+                let update_error = st.update_error.clone();
                 maps.by_room.insert(room.to_string(), st);
-                (rx, true)
+                (rx, update_error, true)
             }
         };
         if is_new {
@@ -404,6 +432,7 @@ impl RtDbClient {
         }
         Presence {
             rx,
+            update_error,
             room: room.to_string(),
         }
     }

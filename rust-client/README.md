@@ -226,6 +226,13 @@ rejects the credential and after `close()`. A call already sent when the
 connection drops is rejected and never resent. The full table is in the
 `par_rt_db_client::ws` module docs.
 
+A reconnect replays subscriptions, presence rooms, change feeds and queued calls
+at no more than 150 frames in 11 s, under the server's limit of 200 in 10 s, and
+new calls wait behind a larger replay. The backoff resets only after a session
+has lasted 5 s. Presence updates never cut a backoff short. A `presenceErr` after
+a room's first snapshot keeps the member list and is reported by
+`Presence::update_error`. `Config::heartbeat` of zero disables the heartbeat.
+
 ## Scheduling
 
 `RtDbHttpClient` and the reactive `RtDbClient` (`ws` feature) both expose

@@ -1,9 +1,10 @@
-use super::driver::{backoff_delay, canonical_key, jitter_fraction, sync_url};
+use super::driver::{Driver, backoff_delay, canonical_key, jitter_fraction, sync_url};
 use super::server_msg::{apply_optimistic, apply_server_message, maybe_unsubscribe};
+use super::state::Tuning;
 use super::state::{
-    ClientInner, ClientStatus, Cmd, Config, Liveness, OptimisticState, PendingQueues, PresenceMaps,
-    PresenceRoomState, PresenceSnapshot, ScheduleOutcome, Snapshot, SubMaps, SubState,
-    WorkflowOutcome,
+    ClientInner, ClientStatus, Cmd, Config, ConnectionState, Liveness, OptimisticState,
+    PendingQueues, PresenceMaps, PresenceRoomState, PresenceSnapshot, ScheduleOutcome, Snapshot,
+    SubMaps, SubState, WorkflowOutcome,
 };
 use crate::error::{ErrorCode, RtDbError};
 use crate::feed::FeedMaps;
@@ -266,6 +267,7 @@ fn rig_with_sub_and_config(config: Config) -> (Arc<ClientInner>, watch::Receiver
         url: "ws://h".into(),
         db: "d".into(),
         config,
+        tuning: Tuning::default(),
         get_token: Box::new(|| Box::pin(async { None })),
         cmd_tx,
         status_tx,
@@ -387,6 +389,8 @@ fn rig_with_presence(room: &str) -> (Arc<ClientInner>, watch::Receiver<PresenceS
         state: Mutex::new(None),
         last_seq: Mutex::new(None),
         tx,
+        confirmed: AtomicBool::new(false),
+        update_error: Default::default(),
     });
     inner
         .presence
@@ -412,6 +416,7 @@ fn rig_with_presence_and_cmds(
         url: "ws://h".into(),
         db: "d".into(),
         config: Config::default(),
+        tuning: Tuning::default(),
         get_token: Box::new(|| Box::pin(async { None })),
         cmd_tx,
         status_tx,
@@ -432,6 +437,8 @@ fn rig_with_presence_and_cmds(
         state: Mutex::new(None),
         last_seq: Mutex::new(None),
         tx,
+        confirmed: AtomicBool::new(false),
+        update_error: Default::default(),
     });
     inner
         .presence
@@ -1164,4 +1171,317 @@ fn liveness_times_out_after_window_without_pong() {
     assert!(l.timed_out());
     l.note_pong();
     assert!(!l.timed_out());
+}
+
+#[test]
+fn set_user_after_close_publishes_nothing() {
+    let (inner, _rx) = rig_with_sub();
+    inner
+        .closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    inner.status_tx.send_replace(ClientStatus {
+        state: ConnectionState::Closed,
+        user: None,
+    });
+    let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let driver = Driver {
+        inner: Arc::clone(&inner),
+        cmd_rx,
+    };
+    let user = serde_json::from_value(json!({"kind":"user","email":null,"name":null})).unwrap();
+    driver.set_user(Some(user));
+    let status = inner.status_tx.borrow().clone();
+    assert_eq!(status.state, ConnectionState::Closed);
+    assert!(status.user.is_none(), "a user was published after close");
+}
+
+// ── Scripted sessions with shrunk timings ────────────────────────────────────
+
+use super::client::RtDbClient;
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{WebSocketStream, accept_async};
+
+type ServerWs = WebSocketStream<TcpStream>;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn tuned_client(config: Config, tuning: Tuning) -> (TcpListener, RtDbClient) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let client = RtDbClient::with_tuning(
+        &url,
+        "db",
+        || async { Some("t".to_string()) },
+        config,
+        tuning,
+    );
+    (listener, client)
+}
+
+/// The next text frame, or `None` once the socket is gone.
+async fn next_frame(ws: &mut ServerWs) -> Option<serde_json::Value> {
+    loop {
+        match timeout(WAIT, ws.next()).await.expect("no client frame")? {
+            Ok(WsMessage::Text(t)) => return serde_json::from_str(t.as_str()).ok(),
+            Ok(WsMessage::Close(_)) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+async fn send_json(ws: &mut ServerWs, frame: serde_json::Value) {
+    ws.send(WsMessage::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+/// Accept the next dial and consume its auth frame.
+async fn accept_dial(listener: &TcpListener) -> ServerWs {
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut ws = accept_async(stream).await.unwrap();
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "auth");
+    ws
+}
+
+async fn auth_ok(ws: &mut ServerWs) {
+    let user = json!({"kind":"user","email":null,"name":null});
+    send_json(ws, json!({"type":"authOk","user":user})).await;
+}
+
+#[tokio::test]
+async fn a_session_dropped_right_after_auth_ok_keeps_backing_off() {
+    let config = Config {
+        backoff_base: Duration::from_millis(100),
+        backoff_max: Duration::from_secs(10),
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, Tuning::default()).await;
+    let started = Instant::now();
+    for _ in 0..5 {
+        let mut ws = accept_dial(&listener).await;
+        auth_ok(&mut ws).await;
+        ws.close(None).await.unwrap();
+    }
+    // Growing delays sum to at least 750ms; four base delays to at most 400ms.
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(700),
+        "redialed after {took:?}"
+    );
+    client.close();
+}
+
+#[tokio::test]
+async fn a_stable_session_resets_the_backoff() {
+    let config = Config {
+        backoff_base: Duration::from_millis(20),
+        backoff_max: Duration::from_secs(60),
+        ..Config::default()
+    };
+    let tuning = Tuning {
+        stable_uptime: Duration::from_millis(50),
+        ..Tuning::default()
+    };
+    let (listener, client) = tuned_client(config, tuning).await;
+    // Without a reset the first nine delays sum to at least 5.1s.
+    timeout(Duration::from_secs(4), async {
+        for _ in 0..10 {
+            let mut ws = accept_dial(&listener).await;
+            auth_ok(&mut ws).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            ws.close(None).await.unwrap();
+        }
+    })
+    .await
+    .expect("the delay kept growing across stable sessions");
+    client.close();
+}
+
+// ── Paced replay ─────────────────────────────────────────────────────────────
+
+fn paced(replay_max: usize, window_ms: u64) -> Tuning {
+    Tuning {
+        replay_max,
+        replay_window: Duration::from_millis(window_ms),
+        ..Tuning::default()
+    }
+}
+
+#[tokio::test]
+async fn a_replay_over_the_server_rate_limit_is_paced() {
+    let (listener, client) = tuned_client(Config::default(), paced(150, 1500)).await;
+    let mut ws = accept_dial(&listener).await;
+    let _subs: Vec<_> = (0..250)
+        .map(|n| client.subscribe(TableQuery::new(&format!("t{n}")).collect()))
+        .collect();
+    auth_ok(&mut ws).await;
+
+    // The server's limiter, scaled: the 201st frame in a window closes 4400.
+    let mut arrivals: std::collections::VecDeque<Instant> = Default::default();
+    let mut tables = HashSet::new();
+    while tables.len() < 250 {
+        let frame = next_frame(&mut ws).await.expect("session ended");
+        let now = Instant::now();
+        arrivals.retain(|at| now - *at < Duration::from_secs(1));
+        arrivals.push_back(now);
+        assert!(arrivals.len() <= 200, "rate limit exceeded");
+        tables.insert(frame["query"]["table"].to_string());
+    }
+    client.close();
+}
+
+#[tokio::test]
+async fn calls_keep_their_order_and_pings_flow_through_a_paced_replay() {
+    let config = Config {
+        heartbeat: Duration::from_millis(100),
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, paced(5, 300)).await;
+    let mut ws = accept_dial(&listener).await;
+    let _subs: Vec<_> = (0..12)
+        .map(|n| client.subscribe(TableQuery::new(&format!("t{n}")).collect()))
+        .collect();
+    let call = |key: &'static str| {
+        let c = client.clone();
+        tokio::spawn(async move {
+            let txn = crate::mutation::Mutation::new()
+                .delete("items", "a")
+                .build();
+            c.mutate(&txn, Some(key)).await
+        })
+    };
+    let _first = [call("k1"), call("k2")];
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    auth_ok(&mut ws).await;
+
+    let (mut seen, mut pings, mut late) = (Vec::new(), 0, None);
+    let started = Instant::now();
+    while seen.len() < 15 {
+        let frame = next_frame(&mut ws).await.expect("session ended");
+        match frame["type"].as_str().unwrap() {
+            "ping" => {
+                pings += 1;
+                send_json(&mut ws, json!({"type":"pong"})).await;
+            }
+            "subscribe" => seen.push("sub".to_string()),
+            _ => seen.push(frame["idempotencyKey"].as_str().unwrap().to_string()),
+        }
+        // A live call made while the replay is waiting for its window.
+        if seen.len() == 5 && late.is_none() {
+            late = Some(call("k3"));
+        }
+    }
+    let took = started.elapsed();
+    assert_eq!(seen[12..], ["k1", "k2", "k3"], "{seen:?}");
+    assert!(took >= Duration::from_millis(500), "not paced: {took:?}");
+    assert!(pings >= 2, "the heartbeat stopped during the replay");
+    client.close();
+}
+
+#[tokio::test]
+async fn close_interrupts_a_waiting_replay() {
+    let (listener, client) = tuned_client(Config::default(), paced(3, 60_000)).await;
+    let mut ws = accept_dial(&listener).await;
+    let _subs: Vec<_> = (0..10)
+        .map(|n| client.subscribe(TableQuery::new(&format!("t{n}")).collect()))
+        .collect();
+    auth_ok(&mut ws).await;
+    // The auth frame takes one of the three slots.
+    for _ in 0..2 {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "subscribe");
+    }
+    assert!(
+        timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "sent past the limit"
+    );
+    client.close();
+    assert!(next_frame(&mut ws).await.is_none(), "sent after close");
+}
+
+#[tokio::test]
+async fn superseded_presence_updates_do_not_hold_up_a_paced_session() {
+    let (listener, client) = tuned_client(Config::default(), paced(5, 300)).await;
+    let mut ws = accept_dial(&listener).await;
+    let _room = client.presence("lobby", None);
+    let _subs: Vec<_> = (0..8)
+        .map(|n| client.subscribe(TableQuery::new(&format!("t{n}")).collect()))
+        .collect();
+    auth_ok(&mut ws).await;
+    // The first frame shows the session is up and the rest is still to go.
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "subscribe");
+    for n in 0..200 {
+        client.update_presence("lobby", json!(n), None);
+    }
+
+    let mut updates = 0;
+    loop {
+        let frame = next_frame(&mut ws).await.expect("session ended");
+        if frame["type"] == "presenceState" {
+            updates += 1;
+            assert!(updates < 20, "every superseded update was sent");
+            if frame["state"] == 199 {
+                break;
+            }
+        }
+    }
+    client.close();
+}
+
+#[tokio::test]
+async fn commands_that_send_nothing_use_no_replay_slot() {
+    let (listener, client) = tuned_client(Config::default(), paced(30, 60_000)).await;
+    let mut ws = accept_dial(&listener).await;
+    // Each leaves a command behind that the replay already covers.
+    let _subs: Vec<_> = (0..20)
+        .map(|n| client.subscribe(TableQuery::new(&format!("t{n}")).collect()))
+        .collect();
+    let _last = client.subscribe(TableQuery::new("last").collect());
+    let _room = client.presence("lobby", None);
+    let _feed = client.watch_changes(Default::default());
+    let c = client.clone();
+    let _call = tokio::spawn(async move {
+        let txn = crate::mutation::Mutation::new()
+            .delete("items", "a")
+            .build();
+        c.mutate(&txn, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    auth_ok(&mut ws).await;
+    while next_frame(&mut ws).await.unwrap()["type"] != "mutate" {}
+    client.close();
+}
+
+#[tokio::test]
+async fn a_burst_right_after_the_replay_is_still_paced() {
+    let (listener, client) = tuned_client(Config::default(), paced(10, 800)).await;
+    let mut ws = accept_dial(&listener).await;
+    let subscribe = |prefix: &'static str| -> Vec<_> {
+        (0..8)
+            .map(|n| client.subscribe(TableQuery::new(&format!("{prefix}{n}")).collect()))
+            .collect()
+    };
+    let _replayed = subscribe("a");
+    auth_ok(&mut ws).await;
+    for _ in 0..8 {
+        next_frame(&mut ws).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _burst = subscribe("b");
+    // Auth and the replay took nine of the ten slots.
+    next_frame(&mut ws).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "the burst went past the limit"
+    );
+    for _ in 0..7 {
+        next_frame(&mut ws).await.unwrap();
+    }
+    client.close();
 }

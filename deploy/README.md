@@ -1000,8 +1000,19 @@ in the `rtdb-pg` named volume.
 The managed loop keeps its dumps on the database host. The offsite script ships
 the newest one to a second host each day. The script is
 `deploy/parrtdb-offsite-backup.sh`. It refuses a dump older than 26 hours or one
-that `pg_restore --list` cannot read, compares checksums after the copy, and
-keeps the newest 7 on the far side. It never prunes after a failed copy.
+that `pg_restore` cannot read to the end, compares checksums after the copy, and
+keeps the newest 7 on the far side. It never prunes after a failed copy or
+prunes the dump it just shipped. A dump named or written more than 5 minutes in
+the future is not shipped: the newest other one ships, and the run exits
+non-zero naming the bad file. A dump counts as shipped only once pruning has
+succeeded, so a destination that cannot delete turns `check` red. A lock next
+to the state file makes a second run fail while one is in progress.
+
+Give each deployment its own `DEST_DIR`. The first run writes
+`.par-rt-db-offsite-owner` there, holding `DEPLOYMENT_ID` (default: the host
+name), and a run with a different one refuses before copying or pruning. An
+existing directory without the file is adopted. After renaming the host or
+moving the deployment, remove the file or set `DEPLOYMENT_ID` to what it holds.
 
 Install it outside the deploy checkout, which every deploy resets:
 

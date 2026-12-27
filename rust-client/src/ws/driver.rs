@@ -1,18 +1,20 @@
 use super::server_msg::{apply_server_message, maybe_unsubscribe, reject_all, reject_inflight};
 use super::state::{
-    ClientInner, Cmd, ConnectionState, Liveness, MutReply, PendingQueues, QueuedMutate,
-    QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
+    ClientInner, Cmd, Config, ConnectionState, Liveness, MutReply, Pacer, PendingQueues,
+    QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
 };
 use crate::error::{ErrorCode, RtDbError};
 use crate::query::Query;
 use crate::wire::{AuthedUser, ClientMessage, ServerMessage};
 use futures_util::{Sink, SinkExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::{interval, sleep, timeout};
+use tokio::time::{Instant, Interval, interval_at, sleep, sleep_until, timeout};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -85,7 +87,14 @@ pub(super) async fn drive(mut driver: Driver) {
         };
 
         driver.set_state(ConnectionState::Connecting);
-        match run_session(&mut driver, epoch, token, &mut queues, &mut attempt).await {
+        let mut authed_at = None;
+        let outcome = run_session(&mut driver, epoch, token, &mut queues, &mut authed_at).await;
+        let stable_uptime = driver.inner.tuning.stable_uptime;
+        // A session that dies soon after `authOk` must keep backing off.
+        if authed_at.is_some_and(|at: Instant| at.elapsed() >= stable_uptime) {
+            attempt = 0;
+        }
+        match outcome {
             SessionOutcome::AuthFailed => {
                 // Calls made during the handshake are still in the channel.
                 // They share the rejection; only an explicit `connect()` among
@@ -170,7 +179,8 @@ async fn resolve_token(inner: &ClientInner, epoch: u64) -> TokenResult {
 /// Apply a command that arrived with no session open: calls join the unsent
 /// queue, and handle drops take effect so the next session does not replay
 /// what the caller already released. Returns whether the command should wake
-/// the driver; handle drops do not.
+/// the driver: calls and new registrations do; handle drops, presence updates
+/// and feed acknowledgments do not.
 fn apply_offline(inner: &Arc<ClientInner>, cmd: Cmd, queues: &mut PendingQueues) -> bool {
     match cmd {
         Cmd::Unsubscribe { query_id } => {
@@ -189,8 +199,13 @@ fn apply_offline(inner: &Arc<ClientInner>, cmd: Cmd, queues: &mut PendingQueues)
             queues.unsent.push_back(call);
             true
         }
-        // The rest is bookkeeping the next session replays from shared state.
-        _ => true,
+        // The next session replays these from shared state.
+        Cmd::Wake | Cmd::Subscribe { .. } | Cmd::PresenceJoin { .. } | Cmd::FeedOpen { .. } => true,
+        Cmd::PresenceUpdate { .. }
+        | Cmd::PresenceLeave { .. }
+        | Cmd::PresenceResync { .. }
+        | Cmd::FeedAck { .. }
+        | Cmd::Shutdown => false,
     }
 }
 
@@ -297,7 +312,7 @@ async fn run_session(
     epoch: u64,
     token: String,
     queues: &mut PendingQueues,
-    attempt: &mut u32,
+    authed_at: &mut Option<Instant>,
 ) -> SessionOutcome {
     if driver.inner.closed.load(Ordering::SeqCst)
         || driver.inner.generation.load(Ordering::SeqCst) != epoch
@@ -381,107 +396,103 @@ async fn run_session(
         return SessionOutcome::Shutdown;
     }
 
+    *authed_at = Some(Instant::now());
     driver.set_user(Some(user));
     driver.set_state(ConnectionState::Connected);
 
-    // Re-establish active subscriptions. Snapshot under the lock, send outside it.
+    // The replay: subscriptions, presence rooms and change feeds as they stand
+    // now, then `queues.unsent`. The loop below sends it at a pace the server's
+    // rate limit accepts, reading no commands until it is out, so calls made
+    // meanwhile keep their order.
+    let mut replay: VecDeque<ClientMessage> = VecDeque::new();
     let mut sent_subs: HashSet<String> = HashSet::new();
-    let subs_snapshot: Vec<(String, Query)> = {
+    {
         let maps = driver.inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-        maps.by_key
-            .values()
-            .map(|s| (s.query_id.clone(), s.query.clone()))
-            .collect()
-    };
-    for (query_id, query) in &subs_snapshot {
-        sent_subs.insert(query_id.clone());
-        let frame = ClientMessage::Subscribe {
-            query_id: query_id.clone(),
-            query: Box::new(query.clone()),
-        };
-        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
-            return SessionOutcome::Reconnect;
+        for sub in maps.by_key.values() {
+            sent_subs.insert(sub.query_id.clone());
+            replay.push_back(ClientMessage::Subscribe {
+                query_id: sub.query_id.clone(),
+                query: Box::new(sub.query.clone()),
+            });
         }
     }
 
-    // Replay joined presence rooms, mirroring subscription replay above. Each
-    // (re)connect re-joins with the latest cached state — the server lost this
-    // connection's presence on disconnect, so a fresh `presence` frame is
+    // Each (re)connect re-joins with the latest cached state — the server lost
+    // this connection's presence on disconnect, so a fresh `presence` frame is
     // required (not `presenceState`).
     let mut sent_rooms: HashSet<String> = HashSet::new();
-    let rooms_snapshot: Vec<(String, Option<serde_json::Value>)> = {
+    {
         let maps = driver
             .inner
             .presence
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        maps.by_room
-            .values()
-            .map(|s| {
-                (
-                    s.room.clone(),
-                    s.state.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-                )
-            })
-            .collect()
-    };
-    for (room, state) in &rooms_snapshot {
-        sent_rooms.insert(room.clone());
-        // A fresh session re-joins every room, so the server will open with
-        // a full snapshot; any delta sequence from the previous session is
-        // void — reset the gap-detector cursor with it.
-        {
-            let maps = driver
-                .inner
-                .presence
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(st) = maps.by_room.get(room) {
-                *st.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            }
-        }
-        let frame = ClientMessage::Presence {
-            room: room.clone(),
-            state: state.clone(),
-        };
-        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
-            return SessionOutcome::Reconnect;
+        for st in maps.by_room.values() {
+            sent_rooms.insert(st.room.clone());
+            // A fresh session re-joins every room, so the server will open with
+            // a full snapshot; any delta sequence from the previous session is
+            // void — reset the gap-detector cursor with it.
+            *st.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            st.confirmed.store(false, Ordering::SeqCst);
+            *st.update_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            replay.push_back(ClientMessage::Presence {
+                room: st.room.clone(),
+                state: st.state.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            });
         }
     }
 
-    // Replay open change feeds from their cursors: the server lost this
-    // connection's feeds on disconnect, and the cursor makes the replay resume
-    // exactly after the last delivered op.
+    // Open change feeds resume from their cursors: the server lost them on
+    // disconnect, and the cursor makes the replay resume exactly after the last
+    // delivered op.
     let feed_frames = driver
         .inner
         .feeds
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .replay_frames();
-    for frame in &feed_frames {
-        if send_text(&driver.inner, &mut sink, frame).await.is_err() {
-            return SessionOutcome::Reconnect;
-        }
-    }
+    let replayed_feeds: HashSet<String> = feed_frames
+        .iter()
+        .filter_map(|frame| match frame {
+            ClientMessage::FeedSubscribe { feed_id, .. } => Some(feed_id.clone()),
+            _ => None,
+        })
+        .collect();
+    replay.extend(feed_frames);
 
-    // Flush calls queued while disconnected, oldest first.
-    while let Some(call) = queues.unsent.pop_front() {
-        if let Err(call) = deliver_call(&driver.inner, &mut sink, call, queues).await {
-            queues.unsent.push_front(call);
-            return SessionOutcome::Reconnect;
-        }
-    }
-    // Only now: a session that dies during the replay must keep backing off.
-    *attempt = 0;
+    let mut pacer = Pacer::new(driver.inner.tuning);
+    let mut sink = Counted { sink, sent: 0 };
+    let mut pacing = true;
+    pacer.record(Instant::now()); // the auth frame
+    let mut accounted = 0;
+    // While replay frames are inside the server's window, what follows them
+    // must stay under the limit too.
+    let mut replayed_at: Option<Instant> = None;
 
     let mut liveness = Liveness::new(driver.inner.config.heartbeat);
-    let mut ticker = interval(driver.inner.config.heartbeat);
-    ticker.tick().await; // skip the immediate tick
+    let mut ticker = heartbeat_ticker(driver.inner.config.heartbeat);
 
     loop {
+        let replaying = !replay.is_empty() || !queues.unsent.is_empty();
+        let now = Instant::now();
+        // Every frame sent counts, whichever arm sent it.
+        for _ in accounted..sink.sent {
+            pacer.record(now);
+        }
+        accounted = sink.sent;
+        // Commands that piled up behind the replay are paced too.
+        pacing &= replaying
+            || !driver.cmd_rx.is_empty()
+            || replayed_at.is_some_and(|at| now < at + driver.inner.tuning.replay_window);
+        let slot = if pacing { pacer.next_slot(now) } else { now };
+        let read_commands = !pacing || (!replaying && slot <= now);
         tokio::select! {
             biased;
-            cmd = driver.cmd_rx.recv() => match cmd {
+            cmd = driver.cmd_rx.recv(), if read_commands => {
+                if pacing && cmd.as_ref().is_some_and(|c| superseded(&driver.inner, c)) {
+                    continue;
+                }
+                match cmd {
                 Some(Cmd::Shutdown) | None => {
                     let _ = timeout(CLOSE_DEADLINE, sink.close()).await;
                     return SessionOutcome::Shutdown;
@@ -520,13 +531,7 @@ async fn run_session(
                         .unwrap_or_else(|p| p.into_inner())
                         .frame_for(&feed_id);
                     if let Some(frame) = frame
-                        && !feed_frames.iter().any(|f| matches!(
-                            (f, &frame),
-                            (
-                                ClientMessage::FeedSubscribe { feed_id: a, .. },
-                                ClientMessage::FeedSubscribe { feed_id: b, .. },
-                            ) if a == b
-                        ))
+                        && !replayed_feeds.contains(&feed_id)
                         && send_text(&driver.inner, &mut sink, &frame).await.is_err()
                     {
                         return SessionOutcome::Reconnect;
@@ -616,7 +621,31 @@ async fn run_session(
                         return SessionOutcome::Reconnect;
                     }
                 }
+                }
             },
+            // `close()` cannot arrive as a command while none are read.
+            () = closed(&driver.inner), if !read_commands => {
+                let _ = timeout(CLOSE_DEADLINE, sink.close()).await;
+                return SessionOutcome::Shutdown;
+            }
+            // Ahead of the incoming arm so a busy socket cannot starve it; the
+            // pacer bounds how much it can starve in turn.
+            () = sleep_until(slot), if pacing && !read_commands => {
+                if !replaying {
+                    continue;
+                }
+                replayed_at = Some(Instant::now());
+                if let Some(frame) = replay.pop_front() {
+                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                        return SessionOutcome::Reconnect;
+                    }
+                } else if let Some(call) = queues.unsent.pop_front()
+                    && let Err(call) = deliver_call(&driver.inner, &mut sink, call, queues).await
+                {
+                    queues.unsent.push_front(call);
+                    return SessionOutcome::Reconnect;
+                }
+            }
             incoming = stream.next() => match incoming {
                 Some(Ok(WsMessage::Text(t))) => {
                     if let Ok(msg) = serde_json::from_str::<ServerMessage>(t.as_str()) {
@@ -649,7 +678,7 @@ async fn run_session(
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => return SessionOutcome::Reconnect,
             },
-            _ = ticker.tick() => {
+            () = heartbeat_tick(&mut ticker) => {
                 if liveness.timed_out() {
                     let _ = timeout(CLOSE_DEADLINE, sink.send(WsMessage::Close(None))).await;
                     return SessionOutcome::Reconnect;
@@ -662,6 +691,60 @@ async fn run_session(
                 }
             }
         }
+    }
+}
+
+/// The sink, counting the frames handed to it.
+struct Counted<S> {
+    sink: S,
+    sent: usize,
+}
+
+impl<S: Sink<WsMessage> + Unpin> Sink<WsMessage> for Counted<S> {
+    type Error = S::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.sink.poll_ready_unpin(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: WsMessage) -> Result<(), S::Error> {
+        self.sent += 1;
+        self.sink.start_send_unpin(item)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.sink.poll_flush_unpin(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.sink.poll_close_unpin(cx)
+    }
+}
+
+/// A presence update that a later one has already replaced. A paced session
+/// skips it: sending every one would keep a busy room behind the pace for good.
+fn superseded(inner: &ClientInner, cmd: &Cmd) -> bool {
+    let Cmd::PresenceUpdate { room, state, .. } = cmd else {
+        return false;
+    };
+    let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
+    maps.by_room
+        .get(room)
+        .is_some_and(|r| r.state.lock().unwrap_or_else(|p| p.into_inner()).as_ref() != Some(state))
+}
+
+/// `None` when a zero heartbeat disables it.
+fn heartbeat_ticker(heartbeat: Duration) -> Option<Interval> {
+    (!heartbeat.is_zero()).then(|| interval_at(Instant::now() + heartbeat, heartbeat))
+}
+
+/// Resolve at the next heartbeat; never, when the heartbeat is disabled.
+async fn heartbeat_tick(ticker: &mut Option<Interval>) {
+    match ticker {
+        Some(ticker) => {
+            ticker.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -834,7 +917,12 @@ async fn send_frame<S>(inner: &ClientInner, sink: &mut S, frame: WsMessage) -> R
 where
     S: Sink<WsMessage> + Unpin,
 {
-    let deadline = inner.config.heartbeat.saturating_mul(2);
+    // A disabled heartbeat still needs a bound on a stalled send.
+    let heartbeat = match inner.config.heartbeat {
+        Duration::ZERO => Config::default().heartbeat,
+        set => set,
+    };
+    let deadline = heartbeat.saturating_mul(2);
     tokio::select! {
         sent = timeout(deadline, sink.send(frame)) => match sent {
             Ok(Ok(())) => Ok(()),
@@ -873,10 +961,14 @@ impl Driver {
         });
     }
 
-    fn set_user(&self, user: Option<AuthedUser>) {
-        let mut status = self.inner.status_tx.borrow().clone();
-        status.user = user;
-        self.inner.status_tx.send_replace(status);
+    pub(super) fn set_user(&self, user: Option<AuthedUser>) {
+        self.inner.status_tx.send_if_modified(|status| {
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            status.user = user;
+            true
+        });
     }
 }
 

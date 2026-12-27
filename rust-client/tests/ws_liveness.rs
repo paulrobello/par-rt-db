@@ -264,24 +264,6 @@ async fn dropping_one_of_two_handles_keeps_the_subscription_live() {
 }
 
 #[tokio::test]
-async fn backoff_resets_after_a_successful_session() {
-    let (listener, client) =
-        client_with_backoff(Duration::from_millis(20), Duration::from_secs(10)).await;
-
-    // Without a reset the first nine delays sum to at least 5.1s.
-    timeout(Duration::from_secs(2), async {
-        for _ in 0..10 {
-            let mut ws = accept_dial(&listener).await;
-            auth_ok(&mut ws).await;
-            ws.close(None).await.unwrap();
-        }
-    })
-    .await
-    .expect("reconnect delay kept growing across good sessions");
-    client.close();
-}
-
-#[tokio::test]
 async fn handles_dropped_during_backoff_are_not_replayed() {
     let (listener, client) =
         client_with_backoff(Duration::from_secs(1), Duration::from_secs(1)).await;
@@ -1315,5 +1297,157 @@ async fn oversize_update_then_leave_while_dialing_does_not_rejoin_the_room() {
     let _marker = client.subscribe(TableQuery::new("marker").collect());
     let first = recv(&mut ws).await;
     assert_eq!(first["query"]["table"], "marker", "sent: {first}");
+    client.close();
+}
+
+// ── Zero heartbeat ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn zero_heartbeat_disables_the_heartbeat() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = RtDbClient::with_config(
+        &format!("ws://{addr}"),
+        "driver-test-db",
+        || async { Some("test-token".to_string()) },
+        Config {
+            heartbeat: Duration::ZERO,
+            ..Config::default()
+        },
+    );
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+
+    let idle = timeout(Duration::from_millis(300), ws.next()).await;
+    assert!(idle.is_err(), "an idle session sent {idle:?}");
+    let _sub = client.subscribe(TableQuery::new("items").collect());
+    assert_eq!(recv(&mut ws).await["type"], "subscribe");
+    assert_eq!(client.status().state, ConnectionState::Connected);
+    client.close();
+}
+
+// ── Presence traffic and the backoff ─────────────────────────────────────────
+
+/// Join `lobby`, then leave the client in a 60s backoff (or, with `reject`,
+/// refused by the server) and prove presence updates and a leave do not dial.
+async fn presence_traffic_dials(reject: bool) {
+    let (listener, client) =
+        client_with_backoff(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    wait_state(&client, ConnectionState::Connected).await;
+    let _room = client.presence("lobby", None);
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+
+    if reject {
+        ws.send(WsMessage::Close(Some(CloseFrame {
+            code: 4401.into(),
+            reason: "revoked".into(),
+        })))
+        .await
+        .unwrap();
+        wait_state(&client, ConnectionState::Idle).await;
+    } else {
+        ws.close(None).await.unwrap();
+        wait_state(&client, ConnectionState::Reconnecting).await;
+    }
+
+    client.update_presence("lobby", json!(1), None);
+    client.leave_presence("lobby");
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "presence traffic dialed again"
+    );
+    client.close();
+}
+
+#[tokio::test]
+async fn presence_updates_do_not_cut_the_backoff_short() {
+    presence_traffic_dials(false).await;
+}
+
+#[tokio::test]
+async fn presence_updates_do_not_redial_a_rejected_credential() {
+    presence_traffic_dials(true).await;
+}
+
+// ── presenceErr after a confirmed join ───────────────────────────────────────
+
+fn snapshot_of(connection: &str) -> Value {
+    json!({"type":"presenceSnapshot","room":"lobby","members":[
+        {"connectionId":connection,"user":{"kind":"user","email":null,"name":null},"state":null}]})
+}
+
+fn presence_err(code: &str) -> Value {
+    json!({"type":"presenceErr","room":"lobby","error":{"code":code,"message":"refused"}})
+}
+
+fn member_ids(room: &par_rt_db_client::Presence) -> Vec<String> {
+    let members = room.members().expect("the room must not be in error");
+    let members = members.unwrap_or_default();
+    members.into_iter().map(|m| m.connection_id).collect()
+}
+
+#[tokio::test]
+async fn presence_err_after_the_snapshot_keeps_the_room() {
+    let (_listener, client, mut ws) = connected().await;
+    let mut room = client.presence("lobby", None);
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    send(&mut ws, snapshot_of("a")).await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+
+    send(&mut ws, presence_err("RATE_LIMITED")).await;
+    send(
+        &mut ws,
+        json!({"type":"presenceDelta","room":"lobby","seq":1,"left":[],"stateChanged":[],
+               "joined":[{"connectionId":"b","user":{"kind":"user","email":null,"name":null},"state":null}]}),
+    )
+    .await;
+    timeout(WAIT, async {
+        while member_ids(&room) != ["a", "b"] {
+            room.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the delta after the error must still be folded");
+    let error = room.update_error().expect("the refusal is reported");
+    assert_eq!(error.message, "refused");
+    client.close();
+}
+
+#[tokio::test]
+async fn presence_err_before_the_snapshot_ends_the_room() {
+    let (_listener, client, mut ws) = connected().await;
+    let mut room = client.presence("lobby", None);
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    send(&mut ws, presence_err("FORBIDDEN")).await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    assert!(room.error().is_some());
+    client.close();
+}
+
+#[tokio::test]
+async fn presence_err_on_a_rejoin_after_reconnect_ends_the_room() {
+    let (listener, client, mut ws) = connected().await;
+    let mut room = client.presence("lobby", None);
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    send(&mut ws, snapshot_of("a")).await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    ws.close(None).await.unwrap();
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    assert_eq!(recv(&mut ws).await["type"], "presence");
+    send(&mut ws, presence_err("FORBIDDEN")).await;
+    timeout(WAIT, async {
+        while room.error().is_none() {
+            room.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("a refused re-join must not hide behind the old member list");
     client.close();
 }

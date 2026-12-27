@@ -87,7 +87,7 @@ pub struct Config {
     /// Ceiling for the exponential reconnect delay.
     pub backoff_max: Duration,
     /// How often to send a `{type:"ping"}` keepalive. Reconnect if no pong arrives
-    /// within `2 × heartbeat`.
+    /// within `2 × heartbeat`. Zero disables the heartbeat.
     pub heartbeat: Duration,
     /// When true, a `mutate` overlays [`project_optimistic_update`]'s projected
     /// effect on each matching subscription immediately (before the server
@@ -114,6 +114,32 @@ impl Default for Config {
             backoff_max: Duration::from_secs(15),
             heartbeat: Duration::from_secs(20),
             optimistic_updates: false,
+        }
+    }
+}
+
+/// The server closes a connection with 4400 on its 201st frame within 10 s, so
+/// a replay stays under that, with a second spare for frames delayed in flight.
+pub(super) const REPLAY_MAX_FRAMES: usize = 150;
+pub(super) const REPLAY_WINDOW: Duration = Duration::from_secs(11);
+
+/// Timings that are not part of [`Config`]; tests shrink them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Tuning {
+    /// A session must stay up this long to reset the reconnect backoff, so a
+    /// server that accepts and then drops is not redialed at full speed.
+    pub(super) stable_uptime: Duration,
+    /// While replaying, at most this many frames per `replay_window`.
+    pub(super) replay_max: usize,
+    pub(super) replay_window: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            stable_uptime: Duration::from_secs(5),
+            replay_max: REPLAY_MAX_FRAMES,
+            replay_window: REPLAY_WINDOW,
         }
     }
 }
@@ -174,7 +200,16 @@ pub(super) struct PresenceRoomState {
     /// join replay.
     pub(super) last_seq: Mutex<Option<u64>>,
     pub(super) tx: watch::Sender<PresenceSnapshot>,
+    /// A snapshot has arrived for this session's join, so a `presenceErr` can
+    /// only refuse a later frame and the membership stands.
+    pub(super) confirmed: AtomicBool,
+    /// The latest such refusal, shared with the room's [`Presence`] handles.
+    pub(super) update_error: UpdateError,
 }
+
+/// See [`PresenceRoomState::update_error`]. Separate from the room state so a
+/// handle does not keep the room's sender alive.
+pub(super) type UpdateError = Arc<Mutex<Option<RtDbError>>>;
 
 /// Per-client presence registry. One entry per joined room, keyed by room name
 /// (rooms are unique per client — one connection joins a room once). Mirrors how
@@ -364,6 +399,39 @@ pub(super) enum Cmd {
     Shutdown,
 }
 
+/// Send times of a session that is still replaying, held under `max` per
+/// rolling `window`.
+pub(super) struct Pacer {
+    max: usize,
+    window: Duration,
+    sent: VecDeque<Instant>,
+}
+
+impl Pacer {
+    pub(super) fn new(tuning: Tuning) -> Self {
+        Self {
+            max: tuning.replay_max,
+            window: tuning.replay_window,
+            sent: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn record(&mut self, now: Instant) {
+        self.sent.push_back(now);
+    }
+
+    /// The earliest time at which one more frame fits; `now` when one does.
+    pub(super) fn next_slot(&mut self, now: Instant) -> Instant {
+        while self.sent.front().is_some_and(|at| *at + self.window <= now) {
+            self.sent.pop_front();
+        }
+        match self.sent.len().checked_sub(self.max) {
+            Some(oldest) => self.sent[oldest] + self.window,
+            None => now,
+        }
+    }
+}
+
 /// Heartbeat bookkeeping: every `heartbeat` send a ping; if no pong has arrived in
 /// `2 × heartbeat`, the connection is presumed dead.
 pub(super) struct Liveness {
@@ -385,7 +453,7 @@ impl Liveness {
 
     /// True when the peer has not acknowledged a ping within the liveness window.
     pub(super) fn timed_out(&self) -> bool {
-        self.last_pong.elapsed() >= self.heartbeat * 2
+        !self.heartbeat.is_zero() && self.last_pong.elapsed() >= self.heartbeat * 2
     }
 }
 
@@ -394,6 +462,7 @@ pub(super) struct ClientInner {
     pub(super) url: String,
     pub(super) db: String,
     pub(super) config: Config,
+    pub(super) tuning: Tuning,
     pub(super) get_token: GetToken,
     pub(super) cmd_tx: mpsc::UnboundedSender<Cmd>,
     pub(super) status_tx: watch::Sender<ClientStatus>,

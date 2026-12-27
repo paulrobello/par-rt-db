@@ -3,6 +3,9 @@
 # overridden here too.
 DEST_HOST=backup.example.com
 DEST_DIR=/backups/par-rt-db
+# Marks DEST_DIR as this deployment's; a run against another's is refused.
+# Defaults to the host name. Set it if the host name can change.
+#DEPLOYMENT_ID=production
 SSH_KEY=/root/.ssh/id_ed25519_rtdb_offsite
 # A schema every good dump contains: db_<one of your databases>.
 REQUIRED_SCHEMA=db_example

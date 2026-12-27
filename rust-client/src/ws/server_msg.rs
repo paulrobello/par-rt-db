@@ -229,6 +229,8 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
                 // Snapshots carry no `seq`, so the delta cursor restarts
                 // blank: the first delta after this may carry any `seq`.
                 *state.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                state.confirmed.store(true, Ordering::SeqCst);
+                *state.update_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 state.tx.send_replace(PresenceSnapshot::Members(members));
             }
         }
@@ -295,13 +297,18 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
             state.tx.send_replace(PresenceSnapshot::Members(members));
         }
         ServerMessage::PresenceErr { room, error } => {
-            // The server rejected the join (e.g. presence not enabled). Surface
-            // the error on the room's watch channel so a stale room doesn't keep
-            // accumulating snapshots the caller can no longer act on, mirroring
-            // the TS client which drops listeners on presenceErr.
+            // Before the first snapshot the server refused the join, which
+            // ends the room. Afterwards it refused one frame (a rate-limited
+            // update, say): report it and keep folding the member list.
             let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(state) = maps.by_room.get(&room) {
-                state.tx.send_replace(PresenceSnapshot::Error(error));
+                if state.confirmed.load(Ordering::SeqCst) {
+                    *state.update_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+                    // Wake `changed()` without touching the member list.
+                    state.tx.send_modify(|_| {});
+                } else {
+                    state.tx.send_replace(PresenceSnapshot::Error(error));
+                }
             }
         }
         _ => unreachable!("on_presence called with a non-presence message"),
