@@ -24,7 +24,7 @@ references in server entries are relative to `server/src/`.
 - **The `rtdb.audit_log` table is created at every boot**, also with auditing off. The server does not start if it cannot create it.
 - **Reinstall `deploy/parrtdb-offsite-backup.sh`** on the host that runs it. Its first run claims `DEST_DIR` for this deployment (`DEPLOYMENT_ID`, default the host name).
 - **Change feed readers must compare `nextSeq` with `head`.** A page is now also cut at about 8 MiB of document text, so it can hold fewer ops than `limit` while more remain. A reader that stops on a short page stops early. The shipped SDK iterators, the CLI and the dashboard already follow the new rule.
-- **Release a quiesce before changing the schema or importing.** `push-schema`, `migrate`, `schema/restore` and `import-db` now answer `409 READ_ONLY` on a quiesced database, so deploy scripts must not simply retry.
+- **Release a quiesce before changing the schema or importing.** `push-schema`, `migrate`, `schema/restore` and `import-db` now answer `409 READ_ONLY` on a quiesced database, so deploy scripts must not simply retry. Creating or changing a schedule or workflow is refused the same way. **External workers** that ask for jobs there get `409 READ_ONLY` instead of an empty list: treat it as a reason to wait. Reporting the result of a job claimed before the quiesce still works.
 
 ### Added
 
@@ -67,7 +67,8 @@ references in server entries are relative to `server/src/`.
 - **A slow sign-in handshake closes with 4400** instead of being reported as a rejected credential.
 - **Offsite backup script** skips and reports a dump dated in the future, reports a failed prune, reads the whole dump before copying it, and refuses to run twice at once or into another deployment's directory.
 - **Invalid cursors and snapshots** no longer return parser text.
-- **Quiesced databases stay unchanged**: schema push, migrate, restore and import used to go through, and the retention trim removed change log rows.
+- **Quiesced databases stay unchanged**: schema push, migrate, restore, import, and schedule and workflow changes used to go through, and the retention trim removed change log rows.
+- **A quiesce no longer fails work the server had just claimed**: a one-shot job ended in error for good, a recurring job skipped a run and a workflow spent a retry. The work now runs after release.
 - **Change feed pages no longer load hundreds of large documents at once** on the server. `rtdb changes --follow` catches up without pausing between pages and waits out a rate limit, and the dashboard document history scans up to 5000 ops however the pages are cut.
 - **Presence after an early error**: a `presenceErr` before the first member list can answer an update instead of the join. Clients no longer lose or strand the membership then, a refused room can be joined again, and in TypeScript and Python earlier handles keep receiving members.
 - **Python retries a subscription** refused with `RATE_LIMITED` or `INTERNAL`, with backoff.

@@ -76,6 +76,28 @@ pub(super) async fn token_principal(
     }
 }
 
+/// Whether `err` is the quiesce fence refusing a write admitted at
+/// `admission_epoch`. The fence epoch never moves back, so this still holds
+/// after a release. An unreadable fence counts as a refusal: releasing a claim
+/// is recoverable, failing the work is not.
+pub(super) async fn fence_refused(
+    ctx: &CommitterCtx,
+    err: &RtDbError,
+    admission_epoch: i64,
+) -> bool {
+    if err.code != ErrorCode::ReadOnly {
+        return false;
+    }
+    let fenced: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT quiesced OR admission_fence_epoch > $2 FROM rtdb_auth.databases WHERE name = $1",
+    )
+    .bind(&ctx.db)
+    .bind(admission_epoch)
+    .fetch_optional(&ctx.pool)
+    .await;
+    !matches!(fenced, Ok(Some(false) | None))
+}
+
 /// Delays before each later attempt to release a claimed row.
 const RELEASE_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
 

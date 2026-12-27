@@ -2,7 +2,7 @@
 
 use crate::committer::*;
 
-use super::recheck::{Refire, release_claim, token_principal};
+use super::recheck::{Refire, fence_refused, release_claim, token_principal};
 
 /// Executes one claimed scheduled job through the normal write path and
 /// finalizes its row. Best-effort finalize: the txn has already committed +
@@ -196,6 +196,14 @@ pub(in crate::committer) async fn handle_scheduled(
             if let Err(err) = finalize {
                 tracing::error!(db = %ctx.db, %id, error = %err, "scheduled job finalize failed");
             }
+        }
+        Err(err) if fence_refused(ctx, &err, admission_epoch).await => {
+            let (pool, db, job) = (ctx.pool.clone(), ctx.db.clone(), id.clone());
+            release_claim(ctx.db.clone(), id.clone(), move || {
+                let (pool, db, job) = (pool.clone(), db.clone(), job.clone());
+                async move { scheduler::release_claimed(&pool, &db, &job).await }
+            })
+            .await;
         }
         Err(err) => {
             // Execution failed (precondition/step error). No retry (see spec):

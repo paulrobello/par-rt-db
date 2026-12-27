@@ -1429,6 +1429,21 @@ pub(crate) async fn defer_claimed(
     Ok(())
 }
 
+/// Returns a claimed job to `pending` with its due time and history untouched,
+/// for a fire the quiesce fence refused.
+pub(crate) async fn release_claimed(pool: &PgPool, db: &str, id: &str) -> Result<(), RtDbError> {
+    validate_db_name(db)?;
+    let schema = pg_schema(db);
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".scheduled_txns SET status = 'pending' \
+         WHERE id = $1 AND status = 'running'"
+    )))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Reschedules a recurring (cron/interval) job whose execution FAILED: advance
 /// `due_at` to the next fire and record `last_error`, but stay `pending` so
 /// the job keeps firing (unlike `mark_error`, which stops it). `fired_count`
@@ -1538,6 +1553,14 @@ pub async fn wait_scheduler_ready(db: &str, timeout: std::time::Duration) -> boo
 /// sleep target (the loop re-reads the min `due_at` each wake, so this only
 /// costs an occasional early wake).
 const MAX_SLEEP: Duration = Duration::from_secs(2);
+
+/// Waits out a failed claim, returning early when the committer is gone.
+async fn back_off(committer_tx: &Sender<CommitterRequest>) {
+    tokio::select! {
+        _ = tokio::time::sleep(MAX_SLEEP) => {}
+        _ = committer_tx.closed() => {}
+    }
+}
 
 /// The per-db scheduler loop. Owns recovery on start (both `scheduled_txns`
 /// and, since FM-29, `workflows`: ensure tables + reset orphaned `running`
@@ -1665,6 +1688,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                             return;
                         }
                         tracing::error!(db = %db, error = %err, "scheduler: claim_due failed");
+                        back_off(&committer_tx).await;
                         continue;
                     }
                 };
@@ -1713,6 +1737,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                         return;
                     }
                     tracing::error!(db = %db, error = %err, "scheduler: workflows claim_due failed");
+                    back_off(&committer_tx).await;
                     Vec::new()
                 }
             };

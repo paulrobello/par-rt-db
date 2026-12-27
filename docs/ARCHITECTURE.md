@@ -119,6 +119,11 @@ is decided by which arm a request rides, not by who sent it:
   use. Transaction steps that do the same are already inside the write fence.
   External finalize is deliberately unfenced: it records work claimed before
   the quiesce, and refusing it would run the job again.
+  The server's own fire of a claimed job or step that the fence refuses is
+  not a failure: `fence_refused` (the database is quiesced, or its fence
+  epoch is newer than the claim's) returns the row to `pending` with due
+  time and attempts unchanged. A failed claim backs off before the next
+  poll, since its rows stay due.
 - **Admin plane**: schema push/migrate/restore, backups, import/export/clone,
   and the toggle itself stay usable while frozen (the admin document purge is
   the exception, since it deletes documents) — "pause writes during schema

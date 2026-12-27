@@ -679,6 +679,22 @@ pub async fn set_pending(
     Ok(())
 }
 
+/// Returns a claimed run to `pending` with its gate, step and attempts
+/// untouched, for a step the quiesce fence refused.
+pub(crate) async fn release_claimed(pool: &PgPool, db: &str, id: &str) -> Result<(), RtDbError> {
+    validate_db_name(db)?;
+    let schema = pg_schema(db);
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".workflows SET status = 'pending', updated_at = $2 \
+         WHERE id = $1 AND status = 'running'"
+    )))
+    .bind(id)
+    .bind(now_ms())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// A failed attempt that has retries left: bump attempts, schedule the
 /// backoff gate, release to `pending`. Does NOT append an outcome (retries
 /// are carried by the attempts counters). The `status = 'running'` guard

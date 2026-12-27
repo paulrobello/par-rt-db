@@ -2,7 +2,7 @@
 
 use crate::committer::*;
 
-use super::recheck::{Refire, release_claim, token_principal};
+use super::recheck::{Refire, fence_refused, release_claim, token_principal};
 use super::workflow::failed_outcome;
 
 /// What the advance loop does after a step handler returns.
@@ -403,6 +403,15 @@ async fn advance_txn_step(
             row.current_step += 1;
             row.attempts = 0;
             release_or_continue(ctx, row, now).await
+        }
+        Err(err) if fence_refused(ctx, &err, run.admission_epoch).await => {
+            let (pool, db, id) = (ctx.pool.clone(), ctx.db.clone(), row.id.clone());
+            release_claim(ctx.db.clone(), row.id.clone(), move || {
+                let (pool, db, id) = (pool.clone(), db.clone(), id.clone());
+                async move { crate::workflows::release_claimed(&pool, &db, &id).await }
+            })
+            .await;
+            Ok(Flow::Return)
         }
         Err(err) => {
             let now = now_ms();

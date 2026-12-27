@@ -574,7 +574,14 @@ header reopens it. The operational contract:
    because refusing it would run the job again. They write no documents and
    create no job. A recurring or retried job goes back to `pending` and is
    not claimed until release.
-8. **Scope.** Single-instance only for now: under `RTDB_MULTI_INSTANCE` both
+8. **Work the server had claimed.** A scheduled job or workflow step whose
+   write the fence refuses goes back to `pending` with its due time and
+   attempt count unchanged, records no error, and runs after release. A
+   recurring job keeps the fire it had claimed. If the server restarts while a
+   database is quiesced, starting that database's background tasks (a
+   subscribe does) moves its interrupted `running` rows back to `pending`;
+   nothing runs before release.
+9. **Scope.** Single-instance only for now: under `RTDB_MULTI_INSTANCE` both
    lifecycle endpoints return `409` until the quiesce generation is
    coordinated across replicas. The admission-fence machinery itself is
    instance-agnostic — a fence persisted out-of-band still excludes stale
