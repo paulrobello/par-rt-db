@@ -27,6 +27,11 @@ vi.mock("../lib/useLiveTable", () => ({
 import { diffDocuments, loadDocumentHistory } from "../lib/changeFeed";
 import { DataBrowserPage } from "./DataBrowserPage";
 
+/** As the server: no `since` starts at the oldest retained op. */
+function after(ops: ChangeOp[], since: number | undefined): ChangeOp[] {
+  return since === undefined ? ops : ops.filter((o) => o.seq > since);
+}
+
 function op(seq: number, doc: Record<string, unknown> | null, docId = "d1"): ChangeOp {
   return { seq, table: "docs", docId, kind: "patch", doc, ts: 1758300000000 + seq };
 }
@@ -60,9 +65,9 @@ const versions = [
 beforeEach(() => {
   mocks.getSchema.mockReset().mockResolvedValue({ tables: {} });
   mocks.adminMutate.mockReset().mockResolvedValue([]);
-  mocks.adminChanges.mockReset().mockImplementation((_db: string, opts: { since: number }) =>
+  mocks.adminChanges.mockReset().mockImplementation((_db: string, opts: { since?: number }) =>
     feed(
-      versions.filter((v) => v.seq > opts.since).map((v) => ({ ...v })),
+      after(versions, opts.since).map((v) => ({ ...v })),
       100,
       100,
     ),
@@ -72,8 +77,8 @@ afterEach(cleanup);
 
 describe("document history", () => {
   it("lists three patch post-images in sequence order, filtering other documents", async () => {
-    mocks.adminChanges.mockImplementation((_db: string, opts: { since: number }) =>
-      feed([...versions, op(4, { name: "other" }, "other")].filter((v) => v.seq > opts.since)),
+    mocks.adminChanges.mockImplementation((_db: string, opts: { since?: number }) =>
+      feed(after([...versions, op(4, { name: "other" }, "other")], opts.since)),
     );
     mount();
     await openHistory();
@@ -86,10 +91,11 @@ describe("document history", () => {
     for (const name of ["first", "second", "third"]) {
       expect(within(list).getByText(new RegExp(`"name": "${name}"`))).toBeInTheDocument();
     }
-    expect(mocks.adminChanges).toHaveBeenCalledWith(
+    // Exact match: the first page must not carry `since` at all.
+    expect(mocks.adminChanges.mock.calls[0]).toStrictEqual([
       "test-db",
-      expect.objectContaining({ since: 0, table: "docs", limit: 500 }),
-    );
+      { table: "docs", limit: 500 },
+    ]);
     expect(localStorage.length).toBe(0);
   });
   it("highlights the changed field between two selected entries", async () => {
@@ -118,8 +124,8 @@ describe("document history", () => {
     await screen.findByRole("status");
   });
   it("caps scanning at ten pages and shows the bound/retention disclosure", async () => {
-    mocks.adminChanges.mockImplementation((_db: string, opts: { since: number }) => {
-      const since = opts.since;
+    mocks.adminChanges.mockImplementation((_db: string, opts: { since?: number }) => {
+      const since = opts.since ?? 0;
       const ops = Array.from({ length: 500 }, (_, i) => op(since + i + 1, { value: i }, "other"));
       return feed(ops, since + 500, 6000);
     });
@@ -127,6 +133,10 @@ describe("document history", () => {
     await openHistory();
     expect(await screen.findByText(/Scan stopped after 5000 ops/)).toBeInTheDocument();
     expect(mocks.adminChanges).toHaveBeenCalledTimes(10);
+    expect(mocks.adminChanges.mock.calls.map((call) => call[1].since)).toEqual([
+      undefined,
+      ...Array.from({ length: 9 }, (_, i) => (i + 1) * 500),
+    ]);
   });
   it("surfaces expired retention without inventing versions", async () => {
     mocks.adminChanges.mockRejectedValueOnce(
