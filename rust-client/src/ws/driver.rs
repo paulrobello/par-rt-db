@@ -401,9 +401,8 @@ async fn run_session(
     driver.set_state(ConnectionState::Connected);
 
     // The replay: subscriptions, presence rooms and change feeds as they stand
-    // now, then `queues.unsent`. The loop below sends it at a pace the server's
-    // rate limit accepts, reading no commands until it is out, so calls made
-    // meanwhile keep their order.
+    // now, then `queues.unsent`. The loop below reads no commands until it is
+    // out, or while the rate window is full, so waiting calls keep their order.
     let mut replay: VecDeque<ClientMessage> = VecDeque::new();
     let mut sent_subs: HashSet<String> = HashSet::new();
     {
@@ -428,6 +427,9 @@ async fn run_session(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         for st in maps.by_room.values() {
+            if st.refused.load(Ordering::SeqCst) {
+                continue;
+            }
             sent_rooms.insert(st.room.clone());
             // A fresh session re-joins every room, so the server will open with
             // a full snapshot; any delta sequence from the previous session is
@@ -462,12 +464,10 @@ async fn run_session(
 
     let mut pacer = Pacer::new(driver.inner.tuning);
     let mut sink = Counted { sink, sent: 0 };
-    let mut pacing = true;
+    // Set while frames wait, and until what piled up behind them is out.
+    let mut held = false;
     pacer.record(Instant::now()); // the auth frame
     let mut accounted = 0;
-    // While replay frames are inside the server's window, what follows them
-    // must stay under the limit too.
-    let mut replayed_at: Option<Instant> = None;
 
     let mut liveness = Liveness::new(driver.inner.config.heartbeat);
     let mut ticker = heartbeat_ticker(driver.inner.config.heartbeat);
@@ -480,16 +480,13 @@ async fn run_session(
             pacer.record(now);
         }
         accounted = sink.sent;
-        // Commands that piled up behind the replay are paced too.
-        pacing &= replaying
-            || !driver.cmd_rx.is_empty()
-            || replayed_at.is_some_and(|at| now < at + driver.inner.tuning.replay_window);
-        let slot = if pacing { pacer.next_slot(now) } else { now };
-        let read_commands = !pacing || (!replaying && slot <= now);
+        let slot = pacer.next_slot(now);
+        held = replaying || slot > now || (held && !driver.cmd_rx.is_empty());
+        let read_commands = !replaying && slot <= now;
         tokio::select! {
             biased;
             cmd = driver.cmd_rx.recv(), if read_commands => {
-                if pacing && cmd.as_ref().is_some_and(|c| superseded(&driver.inner, c)) {
+                if held && cmd.as_ref().is_some_and(|c| superseded(&driver.inner, c)) {
                     continue;
                 }
                 match cmd {
@@ -555,17 +552,17 @@ async fn run_session(
                         return SessionOutcome::Reconnect;
                     }
                 }
-                Some(Cmd::PresenceJoin { room, state }) => {
+                Some(Cmd::PresenceJoin { room, state, again }) => {
                     // Dedup within the session: the replay-at-session-start loop
                     // may have already sent this room's join.
-                    if sent_rooms.insert(room.clone()) {
+                    if sent_rooms.insert(room.clone()) || again {
                         let frame = ClientMessage::Presence { room, state };
                         if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                     }
                 }
-                Some(Cmd::PresenceUpdate { room, state, ttl_ms }) => {
+                Some(Cmd::PresenceUpdate { room, state, ttl_ms, .. }) => {
                     // Only relay if the room is joined on this session (it may
                     // have been left while this cmd was queued, or the connection
                     // dropped and the room was not re-joined).
@@ -630,11 +627,10 @@ async fn run_session(
             }
             // Ahead of the incoming arm so a busy socket cannot starve it; the
             // pacer bounds how much it can starve in turn.
-            () = sleep_until(slot), if pacing && !read_commands => {
+            () = sleep_until(slot), if !read_commands => {
                 if !replaying {
                     continue;
                 }
-                replayed_at = Some(Instant::now());
                 if let Some(frame) = replay.pop_front() {
                     if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
                         return SessionOutcome::Reconnect;
@@ -721,16 +717,18 @@ impl<S: Sink<WsMessage> + Unpin> Sink<WsMessage> for Counted<S> {
     }
 }
 
-/// A presence update that a later one has already replaced. A paced session
+/// A presence update that a later one has already replaced. A held session
 /// skips it: sending every one would keep a busy room behind the pace for good.
+/// Counted per update, not compared by state: a repeat join changes the cached
+/// state without sending a frame.
 fn superseded(inner: &ClientInner, cmd: &Cmd) -> bool {
-    let Cmd::PresenceUpdate { room, state, .. } = cmd else {
+    let Cmd::PresenceUpdate { room, update, .. } = cmd else {
         return false;
     };
     let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
     maps.by_room
         .get(room)
-        .is_some_and(|r| r.state.lock().unwrap_or_else(|p| p.into_inner()).as_ref() != Some(state))
+        .is_some_and(|r| r.updates.load(Ordering::SeqCst) != *update)
 }
 
 /// `None` when a zero heartbeat disables it.

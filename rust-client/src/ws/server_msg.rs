@@ -230,6 +230,7 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
                 // blank: the first delta after this may carry any `seq`.
                 *state.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 state.confirmed.store(true, Ordering::SeqCst);
+                state.refused.store(false, Ordering::SeqCst);
                 *state.update_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 state.tx.send_replace(PresenceSnapshot::Members(members));
             }
@@ -298,8 +299,10 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
         }
         ServerMessage::PresenceErr { room, error } => {
             // Before the first snapshot the server refused the join, which
-            // ends the room. Afterwards it refused one frame (a rate-limited
-            // update, say): report it and keep folding the member list.
+            // may have refused the join or a frame sent right behind it, so the
+            // room is only marked: a snapshot clears the mark, a new join starts
+            // over. Afterwards it refused one frame (a rate-limited update,
+            // say): report it and keep folding the member list.
             let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(state) = maps.by_room.get(&room) {
                 if state.confirmed.load(Ordering::SeqCst) {
@@ -307,6 +310,7 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
                     // Wake `changed()` without touching the member list.
                     state.tx.send_modify(|_| {});
                 } else {
+                    state.refused.store(true, Ordering::SeqCst);
                     state.tx.send_replace(PresenceSnapshot::Error(error));
                 }
             }

@@ -420,6 +420,20 @@ jobs). Same self-termination lifecycle (db-deletion `database_exists` check +
 channel-close). Never write document tables from the reaper task — the delete
 runs only in `handle_reaper` inside the committer turn.
 
+A table that some `onDelete` field references takes a different path: each
+expired row runs `delete_row_cascade` in its own transaction, with its own
+10,000-row budget. The arm commits on success **and on over-budget**, and rolls
+back on any other error (RT-624). The asymmetry is deliberate. An over-budget
+cascade that rolled back would fail the same way on every sweep, so it keeps its
+progress and converges; a `restrict` child does not go away by itself, so
+keeping progress would delete the siblings of a row that never expires.
+Readers of an over-budget row therefore see it still present, with part of its
+subtree already deleted or nulled, until later sweeps finish; those partial
+writes reach subscriptions and the change feed like any other committed expiry.
+A restricted row and its subtree stay unchanged. See
+[TTL expiry and `onDelete` cascades](../README.md#ttl-expiry-and-ondelete-cascades)
+for the two cases combined and for batch starvation.
+
 ## Data pipeline
 
 `schema/` → `ddl.rs` → `txn/`/`query/`. A pushed schema compiles to

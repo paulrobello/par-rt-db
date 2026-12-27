@@ -1837,6 +1837,36 @@ Rule of thumb: every `insertOnly` table should carry a `ttl` sized to its
 retention need; the purge route exists for the gap between "flooded now" and
 "expires eventually", not as a second delete API.
 
+### TTL expiry and `onDelete` cascades
+
+An expired row whose table is referenced by an `onDelete` field is not
+bulk-deleted: the reaper runs the same cascade an interactive delete runs, one
+transaction per expired row. Two outcomes leave the row in place, and they
+differ in what is kept.
+
+- **A `restrict` child anywhere in the subtree: nothing is deleted.** The whole
+  cascade for that row rolls back, including `cascade` deletes and `setNull`
+  edits made before the restricting child was found. Readers keep seeing the
+  expired row and its subtree, unchanged, and every sweep retries until the
+  blocking child is gone.
+- **More than 10,000 cascade rows: the partial work is kept.** Rolling it back
+  would leave the row too large to ever expire. The sweep commits what it did
+  and a later sweep continues. Between sweeps the expired row is still readable
+  while some of its descendants are already deleted or have their reference
+  nulled, and queries, subscriptions and the change feed all show that state.
+  An interactive delete over the same budget is different: it fails with
+  `CONFLICT` and changes nothing.
+
+The two combine. A sweep that runs out of budget before it reaches a
+`restrict` child has already committed its progress; the later sweep that
+reaches the child rolls back only its own work, so the subtree stays partly
+deleted until the child is removed.
+
+Expiry is not a read filter: an expired row stays readable until a sweep
+deletes it. Each sweep takes the oldest `RTDB_TTL_BATCH` expired rows of a
+table, so that many permanently blocked rows stop newer rows in the same table
+from expiring.
+
 ## Field constraints
 
 A table may declare `constraints`, a map of field name → constraint set, and

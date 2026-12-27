@@ -390,6 +390,8 @@ fn rig_with_presence(room: &str) -> (Arc<ClientInner>, watch::Receiver<PresenceS
         last_seq: Mutex::new(None),
         tx,
         confirmed: AtomicBool::new(false),
+        refused: AtomicBool::new(false),
+        updates: AtomicU64::new(0),
         update_error: Default::default(),
     });
     inner
@@ -438,6 +440,8 @@ fn rig_with_presence_and_cmds(
         last_seq: Mutex::new(None),
         tx,
         confirmed: AtomicBool::new(false),
+        refused: AtomicBool::new(false),
+        updates: AtomicU64::new(0),
         update_error: Default::default(),
     });
     inner
@@ -1197,7 +1201,7 @@ fn set_user_after_close_publishes_nothing() {
 
 // ── Scripted sessions with shrunk timings ────────────────────────────────────
 
-use super::client::RtDbClient;
+use super::client::{RtDbClient, Subscription};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -1302,10 +1306,10 @@ async fn a_stable_session_resets_the_backoff() {
 
 // ── Paced replay ─────────────────────────────────────────────────────────────
 
-fn paced(replay_max: usize, window_ms: u64) -> Tuning {
+fn paced(pace_max: usize, window_ms: u64) -> Tuning {
     Tuning {
-        replay_max,
-        replay_window: Duration::from_millis(window_ms),
+        pace_max,
+        pace_window: Duration::from_millis(window_ms),
         ..Tuning::default()
     }
 }
@@ -1483,5 +1487,330 @@ async fn a_burst_right_after_the_replay_is_still_paced() {
     for _ in 0..7 {
         next_frame(&mut ws).await.unwrap();
     }
+    client.close();
+}
+
+// ── Paced live frames ────────────────────────────────────────────────────────
+
+/// Wait until the session is up and has had time to go idle, so what follows is
+/// sent live rather than as part of the replay.
+async fn idle_session(client: &RtDbClient, ws: &mut ServerWs) {
+    auth_ok(ws).await;
+    let mut status = client.status_receiver();
+    timeout(
+        WAIT,
+        status.wait_for(|s| s.state == ConnectionState::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+async fn assert_silent(ws: &mut ServerWs, why: &str) {
+    assert!(
+        timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "{why}"
+    );
+}
+
+fn subscribe_tables(client: &RtDbClient, prefix: &str, n: usize) -> Vec<Subscription> {
+    (0..n)
+        .map(|i| client.subscribe(TableQuery::new(&format!("{prefix}{i}")).collect()))
+        .collect()
+}
+
+type Call = tokio::task::JoinHandle<Result<(), RtDbError>>;
+
+fn spawn_mutate(client: &RtDbClient, key: &'static str) -> Call {
+    let c = client.clone();
+    tokio::spawn(async move {
+        let txn = crate::mutation::Mutation::new()
+            .delete("items", "a")
+            .build();
+        c.mutate(&txn, Some(key)).await.map(|_| ())
+    })
+}
+
+/// Let spawned calls reach the command channel in spawn order.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[tokio::test]
+async fn a_live_burst_on_an_idle_session_is_paced_in_call_order() {
+    let (listener, client) = tuned_client(Config::default(), paced(6, 800)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+
+    let _subs = subscribe_tables(&client, "a", 5); // with auth, the window is full
+    let _call = spawn_mutate(&client, "k1");
+    settle().await;
+    let c = client.clone();
+    let _list = tokio::spawn(async move { c.list_schedules().await });
+    settle().await;
+    let c = client.clone();
+    let _flows = tokio::spawn(async move { c.list_workflows(None).await });
+    settle().await;
+    let _last = subscribe_tables(&client, "b", 1);
+
+    for _ in 0..5 {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "subscribe");
+    }
+    assert_silent(&mut ws, "a live call went past the limit").await;
+    let mut kinds = Vec::new();
+    for _ in 0..4 {
+        let frame = next_frame(&mut ws).await.unwrap();
+        kinds.push(frame["type"].as_str().unwrap().to_string());
+    }
+    assert_eq!(
+        kinds,
+        ["mutate", "listSchedules", "listWorkflows", "subscribe"]
+    );
+    client.close();
+}
+
+#[tokio::test]
+async fn pings_and_replies_flow_while_live_frames_wait() {
+    let config = Config {
+        heartbeat: Duration::from_millis(100),
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, paced(4, 1500)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let subs = subscribe_tables(&client, "a", 10);
+
+    let (mut sent, mut pings) = (0, 0);
+    // Stop well inside the first window.
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        let frame = next_frame(&mut ws).await.expect("session ended");
+        if frame["type"] == "ping" {
+            pings += 1;
+            send_json(&mut ws, json!({"type":"pong"})).await;
+        } else {
+            sent += 1;
+            if sent == 1 {
+                let update = json!({"type":"queryUpdate","queryId":frame["queryId"],"result":[1]});
+                send_json(&mut ws, update).await;
+            }
+        }
+    }
+    assert!(sent < 4, "sent past the limit: {sent}");
+    assert!(pings >= 4, "a heartbeat ping was held back: {pings}");
+    assert!(matches!(subs[0].snapshot(), Snapshot::Value(v) if *v == json!([1])));
+    client.close();
+}
+
+#[tokio::test]
+async fn a_drop_while_live_calls_wait_rejects_only_the_sent_ones() {
+    let (listener, client) = tuned_client(Config::default(), paced(3, 600)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let first = spawn_mutate(&client, "k1");
+    settle().await;
+    let second = spawn_mutate(&client, "k2");
+    settle().await;
+    let waiting = spawn_mutate(&client, "k3");
+    for key in ["k1", "k2"] {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["idempotencyKey"], key);
+    }
+    assert_silent(&mut ws, "sent past the limit").await;
+    ws.close(None).await.unwrap();
+    for sent in [first, second] {
+        assert!(timeout(WAIT, sent).await.unwrap().unwrap().is_err());
+    }
+
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let frame = next_frame(&mut ws).await.unwrap();
+    assert_eq!(frame["idempotencyKey"], "k3");
+    send_json(
+        &mut ws,
+        json!({"type":"mutateOk","mutId":frame["mutId"],"results":[]}),
+    )
+    .await;
+    timeout(WAIT, waiting).await.unwrap().unwrap().unwrap();
+    client.close();
+}
+
+#[tokio::test]
+async fn close_rejects_the_live_calls_still_waiting() {
+    let (listener, client) = tuned_client(Config::default(), paced(3, 60_000)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let _subs = subscribe_tables(&client, "a", 2);
+    let waiting = spawn_mutate(&client, "k1");
+    for _ in 0..2 {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "subscribe");
+    }
+    assert_silent(&mut ws, "sent past the limit").await;
+    client.close();
+    assert!(timeout(WAIT, waiting).await.unwrap().unwrap().is_err());
+    assert!(next_frame(&mut ws).await.is_none(), "sent after close");
+}
+
+#[tokio::test]
+async fn waiting_unsubscribe_leave_and_feed_close_are_sent() {
+    let (listener, client) = tuned_client(Config::default(), paced(4, 600)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let sub = subscribe_tables(&client, "a", 1);
+    let _room = client.presence("lobby", None);
+    let feed = client.watch_changes(Default::default());
+    for _ in 0..3 {
+        next_frame(&mut ws).await.unwrap();
+    }
+    drop(sub);
+    client.leave_presence("lobby");
+    drop(feed);
+    assert_silent(&mut ws, "sent past the limit").await;
+    for kind in ["unsubscribe", "leavePresence", "feedUnsubscribe"] {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], kind);
+    }
+    client.close();
+}
+
+#[tokio::test]
+async fn presence_updates_under_the_limit_are_all_sent() {
+    let (listener, client) = tuned_client(Config::default(), paced(150, 60_000)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let _room = client.presence("lobby", None);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presence");
+    for n in 0..20 {
+        client.update_presence("lobby", json!(n), None);
+    }
+    for n in 0..20 {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["state"], n);
+    }
+    client.close();
+}
+
+#[tokio::test]
+async fn a_second_join_does_not_withdraw_a_waiting_update() {
+    let (listener, client) = tuned_client(Config::default(), paced(3, 500)).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let _room = client.presence("lobby", None);
+    let _subs = subscribe_tables(&client, "a", 1);
+    client.update_presence("lobby", json!("a"), None);
+    // Changes the state a reconnect would join with, and sends nothing.
+    let _again = client.presence("lobby", Some(json!("b")));
+    for kind in ["presence", "subscribe"] {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], kind);
+    }
+    let frame = next_frame(&mut ws).await.unwrap();
+    assert_eq!(frame["state"], "a", "{frame}");
+    client.close();
+}
+
+async fn refused_join(client: &RtDbClient, ws: &mut ServerWs) -> super::client::Presence {
+    let mut room = client.presence("lobby", None);
+    assert_eq!(next_frame(ws).await.unwrap()["type"], "presence");
+    let error = json!({"code":"FORBIDDEN","message":"no"});
+    send_json(
+        ws,
+        json!({"type":"presenceErr","room":"lobby","error":error}),
+    )
+    .await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    assert!(room.error().is_some());
+    room
+}
+
+/// The join frame goes out again, and its snapshot reaches the new handle.
+async fn joins_afresh(ws: &mut ServerWs, room: &mut super::client::Presence) {
+    assert!(room.error().is_none(), "the refusal was inherited");
+    assert_eq!(next_frame(ws).await.unwrap()["type"], "presence");
+    send_json(
+        ws,
+        json!({"type":"presenceSnapshot","room":"lobby","members":[]}),
+    )
+    .await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    assert!(room.members().unwrap().is_some_and(|m| m.is_empty()));
+}
+
+#[tokio::test]
+async fn a_join_after_a_refused_one_is_sent_and_outlives_the_old_handle() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let refused = refused_join(&client, &mut ws).await;
+    let mut later = client.presence("lobby", None);
+    joins_afresh(&mut ws, &mut later).await;
+    assert!(refused.error().is_some(), "the old handle lost its error");
+    drop(refused);
+    client.update_presence("lobby", json!(1), None);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
+    client.close();
+}
+
+#[tokio::test]
+async fn leaving_after_a_refused_join_does_not_release_the_next_one() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let _refused = refused_join(&client, &mut ws).await;
+    client.leave_presence("lobby");
+    let mut later = client.presence("lobby", None);
+    // The wire is ordered, so this leave cannot release the join behind it.
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "leavePresence");
+    joins_afresh(&mut ws, &mut later).await;
+    client.update_presence("lobby", json!(1), None);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
+    client.close();
+}
+
+/// The join can succeed and a following update be refused before the first
+/// snapshot, which only goes out on the server's next flush.
+#[tokio::test]
+async fn an_update_refused_before_the_first_snapshot_keeps_the_membership() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let mut room = client.presence("lobby", None);
+    client.update_presence("lobby", json!(1), Some(u64::MAX));
+    for kind in ["presence", "presenceState"] {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], kind);
+    }
+    let error = json!({"code":"BAD_REQUEST","message":"ttl exceeds maximum"});
+    send_json(
+        &mut ws,
+        json!({"type":"presenceErr","room":"lobby","error":error}),
+    )
+    .await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    send_json(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"lobby","members":[]}),
+    )
+    .await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    assert!(room.members().unwrap().is_some_and(|m| m.is_empty()));
+    client.leave_presence("lobby");
+    assert_eq!(
+        next_frame(&mut ws).await.unwrap()["type"],
+        "leavePresence",
+        "the membership was forgotten"
+    );
+    client.close();
+}
+
+#[tokio::test]
+async fn a_refused_room_is_not_replayed() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let _refused = refused_join(&client, &mut ws).await;
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let _sub = client.subscribe(TableQuery::new("t").collect());
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "subscribe");
     client.close();
 }

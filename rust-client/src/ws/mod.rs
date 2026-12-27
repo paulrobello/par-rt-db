@@ -17,7 +17,7 @@
 //!
 //! | When the call is made | What happens |
 //! | --- | --- |
-//! | Connected | Sent immediately, or behind a replay still going out |
+//! | Connected | Sent immediately; waits behind a replay still going out or a full rate window |
 //! | Connecting, including the first dial | Queued |
 //! | Reconnect backoff | Queued; the call also cuts the wait short and redials |
 //! | Idle because `get_token` returned `None` | Queued; the call also asks for the token again |
@@ -33,8 +33,12 @@
 //!
 //! Each handshake replays the subscriptions, presence rooms, change feeds and
 //! queued calls. The server closes a connection that sends more than 200 frames
-//! in 10 s, so the replay sends at most 150 in any 11 s. While a larger one is
-//! going out, new calls wait behind it in call order.
+//! in 10 s, so every frame of a session counts against one budget: once 150 were
+//! sent in the last 11 s, replay and live frames wait and go out in call order
+//! as the window frees. Heartbeat pings never wait. A waiting presence update is
+//! dropped when a newer one for the same room is queued. A call still waiting
+//! was never sent: a dropped connection keeps it for the next session, and
+//! [`RtDbClient::close`] rejects it.
 //!
 //! Queued calls are sent after the next successful handshake, in call order.
 //! They are rejected instead if the server rejects the credential

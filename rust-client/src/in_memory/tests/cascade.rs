@@ -832,3 +832,154 @@ async fn cascade_delete_fires_child_table_subscriptions() {
     assert_eq!(got.len(), 2, "cascade fired the child-table subscriber");
     assert_eq!(got.last().unwrap(), &json!([]));
 }
+
+/// `parents` expire on `at`. `aItems` cascades and `bNotes` is nulled, both
+/// walked before `zLocks`, which restricts either a parent or an item.
+fn expiring_restrict_schema() -> SchemaDef {
+    let parent_ref = |action| FieldType::optional(FieldType::id("parents").on_delete(action));
+    Schema::builder()
+        .table(
+            "parents",
+            Table::new()
+                .field("at", FieldType::Number)
+                .index("by_at", &["at"])
+                .ttl("at", None),
+        )
+        .table(
+            "aItems",
+            Table::new()
+                .field("parent", parent_ref(OnDeleteAction::Cascade))
+                .field("other", parent_ref(OnDeleteAction::Cascade))
+                .index("by_parent", &["parent"])
+                .index("by_other", &["other"]),
+        )
+        .table(
+            "bNotes",
+            Table::new()
+                .field("parent", parent_ref(OnDeleteAction::SetNull))
+                .index("by_parent", &["parent"]),
+        )
+        .table(
+            "cBoxes",
+            Table::new()
+                .field("parent", parent_ref(OnDeleteAction::Cascade))
+                .index("by_parent", &["parent"]),
+        )
+        .table(
+            "zLocks",
+            Table::new()
+                .field("parent", parent_ref(OnDeleteAction::Restrict))
+                .field(
+                    "box",
+                    FieldType::optional(
+                        FieldType::id("cBoxes").on_delete(OnDeleteAction::Restrict),
+                    ),
+                )
+                .index("by_parent", &["parent"])
+                .index("by_box", &["box"]),
+        )
+        .build()
+}
+
+#[tokio::test]
+async fn a_restricted_ttl_expiry_deletes_nothing() {
+    let mut c = fm33_client(&expiring_restrict_schema());
+    let held = fm33_put(&mut c, "parents", json!({"at": 5})).await;
+    let item = fm33_put(&mut c, "aItems", json!({"parent": held})).await;
+    let note = fm33_put(&mut c, "bNotes", json!({"parent": held})).await;
+    let lock = fm33_put(&mut c, "zLocks", json!({"parent": held})).await;
+
+    let fired = Arc::new(Mutex::new(0));
+    let count = fired.clone();
+    let _h = c.subscribe(TableQuery::new("aItems").collect(), move |_| {
+        *count.lock().unwrap() += 1;
+    });
+
+    assert_eq!(c.tick(Some(1_000)), 0);
+    assert!(c.get("parents", &held).is_some());
+    assert!(
+        c.get("aItems", &item).is_some(),
+        "the cascade was not undone"
+    );
+    let note = c.get("bNotes", &note).expect("note");
+    assert_eq!(note["parent"], json!(held), "the setNull was not undone");
+    assert_eq!(note["_version"], json!(1));
+    assert_eq!(
+        *fired.lock().unwrap(),
+        1,
+        "notified of a rolled-back delete"
+    );
+
+    // Once the blocking child goes, the next sweep takes the whole subtree.
+    c.mutate(&Mutation::new().delete("zLocks", &lock).build(), None)
+        .await
+        .expect("unlock");
+    assert_eq!(c.tick(Some(1_000)), 1);
+    assert!(c.get("parents", &held).is_none());
+    assert!(c.get("aItems", &item).is_none());
+}
+
+#[tokio::test]
+async fn a_restricted_grandchild_keeps_the_whole_expired_subtree() {
+    let mut c = fm33_client(&expiring_restrict_schema());
+    let held = fm33_put(&mut c, "parents", json!({"at": 5})).await;
+    let item = fm33_put(&mut c, "aItems", json!({"parent": held})).await;
+    let boxed = fm33_put(&mut c, "cBoxes", json!({"parent": held})).await;
+    fm33_put(&mut c, "zLocks", json!({"box": boxed})).await;
+
+    assert_eq!(c.tick(Some(1_000)), 0);
+    assert!(c.get("parents", &held).is_some());
+    assert!(
+        c.get("aItems", &item).is_some(),
+        "the cascade was not undone"
+    );
+    assert!(c.get("cBoxes", &boxed).is_some());
+}
+
+/// A rolled-back cascade must not leave its rows marked as handled: a later
+/// expired parent of the same child still has to delete it.
+#[tokio::test]
+async fn a_rolled_back_expiry_does_not_shield_shared_children() {
+    let mut c = fm33_client(&expiring_restrict_schema());
+    let held = fm33_put(&mut c, "parents", json!({"at": 5})).await;
+    let free = fm33_put(&mut c, "parents", json!({"at": 6})).await;
+    let shared = fm33_put(&mut c, "aItems", json!({"parent": held, "other": free})).await;
+    fm33_put(&mut c, "zLocks", json!({"parent": held})).await;
+
+    assert_eq!(c.tick(Some(1_000)), 1);
+    assert!(c.get("parents", &free).is_none());
+    assert!(c.get("aItems", &shared).is_none());
+}
+
+#[tokio::test]
+async fn an_over_budget_ttl_expiry_keeps_its_progress_and_converges() {
+    let mut c = fm33_client(&expiring_restrict_schema());
+    let pid = fm33_put(&mut c, "parents", json!({"at": 5})).await;
+    for i in 0..=MAX_CASCADE_ROWS {
+        let id = format!("bulk{i:05}");
+        c.docs.insert(
+            ("aItems".to_string(), id.clone()),
+            StoredRow {
+                id,
+                doc: json!({"parent": pid}),
+                version: 1,
+                created_at: 1,
+                deleted_at: None,
+            },
+        );
+    }
+    let fired = Arc::new(Mutex::new(0));
+    let count = fired.clone();
+    let _h = c.subscribe(TableQuery::new("aItems").take(1), move |_| {
+        *count.lock().unwrap() += 1;
+    });
+
+    assert_eq!(c.tick(Some(1_000)), 0, "the parent is not reclaimed yet");
+    assert!(c.get("parents", &pid).is_some());
+    let left = c.docs.keys().filter(|(t, _)| t == "aItems").count();
+    assert_eq!(left, 2, "the budget covers the parent and 9999 children");
+    assert_eq!(*fired.lock().unwrap(), 2, "partial deletes are visible");
+
+    assert_eq!(c.tick(Some(1_000)), 1);
+    assert!(c.docs.is_empty());
+}

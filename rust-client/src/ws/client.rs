@@ -156,7 +156,9 @@ impl Presence {
         }
     }
 
-    /// The room error if the server rejected the join; `None` otherwise.
+    /// The room error if the server rejected the join; `None` otherwise. A
+    /// rejected room is not replayed on reconnect, and the next
+    /// [`RtDbClient::presence`] call joins it afresh.
     pub fn error(&self) -> Option<RtDbError> {
         match self.rx.borrow().clone() {
             PresenceSnapshot::Error(e) => Some(e),
@@ -388,7 +390,7 @@ impl RtDbClient {
     /// call [`leave_presence`](Self::leave_presence) for that, mirroring the TS
     /// client where the returned unsubscribe only removes the listener.
     pub fn presence(&self, room: &str, state: Option<serde_json::Value>) -> Presence {
-        let (rx, update_error, is_new) = {
+        let (rx, update_error, join) = {
             let mut maps = self
                 .inner
                 .presence
@@ -396,19 +398,23 @@ impl RtDbClient {
                 .unwrap_or_else(|p| p.into_inner());
             if self.is_closed() {
                 let (_, rx) = watch::channel(PresenceSnapshot::Pending);
-                (rx, UpdateError::default(), false)
+                (rx, UpdateError::default(), None)
             } else if let Err(error) = check_join_frames(room, state.as_ref()) {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 tx.send_replace(PresenceSnapshot::Error(error));
-                (rx, UpdateError::default(), false)
-            } else if let Some(existing) = maps.by_room.get(room) {
+                (rx, UpdateError::default(), None)
+            } else if let Some(existing) = maps
+                .by_room
+                .get(room)
+                .filter(|r| !r.refused.load(Ordering::SeqCst))
+            {
                 // Refresh the cached join state so a reconnect replays with the
                 // latest value (mirrors the TS client's joinedRooms.set on join).
                 if let Some(s) = &state {
                     *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
                 }
                 let rx = existing.tx.subscribe();
-                (rx, existing.update_error.clone(), false)
+                (rx, existing.update_error.clone(), None)
             } else {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 let st = Arc::new(PresenceRoomState {
@@ -417,17 +423,21 @@ impl RtDbClient {
                     last_seq: Mutex::new(None),
                     tx,
                     confirmed: AtomicBool::new(false),
+                    refused: AtomicBool::new(false),
+                    updates: AtomicU64::new(0),
                     update_error: UpdateError::default(),
                 });
                 let update_error = st.update_error.clone();
-                maps.by_room.insert(room.to_string(), st);
-                (rx, update_error, true)
+                // `Some` here is a refused join this one replaces.
+                let again = maps.by_room.insert(room.to_string(), st).is_some();
+                (rx, update_error, Some(again))
             }
         };
-        if is_new {
+        if let Some(again) = join {
             let _ = self.inner.cmd_tx.send(Cmd::PresenceJoin {
                 room: room.to_string(),
                 state,
+                again,
             });
         }
         Presence {
@@ -498,7 +508,7 @@ impl RtDbClient {
     /// An update too large for one frame is not sent: the room reports
     /// `BAD_REQUEST` until the automatic re-join delivers a fresh snapshot.
     pub fn update_presence(&self, room: &str, state: serde_json::Value, ttl_ms: Option<u64>) {
-        let joined = {
+        let update = {
             let maps = self
                 .inner
                 .presence
@@ -519,23 +529,24 @@ impl RtDbClient {
                     return;
                 }
                 *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
-                true
+                Some(existing.updates.fetch_add(1, Ordering::SeqCst) + 1)
             } else {
-                false
+                None
             }
         };
-        if joined {
+        if let Some(update) = update {
             let _ = self.inner.cmd_tx.send(Cmd::PresenceUpdate {
                 room: room.to_string(),
                 state,
                 ttl_ms,
+                update,
             });
         }
     }
 
-    /// Leave presence room `room`: drops the local membership, so the driver
-    /// sends `{type:"leavePresence"}` when the last handle for the room is
-    /// dropped. Local state is cleared regardless of auth state so a buffered
+    /// Leave presence room `room`: drops the local membership for every handle
+    /// and sends `{type:"leavePresence"}` if this session joined it. Dropping a
+    /// handle never leaves. Local state is cleared regardless of auth state so a buffered
     /// pre-auth join does not replay after the caller has already left.
     pub fn leave_presence(&self, room: &str) {
         // Removing from the map means the driver's replay-at-session-start loop

@@ -119,9 +119,10 @@ impl Default for Config {
 }
 
 /// The server closes a connection with 4400 on its 201st frame within 10 s, so
-/// a replay stays under that, with a second spare for frames delayed in flight.
-pub(super) const REPLAY_MAX_FRAMES: usize = 150;
-pub(super) const REPLAY_WINDOW: Duration = Duration::from_secs(11);
+/// a session stays under that, with a second spare for frames delayed in flight.
+/// Only heartbeats and pongs go out past it.
+pub(super) const PACE_MAX_FRAMES: usize = 150;
+pub(super) const PACE_WINDOW: Duration = Duration::from_secs(11);
 
 /// Timings that are not part of [`Config`]; tests shrink them.
 #[derive(Debug, Clone, Copy)]
@@ -129,17 +130,17 @@ pub(super) struct Tuning {
     /// A session must stay up this long to reset the reconnect backoff, so a
     /// server that accepts and then drops is not redialed at full speed.
     pub(super) stable_uptime: Duration,
-    /// While replaying, at most this many frames per `replay_window`.
-    pub(super) replay_max: usize,
-    pub(super) replay_window: Duration,
+    /// Replay and live frames wait once this many were sent in `pace_window`.
+    pub(super) pace_max: usize,
+    pub(super) pace_window: Duration,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
             stable_uptime: Duration::from_secs(5),
-            replay_max: REPLAY_MAX_FRAMES,
-            replay_window: REPLAY_WINDOW,
+            pace_max: PACE_MAX_FRAMES,
+            pace_window: PACE_WINDOW,
         }
     }
 }
@@ -203,6 +204,11 @@ pub(super) struct PresenceRoomState {
     /// A snapshot has arrived for this session's join, so a `presenceErr` can
     /// only refuse a later frame and the membership stands.
     pub(super) confirmed: AtomicBool,
+    /// A `presenceErr` arrived before any snapshot: not replayed, and the next
+    /// join replaces this entry.
+    pub(super) refused: AtomicBool,
+    /// Updates made so far; a waiting one that is not the latest is skipped.
+    pub(super) updates: AtomicU64,
     /// The latest such refusal, shared with the room's [`Presence`] handles.
     pub(super) update_error: UpdateError,
 }
@@ -361,10 +367,13 @@ pub(super) enum Cmd {
     Workflow(Box<QueuedWorkflow>),
     /// Join a presence room (bookkeeping already done; driver sends the wire
     /// frame only after auth, mirroring `Cmd::Subscribe`). Idempotent within a
-    /// session — deduped via the `sent_rooms` set in the session loop.
+    /// session — deduped via the `sent_rooms` set in the session loop, except
+    /// after a refusal.
     PresenceJoin {
         room: String,
         state: Option<serde_json::Value>,
+        /// Send even if the session already sent this room: it was refused.
+        again: bool,
     },
     /// Update this connection's state in a joined room. Sent only while
     /// authenticated; on a dropped session the cached state in
@@ -377,6 +386,8 @@ pub(super) enum Cmd {
         room: String,
         state: serde_json::Value,
         ttl_ms: Option<u64>,
+        /// The room's update count when this one was made.
+        update: u64,
     },
     /// Leave a presence room (bookkeeping already cleared by the caller).
     PresenceLeave { room: String },
@@ -399,8 +410,8 @@ pub(super) enum Cmd {
     Shutdown,
 }
 
-/// Send times of a session that is still replaying, held under `max` per
-/// rolling `window`.
+/// Send times of a session's frames, to hold them under `max` per rolling
+/// `window`.
 pub(super) struct Pacer {
     max: usize,
     window: Duration,
@@ -410,8 +421,8 @@ pub(super) struct Pacer {
 impl Pacer {
     pub(super) fn new(tuning: Tuning) -> Self {
         Self {
-            max: tuning.replay_max,
-            window: tuning.replay_window,
+            max: tuning.pace_max,
+            window: tuning.pace_window,
             sent: VecDeque::new(),
         }
     }

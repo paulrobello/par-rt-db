@@ -226,12 +226,17 @@ rejects the credential and after `close()`. A call already sent when the
 connection drops is rejected and never resent. The full table is in the
 `par_rt_db_client::ws` module docs.
 
-A reconnect replays subscriptions, presence rooms, change feeds and queued calls
-at no more than 150 frames in 11 s, under the server's limit of 200 in 10 s, and
-new calls wait behind a larger replay. The backoff resets only after a session
+The server closes a connection that sends more than 200 frames in 10 s, so a
+session sends at most 150 in any 11 s, replay and live calls together. Further
+frames wait in call order and go out as the window frees; heartbeat pings never
+wait, and a waiting presence update is replaced by a newer one for its room. A
+call still waiting when the connection drops goes out on the next one, and
+`close()` rejects it. The backoff resets only after a session
 has lasted 5 s. Presence updates never cut a backoff short. A `presenceErr` after
 a room's first snapshot keeps the member list and is reported by
-`Presence::update_error`. `Config::heartbeat` of zero disables the heartbeat.
+`Presence::update_error`. One before it is reported by `Presence::error`: the room
+is not replayed on reconnect and the next `presence()` call joins it afresh,
+while a snapshot that still arrives clears the error. `Config::heartbeat` of zero disables the heartbeat.
 
 ## Scheduling
 
@@ -337,8 +342,11 @@ let txn = Mutation::new().undelete("children", &id).build();
 Adding or changing an `onDelete` action (and adding the `softDelete` flag)
 is an additive schema push — runtime delete behavior only, no stored-row
 change. The TTL reaper hard-deletes expired rows even on a `softDelete`
-table and honors `onDelete` children. The `in_memory` harness mirrors all
-of this (see `src/in_memory/tests/`).
+table and honors `onDelete` children: a `restrict` child anywhere in an expired
+row's subtree keeps all of it, while a cascade over the budget keeps its partial
+progress and continues on a later sweep (see
+[TTL expiry and `onDelete` cascades](../README.md#ttl-expiry-and-ondelete-cascades)).
+The `in_memory` harness mirrors all of this (see `src/in_memory/tests/`).
 
 ## Computed fields
 

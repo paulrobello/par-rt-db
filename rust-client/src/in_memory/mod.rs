@@ -167,6 +167,15 @@ fn has_on_delete_children(schema: &SchemaDef, parent: &str) -> bool {
     })
 }
 
+/// The over-budget cascade error; see `delete_row_cascade`.
+fn over_budget(cascade_rows: &mut usize) -> RtDbError {
+    *cascade_rows = MAX_CASCADE_ROWS + 1;
+    RtDbError::new(
+        ErrorCode::Conflict,
+        format!("onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"),
+    )
+}
+
 /// Approximate cron re-fire interval for the in-memory stub. Real 5-field cron
 /// parsing is deferred to the server; the harness only needs crons to re-arm.
 pub const CRON_STEP_MS: i64 = 60_000;
@@ -1649,7 +1658,9 @@ impl InMemoryRtDbClient {
     /// - `cascade_rows` is the shared per-initiating-step budget
     ///   ([`MAX_CASCADE_ROWS`]): every stamped/deleted/nulled row plus each
     ///   initiator counts; over-budget is a `conflict`, so the txn rolls
-    ///   back atomically (via the harness's snapshot/restore path).
+    ///   back atomically (via the harness's snapshot/restore path). It leaves
+    ///   `cascade_rows` past the budget, which tells the TTL reaper to keep
+    ///   the progress.
     /// - `force_hard` (reaper) physically removes rows even on `softDelete`
     ///   tables and propagates through the recursion.
     /// - `touched` accumulates every table written, for the notify fan-out.
@@ -1667,10 +1678,7 @@ impl InMemoryRtDbClient {
             return Ok(());
         }
         if *cascade_rows >= MAX_CASCADE_ROWS {
-            return Err(RtDbError::new(
-                ErrorCode::Conflict,
-                format!("onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"),
-            ));
+            return Err(over_budget(cascade_rows));
         }
         *cascade_rows += 1;
 
@@ -1733,12 +1741,7 @@ impl InMemoryRtDbClient {
                         self.visible_child_ids(&child_table_name, &field_name, id, false);
                     for child_id in child_ids {
                         if *cascade_rows >= MAX_CASCADE_ROWS {
-                            return Err(RtDbError::new(
-                                ErrorCode::Conflict,
-                                format!(
-                                    "onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"
-                                ),
-                            ));
+                            return Err(over_budget(cascade_rows));
                         }
                         *cascade_rows += 1;
                         // `{field: null}` on the optional-id REMOVES the key
@@ -2520,8 +2523,10 @@ impl InMemoryRtDbClient {
     /// of last resort, mirroring `server/src/committer.rs::handle_reaper`).
     /// `visited` is shared across each table's sweep (a row already cascaded
     /// by an earlier expired row's cascade is skipped, not an error) while the
-    /// budget is fresh per initiating row; a per-row failure skips that row
-    /// and continues (at-least-once — it retries on the next tick). Otherwise
+    /// budget is fresh per initiating row. Expired rows go oldest first. A
+    /// failed row is skipped and retries on the next tick: an over-budget
+    /// cascade keeps what it did, so it converges over several ticks; any
+    /// other failure (a `restrict` child) undoes that row's cascade. Otherwise
     /// the bulk remove hard-deletes regardless of `soft_delete`, matching the
     /// server's unconditional bulk `DELETE`.
     fn reap_ttl(&mut self, now: i64) -> usize {
@@ -2534,7 +2539,7 @@ impl InMemoryRtDbClient {
         // when its TTL field is a JSON number strictly less than `now`; a
         // missing or non-numeric TTL field is left alone (over-approximate
         // safely: never reap a doc that might still be live).
-        let mut to_remove: Vec<(String, String)> = Vec::new();
+        let mut to_remove: Vec<(f64, String, String)> = Vec::new();
         let mut cascade_tables: Vec<String> = Vec::new();
         for (table_name, table_def) in &self.tables {
             let Some(ttl) = &table_def.ttl else {
@@ -2547,10 +2552,10 @@ impl InMemoryRtDbClient {
                 if t != table_name {
                     continue;
                 }
-                let reap = matches!(row.doc.get(&ttl.field),
-                    Some(Value::Number(n)) if n.as_f64().is_some_and(|v| v < now as f64));
-                if reap {
-                    to_remove.push((table_name.clone(), id.clone()));
+                if let Some(at) = row.doc.get(&ttl.field).and_then(Value::as_f64)
+                    && at < now as f64
+                {
+                    to_remove.push((at, table_name.clone(), id.clone()));
                 }
             }
         }
@@ -2559,8 +2564,9 @@ impl InMemoryRtDbClient {
         // `committer.rs::handle_reaper` — a row already cascaded by an earlier
         // expired row's cascade is skipped, not an error), while the budget is
         // fresh per initiating row.
-        let mut by_table: HashMap<String, Vec<String>> = HashMap::new();
-        for (table_name, id) in to_remove {
+        to_remove.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (_, table_name, id) in to_remove {
             by_table.entry(table_name).or_default().push(id);
         }
         let mut removed = 0usize;
@@ -2571,22 +2577,23 @@ impl InMemoryRtDbClient {
                 for id in ids {
                     let mut cascade_rows = 0usize;
                     let mut step_touched = Vec::new();
-                    if self
-                        .delete_row_cascade(
-                            table_name,
-                            id,
-                            &mut visited,
-                            &mut cascade_rows,
-                            true,
-                            &mut step_touched,
-                        )
-                        .is_ok()
-                    {
-                        removed += 1;
+                    let snapshot = self.snapshot_docs();
+                    let mut step_visited = visited.clone();
+                    let outcome = self.delete_row_cascade(
+                        table_name,
+                        id,
+                        &mut step_visited,
+                        &mut cascade_rows,
+                        true,
+                        &mut step_touched,
+                    );
+                    if outcome.is_ok() || cascade_rows > MAX_CASCADE_ROWS {
+                        removed += usize::from(outcome.is_ok());
+                        visited = step_visited;
                         touched.extend(step_touched);
+                    } else {
+                        self.restore_docs(snapshot);
                     }
-                    // A per-row failure skips the row (at-least-once: it
-                    // remains expired and retries on the next tick).
                 }
                 continue;
             }
