@@ -661,6 +661,14 @@ or `[]` (no restriction). `field` must be declared and written by the
 caller: not computed, `autoIncrementField` or `updatedAtField`. If a later schema push makes it
 one of those, or drops it, inserts on that table are refused.
 
+Rules compare strings, so mint and `PATCH` also refuse a `field` whose declared type can never
+hold one (`number`, `boolean`, `null`, `array`, `object`, `record`, `vector`, and wrappers of
+only those) and any listed value the type cannot hold (another literal, a non-canonical
+`int64`, a malformed `id` or `bytes`). `string`, `int64`, `id`, `bytes`, `any`, string literals
+and `optional` or `union` types that admit one of these are accepted. A rule already stored on
+a token is not rechecked until a `PATCH` sets its `tables` or `insertValues`; an unsatisfiable
+one refuses every insert.
+
 A table rename carries its rule and a drop removes it. A token whose rule names a table
 missing from its `tables` (left behind by an earlier server version, or by a `PATCH` racing a
 rename or another `PATCH`) is

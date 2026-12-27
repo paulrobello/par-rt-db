@@ -877,3 +877,121 @@ async fn rules_without_a_table_list_are_refused_with_their_own_message() {
         assert_eq!(body["message"], want, "{patch}");
     }
 }
+
+/// IMP-098: a rule compares strings, so a field or value the schema can never
+/// accept a string for is refused at mint and PATCH.
+#[tokio::test]
+async fn a_rule_no_string_value_can_satisfy_is_refused_at_mint_and_patch() {
+    let number = || json!({ "type": "number" });
+    let opt = |inner: Value| json!({ "type": "optional", "inner": inner });
+    let union = |variants: Value| json!({ "type": "union", "variants": variants });
+    let lit = |value: Value| json!({ "type": "literal", "value": value });
+    let id = "0123456789abcdef0123456789abcdef";
+    // (field, type, rule values)
+    let refused = [
+        ("num", number(), "5"),
+        ("flag", json!({ "type": "boolean" }), "true"),
+        ("nil", json!({ "type": "null" }), "null"),
+        ("list", json!({ "type": "array", "element": string() }), "a"),
+        ("obj", json!({ "type": "object", "fields": {} }), "a"),
+        ("map", json!({ "type": "record", "value": string() }), "a"),
+        ("vec", json!({ "type": "vector", "dimensions": 2 }), "a"),
+        ("opt_num", opt(number()), "5"),
+        (
+            "num_or_null",
+            union(json!([number(), { "type": "null" }])),
+            "5",
+        ),
+        ("lit_num", lit(json!(5)), "5"),
+        ("lit_str", lit(json!("a")), "b"),
+        ("big_bad", json!({ "type": "int64" }), "007"),
+        ("ref_bad", json!({ "type": "id", "table": "events" }), "a"),
+        ("blob_bad", json!({ "type": "bytes" }), "!"),
+    ];
+    let accepted = [
+        ("text", string(), "a"),
+        ("big", json!({ "type": "int64" }), "7"),
+        ("ref", json!({ "type": "id", "table": "events" }), id),
+        ("blob", json!({ "type": "bytes" }), "YQ=="),
+        ("free", json!({ "type": "any" }), "a"),
+        ("opt_text", opt(string()), "a"),
+        ("num_or_text", union(json!([number(), string()])), "a"),
+        (
+            "kind",
+            union(json!([lit(json!("a")), lit(json!("b"))])),
+            "b",
+        ),
+    ];
+    let fields: serde_json::Map<String, Value> = refused
+        .iter()
+        .chain(&accepted)
+        .map(|(field, ty, _)| (field.to_string(), ty.clone()))
+        .collect();
+    let h = harness(json!({ "tables": { "events": { "fields": fields } } })).await;
+    let (token_id, _) = h.mint(json!({ "tables": ["events"] })).await;
+
+    let try_rule = async |field: &str, value: &str| {
+        let rules = json!({ "events": { "field": field, "values": [value] } });
+        let minted = split(
+            admin_post(
+                h.addr,
+                "/admin/mint-token",
+                json!({ "db": h.db, "name": "t", "tables": ["events"], "insertValues": rules }),
+            )
+            .await,
+        )
+        .await;
+        let patched = split(
+            reqwest::Client::new()
+                .patch(format!("http://{}/admin/token/{token_id}", h.addr))
+                .bearer_auth("test-admin-key")
+                .json(&json!({ "insertValues": rules }))
+                .send()
+                .await
+                .expect("patch"),
+        )
+        .await;
+        [minted, patched]
+    };
+    for (field, ty, value) in &refused {
+        for (status, body) in try_rule(field, value).await {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(message.contains(&format!("{field:?}")), "{field}: {body}");
+            assert!(
+                message.contains(ty["type"].as_str().expect("tag")),
+                "{field}: {body}"
+            );
+        }
+    }
+    for (field, _, value) in &accepted {
+        for (status, body) in try_rule(field, value).await {
+            assert_eq!(status, StatusCode::OK, "{field}: {body}");
+        }
+    }
+}
+
+/// IMP-098: a token stored with such a rule by an earlier version still
+/// authenticates and still cannot insert.
+#[tokio::test]
+async fn a_stored_unsatisfiable_rule_still_fails_closed() {
+    let h = harness(json!({ "tables": { "events": {
+        "fields": { "kind": { "type": "number" } }
+    } } }))
+    .await;
+    let (id, token) = h.mint(json!({ "tables": ["events"] })).await;
+    set_stored_rules(
+        &h,
+        &id,
+        Some(json!({ "events": { "field": "kind", "values": ["5"] } })),
+    )
+    .await;
+    let (status, body) = h
+        .api(
+            "/api/mutate",
+            &token,
+            json!({ "txn": { "steps": [insert_step("events", json!({ "kind": 5 }))] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}

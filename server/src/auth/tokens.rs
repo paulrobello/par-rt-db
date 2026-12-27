@@ -188,8 +188,38 @@ pub async fn validate_token_restrictions(
                 "insertValues for table {table:?} must list at least one value"
             )));
         }
+        // A rule matches strings only. Stored rules are not rechecked: an
+        // unsatisfiable one refuses every insert.
+        if let Some(ty) = table_def(table).and_then(|def| def.fields.get(&rule.field)) {
+            if !crate::schema::admits_string(ty) {
+                return Err(RtDbError::bad_request(format!(
+                    "insertValues field {:?} of table {table:?} can never hold a string: \
+                     its declared type is {}",
+                    rule.field,
+                    declared_type(ty)
+                )));
+            }
+            if let Some(value) = rule.values.iter().find(|value| {
+                !crate::schema::validate_value(ty, &serde_json::Value::String((*value).clone()))
+            }) {
+                return Err(RtDbError::bad_request(format!(
+                    "insertValues value {value:?} can never be held by field {:?} of table \
+                     {table:?}: its declared type is {}",
+                    rule.field,
+                    declared_type(ty)
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+/// `ty` as its schema JSON, for a refusal message.
+fn declared_type(ty: &crate::schema::FieldType) -> String {
+    serde_json::to_string(ty).unwrap_or_else(|error| {
+        tracing::error!(%error, "serialize field type");
+        "(unprintable)".to_string()
+    })
 }
 
 /// The legacy mint, preserved byte-identically for existing callers: no

@@ -112,6 +112,28 @@ fn is_valid_base64(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether some JSON string is a valid value of `ty`. Exhaustive, so a new
+/// type has to be classified.
+pub(crate) fn admits_string(ty: &FieldType) -> bool {
+    match ty {
+        FieldType::String
+        | FieldType::Id { .. }
+        | FieldType::Int64
+        | FieldType::Bytes
+        | FieldType::Any => true,
+        FieldType::Literal { value } => value.is_string(),
+        FieldType::Optional { inner } => admits_string(inner),
+        FieldType::Union { variants } => variants.iter().any(admits_string),
+        FieldType::Number
+        | FieldType::Boolean
+        | FieldType::Null
+        | FieldType::Array { .. }
+        | FieldType::Object { .. }
+        | FieldType::Record { .. }
+        | FieldType::Vector { .. } => false,
+    }
+}
+
 /// Validate a single value against a type (recursive; used by validate_doc and patch).
 pub fn validate_value(ty: &FieldType, value: &serde_json::Value) -> bool {
     match ty {
