@@ -11,6 +11,7 @@ use crate::db::{new_id, now_ms, validate_db_name};
 use crate::dsl::StepTableExt;
 use crate::error::RtDbError;
 use crate::protocol::{ScheduleKind, ScheduleStatus, ScheduleWhen};
+use std::ops::ControlFlow;
 
 /// Parses a cron expression with a superset of the grammar croner 2.x accepted
 /// by default: exactly 5 fields (croner 4's default would also accept 6-field
@@ -930,13 +931,11 @@ pub async fn claim_due_with_epoch(
 ) -> Result<Vec<ClaimedJob>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    // A quiesce holds the key until release, so refuse before waiting on it.
+    let generation = crate::txn::admit_unquiesced(pool, db).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(crate::db::quiesce_key(db))
-        .execute(&mut *tx)
-        .await?;
+    crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
     crate::db::ensure_admission_epoch(&mut tx, db, admission_epoch).await?;
-    crate::db::ensure_quiesce_open(&mut tx, db).await?;
     // Column order matches the RETURNING list below.
     type ClaimRow = (
         String,
@@ -1554,11 +1553,25 @@ pub async fn wait_scheduler_ready(db: &str, timeout: std::time::Duration) -> boo
 /// costs an occasional early wake).
 const MAX_SLEEP: Duration = Duration::from_secs(2);
 
-/// Waits out a failed claim, returning early when the committer is gone.
-async fn back_off(committer_tx: &Sender<CommitterRequest>) {
+/// Waits out a failed claim. Breaks once the committer is gone: due rows keep
+/// the loop from reaching its other exit check.
+async fn back_off(committer_tx: &Sender<CommitterRequest>) -> ControlFlow<()> {
     tokio::select! {
-        _ = tokio::time::sleep(MAX_SLEEP) => {}
-        _ = committer_tx.closed() => {}
+        _ = tokio::time::sleep(MAX_SLEEP) => ControlFlow::Continue(()),
+        _ = committer_tx.closed() => ControlFlow::Break(()),
+    }
+}
+
+/// A quiesced database refuses every claim until release, which is expected.
+fn log_claim_error(db: &str, table: &str, err: &RtDbError) {
+    match err.code {
+        crate::error::ErrorCode::ReadOnly => {
+            tracing::debug!(db, table, "scheduler: claim skipped, database quiesced")
+        }
+        crate::error::ErrorCode::Conflict => {
+            tracing::warn!(db, table, "scheduler: claim timed out; retrying")
+        }
+        _ => tracing::error!(db, table, error = %err, "scheduler: claim_due failed"),
     }
 }
 
@@ -1656,6 +1669,8 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                 }
             }
         }
+        // One back-off per pass, so both tables are polled once per interval.
+        let mut claim_failed = false;
         if claim_sched {
             let admission_epoch = match crate::db::admission_epoch(&pool).await {
                 Ok(epoch) => epoch,
@@ -1687,9 +1702,9 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                             tracing::info!(db = %db, "scheduler: database removed, exiting");
                             return;
                         }
-                        tracing::error!(db = %db, error = %err, "scheduler: claim_due failed");
-                        back_off(&committer_tx).await;
-                        continue;
+                        log_claim_error(&db, "scheduled_txns", &err);
+                        claim_failed = true;
+                        Vec::new()
                     }
                 };
             for job in claimed {
@@ -1736,8 +1751,10 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                         tracing::info!(db = %db, "scheduler: database removed, exiting");
                         return;
                     }
-                    tracing::error!(db = %db, error = %err, "scheduler: workflows claim_due failed");
-                    back_off(&committer_tx).await;
+                    #[cfg(any(test, feature = "test-support"))]
+                    trace_scheduler(&db, format!("claim_error {err:?}"));
+                    log_claim_error(&db, "workflows", &err);
+                    claim_failed = true;
                     Vec::new()
                 }
             };
@@ -1751,6 +1768,9 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     return;
                 }
             }
+        }
+        if claim_failed && back_off(&committer_tx).await.is_break() {
+            return;
         }
     }
 }

@@ -69,7 +69,7 @@ references in server entries are relative to `server/src/`.
 - **Offsite backup script** skips and reports a dump dated in the future, reports a failed prune, reads the whole dump before copying it, and refuses to run twice at once or into another deployment's directory.
 - **Invalid cursors and snapshots** no longer return parser text.
 - **Quiesced databases stay unchanged**: schema push, migrate, restore, import, and schedule and workflow changes used to go through, and the retention trim removed change log rows.
-- **A quiesce no longer fails work the server had just claimed**: a one-shot job ended in error for good, a recurring job skipped a run and a workflow spent a retry. The work now runs after release.
+- **A quiesce no longer fails work the server had just claimed**: a one-shot job ended in error for good, a recurring job skipped a run and a workflow spent a retry. The work now runs after release. The scheduler of a quiesced database also no longer holds a database connection until release.
 - **Change feed pages no longer load hundreds of large documents at once** on the server. `rtdb changes --follow` catches up without pausing between pages and waits out a rate limit, and the dashboard document history scans up to 5000 ops however the pages are cut.
 - **Presence after an early error**: a `presenceErr` before the first member list can answer an update instead of the join. Clients no longer lose or strand the membership then, a refused room can be joined again, and in TypeScript and Python earlier handles keep receiving members.
 - **Python retries a subscription** refused with `RATE_LIMITED` or `INTERNAL`, with backoff.

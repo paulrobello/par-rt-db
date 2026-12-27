@@ -523,13 +523,11 @@ pub async fn claim_due_with_epoch(
 ) -> Result<Vec<WorkflowRow>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    // A quiesce holds the key until release, so refuse before waiting on it.
+    let generation = crate::txn::admit_unquiesced(pool, db).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(crate::db::quiesce_key(db))
-        .execute(&mut *tx)
-        .await?;
+    crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
     crate::db::ensure_admission_epoch(&mut tx, db, admission_epoch).await?;
-    crate::db::ensure_quiesce_open(&mut tx, db).await?;
     let rows: Vec<ClaimRow> = sqlx::query_as(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".workflows
              SET status = 'running', started_at = COALESCE(started_at, $2), updated_at = $2

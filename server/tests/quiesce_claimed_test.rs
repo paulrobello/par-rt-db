@@ -177,12 +177,16 @@ async fn claimed_one_shot_runs_once_after_release() -> anyhow::Result<()> {
     assert_eq!(row["last_error"], Value::Null, "{row}");
     assert_eq!(f.items("job").await?, 0);
     // The row stays due, so a refused claim must not spin.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Longer than the scheduler's poll, so at least one claim is refused.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let refused = scheduler::test_scheduler_trace(&f.db)
         .iter()
         .filter(|event| event.starts_with("claim_error"))
         .count();
-    assert!(refused <= 2, "{refused} refused claims in 500 ms");
+    assert!(
+        (1..=3).contains(&refused),
+        "{refused} refused claims in 3 s"
+    );
     f.release().await?;
     f.wait("scheduled_txns", &id, Value::is_null).await?;
     assert_eq!(f.items("job").await?, 1);
@@ -269,5 +273,157 @@ async fn workflow_quiesced_at_a_later_step_resumes_there() -> anyhow::Result<()>
         .await?;
     assert_eq!(f.items("first").await?, 1);
     assert_eq!(f.items("second").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quiesce_with_due_work_leaves_the_pool_free() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let job = f
+        .api(
+            "/api/schedule",
+            json!({"db": f.db, "when": {"type": "afterMs", "ms": 1500},
+                   "txn": insert_txn("job")}),
+        )
+        .await?;
+    let job = job["id"].as_str().unwrap_or_default().to_string();
+    let run = f
+        .api(
+            "/api/workflows",
+            json!({"db": f.db, "spec": {"name": "w", "steps": [
+                {"sleepBeforeMs": 1500, "txn": insert_txn("step")}]}}),
+        )
+        .await?;
+    let run = run["id"].as_str().unwrap_or_default().to_string();
+    let generation = f.state.realtime.committers.quiesce(&f.db).await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for _ in 0..5 {
+        let query = sqlx::query("SELECT 1").execute(&f.state.pool);
+        tokio::time::timeout(Duration::from_secs(2), query).await??;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let refused = scheduler::test_scheduler_trace(&f.db)
+        .iter()
+        .filter(|event| event.starts_with("claim_error"))
+        .count();
+    assert!(
+        (1..=4).contains(&refused),
+        "{refused} refused claims in 5 s"
+    );
+    assert_eq!(f.items("job").await? + f.items("step").await?, 0);
+    f.state
+        .realtime
+        .committers
+        .unquiesce(&f.db, generation)
+        .await?;
+    f.wait("scheduled_txns", &job, Value::is_null).await?;
+    f.wait("workflows", &run, |row| row["status"] == "success")
+        .await?;
+    assert_eq!(f.items("job").await?, 1);
+    assert_eq!(f.items("step").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retired_committer_ends_the_scheduler_of_a_quiesced_database() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = crate::quiesce_schema_test::empty_db(&state).await?;
+    let pool = state.pool.clone();
+    scheduler::ensure_table(&pool, &db).await?;
+    let txn = serde_json::from_value(json!({"steps": []}))?;
+    scheduler::insert(
+        &pool, &db, "oneshot", 1, &txn, None, None, None, false, None, None,
+    )
+    .await?;
+    let generation = state.realtime.committers.quiesce(&db).await?;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(scheduler::run_scheduler(pool, db.to_string(), tx));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    state.realtime.committers.unquiesce(&db, generation).await?;
+    Ok(())
+}
+
+/// The claim itself deletes the job, as a cancel landing before the write does.
+#[tokio::test]
+async fn a_job_cancelled_after_its_claim_stays_cancelled() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.quiesce_on("scheduled_txns", "NEW.status = 'running'", true)
+        .await?;
+    let schema = pg_schema(&f.db);
+    f.execute(format!(
+        "CREATE FUNCTION \"{schema}\".cancel() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM \"{schema}\".scheduled_txns WHERE id = NEW.id; RETURN NEW; END $$;
+         CREATE TRIGGER zz_cancel AFTER UPDATE ON \"{schema}\".scheduled_txns
+           FOR EACH ROW WHEN (NEW.status = 'running') EXECUTE FUNCTION \"{schema}\".cancel()"
+    ))
+    .await?;
+    let id = f.schedule_once().await?;
+    f.wait_released("scheduled_txns", &id).await?;
+    f.release().await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(f.row("scheduled_txns", &id).await?, Value::Null);
+    assert_eq!(f.items("job").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_released_workflow_keeps_its_used_attempts() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.quiesce_on("workflows", "NEW.status = 'running'", true)
+        .await?;
+    let body = f
+        .api(
+            "/api/workflows",
+            json!({"db": f.db, "spec": {"name": "w", "steps": [
+                {"sleepBeforeMs": 1500, "txn": insert_txn("step"), "retry": {"maxAttempts": 3}}]}}),
+        )
+        .await?;
+    let id = body["id"].as_str().unwrap_or_default();
+    f.execute(format!(
+        "UPDATE \"{}\".workflows SET attempts = 2",
+        pg_schema(&f.db)
+    ))
+    .await?;
+    let row = f.wait_released("workflows", id).await?;
+    assert_eq!(row["status"], "pending", "{row}");
+    assert_eq!(row["attempts"], 2, "{row}");
+    f.release().await?;
+    f.wait("workflows", id, |row| row["status"] == "success")
+        .await?;
+    assert_eq!(f.items("step").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn claimed_cron_job_keeps_its_fire() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.quiesce_on("scheduled_txns", "NEW.status = 'running'", true)
+        .await?;
+    let due = db::now_ms() - 1000;
+    let txn = serde_json::from_value(insert_txn("job"))?;
+    let id = scheduler::insert(
+        &f.state.pool,
+        &f.db,
+        "cron",
+        due,
+        &txn,
+        Some("0 0 1 1 *"),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .await?;
+    let row = f.wait_released("scheduled_txns", &id).await?;
+    assert_eq!(row["status"], "pending", "{row}");
+    assert_eq!(row["due_at"], due, "{row}");
+    assert_eq!(row["fired_count"], 0, "{row}");
+    f.release().await?;
+    f.wait("scheduled_txns", &id, |row| row["fired_count"] == 1)
+        .await?;
+    assert_eq!(f.items("job").await?, 1);
     Ok(())
 }
