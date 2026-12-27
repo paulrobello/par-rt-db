@@ -68,6 +68,12 @@ type TokenProvider func(ctx context.Context) (string, error)
 // Calls waiting for a reply when the connection drops fail with
 // ErrConnectionLost; they are not re-sent on the new connection.
 //
+// The server closes a connection that sends more than 200 frames in 10 s, so
+// once 150 frames went out in the last 11 s further calls wait, in call order,
+// until the window frees. Heartbeats never wait. A waiting call honours its
+// context, and one still waiting when the connection drops fails with an error
+// matching ErrConnectionLost that says it was not sent.
+//
 // A call whose context ends returns the context's error at once. Its frame may
 // already be on the way to the server, so retry a Mutate only with an
 // idempotency key.
@@ -119,6 +125,14 @@ type Client struct {
 	presenceMu    sync.Mutex
 	presenceJoins map[string]wire.JSONValue
 	presenceFolds map[string]*presenceFold
+	// presenceHolders lists who keeps each room joined (nameHolder or a
+	// PresenceJoin's token); presenceWriter is who set its current state.
+	presenceHolders map[string]map[uint64]bool
+	presenceWriter  map[string]uint64
+	presenceToken   uint64
+	// presenceRefused marks rooms whose join may have been refused: kept, so
+	// they can be left, but not replayed.
+	presenceRefused map[string]bool
 	// presenceConfirmed holds the rooms whose join the server has answered
 	// with a snapshot on this session; presenceFailed is the app's callback.
 	presenceConfirmed map[string]bool
@@ -406,7 +420,7 @@ func (c *Client) manager(ctx context.Context) {
 			c.heartbeatLoop(hbCtx, tr, &lastInbound)
 		}()
 		replayDone := make(chan struct{})
-		if sess.replaying {
+		if sess.replay {
 			go func() {
 				defer close(replayDone)
 				c.replay(hbCtx, sess, tr)
@@ -695,10 +709,6 @@ func (c *Client) queue(ctx context.Context, send func() error) error {
 		return err
 	}
 	s := c.currentSession()
-	if s != nil {
-		s.enter()
-		defer s.leave()
-	}
 	// Close can leave the gate held by a replay that never started
 	select {
 	case c.gate <- struct{}{}:
@@ -710,10 +720,7 @@ func (c *Client) queue(ctx context.Context, send func() error) error {
 	defer c.gate.Unlock()
 	if s == nil {
 		// a connection may have been published while this call waited
-		if s = c.currentSession(); s != nil {
-			s.enter()
-			defer s.leave()
-		}
+		s = c.currentSession()
 	}
 	if s != nil {
 		// a call made on a connection that has since dropped is not re-sent

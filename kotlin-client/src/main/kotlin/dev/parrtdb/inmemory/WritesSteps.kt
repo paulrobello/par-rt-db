@@ -16,6 +16,10 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+/** Told apart from a restrict conflict by type: the TTL reaper keeps the work done before the limit. */
+internal class CascadeBudgetExceeded :
+    RtDbException(ErrorCode.CONFLICT, "onDelete cascade exceeds the limit of $MAX_CASCADE_ROWS rows")
+
 /** The shared onDelete cascade budget for one initiating delete (or one by-query step). */
 internal class CascadeBudget(var rows: Int = 0)
 
@@ -123,7 +127,7 @@ internal fun deleteRowCascade(
     val tableDef = requireTable(s, tableName)
     val key = RowKey(tableName, id)
     if (!visited.add(key)) return
-    if (budget.rows >= MAX_CASCADE_ROWS) throw RtDbException(ErrorCode.CONFLICT, "onDelete cascade exceeds the limit of $MAX_CASCADE_ROWS rows")
+    if (budget.rows >= MAX_CASCADE_ROWS) throw CascadeBudgetExceeded()
     budget.rows++
     if (tableDef.softDelete && !forceHard) {
         doSoftDelete(s, tableName, id)
@@ -158,7 +162,7 @@ internal fun deleteRowCascade(
             OnDeleteAction.SetNull ->
                 for (childId in visibleChildIds(s, p.childTable, p.fieldName, id, false)) {
                     if (budget.rows >= MAX_CASCADE_ROWS) {
-                        throw RtDbException(ErrorCode.CONFLICT, "onDelete cascade exceeds the limit of $MAX_CASCADE_ROWS rows")
+                        throw CascadeBudgetExceeded()
                     }
                     budget.rows++
                     doPatch(s, p.childDef, p.childTable, childId, JsonObject(mapOf(p.fieldName to JsonNull)))

@@ -163,4 +163,6 @@ final class CascadeContext {
     var visited: Set<String> = []
     var rows = 0
     var touched: Set<String> = []
+    /// Set when the row budget, not a restrict child, stopped the cascade.
+    var overBudget = false
 }

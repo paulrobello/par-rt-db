@@ -390,7 +390,7 @@ func TestLargeReplayIsPacedUnderTheRateLimit(t *testing.T) {
 		}
 	})
 	c := NewClient(url, "d1", rvTok, WithBackoff(10*time.Millisecond, 10*time.Millisecond), WithHeartbeat(150*time.Millisecond))
-	c.replayWindow = 500 * time.Millisecond
+	c.replayWindow = 20 * time.Millisecond
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -405,6 +405,7 @@ func TestLargeReplayIsPacedUnderTheRateLimit(t *testing.T) {
 		}
 		handles[i] = h
 	}
+	setWindow(c, 500*time.Millisecond)
 	close(drop)
 	for sessions.Load() < 2 || c.current() == nil {
 		time.Sleep(time.Millisecond)
@@ -454,7 +455,7 @@ func TestQueuedCallFailsWhenItsSessionDrops(t *testing.T) {
 		}
 	})
 	c := NewClient(url, "d1", rvTok, WithBackoff(10*time.Millisecond, 10*time.Millisecond))
-	c.replayWindow = time.Hour
+	c.replayWindow = 50 * time.Millisecond
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -464,6 +465,7 @@ func TestQueuedCallFailsWhenItsSessionDrops(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	setWindow(c, time.Hour)
 	first := c.current()
 	close(drop)
 	for tr := c.current(); tr == nil || tr == first; tr = c.current() {
@@ -564,7 +566,8 @@ func r8Stalled(t *testing.T, window time.Duration) (*Client, chan map[string]any
 		}
 	})
 	c := NewClient(url, "d1", rvTok, WithBackoff(10*time.Millisecond, 10*time.Millisecond), WithHeartbeat(0))
-	c.replayWindow = window
+	// the first session's window stays short so it fills without waiting long
+	c.replayWindow = 50 * time.Millisecond
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -575,9 +578,10 @@ func r8Stalled(t *testing.T, window time.Duration) (*Client, chan map[string]any
 			t.Fatal(err)
 		}
 	}
+	setWindow(c, window)
 	close(drop)
 	conn := r8Next(t, conns)
-	for range replayFrameLimit - pingReserve {
+	for range frameLimit {
 		r8Next(t, frames)
 	}
 	return c, frames, conn
@@ -668,4 +672,11 @@ func TestFeedDeliveryDoesNotWaitForTheReplay(t *testing.T) {
 			t.Fatalf("batch %d stuck behind the replay", seq)
 		}
 	}
+}
+
+// setWindow changes the pacing window of the connections made from now on.
+func setWindow(c *Client, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.replayWindow = d
 }

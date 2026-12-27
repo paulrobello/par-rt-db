@@ -908,8 +908,7 @@ public final class InMemoryRtDbClient: MigrationStore {
     /// through the same atomic path as `mutate`; advances due workflow runs
     /// (FM-29); reaps expired TTL documents (FM-33-aware hard delete). Pass
     /// `nowMs` to drive the clock deterministically. Returns the count of
-    /// documents reaped (store.ts `tick` — whose reaper cascade can throw here
-    /// too, exactly like the TS propagates it out of `tick`).
+    /// documents reaped (store.ts `tick`).
     @discardableResult
     public func tick(nowMs: Int64? = nil) throws -> Int {
         let now = nowMs ?? nowFn()
@@ -968,41 +967,60 @@ public final class InMemoryRtDbClient: MigrationStore {
             run.updatedAt = now
             advanceWorkflow(run, now: now)
         }
-        return try reapTtl(now)
+        return reapTtl(now)
+    }
+
+    /// Ids of the rows whose `field` is a number strictly less than `now`.
+    private func expiredIds(_ tableName: String, _ field: String, _ now: Int64) -> [String] {
+        rowStore(tableName).rows.values.filter { row in
+            switch row.doc[field] {
+            case let .int(int)?: int < now
+            case let .double(double)?: double < Double(now)
+            default: false
+            }
+        }.map(\.id).sorted()
     }
 
     /// Removes documents whose TTL field value is a number strictly less than
-    /// `now` (store.ts `reapTtl`). The reaper always HARD-deletes — even rows
-    /// on a softDelete table — expanding onDelete cascades with one shared
-    /// visited set and budget across the sweep. Returns the count removed.
-    private func reapTtl(_ now: Int64) throws -> Int {
+    /// `now` (store.ts `reapTtl`). The reaper always HARD-deletes, even rows on
+    /// a softDelete table. Each expiry is its own transaction with its own
+    /// cascade budget, as on the server: one blocked by a restrict child is
+    /// rolled back and left for the next tick, while an over-budget cascade
+    /// keeps the work done before the limit. Returns the count removed.
+    private func reapTtl(_ now: Int64) -> Int {
         guard let schema else { return 0 }
         var removed = 0
-        let context = CascadeContext()
-        // Key snapshot: deleteRowCascade's lazy row-store creation may insert
-        // into `tables` mid-sweep.
-        for tableName in Array(tables.keys) {
+        var touched: Set<String> = []
+        for tableName in tables.keys.sorted() {
             guard let ttl = schema.tables[tableName]?.ttl else { continue }
-            let store = rowStore(tableName)
-            for row in Array(store.rows.values) {
-                guard let value = row.doc[ttl.field] else { continue }
-                var expired = false
-                if case let .int(int) = value, int < now {
-                    expired = true
+            let cascades = schema.tables.values.contains { child in
+                child.fields.values.contains { onDeleteRef($0, tableName) != nil }
+            }
+            var visited: Set<String> = []
+            for id in expiredIds(tableName, ttl.field, now) {
+                // An earlier cascade may already have removed this row, and a
+                // rollback replaces the row store.
+                guard rowStore(tableName).rows[id] != nil else { continue }
+                let snapshot = cascades ? snapshotTables() : nil
+                let context = CascadeContext()
+                context.visited = visited
+                do {
+                    try deleteRowCascade(tableName, id, context, forceHard: true)
+                    removed += 1
+                } catch {
+                    if !context.overBudget {
+                        if let snapshot {
+                            restoreTables(snapshot)
+                        }
+                        continue
+                    }
                 }
-                if case let .double(double) = value, double < Double(now) {
-                    expired = true
-                }
-                guard expired else { continue }
-                // An earlier expiry's cascade may already have removed this
-                // row (live-map check, not the iteration snapshot).
-                guard store.rows[row.id] != nil else { continue }
-                try deleteRowCascade(tableName, row.id, context, forceHard: true)
-                removed += 1
+                visited = context.visited
+                touched.formUnion(context.touched)
             }
         }
-        if !context.touched.isEmpty {
-            notifySubs(context.touched)
+        if !touched.isEmpty {
+            notifySubs(touched)
         }
         return removed
     }
@@ -1494,6 +1512,7 @@ public final class InMemoryRtDbClient: MigrationStore {
         }
         context.visited.insert(key)
         if context.rows >= InMemoryLimits.maxCascadeRows {
+            context.overBudget = true
             throw RtDbError(
                 code: .conflict,
                 message: "onDelete cascade exceeds the limit of \(InMemoryLimits.maxCascadeRows) rows"
@@ -1505,7 +1524,8 @@ public final class InMemoryRtDbClient: MigrationStore {
         let schema = try requireSchema()
         let tableDef = try requireTable(tableName)
         let row = rowStore(tableName).rows[id]
-        guard let row, !(tableDef.softDelete && row.deletedAt != nil) else {
+        // The reaper also collects rows that were already soft-deleted.
+        guard let row, forceHard || !(tableDef.softDelete && row.deletedAt != nil) else {
             throw RtDbError(code: .notFound, message: "document '\(id)' not found")
         }
 
@@ -1517,7 +1537,7 @@ public final class InMemoryRtDbClient: MigrationStore {
             return
         }
 
-        for childTableName in schema.tables.keys {
+        for childTableName in schema.tables.keys.sorted() {
             let childTableDef = schema.tables[childTableName]!
             for (fieldName, fieldTy) in childTableDef.fields {
                 guard let action = onDeleteRef(fieldTy, tableName) else { continue }
@@ -1541,6 +1561,7 @@ public final class InMemoryRtDbClient: MigrationStore {
                     // stamp when it declares one.
                     for childId in childIds {
                         if context.rows >= InMemoryLimits.maxCascadeRows {
+                            context.overBudget = true
                             throw RtDbError(
                                 code: .conflict,
                                 message: "onDelete cascade exceeds the limit of "

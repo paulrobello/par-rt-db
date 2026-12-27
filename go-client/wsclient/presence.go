@@ -397,9 +397,18 @@ type presenceFold struct {
 func (c *Client) recordJoin(room string, state wire.JSONValue) {
 	c.presenceMu.Lock()
 	defer c.presenceMu.Unlock()
+	c.recordJoinLocked(room, state)
+}
+
+func (c *Client) recordJoinLocked(room string, state wire.JSONValue) {
 	if c.presenceJoins == nil {
 		c.presenceJoins = map[string]wire.JSONValue{}
 		c.presenceFolds = map[string]*presenceFold{}
+	}
+	if c.presenceHolders == nil {
+		c.presenceHolders = map[string]map[uint64]bool{}
+		c.presenceWriter = map[string]uint64{}
+		c.presenceRefused = map[string]bool{}
 	}
 	c.presenceJoins[room] = state
 	c.presenceFolds[room] = &presenceFold{}
@@ -416,16 +425,15 @@ func (c *Client) confirmPresence(room string) {
 		c.presenceConfirmed = map[string]bool{}
 	}
 	c.presenceConfirmed[room] = true
+	delete(c.presenceRefused, room)
 }
 
-// presenceError reports a presenceErr. While the join is unconfirmed it is the
-// join that was refused, so the room is forgotten; afterwards the membership
-// still stands on the server and the fold is kept.
+// presenceError reports a presenceErr. Before the first snapshot it may answer
+// the join or an update sent behind it, so the room is only marked.
 func (c *Client) presenceError(m wire.ServerPresenceErr) {
 	c.presenceMu.Lock()
-	if !c.presenceConfirmed[m.Room] {
-		delete(c.presenceJoins, m.Room)
-		delete(c.presenceFolds, m.Room)
+	if _, joined := c.presenceJoins[m.Room]; joined && !c.presenceConfirmed[m.Room] {
+		c.presenceRefused[m.Room] = true
 	}
 	fn := c.presenceFailed
 	c.presenceMu.Unlock()
@@ -434,9 +442,10 @@ func (c *Client) presenceError(m wire.ServerPresenceErr) {
 	}
 }
 
-// OnPresenceError registers a callback for presenceErr frames. A refused join
-// (no member list received yet) also ends the room: join again to retry. A
-// later error, such as a rate-limited update, leaves the room joined. The
+// OnPresenceError registers a callback for presenceErr frames. The room stays
+// registered and LeavePresence still leaves it. An error before the first member
+// list may mean the join was refused: such a room is not rejoined after a
+// reconnect unless a member list arrives, and joining again retries it. The
 // callback runs on the read goroutine, so it must not call Close or wait for a
 // reply.
 func (c *Client) OnPresenceError(fn func(room string, err *rtdberrors.RtDbError)) {
@@ -461,7 +470,7 @@ func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) e
 			c.presenceMu.Lock()
 			defer c.presenceMu.Unlock()
 			state, joined := c.presenceJoins[room]
-			if !joined {
+			if !joined || c.presenceRefused[room] {
 				return nil
 			}
 			c.presenceFolds[room] = &presenceFold{}
@@ -478,55 +487,143 @@ func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) e
 	return nil
 }
 
+// nameHolder is the claim of every join made through JoinPresence.
+const nameHolder uint64 = 0
+
 // JoinPresence joins a room with a state blob; presenceSnapshot frames
 // arrive for every member change, presenceDelta frames (protocol v3+) for
 // later increments. The room is re-joined after every reconnect until
 // LeavePresence; a join that returns an error is not.
 func (c *Client) JoinPresence(ctx context.Context, room string, state wire.JSONValue) error {
-	frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+	token, err := c.joinRoom(ctx, room, state)
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	c.presenceMu.Lock()
-	previous, rejoin := c.presenceJoins[room]
-	fold := c.presenceFolds[room]
-	c.presenceMu.Unlock()
-	// record before sending so an immediate reply finds the fold
-	c.recordJoin(room, state)
-	if err := c.sendFrame(ctx, frame); err != nil {
-		c.presenceMu.Lock()
-		if rejoin {
-			c.presenceJoins[room] = previous
-		} else {
-			delete(c.presenceJoins, room)
-		}
-		// the server never saw this join, so later deltas still apply to
-		// the old member list
-		if fold != nil {
-			c.presenceFolds[room] = fold
-		} else {
-			delete(c.presenceFolds, room)
-		}
-		c.presenceMu.Unlock()
-		// the caller gave up mid-write, so the join may still arrive
-		if !rejoin && ctx.Err() != nil {
-			go c.releaseRoom(room)
-		}
-		return err
+	defer c.presenceMu.Unlock()
+	if holders := c.presenceHolders[room]; holders[token] {
+		delete(holders, token)
+		holders[nameHolder] = true
 	}
 	return nil
 }
 
-// LeavePresence leaves a room and drops its join/fold state.
-func (c *Client) LeavePresence(ctx context.Context, room string) error {
+// PresenceJoin is one caller's claim on a room, from JoinPresenceHandle.
+type PresenceJoin struct {
+	client *Client
+	room   string
+	token  uint64
+}
+
+// JoinPresenceHandle is JoinPresence returning a claim that releases only this
+// join. Use it where several callers share a room, or where a leave may follow
+// a refused join: LeavePresence releases the room by name, whoever joined it.
+func (c *Client) JoinPresenceHandle(ctx context.Context, room string, state wire.JSONValue) (*PresenceJoin, error) {
+	token, err := c.joinRoom(ctx, room, state)
+	if err != nil {
+		return nil, err
+	}
+	return &PresenceJoin{client: c, room: room, token: token}, nil
+}
+
+// Leave releases this claim, and leaves the room when no other claim remains.
+// It does nothing when the room was already left, or when this join was refused
+// and a later one started the room over.
+func (j *PresenceJoin) Leave(ctx context.Context) error {
+	c := j.client
 	c.presenceMu.Lock()
+	holders := c.presenceHolders[j.room]
+	if !holders[j.token] {
+		c.presenceMu.Unlock()
+		return nil
+	}
+	delete(holders, j.token)
+	if len(holders) > 0 {
+		c.presenceMu.Unlock()
+		return nil
+	}
+	c.forgetRoomLocked(j.room)
+	c.presenceMu.Unlock()
+	return c.sendLeave(ctx, j.room)
+}
+
+// joinRoom records a claim and sends the join; a failed send drops the claim.
+func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue) (uint64, error) {
+	frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	c.presenceMu.Lock()
+	previous, rejoin := c.presenceJoins[room]
+	fold, writer := c.presenceFolds[room], c.presenceWriter[room]
+	// a fresh join of a marked room starts it over, so the refused claim
+	// cannot release this one
+	if c.presenceRefused[room] {
+		delete(c.presenceRefused, room)
+		delete(c.presenceHolders, room)
+	}
+	// record before sending so an immediate reply finds the fold
+	c.recordJoinLocked(room, state)
+	c.presenceToken++
+	token := c.presenceToken
+	if c.presenceHolders[room] == nil {
+		c.presenceHolders[room] = map[uint64]bool{}
+	}
+	c.presenceHolders[room][token] = true
+	c.presenceWriter[room] = token
+	c.presenceMu.Unlock()
+	err = c.sendFrame(ctx, frame)
+	if err == nil {
+		return token, nil
+	}
+	c.presenceMu.Lock()
+	abandoned := false
+	if holders := c.presenceHolders[room]; holders[token] {
+		delete(holders, token)
+		switch {
+		case len(holders) == 0:
+			c.forgetRoomLocked(room)
+			abandoned = true
+		case rejoin && c.presenceWriter[room] == token:
+			// the server never saw this join, so later deltas still apply to
+			// the old member list
+			c.presenceJoins[room], c.presenceWriter[room] = previous, writer
+			if fold != nil {
+				c.presenceFolds[room] = fold
+			}
+		}
+	}
+	c.presenceMu.Unlock()
+	// the caller gave up mid-write, so the join may still arrive; a room
+	// joined before may already hold a membership
+	if abandoned && (ctx.Err() != nil || rejoin) {
+		go c.releaseRoom(room)
+	}
+	return 0, err
+}
+
+// forgetRoomLocked drops a room and every claim on it. presenceMu is held.
+func (c *Client) forgetRoomLocked(room string) {
 	delete(c.presenceJoins, room)
 	delete(c.presenceFolds, room)
 	delete(c.presenceConfirmed, room)
+	delete(c.presenceHolders, room)
+	delete(c.presenceWriter, room)
+	delete(c.presenceRefused, room)
+}
+
+// LeavePresence leaves a room and drops its join/fold state, whoever joined it.
+func (c *Client) LeavePresence(ctx context.Context, room string) error {
+	c.presenceMu.Lock()
+	c.forgetRoomLocked(room)
 	c.presenceMu.Unlock()
+	return c.sendLeave(ctx, room)
+}
+
+func (c *Client) sendLeave(ctx context.Context, room string) error {
 	err := c.sendDeferred(ctx, c.leaveFrame(room))
 	// the room is already forgotten, so a leave that gave up still has to go
 	if err != nil && ctx.Err() != nil {

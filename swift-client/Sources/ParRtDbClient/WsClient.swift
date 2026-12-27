@@ -172,7 +172,7 @@ public actor RtDbClient {
     /// guard against stale sessions (rust `generation`).
     private var generation = 0
     private var runLoopTask: Task<Void, Never>?
-    var currentTransport: (any WebSocketTransport)?
+    var currentTransport: CountedTransport?
     /// Live change-feed channels by `feedId` (see ChangeFeed.swift).
     var feedStates: [String: ChangeFeedState] = [:]
     /// Set when `connect()` pokes a loop that has not reached its park point
@@ -263,17 +263,22 @@ public actor RtDbClient {
     /// server's dedup table. `MutationCall.queuedAtMs` (the original call's
     /// clock reading) seeds the TTL and age observability across reconnects.
     private var offlineQueue: [MutationCall] = []
-    /// True from `authOk` until the replay has sent everything. Meanwhile
-    /// live calls only register and the replay sends them, so a new call
-    /// cannot overtake an older one on the wire.
+    /// True from `authOk` until the replay has sent everything, and again
+    /// while frames wait for the window. Meanwhile live calls only register
+    /// and the replay loop sends them, so a new call cannot overtake an older
+    /// one on the wire.
     var replaying = false
     /// Frames about something already sent (unsubscribe, leave, presence
     /// update, feed ack) that arrived while `replaying`.
-    var deferredFrames: [ClientMessage] = []
+    var deferredFrames: [(order: UInt64, message: ClientMessage)] = []
+    /// Call order of the registrations queued on this session.
+    var frameOrder: [String: UInt64] = [:]
+    /// The replay loop restarted for a full window.
+    private var drainTask: Task<Void, Never>?
     /// Query ids and feed ids sent on the current session.
     var sentQueryIds: Set<String> = []
     var sentFeedIds: Set<String> = []
-    private var callOrder: UInt64 = 0
+    var callOrder: UInt64 = 0
 
     /// The typed success payload of a schedule-family reply (rust
     /// `ScheduleOutcome`).
@@ -633,6 +638,8 @@ public actor RtDbClient {
         defer {
             currentTransport = nil
             replaying = false
+            drainTask?.cancel()
+            drainTask = nil
         }
 
         guard await dial(transport, url: url) else { return .reconnect }
@@ -672,6 +679,7 @@ public actor RtDbClient {
         sentQueryIds.removeAll()
         sentFeedIds.removeAll()
         deferredFrames.removeAll()
+        frameOrder.removeAll()
         replaying = true
         setState(.connected)
     }
@@ -901,12 +909,12 @@ public actor RtDbClient {
         // number) or an oversize one that reaches a queue reads as a dead
         // socket on every flush.
         try Self.checkedFrame(call.message())
-        if let transport = currentTransport, state == .connected, !replaying {
+        if let transport = liveTransport() {
             // Registered BEFORE the send: a reply that races the send's return
             // finds its entry and is buffered, never dropped.
             family.pending[id] = call
             do {
-                try await transport.send(Self.frame(call.message()))
+                try await transport.sendReserved(Self.frame(call.message()))
             } catch {
                 // A failed async send may already have applied on the server,
                 // so only a keyed call waits for the next session's replay. If
@@ -938,7 +946,22 @@ public actor RtDbClient {
         } else {
             family.queued.append(call)
         }
-        return try await Self.park(stream)
+        do {
+            return try await Self.park(stream)
+        } catch let error as CancellationError {
+            withdraw(family, id: id)
+            throw error
+        }
+    }
+
+    /// A cancelled call that has not been sent never goes out.
+    private func withdraw(_ family: OpFamily<some OpCall>, id: String) {
+        let waiting = family.queued.count + offlineQueue.count
+        family.queued.removeAll { $0.id == id }
+        offlineQueue.removeAll { $0.id == id }
+        if family.queued.count + offlineQueue.count < waiting {
+            revertOverlays(forMutId: id)
+        }
     }
 
     /// Snapshot of the opt-in offline mutation queue: how many mutations are
@@ -1412,8 +1435,9 @@ extension RtDbClient {
                 await scheduler.sleep(delay)
                 continue
             }
+            pruneOfflineQueue()
             let sent: Bool
-            if let message = nextSessionFrame() {
+            if let message = nextSessionFrame(before: oldestCallOrder()) {
                 sent = await (try? transport.send(Self.frame(message))) != nil
             } else if let result = await sendNextCall(on: transport) {
                 sent = result
@@ -1432,32 +1456,38 @@ extension RtDbClient {
     private func hasUnsentFrames() -> Bool {
         !deferredFrames.isEmpty
             || subscriptionsByKey.values.contains { !sentQueryIds.contains($0.queryId) }
-            || presenceOrder.contains { !sentPresenceRooms.contains($0) }
+            || presenceOrder.contains(where: isUnsentRoom)
             || feedStates.keys.contains { !sentFeedIds.contains($0) }
             || !offlineQueue.isEmpty || !mutations.queued.isEmpty
             || !schedules.queued.isEmpty || !workflows.queued.isEmpty
     }
 
-    private func nextSessionFrame() -> ClientMessage? {
-        if !deferredFrames.isEmpty {
-            return deferredFrames.removeFirst()
+    /// Send what is queued once the window has room again.
+    func startDrain(on transport: CountedTransport) {
+        replaying = true
+        let gen = generation
+        drainTask = Task {
+            if await replay(on: transport, gen: gen) != nil {
+                await transport.close(code: 1000)
+            }
         }
-        return nextSubscribeFrame() ?? nextPresenceFrame() ?? nextFeedFrame()
+    }
+
+    private func oldestCallOrder() -> UInt64 {
+        min(
+            offlineQueue.first?.order ?? .max, mutations.queued.first?.order ?? .max,
+            schedules.queued.first?.order ?? .max, workflows.queued.first?.order ?? .max
+        )
     }
 
     /// Send the oldest queued call. nil when no call is queued.
     private func sendNextCall(on transport: any WebSocketTransport) async -> Bool? {
-        pruneOfflineQueue()
-        let offline = offlineQueue.first?.order ?? .max
-        let mutation = mutations.queued.first?.order ?? .max
-        let schedule = schedules.queued.first?.order ?? .max
-        let workflow = workflows.queued.first?.order ?? .max
-        let oldest = min(offline, mutation, schedule, workflow)
+        let oldest = oldestCallOrder()
         switch oldest {
         case .max: return nil
-        case offline: return await sendOfflineHead(on: transport)
-        case mutation: return await sendHead(mutations, on: transport)
-        case schedule: return await sendHead(schedules, on: transport)
+        case offlineQueue.first?.order: return await sendOfflineHead(on: transport)
+        case mutations.queued.first?.order: return await sendHead(mutations, on: transport)
+        case schedules.queued.first?.order: return await sendHead(schedules, on: transport)
         default: return await sendHead(workflows, on: transport)
         }
     }

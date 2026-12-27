@@ -42,14 +42,14 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 
-private const val OK8 = """{"type":"authOk","user":{"kind":"machine","email":null,"name":null},"protocolVersion":3}"""
+internal const val OK8 = """{"type":"authOk","user":{"kind":"machine","email":null,"name":null},"protocolVersion":3}"""
 
-private fun field(frame: String, name: String): String = (WireJson.parse(frame) as JsonObject)[name]!!.jsonPrimitive.content
+internal fun field(frame: String, name: String): String = (WireJson.parse(frame) as JsonObject)[name]!!.jsonPrimitive.content
 
-private fun type(frame: String) = field(frame, "type")
+internal fun type(frame: String) = field(frame, "type")
 
 /** Records every frame after auth; [onSend] runs before a frame counts as sent. */
-private class Peer(val onSend: suspend Peer.(String) -> Unit = {}) : WsSession {
+internal class Peer(val onSend: suspend Peer.(String) -> Unit = {}) : WsSession {
     override val incoming = Channel<String>(Channel.UNLIMITED)
     val frames = Channel<String>(Channel.UNLIMITED)
     val log = CopyOnWriteArrayList<String>()
@@ -67,7 +67,7 @@ private class Peer(val onSend: suspend Peer.(String) -> Unit = {}) : WsSession {
     }
 }
 
-private class Peers(vararg val first: Peer) : WsTransport {
+internal class Peers(vararg val first: Peer) : WsTransport {
     val dials = AtomicInteger()
     val made = CopyOnWriteArrayList<Peer>()
     override suspend fun connect(url: String, headers: Map<String, String>): WsSession =

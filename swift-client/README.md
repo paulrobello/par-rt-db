@@ -139,10 +139,14 @@ The server accepts frames up to 64 KiB. A larger call, subscription, presence
 join or update, or change feed is refused locally with `.badRequest` and is
 never registered or queued; an oversize token closes the client.
 
-The server closes a connection that sends more than 200 frames in 10 s, so the
-replay after a reconnect sends at most 150 per 11 s. A client with many
-subscriptions and queued calls takes several windows to catch up, and calls
-made meanwhile go out after the older ones.
+The server closes a connection that sends more than 200 frames in 10 s. The
+client counts every frame it sends, and once 150 went out in the last 11 s
+further frames wait, in call order, until the window frees; below that nothing
+is delayed, and heartbeats never wait. A reconnect replays its registrations
+ahead of the queued calls under the same budget. A call still waiting when the
+connection drops was never sent, so it goes out on the next session. Cancelling
+the task of a call that has not been sent withdraws it, including from the
+offline queue.
 
 ```swift
 import ParRtDbClient
@@ -211,16 +215,20 @@ Mutations, scheduling, and workflows also run over the WS client
 Presence rooms (ENH-015): `presence(room:state:)` joins (or attaches to) a
 room and returns a `PresenceHandle` whose `current`/`stream` carry
 `PresenceSnapshot` — `.pending` until the first `presenceSnapshot`, then
-`.members([PresenceMember])`, or `.rejected` if the server refuses the join.
-A later `presenceErr` (for example `RATE_LIMITED` on a burst of updates) is
+`.members([PresenceMember])`, or `.rejected` on a `presenceErr` before that.
+Such an error may answer the join or an update sent behind it, so the room is
+kept and can be left: a later snapshot makes the membership normal, a
+reconnect does not replay the room until then, and joining again sends a fresh
+join. A later `presenceErr` (for example `RATE_LIMITED` on a burst of updates) is
 yielded on `stream` as `.rejected` while the membership stands and `current`
 keeps the member list. An `updatePresence` refused locally is reported the same
 way.
 Joined rooms replay with their freshest state on every reconnect;
 `updatePresence(room:state:ttlMs:)` broadcasts a new per-connection state
 (`ttlMs` heartbeats the state; nil means no expiry) and
-`leavePresence(room:)` is the explicit leave — stopping a handle's stream
-only stops listening.
+`leavePresence(room:)` leaves the room by name, whoever joined it.
+`PresenceHandle.leave()` releases only that join, and the room is left when no
+other join holds it. Stopping a handle's stream only stops listening.
 
 ```swift
 let room = await client.presence(room: "doc:1", state: .object(["mode": .string("edit")]))
@@ -578,6 +586,9 @@ server's DSL, step-result, and system-field semantics without a network or a
 database — useful for unit tests and previews. It runs the same
 `wire-corpus/semantics/` and `wire-corpus/golden-vector.json` corpora as the
 other four client implementations.
+
+A TTL expiry blocked by an `onDelete` restrict child deletes nothing, including
+rows its cascade reached first.
 
 ```swift
 let engine = InMemoryRtDbClient()

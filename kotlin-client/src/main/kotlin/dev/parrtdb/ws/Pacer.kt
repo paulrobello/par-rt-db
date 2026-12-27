@@ -5,55 +5,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /*
  * The server closes a connection that sends more than 200 frames in any 10 s (server/src/ws.rs
- * RATE_LIMIT_MAX), and a redial replays every subscription, feed and room. A session therefore paces
- * its frames from the replay until the calls queued behind it have gone out.
+ * RATE_LIMIT_MAX). A session counts every frame it sends, replay, call and ping alike, and once a
+ * window is full the next call waits.
  */
 
-/** The most frames a paced session sends in one window, kept below the server's 200. */
+/** The most frames a session sends in one window before a call waits, kept below the server's 200. */
 private const val FRAME_LIMIT = 150
-
-/** The part of that budget left to heartbeats, which never wait. */
-private const val PING_RESERVE = 5
 
 /** The server's 10 s window plus slack for frames that reach it closer together than they were sent. */
 internal const val REPLAY_WINDOW_MS = 11_000L
 
-/** The pacing state of one connection; it starts out replaying. */
+/** The pacing state of one connection. */
 internal class Pacer(windowMs: Long) {
     private val windowNanos = windowMs * 1_000_000
     private val ended = Job()
     private val sent = ArrayDeque<Long>()
-    private var replaying = true
 
-    /** When a replay that sent something finished: the server still counts its frames for a window. */
-    private var replayedAt: Long? = null
-    private var queued = 0
-    private var backlog = false
-
-    /** True while frames count against the window: a sender may then have to wait. */
-    @Synchronized
-    fun paced(): Boolean = replaying || backlog || replayedAt?.let { System.nanoTime() - it < windowNanos } == true
-
-    @Synchronized
-    fun enter() {
-        queued++
-    }
-
-    @Synchronized
-    fun leave() {
-        if (--queued == 0) backlog = false
-    }
-
-    @Synchronized
-    fun replayed() {
-        replaying = false
-        if (sent.isNotEmpty()) replayedAt = System.nanoTime()
-    }
-
-    /** Counts a frame that is sent without waiting. */
+    /** Counts a frame as it goes out. Heartbeats call only this, so they never wait. */
     @Synchronized
     fun note() {
-        if (!paced()) return
         val now = System.nanoTime()
         prune(now)
         sent.addLast(now)
@@ -64,30 +34,25 @@ internal class Pacer(windowMs: Long) {
         ended.complete()
     }
 
-    /** Waits for room in the window and takes it. The caller holds the send gate. */
-    suspend fun reserve() {
+    /** True when a frame can go out now. */
+    fun hasRoom(): Boolean = !ended.isCompleted && waitMs() == null
+
+    /** Waits for room in the window. The caller holds the send gate and counts its frame with [note]. */
+    suspend fun awaitRoom() {
         while (true) {
-            if (ended.isCompleted) throw WsClosedException(1006, "connection lost")
-            val waitMs = take() ?: return
+            if (ended.isCompleted) throw WsClosedException(1006, "connection lost before the call was sent")
+            val waitMs = waitMs() ?: return
             withTimeoutOrNull(waitMs) { ended.join() }
         }
     }
 
-    /** Takes a slot and returns null, or returns how long until one frees up. */
+    /** Null when the window has room, or how long until it does. */
     @Synchronized
-    private fun take(): Long? {
-        if (!paced()) {
-            sent.clear()
-            return null
-        }
+    private fun waitMs(): Long? {
         val now = System.nanoTime()
         prune(now)
-        if (sent.size < FRAME_LIMIT - PING_RESERVE) {
-            sent.addLast(now)
-            return null
-        }
-        backlog = queued > 0
-        return (sent.first() + windowNanos - now) / 1_000_000 + 1
+        if (sent.size < FRAME_LIMIT) return null
+        return (sent[sent.size - FRAME_LIMIT] + windowNanos - now) / 1_000_000 + 1
     }
 
     private fun prune(now: Long) {

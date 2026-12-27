@@ -999,6 +999,11 @@ func executeUpsert(s *Store, t wire.StepUpsert) (wire.StepResult, []string, erro
 	return wire.StepResult{ID: &id, Inserted: &ins}, []string{t.Table}, nil
 }
 
+// errCascadeBudget is told apart from a restrict conflict by identity: the TTL
+// reaper keeps the work done before the limit and drops it for any other error.
+var errCascadeBudget = rtdberrors.New(rtdberrors.CodeConflict,
+	"onDelete cascade exceeds the limit of "+formatI64(maxCascadeRows)+" rows")
+
 // deleteRowCascade deletes one row expanding the app-level onDelete rules:
 // children first (restrict conflicts, cascade recurses, setNull patches),
 // parent last; softDelete tables stamp and stop unless forceHard; visited
@@ -1014,8 +1019,7 @@ func deleteRowCascade(s *Store, tableName, id string, visited map[rowKey]bool, c
 	}
 	visited[key] = true
 	if *cascadeRows >= maxCascadeRows {
-		return rtdberrors.New(rtdberrors.CodeConflict,
-			"onDelete cascade exceeds the limit of "+formatI64(maxCascadeRows)+" rows")
+		return errCascadeBudget
 	}
 	*cascadeRows++
 	if tableDef.SoftDelete && !forceHard {
@@ -1078,8 +1082,7 @@ func deleteRowCascade(s *Store, tableName, id string, visited map[rowKey]bool, c
 		case OnDeleteSetNull:
 			for _, childID := range visibleChildIDs(s, p.childTable, p.fieldName, id, false) {
 				if *cascadeRows >= maxCascadeRows {
-					return rtdberrors.New(rtdberrors.CodeConflict,
-						"onDelete cascade exceeds the limit of "+formatI64(maxCascadeRows)+" rows")
+					return errCascadeBudget
 				}
 				*cascadeRows++
 				fields := wire.Object{p.fieldName: wire.Null{}}

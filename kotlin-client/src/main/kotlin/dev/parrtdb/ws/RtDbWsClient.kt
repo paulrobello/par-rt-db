@@ -131,8 +131,11 @@ private class CredentialRejected(code: ErrorCode, message: String, retryAfter: D
  * A request, subscription or presence state whose frame exceeds the server's 64 KiB cap is refused
  * with `BAD_REQUEST` before it is sent; an oversize auth frame is terminal.
  *
- * The server closes a connection that sends more than 200 frames in 10 s, so a redial paces its
- * replay at 150 frames per window (11 s). Calls made meanwhile go out after the replay, in call order.
+ * The server closes a connection that sends more than 200 frames in 10 s. The client counts every
+ * frame it sends, and once 150 went out in the last 11 s further calls wait, in call order, until the
+ * window frees; heartbeats never wait. A redial replays its registrations ahead of new calls under the
+ * same budget. A waiting call is cancellable, and one still waiting when the connection drops throws a
+ * [WsClosedException] without having been sent.
  *
  * Request methods throw [RtDbException] for server errors and [WsClosedException] when the
  * connection is down. They do not time out by themselves: wrap them in `withTimeout` when needed.
@@ -222,7 +225,6 @@ class RtDbWsClient(
             try {
                 replay(c, pace)
             } finally {
-                pace.replayed()
                 gate.unlock()
             }
         }
@@ -404,8 +406,9 @@ class RtDbWsClient(
             synchronized(lock) { Triple(subs.values.toList(), rooms.values.toList(), feeds.values.toList()) }
         // Each entry is checked again when its frame goes out: it may have closed since the lists were taken.
         suspend fun write(build: () -> ClientMessage?) {
-            pace.reserve()
+            pace.awaitRoom()
             val msg = synchronized(lock) { build() } ?: return
+            pace.note()
             c.send(encode(msg))
         }
         try {
@@ -497,10 +500,11 @@ class RtDbWsClient(
     }
 
     /**
-     * While the join is unconfirmed it is the join that was refused, so the room ends. Afterwards the
-     * membership still stands on the server: the error is reported and the member list kept.
+     * Before the first member list the error may answer the join or an update sent behind it: the
+     * room's flows end, and a leave covers a join the server did accept. Afterwards the membership
+     * stands: the error is reported and the member list kept.
      */
-    private fun presenceError(msg: ServerMessage.PresenceErr) {
+    private suspend fun presenceError(msg: ServerMessage.PresenceErr) {
         val e = msg.error.toException()
         val refused =
             synchronized(lock) {
@@ -514,6 +518,7 @@ class RtDbWsClient(
             }
         if (refused != null) {
             refused.forEach { it.close(e) }
+            sendLater("leavePresence") { if (msg.room in rooms) null else ClientMessage.LeavePresence(msg.room) }
         } else {
             runCatching { options.onError?.invoke(e) }
                 .onFailure { logger.log(System.Logger.Level.DEBUG, "onError failed", it) }
@@ -574,34 +579,49 @@ class RtDbWsClient(
                 val c = conn ?: throw rejected ?: WsClosedException(1006, "not connected")
                 c to pacer!!
             }
-        pace.enter()
+        gate.withLock { write(c, pace, build) }
+    }
+
+    /** Waits for room, then sends what [build] returns. The caller holds the send gate. */
+    private suspend fun write(c: WsSession, pace: Pacer, build: (WsSession) -> ClientMessage?) {
         try {
-            gate.withLock {
-                try {
-                    pace.reserve()
-                } catch (e: WsClosedException) {
-                    // close() ends its flows itself; a queued frame is simply dropped.
-                    if (synchronized(lock) { closed }) return
-                    throw e
-                }
-                val msg = synchronized(lock) { build(c) } ?: return
-                c.send(encode(msg))
-            }
-        } finally {
-            pace.leave()
+            pace.awaitRoom()
+        } catch (e: WsClosedException) {
+            // close() ends its flows itself; a queued frame is simply dropped.
+            if (synchronized(lock) { closed }) return
+            throw e
         }
+        val msg = synchronized(lock) { build(c) } ?: return
+        pace.note()
+        c.send(encode(msg))
     }
 
     /**
-     * Sends a frame nothing waits on (unsubscribe, leave, ack, resync) without holding the caller
-     * behind a paced replay. Its builder re-checks the state, so sending it late is safe.
+     * Sends a frame nothing waits on (unsubscribe, leave, ack, resync) without holding the caller,
+     * which may be the reader: it goes out at once when nothing is queued and the window has room, and
+     * otherwise follows the queue. Its builder re-checks the state, so sending it late is safe.
      */
     private suspend fun sendLater(kind: String, build: (WsSession) -> ClientMessage?) {
-        suspend fun attempt() {
-            runCatching { transmit(build) }
-                .onFailure { logger.log(System.Logger.Level.DEBUG, "best-effort $kind send failed", it) }
+        fun failed(e: Throwable) = logger.log(System.Logger.Level.DEBUG, "best-effort $kind send failed", e)
+        val (c, pace) = synchronized(lock) { conn to pacer }
+        if (c == null || pace == null) return
+        if (gate.tryLock()) {
+            try {
+                if (pace.hasRoom()) {
+                    // Not through write(): a ping may fill the window meanwhile, and this must not wait.
+                    runCatching {
+                        synchronized(lock) { build(c) }?.let {
+                            pace.note()
+                            c.send(encode(it))
+                        }
+                    }.onFailure(::failed)
+                    return
+                }
+            } finally {
+                gate.unlock()
+            }
         }
-        if (synchronized(lock) { pacer }?.paced() == true) scope.launch { attempt() } else attempt()
+        scope.launch { runCatching { transmit(build) }.onFailure(::failed) }
     }
 
     private suspend fun request(corr: String, frame: ClientMessage): ServerMessage {
@@ -801,8 +821,8 @@ class RtDbWsClient(
     /**
      * Joins [room] with [state] on collect and emits the room's full member list on every change
      * (a snapshot replaces it, a delta is folded in). Leaves the room when the last collector of that
-     * room is cancelled. A `presenceErr` for a join that has not produced a member list yet ends the
-     * flow with an [RtDbException]; a later one, such as a rate-limited update, goes to
+     * room is cancelled. A `presenceErr` before the first member list ends the flow with an
+     * [RtDbException] and leaves the room, since the join itself may have been accepted; a later one, such as a rate-limited update, goes to
      * [WsOptions.onError] and the room stays joined.
      */
     fun presence(room: String, state: JsonElement? = null): Flow<List<PresenceMember>> =

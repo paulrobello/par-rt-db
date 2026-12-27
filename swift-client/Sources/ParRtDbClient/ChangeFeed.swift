@@ -63,26 +63,26 @@ extension RtDbClient {
         continuation.onTermination = { [weak self] _ in
             Task { await self?.cancelFeed(feedId) }
         }
-        if let transport = currentTransport, state == .connected, !replaying {
+        if let transport = liveTransport() {
             sentFeedIds.insert(feedId)
-            await sendBestEffort(
+            await sendReservedBestEffort(
                 "feedSubscribe",
                 .feedSubscribe(feedId: feedId, since: since, feedEpoch: feedEpoch, tables: tables),
                 on: transport
             )
+        } else {
+            queueRegistration(feedId)
         }
         return stream
     }
 
-    /// The next live feed not yet subscribed on this session, with its resume
-    /// cursor; it is marked sent.
-    func nextFeedFrame() -> ClientMessage? {
-        for (feedId, feed) in feedStates where sentFeedIds.insert(feedId).inserted {
-            return .feedSubscribe(
-                feedId: feedId, since: feed.lastSeq, feedEpoch: feed.epoch, tables: feed.tables
-            )
-        }
-        return nil
+    /// A live feed not yet subscribed on this session, with its resume cursor;
+    /// it is marked sent.
+    func nextFeedFrame(_ feedId: String) -> ClientMessage? {
+        guard let feed = feedStates[feedId], sentFeedIds.insert(feedId).inserted else { return nil }
+        return .feedSubscribe(
+            feedId: feedId, since: feed.lastSeq, feedEpoch: feed.epoch, tables: feed.tables
+        )
     }
 
     func onFeedEvents(feedId: String, epoch: String, ops: [ChangeOp], head: Int64) async {

@@ -211,12 +211,16 @@ extension RtDbClient {
             )
             queryIdToKey[queryId] = key
             subscriptionOrder.append(key)
-            if let transport = currentTransport, state == .connected, !replaying {
+            if let transport = liveTransport() {
                 sentQueryIds.insert(queryId)
                 // Best-effort: a failed send means the session is dying — the
                 // entry stays registered and the next session's replay covers
                 // it (the rust driver replays from `subs`, same as here).
-                await sendBestEffort("subscribe", .subscribe(queryId: queryId, query: query), on: transport)
+                await sendReservedBestEffort(
+                    "subscribe", .subscribe(queryId: queryId, query: query), on: transport
+                )
+            } else {
+                queueRegistration(queryId)
             }
         }
         // Watch-channel parity: a late joiner's `current` (and stream) start

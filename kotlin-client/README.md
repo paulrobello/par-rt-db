@@ -162,12 +162,17 @@ The backoff starts over only after a session has lasted 5 s.
 
 The server drops a connection on a frame over 64 KiB, so such a subscription,
 feed, presence state or call fails with `BAD_REQUEST` before it is sent. It also
-drops a connection that sends more than 200 frames in 10 s, so a redial paces its
-replay at 150 frames per 11 s. Calls made meanwhile go out after it, in order.
+drops a connection that sends more than 200 frames in 10 s. The client counts
+every frame it sends, and once 150 went out in the last 11 s further calls wait,
+in call order, until the window frees; below that nothing is delayed, and
+heartbeats never wait. A redial replays its registrations ahead of new calls
+under the same budget. A waiting call is cancellable, and one still waiting when
+the connection drops throws `WsClosedException` without having been sent.
 
-A `presenceErr` for a join that has not produced a member list yet ends the
-`presence` flow. A later one, such as a rate-limited update, goes to `onError`
-and the room stays joined.
+A `presenceErr` before the first member list ends the `presence` flow and sends
+`leavePresence`: the error may answer an update sent behind a join the server
+accepted, so collect the room again to rejoin. A later one, such as a
+rate-limited update, goes to `onError` and the room stays joined.
 
 ### File storage
 
@@ -224,6 +229,8 @@ and `logId`, re-read the data you mirror, then resume with `since = head`.
 
 `InMemoryClient` mirrors the HTTP/WS usage surface with server-identical
 semantics — no server or database needed:
+A TTL expiry blocked by an `onDelete` restrict child deletes nothing, including
+rows its cascade reached first.
 
 ```kotlin
 val mem = InMemoryClient()

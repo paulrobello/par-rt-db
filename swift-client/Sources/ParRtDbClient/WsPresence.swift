@@ -50,10 +50,24 @@ final class LatestPresenceBox: @unchecked Sendable {
 public struct PresenceHandle: Sendable {
     private let box: LatestPresenceBox
     private let storedStream: AsyncStream<PresenceSnapshot>
+    private let onLeave: @Sendable () async -> Void
 
-    init(box: LatestPresenceBox, stream: AsyncStream<PresenceSnapshot>) {
+    init(
+        box: LatestPresenceBox,
+        stream: AsyncStream<PresenceSnapshot>,
+        onLeave: @escaping @Sendable () async -> Void = {}
+    ) {
         self.box = box
         storedStream = stream
+        self.onLeave = onLeave
+    }
+
+    /// Release this join only: its stream finishes, and the room is left when
+    /// no other join holds it. A refused join that a later one replaced only
+    /// finishes its stream.
+    /// `leavePresence(room:)` releases the room by name, whoever joined it.
+    public func leave() async {
+        await onLeave()
     }
 
     /// The latest snapshot without waiting.
@@ -108,6 +122,11 @@ extension RtDbClient {
         /// force a fresh full snapshot rather than applying a delta to a
         /// stale baseline.
         var lastSeq: UInt64?
+        /// The joins (by sink id) not yet released through their handles.
+        var claims: Set<UUID> = []
+        /// A `presenceErr` came before any snapshot. The join may still have
+        /// been accepted, so the room can be left but is not replayed.
+        var refused = false
     }
 
     /// Join presence room `room`, optionally with initial `state` — the Swift
@@ -139,6 +158,7 @@ extension RtDbClient {
             Task { await self?.dropPresenceListener(room: room, sinkId: sink.id) }
         }
         var seeded: PresenceSnapshot = .pending
+        restartRefusedRoom(room)
         if var entry = presenceRooms[room] {
             // Refresh the cached join state so a reconnect replays with the
             // latest value (mirrors the TS client's joinedRooms.set on join).
@@ -147,10 +167,11 @@ extension RtDbClient {
             }
             seeded = entry.latest
             entry.sinks.append(sink)
+            entry.claims.insert(sink.id)
             presenceRooms[room] = entry
         } else {
             presenceRooms[room] = PresenceRoom(
-                room: room, state: state, latest: .pending, sinks: [sink], lastSeq: nil
+                room: room, state: state, latest: .pending, sinks: [sink], lastSeq: nil, claims: [sink.id]
             )
             presenceOrder.append(room)
         }
@@ -159,18 +180,48 @@ extension RtDbClient {
         // replay that already joined skips. Best-effort — a failed send means
         // the session is dying; the entry stays registered and the next
         // session's replay covers it.
-        if let transport = currentTransport, self.state == .connected, !replaying,
-           sentPresenceRooms.insert(room).inserted {
-            await sendBestEffort(
-                "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
-            )
+        if !sentPresenceRooms.contains(room) {
+            if let transport = liveTransport() {
+                sentPresenceRooms.insert(room)
+                await sendReservedBestEffort(
+                    "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
+                )
+            } else if presenceRooms[room]?.claims.count == 1 {
+                queueRegistration(Self.roomKey(room))
+            }
         }
         // Watch-channel parity: a late joiner's `current` (and stream) start
         // at the room's LATEST snapshot — never re-deliver `.pending`.
         if case .pending = seeded {} else {
             sink.deliver(seeded)
         }
-        return PresenceHandle(box: sink.box, stream: stream)
+        return PresenceHandle(box: sink.box, stream: stream) { [weak self] in
+            await self?.releasePresenceClaim(room: room, sinkId: sink.id)
+        }
+    }
+
+    /// A join of a room marked refused sends a fresh one, and the claims made
+    /// before it no longer hold the room.
+    private func restartRefusedRoom(_ room: String) {
+        guard var entry = presenceRooms[room], entry.refused else { return }
+        entry.refused = false
+        entry.latest = .pending
+        entry.claims = []
+        presenceRooms[room] = entry
+        sentPresenceRooms.remove(room)
+    }
+
+    private func releasePresenceClaim(room: String, sinkId: UUID) async {
+        guard var entry = presenceRooms[room] else { return }
+        let claimed = entry.claims.remove(sinkId) != nil
+        for sink in entry.sinks where sink.id == sinkId {
+            sink.finish()
+        }
+        entry.sinks.removeAll { $0.id == sinkId }
+        presenceRooms[room] = entry
+        if claimed, entry.claims.isEmpty {
+            await leavePresence(room: room)
+        }
     }
 
     /// Broadcast updated `state` for this connection in `room` — the server
@@ -267,7 +318,9 @@ extension RtDbClient {
     /// its latest cached state; it is marked sent.
     func nextPresenceFrame() -> ClientMessage? {
         for room in presenceOrder {
-            guard let entry = presenceRooms[room], sentPresenceRooms.insert(room).inserted else { continue }
+            guard let entry = presenceRooms[room], !entry.refused,
+                  sentPresenceRooms.insert(room).inserted
+            else { continue }
             return .presence(room: room, state: entry.state)
         }
         return nil
@@ -286,6 +339,7 @@ extension RtDbClient {
             // any seq.
             guard var presenceRoom = presenceRooms[room] else { return }
             presenceRoom.latest = .members(members)
+            presenceRoom.refused = false
             presenceRoom.lastSeq = nil
             presenceRooms[room] = presenceRoom
             confirmedPresenceRooms.insert(room)
@@ -306,10 +360,9 @@ extension RtDbClient {
                 }
                 return
             }
-            // The server rejected the join (e.g. presence not enabled).
-            // Surface the error on the room's handles; the room stays
-            // registered (rust keeps the map entry — a later snapshot can
-            // still arrive if the server changes its mind).
+            // The error may answer the join (presence not enabled) or an
+            // update sent behind it, so a later snapshot clears the mark.
+            presenceRoom.refused = true
             presenceRoom.latest = .rejected(error)
             presenceRooms[room] = presenceRoom
             for sink in presenceRoom.sinks {

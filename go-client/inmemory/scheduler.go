@@ -4,6 +4,9 @@
 package inmemory
 
 import (
+	"maps"
+	"slices"
+
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
@@ -144,17 +147,28 @@ func (s *Store) reapTTL(now int64) int {
 	}
 	removed := 0
 	touched := map[string]bool{}
-	for tableName, ids := range byTable {
+	// server order, so which of two competing expiries runs first is stable
+	for _, tableName := range slices.Sorted(maps.Keys(byTable)) {
+		ids := byTable[tableName]
+		slices.Sort(ids)
 		if cascadeTables[tableName] {
 			visited := map[rowKey]bool{}
 			for _, id := range ids {
 				cascadeRows := 0
 				var stepTouched []string
-				if err := deleteRowCascade(s, tableName, id, visited, &cascadeRows, true, &stepTouched); err == nil {
+				// each expiry is its own transaction, as on the server
+				docs, rowVisited := snapshotDocs(s), maps.Clone(visited)
+				err := deleteRowCascade(s, tableName, id, rowVisited, &cascadeRows, true, &stepTouched)
+				if err != nil && err != errCascadeBudget {
+					s.docs = docs
+					continue
+				}
+				visited = rowVisited
+				if err == nil {
 					removed++
-					for _, t := range stepTouched {
-						touched[t] = true
-					}
+				}
+				for _, t := range stepTouched {
+					touched[t] = true
 				}
 			}
 			continue

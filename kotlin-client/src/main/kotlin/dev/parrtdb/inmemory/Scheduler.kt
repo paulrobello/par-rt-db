@@ -82,7 +82,7 @@ private fun Store.findJob(id: String): ScheduledJob? = scheduledJobs.firstOrNull
 /**
  * Removes docs whose TTL field is a number strictly less than [now], for every table declaring
  * a ttl. A table with onDelete children reaps through the cascade with forceHard; a per-row
- * failure skips that row (at-least-once). The caller holds the lock.
+ * failure rolls that expiry back and skips it (at-least-once). The caller holds the lock.
  */
 fun reapTtl(s: Store, now: Long): Int {
     val schema = s.schema ?: return 0
@@ -101,18 +101,25 @@ fun reapTtl(s: Store, now: Long): Int {
     for (key in toRemove) byTable.getOrPut(key.table) { ArrayList() } += key.id
     var removed = 0
     val touched = LinkedHashSet<String>()
-    for ((tableName, ids) in byTable) {
+    for ((tableName, ids) in byTable.toSortedMap()) {
         if (tableName in cascadeTables) {
-            val visited = HashSet<RowKey>()
+            var visited = HashSet<RowKey>()
             for (id in ids) {
+                // Each expiry is its own transaction, as on the server.
+                val docs = snapshotDocs(s)
+                val rowVisited = HashSet(visited)
                 val stepTouched = ArrayList<String>()
                 try {
-                    deleteRowCascade(s, tableName, id, visited, CascadeBudget(), true, stepTouched)
+                    deleteRowCascade(s, tableName, id, rowVisited, CascadeBudget(), true, stepTouched)
                     removed++
-                    touched.addAll(stepTouched)
+                } catch (e: CascadeBudgetExceeded) {
+                    // Kept, so an oversize cascade converges over several ticks.
                 } catch (e: RtDbException) {
-                    // per-row failure skips the row
+                    s.docs = docs
+                    continue
                 }
+                visited = rowVisited
+                touched.addAll(stepTouched)
             }
             continue
         }

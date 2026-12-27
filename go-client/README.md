@@ -46,16 +46,26 @@ such a subscription, feed, presence state or call with `BAD_REQUEST` before
 sending it. After a `SnapshotError`, the next `Subscribe` of the same query is
 sent to the server again; close the failed handle when you replace it.
 
-`OnPresenceError` reports `presenceErr` frames. A join refused before any member
-list arrived ends the room; a later error, such as a rate-limited update, leaves
-it joined.
+`OnPresenceError` reports `presenceErr` frames. The room stays registered and
+`LeavePresence` still leaves it. An error before the first member list may
+answer the join or an update sent behind it: the room is not rejoined after a
+reconnect unless a member list arrives, and joining again retries it.
 
-The server closes a connection that sends more than 200 frames in 10 s, so a
-redial paces its replay at 150 frames per window (11 s). Calls made meanwhile go
-out after the replay, in call order, and wait on their context. `Close` on a
-subscription or feed does not wait, though a closing feed's batch channel
-closes without waiting for any queued ack. A `LeavePresence` whose context ends
-while queued still sends the leave later.
+The server closes a connection that sends more than 200 frames in 10 s. The
+client counts every frame it sends, and once 150 went out in the last 11 s
+further calls wait, in call order, until the window frees. Below that nothing is
+delayed, and heartbeats never wait. A redial replays its registrations ahead of
+new calls under the same budget. A waiting call honours its context; one still
+waiting when the connection drops fails with an error matching
+`ErrConnectionLost` that says it was not sent. `Close` on a subscription or feed
+does not wait, though a closing feed's batch channel closes without waiting for
+any queued ack. A `LeavePresence` whose context ends while queued still sends
+the leave later.
+
+`LeavePresence` releases a room by name, whoever joined it. When several callers
+share a room, or a leave may follow a refused join, use `JoinPresenceHandle` and
+`Leave` the returned claim: it releases only that join, and the room is left
+when no claim remains. `JoinPresence` calls share one claim.
 
 `httpclient.ChangesFrom` and `admin.AdminChangesFrom` take a nil `since` to read
 the change log from its oldest retained op. `since=0` returns `CURSOR_EXPIRED`
@@ -209,7 +219,9 @@ atomic transactions, migrations, a deterministic `Tick`, presence, and
 subscriptions. The wire-corpus semantics runner drives exactly this engine
 (every semantics case, zero Go skips; see
 [`wire-corpus/README.md`](../wire-corpus/README.md) for current counts), so
-harness behavior is pinned to the server's.
+harness behavior is pinned to the server's. A TTL expiry blocked by an
+`onDelete: restrict` child deletes nothing, including rows its cascade reached
+first.
 
 ```go
 c := inmemory.New(inmemory.Options{})
