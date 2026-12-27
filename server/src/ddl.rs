@@ -585,7 +585,8 @@ pub(crate) struct PushOutcome {
 /// UNCHANGED schema re-issued the identical `ADD COLUMN IF NOT EXISTS` DDL
 /// (each queuing on table locks), so a push whose tables map already matches
 /// the committed schema now issues no DDL at all — no transaction, no
-/// advisory-extension lock, no `meta` upsert. Behavior-preserving: with
+/// advisory-extension lock, no `meta` upsert. The exceptions are a trgm
+/// search index and a stale `NOT NULL` (RT-669). Behavior-preserving: with
 /// `previous == schema`, `apply_schema_additive` diffed out to zero
 /// statements anyway; only idempotent no-ops are skipped.
 enum PreparedPush {
@@ -622,7 +623,12 @@ async fn prepare_push(
     if let Some(old_schema) = &previous {
         detect_destructive_changes(old_schema, &schema)?;
     }
-    if previous.as_ref() == Some(&schema) && !has_trgm_search_index(&schema) {
+    if previous.as_ref() == Some(&schema)
+        && !has_trgm_search_index(&schema)
+        && stale_not_null_columns(pool, &pg_schema(db), &schema)
+            .await?
+            .is_empty()
+    {
         tracing::info!(
             db,
             "schema push short-circuited: tables map matches the committed schema; no DDL issued"
@@ -684,6 +690,7 @@ async fn execute_push(
 
     if let Some(previous) = &previous {
         sync_index_names(&mut tx, &pg_schema_name, previous, &schema).await?;
+        drop_stale_not_null(&mut tx, &pg_schema_name, previous).await?;
     }
     apply_schema_additive(&mut tx, &pg_schema_name, previous.as_ref(), &schema).await?;
     reject_unbackfilled_required_fields(&mut tx, &pg_schema_name, previous.as_ref(), &schema)
@@ -913,7 +920,8 @@ pub(crate) async fn push_schema_gated(
 /// trgm search index, which is the documented self-heal for a physically
 /// dropped trigram GIN (search_test::
 /// `trgm_gin_index_created_backfilled_and_idempotent`). Schemas without one
-/// — the overwhelming case — short-circuit a no-op re-push with no DDL.
+/// — the overwhelming case — short-circuit a no-op re-push with no DDL,
+/// unless a column still needs `drop_stale_not_null`.
 fn has_trgm_search_index(schema: &SchemaDef) -> bool {
     schema
         .tables
@@ -1476,6 +1484,54 @@ pub(crate) fn reconcile_diff(current: &SchemaDef, target: &SchemaDef) -> Reconci
         drop_vector_cols,
         drop_sequences,
     }
+}
+
+/// `(table_ident, column)` of every typed column that is `NOT NULL` in the
+/// catalog although its field is declared optional.
+async fn stale_not_null_columns<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    pg_schema_name: &str,
+    schema: &SchemaDef,
+) -> Result<Vec<(String, String)>, RtDbError> {
+    let not_null: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text FROM information_schema.columns \
+         WHERE table_schema = $1 AND is_nullable = 'NO'",
+    )
+    .bind(pg_schema_name)
+    .fetch_all(executor)
+    .await?;
+    let not_null: HashSet<(String, String)> = not_null.into_iter().collect();
+    let mut stale = Vec::new();
+    for (table_name, table) in &schema.tables {
+        for field in indexed_fields(table) {
+            let column = (pg_table(table_name), pg_col(&field));
+            if matches!(field_type(table, &field)?, FieldType::Optional { .. })
+                && not_null.contains(&column)
+            {
+                stale.push(column);
+            }
+        }
+    }
+    Ok(stale)
+}
+
+/// Repairs columns an earlier release left `NOT NULL` when `changeType` made
+/// their field optional. `schema` is the one the tables currently implement.
+/// Catalog-only: no row is rewritten, and `NOT NULL` is never added.
+pub(crate) async fn drop_stale_not_null(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_ident, column) in stale_not_null_columns(&mut **tx, pg_schema_name, schema).await? {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE \"{pg_schema_name}\".\"{table_ident}\" \
+             ALTER COLUMN \"{column}\" DROP NOT NULL"
+        )))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Removes a dropped table from every machine token's allowlist and insert

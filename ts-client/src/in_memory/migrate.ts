@@ -757,13 +757,19 @@ function migrateTable(schema: SchemaJson, name: string): TableJson {
   return t;
 }
 
+/** Server physical names are lowercased, so a case-only twin of `to` collides. */
+function hasCaseTwin(names: object, from: string, to: string): boolean {
+  const lower = to.toLowerCase();
+  return Object.keys(names).some((name) => name !== from && name.toLowerCase() === lower);
+}
+
 function applyRenameFieldDirective(
   planned: SchemaJson,
   d: RenameFieldDirective,
   store: MigrationStore,
 ): { report: DirectiveReportJson; table?: string } {
   const t = migrateTable(planned, d.table);
-  if (d.to in t.fields) {
+  if (d.to in t.fields || hasCaseTwin(t.fields, d.from, d.to)) {
     throw new RtDbError("BAD_REQUEST", `rename target '${d.table}.${d.to}' already exists`);
   }
   const ftype = t.fields[d.from];
@@ -831,7 +837,7 @@ function applyRenameTableDirective(
   d: RenameTableDirective,
   store: MigrationStore,
 ): { report: DirectiveReportJson; table?: string } {
-  if (d.to in planned.tables) {
+  if (d.to in planned.tables || hasCaseTwin(planned.tables, d.from, d.to)) {
     throw new RtDbError("BAD_REQUEST", `rename target table '${d.to}' already exists`);
   }
   const def = planned.tables[d.from];

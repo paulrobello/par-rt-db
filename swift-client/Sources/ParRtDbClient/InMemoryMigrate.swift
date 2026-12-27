@@ -1045,7 +1045,10 @@ private func applyRenameFieldDirective(
     _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
     try requireMigrateTable(planned, table)
-    if planned.tables[table]?.fields[to] != nil {
+    // Server physical names are lowercased, so a case-only twin collides.
+    let fieldNames = planned.tables[table].map { Array($0.fields.keys) } ?? []
+    let fieldTwin = fieldNames.contains { $0 != from && $0.lowercased() == to.lowercased() }
+    if planned.tables[table]?.fields[to] != nil || fieldTwin {
         throw RtDbError(
             code: .badRequest, message: "rename target '\(table).\(to)' already exists"
         )
@@ -1181,7 +1184,8 @@ private func renamedValueExpr(_ ve: ValueExpr, _ from: String, _ to: String) -> 
 private func applyRenameTableDirective(
     _ planned: inout SchemaDef, _ from: String, _ to: String, _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
-    if planned.tables[to] != nil {
+    let tableTwin = planned.tables.keys.contains { $0 != from && $0.lowercased() == to.lowercased() }
+    if planned.tables[to] != nil || tableTwin {
         throw RtDbError(
             code: .badRequest, message: "rename target table '\(to)' already exists"
         )

@@ -800,6 +800,59 @@ async fn change_type_to_optional_drops_the_column_not_null() {
     h.insert("t", json!({ "m": "x" })).await;
 }
 
+// ---- RT-669: columns left NOT NULL under an optional field ------------------
+
+/// A table as an earlier `changeType` to optional left it: the column still
+/// NOT NULL.
+async fn stuck_not_null() -> (H, Value) {
+    let def = json!({
+        "fields": { "n": { "type": "optional", "inner": { "type": "string" } },
+                    "r": { "type": "string" } },
+        "indexes": [{ "name": "by_n", "fields": ["n"] }, { "name": "by_r", "fields": ["r"] }]
+    });
+    let h = H::new(json!({ "t": def })).await;
+    let db = h.name().to_string();
+    h.sql(format!(
+        "ALTER TABLE \"db_{db}\".\"t_t\" ALTER COLUMN \"f_n\" SET NOT NULL"
+    ))
+    .await;
+    (h, json!({ "t": def }))
+}
+
+async fn is_nullable(h: &H, column: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT is_nullable = 'YES' FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 't_t' AND column_name = $2",
+    )
+    .bind(format!("db_{}", h.name()))
+    .bind(column)
+    .fetch_one(&h.state.pool)
+    .await
+    .expect("column")
+}
+
+/// RT-669: re-pushing the deployed schema repairs the column.
+#[tokio::test]
+async fn an_unchanged_push_drops_a_stale_not_null() {
+    let (h, tables) = stuck_not_null().await;
+    h.push(tables).await;
+    h.insert("t", json!({ "r": "x" })).await;
+    assert!(is_nullable(&h, "f_n").await);
+    assert!(
+        !is_nullable(&h, "f_r").await,
+        "a required column stays NOT NULL"
+    );
+}
+
+/// RT-669: so does a migrate, including one that needs the column nullable.
+#[tokio::test]
+async fn a_migrate_drops_a_stale_not_null() {
+    let (h, _) = stuck_not_null().await;
+    h.migrate(json!([{ "op": "renameTable", "from": "t", "to": "u" }]))
+        .await;
+    h.insert("u", json!({ "r": "x" })).await;
+}
+
 // ---- RT-666: a retype a kept computed field cannot evaluate -----------------
 
 /// RT-666: the caller's batch is at fault, so it is a 400 and applies nothing.

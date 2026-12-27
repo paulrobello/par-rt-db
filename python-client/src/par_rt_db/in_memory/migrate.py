@@ -641,7 +641,8 @@ class _MigrateEngine(_Core):
         from ..http_client import DirectiveReport
 
         t = _migrate_table_mut(planned, d.table)
-        if d.to in t.fields:
+        # Server physical names are lowercased, so a case-only twin collides.
+        if d.to in t.fields or any(f != d.from_ and f.lower() == d.to.lower() for f in t.fields):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"rename target '{d.table}.{d.to}' already exists",
@@ -706,7 +707,9 @@ class _MigrateEngine(_Core):
     ) -> Any:
         from ..http_client import DirectiveReport
 
-        if d.to in planned.tables:
+        if d.to in planned.tables or any(
+            t != d.from_ and t.lower() == d.to.lower() for t in planned.tables
+        ):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"rename target table '{d.to}' already exists",

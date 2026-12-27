@@ -60,7 +60,12 @@ impl InMemoryRtDbClient {
     ) -> Result<(crate::wire::admin::DirectiveReport, Option<String>), RtDbError> {
         use crate::wire::admin::DirectiveReport;
         let t = migrate_table_mut(planned, table)?;
-        if t.fields.contains_key(to) {
+        // Server physical names are lowercased, so a case-only twin collides.
+        if t.fields.contains_key(to)
+            || t.fields
+                .keys()
+                .any(|f| f != from && f.eq_ignore_ascii_case(to))
+        {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("rename target '{table}.{to}' already exists"),
@@ -159,7 +164,12 @@ impl InMemoryRtDbClient {
         to: &str,
     ) -> Result<(crate::wire::admin::DirectiveReport, Option<String>), RtDbError> {
         use crate::wire::admin::DirectiveReport;
-        if planned.tables.contains_key(to) {
+        if planned.tables.contains_key(to)
+            || planned
+                .tables
+                .keys()
+                .any(|t| t != from && t.eq_ignore_ascii_case(to))
+        {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("rename target table '{to}' already exists"),

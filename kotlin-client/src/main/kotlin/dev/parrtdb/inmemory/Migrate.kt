@@ -155,9 +155,13 @@ private fun walkValueExprFields(ve: ValueExpr, visit: (String) -> Unit) {
     }
 }
 
+/** Server physical names are lowercased, so a case-only twin of [to] collides. */
+private fun hasCaseTwin(names: Set<String>, from: String, to: String): Boolean =
+    names.any { it != from && it.equals(to, ignoreCase = true) }
+
 private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: String, to: String): Applied {
     val td = requireMigrateTable(planned, table)
-    if (to in td.fields) throw badRequest("rename target '$table.$to' already exists")
+    if (to in td.fields || hasCaseTwin(td.fields.keys, from, to)) throw badRequest("rename target '$table.$to' already exists")
     val fty = td.fields[from] ?: throw badRequest("renamed field '$table.$from' does not exist")
     fun rn(x: String?): String? = if (x == from) to else x
     val fields = LinkedHashMap(td.fields).also { it.remove(from); it[to] = fty }
@@ -190,7 +194,7 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
 }
 
 private fun applyRenameTable(s: Store, planned: SchemaDef, from: String, to: String): Applied {
-    if (to in planned.tables) throw badRequest("rename target table '$to' already exists")
+    if (to in planned.tables || hasCaseTwin(planned.tables.keys, from, to)) throw badRequest("rename target table '$to' already exists")
     val def = planned.tables[from] ?: throw badRequest("renamed table '$from' does not exist")
     val tables = LinkedHashMap<String, TableDef>()
     for ((name, td) in planned.tables) {

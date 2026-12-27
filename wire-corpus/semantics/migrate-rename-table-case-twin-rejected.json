@@ -1,0 +1,49 @@
+{
+  "name": "migrate-rename-table-case-twin-rejected",
+  "$comment": "RT-611 (adversarial round 8): renameTable onto a name that differs only in case from ANOTHER table is a plan-time BAD_REQUEST, because both would share one physical table.",
+  "schema": {
+    "tables": {
+      "tickets": {
+        "fields": {
+          "title": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      },
+      "Archive": {
+        "fields": {
+          "title": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "table": "tickets",
+      "doc": {
+        "title": "a"
+      }
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "renameTable",
+          "from": "tickets",
+          "to": "archive"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

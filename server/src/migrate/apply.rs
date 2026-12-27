@@ -9,8 +9,8 @@
 //! already be gone.
 
 use crate::ddl::{
-    backfill_expr, drop_token_table, indexed_fields, pg_col, pg_index_name, pg_schema,
-    pg_search_col, pg_sequence, pg_table, pg_vector_col, sync_index_names,
+    backfill_expr, drop_stale_not_null, drop_token_table, indexed_fields, pg_col, pg_index_name,
+    pg_schema, pg_search_col, pg_sequence, pg_table, pg_vector_col, sync_index_names,
 };
 use crate::error::RtDbError;
 use crate::schema::{
@@ -80,6 +80,7 @@ pub async fn apply_migration(
         .ok_or_else(|| RtDbError::internal("no schema stored for database"))?;
     // Index names an earlier version left behind would escape `dropIndex`.
     sync_index_names(tx, &schema_name, &old, derived).await?;
+    drop_stale_not_null(tx, &schema_name, &old).await?;
     let mut working = old;
     let mut fx = MigrationEffects::default();
     for (at, d) in directives.iter().enumerate() {

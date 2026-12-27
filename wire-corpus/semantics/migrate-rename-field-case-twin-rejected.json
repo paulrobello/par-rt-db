@@ -1,0 +1,43 @@
+{
+  "name": "migrate-rename-field-case-twin-rejected",
+  "$comment": "RT-611 (adversarial round 8): physical names are lowercased, so renameField onto a name that differs only in case from ANOTHER field is a plan-time BAD_REQUEST, as an exact collision is.",
+  "schema": {
+    "tables": {
+      "tickets": {
+        "fields": {
+          "status": {
+            "type": "string"
+          },
+          "State": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "status": "open",
+      "State": "ca"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "renameField",
+          "table": "tickets",
+          "from": "status",
+          "to": "state"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

@@ -291,12 +291,23 @@ func renameFieldRefs(schema *SchemaDef, table, from, to string) {
 	}
 }
 
+// hasCaseTwin reports whether a name other than from differs from to only in
+// case. Server physical names are lowercased, so the two would collide.
+func hasCaseTwin[V any](names map[string]V, from, to string) bool {
+	for name := range names {
+		if name != from && strings.EqualFold(name, to) {
+			return true
+		}
+	}
+	return false
+}
+
 func applyRenameField(s *Store, planned **SchemaDef, table, from, to string) (admin.DirectiveReport, string, error) {
 	if err := requireMigrateTable(*planned, table); err != nil {
 		return admin.DirectiveReport{}, "", err
 	}
 	td := (*planned).Tables[table]
-	if _, exists := td.Fields[to]; exists {
+	if _, exists := td.Fields[to]; exists || hasCaseTwin(td.Fields, from, to) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"rename target '"+table+"."+to+"' already exists")
 	}
@@ -454,7 +465,7 @@ func renamedValueExpr(ve wire.ValueExpr, from, to string) wire.ValueExpr {
 }
 
 func applyRenameTable(s *Store, planned **SchemaDef, from, to string) (admin.DirectiveReport, string, error) {
-	if _, exists := (*planned).Tables[to]; exists {
+	if _, exists := (*planned).Tables[to]; exists || hasCaseTwin((*planned).Tables, from, to) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"rename target table '"+to+"' already exists")
 	}

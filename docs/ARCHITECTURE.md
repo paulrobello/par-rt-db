@@ -496,6 +496,10 @@ graph LR
   place and logged once per process. Nothing is dropped from a table while one
   of its declared indexes is unaccounted for. A restore that rebuilds a typed column is the exception:
   Postgres drops every index on that column, hand-made ones included.
+- **Stale `NOT NULL` repair**: releases before this one kept `NOT NULL` on a
+  typed column when `changeType` made its field optional. A schema push (an
+  unchanged re-push included) and every migrate drop it, reading nullability
+  from the catalog (`ddl::drop_stale_not_null`). It is never added.
 - **Restore does not convert documents back**: it refuses (`400`, whole restore
   rolled back) when a stored value of a retyped field does not fit the restored
   type, and `ddl::plan_column_rebuild` re-creates any typed column whose catalog
