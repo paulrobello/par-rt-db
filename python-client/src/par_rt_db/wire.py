@@ -1145,7 +1145,8 @@ class ChangeFeedResponse(_Camel):
     otherwise the log is exhausted up to ``head`` and ``next_seq == head``, so
     the consumer loop ``while next_seq < head`` stays live on filtered and
     tail pages. ``log_id`` identifies the log instance — a change means the
-    db was restored/rewound and the cursor must restart from 0. Mirrors
+    db was restored/rewound and the consumer must resync: request with no
+    ``since``, keep ``head``, re-read the data, then resume from that ``head``. Mirrors
     ``server/src/protocol.rs::ChangeFeedResponse``.
     """
 

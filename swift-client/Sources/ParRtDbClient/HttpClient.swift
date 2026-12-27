@@ -441,13 +441,21 @@ public actor RtDbHttpClient {
     /// only). `since` returns ops with `seq > since`, oldest first; `table`
     /// filters to one table (the cursor stays global); `limit` is the page
     /// size (server default 500, clamped to 1000). Advance with
-    /// `since = response.nextSeq` while `nextSeq < head`. A cursor that
-    /// predates retention or is ahead of the log throws `CURSOR_EXPIRED`
-    /// (410) — resync from `since: 0`.
+    /// `since = response.nextSeq` while `nextSeq < head`.
+    ///
+    /// Omitting `since` starts at the oldest retained op and never expires. A
+    /// given cursor, 0 included, that predates retention or is ahead of the log
+    /// throws `CURSOR_EXPIRED` (410). To resync: call with no `since` and keep
+    /// its `head` and `logId`, re-read the mirrored data with queries, then
+    /// resume from `since: head`. Taking `head` first means a write made during
+    /// the snapshot is replayed, not lost.
     public func changes(
-        since: Int64 = 0, table: String? = nil, limit: Int? = nil
+        since: Int64? = nil, table: String? = nil, limit: Int? = nil
     ) async throws -> ChangeFeedResponse {
-        var query = [URLQueryItem(name: "since", value: String(since))]
+        var query: [URLQueryItem] = []
+        if let since {
+            query.append(URLQueryItem(name: "since", value: String(since)))
+        }
         if let table {
             query.append(URLQueryItem(name: "table", value: table))
         }

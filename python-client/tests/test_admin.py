@@ -1648,7 +1648,7 @@ async def test_admin_changes_sync_async_request_and_response(filtered: bool) -> 
         assert request.url.raw_path.split(b"?")[0] == (b"/admin/db/db%20%2F%3F%23%C3%A9/changes")
         assert request.headers["authorization"] == ADMIN_BEARER
         assert dict(request.url.params) == (
-            {"since": "40", "table": table, "limit": "100"} if filtered else {"since": "0"}
+            {"since": "40", "table": table, "limit": "100"} if filtered else {}
         )
         return httpx.Response(
             200,

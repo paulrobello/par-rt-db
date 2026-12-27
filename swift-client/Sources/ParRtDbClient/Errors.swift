@@ -26,8 +26,9 @@ public enum ErrorCode: String, Codable, Sendable, CaseIterable {
     /// ARC-013: requested `protocolVersion` (WS `auth` frame or the
     /// `X-Rtdb-Protocol` HTTP header) is newer than the server's (HTTP 400).
     case unsupportedProtocol = "UNSUPPORTED_PROTOCOL"
-    /// Change-feed cursor predates retention or is ahead of the log — resync
-    /// from `since=0` (HTTP 410).
+    /// Change-feed cursor predates retention or is ahead of the log (HTTP
+    /// 410). Resync from the current `head`; `RtDbHttpClient.changes`
+    /// documents the steps.
     case cursorExpired = "CURSOR_EXPIRED"
     /// Per-database read-only freeze (`PATCH /admin/db/{db}/readonly`);
     /// client-plane document writes are rejected while frozen (HTTP 409).

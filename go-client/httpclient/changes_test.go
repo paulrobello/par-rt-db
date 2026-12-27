@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
@@ -61,5 +62,27 @@ func TestChangesOmitsOptionalParamsAndCursorExpired(t *testing.T) {
 	_, err := c.Changes(context.Background(), 0, "", 0)
 	if !rtdberrors.IsCode(err, rtdberrors.CodeCursorExpired) {
 		t.Fatalf("want CURSOR_EXPIRED, got %v", err)
+	}
+}
+
+// A nil since is omitted: the server then starts at the oldest retained op,
+// where since=0 would be CURSOR_EXPIRED on a trimmed log.
+func TestChangesFromOmitsAnAbsentCursor(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.RawQuery)
+		w.Write([]byte(`{"ops":[],"nextSeq":7,"head":7,"logId":"L"}`))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "d1", "tk")
+	page, err := c.ChangesFrom(context.Background(), nil, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ChangesFrom(context.Background(), &page.NextSeq, "items", 2); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"", "limit=2&since=7&table=items"}; !slices.Equal(queries, want) {
+		t.Fatalf("queries = %q, want %q", queries, want)
 	}
 }

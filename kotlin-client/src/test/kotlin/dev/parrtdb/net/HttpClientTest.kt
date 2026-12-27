@@ -311,6 +311,8 @@ class HttpClientTest {
             assertEquals("limit=10&since=4&table=t", srv.requests.last().query)
             c.changes(0)
             assertEquals("since=0", srv.requests.last().query)
+            c.changes()
+            assertNull(srv.requests.last().query?.ifEmpty { null })
         }
     }
 

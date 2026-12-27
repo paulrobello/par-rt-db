@@ -89,15 +89,28 @@ func (c *AdminClient) OpsRecent(ctx context.Context, db string, table *string, n
 // /api/db/{db}/changes (machine-token only, filtered by the token's table
 // allowlist), this route serves dashboard/CLI admin consumers: the admin
 // gate grants the whole database, with no per-table allowlist filtering.
-// Ops returned are strictly after since (0 = everything retained); table
+// Ops returned are strictly after since; table
 // restricts the page to one table while nextSeq/head stay global; limit 0
 // takes the server default (500, clamped 1..1000). Resume by passing the
 // previous NextSeq as since: a full page ends at NextSeq = last op seq, a
 // short page at NextSeq = head. A cursor older than retention or ahead of
-// the log surfaces CURSOR_EXPIRED (410); an unknown database is NOT_FOUND
+// the log surfaces CURSOR_EXPIRED (410), as does since = 0 once the first op
+// is trimmed (resync with AdminChangesFrom); an unknown database is NOT_FOUND
 // (404).
 func (c *AdminClient) AdminChanges(ctx context.Context, db string, since int64, table *string, limit *int64) (*wire.ChangeFeedResponse, error) {
-	q := url.Values{"since": {fmt.Sprintf("%d", since)}}
+	return c.AdminChangesFrom(ctx, db, &since, table, limit)
+}
+
+// AdminChangesFrom is AdminChanges with an optional cursor: a nil since is
+// omitted from the request, which starts at the oldest retained op and never
+// returns CURSOR_EXPIRED. To resync after CURSOR_EXPIRED, call it with nil and
+// keep Head and LogID, re-read the data you mirror, then resume with
+// since = Head.
+func (c *AdminClient) AdminChangesFrom(ctx context.Context, db string, since *int64, table *string, limit *int64) (*wire.ChangeFeedResponse, error) {
+	q := url.Values{}
+	if since != nil {
+		q.Set("since", fmt.Sprintf("%d", *since))
+	}
 	if table != nil {
 		q.Set("table", *table)
 	}

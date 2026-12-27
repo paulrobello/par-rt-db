@@ -91,4 +91,22 @@ class PublishedApiTest {
             }
         }
     }
+
+    @Test
+    fun feedWithoutCursorOmitsSinceAndThenResumes() = runBlocking {
+        withTimeout(10000) {
+            TestHttpServer().use { srv ->
+                val client = RtDbHttpClient(srv.baseUrl, "demo", "machine")
+                val feed = client.streamChanges(options = ChangeFeedStreamOptions(pollIntervalMs = 1))
+                srv.reply(body = """{"ops":[{"seq":5,"table":"t","docId":"d","kind":"insert","doc":{"a":1},"ts":9}],"nextSeq":9,"head":9,"logId":"L"}""")
+                assertEquals(5L, feed.next()?.seq)
+                assertNull(srv.requests.last().query?.ifEmpty { null })
+                assertEquals(5L, feed.currentCursor)
+                srv.reply(body = """{"ops":[{"seq":12,"table":"t","docId":"d","kind":"insert","doc":{"a":1},"ts":9}],"nextSeq":12,"head":12,"logId":"L"}""")
+                assertEquals(12L, feed.next()?.seq)
+                // The page's cursor, which a table filter can put past the last delivered op.
+                assertEquals("since=9", srv.requests.last().query)
+            }
+        }
+    }
 }

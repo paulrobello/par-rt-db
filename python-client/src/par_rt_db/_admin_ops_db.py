@@ -228,15 +228,17 @@ def _op_admin_mutate(
 
 def _op_admin_changes(
     db: str,
-    since: int = 0,
+    since: int | None = None,
     *,
     table: str | None = None,
     limit: int | None = None,
 ) -> _AdminRequest:
-    # ``since``/``limit`` default server-side (0 and 500); omitted keys are not
-    # sent so the defaults apply. httpx percent-encodes the query params; the
+    # ``since``/``limit`` default server-side (oldest retained op and 500);
+    # omitted keys are not sent so the defaults apply. httpx percent-encodes the query params; the
     # path segment is encoded explicitly.
-    params: dict[str, Any] = {"since": since}
+    params: dict[str, Any] = {}
+    if since is not None:
+        params["since"] = since
     if table is not None:
         params["table"] = table
     if limit is not None:

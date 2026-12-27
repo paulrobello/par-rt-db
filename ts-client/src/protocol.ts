@@ -324,7 +324,9 @@ export interface ChangeOp {
  * otherwise `head` (the log's current end) — so `while (nextSeq < head)`
  * stays live for filtered and tail pages alike. `logId` identifies the log
  * itself; a change means the db was dropped and recreated under the same
- * name (seqs restarted at 0) and the consumer must resync from `since: 0`. */
+ * name (seqs restarted at 0) and the consumer must resync: request with no
+ * `since` and keep `head` and `logId`, re-read the mirrored data, then resume
+ * from `since: head`. */
 export interface ChangeFeedResponse {
   ops: ChangeOp[];
   nextSeq: number;

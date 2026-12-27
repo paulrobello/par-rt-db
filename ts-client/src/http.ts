@@ -521,14 +521,16 @@ export class RtDbHttpClient {
 
   /** Reads one page of the resumable per-db change feed
    * (`GET /api/db/{db}/changes`): every committed document op with
-   * `seq > opts.since` (default 0), oldest first, with post-images. Machine
+   * `seq > opts.since` (omitted = from the oldest retained op, which never
+   * expires), oldest first, with post-images. Machine
    * tokens only — a session token is rejected `FORBIDDEN`. `opts.table`
    * filters to one table (`nextSeq`/`head` stay global); `opts.limit` is the
    * page size (server default 500, clamped to 1000). Resume by passing the
    * returned `nextSeq` as the next `since`; loop `while (nextSeq < head)`. A
    * cursor older than retention or ahead of the log rejects with
-   * `CURSOR_EXPIRED` (410) — resync from `since: 0`, never assume an empty
-   * page. */
+   * `CURSOR_EXPIRED` (410) — resync by requesting with no `since` and keeping
+   * that page's `head` and `logId`, re-reading the mirrored data, then resuming
+   * from `since: head`. Never assume an empty page. */
   async listChanges(opts?: {
     since?: number;
     table?: string;
@@ -549,14 +551,17 @@ export class RtDbHttpClient {
    * ({@link ChangeFeedStream.cursor}) to the last yielded op's `seq`; a
    * failed poll retries from that cursor on a jittered exponential backoff,
    * and an empty page waits `pollIntervalMs` before polling again. `since`
-   * (default 0) is the starting cursor — pass the value persisted by a
+   * (omitted = oldest retained op) is the starting cursor — pass the value persisted by a
    * previous run to resume after a restart. Stop by breaking out of the
    * `for await`, aborting `signal`, or calling `.stop()`; `CURSOR_EXPIRED`
    * and a mid-stream `logId` change are terminal, mirroring
    * `rtdb changes --follow`.
    */
   streamChanges(opts?: StreamChangesOptions): ChangeFeedStream {
-    return new ChangeFeedStream((since) => this.listChanges({ ...opts, since }), opts);
+    return new ChangeFeedStream(
+      (since) => this.listChanges({ ...opts, ...(since === undefined ? {} : { since }) }),
+      opts,
+    );
   }
 
   /**

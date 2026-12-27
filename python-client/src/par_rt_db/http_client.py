@@ -640,13 +640,16 @@ class RtDbHttpClient(_HttpClientBase):
 
     def changes(
         self,
-        since: int = 0,
+        since: int | None = None,
         *,
         table: str | None = None,
         limit: int | None = None,
     ) -> ChangeFeedResponse:
         """``GET /api/db/{db}/changes?since=&table=&limit=`` → one page of
-        committed document ops with ``seq > since``, oldest first.
+        committed document ops with ``seq > since``, oldest first. ``None``
+        (the default) sends no ``since`` and starts at the oldest op the server
+        retains, which never expires. An explicit ``0`` is a position and
+        expires once the log has been trimmed.
 
         Machine-token only (a user session gets ``FORBIDDEN``). Advance
         ``since`` to ``next_seq`` after processing a page and loop while
@@ -655,9 +658,13 @@ class RtDbHttpClient(_HttpClientBase):
 
         Raises:
             RtDbError: ``CURSOR_EXPIRED`` (410) when ``since`` predates the
-                retained log or is ahead of ``head``.
+                retained log or is ahead of ``head``. To resync, request a page with no
+                ``since`` and keep its ``head`` and ``log_id``, re-read the mirrored
+                data, then resume with ``since=head``.
         """
-        params: dict[str, Any] = {"since": since}
+        params: dict[str, Any] = {}
+        if since is not None:
+            params["since"] = since
         if table is not None:
             params["table"] = table
         if limit is not None:

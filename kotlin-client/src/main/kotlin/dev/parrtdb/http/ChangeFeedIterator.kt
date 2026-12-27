@@ -16,18 +16,21 @@ data class ChangeFeedStreamOptions(
 /** Auto-resuming cursor over the HTTP durable change feed. */
 class ChangeFeedIterator internal constructor(
     private val client: RtDbHttpClient,
-    since: Long,
+    since: Long?,
     private val table: String?,
     private val limit: Int,
     private val options: ChangeFeedStreamOptions,
 ) {
     private var cursor = since
+    /** The `since` of the next request; null omits it. */
+    private var resume = since
     private var logId: String? = null
     private val pending: ArrayDeque<ChangeOp> = ArrayDeque()
     private val stopped = CompletableDeferred<Unit>()
     private var attempt = 0
 
-    val currentCursor: Long get() = cursor
+    /** The seq to resume after; 0 until a feed started without a cursor has read a page. */
+    val currentCursor: Long get() = cursor ?: 0
     fun stop() { stopped.complete(Unit) }
 
     private suspend fun pause(ms: Long) {
@@ -38,7 +41,7 @@ class ChangeFeedIterator internal constructor(
         while (!stopped.isCompleted) {
             pending.removeFirstOrNull()?.let { cursor = it.seq; return it }
             val page = try {
-                client.changes(cursor, table, limit)
+                client.changes(resume, table, limit)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -53,12 +56,14 @@ class ChangeFeedIterator internal constructor(
             }
             if (logId != null && logId != page.logId) {
                 stop()
-                throw RtDbException(ErrorCode.INTERNAL, "change feed log reset; resync from since: 0")
+                throw RtDbException(ErrorCode.INTERNAL, "change feed log reset; re-read your data and start a new feed without since")
             }
             logId = page.logId
             attempt = 0
+            resume = page.nextSeq
             pending.addAll(page.ops)
             if (pending.isEmpty()) {
+                cursor = page.nextSeq
                 pause(options.pollIntervalMs)
             }
         }

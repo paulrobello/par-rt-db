@@ -205,14 +205,20 @@ admin.cancelWorkflow("myapp", runId)
 
 ```kotlin
 // Poll the durable log (data plane, machine token):
-val page = db.changes(since = 0, table = "tasks")      // ChangeFeedResponse(ops, nextSeq, ...)
+val page = db.changes(table = "tasks")                 // from the oldest retained op
+val more = db.changes(since = page.nextSeq, table = "tasks")
 
 // Admin twin under the admin gate:
-val history = admin.adminChanges(db = "myapp", since = 0, table = "tasks")
+val history = admin.adminChanges(db = "myapp", table = "tasks")
 
 // Or receive it as pushed frames on an open /sync socket (resumable):
 ws.watchChanges(tables = listOf("tasks")).collect { batch -> ingest(batch) }
 ```
+
+`since = 0` returns `CURSOR_EXPIRED` once the log has been trimmed, so omit
+`since` to read from the oldest retained op (`streamChanges` does by default).
+To resync after `CURSOR_EXPIRED`, request a page without `since`, keep its `head`
+and `logId`, re-read the data you mirror, then resume with `since = head`.
 
 ### In-memory engine (tests)
 

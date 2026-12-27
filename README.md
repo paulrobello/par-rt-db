@@ -1630,9 +1630,9 @@ The consumer contract:
 - **Resync after `CURSOR_EXPIRED`** in this order: request the feed with no
   `since` and keep its `head` and `logId`; re-read the data you mirror with
   queries; then resume with `since=head`. Taking `head` first means a write
-  made during the snapshot is replayed, not lost. Rust has
-  `changes_from(None, ..)` and TS omits `since`; the other SDKs' `changes()`
-  always send one.
+  made during the snapshot is replayed, not lost. The TS, Python, Swift and
+  Kotlin clients omit `since` when the caller gives none; Rust has
+  `changes_from(None, ..)` and Go has `ChangesFrom` with a nil `since`.
 - **Auth**: machine tokens only, filtered by the token's table allowlist the
   same way every other executor surface is. Read-only tokens are fine.
 - **Admin twin**: `GET /admin/db/{db}/changes` serves the same retained log

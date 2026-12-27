@@ -261,19 +261,27 @@ class RtDbHttpClient(
 
     /**
      * GET /api/db/{db}/changes: committed ops strictly after [since], oldest first. [table] null = all;
-     * [limit] <= 0 takes the server default. CURSOR_EXPIRED means resync from 0.
+     * [limit] <= 0 takes the server default. A null [since] is omitted, which starts at the oldest
+     * retained op and never returns CURSOR_EXPIRED; pass each page's `nextSeq` for the next one.
+     *
+     * CURSOR_EXPIRED means [since] predates retention (or is ahead of the log), which `since = 0`
+     * does once the first op is trimmed. To resync, request without [since] and keep `head` and
+     * `logId`, re-read the data you mirror, then resume with `since = head`.
      */
-    suspend fun changes(since: Long, table: String? = null, limit: Int = 0): ChangeFeedResponse {
+    suspend fun changes(since: Long? = null, table: String? = null, limit: Int = 0): ChangeFeedResponse {
         val params = buildList {
-            add("since" to since.toString())
+            if (since != null) add("since" to since.toString())
             if (!table.isNullOrEmpty()) add("table" to table)
             if (limit > 0) add("limit" to limit.toString())
         }
         return ChangeFeedResponse.fromJson(core.json("GET", withQuery("/api/db/${pathEscape(db)}/changes", params)))
     }
 
-    /** Reads the durable feed one operation at a time, polling while caught up. */
-    fun streamChanges(since: Long = 0, table: String? = null, limit: Int = 0, options: ChangeFeedStreamOptions = ChangeFeedStreamOptions()): ChangeFeedIterator =
+    /**
+     * Reads the durable feed one operation at a time, polling while caught up. A null [since] starts
+     * at the oldest retained op.
+     */
+    fun streamChanges(since: Long? = null, table: String? = null, limit: Int = 0, options: ChangeFeedStreamOptions = ChangeFeedStreamOptions()): ChangeFeedIterator =
         ChangeFeedIterator(this, since, table, limit, options)
 
     /** GET /api/db/{db}/schema: schema metadata authorized by the data-plane token. */

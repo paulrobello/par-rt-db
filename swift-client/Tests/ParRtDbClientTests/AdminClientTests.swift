@@ -565,10 +565,7 @@ struct AdminClientTests {
                 request.url?.path == "/admin/db/app/changes",
                 "expected /admin/db/app/changes, got \(request.url?.path ?? "nil")"
             )
-            try demand(
-                request.url?.query == "since=0",
-                "query mismatch: \(request.url?.query ?? "nil")"
-            )
+            try demand(request.url?.query == nil, "query mismatch: \(request.url?.query ?? "nil")")
             return (200, Data(#"{"ops":[],"nextSeq":0,"head":0,"logId":"log-1"}"#.utf8))
         }
         let page = try await makeAdminClient().adminChanges("app")
@@ -588,7 +585,7 @@ struct AdminClientTests {
             )
             return (200, Data(#"{"ops":[],"nextSeq":0,"head":0,"logId":"log-1"}"#.utf8))
         }
-        _ = try await makeAdminClient().adminChanges("a db")
+        _ = try await makeAdminClient().adminChanges("a db", since: 0)
     }
 
     @Test func adminChangesSurfacesCursorExpired() async throws {

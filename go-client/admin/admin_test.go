@@ -947,3 +947,21 @@ func TestUpdateTokenWithOptionsRefusesTablesTwice(t *testing.T) {
 		t.Fatal("conflicting tables arguments must be refused")
 	}
 }
+
+func TestAdminChangesFromOmitsAnAbsentCursor(t *testing.T) {
+	var queries []string
+	client := stub(t, func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.RawQuery)
+		_, _ = w.Write([]byte(`{"ops":[],"nextSeq":7,"head":7,"logId":"L"}`))
+	})
+	if _, err := client.AdminChangesFrom(context.Background(), "app", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	since := int64(7)
+	if _, err := client.AdminChangesFrom(context.Background(), "app", &since, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(queries) != 2 || queries[0] != "" || queries[1] != "since=7" {
+		t.Fatalf("queries = %q", queries)
+	}
+}

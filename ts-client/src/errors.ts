@@ -26,8 +26,9 @@
  *   `protocolVersion` (WS `auth` frame or the `X-Rtdb-Protocol` HTTP header)
  *   newer than the server's.
  * - `CURSOR_EXPIRED` (410) — a change-feed `since` cursor older than the
- *   retained log or ahead of its head; the consumer must resync from
- *   `since: 0` (`RtDbHttpClient.listChanges`).
+ *   retained log or ahead of its head; the consumer must resync: call
+ *   `RtDbHttpClient.listChanges` with no `since` and keep its `head` and
+ *   `logId`, re-read the mirrored data, then resume from `since: head`.
  * - `READ_ONLY` (409) — the database's operator froze it read-only via
  *   `PATCH /admin/db/{db}/readonly`; client-plane writes are rejected until
  *   it is unfrozen.

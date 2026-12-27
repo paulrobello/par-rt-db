@@ -7,7 +7,8 @@ import type { ChangeFeedResponse, ChangeOp } from "./protocol.js";
 export interface StreamChangesOptions {
   /**
    * Cursor to resume from — every op with `seq > since` is delivered.
-   * Default 0 (the whole retained log).
+   * Omitted = start at the oldest op the server still retains. An explicit
+   * `0` is a position, and expires once the log has been trimmed.
    */
   since?: number;
   /**
@@ -55,7 +56,9 @@ export interface StreamChangesOptions {
  *
  * Two failures are terminal rather than retried, mirroring `rtdb changes
  * --follow`: `CURSOR_EXPIRED` (the cursor is older than retention or ahead
- * of the log — the caller must resync from `since: 0` deliberately) and a
+ * of the log — the caller must resync deliberately: request a page with no
+ * `since` and keep its `head` and `logId`, re-read the mirrored data, then
+ * resume from `since: head`) and a
  * `logId` change mid-stream (the db was dropped and recreated under the
  * same name — seqs restarted, cursors are meaningless). Both surface as a
  * thrown {@link RtDbError} and end the iteration.
@@ -64,23 +67,23 @@ export interface StreamChangesOptions {
  * every yielded op) and store it wherever restart-resume durability lives.
  */
 export class ChangeFeedStream implements AsyncIterable<ChangeOp> {
-  private readonly fetchPage: (since: number) => Promise<ChangeFeedResponse>;
+  private readonly fetchPage: (since: number | undefined) => Promise<ChangeFeedResponse>;
   private readonly pollIntervalMs: number;
   private readonly backoffBaseMs: number;
   private readonly backoffMaxMs: number;
   private readonly signal: AbortSignal | undefined;
   private readonly waiters: Array<() => void> = [];
   private stopped = false;
-  private cursorValue: number;
+  private cursorValue: number | undefined;
   private logId: string | null = null;
 
   /** @internal — construct via {@link RtDbHttpClient.streamChanges}. */
   constructor(
-    fetchPage: (since: number) => Promise<ChangeFeedResponse>,
+    fetchPage: (since: number | undefined) => Promise<ChangeFeedResponse>,
     opts: StreamChangesOptions = {},
   ) {
     this.fetchPage = fetchPage;
-    this.cursorValue = opts.since ?? 0;
+    this.cursorValue = opts.since;
     this.pollIntervalMs = opts.pollIntervalMs ?? 1000;
     this.backoffBaseMs = opts.backoffBaseMs ?? 500;
     this.backoffMaxMs = opts.backoffMaxMs ?? 15000;
@@ -88,11 +91,13 @@ export class ChangeFeedStream implements AsyncIterable<ChangeOp> {
   }
 
   /**
-   * The resume cursor: the last op's `seq` handed to the consumer. Persist
+   * The resume cursor: the last op's `seq` handed to the consumer, or the
+   * server's `nextSeq` after a page with no op. `undefined` until then when no
+   * `since` was given. Persist
    * this value (per yielded op or on shutdown) and pass it back as `since`
    * after a restart.
    */
-  get cursor(): number {
+  get cursor(): number | undefined {
     return this.cursorValue;
   }
 
@@ -131,11 +136,14 @@ export class ChangeFeedStream implements AsyncIterable<ChangeOp> {
         } else if (page.logId !== this.logId) {
           throw new RtDbError(
             "INTERNAL",
-            `change feed logId changed (${this.logId} -> ${page.logId}): the database was dropped and recreated; resync from since: 0`,
+            `change feed logId changed (${this.logId} -> ${page.logId}): the database was dropped and recreated; resync by requesting with no since, re-reading the data, then resuming from that page's head`,
           );
         }
         attempt = 0;
         if (page.ops.length === 0) {
+          // Nothing matched up to `nextSeq`: without this a filtered stream
+          // would keep a cursor that retention eventually passes.
+          this.cursorValue = page.nextSeq;
           await this.sleep(this.pollIntervalMs);
           continue;
         }

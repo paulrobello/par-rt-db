@@ -813,13 +813,21 @@ struct HttpClientTests {
         #expect(page.logId == "0a1b2c3d4e5f6071")
     }
 
-    @Test func changesDefaultsToSinceZeroOnly() async throws {
+    /// An omitted `since` starts at the oldest retained op; an explicit 0 is a
+    /// position and expires once the log is trimmed.
+    @Test func changesOmitsSinceUnlessGiven() async throws {
         StubProtocol.handler = { request in
-            try demand(request.url?.query == "since=0", "expected only since=0: \(request.url?.query ?? "nil")")
+            try demand(request.url?.query == nil, "expected no query: \(request.url?.query ?? "nil")")
             return (200, Data(#"{"ops":[],"nextSeq":0,"head":0,"logId":"x"}"#.utf8))
         }
         let page = try await makeClient().changes()
         #expect(page.ops.isEmpty)
+
+        StubProtocol.handler = { request in
+            try demand(request.url?.query == "since=0", "expected since=0: \(request.url?.query ?? "nil")")
+            return (200, Data(#"{"ops":[],"nextSeq":0,"head":0,"logId":"x"}"#.utf8))
+        }
+        _ = try await makeClient().changes(since: 0)
     }
 
     @Test func changesSurfacesCursorExpired() async throws {

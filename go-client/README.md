@@ -57,6 +57,12 @@ subscription or feed does not wait, though a closing feed's batch channel
 closes without waiting for any queued ack. A `LeavePresence` whose context ends
 while queued still sends the leave later.
 
+`httpclient.ChangesFrom` and `admin.AdminChangesFrom` take a nil `since` to read
+the change log from its oldest retained op. `since=0` returns `CURSOR_EXPIRED`
+once the log has been trimmed. To resync after that error, request a page with a
+nil `since`, keep its `Head` and `LogID`, re-read the data you mirror, then
+resume from `Head`.
+
 `admin.PatchToken` edits a token's `tables`, `owner` and `insertValues` in one
 request, each left unchanged (nil), cleared (`TablesNull`, `OwnerNull`,
 `InsertValuesNull`) or replaced. Use it when granting a new table together with

@@ -408,9 +408,13 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
     suspend fun opsRecent(db: String, table: String? = null, n: Long? = null): List<OpEvent> =
         StrictObj.of(get("/admin/ops/recent", listOfNotNull("db" to db, opt("table", table), opt("n", n))), "ops").list("ops") { OpEvent.fromJson(it) }
 
-    /** The retained durable change feed under the admin plane (no per-table allowlist filtering). */
-    suspend fun adminChanges(db: String, since: Long, table: String? = null, limit: Long? = null): ChangeFeedResponse =
-        ChangeFeedResponse.fromJson(get("/admin/db/$db/changes", listOfNotNull("since" to since.toString(), opt("table", table), opt("limit", limit))))
+    /**
+     * The retained durable change feed under the admin plane (no per-table allowlist filtering). A
+     * null [since] is omitted, which starts at the oldest retained op; see `RtDbHttpClient.changes`
+     * for resyncing after CURSOR_EXPIRED.
+     */
+    suspend fun adminChanges(db: String, since: Long? = null, table: String? = null, limit: Long? = null): ChangeFeedResponse =
+        ChangeFeedResponse.fromJson(get("/admin/db/$db/changes", listOfNotNull(opt("since", since), opt("table", table), opt("limit", limit))))
 
     /** Owner-bypass read; [includeDeleted] true surfaces soft-deleted rows. */
     suspend fun adminQuery(db: String, query: Query, includeDeleted: Boolean? = null): JsonElement {

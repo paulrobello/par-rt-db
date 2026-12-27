@@ -60,8 +60,26 @@ describe("streamChanges", () => {
 
     expect(seen.map((o) => o.seq)).toEqual([1, 2, 3]);
     expect(stream.cursor).toBe(3);
-    expect(String(fetchMock.mock.calls[0][0])).toContain("since=0");
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain("since=");
     expect(String(fetchMock.mock.calls[1][0])).toContain("since=2");
+  });
+
+  it("keeps an explicit since of 0", async () => {
+    const { fetchMock, client } = setup();
+    fetchMock.mockResolvedValue(jsonResponse(feed([op(1)])));
+    for await (const _ of client.streamChanges({ since: 0, pollIntervalMs: 1 })) break;
+    expect(String(fetchMock.mock.calls[0][0])).toContain("since=0");
+  });
+
+  it("polls with the returned cursor after a page with no matching op", async () => {
+    const { fetchMock, client } = setup();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ ops: [], nextSeq: 7, head: 7, logId: "log-1" }))
+      .mockResolvedValue(jsonResponse(feed([op(8)])));
+    const stream = client.streamChanges({ table: "notes", pollIntervalMs: 1 });
+    expect(stream.cursor).toBeUndefined();
+    for await (const _ of stream) break;
+    expect(String(fetchMock.mock.calls[1][0])).toContain("since=7");
   });
 
   it("resumes from the last yielded seq after a failed poll", async () => {

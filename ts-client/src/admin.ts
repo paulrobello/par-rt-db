@@ -1010,7 +1010,7 @@ export class RtDbAdminClient {
    *  cursor semantics as the data-plane `listChanges`, but served under /admin
    *  for dashboard/CLI admin consumers: the admin credential gates the whole
    *  database — there is no per-table allowlist filtering. `since` returns ops
-   *  with `seq > since` (default 0); `table` restricts the page to one table
+   *  with `seq > since` (omitted = from the oldest retained op); `table` restricts the page to one table
    *  (`nextSeq`/`head` stay global); `limit` is the page size (server default
    *  500, clamped to 1000). A full page returns `nextSeq` = the last op's
    *  `seq`; a short page returns `nextSeq` = `head` — resume by passing

@@ -1612,6 +1612,8 @@ async def test_changes_defaults_omit_table_and_limit() -> None:
 
     async with _client(handler) as c:
         await c.changes()
+        assert seen["params"] == {}
+        await c.changes(0)
     assert seen["params"] == {"since": "0"}
 
 

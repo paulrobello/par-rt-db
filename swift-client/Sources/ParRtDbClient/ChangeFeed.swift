@@ -36,7 +36,8 @@ extension RtDbClient {
     /// delivery, dedupe key `(feedEpoch, seq)`), and acks each batch.
     ///
     /// A `feedErr` finishes the stream by throwing the server's `RtDbError`
-    /// with no retry; `CURSOR_EXPIRED` means resync over the HTTP changes path.
+    /// with no retry. To resync after `CURSOR_EXPIRED`, follow the steps on
+    /// `RtDbHttpClient.changes`, then open a feed with `since:` that `head`.
     /// Cancelling or dropping the stream sends `feedUnsubscribe`.
     public func watchChanges(
         tables: [String] = [], since: Int64? = nil, feedEpoch: String? = nil

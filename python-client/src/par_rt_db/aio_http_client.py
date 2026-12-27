@@ -525,7 +525,7 @@ class RtDbAsyncHttpClient(_HttpClientBase):
 
     async def changes(
         self,
-        since: int = 0,
+        since: int | None = None,
         *,
         table: str | None = None,
         limit: int | None = None,
@@ -533,10 +533,13 @@ class RtDbAsyncHttpClient(_HttpClientBase):
         """``GET /api/db/{db}/changes?since=&table=&limit=`` → one page of
         committed document ops with ``seq > since``, oldest first (async).
 
-        See :meth:`RtDbHttpClient.changes` for the cursor semantics
-        (``next_seq``/``head``, ``CURSOR_EXPIRED``).
+        See :meth:`RtDbHttpClient.changes` for the cursor semantics (the
+        ``since=None`` default, ``next_seq``/``head``, ``CURSOR_EXPIRED`` and
+        how to resync).
         """
-        params: dict[str, Any] = {"since": since}
+        params: dict[str, Any] = {}
+        if since is not None:
+            params["since"] = since
         if table is not None:
             params["table"] = table
         if limit is not None:

@@ -736,6 +736,10 @@ for await (const op of feed) {
 }
 ```
 
+With no `since` the stream starts at the oldest op the server retains. An
+explicit `since: 0` is a position and expires once the log has been trimmed.
+`feed.cursor` is `undefined` until the first page when `since` was omitted.
+
 Each poll fetches one page with `since = feed.cursor`, yields its ops one by
 one, and advances `feed.cursor` to the last yielded op's `seq`; the caller
 owns persisting the cursor across restarts. A failed poll retries from the
@@ -744,7 +748,9 @@ so an error never skips or replays an op; an empty page waits
 `pollIntervalMs`. `CURSOR_EXPIRED` (cursor older than retention) and a
 mid-stream `logId` change (the db was dropped and recreated — seqs restarted)
 are terminal: the error is thrown and the iteration ends, mirroring
-`rtdb changes --follow` — never a silent resync. Stop by breaking out of the
+`rtdb changes --follow` — never a silent resync. To resync, call `listChanges()`
+with no `since` and keep its `head` and `logId`, re-read the data you mirror,
+then stream from `since: head`. Stop by breaking out of the
 `for await`, aborting `signal`, or calling `.stop()`.
 
 Over the WebSocket, `subscribeChanges(opts, onBatch, onError)` pushes the same

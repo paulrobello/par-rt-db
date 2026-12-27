@@ -1644,6 +1644,8 @@ def test_changes_gets_page_with_since_only_by_default() -> None:
     from par_rt_db.wire import ChangeFeedResponse
 
     page = _client(handler).changes()
+    assert seen["params"] == {}
+    _client(handler).changes(0)
     assert seen["method"] == "GET"
     assert seen["path"] == f"/api/db/{DB}/changes"
     assert seen["params"] == {"since": "0"}  # table/limit omitted when None

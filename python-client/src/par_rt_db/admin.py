@@ -863,7 +863,7 @@ class RtDbAdminClient:
     def admin_changes(
         self,
         db: str,
-        since: int = 0,
+        since: int | None = None,
         *,
         table: str | None = None,
         limit: int | None = None,
@@ -872,7 +872,8 @@ class RtDbAdminClient:
         the retained change feed (admin-authenticated).
 
         Same log and cursor semantics as :meth:`RtDbHttpClient.changes`: ops
-        with ``seq > since``, oldest first; a full page returns
+        with ``seq > since``, oldest first (``None``, the default, starts at
+        the oldest retained op); a full page returns
         ``next_seq`` = last op's seq, a short page means the log is
         exhausted and ``next_seq == head`` — resume by passing ``next_seq``
         as the next ``since`` and loop while ``next_seq < head``.
@@ -885,7 +886,8 @@ class RtDbAdminClient:
         Raises:
             RtDbError: ``CURSOR_EXPIRED`` (410) when ``since`` predates the
                 retained log or is ahead of ``head`` (the database was
-                replaced or rewound); 404 ``NOT_FOUND`` for an unknown
+                replaced or rewound). Resync as described on
+                :meth:`RtDbHttpClient.changes`. 404 ``NOT_FOUND`` for an unknown
                 database.
         """
         return self._executor.run(_op_admin_changes(db, since, table=table, limit=limit))
@@ -1861,7 +1863,7 @@ class AsyncRtDbAdminClient:
     async def admin_changes(
         self,
         db: str,
-        since: int = 0,
+        since: int | None = None,
         *,
         table: str | None = None,
         limit: int | None = None,
