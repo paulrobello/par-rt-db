@@ -399,3 +399,42 @@ extension WsClientTests {
         _ = late
     }
 }
+
+// MARK: - Presence resync and refused updates
+
+extension WsClientTests {
+    /// The gap resync runs in its own task, so a leave can land before it.
+    @Test(.timeLimit(.minutes(1)))
+    func presenceResyncAfterALeaveDoesNotRejoin() async throws {
+        let harness = try await connectedClient()
+        _ = await harness.client.presence(room: "doc:1")
+        try await waitUntil("presence frame") {
+            await frames(ofType: "presence", in: harness.fake.sent).count == 1
+        }
+        await harness.client.leavePresence(room: "doc:1")
+        await harness.client.resendPresenceJoin(room: "doc:1")
+        #expect(await frames(ofType: "presence", in: harness.fake.sent).count == 1)
+        await harness.client.close()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func refusedPresenceUpdateKeepsTheMemberList() async throws {
+        let harness = try await connectedClient()
+        let handle = await harness.client.presence(room: "doc:1")
+        var snapshots = handle.stream.makeAsyncIterator()
+        try await waitUntil("presence frame") {
+            await frames(ofType: "presence", in: harness.fake.sent).count == 1
+        }
+        await harness.fake.release(#"{"type":"presenceSnapshot","room":"doc:1","members":[]}"#)
+        let first = await snapshots.next()
+        #expect(first == .members([]))
+        await harness.client.updatePresence(room: "doc:1", state: .string(oversizeText))
+        guard case let .rejected(error)? = await snapshots.next() else {
+            Issue.record("the refusal was not reported on the stream")
+            return
+        }
+        #expect(error.code == .badRequest)
+        #expect(handle.current == .members([]))
+        await harness.client.close()
+    }
+}

@@ -214,7 +214,8 @@ room and returns a `PresenceHandle` whose `current`/`stream` carry
 `.members([PresenceMember])`, or `.rejected` if the server refuses the join.
 A later `presenceErr` (for example `RATE_LIMITED` on a burst of updates) is
 yielded on `stream` as `.rejected` while the membership stands and `current`
-keeps the member list.
+keeps the member list. An `updatePresence` refused locally is reported the same
+way.
 Joined rooms replay with their freshest state on every reconnect;
 `updatePresence(room:state:ttlMs:)` broadcasts a new per-connection state
 (`ttlMs` heartbeats the state; nil means no expiry) and

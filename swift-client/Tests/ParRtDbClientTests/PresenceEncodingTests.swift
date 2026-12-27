@@ -136,9 +136,14 @@ struct PresenceEncodingTests {
         let harness = try await connectedHarness()
         let handle = await harness.client.presence(room: "r", state: good)
         await harness.fake.release(snapshotFrame(["c1"]))
+        var snapshots = handle.stream.makeAsyncIterator()
         try await waitUntil("snapshot") { handle.current == members(["c1"]) }
+        let joined = await snapshots.next()
+        #expect(joined == members(["c1"]))
         await harness.client.updatePresence(room: "r", state: bad)
-        #expect(isRejected(handle.current))
+        let refused = await snapshots.next()
+        #expect(refused.map(isRejected) == true)
+        #expect(handle.current == members(["c1"]))
         #expect(await frames("presenceState", harness).isEmpty)
         // The membership is unaffected: the next delta still folds.
         await harness.fake.release(deltaFrame(seq: 1, joined: "c2"))

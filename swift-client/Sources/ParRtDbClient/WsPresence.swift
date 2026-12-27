@@ -185,16 +185,17 @@ extension RtDbClient {
     /// heartbeat-style refresh, nil for a plain update. While disconnected
     /// the frame is not sent — the cached state above rides the next join
     /// replay, which re-joins with the freshest value. A `state` that cannot
-    /// be encoded is dropped, keeping the previous one, and the room's handles
-    /// receive `.rejected`.
+    /// be encoded, or whose frame is over 64 KiB, is dropped, keeping the
+    /// previous one; the handles' streams yield `.rejected` and `current` is
+    /// unchanged.
     public func updatePresence(room: String, state: JSONValue, ttlMs: UInt64? = nil) async {
         guard var entry = presenceRooms[room] else { return }
         let update = ClientMessage.presenceState(room: room, state: state, ttlMs: ttlMs)
         if let error = Self.presenceRefusal(update) {
-            // Not stored in `latest`: the membership still stands, and deltas
-            // fold only onto a `.members` view.
+            // Reported without replacing `latest`: the membership still stands,
+            // and deltas fold only onto a `.members` view.
             for sink in entry.sinks {
-                sink.deliver(.rejected(error))
+                sink.report(error)
             }
             return
         }
@@ -254,8 +255,11 @@ extension RtDbClient {
     /// full `presenceSnapshot` the fold can resync from. Best-effort,
     /// mirroring the join path — a failed send means the session is dying
     /// and the next session's replay covers it.
-    private func resendPresenceJoin(room: String) async {
-        await sendControl("presence", .presence(room: room, state: presenceRooms[room]?.state))
+    func resendPresenceJoin(room: String) async {
+        // A leave may have landed before this task ran, and a join sent after
+        // it leaves a ghost member. No suspension between check and send.
+        guard let entry = presenceRooms[room], sentPresenceRooms.contains(room) else { return }
+        await sendControl("presence", .presence(room: room, state: entry.state))
     }
 
     /// The next joined room, in join order, without a join frame on this
