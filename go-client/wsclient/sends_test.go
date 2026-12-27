@@ -34,7 +34,7 @@ func TestOwnStalledWriteHonorsCallerDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- c.sendFrame(ctx, frame) }()
+	go func() { done <- c.writeFrame(ctx, frame) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {

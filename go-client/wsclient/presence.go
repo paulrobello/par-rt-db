@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
@@ -56,7 +57,7 @@ func (c *Client) Mutate(ctx context.Context, txn wire.Transaction, idempotencyKe
 	case wire.ServerMutateErr:
 		return nil, envelopeToRtDb(m.Error)
 	default:
-		return nil, ctx.Err()
+		return nil, unexpectedReply("mutate")
 	}
 }
 
@@ -87,7 +88,7 @@ func (c *Client) Schedule(ctx context.Context, when wire.ScheduleWhen, txn wire.
 	case wire.ServerScheduleErr:
 		return "", envelopeToRtDb(m.Error)
 	default:
-		return "", ctx.Err()
+		return "", unexpectedReply("schedule")
 	}
 }
 
@@ -110,8 +111,10 @@ func (c *Client) ListSchedules(ctx context.Context) ([]wire.ScheduleInfo, error)
 	switch m := msg.(type) {
 	case wire.ServerListSchedulesOk:
 		return m.Schedules, nil
+	case wire.ServerScheduleErr:
+		return nil, envelopeToRtDb(m.Error)
 	default:
-		return nil, ctx.Err()
+		return nil, unexpectedReply("listSchedules")
 	}
 }
 
@@ -163,7 +166,7 @@ func (c *Client) scheduleManage(ctx context.Context, op, id string) (bool, error
 	case wire.ServerScheduleErr:
 		return false, envelopeToRtDb(m.Error)
 	default:
-		return false, ctx.Err()
+		return false, unexpectedReply("schedule management")
 	}
 }
 
@@ -190,7 +193,7 @@ func (c *Client) StartWorkflow(ctx context.Context, spec wire.WorkflowSpec) (str
 	case wire.ServerStartWorkflowErr:
 		return "", envelopeToRtDb(m.Error)
 	default:
-		return "", ctx.Err()
+		return "", unexpectedReply("startWorkflow")
 	}
 }
 
@@ -216,8 +219,10 @@ func (c *Client) CancelWorkflow(ctx context.Context, id string) (bool, error) {
 			return false, envelopeToRtDb(*m.Error)
 		}
 		return m.OK, nil
+	case wire.ServerStartWorkflowErr:
+		return false, envelopeToRtDb(m.Error)
 	default:
-		return false, ctx.Err()
+		return false, unexpectedReply("cancelWorkflow")
 	}
 }
 
@@ -243,8 +248,10 @@ func (c *Client) SignalWorkflow(ctx context.Context, id, name string, payload wi
 			return false, envelopeToRtDb(*m.Error)
 		}
 		return m.OK, nil
+	case wire.ServerStartWorkflowErr:
+		return false, envelopeToRtDb(m.Error)
 	default:
-		return false, ctx.Err()
+		return false, unexpectedReply("signalWorkflow")
 	}
 }
 
@@ -267,12 +274,16 @@ func (c *Client) ListWorkflows(ctx context.Context, status *wire.WorkflowStatus)
 	switch m := msg.(type) {
 	case wire.ServerListWorkflowsOk:
 		return m.Workflows, nil
+	case wire.ServerStartWorkflowErr:
+		return nil, envelopeToRtDb(m.Error)
 	default:
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("wsclient: unexpected reply to listWorkflows")
+		return nil, unexpectedReply("listWorkflows")
 	}
+}
+
+// unexpectedReply reports a frame of the wrong kind for a request.
+func unexpectedReply(op string) error {
+	return fmt.Errorf("wsclient: unexpected reply to %s", op)
 }
 
 // --- reply correlation ---
@@ -394,24 +405,77 @@ func (c *Client) recordJoin(room string, state wire.JSONValue) {
 	c.presenceFolds[room] = &presenceFold{}
 }
 
-// replayPresence re-joins every room on a fresh connection, resetting each
-// fold baseline as a join does. The write lock spans the snapshot so a
-// concurrent LeavePresence cannot be overtaken by the join it undoes.
-func (c *Client) replayPresence(ctx context.Context, tr transport) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+// confirmPresence records that the server accepted this session's join.
+func (c *Client) confirmPresence(room string) {
 	c.presenceMu.Lock()
-	frames := make([][]byte, 0, len(c.presenceJoins))
-	for room, state := range c.presenceJoins {
-		c.presenceFolds[room] = &presenceFold{}
-		if frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state}); err == nil {
-			frames = append(frames, frame)
+	defer c.presenceMu.Unlock()
+	if _, joined := c.presenceJoins[room]; !joined {
+		return
+	}
+	if c.presenceConfirmed == nil {
+		c.presenceConfirmed = map[string]bool{}
+	}
+	c.presenceConfirmed[room] = true
+}
+
+// presenceError reports a presenceErr. While the join is unconfirmed it is the
+// join that was refused, so the room is forgotten; afterwards the membership
+// still stands on the server and the fold is kept.
+func (c *Client) presenceError(m wire.ServerPresenceErr) {
+	c.presenceMu.Lock()
+	if !c.presenceConfirmed[m.Room] {
+		delete(c.presenceJoins, m.Room)
+		delete(c.presenceFolds, m.Room)
+	}
+	fn := c.presenceFailed
+	c.presenceMu.Unlock()
+	if fn != nil {
+		fn(m.Room, envelopeToRtDb(m.Error))
+	}
+}
+
+// OnPresenceError registers a callback for presenceErr frames. A refused join
+// (no member list received yet) also ends the room: join again to retry. A
+// later error, such as a rate-limited update, leaves the room joined. The
+// callback runs on the read goroutine, so it must not call Close or wait for a
+// reply.
+func (c *Client) OnPresenceError(fn func(room string, err *rtdberrors.RtDbError)) {
+	c.presenceMu.Lock()
+	c.presenceFailed = fn
+	c.presenceMu.Unlock()
+}
+
+// replayPresence re-joins every room on a fresh connection, resetting each
+// fold baseline as a join does. Each room is read under the write lock, so a
+// concurrent LeavePresence cannot be overtaken by the join it undoes.
+func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) error {
+	c.presenceMu.Lock()
+	rooms := make([]string, 0, len(c.presenceJoins))
+	for room := range c.presenceJoins {
+		rooms = append(rooms, room)
+	}
+	clear(c.presenceConfirmed)
+	c.presenceMu.Unlock()
+	for _, room := range rooms {
+		err := c.replayWrite(ctx, s, tr, func() []byte {
+			c.presenceMu.Lock()
+			defer c.presenceMu.Unlock()
+			state, joined := c.presenceJoins[room]
+			if !joined {
+				return nil
+			}
+			c.presenceFolds[room] = &presenceFold{}
+			frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+			if err != nil {
+				return nil
+			}
+			return frame
+		})
+		if err != nil {
+			return err
 		}
 	}
-	c.presenceMu.Unlock()
-	for _, frame := range frames {
-		_ = tr.Write(ctx, frame)
-	}
+	return nil
 }
 
 // JoinPresence joins a room with a state blob; presenceSnapshot frames
@@ -449,9 +513,7 @@ func (c *Client) JoinPresence(ctx context.Context, room string, state wire.JSONV
 		c.presenceMu.Unlock()
 		// the caller gave up mid-write, so the join may still arrive
 		if !rejoin && ctx.Err() != nil {
-			if leave, lerr := json.Marshal(wire.ClientLeavePresence{Room: room}); lerr == nil {
-				go c.sendFrameBestEffort(c.ctx, "leavePresence", leave)
-			}
+			go c.releaseRoom(room)
 		}
 		return err
 	}
@@ -463,12 +525,57 @@ func (c *Client) LeavePresence(ctx context.Context, room string) error {
 	c.presenceMu.Lock()
 	delete(c.presenceJoins, room)
 	delete(c.presenceFolds, room)
+	delete(c.presenceConfirmed, room)
 	c.presenceMu.Unlock()
-	frame, err := json.Marshal(wire.ClientLeavePresence{Room: room})
-	if err != nil {
-		return err
+	err := c.sendDeferred(ctx, c.leaveFrame(room))
+	// the room is already forgotten, so a leave that gave up still has to go
+	if err != nil && ctx.Err() != nil {
+		go c.releaseRoom(room)
 	}
-	return c.sendFrame(ctx, frame)
+	return err
+}
+
+// leaveFrame builds a leavePresence, or nil when the room has been joined again.
+func (c *Client) leaveFrame(room string) func() []byte {
+	return func() []byte {
+		c.presenceMu.Lock()
+		defer c.presenceMu.Unlock()
+		if _, joined := c.presenceJoins[room]; joined {
+			return nil
+		}
+		frame, err := json.Marshal(wire.ClientLeavePresence{Room: room})
+		if err != nil {
+			return nil
+		}
+		return frame
+	}
+}
+
+// releaseRoom leaves a room on the client's own behalf.
+func (c *Client) releaseRoom(room string) {
+	if err := c.sendDeferred(c.ctx, c.leaveFrame(room)); err != nil {
+		slog.Debug("wsclient: frame send failed", "frame", "leavePresence", "err", err)
+	}
+}
+
+// resyncRoom re-sends a room's join with its current state, unless it was left.
+func (c *Client) resyncRoom(room string) {
+	err := c.sendDeferred(c.ctx, func() []byte {
+		c.presenceMu.Lock()
+		defer c.presenceMu.Unlock()
+		state, joined := c.presenceJoins[room]
+		if !joined {
+			return nil
+		}
+		frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+		if err != nil {
+			return nil
+		}
+		return frame
+	})
+	if err != nil {
+		slog.Debug("wsclient: frame send failed", "frame", "presence", "err", err)
+	}
 }
 
 // UpdatePresence refreshes a joined room's state blob without re-joining: it
@@ -478,15 +585,19 @@ func (c *Client) LeavePresence(ctx context.Context, room string) error {
 // join — and for a room never joined the frame still goes out (the server has
 // no member to update and ignores it).
 func (c *Client) UpdatePresence(ctx context.Context, room string, state wire.JSONValue, ttlMs *uint64) error {
+	frame, err := json.Marshal(wire.ClientPresenceState{Room: room, State: state, TtlMs: ttlMs})
+	if err != nil {
+		return err
+	}
+	// before caching: a redial re-joins with the cached state
+	if err := checkFrameSize(frame); err != nil {
+		return err
+	}
 	c.presenceMu.Lock()
 	if _, joined := c.presenceJoins[room]; joined {
 		c.presenceJoins[room] = state
 	}
 	c.presenceMu.Unlock()
-	frame, err := json.Marshal(wire.ClientPresenceState{Room: room, State: state, TtlMs: ttlMs})
-	if err != nil {
-		return err
-	}
 	return c.sendFrame(ctx, frame)
 }
 
@@ -542,11 +653,8 @@ func (c *Client) foldPresenceDelta(m wire.ServerPresenceDelta) (string, []wire.P
 		}
 		if m.Seq > fold.lastSeq+1 {
 			delete(c.presenceFolds, m.Room)
-			state := c.presenceJoins[m.Room]
 			c.presenceMu.Unlock()
-			if frame, err := json.Marshal(wire.ClientPresence{Room: m.Room, State: state}); err == nil {
-				go c.sendFrameBestEffort(c.ctx, "presence", frame)
-			}
+			go c.resyncRoom(m.Room)
 			return m.Room, nil
 		}
 	}

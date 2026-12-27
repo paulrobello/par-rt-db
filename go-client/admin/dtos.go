@@ -45,11 +45,22 @@ type InsertValues map[string]InsertRule
 // omits the key (leaves the scope unchanged).
 var OwnerNull = json.RawMessage("null")
 
-// UpdateTokenOptions carries UpdateTokenWithOptions' optional fields. Owner
-// is tri-state: nil omits the key, OwnerNull clears the scope, a quoted
-// string sets it.
+// TablesNull removes a token's table restriction.
+var TablesNull = json.RawMessage("null")
+
+// InsertValuesNull removes all of a token's insert rules.
+var InsertValuesNull = json.RawMessage("null")
+
+// UpdateTokenOptions is a token edit. Every field is tri-state: nil omits the
+// key and leaves the restriction as it is, the matching *Null value clears it,
+// and encoded JSON replaces it (json.Marshal a []string for Tables, a quoted
+// string for Owner, an InsertValues for InsertValues).
 type UpdateTokenOptions struct {
-	Owner json.RawMessage `json:"owner,omitempty"`
+	// Tables is for PatchToken; UpdateTokenWithOptions takes tables as an
+	// argument and refuses it here.
+	Tables       json.RawMessage `json:"tables,omitempty"`
+	Owner        json.RawMessage `json:"owner,omitempty"`
+	InsertValues json.RawMessage `json:"insertValues,omitempty"`
 }
 
 // SessionListOptions filters ListSessions; both fields optional.

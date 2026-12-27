@@ -149,12 +149,25 @@ ws.close()
 
 A lost connection is redialed with exponential backoff and live subscriptions are
 replayed. A connection that delivers no frame for three `heartbeatMs` intervals
-(at least 500 ms) counts as lost. If a redial is rejected with `UNAUTHORIZED` or `FORBIDDEN`, the client
+(at least 500 ms) counts as lost. A `heartbeatMs` of 0 disables pings and
+that check. If a redial is rejected with `UNAUTHORIZED` or `FORBIDDEN`, the client
 stops reconnecting: live flows fail with that `RtDbException`, later calls throw
 it, and you build a new client with a valid credential. Any other `authErr` code
 on a redial is retried, and so is a redial whose handshake (token fetch, dial
 and auth reply together) exceeds `authTimeoutMs`; the timeout is reported
 through `onError`.
+
+Flows may be collected before `connect()` returns; the first session sends them.
+The backoff starts over only after a session has lasted 5 s.
+
+The server drops a connection on a frame over 64 KiB, so such a subscription,
+feed, presence state or call fails with `BAD_REQUEST` before it is sent. It also
+drops a connection that sends more than 200 frames in 10 s, so a redial paces its
+replay at 150 frames per 11 s. Calls made meanwhile go out after it, in order.
+
+A `presenceErr` for a join that has not produced a member list yet ends the
+`presence` flow. A later one, such as a rate-limited update, goes to `onError`
+and the room stays joined.
 
 ### File storage
 

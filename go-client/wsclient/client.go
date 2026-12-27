@@ -33,6 +33,20 @@ var handshakeTimeout = 15 * time.Second
 // over at the base backoff.
 const stableUptime = 5 * time.Second
 
+// maxFrameBytes is the server's inbound frame cap (MAX_FRAME_BYTES, 64 KiB).
+// It drops the socket on a larger frame, which a replay would then re-send on
+// every redial, so such a frame is refused here.
+const maxFrameBytes = 64 << 10
+
+// checkFrameSize refuses an encoded frame the server would not accept.
+func checkFrameSize(data []byte) error {
+	if len(data) <= maxFrameBytes {
+		return nil
+	}
+	return rtdberrors.New(rtdberrors.CodeBadRequest,
+		fmt.Sprintf("frame too large: %d bytes exceeds the limit of %d", len(data), maxFrameBytes))
+}
+
 // ErrConnectionLost fails every call that was waiting for a reply when the
 // connection dropped or the client was closed. The server may or may not have
 // applied the request; retry a Mutate only with an idempotency key.
@@ -75,6 +89,13 @@ type Client struct {
 	closed  bool
 	authErr *AuthError // set once: the credential was rejected on redial
 	writeMu ctxLock    // serializes conn.Write (coder/websocket: one writer)
+	// gate queues frames in call order (blocked channel senders are served
+	// first come, first served) and is held by the replay. Taken before
+	// writeMu; heartbeats skip it.
+	gate ctxLock
+	sess *session // the send state of conn, guarded by mu
+	// replayWindow is the pacing window; a field so tests can shorten it.
+	replayWindow time.Duration
 
 	// onError observes connection-loss reasons (optionally wired via
 	// WithErrorHandler); never nil-checked at call sites.
@@ -98,6 +119,10 @@ type Client struct {
 	presenceMu    sync.Mutex
 	presenceJoins map[string]wire.JSONValue
 	presenceFolds map[string]*presenceFold
+	// presenceConfirmed holds the rooms whose join the server has answered
+	// with a snapshot on this session; presenceFailed is the app's callback.
+	presenceConfirmed map[string]bool
+	presenceFailed    func(room string, err *rtdberrors.RtDbError)
 
 	// live change-feed handles by feed id; replayed on reconnect.
 	feedsMu sync.Mutex
@@ -136,7 +161,8 @@ func WithBackoff(base, max time.Duration) Option {
 	return func(c *clientConfig) { c.backoffBase, c.backoffMax = base, max }
 }
 
-// WithHeartbeat overrides the ping cadence (default 20s).
+// WithHeartbeat overrides the ping cadence (default 20s). Zero disables pings
+// and the silent-peer check that goes with them.
 func WithHeartbeat(d time.Duration) Option {
 	return func(c *clientConfig) { c.heartbeat = d }
 }
@@ -157,17 +183,20 @@ func NewClient(wsURL, db string, tokens TokenProvider, opts ...Option) *Client {
 	cfg := (&clientConfig{}).apply(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
-		ctx:       ctx,
-		cancel:    cancel,
-		writeMu:   make(ctxLock, 1),
-		url:       wsURL,
-		db:        db,
-		tokens:    tokens,
-		backoff:   reconnectBackoff{base: cfg.backoffBase, max: cfg.backoffMax},
-		heartbeat: cfg.heartbeat,
-		onError:   cfg.onError,
-		subs:      map[string]*liveQuery{},
-		byKey:     map[string]*liveQuery{},
+		ctx:     ctx,
+		cancel:  cancel,
+		writeMu: make(ctxLock, 1),
+		gate:    make(ctxLock, 1),
+
+		replayWindow: replayWindow,
+		url:          wsURL,
+		db:           db,
+		tokens:       tokens,
+		backoff:      reconnectBackoff{base: cfg.backoffBase, max: cfg.backoffMax},
+		heartbeat:    cfg.heartbeat,
+		onError:      cfg.onError,
+		subs:         map[string]*liveQuery{},
+		byKey:        map[string]*liveQuery{},
 	}
 }
 
@@ -214,6 +243,7 @@ func (c *Client) Connect(ctx context.Context) error {
 				return errClosed
 			}
 			c.conn = tr
+			c.sess = c.newSession(false)
 			// under mu so Close cannot reach wg.Wait before this Add
 			c.wg.Add(1)
 			c.mu.Unlock()
@@ -287,6 +317,13 @@ func (c *Client) authenticate(ctx context.Context, tr transport, token string) e
 	if err != nil {
 		return err
 	}
+	if err := checkFrameSize(frame); err != nil {
+		// no redial can deliver it, so it counts as a rejected credential
+		return &AuthError{Envelope: wire.ErrorEnvelope{
+			Code:    string(rtdberrors.CodeBadRequest),
+			Message: "auth " + err.Error(),
+		}, undeliverable: true}
+	}
 	if err := tr.Write(ctx, frame); err != nil {
 		return fmt.Errorf("wsclient: auth write: %w", err)
 	}
@@ -355,6 +392,10 @@ func (c *Client) manager(ctx context.Context) {
 		if tr == nil {
 			continue
 		}
+		sess := c.currentSession()
+		if sess == nil {
+			continue // Close ran
+		}
 		established := time.Now()
 		var lastInbound atomic.Int64 // unix nanos; 0 while dispatching
 		lastInbound.Store(established.UnixNano())
@@ -364,11 +405,22 @@ func (c *Client) manager(ctx context.Context) {
 			defer close(hbDone)
 			c.heartbeatLoop(hbCtx, tr, &lastInbound)
 		}()
+		replayDone := make(chan struct{})
+		if sess.replaying {
+			go func() {
+				defer close(replayDone)
+				c.replay(hbCtx, sess, tr)
+			}()
+		} else {
+			close(replayDone)
+		}
 		err := c.readPump(ctx, tr, &lastInbound)
 		cancelHB()
+		close(sess.done)
 		// close before anything else so a stalled writer releases the lock
 		_ = tr.Close()
 		<-hbDone
+		<-replayDone
 		// clear before failing: a call registered after failReplies must not
 		// find the dead connection and wait on it
 		c.clearConn()
@@ -392,12 +444,11 @@ func (c *Client) manager(ctx context.Context) {
 // heartbeatLoop pings on the heartbeat cadence and drops a connection that has
 // delivered nothing for two beats.
 func (c *Client) heartbeatLoop(ctx context.Context, tr transport, lastInbound *atomic.Int64) {
-	ticker := time.NewTicker(c.heartbeat)
-	defer ticker.Stop()
-	ping, err := json.Marshal(wire.ClientPing{})
-	if err != nil {
+	if c.heartbeat <= 0 {
 		return
 	}
+	ticker := time.NewTicker(c.heartbeat)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -410,7 +461,7 @@ func (c *Client) heartbeatLoop(ctx context.Context, tr transport, lastInbound *a
 			}
 			// bounded so a stalled write cannot stop the liveness check
 			pctx, cancel := context.WithTimeout(ctx, c.heartbeat)
-			c.sendFrameBestEffort(pctx, "ping", ping)
+			c.sendPing(pctx)
 			cancel()
 		}
 	}
@@ -452,8 +503,9 @@ func (c *Client) onError2(err error) {
 	}
 }
 
-// ensureConnected dials + authenticates + replays subscriptions if no live
-// connection exists.
+// ensureConnected dials and authenticates if no live connection exists. It
+// takes the send gate before publishing the connection, so the replay the
+// manager then starts goes out ahead of any new call.
 func (c *Client) ensureConnected(ctx context.Context) error {
 	if c.current() != nil {
 		return nil
@@ -462,26 +514,22 @@ func (c *Client) ensureConnected(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := c.gate.LockCtx(ctx); err != nil {
+		tr.Close()
+		return err
+	}
 	c.mu.Lock()
 	if c.closed {
 		// Close already ran, so nothing else would close this connection and
 		// Close would wait on its read pump
 		c.mu.Unlock()
+		c.gate.Unlock()
 		tr.Close()
 		return nil
 	}
 	c.conn = tr
+	c.sess = c.newSession(true)
 	c.mu.Unlock()
-	// replay on the fresh connection; no heartbeat runs yet, so bound it here
-	rctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
-	stalled := context.AfterFunc(rctx, func() { _ = tr.Close() })
-	defer stalled()
-	for _, s := range c.liveQueries() {
-		s.resubscribe(rctx, tr)
-	}
-	c.replayFeeds(rctx, tr)
-	c.replayPresence(rctx, tr)
 	return nil
 }
 
@@ -509,6 +557,7 @@ func (c *Client) authFailure() *AuthError {
 func (c *Client) clearConn() {
 	c.mu.Lock()
 	c.conn = nil
+	c.sess = nil
 	c.mu.Unlock()
 }
 
@@ -528,6 +577,10 @@ func (c *Client) readPump(ctx context.Context, tr transport, lastInbound *atomic
 }
 
 func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
+	// before the hook, so a callback never sees an unconfirmed room
+	if m, ok := msg.(wire.ServerPresenceSnapshot); ok {
+		c.confirmPresence(m.Room)
+	}
 	c.handlerMu.Lock()
 	hook := c.onServer
 	c.handlerMu.Unlock()
@@ -537,6 +590,8 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 	c.routeReply(msg)
 	c.routeFeed(msg)
 	switch m := msg.(type) {
+	case wire.ServerPresenceErr:
+		c.presenceError(m)
 	case wire.ServerQueryUpdate:
 		c.subsMu.Lock()
 		var targets []*liveQuery
@@ -552,6 +607,11 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 	case wire.ServerSubscribeErr:
 		c.subsMu.Lock()
 		s := c.subs[m.QueryID]
+		// the next Subscribe of this query must reach the server, not join a
+		// failed one; s stays in subs so its handles close with the client
+		if s != nil && c.byKey[s.key] == s {
+			delete(c.byKey, s.key)
+		}
 		c.subsMu.Unlock()
 		if s != nil {
 			s.deliver(Snapshot{Kind: SnapshotError, Err: envelopeToRtDb(m.Error)})
@@ -623,6 +683,65 @@ func (l ctxLock) LockCtx(ctx context.Context) error {
 // coder/websocket closes the connection when a write's context ends; a frame
 // whose caller gave up may therefore still be sent.
 func (c *Client) sendFrame(ctx context.Context, data []byte) error {
+	if err := checkFrameSize(data); err != nil {
+		return err
+	}
+	return c.queue(ctx, func() error { return c.writeFrame(ctx, data) })
+}
+
+// queue runs send when the frame's turn and pacing slot have come.
+func (c *Client) queue(ctx context.Context, send func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s := c.currentSession()
+	if s != nil {
+		s.enter()
+		defer s.leave()
+	}
+	// Close can leave the gate held by a replay that never started
+	select {
+	case c.gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return errClosed
+	}
+	defer c.gate.Unlock()
+	if s == nil {
+		// a connection may have been published while this call waited
+		if s = c.currentSession(); s != nil {
+			s.enter()
+			defer s.leave()
+		}
+	}
+	if s != nil {
+		// a call made on a connection that has since dropped is not re-sent
+		if err := s.reserve(ctx, c.ctx.Done()); err != nil {
+			return err
+		}
+	}
+	return send()
+}
+
+// sendDeferred is sendFrame for a frame whose content depends on state that may
+// change while it waits its turn: build runs once the wait is over, and nil
+// sends nothing.
+func (c *Client) sendDeferred(ctx context.Context, build func() []byte) error {
+	return c.queue(ctx, func() error {
+		data := build()
+		if data == nil {
+			return nil
+		}
+		if err := checkFrameSize(data); err != nil {
+			return err
+		}
+		return c.writeFrame(ctx, data)
+	})
+}
+
+// writeFrame is sendFrame without the size check or the send queue.
+func (c *Client) writeFrame(ctx context.Context, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -41,6 +41,27 @@ way).
 | `optimistic` | Optimistic-update layer: compose over any `MutationApplier` (httpclient or wsclient) with `optimistic.New`; the wsclient composition is manual (no wsclient option yet). |
 | `internal/corpus` | The wire-corpus semantics runner harness (internal; drives the engine in the repo's corpus tests). |
 
+The server drops a connection on a frame over 64 KiB, so `wsclient` refuses
+such a subscription, feed, presence state or call with `BAD_REQUEST` before
+sending it. After a `SnapshotError`, the next `Subscribe` of the same query is
+sent to the server again; close the failed handle when you replace it.
+
+`OnPresenceError` reports `presenceErr` frames. A join refused before any member
+list arrived ends the room; a later error, such as a rate-limited update, leaves
+it joined.
+
+The server closes a connection that sends more than 200 frames in 10 s, so a
+redial paces its replay at 150 frames per window (11 s). Calls made meanwhile go
+out after the replay, in call order, and wait on their context. `Close` on a
+subscription or feed does not wait, though a closing feed's batch channel
+closes without waiting for any queued ack. A `LeavePresence` whose context ends
+while queued still sends the leave later.
+
+`admin.PatchToken` edits a token's `tables`, `owner` and `insertValues` in one
+request, each left unchanged (nil), cleared (`TablesNull`, `OwnerNull`,
+`InsertValuesNull`) or replaced. Use it when granting a new table together with
+its insert rule, so the token is never unrestricted on that table in between.
+
 ## Install
 
 The nested Go module uses the `go-client/v1.0.2` tag. Install it with

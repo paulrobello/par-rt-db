@@ -145,7 +145,7 @@ func (f *Feed) Close() {
 		return
 	}
 	if frame, err := json.Marshal(wire.ClientFeedUnsubscribe{FeedID: f.id}); err == nil {
-		f.client.sendFrameBestEffort(f.client.ctx, "feedUnsubscribe", frame)
+		f.client.sendLater("feedUnsubscribe", frame)
 	}
 }
 
@@ -165,16 +165,25 @@ func (f *Feed) subscribeFrame() ([]byte, error) {
 	return json.Marshal(req)
 }
 
-// resubscribe re-sends feedSubscribe with the last received cursor on a
-// replayed connection.
-func (f *Feed) resubscribe(ctx context.Context, tr transport) {
-	frame, err := f.subscribeFrame()
-	if err != nil {
-		return
+// replayFrame is the feedSubscribe frame for a redialed connection, or nil when
+// the feed has ended since the replay began. A cursor can push the frame over
+// the server's cap; no redial could deliver it, so that ends the feed.
+func (f *Feed) replayFrame() []byte {
+	f.mu.Lock()
+	gone := f.closed || f.terminal
+	f.mu.Unlock()
+	if gone {
+		return nil
 	}
-	f.client.writeMu.Lock()
-	defer f.client.writeMu.Unlock()
-	_ = tr.Write(ctx, frame)
+	frame, err := f.subscribeFrame()
+	if err == nil {
+		err = checkFrameSize(frame)
+	}
+	if err != nil {
+		f.fail(err)
+		return nil
+	}
+	return frame
 }
 
 // onEvents folds one feedEvents frame: epoch check, replay dedupe, enqueue.
@@ -269,7 +278,7 @@ func (f *Feed) pump() {
 			return
 		}
 		if frame, err := json.Marshal(wire.ClientFeedAck{FeedID: f.id, Seq: qb.max}); err == nil {
-			f.client.sendFrameBestEffort(f.client.ctx, "feedAck", frame)
+			f.client.sendLater("feedAck", frame)
 		}
 	}
 }
@@ -306,7 +315,7 @@ func (c *Client) routeFeed(msg wire.ServerMessage) {
 }
 
 // replayFeeds re-sends feedSubscribe for every live feed.
-func (c *Client) replayFeeds(ctx context.Context, tr transport) {
+func (c *Client) replayFeeds(ctx context.Context, s *session, tr transport) error {
 	c.feedsMu.Lock()
 	live := make([]*Feed, 0, len(c.feeds))
 	for _, f := range c.feeds {
@@ -314,8 +323,11 @@ func (c *Client) replayFeeds(ctx context.Context, tr transport) {
 	}
 	c.feedsMu.Unlock()
 	for _, f := range live {
-		f.resubscribe(ctx, tr)
+		if err := c.replayWrite(ctx, s, tr, f.replayFrame); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // failFeeds terminates every live feed with err (client shutdown or a

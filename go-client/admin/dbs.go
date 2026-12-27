@@ -6,6 +6,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -122,10 +123,13 @@ func (c *AdminClient) UpdateToken(ctx context.Context, tokenID string, tables []
 	return c.UpdateTokenWithOptions(ctx, tokenID, tables, UpdateTokenOptions{})
 }
 
-// UpdateTokenWithOptions is UpdateToken plus the optional owner-scope edit.
-// tables is still a full replace: a nil slice sends null, which removes the
-// restriction. Use UpdateTokenOwner to leave tables unchanged.
+// UpdateTokenWithOptions is UpdateToken plus the optional owner-scope and
+// insert-rule edits. tables is still a full replace: a nil slice sends null,
+// which removes the restriction. Use PatchToken to leave tables unchanged.
 func (c *AdminClient) UpdateTokenWithOptions(ctx context.Context, tokenID string, tables []string, opts UpdateTokenOptions) (*TokenInfo, error) {
+	if opts.Tables != nil {
+		return nil, errors.New("admin: pass tables as the argument or use PatchToken, not opts.Tables")
+	}
 	body := struct {
 		Tables []string `json:"tables"`
 		UpdateTokenOptions
@@ -133,6 +137,18 @@ func (c *AdminClient) UpdateTokenWithOptions(ctx context.Context, tokenID string
 	var out TokenInfo
 	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
 		body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PatchToken: PATCH /admin/token/{tokenID} with exactly the fields set in opts
+// → the updated TokenInfo. The server applies them atomically, so a token never
+// passes through a state wider than the old or the new restrictions.
+func (c *AdminClient) PatchToken(ctx context.Context, tokenID string, opts UpdateTokenOptions) (*TokenInfo, error) {
+	var out TokenInfo
+	if err := c.api.Call(ctx, methodPatch, fmt.Sprintf("/admin/token/%s", tokenID),
+		opts, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

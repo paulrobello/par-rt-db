@@ -910,3 +910,40 @@ func TestInsertValuesMintEditAndDecode(t *testing.T) {
 		}
 	}
 }
+
+// One PATCH must be able to carry all three restrictions: editing them one at a
+// time leaves a window in which the token is wider than either end state.
+func TestPatchTokenSendsRestrictionsTogether(t *testing.T) {
+	const rules = `{"events":{"field":"kind","values":["a"]}}`
+	tables := json.RawMessage(`["events"]`)
+	for _, tc := range []struct {
+		name string
+		opts UpdateTokenOptions
+		body string
+	}{
+		{"all set", UpdateTokenOptions{Tables: tables, Owner: json.RawMessage(`"alice"`), InsertValues: json.RawMessage(rules)},
+			`{"tables":["events"],"owner":"alice","insertValues":` + rules + `}`},
+		{"all null", UpdateTokenOptions{Tables: TablesNull, Owner: OwnerNull, InsertValues: InsertValuesNull},
+			`{"tables":null,"owner":null,"insertValues":null}`},
+		{"all absent", UpdateTokenOptions{}, `{}`},
+		{"tables only", UpdateTokenOptions{Tables: tables}, `{"tables":["events"]}`},
+		{"rules only", UpdateTokenOptions{InsertValues: json.RawMessage(rules)}, `{"insertValues":` + rules + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &capture{t: t, method: "PATCH", path: "/admin/token/t1", body: &tc.body,
+				status: 200, respBody: `{"id":"t1","name":"ci","createdAt":1,"revoked":false,` +
+					`"expiresAt":null,"readOnly":false,"tables":["events"],"owner":null}`}
+			if _, err := stub(t, c.handler).PatchToken(context.Background(), "t1", tc.opts); err != nil {
+				t.Fatalf("PatchToken: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateTokenWithOptionsRefusesTablesTwice(t *testing.T) {
+	client := stub(t, func(http.ResponseWriter, *http.Request) { t.Error("request sent") })
+	if _, err := client.UpdateTokenWithOptions(context.Background(), "t1", []string{"items"},
+		UpdateTokenOptions{Tables: TablesNull}); err == nil {
+		t.Fatal("conflicting tables arguments must be refused")
+	}
+}

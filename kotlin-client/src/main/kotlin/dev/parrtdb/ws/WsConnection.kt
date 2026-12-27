@@ -5,7 +5,10 @@ import dev.parrtdb.transport.WsSession
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.WebSocket
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.CompletionStage
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -18,16 +21,38 @@ class WsClosedException(val code: Int, val reason: String, cause: Throwable? = n
  * Fragmented frames (`last == false`) are reassembled before delivery. The channel closes with a
  * [WsClosedException] cause when the socket ends.
  */
-internal class WsConnection private constructor(private val ws: WebSocket, override val incoming: Channel<String>) : WsSession {
+internal class WsConnection private constructor(
+    private val ws: WebSocket,
+    override val incoming: Channel<String>,
+    private val writeTimeoutMs: Long,
+) : WsSession {
     private val writeLock = kotlinx.coroutines.sync.Mutex()
 
     override suspend fun send(text: String) {
-        try {
-            writeLock.withLockCompat { ws.sendText(text, true).await() }
-        } catch (e: java.io.IOException) {
-            incoming.close(WsClosedException(1006, e.message ?: "send failed", e))
-            throw e
+        writeLock.lock()
+        val write =
+            try {
+                ws.sendText(text, true)
+            } catch (e: Throwable) {
+                writeLock.unlock()
+                throw e
+            }
+        // The JDK rejects a second send until the first one really completes, so the lock follows
+        // the write and not the caller, who may give up first.
+        val done = CompletableFuture<Unit>()
+        write.whenComplete { _, error ->
+            if (error == null) done.complete(Unit) else done.completeExceptionally((error as? CompletionException)?.cause ?: error)
         }
+        done.whenComplete { _, error ->
+            writeLock.unlock()
+            if (error is java.io.IOException) incoming.close(WsClosedException(1006, error.message ?: "send failed", error))
+        }
+        // A peer that stops reading would otherwise hold the send path for good.
+        CompletableFuture.delayedExecutor(writeTimeoutMs, TimeUnit.MILLISECONDS).execute {
+            if (done.completeExceptionally(WsClosedException(1006, "send not completed in $writeTimeoutMs ms"))) ws.abort()
+        }
+        // A copy: cancelling the awaited future must not release the lock.
+        done.thenApply { it }.await()
     }
 
     /**
@@ -74,8 +99,16 @@ internal class WsConnection private constructor(private val ws: WebSocket, overr
     }
 
     companion object {
+        /** A frame is at most 64 KiB, so a write this slow means the peer is gone. */
+        private const val WRITE_TIMEOUT_MS = 30_000L
+
         /** Dials [uri]; [headers] are added to the upgrade request. */
-        suspend fun dial(http: HttpClient, uri: URI, headers: Map<String, String> = emptyMap()): WsConnection {
+        suspend fun dial(
+            http: HttpClient,
+            uri: URI,
+            headers: Map<String, String> = emptyMap(),
+            writeTimeoutMs: Long = WRITE_TIMEOUT_MS,
+        ): WsConnection {
             val ch = Channel<String>(Channel.UNLIMITED)
             val builder = http.newWebSocketBuilder()
             for ((k, v) in headers) builder.header(k, v)
@@ -88,16 +121,7 @@ internal class WsConnection private constructor(private val ws: WebSocket, overr
                     opening.whenComplete { late, _ -> late?.abort() }
                     throw e
                 }
-            return WsConnection(ws, ch)
+            return WsConnection(ws, ch, writeTimeoutMs)
         }
-    }
-}
-
-private suspend inline fun <T> kotlinx.coroutines.sync.Mutex.withLockCompat(crossinline body: suspend () -> T): T {
-    lock()
-    try {
-        return body()
-    } finally {
-        unlock()
     }
 }

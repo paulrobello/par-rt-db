@@ -2,6 +2,7 @@ package dev.parrtdb.ws
 
 import dev.parrtdb.errors.ErrorCode
 import dev.parrtdb.errors.RtDbException
+import dev.parrtdb.errors.badRequest
 import dev.parrtdb.transport.JdkTransport
 import dev.parrtdb.transport.WsSession
 import dev.parrtdb.transport.WsTransport
@@ -23,14 +24,18 @@ import dev.parrtdb.wire.WorkflowStatus
 import java.io.IOException
 import java.net.http.HttpClient
 import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -40,6 +45,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
@@ -47,7 +54,10 @@ import kotlinx.serialization.json.JsonElement
 /** One `feedEvents` frame's new ops (already deduplicated, in seq order) with the server's log head. */
 data class ChangeFeedBatch(val feedEpoch: String, val ops: List<ChangeOp>, val head: Long)
 
-/** Tunables for [RtDbWsClient]. A connection with no inbound frame for three [heartbeatMs] (at least 500 ms) is redialed. */
+/**
+ * Tunables for [RtDbWsClient]. A connection with no inbound frame for three [heartbeatMs] (at least 500 ms) is redialed.
+ * A [heartbeatMs] of 0 disables pings and that silence check.
+ */
 data class WsOptions(
     val backoffBaseMs: Long = 500,
     val backoffMaxMs: Long = 15_000,
@@ -55,7 +65,8 @@ data class WsOptions(
     /** Bounds one whole handshake: token fetch, dial and auth reply. */
     val authTimeoutMs: Long = 10_000,
     /**
-     * Observes connection-loss and reconnect-failure reasons. A terminal credential rejection
+     * Observes connection-loss and reconnect-failure reasons, and `presenceErr` frames for rooms that
+     * stay joined. A terminal credential rejection
      * arrives here as an [RtDbException] (`UNAUTHORIZED` or `FORBIDDEN`), after which there are no more.
      */
     val onError: ((Throwable) -> Unit)? = null,
@@ -83,6 +94,26 @@ private const val SILENT_BEATS = 3
 /** Keeps a very short heartbeat from dropping a healthy peer whose round trip outlasts three beats. */
 private const val MIN_SILENCE_MS = 500L
 
+/** How often a socket is checked for a silent drop when pings are disabled. */
+private const val LIVENESS_POLL_MS = 20_000L
+
+/**
+ * The server's inbound frame cap (`MAX_FRAME_BYTES`, 64 KiB). It drops the socket on a larger frame,
+ * which a replay would then re-send on every redial, so such a frame is refused here.
+ */
+private const val MAX_FRAME_BYTES = 64 * 1024
+
+/** Encodes [msg], refusing a frame the server would not accept. */
+private fun encode(msg: ClientMessage): String {
+    val text = WireJson.encode(msg.toJson())
+    val bytes = text.toByteArray().size
+    if (bytes > MAX_FRAME_BYTES) throw badRequest("frame too large: $bytes bytes exceeds the limit of $MAX_FRAME_BYTES")
+    return text
+}
+
+/** How long a session must last before the next loss starts over at the base backoff. */
+private val STABLE_UPTIME = 5.seconds
+
 /** A handshake rejection that condemns the credential: no redial can succeed with it. */
 private class CredentialRejected(code: ErrorCode, message: String, retryAfter: Double? = null) :
     RtDbException(code, message, retryAfter)
@@ -96,6 +127,12 @@ private class CredentialRejected(code: ErrorCode, message: String, retryAfter: D
  * client stops reconnecting, every live flow fails with that [RtDbException], and later flows and
  * requests throw it. Build a new client with a valid credential. Any other `authErr` code is retried
  * with backoff, and so is a redial whose handshake exceeds [WsOptions.authTimeoutMs].
+ *
+ * A request, subscription or presence state whose frame exceeds the server's 64 KiB cap is refused
+ * with `BAD_REQUEST` before it is sent; an oversize auth frame is terminal.
+ *
+ * The server closes a connection that sends more than 200 frames in 10 s, so a redial paces its
+ * replay at 150 frames per window (11 s). Calls made meanwhile go out after the replay, in call order.
  *
  * Request methods throw [RtDbException] for server errors and [WsClosedException] when the
  * connection is down. They do not time out by themselves: wrap them in `withTimeout` when needed.
@@ -115,20 +152,32 @@ class RtDbWsClient(
         var serverLast: JsonElement? = null
         var optimisticLast: JsonElement? = null
         val overlays = linkedMapOf<String, Transaction>()
+        var sentOn: WsSession? = null
     }
 
     private class Room(val name: String, var state: JsonElement?) {
         val fold = PresenceFold()
         val collectors = LinkedHashSet<Channel<List<PresenceMember>>>()
         var last: List<PresenceMember>? = null
+        /** The server answered this session's join with a snapshot. */
+        var confirmed = false
+        var sentOn: WsSession? = null
     }
 
-    private class Feed(val id: String, val tables: List<String>, var epoch: String?, var lastSeq: Long?, val batches: Channel<ChangeFeedBatch>)
+    private class Feed(val id: String, val tables: List<String>, var epoch: String?, var lastSeq: Long?, val batches: Channel<ChangeFeedBatch>) {
+        var sentOn: WsSession? = null
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lock = Any()
+    /** Puts outbound frames in order; a frame's content is decided while it is held. */
+    private val gate = Mutex()
     private val logger = System.getLogger("dev.parrtdb.ws.RtDbWsClient")
     private var conn: WsSession? = null
+    /** The pacing state of [conn]. */
+    private var pacer: Pacer? = null
+    /** A field so tests can shorten the pacing window. */
+    internal var replayWindowMs = REPLAY_WINDOW_MS
     private var closed = false
     private var rejected: RtDbException? = null
     private var manager: Job? = null
@@ -141,17 +190,41 @@ class RtDbWsClient(
     suspend fun connect() {
         synchronized(lock) { check(!closed) { "client is closed" }; check(manager == null) { "already connected" } }
         val c = establish()
-        val closedMeanwhile =
-            synchronized(lock) {
-                if (!closed) {
-                    conn = c
-                    manager = scope.launch { run(c) }
-                }
-                closed
-            }
-        if (closedMeanwhile) {
+        val replaying = publish(c)
+        if (replaying == null) {
             withContext(NonCancellable) { c.close() }
             error("client is closed")
+        }
+        synchronized(lock) { if (!closed) manager = scope.launch { run(c, replaying) } }
+    }
+
+    /**
+     * Makes [c] the live connection and starts its replay, which holds the send gate so that calls
+     * made meanwhile queue behind it. Returns null when the client has closed.
+     */
+    private suspend fun publish(c: WsSession): Job? {
+        gate.lock()
+        val pace =
+            synchronized(lock) {
+                if (closed) {
+                    null
+                } else {
+                    conn = c
+                    Pacer(replayWindowMs).also { pacer = it }
+                }
+            }
+        if (pace == null) {
+            gate.unlock()
+            return null
+        }
+        // UNDISPATCHED: the gate is released even if the scope is cancelled before the job is dispatched.
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                replay(c, pace)
+            } finally {
+                pace.replayed()
+                gate.unlock()
+            }
         }
     }
 
@@ -161,6 +234,7 @@ class RtDbWsClient(
             synchronized(lock) {
                 if (closed) return
                 closed = true
+                pacer?.end()
                 val c = conn
                 conn = null
                 Quad(c, subs.values.toList(), rooms.values.toList(), pending.values.toList())
@@ -199,7 +273,14 @@ class RtDbWsClient(
     }
 
     private suspend fun authenticate(c: WsSession, token: String) {
-        c.send(ClientMessage.Auth(token, db, PROTOCOL_VERSION).toJson().let { WireJson.encode(it) })
+        val auth =
+            try {
+                encode(ClientMessage.Auth(token, db, PROTOCOL_VERSION))
+            } catch (e: RtDbException) {
+                // No redial can deliver it, so treat it as a rejected credential.
+                throw CredentialRejected(e.code, "auth ${e.message}")
+            }
+        c.send(auth)
         val first =
             try {
                 c.incoming.receive()
@@ -218,10 +299,13 @@ class RtDbWsClient(
         }
     }
 
-    private suspend fun run(first: WsSession) {
+    private suspend fun run(first: WsSession, firstReplay: Job) {
         var c: WsSession = first
+        var replaying = firstReplay
         val base = options.backoffBaseMs
+        var wait = base
         while (scope.isActive) {
+            val established = TimeSource.Monotonic.markNow()
             val hb = scope.launch { heartbeat() }
             val reason = pump(c)
             hb.cancel()
@@ -229,23 +313,28 @@ class RtDbWsClient(
                 synchronized(lock) {
                     if (closed) return
                     conn = null
+                    pacer?.end()
+                    pacer = null
                     pending.values.toList().also { pending.clear() }
                 }
             waiting.forEach { it.completeExceptionally(WsClosedException(1006, "connection lost")) }
             options.onError?.invoke(reason)
             c.close()
-            var wait = base
+            replaying.cancelAndJoin()
+            // A server that accepts auth and then drops must not be redialed at full speed.
+            if (established.elapsedNow() >= STABLE_UPTIME) wait = base
             while (true) {
                 delay(wait)
+                wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 if (synchronized(lock) { closed }) return
                 try {
                     c = establish()
-                    val closedMeanwhile = synchronized(lock) { if (!closed) conn = c; closed }
-                    if (closedMeanwhile) {
+                    val started = publish(c)
+                    if (started == null) {
                         withContext(NonCancellable) { c.close() }
                         return
                     }
-                    replay(c)
+                    replaying = started
                     break
                 } catch (e: CredentialRejected) {
                     failRejected(e)
@@ -253,7 +342,6 @@ class RtDbWsClient(
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
                     options.onError?.invoke(e)
-                    wait = (wait * 2).coerceAtMost(options.backoffMaxMs)
                 }
             }
         }
@@ -279,8 +367,10 @@ class RtDbWsClient(
         try {
             while (true) {
                 // Every ping is answered, so this much silence means the peer is gone.
-                val frame = withTimeoutOrNull(silenceMs) { c.incoming.receiveCatching() }
-                    ?: return WsClosedException(1006, "no frame from the server in $silenceMs ms")
+                val frame =
+                    if (options.heartbeatMs <= 0) c.incoming.receiveCatching()
+                    else withTimeoutOrNull(silenceMs) { c.incoming.receiveCatching() }
+                        ?: return WsClosedException(1006, "no frame from the server in $silenceMs ms")
                 val text = frame.getOrNull() ?: return frame.exceptionOrNull() ?: WsClosedException(1006, "connection closed")
                 val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { continue }
                 dispatch(msg)
@@ -293,26 +383,48 @@ class RtDbWsClient(
     }
 
     private suspend fun heartbeat() {
+        // With pings disabled the socket is still polled: that sends nothing.
+        val pings = options.heartbeatMs > 0
         while (true) {
-            delay(options.heartbeatMs)
-            val c = synchronized(lock) { conn } ?: continue
+            delay(if (pings) options.heartbeatMs else LIVENESS_POLL_MS)
+            val (c, pace) = synchronized(lock) { conn to pacer }
+            if (c == null) continue
             c.checkAlive()
-            sendBestEffort("ping", ClientMessage.Ping)
+            if (pings) {
+                pace?.note()
+                runCatching { c.send(encode(ClientMessage.Ping)) }
+                    .onFailure { logger.log(System.Logger.Level.DEBUG, "best-effort ping send failed", it) }
+            }
         }
     }
 
-    private suspend fun replay(c: WsSession) {
-        val (subList, roomList, feedFrames) =
-            synchronized(lock) {
-                Triple(
-                    subs.values.toList(),
-                    rooms.values.toList(),
-                    feeds.values.map { ClientMessage.FeedSubscribe(it.id, it.lastSeq, it.epoch, it.tables) },
-                )
+    /** Re-sends every live registration, paced. A failed write closes the connection. */
+    private suspend fun replay(c: WsSession, pace: Pacer) {
+        val (subList, roomList, feedList) =
+            synchronized(lock) { Triple(subs.values.toList(), rooms.values.toList(), feeds.values.toList()) }
+        // Each entry is checked again when its frame goes out: it may have closed since the lists were taken.
+        suspend fun write(build: () -> ClientMessage?) {
+            pace.reserve()
+            val msg = synchronized(lock) { build() } ?: return
+            c.send(encode(msg))
+        }
+        try {
+            for (f in feedList) {
+                try {
+                    write { feedFrame(f, c) }
+                } catch (e: RtDbException) {
+                    // A cursor can push the frame over the server's cap; no redial could deliver it.
+                    synchronized(lock) { feeds.remove(f.id) }?.batches?.close(e)
+                }
             }
-        for (f in feedFrames) sendBestEffort("feedSubscribe", f, c)
-        for (s in subList) sendBestEffort("subscribe", ClientMessage.Subscribe(s.id, s.query), c)
-        for (r in roomList) sendBestEffort("presence", ClientMessage.Presence(r.name, r.state), c)
+            for (s in subList) write { subscribeFrame(s, c) }
+            for (r in roomList) write { joinFrame(r, c) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.log(System.Logger.Level.DEBUG, "replay send failed", e)
+            c.close()
+        }
     }
 
     // ---- frame dispatch ------------------------------------------------------------------
@@ -343,10 +455,9 @@ class RtDbWsClient(
             is ServerMessage.StartWorkflowErr -> reply(msg.workflowId, msg)
             is ServerMessage.WorkflowAck -> reply(msg.workflowId, msg)
             is ServerMessage.ListWorkflowsOk -> reply(msg.workflowId, msg)
-            is ServerMessage.PresenceSnapshot -> presenceFrame(msg.room) { it.fold.snapshot(msg) }
+            is ServerMessage.PresenceSnapshot -> presenceFrame(msg.room) { it.confirmed = true; it.fold.snapshot(msg) }
             is ServerMessage.PresenceDelta -> presenceFrame(msg.room) { it.fold.delta(msg) }
-            is ServerMessage.PresenceErr ->
-                synchronized(lock) { rooms[msg.room]?.collectors?.toList() }?.forEach { it.close(msg.error.toException()) }
+            is ServerMessage.PresenceErr -> presenceError(msg)
             is ServerMessage.FeedEvents -> feedEvents(msg)
             is ServerMessage.FeedErr -> synchronized(lock) { feeds.remove(msg.feedId) }?.batches?.close(msg.error.toException())
             // ProtocolErr is terminal (the server closes right after it).
@@ -378,15 +489,39 @@ class RtDbWsClient(
             }
         }
         // Fully duplicate frames never reach the collector, so release the server's window here.
-        ackSeq?.let { s -> sendBestEffort("feedAck", ClientMessage.FeedAck(msg.feedId, s)) }
+        ackSeq?.let { s -> sendLater("feedAck") { ClientMessage.FeedAck(msg.feedId, s) } }
     }
 
     private fun reply(corr: String, msg: ServerMessage) {
         synchronized(lock) { pending.remove(corr) }?.complete(msg)
     }
 
+    /**
+     * While the join is unconfirmed it is the join that was refused, so the room ends. Afterwards the
+     * membership still stands on the server: the error is reported and the member list kept.
+     */
+    private fun presenceError(msg: ServerMessage.PresenceErr) {
+        val e = msg.error.toException()
+        val refused =
+            synchronized(lock) {
+                val room = rooms[msg.room] ?: return
+                if (room.confirmed) {
+                    null
+                } else {
+                    rooms.remove(msg.room)
+                    room.collectors.toList()
+                }
+            }
+        if (refused != null) {
+            refused.forEach { it.close(e) }
+        } else {
+            runCatching { options.onError?.invoke(e) }
+                .onFailure { logger.log(System.Logger.Level.DEBUG, "onError failed", it) }
+        }
+    }
+
     private suspend fun presenceFrame(name: String, fold: (Room) -> PresenceFold.Outcome) {
-        var resync: JsonElement? = null
+        var resync = false
         var targets: List<Channel<List<PresenceMember>>> = emptyList()
         var members: List<PresenceMember>? = null
         synchronized(lock) {
@@ -394,33 +529,79 @@ class RtDbWsClient(
             when (val o = fold(room)) {
                 is PresenceFold.Outcome.Emit -> { room.last = o.members; members = o.members; targets = room.collectors.toList() }
                 PresenceFold.Outcome.Drop -> Unit
-                PresenceFold.Outcome.Resync -> resync = room.state ?: kotlinx.serialization.json.JsonNull
+                PresenceFold.Outcome.Resync -> resync = true
             }
         }
         members?.let { m -> targets.forEach { it.trySend(m) } }
-        if (resync != null) {
+        if (resync) {
             // Re-joining is idempotent server-side and makes the next broadcast a full snapshot.
-            val state = if (resync is kotlinx.serialization.json.JsonNull) null else resync
-            sendBestEffort("presence", ClientMessage.Presence(name, state))
+            sendLater("presence") { rooms[name]?.let { ClientMessage.Presence(name, it.state) } }
         }
     }
 
     // ---- sending -------------------------------------------------------------------------
 
-    private suspend fun send(msg: ClientMessage) {
-        val c = synchronized(lock) { conn ?: throw rejected ?: WsClosedException(1006, "not connected") }
-        c.send(WireJson.encode(msg.toJson()))
+    private suspend fun send(msg: ClientMessage) = transmit { msg }
+
+    // Each returns null when the entry has gone or its frame already went out on [c]: a flow's own
+    // send and the replay can both cover it. All run under the state lock.
+    private fun subscribeFrame(s: Sub, c: WsSession): ClientMessage? {
+        if (subs[s.id] !== s || s.sentOn === c) return null
+        s.sentOn = c
+        return ClientMessage.Subscribe(s.id, s.query)
+    }
+
+    private fun feedFrame(f: Feed, c: WsSession): ClientMessage? {
+        if (feeds[f.id] !== f || f.sentOn === c) return null
+        f.sentOn = c
+        return ClientMessage.FeedSubscribe(f.id, f.lastSeq, f.epoch, f.tables)
+    }
+
+    private fun joinFrame(r: Room, c: WsSession): ClientMessage? {
+        if (rooms[r.name] !== r || r.sentOn === c) return null
+        r.sentOn = c
+        r.confirmed = false
+        return ClientMessage.Presence(r.name, r.state)
     }
 
     /**
-     * Sends a frame whose failure the caller cannot act on (heartbeat, ack, unsubscribe, replay), so it
-     * is logged at debug level instead of surfacing. [session] targets one connection (replay);
-     * otherwise the current one is used.
+     * Sends the frame [build] returns, in call order; null sends nothing. [build] runs under the send
+     * gate and the state lock, so it can drop a frame the state no longer calls for.
      */
-    @Suppress("RETURN_VALUE_NOT_USED")
-    private suspend fun sendBestEffort(kind: String, msg: ClientMessage, session: WsSession? = null) {
-        runCatching { if (session != null) session.send(WireJson.encode(msg.toJson())) else send(msg) }
-            .onFailure { logger.log(System.Logger.Level.DEBUG, "best-effort $kind send failed", it) }
+    private suspend fun transmit(build: (WsSession) -> ClientMessage?) {
+        val (c, pace) =
+            synchronized(lock) {
+                val c = conn ?: throw rejected ?: WsClosedException(1006, "not connected")
+                c to pacer!!
+            }
+        pace.enter()
+        try {
+            gate.withLock {
+                try {
+                    pace.reserve()
+                } catch (e: WsClosedException) {
+                    // close() ends its flows itself; a queued frame is simply dropped.
+                    if (synchronized(lock) { closed }) return
+                    throw e
+                }
+                val msg = synchronized(lock) { build(c) } ?: return
+                c.send(encode(msg))
+            }
+        } finally {
+            pace.leave()
+        }
+    }
+
+    /**
+     * Sends a frame nothing waits on (unsubscribe, leave, ack, resync) without holding the caller
+     * behind a paced replay. Its builder re-checks the state, so sending it late is safe.
+     */
+    private suspend fun sendLater(kind: String, build: (WsSession) -> ClientMessage?) {
+        suspend fun attempt() {
+            runCatching { transmit(build) }
+                .onFailure { logger.log(System.Logger.Level.DEBUG, "best-effort $kind send failed", it) }
+        }
+        if (synchronized(lock) { pacer }?.paced() == true) scope.launch { attempt() } else attempt()
     }
 
     private suspend fun request(corr: String, frame: ClientMessage): ServerMessage {
@@ -445,6 +626,7 @@ class RtDbWsClient(
     fun subscribe(query: Query): Flow<JsonElement> =
         flow {
             val id = newCorrelationId()
+            encode(ClientMessage.Subscribe(id, query))
             val sub = Sub(id, query, Channel(64, BufferOverflow.DROP_OLDEST))
             synchronized(lock) {
                 check(!closed) { "client is closed" }
@@ -453,11 +635,11 @@ class RtDbWsClient(
             }
             try {
                 // A failed send is fine while reconnecting: the replay re-sends the subscribe frame.
-                try { send(ClientMessage.Subscribe(id, query)) } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
+                try { transmit { subscribeFrame(sub, it) } } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in sub.updates) emit(v)
             } finally {
                 synchronized(lock) { subs.remove(id) }
-                withContext(NonCancellable) { sendBestEffort("unsubscribe", ClientMessage.Unsubscribe(id)) }
+                withContext(NonCancellable) { sendLater("unsubscribe") { ClientMessage.Unsubscribe(id) } }
             }
         }
 
@@ -476,6 +658,7 @@ class RtDbWsClient(
         flow {
             val id = newCorrelationId()
             val feed = Feed(id, tables.toList(), feedEpoch, since, Channel(Channel.UNLIMITED))
+            encode(ClientMessage.FeedSubscribe(id, since, feedEpoch, feed.tables))
             synchronized(lock) {
                 check(!closed) { "client is closed" }
                 rejected?.let { throw it }
@@ -483,17 +666,17 @@ class RtDbWsClient(
             }
             try {
                 try {
-                    send(ClientMessage.FeedSubscribe(id, since, feedEpoch, feed.tables))
+                    transmit { feedFrame(feed, it) }
                 } catch (e: IOException) {
                     if (synchronized(lock) { closed }) throw e
                 }
                 for (b in feed.batches) {
                     emit(b)
-                    sendBestEffort("feedAck", ClientMessage.FeedAck(id, b.ops.maxOf { it.seq }))
+                    sendLater("feedAck") { ClientMessage.FeedAck(id, b.ops.maxOf { it.seq }) }
                 }
             } finally {
                 val live = synchronized(lock) { feeds.remove(id) != null }
-                if (live) withContext(NonCancellable) { sendBestEffort("feedUnsubscribe", ClientMessage.FeedUnsubscribe(id)) }
+                if (live) withContext(NonCancellable) { sendLater("feedUnsubscribe") { ClientMessage.FeedUnsubscribe(id) } }
             }
         }
 
@@ -502,9 +685,11 @@ class RtDbWsClient(
     /** Runs a transaction over the socket; correlates `mutateOk` / `mutateErr` by mutId. */
     suspend fun mutate(txn: Transaction, idempotencyKey: String? = null): List<StepResult> {
         val id = newCorrelationId()
+        val frame = ClientMessage.Mutate(id, txn, idempotencyKey?.takeIf { it.isNotEmpty() })
+        encode(frame)
         if (options.optimisticUpdates) applyOptimistic(id, txn)
         return try {
-            when (val m = request(id, ClientMessage.Mutate(id, txn, idempotencyKey?.takeIf { it.isNotEmpty() }))) {
+            when (val m = request(id, frame)) {
                 is ServerMessage.MutateOk -> m.results.map { StepResult.fromJson(it) }
                 is ServerMessage.MutateErr -> throw m.error.toException()
                 else -> throw unexpected("mutate")
@@ -604,6 +789,7 @@ class RtDbWsClient(
         val corr = newCorrelationId()
         return when (val m = request(corr, ClientMessage.ListWorkflows(corr, status))) {
             is ServerMessage.ListWorkflowsOk -> m.workflows
+            is ServerMessage.StartWorkflowErr -> throw m.error.toException()
             else -> throw unexpected("listWorkflows")
         }
     }
@@ -615,37 +801,52 @@ class RtDbWsClient(
     /**
      * Joins [room] with [state] on collect and emits the room's full member list on every change
      * (a snapshot replaces it, a delta is folded in). Leaves the room when the last collector of that
-     * room is cancelled. A `presenceErr` ends the flow with an [RtDbException].
+     * room is cancelled. A `presenceErr` for a join that has not produced a member list yet ends the
+     * flow with an [RtDbException]; a later one, such as a rate-limited update, goes to
+     * [WsOptions.onError] and the room stays joined.
      */
     fun presence(room: String, state: JsonElement? = null): Flow<List<PresenceMember>> =
         flow {
             val ch = Channel<List<PresenceMember>>(64, BufferOverflow.DROP_OLDEST)
             var first = false
             var replay: List<PresenceMember>? = null
+            val joined: Room
+            encode(ClientMessage.Presence(room, state))
             synchronized(lock) {
                 check(!closed) { "client is closed" }
                 rejected?.let { throw it }
                 val r = rooms.getOrPut(room) { first = true; Room(room, state) }
                 if (first) r.state = state else replay = r.last
                 r.collectors += ch
+                joined = r
             }
             replay?.let { ch.trySend(it) }
             try {
                 // As in subscribe: a failed join send is fine while reconnecting, the replay re-sends it.
-                if (first) try { send(ClientMessage.Presence(room, state)) } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
+                if (first) try { transmit { joinFrame(joined, it) } } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in ch) emit(v)
             } finally {
                 val lastOut = synchronized(lock) {
-                    val r = rooms[room]
+                    // A refused join removes its room, and a newer one may have taken the name.
+                    val r = rooms[room]?.takeIf { it === joined }
                     r?.collectors?.remove(ch)
                     if (r != null && r.collectors.isEmpty()) { rooms.remove(room); true } else false
                 }
-                if (lastOut) withContext(NonCancellable) { sendBestEffort("leavePresence", ClientMessage.LeavePresence(room)) }
+                // Another collector may rejoin before the leave is sent, and the leave must not follow its join.
+                withContext(NonCancellable) {
+                    if (lastOut) {
+                        sendLater("leavePresence") { if (room in rooms) null else ClientMessage.LeavePresence(room) }
+                    } else {
+                        // This collector may have been the one still waiting to send the room's join.
+                        sendLater("presence") { joinFrame(joined, it) }
+                    }
+                }
             }
         }
 
     /** Updates this connection's state in a joined room; [ttlMs] makes it expire server-side. */
     suspend fun setPresenceState(room: String, state: JsonElement, ttlMs: Long? = null) {
+        encode(ClientMessage.PresenceState(room, state, ttlMs))
         synchronized(lock) { rooms[room]?.state = state }
         send(ClientMessage.PresenceState(room, state, ttlMs))
     }

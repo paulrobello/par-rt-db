@@ -40,9 +40,12 @@ type Snapshot struct {
 // AuthError reports a rejected auth handshake. UNAUTHORIZED or FORBIDDEN
 // condemns the credential: Connect returns it, and on a redial the client
 // stops reconnecting. Any other code is transient and another attempt follows,
-// both in Connect and on a redial.
+// both in Connect and on a redial. A token whose auth frame exceeds the
+// server's 64 KiB cap is refused locally with BAD_REQUEST and is terminal too.
 type AuthError struct {
 	Envelope wire.ErrorEnvelope
+	// undeliverable marks a token too large to send at all.
+	undeliverable bool
 }
 
 // Error implements error.
@@ -53,6 +56,9 @@ func (e *AuthError) Error() string {
 // terminal reports whether the rejection condemns the credential (the
 // server's 4401 close set).
 func (e *AuthError) terminal() bool {
+	if e.undeliverable {
+		return true
+	}
 	switch rtdberrors.ErrorCode(e.Envelope.Code) {
 	case rtdberrors.CodeUnauthorized, rtdberrors.CodeForbidden:
 		return true
@@ -97,6 +103,10 @@ func (c *Client) Subscribe(ctx context.Context, q wire.Query) (*Subscription, er
 	id := newID()
 	frame, err := json.Marshal(wire.ClientSubscribe{QueryID: id, Query: q})
 	if err != nil {
+		return nil, err
+	}
+	// before registration: a redial would replay a query the server refuses
+	if err := checkFrameSize(frame); err != nil {
 		return nil, err
 	}
 	// One critical section across the dedupe check AND registration: two
@@ -187,13 +197,15 @@ func (s *Subscription) release() bool {
 		return false
 	}
 	delete(c.subs, s.queryID)
-	delete(c.byKey, s.key)
+	if c.byKey[s.key] == s.liveQuery {
+		delete(c.byKey, s.key)
+	}
 	return true
 }
 
 func (lq *liveQuery) unsubscribe() {
 	if frame, err := json.Marshal(wire.ClientUnsubscribe{QueryID: lq.queryID}); err == nil {
-		lq.client.sendFrameBestEffort(lq.client.ctx, "unsubscribe", frame)
+		lq.client.sendLater("unsubscribe", frame)
 	}
 }
 
@@ -253,29 +265,19 @@ func (s *Subscription) push(snap Snapshot) {
 	}
 }
 
-// resubscribe re-sends the subscribe frame on a replayed connection.
-func (lq *liveQuery) resubscribe(ctx context.Context, tr transport) {
-	frame, err := json.Marshal(wire.ClientSubscribe{QueryID: lq.queryID, Query: lq.query()})
-	if err != nil {
-		return
-	}
-	lq.client.writeMu.Lock()
-	defer lq.client.writeMu.Unlock()
-	// the last handle may have closed (and unsubscribed) since the snapshot
-	lq.mu.Lock()
-	orphaned := lq.refs == 0
-	lq.mu.Unlock()
-	if orphaned {
-		return
-	}
-	_ = tr.Write(ctx, frame)
-}
-
-// query returns the stored wire query (kept for replay).
-func (lq *liveQuery) query() wire.Query {
+// replayFrame is the subscribe frame for a redialed connection, or nil when the
+// last handle has closed (and unsubscribed) since the replay began.
+func (lq *liveQuery) replayFrame() []byte {
 	lq.mu.Lock()
 	defer lq.mu.Unlock()
-	return lq.q
+	if lq.refs == 0 {
+		return nil
+	}
+	frame, err := json.Marshal(wire.ClientSubscribe{QueryID: lq.queryID, Query: lq.q})
+	if err != nil {
+		return nil
+	}
+	return frame
 }
 
 // canonicalKey marshals the query — encoding/json sorts map keys, so the
