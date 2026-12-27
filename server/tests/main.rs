@@ -41,6 +41,7 @@ mod adv_r6_lows;
 mod adv_r6_readscope;
 mod adv_r6_revocation;
 mod adv_r8_auth;
+mod adv_r8_migrate;
 mod aggregate_having_test;
 mod anonymous_auth_test;
 mod app_state_test;

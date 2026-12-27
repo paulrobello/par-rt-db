@@ -4,16 +4,17 @@
 //! each directive. The pre-migration schema is read from the db's `meta` row
 //! inside the tx, then advanced per directive into a `working` copy, so a
 //! later directive resolves an entity an earlier one renamed/changed by its
-//! current name. `derived` (from `plan_migration`) is the full post-batch
-//! schema and supplies each arm's final field type/column.
+//! current name. Each arm also receives the schema as it stands after its own
+//! directive, never the post-batch one, where the names and types it needs may
+//! already be gone.
 
 use crate::ddl::{
-    backfill_expr, indexed_fields, pg_col, pg_schema, pg_search_col, pg_sequence, pg_table,
-    pg_vector_col,
+    backfill_expr, drop_token_table, indexed_fields, pg_col, pg_index_name, pg_schema,
+    pg_search_col, pg_sequence, pg_table, pg_vector_col, sync_index_names,
 };
 use crate::error::RtDbError;
 use crate::schema::{
-    FieldType, SchemaDef, TableDef, check_constraints_for_field, indexed_column_type,
+    FieldType, SchemaDef, TableDef, TableDefExt, check_constraints_for_field, indexed_column_type,
 };
 use crate::txn::{DocOp, OpKind};
 use std::collections::BTreeSet;
@@ -25,7 +26,8 @@ use super::backfill::{
 };
 use super::log::MigrationLog;
 use super::plan::{
-    cast_name, require_field_ident, require_index_ident, require_table_ident, validate_one,
+    cast_name, filter_expr_references_field, require_field_ident, require_index_ident,
+    require_table_ident, validate_one,
 };
 use super::{CondSource, Directive, DirectiveReport, ExprSource, MigrateBind};
 use crate::value_expr::Cast;
@@ -33,16 +35,6 @@ use crate::value_expr::compile_value_expr;
 
 // ---- DB applier (Task 3) ---------------------------------------------------
 //
-// `apply_migration` runs each directive's DDL+DML inside a caller-supplied
-// transaction. The invariant it upholds: every typed `f_<field>` column stays
-// consistent with the `doc` jsonb after each directive. The pre-migration
-// schema (for "is the source field indexed?") is read from the db's `meta` row
-// inside the tx — the caller has not updated `meta` yet, so it reflects the
-// pre-migration state — then advanced per directive into a `working` copy, so
-// a later directive resolves an entity an earlier one renamed/changed by its
-// current name. `derived` (from `plan_migration`) is the full post-batch schema
-// and supplies each arm's final field type/column.
-
 /// Per-directive outcome of applying a migration: per-directive `reports`, the
 /// set of tables `touched` (drives subscription re-run in Task 6), and the
 /// document `ops` (feed the op-feed / activity stream via Task 6's committer
@@ -69,7 +61,8 @@ struct MigrateCtx<'a, 'c> {
 }
 
 /// Applies already-validated `directives` inside `tx` against `db`'s physical
-/// tables. `derived` is the post-migration schema (from `plan_migration`).
+/// tables. `derived` is the post-migration schema (from `plan_migration`),
+/// which the per-directive fold must arrive at.
 /// Bulk casts mirror `ddl::backfill_expr`. Does NOT commit; on `dry_run` the
 /// caller rolls the tx back, and effects are still collected for the preview.
 pub async fn apply_migration(
@@ -83,32 +76,99 @@ pub async fn apply_migration(
     let old = load_schema_in_tx(tx, &schema_name)
         .await?
         .ok_or_else(|| RtDbError::internal("no schema stored for database"))?;
-    // `working` is the schema as it stands before each directive — advanced
-    // past every applied directive so a later directive resolves an entity an
-    // earlier one renamed/changed by its current name. `old` alone (the
-    // pre-batch snapshot) would miss that: a rename→modify-on-renamed-entity
-    // batch passes `plan_migration` (which folds sequentially) but would fail
-    // at apply time looking the renamed table up under its new name. `derived`
-    // stays the post-batch schema for arms needing each field's final type.
-    let mut working = old.clone();
+    // Index names an earlier version left behind would escape `dropIndex`.
+    sync_index_names(tx, &schema_name, &old).await?;
+    let mut working = old;
     let mut fx = MigrationEffects::default();
-    for d in directives {
+    for (at, d) in directives.iter().enumerate() {
+        // `plan_migration` already proved the sequence folds cleanly, so this
+        // cannot fail here.
+        let mut next = working.clone();
+        validate_one(&mut next, d)?;
+        let step = step_schema(&next, &directives[at + 1..]);
         let mut ctx = MigrateCtx {
             tx: &mut *tx,
             schema_name: &schema_name,
             db,
             old: &working,
-            derived,
+            derived: &step,
             fx: &mut fx,
         };
         let report = apply_one(&mut ctx, d).await?;
-        // Advance `working` past this directive. `plan_migration` already proved
-        // the whole sequence folds cleanly on `old`, so this cannot error here.
-        validate_one(&mut working, d)?;
         fx.reports.push(report);
+        working = next;
+    }
+    if working != *derived {
+        return Err(RtDbError::internal(
+            "migration steps do not fold to the planned schema",
+        ));
     }
     let _ = dry_run; // dry_run only governs commit/rollback in the caller
     Ok(fx)
+}
+
+/// `schema` without the computed entries an arm must not stamp: those a later
+/// directive drops, and those that do not type-check against it. A batch may
+/// retype a computed field's input and only then drop or retype the computed
+/// field, and only the final schema has to be consistent.
+fn step_schema(schema: &SchemaDef, rest: &[Directive]) -> SchemaDef {
+    let mut step = schema.clone();
+    for (table_name, table) in step.tables.iter_mut() {
+        let probe = table.clone();
+        table.computed.retain(|field, expr| {
+            if dropped_later(table_name, field, rest) {
+                return false;
+            }
+            let mut one = probe.clone();
+            one.computed = [(field.clone(), expr.clone())].into();
+            one.validate_computed(table_name).is_ok()
+        });
+    }
+    step
+}
+
+/// Follows `table.field` through the renames in `rest` to a drop of either,
+/// with no directive reading the field on the way.
+fn dropped_later(table: &str, field: &str, rest: &[Directive]) -> bool {
+    let (mut table, mut field) = (table, field);
+    for d in rest {
+        match d {
+            Directive::RenameTable { from, to } if from == table => table = to,
+            Directive::RenameField { table: t, from, to } if t == table && from == field => {
+                field = to
+            }
+            Directive::EvalExpr {
+                table: t,
+                expr,
+                where_clause,
+                ..
+            } if t == table && may_read(expr, where_clause.as_ref(), field) => return false,
+            Directive::DropTable { name } if name == table => return true,
+            Directive::DropField { table: t, field: f } if t == table && f == field => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether an `evalExpr` can read `field`. Raw SQL might read anything.
+fn may_read(expr: &ExprSource, cond: Option<&CondSource>, field: &str) -> bool {
+    let in_expr = match expr {
+        ExprSource::Typed(ve) => {
+            let mut found = false;
+            crate::value_expr::walk_value_expr_fields(ve, &mut |f| found |= f == field);
+            found
+        }
+        ExprSource::Legacy(_) => true,
+    };
+    in_expr
+        || match cond {
+            Some(CondSource::Typed(f)) => filter_expr_references_field(f, field),
+            Some(CondSource::Legacy(_)) => true,
+            None => false,
+        }
 }
 
 async fn apply_one(
@@ -169,7 +229,8 @@ async fn apply_rename_field(
     // and Postgres rewrites index column references to follow it, so
     // the index keeps working. Do NOT recompute the column as text.
     let old_table = table_def(old, table)?;
-    if indexed_fields(old_table).contains(from) {
+    // A case-only rename keeps the column's physical name.
+    if indexed_fields(old_table).contains(from) && pg_col(from) != pg_col(to) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{schema_name}\".\"{t}\" RENAME COLUMN \"{}\" TO \"{}\"",
             pg_col(from),
@@ -183,6 +244,17 @@ async fn apply_rename_field(
         .capture(tx, schema_name, table, old_table, &ids)
         .await?;
     let n = rewrite_doc_key(tx, schema_name, &t, from, to).await?;
+    sqlx::query(
+        "UPDATE rtdb_auth.machine_tokens \
+         SET insert_values = jsonb_set(insert_values, ARRAY[$2, 'field'], to_jsonb($4::text)) \
+         WHERE db_name = $1 AND insert_values -> $2::text ->> 'field' = $3",
+    )
+    .bind(ctx.db)
+    .bind(table)
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
     fx.touched.insert(table.to_string());
     push_ops(&mut fx.ops, table, &ids, OpKind::Patch);
     Ok(DirectiveReport {
@@ -207,26 +279,37 @@ async fn apply_rename_table(
     require_table_ident(from)?;
     require_table_ident(to)?;
     // Physical table rename; docs are untouched -> no DocOps, but the
-    // table is recorded as touched so subscriptions re-run.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER TABLE \"{schema_name}\".\"{}\" RENAME TO \"{}\"",
-        pg_table(from),
-        pg_table(to)
-    )))
-    .execute(&mut **tx)
-    .await?;
-    // The auto-increment sequence is standalone and named after the table
-    // (`seq_<table>`); it must follow the rename or the next insert's
-    // `nextval` targets a missing relation.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER SEQUENCE IF EXISTS \"{schema_name}\".\"{}\" RENAME TO \"{}\"",
-        pg_sequence(from),
-        pg_sequence(to)
-    )))
-    .execute(&mut **tx)
-    .await?;
+    // table is recorded as touched so subscriptions re-run. A case-only
+    // rename keeps every physical name.
+    if pg_table(from) != pg_table(to) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE \"{schema_name}\".\"{}\" RENAME TO \"{}\"",
+            pg_table(from),
+            pg_table(to)
+        )))
+        .execute(&mut **tx)
+        .await?;
+        // The auto-increment sequence is standalone and named after the table
+        // (`seq_<table>`); it must follow the rename or the next insert's
+        // `nextval` targets a missing relation.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER SEQUENCE IF EXISTS \"{schema_name}\".\"{}\" RENAME TO \"{}\"",
+            pg_sequence(from),
+            pg_sequence(to)
+        )))
+        .execute(&mut **tx)
+        .await?;
+        sync_index_names(tx, schema_name, ctx.derived).await?;
+    }
+    // Insert rules are keyed by table name: a rule left under the old name
+    // would restrict nothing.
     sqlx::query(
-        "UPDATE rtdb_auth.machine_tokens SET tables = array_replace(tables, $2, $3) \
+        "UPDATE rtdb_auth.machine_tokens \
+         SET tables = array_replace(tables, $2, $3), \
+             insert_values = CASE WHEN insert_values ? $2::text \
+                 THEN (insert_values - $2::text) \
+                      || jsonb_build_object($3::text, insert_values -> $2::text) \
+                 ELSE insert_values END \
          WHERE db_name = $1 AND $2 = ANY(tables)",
     )
     .bind(ctx.db)
@@ -335,17 +418,7 @@ async fn apply_drop_table(
     )))
     .execute(&mut **tx)
     .await?;
-    // An empty list must never turn a scoped token into an unrestricted one.
-    sqlx::query(
-        "UPDATE rtdb_auth.machine_tokens \
-         SET tables = array_remove(tables, $2), \
-             revoked = revoked OR cardinality(array_remove(tables, $2)) = 0 \
-         WHERE db_name = $1 AND $2 = ANY(tables)",
-    )
-    .bind(ctx.db)
-    .bind(name)
-    .execute(&mut **tx)
-    .await?;
+    drop_token_table(tx, ctx.db, name).await?;
     fx.touched.insert(name.to_string());
     push_ops(&mut fx.ops, name, &ids, OpKind::Delete);
     Ok(DirectiveReport {
@@ -366,21 +439,20 @@ async fn apply_drop_index(
     let derived = ctx.derived;
     let fx = &mut *ctx.fx;
     // SEC-124: `table` and `name` are composed into the `i_{table}_{name}`
-    // index ident (both lowercased) and dropped inside a `"..."` literal;
+    // index ident and dropped inside a `"..."` literal;
     // a quote-bearing value would still escape the quoting (prior site had
     // no backstop). `name` is index-scoped (30-char cap, like push_schema).
     require_table_ident(table)?;
     require_index_ident(name)?;
-    // Index ident mirrors ddl::push_schema's `i_{table}_{name}` (both
-    // lowercased). No DocOps; the table is touched so subscriptions re-run.
-    let idx = format!("i_{}_{}", table.to_lowercase(), name.to_lowercase());
+    // No DocOps; the table is touched so subscriptions re-run.
+    let idx = pg_index_name("i", table, name);
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP INDEX IF EXISTS \"{schema_name}\".\"{idx}\""
     )))
     .execute(&mut **tx)
     .await?;
-    // `old` is the pre-migration schema (still has the dropped index);
-    // `derived` is post-migration (the index is gone). Drop the index's
+    // `old` is the schema before this directive (still has the dropped index);
+    // `derived` is the schema after it (the index is gone). Drop the index's
     // generated/maintained columns that no surviving index owns, so a
     // later push_schema/migrate re-creating the index can't collide on
     // an orphan column — parity with `ddl::reconcile_diff`'s
@@ -394,7 +466,7 @@ async fn apply_drop_index(
     if dropped_index.map(|i| i.search).unwrap_or(false) {
         // …and its `tg_` trigram GIN (FM-30), dropped before any column it
         // references.
-        let trgm_idx = format!("tg_{}_{}", table.to_lowercase(), name.to_lowercase());
+        let trgm_idx = pg_index_name("tg", table, name);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP INDEX IF EXISTS \"{schema_name}\".\"{trgm_idx}\""
         )))

@@ -487,6 +487,11 @@ graph LR
   for dropped tables / removed declarations, and migrate's `renameTable` /
   `dropTable` rename / drop the sequence physically while `renameField` /
   `dropField` follow / clear the declaration.
+- **Physical index names**: `i_<table>_<index>` (and `tg_` for a trigram twin)
+  are derived from the current table name, so `renameTable` renames them with the
+  table. `ddl::sync_index_names` also runs at the start of every migrate, restore and
+  schema-changing push: it repairs names left by releases that renamed only the table, and
+  drops server-named indexes no declaration owns.
 - **Cascade delete + soft delete** (FM-33): an `id` field may declare
   `onDelete: cascade|restrict|setNull` (legal top-level or one `optional`
   deep) and a table may declare `softDelete` — both enforced **in the app layer
@@ -1559,7 +1564,9 @@ contract is exact — and inserts one net row per written `(table, id)`. The
 migrate arm keeps its own rows (`migrate/log.rs`): its tap `WriteSet` carries
 no document ids, which is what forces the table-level fan-out re-run, so each
 directive records the previous owner before it runs and the post-images are
-read back from the final tables.
+read back from the final tables. A schema restore logs a delete per live row of
+each table it drops (`change_log::insert_table_deletes`, one `INSERT … SELECT`
+ahead of the `DROP TABLE`).
 Retention (`changeLogMaxRows`, trimmed by the per-db cleanup loop) keeps the
 newest rows only, so an empty `changes` table still means "nothing was ever
 committed".

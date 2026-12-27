@@ -36,6 +36,195 @@ pub fn pg_vector_col(index_name: &str) -> String {
     format!("v_{}", index_name.to_lowercase())
 }
 
+/// Physical name of an index (`prefix` is `i`, or `tg` for a search index's
+/// trigram twin), cut to Postgres's 63-byte identifier limit the way the server
+/// cuts it in DDL, so it also compares equal to the catalog's copy.
+pub(crate) fn pg_index_name(prefix: &str, table: &str, index: &str) -> String {
+    let mut name = format!("{prefix}_{table}_{index}").to_lowercase();
+    name.truncate(63);
+    name
+}
+
+/// An index `schema` declares, as it should exist physically.
+struct WantedIndex {
+    table: String,
+    prefix: &'static str,
+    index: String,
+    name: String,
+    unique: bool,
+    /// Key columns, without the `created_at` tiebreaker.
+    columns: Vec<String>,
+}
+
+impl WantedIndex {
+    /// True when `actual` is this index under another table's name.
+    fn matches(&self, name: &str, unique: bool, columns: &[String]) -> bool {
+        let suffix = format!("_{}", self.index);
+        // `tg_` + table + `_` + index can be one byte over the limit.
+        let cut = name.len() == 63 && name.ends_with(&suffix[..suffix.len() - 1]);
+        name.starts_with(&format!("{}_", self.prefix))
+            && (name.ends_with(&suffix) || cut)
+            && unique == self.unique
+            && columns == self.columns.as_slice()
+    }
+}
+
+fn wanted_indexes(schema: &SchemaDef) -> Vec<WantedIndex> {
+    let mut wanted = Vec::new();
+    for (table_name, table) in &schema.tables {
+        for index in &table.indexes {
+            let fields = || index.fields.iter().map(|f| pg_col(f)).collect();
+            let columns = if index.search {
+                vec![pg_search_col(&index.name)]
+            } else if index.vector.is_some() {
+                vec![pg_vector_col(&index.name)]
+            } else {
+                fields()
+            };
+            let mut push = |prefix, unique, columns| {
+                wanted.push(WantedIndex {
+                    table: pg_table(table_name),
+                    prefix,
+                    index: index.name.to_lowercase(),
+                    name: pg_index_name(prefix, table_name, &index.name),
+                    unique,
+                    columns,
+                });
+            };
+            let unique = index.unique && !index.search && index.vector.is_none();
+            push("i", unique, columns);
+            // Claimed whatever `trgm` says: a schema stored before the flag
+            // existed can have the twin while declaring it off.
+            if index.search {
+                push("tg", false, fields());
+            }
+        }
+    }
+    // `by_email` claims its index before `email` can take it on the suffix.
+    wanted.sort_by_key(|w| std::cmp::Reverse(w.index.len()));
+    wanted
+}
+
+/// Renames the indexes of `schema`'s tables to the names derived from their
+/// current table, and drops the surplus server-named ones.
+/// `renameTable` moves a table but not its indexes, and earlier versions left
+/// them that way, where they block the old table name from being declared again
+/// and escape `dropIndex`.
+pub(crate) async fn sync_index_names(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    let tables: Vec<String> = schema.tables.keys().map(|t| pg_table(t)).collect();
+    let mut actual: Vec<(String, String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT t.relname::text, c.relname::text, i.indisunique, \
+                array_agg(coalesce(a.attname::text, '') ORDER BY k.n) \
+         FROM pg_catalog.pg_index i \
+         JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+         JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = t.relnamespace \
+         CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, n) \
+         LEFT JOIN pg_catalog.pg_attribute a \
+             ON a.attrelid = t.oid AND a.attnum = k.attnum \
+         WHERE ns.nspname = $1 AND t.relname = ANY($2) AND NOT i.indisprimary \
+         GROUP BY t.relname, c.relname, i.indisunique",
+    )
+    .bind(pg_schema_name)
+    .bind(&tables)
+    .fetch_all(&mut **tx)
+    .await?;
+    actual.retain(|(_, name, ..)| name.starts_with("i_") || name.starts_with("tg_"));
+    for (.., columns) in &mut actual {
+        columns.retain(|c| c != "created_at");
+    }
+
+    let wanted = wanted_indexes(schema);
+    // Index names are per Postgres schema. A final schema cannot declare one
+    // twice, but a step in the middle of a migration can.
+    let mut owners: HashMap<&str, &str> = HashMap::new();
+    for want in wanted.iter().filter(|w| w.prefix == "i") {
+        if owners
+            .insert(&want.name, &want.table)
+            .is_some_and(|other| other != want.table)
+        {
+            return Err(RtDbError::bad_request(format!(
+                "index '{}' would share its physical name with another table's index; \
+                 drop that table or index earlier in the batch",
+                want.index
+            )));
+        }
+    }
+    let mut claimed: HashMap<usize, &str> = HashMap::new();
+    let mut targets: HashSet<&str> = HashSet::new();
+    for want in &wanted {
+        if let Some(at) = actual
+            .iter()
+            .position(|(t, name, ..)| *t == want.table && *name == want.name)
+        {
+            claimed.insert(at, &want.name);
+            targets.insert(&want.name);
+        }
+    }
+    for want in &wanted {
+        if targets.contains(want.name.as_str()) {
+            continue;
+        }
+        let found = actual.iter().enumerate().position(|(at, a)| {
+            !claimed.contains_key(&at) && a.0 == want.table && want.matches(&a.1, a.2, &a.3)
+        });
+        if let Some(at) = found {
+            claimed.insert(at, &want.name);
+            targets.insert(&want.name);
+        }
+    }
+
+    let mut renames: Vec<(&str, &str)> = Vec::new();
+    for (at, (table, name, ..)) in actual.iter().enumerate() {
+        match claimed.get(&at) {
+            Some(target) if *target != name.as_str() => renames.push((name, target)),
+            Some(_) => {}
+            // Surplus only once every declared index on the table is accounted
+            // for, so a failed match never takes a live constraint with it.
+            None => {
+                let surplus = wanted
+                    .iter()
+                    .filter(|w| w.table == *table && w.prefix == "i")
+                    .all(|w| targets.contains(w.name.as_str()));
+                if surplus || wanted.iter().any(|w| w.name == *name) {
+                    tracing::warn!(index = %name, table = %table, "dropping undeclared index");
+                    sqlx::query(AssertSqlSafe(format!(
+                        "DROP INDEX \"{pg_schema_name}\".\"{name}\""
+                    )))
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+        }
+    }
+    // Through temporary names: two tables' indexes may hold each other's.
+    for (n, (from, _)) in renames.iter().enumerate() {
+        rename_index(tx, pg_schema_name, from, &format!("rtdb_ix_tmp_{n}")).await?;
+    }
+    for (n, (_, to)) in renames.iter().enumerate() {
+        rename_index(tx, pg_schema_name, &format!("rtdb_ix_tmp_{n}"), to).await?;
+    }
+    Ok(())
+}
+
+async fn rename_index(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), RtDbError> {
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER INDEX \"{pg_schema_name}\".\"{from}\" RENAME TO \"{to}\""
+    )))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub fn pg_schema(db: &str) -> String {
     format!("db_{db}")
 }
@@ -456,6 +645,9 @@ async fn execute_push(
         .execute(&mut *tx)
         .await?;
 
+    if let Some(previous) = &previous {
+        sync_index_names(&mut tx, &pg_schema_name, previous).await?;
+    }
     apply_schema_additive(&mut tx, &pg_schema_name, previous.as_ref(), &schema).await?;
     reject_unbackfilled_required_fields(&mut tx, &pg_schema_name, previous.as_ref(), &schema)
         .await?;
@@ -894,11 +1086,7 @@ async fn create_indexes(
         // terminal (not seq-scanned) when `trgm` is false — see
         // `query/search.rs::compile_search`.
         if index.search && index.trgm {
-            let trgm_ident = format!(
-                "tg_{}_{}",
-                table_name.to_lowercase(),
-                index.name.to_lowercase()
-            );
+            let trgm_ident = pg_index_name("tg", table_name, &index.name);
             let trgm_cols = index
                 .fields
                 .iter()
@@ -924,11 +1112,7 @@ async fn create_indexes(
         if old_index_names.contains(index.name.as_str()) && !rebuild_for_soft_delete {
             continue;
         }
-        let index_ident = format!(
-            "i_{}_{}",
-            table_name.to_lowercase(),
-            index.name.to_lowercase()
-        );
+        let index_ident = pg_index_name("i", table_name, &index.name);
         if rebuild_for_soft_delete {
             sqlx::query(AssertSqlSafe(format!(
                 "DROP INDEX IF EXISTS \"{pg_schema_name}\".\"{index_ident}\""
@@ -1251,6 +1435,27 @@ pub(crate) fn reconcile_diff(current: &SchemaDef, target: &SchemaDef) -> Reconci
     }
 }
 
+/// Removes a dropped table from every machine token's allowlist and insert
+/// rules. An emptied allowlist means revoked, never unrestricted.
+pub(crate) async fn drop_token_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    table: &str,
+) -> Result<(), RtDbError> {
+    sqlx::query(
+        "UPDATE rtdb_auth.machine_tokens \
+         SET tables = array_remove(tables, $2), \
+             revoked = revoked OR cardinality(array_remove(tables, $2)) = 0, \
+             insert_values = NULLIF(insert_values - $2::text, '{}'::jsonb) \
+         WHERE db_name = $1 AND $2 = ANY(tables)",
+    )
+    .bind(db)
+    .bind(table)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Destructive reconcile: drop tables/columns/indexes in `current` but not
 /// `target`, add those in `target` but not `current`, inside the caller's tx.
 /// Returns the set of touched table names (for subscription fan-out). Does NOT
@@ -1275,6 +1480,8 @@ pub async fn reconcile_schema_destructive(
     let diff = reconcile_diff(current, target);
     let mut touched: HashSet<String> = HashSet::new();
 
+    sync_index_names(tx, &pg_schema_name, current).await?;
+
     // Standalone sequences (no column dependency), so they can go first.
     for table in &diff.drop_sequences {
         let seq_ident = pg_sequence(table);
@@ -1287,7 +1494,7 @@ pub async fn reconcile_schema_destructive(
     }
 
     for (table, index_name) in &diff.drop_indexes {
-        let index_ident = format!("i_{}_{}", table.to_lowercase(), index_name.to_lowercase());
+        let index_ident = pg_index_name("i", table, index_name);
         sqlx::query(AssertSqlSafe(format!(
             "DROP INDEX IF EXISTS \"{pg_schema_name}\".\"{index_ident}\""
         )))
@@ -1296,7 +1503,7 @@ pub async fn reconcile_schema_destructive(
         // A search index also owns a trigram GIN (FM-30) beside its tsvector
         // GIN; btree/vector indexes have no `tg_` twin and the guarded drop is
         // a no-op for them.
-        let trgm_ident = format!("tg_{}_{}", table.to_lowercase(), index_name.to_lowercase());
+        let trgm_ident = pg_index_name("tg", table, index_name);
         sqlx::query(AssertSqlSafe(format!(
             "DROP INDEX IF EXISTS \"{pg_schema_name}\".\"{trgm_ident}\""
         )))
@@ -1336,23 +1543,22 @@ pub async fn reconcile_schema_destructive(
     }
     for table in &diff.drop_tables {
         let table_ident = pg_table(table);
+        if let Some(def) = current.tables.get(table) {
+            crate::change_log::insert_table_deletes(
+                tx,
+                &pg_schema_name,
+                table,
+                def.owner_field.as_deref(),
+                def.soft_delete,
+            )
+            .await?;
+        }
         sqlx::query(AssertSqlSafe(format!(
             "DROP TABLE IF EXISTS \"{pg_schema_name}\".\"{table_ident}\""
         )))
         .execute(&mut **tx)
         .await?;
-        // Same discipline as migrate dropTable: an emptied allowlist means
-        // revoked, never unrestricted.
-        sqlx::query(
-            "UPDATE rtdb_auth.machine_tokens \
-             SET tables = array_remove(tables, $2), \
-                 revoked = revoked OR cardinality(array_remove(tables, $2)) = 0 \
-             WHERE db_name = $1 AND $2 = ANY(tables)",
-        )
-        .bind(db)
-        .bind(table)
-        .execute(&mut **tx)
-        .await?;
+        drop_token_table(tx, db, table).await?;
         disable_webhooks_for_table(tx, db, table).await?;
         touched.insert(table.clone());
     }

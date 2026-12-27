@@ -20,7 +20,8 @@ use crate::schema::SchemaDefExt;
 /// stays invariant. Both best-effort (warn, never propagate — the schema change
 /// already committed by then), matching the audit/webhook tap discipline.
 /// Restore does NOT write `audit_log`/`webhook` rows — it is DDL, not DocOps;
-/// `schema_history` is its trail.
+/// `schema_history` is its trail. The change feed is the exception: the
+/// reconcile logs a delete per live row of each table it drops, in this tx.
 ///
 /// Subscription re-evaluation: the reconcile returns the touched table set,
 /// which feeds `fan_out` as a `WriteSet` (table-level re-run, the safe

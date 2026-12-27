@@ -390,7 +390,7 @@ additive `POST /admin/push-schema`. Build a `Migration` and apply it (or dry-run
 first) via `POST /admin/db/{db}/migrate` — the directives run transactionally
 inside the committer's serialized turn (`handle_migrate`), so live queries,
 the op feed, audit, and webhooks all fire under the same single-writer
-invariant as `handle_mutate`. `renameTable` rewrites machine-token table allowlists from the old name to the new one. `dropTable` removes the dropped name and revokes tokens whose allowlists become empty. `changeType` takes a closed `cast`
+invariant as `handle_mutate`. `renameTable` rewrites machine-token table allowlists and [insert rules](#insert-rules) from the old name to the new one, and `renameField` carries a rule's `field` along. `dropTable` removes the dropped name and its rule, and revokes tokens whose allowlists become empty; a schema restore that drops a table does the same. `renameTable` also renames the table's indexes, and every migrate, restore and schema-changing push repairs index names left stale by earlier releases, dropping any `i_`/`tg_` index the schema does not declare. A batch whose intermediate step would give two tables' indexes one physical name is a `400`. A rename onto a name that differs only in case from another table or field is a `400`. `changeType` takes a closed `cast`
 (`toString`/`toNumber`/`toInt64`/`toBoolean`); the optional `default`
 substitutes for un-coercible rows (without it one bad value rolls the whole
 migrate back atomically). An optional source requires an optional target, and explicit nulls stay null. A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. Spec:
@@ -1604,6 +1604,9 @@ The consumer contract:
   its new name. A migration that logs more than `changeLogMaxRows` documents
   expires every cursor from before it. `dropTable` also removes the name from token allowlists, so a
   token restricted to named tables does not receive that table's deletes.
+- **Schema restores** (`POST /admin/db/{db}/schema/restore`) log each live
+  document of a table the restore drops as a `delete`, with the same
+  retention limit as a migration.
 - **`doc: null`** means no visible end state (delete, txn-local
   insert+delete): re-fetch the id; a 404
   (or an invisible soft-deleted row) resolves it as deleted.

@@ -125,7 +125,12 @@ fn plan_rename_field(
     to: &str,
 ) -> Result<(), RtDbError> {
     let t = table_mut(schema, table)?;
-    if t.fields.contains_key(to) {
+    // Physical names are lowercased, so a case-only twin is the same column.
+    if t.fields.contains_key(to)
+        || t.fields
+            .keys()
+            .any(|f| f != from && f.eq_ignore_ascii_case(to))
+    {
         return Err(RtDbError::bad_request(format!(
             "rename target '{table}.{to}' already exists"
         )));
@@ -156,7 +161,12 @@ fn plan_rename_field(
 }
 
 fn plan_rename_table(schema: &mut SchemaDef, from: &str, to: &str) -> Result<(), RtDbError> {
-    if schema.tables.contains_key(to) {
+    if schema.tables.contains_key(to)
+        || schema
+            .tables
+            .keys()
+            .any(|t| t != from && t.eq_ignore_ascii_case(to))
+    {
         return Err(RtDbError::bad_request(format!(
             "rename target table '{to}' already exists"
         )));
@@ -427,7 +437,7 @@ fn rename_value_expr_fields(expr: &mut ValueExpr, from: &str, to: &str) {
 
 /// True if any `field` reference in `expr` equals `field`. Used by `DropField`
 /// to reject dropping a field the `authorize` predicate still depends on.
-fn filter_expr_references_field(expr: &crate::query::FilterExpr, field: &str) -> bool {
+pub(super) fn filter_expr_references_field(expr: &crate::query::FilterExpr, field: &str) -> bool {
     use crate::query::FilterExpr;
     match expr {
         FilterExpr::Eq { field: f, .. }

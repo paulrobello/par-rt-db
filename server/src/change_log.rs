@@ -288,6 +288,58 @@ pub(crate) async fn insert_rewritten(
     Ok(())
 }
 
+/// Logs one delete for every live row of a table the open transaction is about
+/// to drop, with the row's owner. Postgres builds the rows itself, so the
+/// table's size never meets server memory.
+pub(crate) async fn insert_table_deletes(
+    tx: &mut PgConnection,
+    pg_schema_name: &str,
+    table: &str,
+    owner_field: Option<&str>,
+    soft_delete: bool,
+) -> Result<(), RtDbError> {
+    let physical = crate::ddl::pg_table(table);
+    // Soft-deleted rows are already gone for a consumer.
+    let live = if soft_delete {
+        "\"deleted_at\" IS NULL"
+    } else {
+        "true"
+    };
+    // A row written between the count and the insert would take a seq past the
+    // head. The DROP needs this lock anyway.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE \"{pg_schema_name}\".\"{physical}\" IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    let (count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{pg_schema_name}\".\"{physical}\" WHERE {live}"
+    )))
+    .fetch_one(&mut *tx)
+    .await?;
+    if count == 0 {
+        return Ok(());
+    }
+    let before = reserve_seqs(tx, pg_schema_name, count as usize).await?;
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"{pg_schema_name}\".changes (seq, table_name, doc_id, kind, doc, ts, pre_owner)
+         SELECT $1 + row_number() OVER (ORDER BY id), $2, id, $3, NULL, $4, doc->>$5::text
+         FROM \"{pg_schema_name}\".\"{physical}\" WHERE {live}"
+    )))
+    .bind(before)
+    .bind(table)
+    .bind(kind_str(OpKind::Delete))
+    .bind(crate::db::now_ms())
+    .bind(owner_field)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted != count as u64 {
+        return Err(RtDbError::internal("change log row count mismatch"));
+    }
+    Ok(())
+}
+
 /// Stamps `rows` with the next seqs, in order, on the open transaction.
 pub(crate) async fn insert_rows(
     tx: &mut PgConnection,

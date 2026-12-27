@@ -1,0 +1,754 @@
+//! Adversarial round 8, migrations and schema restore: RT-600 (migration
+//! half), RT-610, RT-611, RT-612, RT-613. Everything goes through the admin
+//! HTTP routes, so planning, validation, the token and webhook rewrites and
+//! the change log run as they do in production.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::common::{TestDb, admin_get, admin_post, spawn_app, test_state, wrap_test_db};
+use reqwest::StatusCode;
+use rtdb_server::AppState;
+use serde_json::{Value, json};
+
+struct H {
+    state: Arc<AppState>,
+    addr: SocketAddr,
+    db: TestDb,
+    /// Unrestricted machine token.
+    token: String,
+}
+
+async fn split(resp: reqwest::Response) -> (StatusCode, Value) {
+    let status = resp.status();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+impl H {
+    async fn new(tables: Value) -> H {
+        let state = test_state().await;
+        let name = format!("t{}", uuid::Uuid::now_v7().simple());
+        rtdb_server::db::create_database(&state.pool, &name)
+            .await
+            .expect("create database");
+        let db = wrap_test_db(name);
+        let addr = spawn_app(state.clone()).await;
+        let mut h = H {
+            state,
+            addr,
+            db,
+            token: String::new(),
+        };
+        h.push(tables).await;
+        h.token = h.mint(json!({})).await;
+        h
+    }
+
+    fn name(&self) -> &str {
+        self.db.as_str()
+    }
+
+    async fn push(&self, tables: Value) {
+        let (status, body) = split(
+            admin_post(
+                self.addr,
+                "/admin/push-schema",
+                json!({ "db": self.name(), "schema": { "tables": tables } }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "push: {body}");
+    }
+
+    async fn migrate(&self, directives: Value) {
+        let (status, body) = self.try_migrate(directives.clone()).await;
+        assert_eq!(status, StatusCode::OK, "migrate {directives}: {body}");
+    }
+
+    async fn try_migrate(&self, directives: Value) -> (StatusCode, Value) {
+        split(
+            admin_post(
+                self.addr,
+                &format!("/admin/db/{}/migrate", self.name()),
+                json!({ "directives": directives }),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn mint(&self, extra: Value) -> String {
+        let mut body = json!({ "db": self.name(), "name": "t" });
+        for (k, v) in extra.as_object().expect("object") {
+            body[k] = v.clone();
+        }
+        let (status, body) = split(admin_post(self.addr, "/admin/mint-token", body).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["token"].as_str().expect("token").to_string()
+    }
+
+    async fn api(&self, path: &str, token: &str, mut body: Value) -> (StatusCode, Value) {
+        body["db"] = json!(self.name());
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}{path}", self.addr))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        split(resp).await
+    }
+
+    async fn try_insert(&self, token: &str, table: &str, doc: Value) -> (StatusCode, Value) {
+        self.api(
+            "/api/mutate",
+            token,
+            json!({ "txn": { "steps": [{ "op": "insert", "table": table, "doc": doc }] } }),
+        )
+        .await
+    }
+
+    async fn insert(&self, table: &str, doc: Value) -> String {
+        let (status, body) = self.try_insert(&self.token, table, doc).await;
+        assert_eq!(status, StatusCode::OK, "insert into {table}: {body}");
+        body["results"][0]["id"].as_str().expect("id").to_string()
+    }
+
+    async fn query(&self, query: Value) -> Vec<Value> {
+        let (status, body) = self
+            .api("/api/query", &self.token, json!({ "query": query }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "query: {body}");
+        body["result"].as_array().expect("docs").clone()
+    }
+
+    async fn sql(&self, statement: String) {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&self.state.pool)
+            .await
+            .expect("sql");
+    }
+
+    /// Gives an index the physical name an earlier version left behind. A
+    /// no-op when the current name is absent.
+    async fn stale_index(&self, current: &str, stale: &str) {
+        let db = self.name();
+        self.sql(format!(
+            "ALTER INDEX IF EXISTS \"db_{db}\".\"{current}\" RENAME TO \"{stale}\""
+        ))
+        .await;
+    }
+
+    async fn index_names(&self, table: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT indexname::text FROM pg_indexes \
+             WHERE schemaname = $1 AND tablename = $2 AND indexname NOT LIKE '%pkey%' \
+             ORDER BY 1",
+        )
+        .bind(format!("db_{}", self.name()))
+        .bind(table)
+        .fetch_all(&self.state.pool)
+        .await
+        .expect("indexes")
+    }
+}
+
+// ---- RT-610 / RT-612: each directive sees the schema as of its step ---------
+
+fn users() -> Value {
+    json!({
+        "fields": {
+            "a": { "type": "string" },
+            "b": { "type": "string" },
+            "n": { "type": "optional", "inner": { "type": "number" } }
+        },
+        "indexes": [
+            { "name": "by_a", "fields": ["a"] },
+            { "name": "by_ab", "fields": ["a", "b"] },
+            { "name": "by_n", "fields": ["n"] }
+        ]
+    })
+}
+
+/// RT-610: a column a surviving index needs is kept when the table is renamed
+/// later in the same batch.
+#[tokio::test]
+async fn drop_index_before_rename_table_keeps_shared_columns() {
+    let h = H::new(json!({ "users": users() })).await;
+    h.migrate(json!([
+        { "op": "dropIndex", "table": "users", "name": "by_a" },
+        { "op": "renameTable", "from": "users", "to": "accounts" }
+    ]))
+    .await;
+    h.insert("accounts", json!({ "a": "x", "b": "y" })).await;
+    let docs = h
+        .query(json!({ "table": "accounts", "index": "by_ab", "eq": ["x", "y"] }))
+        .await;
+    assert_eq!(docs.len(), 1);
+}
+
+/// RT-612: a directive followed by a rename or drop of what it names applies.
+#[tokio::test]
+async fn directives_before_a_rename_or_drop_apply() {
+    let rename = json!({ "op": "renameTable", "from": "users", "to": "accounts" });
+    let drop = json!({ "op": "dropTable", "name": "users" });
+    let firsts = [
+        json!({ "op": "setDefault", "table": "users", "field": "n", "value": 1 }),
+        json!({ "op": "evalExpr", "table": "users", "set": "n",
+                "expr": { "op": "literal", "value": 2 } }),
+        json!({ "op": "changeType", "table": "users", "field": "n",
+                "to": { "type": "optional", "inner": { "type": "string" } },
+                "cast": "toString" }),
+        json!({ "op": "renameField", "table": "users", "from": "b", "to": "c" }),
+        json!({ "op": "dropIndex", "table": "users", "name": "by_ab" }),
+    ];
+    let mut failed = Vec::new();
+    for first in &firsts {
+        for second in [&rename, &drop] {
+            let h = H::new(json!({ "users": users() })).await;
+            h.insert("users", json!({ "a": "x", "b": "y" })).await;
+            let batch = json!([first, second]);
+            let (status, body) = h.try_migrate(batch.clone()).await;
+            if status != StatusCode::OK {
+                failed.push(format!("{batch} -> {status} {body}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// RT-612: an indexed field takes its default under the type it has at that
+/// step, and the same holds for directives after a rename.
+#[tokio::test]
+async fn set_default_then_change_type_on_an_indexed_field() {
+    let h = H::new(json!({ "users": users() })).await;
+    h.insert("users", json!({ "a": "x", "b": "y" })).await;
+    h.migrate(json!([
+        { "op": "setDefault", "table": "users", "field": "n", "value": 1 },
+        { "op": "changeType", "table": "users", "field": "n",
+          "to": { "type": "optional", "inner": { "type": "string" } }, "cast": "toString" },
+        { "op": "renameTable", "from": "users", "to": "accounts" },
+        { "op": "setDefault", "table": "accounts", "field": "n", "value": "z" },
+        { "op": "renameField", "table": "accounts", "from": "n", "to": "m" }
+    ]))
+    .await;
+    let docs = h
+        .query(json!({ "table": "accounts", "index": "by_n", "eq": ["1"] }))
+        .await;
+    assert_eq!(docs.len(), 1, "{docs:?}");
+}
+
+/// RT-612: a computed entry that a later directive removes does not have to
+/// type-check against an intermediate schema.
+#[tokio::test]
+async fn retyping_the_input_of_a_computed_field_dropped_later_applies() {
+    let h = H::new(json!({ "calc": {
+        "fields": {
+            "x": { "type": "number" },
+            "c": { "type": "optional", "inner": { "type": "number" } }
+        },
+        "computed": { "c": { "op": "add",
+            "left": { "op": "field", "field": "x" },
+            "right": { "op": "literal", "value": 1 }
+        } },
+        "indexes": []
+    } }))
+    .await;
+    h.insert("calc", json!({ "x": 1 })).await;
+    h.migrate(json!([
+        { "op": "changeType", "table": "calc", "field": "x",
+          "to": { "type": "string" }, "cast": "toString" },
+        { "op": "dropField", "table": "calc", "field": "c" }
+    ]))
+    .await;
+}
+
+/// RT-612: the same batch where the cast value cannot feed the expression.
+#[tokio::test]
+async fn retyping_to_boolean_before_dropping_the_computed_field_applies() {
+    let h = H::new(json!({ "calc": {
+        "fields": {
+            "x": { "type": "number" },
+            "c": { "type": "optional", "inner": { "type": "number" } }
+        },
+        "computed": { "c": { "op": "add",
+            "left": { "op": "field", "field": "x" },
+            "right": { "op": "literal", "value": 1 }
+        } },
+        "indexes": []
+    } }))
+    .await;
+    h.insert("calc", json!({ "x": 1 })).await;
+    h.migrate(json!([
+        { "op": "changeType", "table": "calc", "field": "x",
+          "to": { "type": "boolean" }, "cast": "toBoolean" },
+        { "op": "dropField", "table": "calc", "field": "c" }
+    ]))
+    .await;
+}
+
+/// RT-612: a computed field dropped later is still current for a directive
+/// that reads it first.
+#[tokio::test]
+async fn a_computed_field_read_before_its_drop_is_current() {
+    let number = json!({ "type": "optional", "inner": { "type": "number" } });
+    let h = H::new(json!({ "calc": {
+        "fields": { "x": { "type": "number" }, "c": number, "y": number },
+        "computed": { "c": { "op": "add",
+            "left": { "op": "field", "field": "x" },
+            "right": { "op": "literal", "value": 1 }
+        } },
+        "indexes": []
+    } }))
+    .await;
+    h.insert("calc", json!({ "x": 1 })).await;
+    h.migrate(json!([
+        { "op": "evalExpr", "table": "calc", "set": "x",
+          "expr": { "op": "literal", "value": 10 } },
+        { "op": "evalExpr", "table": "calc", "set": "y",
+          "expr": { "op": "add",
+            "left": { "op": "field", "field": "c" },
+            "right": { "op": "literal", "value": 0 }
+          } },
+        { "op": "dropField", "table": "calc", "field": "c" }
+    ]))
+    .await;
+    let docs = h.query(json!({ "table": "calc" })).await;
+    assert_eq!(docs[0]["y"].as_f64(), Some(11.0), "{docs:?}");
+}
+
+// ---- RT-600: insert rules follow the directives -----------------------------
+
+fn events() -> Value {
+    json!({
+        "fields": { "kind": { "type": "string" }, "other": { "type": "optional",
+                    "inner": { "type": "string" } } },
+        "indexes": []
+    })
+}
+
+async fn ruled(h: &H) -> String {
+    h.mint(json!({
+        "tables": ["events", "reports"],
+        "insertValues": { "events": { "field": "kind", "values": ["ok"] } }
+    }))
+    .await
+}
+
+async fn assert_rule(h: &H, token: &str, table: &str, field: &str) {
+    let (status, body) = h.try_insert(token, table, json!({ field: "bad" })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{table}.{field}: {body}");
+    let (status, body) = h.try_insert(token, table, json!({ field: "ok" })).await;
+    assert_eq!(status, StatusCode::OK, "{table}.{field}: {body}");
+}
+
+async fn rules_of(h: &H) -> Vec<Value> {
+    let body: Value = admin_get(h.addr, &format!("/admin/tokens?db={}", h.name()))
+        .await
+        .json()
+        .await
+        .expect("tokens");
+    body["tokens"]
+        .as_array()
+        .expect("tokens")
+        .iter()
+        .filter_map(|t| t.get("insertValues").filter(|v| !v.is_null()).cloned())
+        .collect()
+}
+
+/// RT-600: `renameTable` moves the rule with the allowlist entry.
+#[tokio::test]
+async fn rename_table_carries_the_insert_rule() {
+    let h = H::new(json!({ "events": events(), "reports": events() })).await;
+    let token = ruled(&h).await;
+    h.migrate(json!([{ "op": "renameTable", "from": "events", "to": "activity" }]))
+        .await;
+    assert_rule(&h, &token, "activity", "kind").await;
+}
+
+/// RT-600: a chain of renames, a field rename and a swap through a temporary
+/// name all leave each rule on its own table and field.
+#[tokio::test]
+async fn several_renames_in_one_batch_keep_each_rule_in_place() {
+    let h = H::new(json!({ "events": events(), "reports": events() })).await;
+    let token = h
+        .mint(json!({
+            "tables": ["events", "reports"],
+            "insertValues": {
+                "events": { "field": "kind", "values": ["ok"] },
+                "reports": { "field": "other", "values": ["ok"] }
+            }
+        }))
+        .await;
+    h.migrate(json!([
+        { "op": "renameTable", "from": "events", "to": "tmp" },
+        { "op": "renameTable", "from": "reports", "to": "events" },
+        { "op": "renameTable", "from": "tmp", "to": "reports" },
+        { "op": "renameField", "table": "reports", "from": "kind", "to": "type" }
+    ]))
+    .await;
+    assert_eq!(
+        rules_of(&h).await,
+        [json!({
+            "reports": { "field": "type", "values": ["ok"] },
+            "events": { "field": "other", "values": ["ok"] }
+        })]
+    );
+    let (status, body) = h
+        .try_insert(&token, "reports", json!({ "type": "bad" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// RT-600: `dropTable` removes the dropped table's rule.
+#[tokio::test]
+async fn drop_table_removes_the_insert_rule() {
+    let h = H::new(json!({ "events": events(), "reports": events() })).await;
+    ruled(&h).await;
+    h.migrate(json!([{ "op": "dropTable", "name": "events" }]))
+        .await;
+    assert_eq!(rules_of(&h).await, Vec::<Value>::new());
+}
+
+async fn first_version(h: &H) -> i64 {
+    let body: Value = admin_get(h.addr, &format!("/admin/db/{}/schema/history", h.name()))
+        .await
+        .json()
+        .await
+        .expect("history");
+    body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["version"].as_i64().expect("version"))
+        .min()
+        .expect("a version")
+}
+
+async fn restore(h: &H, version: i64) {
+    let (status, body) = split(
+        admin_post(
+            h.addr,
+            &format!("/admin/db/{}/schema/restore", h.name()),
+            json!({ "version": version, "confirm": h.name() }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "restore: {body}");
+}
+
+/// RT-600: a restore that drops a table removes its rule too.
+#[tokio::test]
+async fn restore_dropping_a_table_removes_the_insert_rule() {
+    let h = H::new(json!({ "reports": events() })).await;
+    let version = first_version(&h).await;
+    h.push(json!({ "events": events(), "reports": events() }))
+        .await;
+    ruled(&h).await;
+    restore(&h, version).await;
+    assert_eq!(rules_of(&h).await, Vec::<Value>::new());
+}
+
+// ---- RT-611: physical index names follow the table --------------------------
+
+fn mail() -> Value {
+    json!({
+        "fields": { "email": { "type": "string" } },
+        "indexes": [{ "name": "by_email", "fields": ["email"], "unique": true }]
+    })
+}
+
+/// `mail` plus a second index over the same column, which keeps the column
+/// alive when `by_email` is dropped.
+fn mail_twice() -> Value {
+    json!({
+        "fields": { "email": { "type": "string" } },
+        "indexes": [
+            { "name": "by_email", "fields": ["email"], "unique": true },
+            { "name": "lookup", "fields": ["email"] }
+        ]
+    })
+}
+
+async fn rename_users(h: &H) {
+    h.migrate(json!([{ "op": "renameTable", "from": "users", "to": "accounts" }]))
+        .await;
+}
+
+async fn assert_duplicates_allowed(h: &H, table: &str) {
+    h.insert(table, json!({ "email": "a@b" })).await;
+    h.insert(table, json!({ "email": "a@b" })).await;
+}
+
+/// RT-611: the old table name can be declared again after a rename.
+#[tokio::test]
+async fn renamed_table_frees_its_index_names() {
+    let h = H::new(json!({ "users": mail() })).await;
+    rename_users(&h).await;
+    h.push(json!({ "accounts": mail(), "users": mail() })).await;
+    assert_eq!(h.index_names("t_accounts").await, ["i_accounts_by_email"]);
+    assert_eq!(h.index_names("t_users").await, ["i_users_by_email"]);
+}
+
+/// RT-611: `dropIndex` on a renamed table drops the constraint.
+#[tokio::test]
+async fn drop_index_after_rename_drops_the_constraint() {
+    let h = H::new(json!({ "users": mail_twice() })).await;
+    rename_users(&h).await;
+    h.migrate(json!([{ "op": "dropIndex", "table": "accounts", "name": "by_email" }]))
+        .await;
+    assert_duplicates_allowed(&h, "accounts").await;
+}
+
+/// The state an earlier version's `renameTable` left: the table renamed, its
+/// indexes not.
+async fn renamed_by_an_earlier_version(tables: Value) -> H {
+    let h = H::new(json!({ "users": tables })).await;
+    rename_users(&h).await;
+    h.stale_index("i_accounts_by_email", "i_users_by_email")
+        .await;
+    h.stale_index("i_accounts_lookup", "i_users_lookup").await;
+    h
+}
+
+/// RT-611: a push recreating the old name works from a stale database.
+#[tokio::test]
+async fn push_works_over_stale_index_names() {
+    let h = renamed_by_an_earlier_version(mail()).await;
+    h.push(json!({ "accounts": mail(), "users": mail() })).await;
+    assert_eq!(h.index_names("t_accounts").await, ["i_accounts_by_email"]);
+}
+
+/// RT-611: `dropIndex` works from a stale database.
+#[tokio::test]
+async fn drop_index_works_over_stale_index_names() {
+    let h = renamed_by_an_earlier_version(mail_twice()).await;
+    h.migrate(json!([{ "op": "dropIndex", "table": "accounts", "name": "by_email" }]))
+        .await;
+    assert_duplicates_allowed(&h, "accounts").await;
+}
+
+/// RT-611: a `dropIndex` that an earlier version silently skipped left an
+/// undeclared unique index; the next schema change removes it.
+#[tokio::test]
+async fn orphaned_index_from_an_earlier_version_is_removed() {
+    let lookup = json!({
+        "fields": { "email": { "type": "string" } },
+        "indexes": [{ "name": "lookup", "fields": ["email"] }]
+    });
+    let h = H::new(json!({ "accounts": lookup })).await;
+    let db = h.name().to_string();
+    h.sql(format!(
+        "CREATE UNIQUE INDEX \"i_users_by_email\" ON \"db_{db}\".\"t_accounts\" (\"f_email\")"
+    ))
+    .await;
+    h.push(json!({ "accounts": lookup, "users": mail() })).await;
+    assert_duplicates_allowed(&h, "accounts").await;
+}
+
+/// RT-611: names an earlier version's table swap left crossed are sorted out.
+#[tokio::test]
+async fn crossed_index_names_are_untangled() {
+    let h = H::new(json!({ "users": mail_twice(), "accounts": mail_twice() })).await;
+    for (from, to) in [
+        ("i_users_by_email", "swap_tmp"),
+        ("i_accounts_by_email", "i_users_by_email"),
+        ("swap_tmp", "i_accounts_by_email"),
+    ] {
+        h.stale_index(from, to).await;
+    }
+    h.migrate(json!([{ "op": "dropIndex", "table": "accounts", "name": "by_email" }]))
+        .await;
+    assert_duplicates_allowed(&h, "accounts").await;
+    h.insert("users", json!({ "email": "a@b" })).await;
+    let (status, _) = h
+        .try_insert(&h.token, "users", json!({ "email": "a@b" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "users keeps its constraint");
+}
+
+/// RT-611: the trigram twin of a search index follows the rename, including
+/// where the name passes Postgres's 63-byte limit.
+#[tokio::test]
+async fn longest_search_index_names_follow_a_rename() {
+    let table = "u".repeat(30);
+    let renamed = "v".repeat(30);
+    let index = "s".repeat(30);
+    let def = json!({
+        "fields": { "body": { "type": "string" } },
+        "indexes": [{ "name": index, "fields": ["body"], "search": true, "trgm": true }]
+    });
+    let h = H::new(json!({ &table: def })).await;
+    h.migrate(json!([{ "op": "renameTable", "from": table, "to": renamed }]))
+        .await;
+    h.push(json!({ &renamed: def, &table: def })).await;
+    for t in [&table, &renamed] {
+        let mut want = vec![format!("i_{t}_{index}"), format!("tg_{t}_{index}")];
+        want.iter_mut().for_each(|name| name.truncate(63));
+        assert_eq!(h.index_names(&format!("t_{t}")).await, want);
+    }
+}
+
+/// RT-611: a restore works from a database with stale names.
+#[tokio::test]
+async fn restore_works_over_stale_index_names() {
+    let h = H::new(json!({ "users": mail() })).await;
+    rename_users(&h).await;
+    let both = json!({ "accounts": mail(), "users": mail() });
+    h.stale_index("i_accounts_by_email", "i_users_by_email")
+        .await;
+    h.push(json!({ "accounts": mail() })).await;
+    let without_users = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT max(version) FROM \"db_{}\".schema_history",
+        h.name()
+    )))
+    .fetch_one(&h.state.pool)
+    .await
+    .expect("version");
+    h.push(both).await;
+    h.stale_index("i_accounts_by_email", "i_former_by_email")
+        .await;
+    restore(&h, without_users).await;
+    assert_eq!(h.index_names("t_accounts").await, ["i_accounts_by_email"]);
+}
+
+/// RT-611: a rename that only changes case applies, for tables and fields.
+#[tokio::test]
+async fn case_only_renames_apply() {
+    let h = H::new(json!({ "users": mail() })).await;
+    h.insert("users", json!({ "email": "a@b" })).await;
+    h.migrate(json!([
+        { "op": "renameTable", "from": "users", "to": "Users" },
+        { "op": "renameField", "table": "Users", "from": "email", "to": "Email" }
+    ]))
+    .await;
+    let docs = h
+        .query(json!({ "table": "Users", "index": "by_email", "eq": ["a@b"] }))
+        .await;
+    assert_eq!(docs.len(), 1);
+}
+
+/// RT-611: a rename onto a name that differs only in case from another
+/// table's is the caller's error.
+#[tokio::test]
+async fn rename_onto_another_tables_physical_name_is_a_bad_request() {
+    let h = H::new(json!({ "users": mail(), "accounts": mail() })).await;
+    let (status, body) = h
+        .try_migrate(json!([
+            { "op": "renameTable", "from": "users", "to": "Accounts" },
+            { "op": "dropTable", "name": "accounts" }
+        ]))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// RT-611: mid-batch, two tables can want one physical index name. Neither
+/// constraint may be lost to it.
+#[tokio::test]
+async fn an_index_name_two_tables_want_mid_batch_loses_no_constraint() {
+    let plain = json!({ "fields": { "email": { "type": "string" } },
+                        "indexes": [{ "name": "b_c", "fields": ["email"] }] });
+    let unique = json!({ "fields": { "email": { "type": "string" } },
+                         "indexes": [{ "name": "c", "fields": ["email"], "unique": true }] });
+    let rename = json!({ "op": "renameTable", "from": "x", "to": "a_b" });
+    let drop = json!({ "op": "dropTable", "name": "a" });
+    for (batch, want, table) in [
+        (json!([rename, drop]), StatusCode::BAD_REQUEST, "x"),
+        (json!([drop, rename]), StatusCode::OK, "a_b"),
+    ] {
+        let h = H::new(json!({ "a": plain, "x": unique })).await;
+        let (status, body) = h.try_migrate(batch.clone()).await;
+        assert_eq!(status, want, "{batch}: {body}");
+        h.insert(table, json!({ "email": "a@b" })).await;
+        let (status, body) = h
+            .try_insert(&h.token, table, json!({ "email": "a@b" }))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{batch}: {body}");
+    }
+}
+
+// ---- RT-613: a restore that drops a table logs its deletes ------------------
+
+async fn feed(h: &H, token: &str, since: i64) -> Vec<Value> {
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{}/api/db/{}/changes?since={since}&limit=1000",
+            h.addr,
+            h.name()
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("send");
+    let (status, body) = split(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["ops"].as_array().expect("ops").clone()
+}
+
+fn summary(ops: &[Value]) -> Vec<(String, String, String, bool)> {
+    let text = |op: &Value, key: &str| op[key].as_str().expect(key).to_string();
+    let mut out: Vec<_> = ops
+        .iter()
+        .map(|op| {
+            (
+                text(op, "table"),
+                text(op, "docId"),
+                text(op, "kind"),
+                op["doc"].is_null(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn deletes(table: &str, ids: &[&String]) -> Vec<(String, String, String, bool)> {
+    let mut out: Vec<_> = ids
+        .iter()
+        .map(|id| (table.to_string(), (*id).clone(), "delete".to_string(), true))
+        .collect();
+    out.sort();
+    out
+}
+
+/// RT-613: one delete per live row, seen by the unrestricted feed and, for its
+/// own rows only, by an owner-scoped one.
+#[tokio::test]
+async fn restore_dropping_a_table_logs_one_delete_per_live_row() {
+    let kept = json!({ "fields": { "owner": { "type": "string" } }, "ownerField": "owner",
+                       "indexes": [] });
+    let gone = json!({ "fields": { "owner": { "type": "string" } }, "ownerField": "owner",
+                       "softDelete": true, "indexes": [] });
+    let h = H::new(json!({ "kept": kept })).await;
+    let version = first_version(&h).await;
+    h.push(json!({ "kept": kept, "gone": gone })).await;
+    let scoped = h.mint(json!({ "owner": "alice" })).await;
+    let mine = h.insert("gone", json!({ "owner": "alice" })).await;
+    let theirs = h.insert("gone", json!({ "owner": "bob" })).await;
+    let soft = h.insert("gone", json!({ "owner": "alice" })).await;
+    let (status, body) = h
+        .api(
+            "/api/mutate",
+            &h.token,
+            json!({ "txn": { "steps": [{ "op": "delete", "table": "gone", "id": soft }] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let since = rtdb_server::change_log::head(&h.state.pool, h.name())
+        .await
+        .expect("head")
+        .seq;
+
+    restore(&h, version).await;
+
+    assert_eq!(
+        summary(&feed(&h, &h.token, since).await),
+        deletes("gone", &[&mine, &theirs])
+    );
+    assert_eq!(
+        summary(&feed(&h, &scoped, since).await),
+        deletes("gone", &[&mine])
+    );
+}
