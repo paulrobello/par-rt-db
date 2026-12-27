@@ -445,8 +445,8 @@ func (c *Client) presenceError(m wire.ServerPresenceErr) {
 // OnPresenceError registers a callback for presenceErr frames. The room stays
 // registered and LeavePresence still leaves it. An error before the first member
 // list may mean the join was refused: such a room is not rejoined after a
-// reconnect unless a member list arrives, and joining again retries it. The
-// callback runs on the read goroutine, so it must not call Close or wait for a
+// reconnect unless a member list arrives, and joining again sends a new join
+// that earlier claims share. The callback runs on the read goroutine, so it must not call Close or wait for a
 // reply.
 func (c *Client) OnPresenceError(fn func(room string, err *rtdberrors.RtDbError)) {
 	c.presenceMu.Lock()
@@ -493,7 +493,8 @@ const nameHolder uint64 = 0
 // JoinPresence joins a room with a state blob; presenceSnapshot frames
 // arrive for every member change, presenceDelta frames (protocol v3+) for
 // later increments. The room is re-joined after every reconnect until
-// LeavePresence; a join that returns an error is not.
+// LeavePresence; a join that returns an error is not. A nil state keeps the one
+// already published.
 func (c *Client) JoinPresence(ctx context.Context, room string, state wire.JSONValue) error {
 	token, err := c.joinRoom(ctx, room, state)
 	if err != nil {
@@ -516,8 +517,9 @@ type PresenceJoin struct {
 }
 
 // JoinPresenceHandle is JoinPresence returning a claim that releases only this
-// join. Use it where several callers share a room, or where a leave may follow
-// a refused join: LeavePresence releases the room by name, whoever joined it.
+// join. Use it where several callers share a room: LeavePresence releases it by
+// name, whoever joined. Each call makes a claim of its own, also when a caller
+// joins again after an OnPresenceError without releasing the earlier one.
 func (c *Client) JoinPresenceHandle(ctx context.Context, room string, state wire.JSONValue) (*PresenceJoin, error) {
 	token, err := c.joinRoom(ctx, room, state)
 	if err != nil {
@@ -527,8 +529,8 @@ func (c *Client) JoinPresenceHandle(ctx context.Context, room string, state wire
 }
 
 // Leave releases this claim, and leaves the room when no other claim remains.
-// It does nothing when the room was already left, or when this join was refused
-// and a later one started the room over.
+// A claim releases once: later calls, and calls after LeavePresence, do
+// nothing.
 func (j *PresenceJoin) Leave(ctx context.Context) error {
 	c := j.client
 	c.presenceMu.Lock()
@@ -548,23 +550,24 @@ func (j *PresenceJoin) Leave(ctx context.Context) error {
 }
 
 // joinRoom records a claim and sends the join; a failed send drops the claim.
+// A nil state keeps the one already published.
 func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue) (uint64, error) {
-	frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
-	if err != nil {
-		return 0, err
-	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	c.presenceMu.Lock()
 	previous, rejoin := c.presenceJoins[room]
 	fold, writer := c.presenceFolds[room], c.presenceWriter[room]
-	// a fresh join of a marked room starts it over, so the refused claim
-	// cannot release this one
-	if c.presenceRefused[room] {
-		delete(c.presenceRefused, room)
-		delete(c.presenceHolders, room)
+	if state == nil {
+		state = previous
 	}
+	frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+	if err != nil {
+		c.presenceMu.Unlock()
+		return 0, err
+	}
+	refused := c.presenceRefused[room]
+	delete(c.presenceRefused, room)
 	// record before sending so an immediate reply finds the fold
 	c.recordJoinLocked(room, state)
 	c.presenceToken++
@@ -593,6 +596,10 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 			c.presenceJoins[room], c.presenceWriter[room] = previous, writer
 			if fold != nil {
 				c.presenceFolds[room] = fold
+			}
+			// a snapshot may have confirmed the room while this join waited
+			if refused && !c.presenceConfirmed[room] {
+				c.presenceRefused[room] = true
 			}
 		}
 	}

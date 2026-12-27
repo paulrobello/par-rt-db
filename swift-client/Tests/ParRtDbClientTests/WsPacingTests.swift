@@ -162,3 +162,76 @@ extension WsClientTests {
         await harness.client.close()
     }
 }
+
+// MARK: A marked room joined again
+
+extension WsClientTests {
+    private func refuse(_ handle: PresenceHandle, _ harness: Task14Harness) async throws {
+        await harness.fake
+            .release(#"{"type":"presenceErr","room":"doc:1","error":{"code":"BAD_REQUEST","message":"no"}}"#)
+        try await waitUntil("the error") {
+            if case .rejected = handle.current { true } else { false }
+        }
+    }
+
+    private func sentFrames(_ type: String, _ harness: Task14Harness) async -> [String] {
+        await frames(ofType: type, in: harness.fake.sent)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func aRejoinKeepsEarlierClaims(earlierFirst: Bool) async throws {
+        let harness = try await connectedClient()
+        let earlier = await harness.client.presence(room: "doc:1")
+        try await refuse(earlier, harness)
+        let later = await harness.client.presence(room: "doc:1")
+        #expect(earlier.current == .pending)
+        await harness.fake.release(#"{"type":"presenceSnapshot","room":"doc:1","members":[]}"#)
+        try await waitUntil("both") { earlier.current == .members([]) && later.current == .members([]) }
+        let (first, last) = earlierFirst ? (earlier, later) : (later, earlier)
+        await first.leave()
+        await first.leave()
+        #expect(await sentFrames("leavePresence", harness).isEmpty)
+        await last.leave()
+        await last.leave()
+        #expect(await sentFrames("leavePresence", harness).count == 1)
+        await harness.client.close()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aRejoinWithoutStateKeepsThePublishedState() async throws {
+        let harness = try await connectedClient()
+        let handle = await harness.client.presence(room: "doc:1", state: .string("a"))
+        try await refuse(handle, harness)
+        _ = await harness.client.presence(room: "doc:1")
+        #expect(await sentFrames("presence", harness).last?.contains(#""state":"a""#) == true)
+        try await refuse(handle, harness)
+        _ = await harness.client.presence(room: "doc:1", state: .string("b"))
+        #expect(await sentFrames("presence", harness).last?.contains(#""state":"b""#) == true)
+        await harness.client.close()
+    }
+
+    /// The first join reached the server, so the leave must go out although the
+    /// second join is still waiting for the window.
+    @Test(.timeLimit(.minutes(1)))
+    func leavingWhileARejoinWaitsStillLeaves() async throws {
+        let harness = try await connectedClient()
+        let earlier = await harness.client.presence(room: "doc:1")
+        var subscriptions: [Subscription<[JSONValue]>] = []
+        for number in 1 ..< replayFramesPerWindow - 1 {
+            try await subscriptions.append(harness.client.subscribe(TableQuery("t\(number)").build()))
+        }
+        try await refuse(earlier, harness)
+        let later = await harness.client.presence(room: "doc:1")
+        #expect(await sentFrames("presence", harness).count == 1)
+        await later.leave()
+        await earlier.leave()
+        harness.scheduler.advance(replayWindowMs)
+        try await waitUntil("the leave") { await sentFrames("leavePresence", harness).count == 1 }
+        let sent = await harness.fake.sent
+        let joinedAt = sent.lastIndex { $0.contains(#""type":"presence""#) }
+        let leftAt = sent.lastIndex { $0.contains(#""type":"leavePresence""#) }
+        #expect(joinedAt != nil && leftAt != nil && (joinedAt ?? 0) < (leftAt ?? 0))
+        await harness.client.close()
+        _ = subscriptions
+    }
+}

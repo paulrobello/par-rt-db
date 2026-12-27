@@ -63,8 +63,9 @@ public struct PresenceHandle: Sendable {
     }
 
     /// Release this join only: its stream finishes, and the room is left when
-    /// no other join holds it. A refused join that a later one replaced only
-    /// finishes its stream.
+    /// no other join holds it. Calling it again does nothing. Every
+    /// `presence` call makes its own join, so a caller that joins again after
+    /// `.rejected` without leaving holds two.
     /// `leavePresence(room:)` releases the room by name, whoever joined it.
     public func leave() async {
         await onLeave()
@@ -141,7 +142,9 @@ extension RtDbClient {
     /// client where the returned unsubscribe only removes the listener. A
     /// `state` that cannot be encoded (a non-finite number), or a join over
     /// the 64 KiB frame limit, is not joined: the returned handle is
-    /// `.rejected` and its stream finishes.
+    /// `.rejected` and its stream finishes. Joining a room whose join may have
+    /// been refused sends a new join that the earlier handles share; without
+    /// `state` it keeps the published one.
     public func presence(room: String, state: JSONValue? = nil) async -> PresenceHandle {
         let (stream, continuation) = AsyncStream<PresenceSnapshot>.makeStream(
             of: PresenceSnapshot.self, bufferingPolicy: .bufferingNewest(16)
@@ -158,7 +161,8 @@ extension RtDbClient {
             Task { await self?.dropPresenceListener(room: room, sinkId: sink.id) }
         }
         var seeded: PresenceSnapshot = .pending
-        restartRefusedRoom(room)
+        let isNew = presenceRooms[room] == nil
+        let rejoin = restartRefusedRoom(room)
         if var entry = presenceRooms[room] {
             // Refresh the cached join state so a reconnect replays with the
             // latest value (mirrors the TS client's joinedRooms.set on join).
@@ -186,9 +190,13 @@ extension RtDbClient {
                 await sendReservedBestEffort(
                     "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
                 )
-            } else if presenceRooms[room]?.claims.count == 1 {
+            } else if isNew || rejoin {
                 queueRegistration(Self.roomKey(room))
             }
+        } else if rejoin {
+            // The room stays marked as sent, so a leave made while this join
+            // waits still goes out, behind it.
+            await sendControl("presence", .presence(room: room, state: presenceRooms[room]?.state))
         }
         // Watch-channel parity: a late joiner's `current` (and stream) start
         // at the room's LATEST snapshot — never re-deliver `.pending`.
@@ -200,15 +208,16 @@ extension RtDbClient {
         }
     }
 
-    /// A join of a room marked refused sends a fresh one, and the claims made
-    /// before it no longer hold the room.
-    private func restartRefusedRoom(_ room: String) {
-        guard var entry = presenceRooms[room], entry.refused else { return }
+    /// Clear a refusal mark ahead of a new join, which earlier claims share.
+    private func restartRefusedRoom(_ room: String) -> Bool {
+        guard var entry = presenceRooms[room], entry.refused else { return false }
         entry.refused = false
         entry.latest = .pending
-        entry.claims = []
         presenceRooms[room] = entry
-        sentPresenceRooms.remove(room)
+        for sink in entry.sinks {
+            sink.deliver(.pending)
+        }
+        return true
     }
 
     private func releasePresenceClaim(room: String, sinkId: UUID) async {

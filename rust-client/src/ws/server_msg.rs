@@ -298,11 +298,11 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
             state.tx.send_replace(PresenceSnapshot::Members(members));
         }
         ServerMessage::PresenceErr { room, error } => {
-            // Before the first snapshot the server refused the join, which
-            // may have refused the join or a frame sent right behind it, so the
-            // room is only marked: a snapshot clears the mark, a new join starts
-            // over. Afterwards it refused one frame (a rate-limited update,
-            // say): report it and keep folding the member list.
+            // Before the first snapshot the server may have refused the join,
+            // or only a frame sent right behind it, so the room is just marked:
+            // a snapshot clears the mark, and so does the next join, which is
+            // sent again. Afterwards it refused one frame (a rate-limited
+            // update, say): report it and keep folding the member list.
             let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(state) = maps.by_room.get(&room) {
                 if state.confirmed.load(Ordering::SeqCst) {

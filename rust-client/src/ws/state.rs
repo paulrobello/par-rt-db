@@ -205,7 +205,7 @@ pub(super) struct PresenceRoomState {
     /// only refuse a later frame and the membership stands.
     pub(super) confirmed: AtomicBool,
     /// A `presenceErr` arrived before any snapshot: not replayed, and the next
-    /// join replaces this entry.
+    /// join sends the frame again.
     pub(super) refused: AtomicBool,
     /// Updates made so far; a waiting one that is not the latest is skipped.
     pub(super) updates: AtomicU64,

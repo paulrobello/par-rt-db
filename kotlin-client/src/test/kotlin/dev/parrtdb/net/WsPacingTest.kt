@@ -172,4 +172,25 @@ class WsPacingTest {
         assertTrue(withTimeoutOrNull(1_000) { s.next("leavePresence") } != null, "${s.log.map(::type)}")
         c.close()
     }
+
+    @Test
+    fun `a collector joining right after an early error stays joined`() = go {
+        val s = Peer()
+        val c = client(Peers(s), window = 600_000)
+        c.connect()
+        val first = async { runCatching { c.presence("lobby").toList() } }
+        s.next("presence")
+        s.incoming.trySend("""{"type":"presenceErr","room":"lobby","error":{"code":"BAD_REQUEST","message":"ttl"}}""")
+        assertTrue(first.await().isFailure)
+        val sizes = Channel<Int>(Channel.UNLIMITED)
+        val later = launch { c.presence("lobby").collect { sizes.send(it.size) } }
+        s.next("presence")
+        s.incoming.trySend("""{"type":"presenceSnapshot","room":"lobby","members":[]}""")
+        assertEquals(0, withTimeoutOrNull(1_000) { sizes.receive() })
+        delay(100)
+        assertEquals("presence", s.log.map(::type).last(), "${s.log.map(::type)}")
+        later.cancelAndJoin()
+        s.next("leavePresence")
+        c.close()
+    }
 }

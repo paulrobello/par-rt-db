@@ -218,8 +218,11 @@ room and returns a `PresenceHandle` whose `current`/`stream` carry
 `.members([PresenceMember])`, or `.rejected` on a `presenceErr` before that.
 Such an error may answer the join or an update sent behind it, so the room is
 kept and can be left: a later snapshot makes the membership normal, a
-reconnect does not replay the room until then, and joining again sends a fresh
-join. A later `presenceErr` (for example `RATE_LIMITED` on a burst of updates) is
+reconnect does not replay the room until then. Joining again sends a new join:
+earlier handles return to `.pending`, share it, and each still counts until it
+is released, so a caller that joins again without `leave()` holds two. A join
+without `state` keeps the published one, so pass a new `state` if the old one
+caused the refusal. A later `presenceErr` (for example `RATE_LIMITED` on a burst of updates) is
 yielded on `stream` as `.rejected` while the membership stands and `current`
 keeps the member list. An `updatePresence` refused locally is reported the same
 way.

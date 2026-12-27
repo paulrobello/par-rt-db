@@ -235,8 +235,11 @@ call still waiting when the connection drops goes out on the next one, and
 has lasted 5 s. Presence updates never cut a backoff short. A `presenceErr` after
 a room's first snapshot keeps the member list and is reported by
 `Presence::update_error`. One before it is reported by `Presence::error`: the room
-is not replayed on reconnect and the next `presence()` call joins it afresh,
-while a snapshot that still arrives clears the error. `Config::heartbeat` of zero disables the heartbeat.
+is not replayed on reconnect, and a snapshot that still arrives clears the
+error. The next `presence()` call sends the join again, keeping the published
+state unless given one; earlier handles share it and receive its snapshots.
+Dropping a handle releases nothing, so `leave_presence` still leaves the room
+once, for every handle. `Config::heartbeat` of zero disables the heartbeat.
 
 ## Scheduling
 

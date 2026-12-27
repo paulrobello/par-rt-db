@@ -49,7 +49,10 @@ sent to the server again; close the failed handle when you replace it.
 `OnPresenceError` reports `presenceErr` frames. The room stays registered and
 `LeavePresence` still leaves it. An error before the first member list may
 answer the join or an update sent behind it: the room is not rejoined after a
-reconnect unless a member list arrives, and joining again retries it.
+reconnect unless a member list arrives. Joining again sends a new join, and
+claims not yet released stay valid and share it. A join with a nil state keeps
+the published one, so pass a new state if the old one caused the refusal
+(`wire.Null{}` clears it).
 
 The server closes a connection that sends more than 200 frames in 10 s. The
 client counts every frame it sends, and once 150 went out in the last 11 s
@@ -65,7 +68,9 @@ the leave later.
 `LeavePresence` releases a room by name, whoever joined it. When several callers
 share a room, or a leave may follow a refused join, use `JoinPresenceHandle` and
 `Leave` the returned claim: it releases only that join, and the room is left
-when no claim remains. `JoinPresence` calls share one claim.
+when no claim remains. `JoinPresence` calls share one claim. Each
+`JoinPresenceHandle` call makes its own, so a caller that joins again after an
+error without releasing holds two.
 
 `httpclient.ChangesFrom` and `admin.AdminChangesFrom` take a nil `since` to read
 the change log from its oldest retained op. `since=0` returns `CURSOR_EXPIRED`

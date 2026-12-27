@@ -157,8 +157,9 @@ impl Presence {
     }
 
     /// The room error if the server rejected the join; `None` otherwise. A
-    /// rejected room is not replayed on reconnect, and the next
-    /// [`RtDbClient::presence`] call joins it afresh.
+    /// rejected room is not replayed on reconnect. The next
+    /// [`RtDbClient::presence`] call sends the join again, which clears this
+    /// error on every handle for the room.
     pub fn error(&self) -> Option<RtDbError> {
         match self.rx.borrow().clone() {
             PresenceSnapshot::Error(e) => Some(e),
@@ -382,7 +383,10 @@ impl RtDbClient {
     ///
     /// Synchronous: the [`watch`] receiver exists immediately, before the server
     /// replies. Multiple joins to the same room share one wire membership (dedup
-    /// by room name); each call returns a fresh [`Presence`] handle. If the
+    /// by room name); each call returns a fresh [`Presence`] handle. After a
+    /// `presenceErr` that preceded the first snapshot, the next call sends the
+    /// join again (keeping the published state unless given one) and the
+    /// earlier handles share its answer. If the
     /// connection is down, the join is registered and sent on the next successful
     /// auth — same gate as [`subscribe`](Self::subscribe).
     ///
@@ -403,18 +407,28 @@ impl RtDbClient {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 tx.send_replace(PresenceSnapshot::Error(error));
                 (rx, UpdateError::default(), None)
-            } else if let Some(existing) = maps
-                .by_room
-                .get(room)
-                .filter(|r| !r.refused.load(Ordering::SeqCst))
-            {
+            } else if let Some(existing) = maps.by_room.get(room) {
                 // Refresh the cached join state so a reconnect replays with the
                 // latest value (mirrors the TS client's joinedRooms.set on join).
                 if let Some(s) = &state {
                     *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
                 }
+                // A refused room sends a new join on the same entry, so the
+                // handles already on it receive the snapshot too.
+                let again = existing.refused.swap(false, Ordering::SeqCst);
+                if again {
+                    // Silently: `changed()` fires on the answer, not on this.
+                    existing.tx.send_if_modified(|snapshot| {
+                        *snapshot = PresenceSnapshot::Pending;
+                        false
+                    });
+                }
+                let join = again.then(|| {
+                    let published = existing.state.lock();
+                    (published.unwrap_or_else(|p| p.into_inner()).clone(), true)
+                });
                 let rx = existing.tx.subscribe();
-                (rx, existing.update_error.clone(), None)
+                (rx, existing.update_error.clone(), join)
             } else {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 let st = Arc::new(PresenceRoomState {
@@ -428,12 +442,11 @@ impl RtDbClient {
                     update_error: UpdateError::default(),
                 });
                 let update_error = st.update_error.clone();
-                // `Some` here is a refused join this one replaces.
-                let again = maps.by_room.insert(room.to_string(), st).is_some();
-                (rx, update_error, Some(again))
+                maps.by_room.insert(room.to_string(), st);
+                (rx, update_error, Some((state, false)))
             }
         };
-        if let Some(again) = join {
+        if let Some((state, again)) = join {
             let _ = self.inner.cmd_tx.send(Cmd::PresenceJoin {
                 room: room.to_string(),
                 state,

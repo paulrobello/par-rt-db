@@ -40,7 +40,8 @@ references in server entries are relative to `server/src/`.
 - **Schema restore refuses with 400** when a stored value does not fit the restored type. A migration that renames onto a name differing only in case from another table or field is also a 400, in the server and in all six in-memory engines.
 - **Uploads and downloads that stall for 60 seconds are dropped.**
 - **All six WebSocket clients pace live frames**: once 150 frames went out in 11 s, further calls wait in order instead of the server closing the connection. Heartbeats never wait.
-- **A presence join can be released on its own**: `leave()` on the handle in TypeScript, Python and Swift, `JoinPresenceHandle` in Go. In TypeScript and Python a join that got an early `presenceErr` still counts until it is released, so an app that retries by joining again must release both handles.
+- **A presence join can be released on its own**: `leave()` on the handle in TypeScript, Python and Swift, `JoinPresenceHandle` in Go. A join that got an early `presenceErr` still counts until it is released, so an app that retries by joining again must release both handles. In Rust, dropping a handle releases nothing and `leave_presence` leaves for all of them.
+- **Go: joining a presence room with a nil state keeps the state already published.** Pass `wire.Null{}` to clear it.
 - **A failed `import-db` or clone leaves no schema behind**: the schema and the documents commit in one transaction. An import answers `409 CONFLICT` when a write reaches the database meanwhile or a backup is running, and ends after 60 s without data.
 
 ### Security
@@ -71,7 +72,7 @@ references in server entries are relative to `server/src/`.
 - **Quiesced databases stay unchanged**: schema push, migrate, restore, import, and schedule and workflow changes used to go through, and the retention trim removed change log rows.
 - **A quiesce no longer fails work the server had just claimed**: a one-shot job ended in error for good, a recurring job skipped a run and a workflow spent a retry. The work now runs after release. The scheduler of a quiesced database also no longer holds a database connection until release.
 - **Change feed pages no longer load hundreds of large documents at once** on the server. `rtdb changes --follow` catches up without pausing between pages and waits out a rate limit, and the dashboard document history scans up to 5000 ops however the pages are cut.
-- **Presence after an early error**: a `presenceErr` before the first member list can answer an update instead of the join. Clients no longer lose or strand the membership then, a refused room can be joined again, and in TypeScript and Python earlier handles keep receiving members.
+- **Presence after an early error**: a `presenceErr` before the first member list can answer an update instead of the join. Clients no longer lose or strand the membership then, a refused room can be joined again, and earlier handles keep receiving members.
 - **Python retries a subscription** refused with `RATE_LIMITED` or `INTERNAL`, with backoff.
 - **TTL expiry in the in-memory engines** deletes nothing when a `restrict` child blocks it, as on the server. Swift also collects expired rows that were already soft-deleted.
 

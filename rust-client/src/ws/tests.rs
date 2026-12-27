@@ -1743,7 +1743,6 @@ async fn a_join_after_a_refused_one_is_sent_and_outlives_the_old_handle() {
     let refused = refused_join(&client, &mut ws).await;
     let mut later = client.presence("lobby", None);
     joins_afresh(&mut ws, &mut later).await;
-    assert!(refused.error().is_some(), "the old handle lost its error");
     drop(refused);
     client.update_presence("lobby", json!(1), None);
     assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
@@ -1812,5 +1811,53 @@ async fn a_refused_room_is_not_replayed() {
     auth_ok(&mut ws).await;
     let _sub = client.subscribe(TableQuery::new("t").collect());
     assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "subscribe");
+    client.close();
+}
+
+async fn refuse(ws: &mut ServerWs, room: &mut super::client::Presence) {
+    let error = json!({"code":"FORBIDDEN","message":"no"});
+    send_json(
+        ws,
+        json!({"type":"presenceErr","room":"lobby","error":error}),
+    )
+    .await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    assert!(room.error().is_some());
+}
+
+#[tokio::test]
+async fn an_earlier_handle_shares_the_join_that_follows_a_refusal() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let mut first = refused_join(&client, &mut ws).await;
+    let mut second = client.presence("lobby", None);
+    joins_afresh(&mut ws, &mut second).await;
+    timeout(WAIT, first.changed()).await.unwrap().unwrap();
+    assert!(first.error().is_none(), "the error outlived the snapshot");
+    assert!(first.members().unwrap().is_some_and(|m| m.is_empty()));
+    // Dropping a handle releases nothing; one leave ends the room for all.
+    drop(second);
+    client.update_presence("lobby", json!(1), None);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
+    client.leave_presence("lobby");
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "leavePresence");
+    assert!(timeout(WAIT, first.changed()).await.unwrap().is_err());
+    client.close();
+}
+
+#[tokio::test]
+async fn a_join_after_a_refusal_keeps_the_published_state_unless_given_one() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let mut first = client.presence("lobby", Some(json!("x")));
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "x");
+    refuse(&mut ws, &mut first).await;
+    let _second = client.presence("lobby", None);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "x");
+    refuse(&mut ws, &mut first).await;
+    let _third = client.presence("lobby", Some(json!("y")));
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "y");
     client.close();
 }
