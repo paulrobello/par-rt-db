@@ -15,6 +15,8 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-26
+
 ### Added
 
 - **Insert rules on machine tokens**: `insertValues` on `POST /admin/mint-token` and `PATCH /admin/token/{tokenId}` limits which documents a token may insert into a table, by the value of one field. Anything else on that table is refused with 403 before any step runs. Tokens without rules are unchanged. All six admin clients can set, clear and read it. The rules are stored in a new `insert_values` column, added at boot. Python, Go and Kotlin admin clients of 1.1.3 or older may refuse to list or edit a token that has rules, because they reject unknown response fields, so update them first.
@@ -2668,7 +2670,8 @@ that is the authoritative parity contract.
 - Per-row `ownerField` pre-checks run inside the serialized transaction with no TOCTOU window; machine tokens and scheduled jobs bypass per-row rules but the db-level gate still runs first.
 - `GET /storage/{id}` is the single unauthenticated route — opaque uuid-v7 URLs, revoke by delete, cross-db isolated via `storage_index`.
 
-[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.3...HEAD
+[Unreleased]: https://github.com/paulrobello/par-rt-db/compare/v1.1.4...HEAD
+[1.1.4]: https://github.com/paulrobello/par-rt-db/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/paulrobello/par-rt-db/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/paulrobello/par-rt-db/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/paulrobello/par-rt-db/compare/v1.1.0...v1.1.1
