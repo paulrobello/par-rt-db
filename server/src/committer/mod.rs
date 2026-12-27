@@ -194,7 +194,7 @@ pub enum CommitterRequest {
     RunBulkDeleteChunk {
         table: String,
         ids: Vec<String>,
-        owner: Option<String>,
+        principal: Box<PrincipalCtx>,
         admission_epoch: i64,
         reply: oneshot::Sender<Result<u64, RtDbError>>,
     },
@@ -1305,7 +1305,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
             CommitterRequest::RunBulkDeleteChunk {
                 table,
                 ids,
-                owner,
+                principal,
                 admission_epoch,
                 reply,
             } => {
@@ -1319,7 +1319,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
                     &ctx,
                     &table,
                     &ids,
-                    owner.as_deref(),
+                    &principal,
                     admission_epoch,
                 )
                 .instrument(span)

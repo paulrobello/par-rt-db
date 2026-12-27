@@ -298,9 +298,13 @@ rights (`ownerField` scoping via the stored `EnqueuerIdentity`, re-checked
 against the db allowlist at fire time but deliberately not against session
 liveness, so a recurring job survives logout). A machine-token enqueue
 records the token on the job row and is re-checked live at fire time
-(IMP-050): a revoked, deleted, or expired token — or one whose allowlist no
-longer covers the job's tables — marks the job errored and stops recurrence;
-a still-live token fires as the bypass principal, as does a system enqueue. Delivery is at-least-once; one-shot
+(IMP-050): a revoked, deleted, expired or since owner-scoped token, or one
+whose allowlist or insert rules no longer cover the job's txn, marks the job
+errored and stops recurrence. A check that cannot run (a database error)
+leaves the job `pending` with a `last_error` and retries it. A still-live token
+fires with no user identity but with its id, allowlist and insert rules, so a
+job it schedules is checked the same way. A system enqueue fires as the bypass
+principal. Delivery is at-least-once; one-shot
 catches up if past due, cron skips missed windows.
 
 **Durable declarative workflows (FM-29, `workflows.rs`)**: the same timer task
@@ -310,9 +314,12 @@ also polls the per-db `workflows` side table and enqueues each due run as a
 `execute_txn` + `subs.fan_out` path — like scheduled jobs, steps fire as the
 enqueuer's resolved principal (SEC-001): a job enqueued by an authenticated
 user keeps that user's row rights at fire time (re-authorized against the
-per-db allowlist, never against session liveness), a machine-token enqueue
-is re-checked live at fire time (revoked/expired/narrowed stops the run),
-while a system enqueue fires as the bypass principal — records the step
+per-db allowlist, never against session liveness), a machine-token start
+is re-checked live before every step the same way as a scheduled job (a
+refusal fails the run), while a system start fires as the bypass principal.
+A run or job stored before the token id was recorded on it has a NULL token
+and keeps running unchecked. Cancel those by hand if their token must no
+longer write. The arm records the step
 outcome, and applies
 `StepRetry` backoff and `sleepBeforeMs` before re-arming. Still at-least-once
 per step; a crash mid-advance leaves the row `running`, and scheduler startup
@@ -1171,6 +1178,9 @@ policy in `execute_txn` — which is why **all replicas must run this version
 before restricted credentials are issued**: an older owner would deserialize
 and ignore the unknown field, executing forwarded writes unrestricted (see
 "Forwarding a write to the owner" and `deploy/README.md`).
+A token's `owner` scope and `insertValues` rules carry the same requirement: an
+older owner drops the field it does not know and runs the forwarded write
+unrestricted.
 
 The mutation replay cache is now **generation v2** (`mutation_cache_v2`):
 identities encode the structured authorization identity

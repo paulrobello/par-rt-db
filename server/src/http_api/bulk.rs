@@ -17,7 +17,6 @@ use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::auth::Principal;
 use crate::bulk::{BulkOpState, BulkPhase, MAX_BULK_DELETE_IDS};
 use crate::committer::CommitterRequest;
 use crate::db::now_ms;
@@ -65,8 +64,8 @@ pub(crate) async fn bulk_delete_handler(
     // applied at submit so an out-of-scope token cannot even freeze ids.
     let ctx = principal.row_ctx();
     crate::auth::authorize_table(&ctx, &body.table)?;
-    // The chunks delete as the bypass principal, so the token's insert rules
-    // are only checked here.
+    // Insert rules are checked here only; the chunks apply the per-row and
+    // owner-scope gates themselves.
     crate::txn::authorize_deferred_inserts(
         &ctx,
         &state.pool,
@@ -91,7 +90,7 @@ pub(crate) async fn bulk_delete_handler(
             CommitterRequest::RunBulkDeleteStart {
                 table: body.table.clone(),
                 filter: Some(body.filter),
-                principal_ctx: principal.row_ctx(),
+                principal_ctx: ctx.clone(),
                 id_cap: MAX_BULK_DELETE_IDS,
                 admission_epoch: admission_epoch.0,
                 reply,
@@ -111,12 +110,7 @@ pub(crate) async fn bulk_delete_handler(
         id: op_id.clone(),
         db: body.db.clone(),
         table: body.table.clone(),
-        // Machine tokens carry no user id (identity bypass, matching a
-        // machine-initiated mutate); user sessions attribute their chunks.
-        owner: match &principal {
-            Principal::User { user_id, .. } => Some(user_id.clone()),
-            Principal::Machine { .. } => None,
-        },
+        principal: ctx,
         ids: started.ids,
         admission_epoch: admission_epoch.0,
         cursor: 0,

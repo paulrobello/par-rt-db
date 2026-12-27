@@ -208,8 +208,8 @@ pub struct ClaimedJob {
     /// claim UPDATE itself, so this is genuinely the pre-fire due time.
     pub due_at: i64,
     /// SEC-001: the enqueuing user, when the job was enqueued by a `User`
-    /// principal; `None` (system or machine token) fires as the bypass
-    /// principal exactly as before the fix.
+    /// principal; `None` (system or machine token) fires with no user
+    /// identity.
     pub enqueuer: Option<EnqueuerIdentity>,
     /// IMP-050: the minting machine token's id, when a machine token enqueued
     /// the job; `None` for a system/user/admin enqueue. The RunScheduled arm
@@ -340,8 +340,7 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
     )
     .await?;
     // SEC-001 (2026-10-01): the enqueuing user's durable identity. NULL = a
-    // system or machine enqueue, which fires as the bypass principal exactly
-    // as before; pre-existing rows keep today's behavior.
+    // system or machine enqueue, which fires with no user identity.
     ensure_module_table(
         pool,
         db,
@@ -503,7 +502,8 @@ pub async fn enqueue(
     // FM-28 tightening: a scoped machine token cannot smuggle a future write
     // into a table outside its allowlist via a scheduled job (matches the
     // per-step gate `execute_txn` applies at fire time — but fire time runs
-    // as the enqueuer or bypass, so enqueue time is the only scoped check).
+    // as the enqueuer, or for a machine token under its allowlist and insert
+    // rules).
     // Read live: an open WebSocket's principal predates a token PATCH.
     let ctx = match principal {
         Some(principal) => crate::auth::principal_ctx_live(&state.pool, principal).await?,
@@ -1039,7 +1039,10 @@ pub async fn claim_external(
     now: i64,
     limit: i64,
     lease_ms: i64,
-    tables: Option<&[String]>,
+    worker: Option<(
+        &crate::auth::PrincipalCtx,
+        Option<&crate::schema::SchemaDef>,
+    )>,
 ) -> Result<Vec<ClaimedExternalJob>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
@@ -1051,7 +1054,11 @@ pub async fn claim_external(
     // a deep backlog of out-of-scope jobs cannot make the query unbounded;
     // workers simply poll again.
     let scan_limit = (limit.saturating_mul(8)).clamp(16, 256);
-    let scoped = tables.is_some_and(|t| !t.is_empty());
+    // Only a restricted worker has candidates to filter. `schema` is needed
+    // for insert rules, and a ruled worker without one claims nothing.
+    let restricted = worker.filter(|(ctx, _)| {
+        ctx.tables.as_ref().is_some_and(|t| !t.is_empty()) || ctx.insert_values.is_some()
+    });
     let mut tx = pool.begin().await?;
     let candidates: Vec<(String, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT id, txn FROM \"{schema}\".scheduled_txns \
@@ -1070,7 +1077,7 @@ pub async fn claim_external(
     .await?;
     let mut lease_ids: Vec<String> = Vec::new();
     for (id, txn_json) in candidates {
-        if scoped {
+        if let Some((ctx, table_schema)) = restricted {
             let parsed: Transaction = match serde_json::from_value(txn_json) {
                 Ok(txn) => txn,
                 Err(err) => {
@@ -1078,11 +1085,16 @@ pub async fn claim_external(
                     return Err(RtDbError::internal("failed to read scheduled txn"));
                 }
             };
-            let ctx = crate::auth::PrincipalCtx {
-                tables: tables.map(|t| t.to_vec()),
-                ..crate::auth::PrincipalCtx::default()
-            };
-            if crate::txn::authorize_txn_tables(&ctx, &parsed).is_err() {
+            if crate::txn::authorize_txn_tables(ctx, &parsed).is_err() {
+                continue;
+            }
+            // The insert rules `finalize` applies: never lease a job this
+            // worker could not finalize.
+            if ctx.insert_values.is_some()
+                && table_schema.is_none_or(|schema| {
+                    crate::txn::authorize_txn_inserts(ctx, schema, &parsed).is_err()
+                })
+            {
                 continue;
             }
         }
@@ -1384,6 +1396,28 @@ pub async fn mark_error(pool: &PgPool, db: &str, id: &str, msg: &str) -> Result<
         tracing::warn!(db = %db, id = %id, error = %e, "scheduled_txns mark_error write failed");
         return Err(e.into());
     }
+    Ok(())
+}
+
+/// Returns a claimed job to `pending`, due at `due_at`, after its pre-fire
+/// check could not run.
+pub(crate) async fn defer_claimed(
+    pool: &PgPool,
+    db: &str,
+    id: &str,
+    due_at: i64,
+) -> Result<(), RtDbError> {
+    validate_db_name(db)?;
+    let schema = pg_schema(db);
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".scheduled_txns \
+         SET status = 'pending', due_at = $2, last_error = 'pre-fire check failed; will retry' \
+         WHERE id = $1 AND status = 'running'"
+    )))
+    .bind(id)
+    .bind(due_at)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

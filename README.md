@@ -643,10 +643,21 @@ step of the transaction runs, so nothing is written:
   `token is only scoped to insert into this table: events`
 - a delete elsewhere whose `onDelete` rules would delete or change rows of a ruled table:
   `token is not scoped for this delete, which changes rows of table: events`
+- a write elsewhere that sets a TTL field, when expiring the row would
+  delete or change rows of a ruled table (soft-delete tables do not stop an expiry):
+  `token is not scoped to set the expiry of reports rows, which changes rows of table: events`.
+  Omitting the field is allowed, default expiry included
 
 Scheduled transactions and workflows are checked when they are created, and a scheduled job
-is checked again when it fires. Reads, other tables, and tokens without rules are unchanged.
-A ruled table must be listed in `tables`, and `field` must be declared and not computed.
+is checked again when it fires, as is a workflow before each step. Reads, other tables, and
+tokens without rules are unchanged.
+A ruled table must be listed in `tables`, and `field` must be declared and written by the
+caller: not computed, `autoIncrementField` or `updatedAtField`. If a later schema push makes it
+one of those, or drops it, inserts on that table are refused.
+
+A token whose rule names a table missing from its `tables` (a table rename or drop left it
+behind) is refused every write to tables that declare the ruled field, until the rule is
+replaced with `PATCH /admin/token/{tokenId}`. Reads and other tables keep working.
 
 The list lives on the token itself: set it with `POST /admin/mint-token` or
 `PATCH /admin/token/{tokenId}`, read it with `GET /admin/tokens`. An edit applies at once on
@@ -987,6 +998,9 @@ run row on the open sqlx transaction — atomic with the enclosing writes; step
 result `{"workflowId": "<id>"}`; the spec's tables are allowlist-checked at
 submit time) and `cancelWorkflow` (`{"cancelled": <bool>}`, `false` on a
 missing/terminal run — a no-op, not an error) — see `server/src/txn/`.
+Both cancel steps apply the cancel routes' checks: a user session may cancel
+only what it enqueued, and a token limited by `tables` or `insertValues` only
+work whose txn fits that scope (`403` otherwise).
 
 `expectFields(table, id, expected)` checks exact values at selected object-key paths without writing the live row or advancing its version. Unasserted fields may change. Missing and null remain distinct, selected objects compare in full, and existing visibility/table scopes apply. See [row-field guards](docs/transaction-field-guards.md) for bounds, ordering, retries and SDK methods.
 
@@ -1477,8 +1491,9 @@ the normal `execute_txn` + `fan_out` path, so the single-writer invariant and
 the op-feed/audit/webhook taps hold for every step. Delivery is
 **at-least-once per step** with crash-resume (a row left `running` by a crash
 is re-armed at startup); a step that exhausts its retries fails the run.
-Steps fire as the system (bypass) principal — a scoped machine token is
-confined at submit time — so write idempotent step txns. A run's status is
+A user's run steps fire with that user's row rights. Other steps fire with no user identity,
+and a run a machine token started is re-checked against the token before each step (revoked,
+expired, owner-scoped or narrowed fails the run). Write idempotent step txns. A run's status is
 one of `pending` / `running` / `success` / `failed` / `cancelled` /
 `waiting`.
 

@@ -12,8 +12,7 @@ use crate::ddl::{pg_col, pg_table};
 use crate::error::RtDbError;
 use crate::schema::{FieldType, OnDeleteAction, SchemaDef, SchemaDefExt, TableDef};
 use crate::txn::{
-    MAX_CASCADE_ROWS, OpKind, WriteSet, do_patch, do_soft_delete, doc_visible_to, row_visible_to,
-    stamp_updated_at,
+    MAX_CASCADE_ROWS, OpKind, WriteSet, do_patch, do_soft_delete, doc_visible_to, stamp_updated_at,
 };
 
 // ARC-202: the wire types this module used to define live in `dsl.rs` now;
@@ -53,12 +52,17 @@ pub(crate) fn has_on_delete_children(schema: &SchemaDef, parent: &str) -> bool {
 pub(crate) fn on_delete_reaches<'a>(
     schema: &'a SchemaDef,
     parent: &str,
+    force_hard: bool,
     is_ruled: impl Fn(&str) -> bool,
 ) -> Option<&'a str> {
     let mut seen = HashSet::new();
     let mut pending = vec![parent];
     while let Some(table) = pending.pop() {
-        if !seen.insert(table) || schema.tables.get(table).is_none_or(|td| td.soft_delete) {
+        let stops = schema
+            .tables
+            .get(table)
+            .is_none_or(|td| td.soft_delete && !force_hard);
+        if !seen.insert(table) || stops {
             continue;
         }
         for (child, child_def) in &schema.tables {
@@ -96,13 +100,7 @@ pub(crate) enum CascadeCaller<'a> {
     /// per-row bypass — cascade crosses owners exactly as before (the same
     /// bypass FEATURE_MATRIX row 23 documents for TTL deletes).
     System,
-    /// The background bulk-delete chunk arm carries only the submitting
-    /// principal's user id (`Some` = user, `None` = machine token), not a
-    /// full `PrincipalCtx`, so it composes the `ownerField`/
-    /// `collaboratorsField` gate only (no `authorize` predicate, no host
-    /// policy).
-    Owner(Option<&'a str>),
-    /// An interactive txn step: the full per-row gate via `doc_visible_to`
+    /// An interactive txn step or a bulk-delete chunk: the full per-row gate via `doc_visible_to`
     /// (ownerField/collaboratorsField/`authorize` + host policy). A machine
     /// or admin principal (`user_id: None`) bypasses per-row rules — the
     /// documented row-20 bypass.
@@ -113,7 +111,7 @@ impl CascadeCaller<'_> {
     /// Whether the child docs must be fetched alongside their ids: only a
     /// caller that composes per-row gates evaluates them.
     fn needs_docs(&self) -> bool {
-        !matches!(self, CascadeCaller::System | CascadeCaller::Owner(None))
+        !matches!(self, CascadeCaller::System)
     }
 
     /// Whether `doc` of `child_table` is visible to this caller. Only called
@@ -122,19 +120,6 @@ impl CascadeCaller<'_> {
     fn child_visible(&self, doc: &serde_json::Value, table_def: &TableDef, table: &str) -> bool {
         match self {
             CascadeCaller::System => true,
-            CascadeCaller::Owner(None) => true,
-            CascadeCaller::Owner(Some(uid)) => {
-                if table_def.owner_field.is_none() && table_def.collaborators_field.is_none() {
-                    true
-                } else {
-                    row_visible_to(
-                        doc,
-                        table_def.owner_field.as_deref(),
-                        table_def.collaborators_field.as_deref(),
-                        uid,
-                    )
-                }
-            }
             CascadeCaller::Principal(ctx) => doc_visible_to(doc, table_def, ctx, table),
         }
     }

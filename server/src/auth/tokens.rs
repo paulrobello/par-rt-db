@@ -160,18 +160,16 @@ pub async fn validate_token_restrictions(
     }
     for (table, rule) in insert_values.into_iter().flatten() {
         // A rule keyed by a name that no longer exists would restrict nothing.
-        // Requiring the same name in `tables` makes a table rename close the
-        // token out instead.
+        // Should a later rename or drop strand one anyway, authorization
+        // fails closed (`txn::authorize_txn_inserts`).
         if !tables.contains(table) {
             return Err(RtDbError::bad_request(format!(
                 "insertValues table {table:?} must also be listed in tables"
             )));
         }
-        // A computed field is overwritten after the check, so the caller's
-        // value there proves nothing.
-        if !table_def(table).is_some_and(|def| {
-            def.fields.contains_key(&rule.field) && !def.computed.contains_key(&rule.field)
-        }) {
+        // A computed or server-stamped field is overwritten after the check, so
+        // the caller's value there proves nothing.
+        if !table_def(table).is_some_and(|def| crate::txn::is_caller_written(def, &rule.field)) {
             return Err(RtDbError::bad_request(format!(
                 "insertValues field {:?} is not a declared, caller-written field of table {table:?}",
                 rule.field

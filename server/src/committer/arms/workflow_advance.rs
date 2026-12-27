@@ -2,6 +2,7 @@
 
 use crate::committer::*;
 
+use super::recheck::{Refire, release_claim, token_principal};
 use super::workflow::failed_outcome;
 
 /// What the advance loop does after a step handler returns.
@@ -17,7 +18,7 @@ enum Flow {
 /// pending storage-quota rejection (consumed by the first txn attempt).
 struct TxnRun<'a> {
     schema: &'a crate::schema::SchemaDef,
-    fire_ctx: &'a PrincipalCtx,
+    fire_ctx: PrincipalCtx,
     admission_epoch: i64,
     quota_err: Option<RtDbError>,
 }
@@ -30,8 +31,7 @@ fn next_gate(now: i64, delay_ms: u64) -> i64 {
 }
 
 /// Advance a claimed workflow run (FM-29). Executes the current step's txn
-/// as the system (bypass) principal — same fire path as `handle_scheduled` —
-/// publishes through the tap sites with `source = "workflow"`, and loops
+/// under the same principal rules as `handle_scheduled`, publishes through the tap sites with `source = "workflow"`, and loops
 /// while the next gate is already due. awaitSignal steps take a side-table
 /// branch instead — park / consume-signal / timeout — writing no documents
 /// and firing no taps. Claim discipline: the row stays
@@ -46,7 +46,8 @@ pub(in crate::committer) async fn handle_workflow_advance(
     admission_epoch: i64,
 ) -> Result<(), RtDbError> {
     // SEC-001: resolve the stored enqueuer to a fire-time principal. `None`
-    // (system/machine start) keeps the bypass exactly as before; `Some` is
+    // (system/machine start) starts as the bypass, which a machine-started
+    // run narrows to its token before each step; `Some` is
     // re-authorized against the DATABASE gates only (anonymous opt-in / email
     // allowlist — deliberately NOT session liveness: a run must keep
     // advancing after its enqueuer logs out). A lapsed enqueuer fails the
@@ -58,6 +59,10 @@ pub(in crate::committer) async fn handle_workflow_advance(
         None => PrincipalCtx::bypass(),
         Some(e) => match crate::auth::resolve_enqueuer(&ctx.pool, &ctx.db, e).await {
             Ok(p) => p,
+            Err(err) if err.code != crate::error::ErrorCode::Forbidden => {
+                defer(ctx, &row, &err).await;
+                return Ok(());
+            }
             Err(err) => {
                 let outcome = failed_outcome(&row, &err.message);
                 let msg = format!("enqueuer no longer authorized: {}", err.message);
@@ -97,7 +102,7 @@ pub(in crate::committer) async fn handle_workflow_advance(
     }
     let mut run = TxnRun {
         schema: &schema,
-        fire_ctx: &fire_ctx,
+        fire_ctx,
         admission_epoch,
         quota_err,
     };
@@ -107,7 +112,10 @@ pub(in crate::committer) async fn handle_workflow_advance(
         match crate::workflows::status_of(&ctx.pool, &ctx.db, &row.id).await {
             Ok(Some(crate::protocol::WorkflowStatus::Running)) => {}
             Ok(Some(_)) | Ok(None) => return Ok(()),
-            Err(err) => return Err(err),
+            Err(err) => {
+                defer(ctx, &row, &err).await;
+                return Ok(());
+            }
         }
         let Some(step) = row.spec.steps.get(row.current_step as usize) else {
             // Defensive: `current_step` past the last index means a corrupt
@@ -118,6 +126,27 @@ pub(in crate::committer) async fn handle_workflow_advance(
             crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &outcome, msg).await?;
             return Ok(());
         };
+        // A machine-started run is re-checked against the token's live row
+        // before every step, and the step fires under its restrictions.
+        if let Some(token_id) = row.enqueuer_token.as_deref() {
+            let txn = step
+                .txn
+                .clone()
+                .unwrap_or(Transaction { steps: Vec::new() });
+            match token_principal(ctx, token_id, &txn).await {
+                Ok(token_ctx) => run.fire_ctx = token_ctx,
+                Err(Refire::Refused(reason)) => {
+                    let outcome = failed_outcome(&row, &reason);
+                    crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &outcome, &reason)
+                        .await?;
+                    return Ok(());
+                }
+                Err(Refire::Unavailable(err)) => {
+                    defer(ctx, &row, &err).await;
+                    return Ok(());
+                }
+            }
+        }
         let retry = step.retry.unwrap_or_default();
         // Owned, so the handlers can mutate `row` while using it.
         let await_signal = step.await_signal.clone();
@@ -129,6 +158,22 @@ pub(in crate::committer) async fn handle_workflow_advance(
             return Ok(());
         }
     }
+}
+
+/// How long a run waits after its pre-step check could not run.
+const RECHECK_RETRY_MS: u64 = 5_000;
+
+/// Releases a claimed run to `pending`: a transient fault must not fail it or
+/// strand it as `running`.
+async fn defer(ctx: &CommitterCtx, row: &crate::workflows::WorkflowRow, err: &RtDbError) {
+    tracing::warn!(db = %ctx.db, id = %row.id, error = %err, "workflow pre-step check failed");
+    let gate = next_gate(now_ms(), RECHECK_RETRY_MS);
+    let (pool, db, run) = (ctx.pool.clone(), ctx.db.clone(), row.id.clone());
+    release_claim(ctx.db.clone(), row.id.clone(), move || {
+        let (pool, db, run) = (pool.clone(), db.clone(), run.clone());
+        async move { crate::workflows::set_pending(&pool, &db, &run, gate).await }
+    })
+    .await;
 }
 
 /// The outcome record for the current step succeeding, carrying the delivered
@@ -303,7 +348,7 @@ async fn advance_txn_step(
                 &ctx.db,
                 run.schema,
                 txn,
-                run.fire_ctx,
+                &run.fire_ctx,
                 None,
                 side,
                 // ENH-048: system arm — no idem key, exempt from the freeze gate.

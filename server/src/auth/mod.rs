@@ -473,7 +473,8 @@ pub struct PrincipalCtx {
     /// key namespace keys on an identity that does NOT move when the token's
     /// `tables` allowlist is updated in place (PATCH /admin/token/{id} — the
     /// namespace must not shift, or a keyed retry after the patch re-executes
-    /// instead of replaying). `None` for user/bypass contexts.
+    /// instead of replaying). Also stored on the jobs and runs this context
+    /// creates, for their fire-time re-check. `None` for user/bypass contexts.
     #[serde(default)]
     pub token_id: Option<String>,
     pub tables: Option<Vec<String>>,
@@ -539,8 +540,9 @@ impl PrincipalCtx {
     /// SEC-001: user-enqueued scheduled jobs and workflow runs are the one
     /// exception to "background jobs run as system" — since that fix they
     /// fire with the ENQUEUER's per-row identity (see [`resolve_enqueuer`]);
-    /// machine/system enqueues (`enqueuer = NULL` on the job row) still fire
-    /// exactly as this bypass context.
+    /// system/admin enqueues fire exactly as this bypass context, and
+    /// machine-token enqueues add the token's id, allowlist and insert rules
+    /// to it.
     pub fn bypass() -> Self {
         PrincipalCtx {
             user_id: None,

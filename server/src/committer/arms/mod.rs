@@ -9,6 +9,7 @@ pub(in crate::committer) mod migrate;
 pub(in crate::committer) mod mutate;
 pub(in crate::committer) mod purge;
 pub(in crate::committer) mod reaper;
+mod recheck;
 pub(in crate::committer) mod scheduled;
 pub(in crate::committer) mod schema;
 pub(in crate::committer) mod subscribe;

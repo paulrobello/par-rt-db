@@ -2,6 +2,8 @@
 
 use crate::committer::*;
 
+use super::recheck::{Refire, release_claim, token_principal};
+
 /// Executes one claimed scheduled job through the normal write path and
 /// finalizes its row. Best-effort finalize: the txn has already committed +
 /// fanned out by the time we touch the row again, so a finalize failure is
@@ -25,74 +27,38 @@ pub(in crate::committer) async fn handle_scheduled(
     enqueuer_token: Option<String>,
     admission_epoch: i64,
 ) -> Result<(), RtDbError> {
-    // IMP-050: a machine-token-enqueued job (row `enqueuer_token`) kept
-    // firing under its dead credential after `POST /admin/revoke-token`,
-    // expiry, or a scope-narrowing PATCH — the interactive surface dies on
-    // its next op (`authorize` re-queries per-op) but the job row was never
-    // re-checked. Re-check the token LIVE here: revoked/deleted or expired
-    // is a terminal error that stops recurrence (mark_error never
-    // reschedules); a narrowed allowlist is the same terminal error when the
-    // job's steps no longer fit the token's CURRENT tables — the
-    // enqueue-time FM-28 gate re-run against live state.
-    if let Some(token_id) = enqueuer_token.as_deref() {
-        type LiveToken = (
-            bool,
-            Option<Vec<String>>,
-            Option<sqlx::types::Json<par_rt_db_core::insert_values::InsertValues>>,
-        );
-        let live: Option<LiveToken> = sqlx::query_as(
-            "SELECT (expires_at IS NULL OR expires_at > $2), tables, insert_values \
-             FROM rtdb_auth.machine_tokens WHERE id = $1 AND NOT revoked",
-        )
-        .bind(token_id)
-        .bind(now_ms())
-        .fetch_optional(&ctx.pool)
-        .await?;
-        let refuse: Option<&'static str> = match live {
-            // `None` = no un-revoked row: revoked or deleted.
-            None => Some("enqueuer token revoked or deleted"),
-            Some((false, ..)) => Some("enqueuer token expired"),
-            Some((true, tables, insert_values)) => {
-                let token_ctx = crate::auth::PrincipalCtx {
-                    tables,
-                    insert_values: insert_values.map(|rules| rules.0),
-                    ..crate::auth::PrincipalCtx::bypass()
-                };
-                if crate::txn::authorize_txn_tables(&token_ctx, &txn).is_err() {
-                    Some("enqueuer token scope narrowed; job tables no longer authorized")
-                } else {
-                    match crate::txn::authorize_deferred_inserts(
-                        &token_ctx,
-                        &ctx.pool,
-                        &ctx.schemas,
-                        &ctx.db,
-                        &txn,
-                    )
-                    .await
-                    {
-                        Err(err) if err.code == crate::error::ErrorCode::Forbidden => {
-                            Some("enqueuer token scope narrowed; job inserts no longer authorized")
-                        }
-                        other => other.map(|()| None)?,
-                    }
-                }
+    // IMP-050: a machine-enqueued job is re-checked against the token's live
+    // row. A refusal is terminal and stops recurrence (mark_error never
+    // reschedules). The job then fires with the token's id and restrictions,
+    // so work it schedules or cancels is held to them too.
+    let token_ctx = match enqueuer_token.as_deref() {
+        None => None,
+        Some(token_id) => match token_principal(ctx, token_id, &txn).await {
+            Ok(token_ctx) => Some(token_ctx),
+            Err(Refire::Refused(reason)) => {
+                let _ = scheduler::mark_error(&ctx.pool, &ctx.db, &id, &reason).await;
+                return Ok(());
             }
-        };
-        if let Some(reason) = refuse {
-            let _ = scheduler::mark_error(&ctx.pool, &ctx.db, &id, reason).await;
-            return Ok(());
-        }
-    }
+            Err(Refire::Unavailable(err)) => {
+                defer(ctx, &id, &err).await;
+                return Ok(());
+            }
+        },
+    };
     // SEC-001: resolve the stored enqueuer to a fire-time principal. `None`
-    // (system/machine enqueue) keeps the bypass exactly as before; `Some` is
+    // (system/admin/machine enqueue) has no user identity; `Some` is
     // re-authorized against the DATABASE gates only (anonymous opt-in / email
     // allowlist — deliberately NOT session liveness: a recurring job must
     // keep firing after its enqueuer logs out). A lapsed enqueuer is a
     // terminal error that also stops recurrence (mark_error never reschedules).
     let fire_ctx = match &enqueuer {
-        None => PrincipalCtx::bypass(),
+        None => token_ctx.unwrap_or_else(PrincipalCtx::bypass),
         Some(e) => match crate::auth::resolve_enqueuer(&ctx.pool, &ctx.db, e).await {
             Ok(p) => p,
+            Err(err) if err.code != crate::error::ErrorCode::Forbidden => {
+                defer(ctx, &id, &err).await;
+                return Ok(());
+            }
             Err(err) => {
                 let _ = scheduler::mark_error(
                     &ctx.pool,
@@ -274,4 +240,20 @@ pub(in crate::committer) async fn handle_scheduled(
         }
     }
     Ok(())
+}
+
+/// How long a job waits after its pre-fire check could not run.
+const RECHECK_RETRY_MS: i64 = 5_000;
+
+/// Puts a claimed job back to `pending`: a transient fault must not strand it
+/// as `running` or stop a recurring job.
+async fn defer(ctx: &CommitterCtx, id: &str, err: &RtDbError) {
+    tracing::warn!(db = %ctx.db, id, error = %err, "scheduled job pre-fire check failed");
+    let due_at = now_ms().saturating_add(RECHECK_RETRY_MS);
+    let (pool, db, job) = (ctx.pool.clone(), ctx.db.clone(), id.to_string());
+    release_claim(ctx.db.clone(), id.to_string(), move || {
+        let (pool, db, job) = (pool.clone(), db.clone(), job.clone());
+        async move { scheduler::defer_claimed(&pool, &db, &job, due_at).await }
+    })
+    .await;
 }

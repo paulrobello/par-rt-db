@@ -706,7 +706,7 @@ pub(crate) use admission::validate_idempotency_key;
 pub(crate) use auth::{
     authorize_deferred_inserts, authorize_deferred_spec_inserts, authorize_spec_tables,
     authorize_step, authorize_txn_inserts, authorize_txn_tables, check_owner, check_owner_doc,
-    doc_visible_to,
+    doc_visible_to, is_caller_written,
 };
 pub(crate) use cascade::{
     CascadeCaller, CascadeCtx, delete_row_cascade, has_on_delete_children, on_delete_reaches,

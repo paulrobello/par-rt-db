@@ -74,10 +74,8 @@ pub(crate) fn row_auth_predicate_body(
         }
         (Some(of), None) => format!("(doc->>'{of}') = ${ph}"),
         (None, Some(cf)) => format!("(doc->'{cf}') ? ${ph}"),
-        // Unreachable when called via `row_auth_enforced_uid`; emit a `true`
-        // predicate so the call site's `where_conditions.push(...)` is a
-        // well-formed no-op if a future caller bypasses the gate.
-        (None, None) => "(TRUE)".to_string(),
+        // No column can prove ownership, so nothing is visible.
+        (None, None) => "FALSE".to_string(),
     }
 }
 

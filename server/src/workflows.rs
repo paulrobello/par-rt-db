@@ -109,8 +109,12 @@ pub struct WorkflowRow {
     pub waited_since: Option<i64>,
     pub signal_payload: Option<serde_json::Value>,
     /// SEC-001: the enqueuing user, when a `User` started the run; `None`
-    /// (system/machine) advances as the bypass principal.
+    /// (system/machine) advances with no user identity.
     pub enqueuer: Option<crate::auth::EnqueuerIdentity>,
+    /// The machine token that started the run, re-checked before each step.
+    /// `None` for user and admin starts, and for runs stored before the id was
+    /// recorded.
+    pub enqueuer_token: Option<String>,
 }
 
 /// Request-path cold guard: single-flight once per database and pool after success.
@@ -169,8 +173,7 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
     )
     .await?;
     // SEC-001 (2026-10-01): the enqueuing user's durable identity. NULL = a
-    // system or machine enqueue, which advances as the bypass principal
-    // exactly as before; pre-existing rows keep today's behavior.
+    // system or machine enqueue, which advances with no user identity.
     ensure_module_table(
         pool,
         db,
@@ -180,9 +183,8 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         ),
     )
     .await?;
-    // IMP-050: reserved for the enqueuing machine token's id. The capture at
-    // start and the advance-arm fire-time re-check land with the workflow
-    // follow-up; until then the column stays NULL.
+    // The machine token that started the run, for the advance arm's live
+    // re-check (IMP-050).
     ensure_module_table(
         pool,
         db,
@@ -205,6 +207,7 @@ pub(crate) async fn insert_on(
     spec: &WorkflowSpec,
     sleep_until: i64,
     enqueuer: Option<&crate::auth::EnqueuerIdentity>,
+    enqueuer_token: Option<&str>,
 ) -> Result<String, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
@@ -223,8 +226,9 @@ pub(crate) async fn insert_on(
     };
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO \"{schema}\".workflows
-            (id, name, status, spec, sleep_until, created_at, updated_at, enqueuer)
-         VALUES ($1, $2, 'pending', $3, $4, $5, $5, $6)"
+            (id, name, status, spec, sleep_until, created_at, updated_at, enqueuer,
+             enqueuer_token)
+         VALUES ($1, $2, 'pending', $3, $4, $5, $5, $6, $7)"
     )))
     .bind(&id)
     .bind(&spec.name)
@@ -232,6 +236,7 @@ pub(crate) async fn insert_on(
     .bind(sleep_until)
     .bind(now)
     .bind(enqueuer_json)
+    .bind(enqueuer_token)
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -245,6 +250,17 @@ pub async fn insert(
     spec: &WorkflowSpec,
     enqueuer: Option<&crate::auth::EnqueuerIdentity>,
 ) -> Result<String, RtDbError> {
+    insert_as(pool, db, spec, enqueuer, None).await
+}
+
+/// [`insert`] for a run a machine token started.
+async fn insert_as(
+    pool: &PgPool,
+    db: &str,
+    spec: &WorkflowSpec,
+    enqueuer: Option<&crate::auth::EnqueuerIdentity>,
+    enqueuer_token: Option<&str>,
+) -> Result<String, RtDbError> {
     // Clamp before the u64→i64 cast: a serde-accepted u64 above i64::MAX
     // would wrap negative ⇒ an instantly-due gate.
     let sleep_ms = spec
@@ -255,7 +271,7 @@ pub async fn insert(
         .min(i64::MAX as u64) as i64;
     let gate = now_ms().saturating_add(sleep_ms);
     let mut conn = pool.acquire().await?;
-    insert_on(&mut conn, db, spec, gate, enqueuer).await
+    insert_on(&mut conn, db, spec, gate, enqueuer, enqueuer_token).await
 }
 
 /// Whether the start surface enforces the per-db read-only freeze. Mirrors
@@ -307,13 +323,14 @@ pub async fn start(
     // cold-db insert can lose the race and error once.
     state.realtime.committers.ensure_spawned(db).await?;
     ensure_table_cached(&state.pool, db).await?;
-    insert(
+    insert_as(
         &state.pool,
         db,
         spec,
         principal
             .and_then(crate::auth::Principal::enqueuer)
             .as_ref(),
+        ctx.token_id.as_deref(),
     )
     .await
 }
@@ -475,6 +492,7 @@ type ClaimRow = (
     Option<i64>,
     Option<serde_json::Value>,
     Option<serde_json::Value>,
+    Option<String>,
 );
 
 /// Atomically claims up to `batch` due rows: `pending`/`waiting` rows whose
@@ -518,7 +536,7 @@ pub async fn claim_due_with_epoch(
                  FOR UPDATE SKIP LOCKED
              )
              RETURNING id, name, spec, current_step, attempts, sleep_until, step_outcomes,
-                       wait_name, waited_since, signal_payload, enqueuer"
+                       wait_name, waited_since, signal_payload, enqueuer, enqueuer_token"
     )))
     .bind(now)
     .bind(now)
@@ -540,6 +558,7 @@ pub async fn claim_due_with_epoch(
                 waited_since,
                 signal_payload,
                 enqueuer,
+                enqueuer_token,
             )| {
                 Ok(WorkflowRow {
                     id: id.clone(),
@@ -558,6 +577,7 @@ pub async fn claim_due_with_epoch(
                         .map(serde_json::from_value)
                         .transpose()
                         .map_err(deser_err(db, &id))?,
+                    enqueuer_token,
                 })
             },
         )

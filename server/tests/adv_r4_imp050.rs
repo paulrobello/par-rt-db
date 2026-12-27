@@ -137,7 +137,7 @@ async fn revoked_token_stops_and_flags_its_interval_job() -> anyhow::Result<()> 
         addr,
         "/api/mutate",
         &plaintext,
-        json!({"txn": {"steps": [{"op": "insert", "table": "t", "doc": {"k": "direct"}}]}}),
+        json!({"db": db.as_str(), "txn": {"steps": [{"op": "insert", "table": "t", "doc": {"k": "direct"}}]}}),
     )
     .await;
     assert_eq!(dead.status(), reqwest::StatusCode::UNAUTHORIZED);

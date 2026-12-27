@@ -35,7 +35,8 @@ pub struct BulkOpState {
     pub(crate) id: String,
     pub(crate) db: String,
     pub(crate) table: String,
-    pub(crate) owner: Option<String>,
+    /// The submitting principal; every chunk deletes under its gates.
+    pub(crate) principal: crate::auth::PrincipalCtx,
     pub(crate) ids: Vec<String>,
     pub(crate) admission_epoch: i64,
     pub(crate) cursor: usize,
@@ -141,7 +142,7 @@ impl BulkRegistry {
         let end = (op.cursor + BULK_DELETE_CHUNK_ROWS).min(op.ids.len());
         Some(NextChunk {
             table: op.table.clone(),
-            owner: op.owner.clone(),
+            principal: op.principal.clone(),
             ids: op.ids[op.cursor..end].to_vec(),
             admission_epoch: op.admission_epoch,
         })
@@ -151,7 +152,7 @@ impl BulkRegistry {
 /// The slice the driver submits as one chunk turn.
 pub(crate) struct NextChunk {
     pub(crate) table: String,
-    pub(crate) owner: Option<String>,
+    pub(crate) principal: crate::auth::PrincipalCtx,
     pub(crate) ids: Vec<String>,
     pub(crate) admission_epoch: i64,
 }
@@ -188,7 +189,7 @@ pub(crate) async fn run_op(
                 CommitterRequest::RunBulkDeleteChunk {
                     table: chunk.table,
                     ids: chunk.ids,
-                    owner: chunk.owner,
+                    principal: Box::new(chunk.principal),
                     admission_epoch: chunk.admission_epoch,
                     reply,
                 },
@@ -237,7 +238,7 @@ mod tests {
                 id: "op1".to_string(),
                 db: "db".to_string(),
                 table: "items".to_string(),
-                owner: None,
+                principal: crate::auth::PrincipalCtx::bypass(),
                 ids: ids.into_iter().map(String::from).collect(),
                 admission_epoch: 1,
                 cursor: 0,

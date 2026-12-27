@@ -254,8 +254,8 @@ fn row_auth_enforced_uid<'a>(table_def: &'a TableDef, owner: Option<&'a str>) ->
 /// write into a forbidden table via a scheduled job. Bypass principals
 /// (`tables = None` — admin/full-access/ interactive) are unaffected;
 /// per-row rules are deliberately NOT pre-checked (rows change between
-/// enqueue and fire; the firing job runs as the system principal —
-/// documented behavior, see the FM-28 spec).
+/// enqueue and fire; machine- and system-enqueued work fires with no user
+/// identity — see the FM-28 spec).
 pub(crate) fn authorize_txn_tables(ctx: &PrincipalCtx, txn: &Transaction) -> Result<(), RtDbError> {
     for step in &txn.steps {
         crate::auth::host_policy::operation(ctx, step)?;
@@ -274,7 +274,7 @@ pub(crate) fn authorize_txn_tables(ctx: &PrincipalCtx, txn: &Transaction) -> Res
 
 /// Applies the machine token's insert rules to every step in `txn`, nested
 /// `Schedule` and `StartWorkflow` payloads included, because those fire later
-/// as the bypass principal. Runs before a transaction's first step.
+/// without the caller. Runs before a transaction's first step.
 ///
 /// On a table with a rule the token may only insert documents carrying an
 /// accepted value. Every other document write there is refused, since any of
@@ -291,6 +291,22 @@ pub(crate) fn authorize_txn_inserts(
     let Some(rules) = &ctx.insert_values else {
         return Ok(());
     };
+    // A rule whose table is off the allowlist was stranded by a table rename or
+    // drop. Its rows may now live under another name, so every table declaring
+    // the ruled field is closed to writes until the token is re-PATCHed.
+    let orphaned: Vec<&str> = rules
+        .iter()
+        .filter(|(table, _)| !ctx.tables.as_ref().is_some_and(|t| t.contains(table)))
+        .map(|(_, rule)| rule.field.as_str())
+        .collect();
+    let closed = |table: &str| {
+        !rules.contains_key(table)
+            && schema
+                .tables
+                .get(table)
+                .is_some_and(|def| orphaned.iter().any(|f| def.fields.contains_key(*f)))
+    };
+    let guarded = |table: &str| rules.contains_key(table) || closed(table);
     for step in &txn.steps {
         match step {
             Step::Schedule { txn, .. } => authorize_txn_inserts(ctx, schema, txn)?,
@@ -299,16 +315,50 @@ pub(crate) fn authorize_txn_inserts(
         }
         if let Step::Delete { table, .. } | Step::DeleteByQuery { table, .. } = step
             && !rules.contains_key(table)
-            && let Some(child) =
-                crate::txn::on_delete_reaches(schema, table, |t| rules.contains_key(t))
+            && let Some(child) = crate::txn::on_delete_reaches(schema, table, false, guarded)
         {
             return Err(RtDbError::forbidden(format!(
                 "token is not scoped for this delete, which changes rows of table: {child}"
             )));
         }
+        if let Some(table) = step.table()
+            && closed(table)
+            && !matches!(
+                step,
+                Step::ExpectVersion { .. }
+                    | Step::ExpectFields { .. }
+                    | Step::ExpectAbsent { .. }
+                    | Step::ExpectNoMatch { .. }
+            )
+        {
+            return Err(RtDbError::forbidden(format!(
+                "token has an insert rule for a table it no longer lists; writes to {table} are refused"
+            )));
+        }
+        // Expiry is a hard delete with its `onDelete` effects, soft-delete
+        // tables included, so setting it is a deferred delete.
+        if let Some(table) = step.table()
+            && sets_expiry(schema, table, step)
+            && let Some(child) = crate::txn::on_delete_reaches(schema, table, true, guarded)
+        {
+            return Err(RtDbError::forbidden(format!(
+                "token is not scoped to set the expiry of {table} rows, which changes rows of table: {child}"
+            )));
+        }
         let Some((table, rule)) = step.table().and_then(|t| Some((t, rules.get(t)?))) else {
             continue;
         };
+        // A schema push after the rule was set can hand the field to the
+        // server, and then the caller's value proves nothing.
+        if matches!(step, Step::Insert { .. } | Step::InsertMany { .. })
+            && let Some(def) = schema.tables.get(table)
+            && !is_caller_written(def, &rule.field)
+        {
+            return Err(RtDbError::forbidden(format!(
+                "token is not scoped to insert into {table}: its ruled field {} is no longer a declared, caller-written field",
+                rule.field
+            )));
+        }
         match step {
             Step::Insert { doc, .. } => check_insert(table, rule, doc)?,
             Step::InsertMany { docs, .. } => {
@@ -330,6 +380,31 @@ pub(crate) fn authorize_txn_inserts(
     Ok(())
 }
 
+/// Whether `step` supplies a value for `table`'s TTL field. The default
+/// stamped on a document that omits it does not count. A computed TTL field
+/// follows the caller's other input, so any document write sets it.
+fn sets_expiry(schema: &SchemaDef, table: &str, step: &Step) -> bool {
+    let Some(def) = schema.tables.get(table) else {
+        return false;
+    };
+    let Some(ttl) = &def.ttl else {
+        return false;
+    };
+    let computed = def.computed.contains_key(&ttl.field);
+    let has = |doc: &serde_json::Map<String, serde_json::Value>| {
+        computed || doc.get(&ttl.field).is_some_and(|v| !v.is_null())
+    };
+    match step {
+        Step::Insert { doc, .. } | Step::Replace { doc, .. } => has(doc),
+        Step::InsertMany { docs, .. } | Step::UpsertMany { docs, .. } => docs.iter().any(has),
+        Step::Upsert { insert, patch, .. } => has(insert) || has(patch),
+        Step::Patch { fields, .. } => has(fields),
+        Step::PatchByQuery { patch, .. } => has(patch),
+        Step::AdjustCounter { field, .. } => computed || *field == ttl.field,
+        _ => false,
+    }
+}
+
 /// [`authorize_txn_inserts`] over every step txn of a workflow spec.
 fn authorize_spec_inserts(
     ctx: &PrincipalCtx,
@@ -342,7 +417,7 @@ fn authorize_spec_inserts(
     Ok(())
 }
 
-/// [`authorize_txn_inserts`] for work that runs later as the bypass principal.
+/// [`authorize_txn_inserts`] for work that runs later.
 /// Loads the schema only for a token that has rules.
 pub(crate) async fn authorize_deferred_inserts(
     ctx: &PrincipalCtx,
@@ -369,6 +444,15 @@ pub(crate) async fn authorize_deferred_spec_inserts(
         return Ok(());
     }
     authorize_spec_inserts(ctx, &*schemas.get(pool, db).await?, spec)
+}
+
+/// Whether an insert stores what the caller sent in `field`: declared, and
+/// neither computed nor server-stamped.
+pub(crate) fn is_caller_written(def: &TableDef, field: &str) -> bool {
+    def.fields.contains_key(field)
+        && !def.computed.contains_key(field)
+        && def.auto_increment_field.as_deref() != Some(field)
+        && def.updated_at_field.as_deref() != Some(field)
 }
 
 fn check_insert(
@@ -425,7 +509,8 @@ pub(crate) async fn step_schedule(
     // SEC-001: the enqueuer identity rides the PrincipalCtx (filled by
     // `row_ctx` for a User, `None` for bypass/machine), so a `Schedule` step
     // inside a user's mutate enqueues the row AS THAT USER and the job fires
-    // with their row rights. `None` keeps the bypass fire path.
+    // with their row rights. A machine caller's token id rides along for the
+    // fire-time re-check.
     let id = scheduler::insert_on(
         sctx.tx,
         sctx.db,
@@ -444,6 +529,55 @@ pub(crate) async fn step_schedule(
     Ok(())
 }
 
+/// `(enqueuer user id, payload)` of a stored job or run, read on the open
+/// transaction. `None` when the id is unknown. `table` and `column` are
+/// compile-time names.
+async fn stored_work(
+    sctx: &mut StepCtx<'_>,
+    table: &'static str,
+    column: &'static str,
+    id: &str,
+) -> Result<Option<(Option<String>, serde_json::Value)>, RtDbError> {
+    crate::db::validate_db_name(sctx.db)?;
+    let schema = crate::ddl::pg_schema(sctx.db);
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT enqueuer->>'user_id', \"{column}\" FROM \"{schema}\".{table} WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *sctx.tx)
+    .await?)
+}
+
+/// SEC-002 for the cancel steps: a user may cancel only what they enqueued.
+fn check_creator(
+    ctx: &PrincipalCtx,
+    enqueuer_uid: Option<&str>,
+    what: &str,
+) -> Result<(), RtDbError> {
+    match ctx.user_id.as_deref() {
+        Some(uid) if enqueuer_uid != Some(uid) => Err(RtDbError::forbidden(format!(
+            "only the {what}'s creator may manage it"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the caller is a machine token limited to some tables or values.
+fn scope_restricted(ctx: &PrincipalCtx) -> bool {
+    ctx.tables.as_ref().is_some_and(|tables| !tables.is_empty()) || ctx.insert_values.is_some()
+}
+
+fn parse_stored<T: serde::de::DeserializeOwned>(
+    db: &str,
+    id: &str,
+    payload: serde_json::Value,
+) -> Result<T, RtDbError> {
+    serde_json::from_value(payload).map_err(|err| {
+        tracing::error!(error = %err, db, %id, "failed to deserialize stored work");
+        RtDbError::internal("failed to read stored work")
+    })
+}
+
 /// `CancelSchedule` step: DELETE the job row on the open sqlx transaction.
 /// `false` (not an error) when the id is missing/already-fired/already
 /// cancelled — matching the standalone cancel op. A fire in flight
@@ -453,6 +587,14 @@ pub(crate) async fn step_cancel_schedule(
     id: &str,
 ) -> Result<(), RtDbError> {
     crate::auth::refuse_owner_scope_control_flow(sctx.ctx)?;
+    if let Some((enqueuer, txn)) = stored_work(sctx, "scheduled_txns", "txn", id).await? {
+        check_creator(sctx.ctx, enqueuer.as_deref(), "job")?;
+        if scope_restricted(sctx.ctx) {
+            let txn: Transaction = parse_stored(sctx.db, id, txn)?;
+            authorize_txn_tables(sctx.ctx, &txn)?;
+            authorize_txn_inserts(sctx.ctx, sctx.schema, &txn)?;
+        }
+    }
     let cancelled = scheduler::cancel_on(sctx.tx, sctx.db, id).await?;
     sctx.results
         .push(serde_json::json!({ "cancelled": cancelled }));
@@ -463,7 +605,7 @@ pub(crate) async fn step_cancel_schedule(
 /// INCLUDING steps nested inside `Schedule` payloads (via
 /// `authorize_txn_tables`). Runs at SUBMIT time on every start surface so a
 /// scoped machine token cannot smuggle a future write into a forbidden table
-/// via a workflow step that fires later as bypass.
+/// via a workflow step that fires later without the caller.
 pub(crate) fn authorize_spec_tables(
     ctx: &PrincipalCtx,
     spec: &crate::protocol::WorkflowSpec,
@@ -481,7 +623,7 @@ pub(crate) fn authorize_spec_tables(
 /// against the CURRENT caller and the schema, and insert the `workflows` row on the open
 /// sqlx transaction — atomic with the enclosing txn's document writes
 /// (FM-29). The scheduler's existing poll claims the row from `tx.commit()`;
-/// steps fire later as the system (bypass) principal.
+/// steps fire later as the enqueuing user, or with no user identity.
 pub(crate) async fn step_start_workflow(
     sctx: &mut StepCtx<'_>,
     spec: &crate::protocol::WorkflowSpec,
@@ -502,8 +644,15 @@ pub(crate) async fn step_start_workflow(
     let gate = now_ms().saturating_add(sleep_ms);
     // SEC-001: same enqueuer capture as `step_schedule` — a workflow started
     // from inside a user's mutate advances with the user's row rights.
-    let id = crate::workflows::insert_on(sctx.tx, sctx.db, spec, gate, sctx.ctx.enqueuer.as_ref())
-        .await?;
+    let id = crate::workflows::insert_on(
+        sctx.tx,
+        sctx.db,
+        spec,
+        gate,
+        sctx.ctx.enqueuer.as_ref(),
+        sctx.ctx.token_id.as_deref(),
+    )
+    .await?;
     sctx.results.push(serde_json::json!({ "workflowId": id }));
     Ok(())
 }
@@ -516,6 +665,14 @@ pub(crate) async fn step_cancel_workflow(
     id: &str,
 ) -> Result<(), RtDbError> {
     crate::auth::refuse_owner_scope_control_flow(sctx.ctx)?;
+    if let Some((enqueuer, spec)) = stored_work(sctx, "workflows", "spec", id).await? {
+        check_creator(sctx.ctx, enqueuer.as_deref(), "run")?;
+        if scope_restricted(sctx.ctx) {
+            let spec: crate::protocol::WorkflowSpec = parse_stored(sctx.db, id, spec)?;
+            authorize_spec_tables(sctx.ctx, &spec)?;
+            authorize_spec_inserts(sctx.ctx, sctx.schema, &spec)?;
+        }
+    }
     let cancelled = crate::workflows::cancel_on(sctx.tx, sctx.db, id).await?;
     sctx.results
         .push(serde_json::json!({ "cancelled": cancelled }));

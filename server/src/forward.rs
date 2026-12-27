@@ -48,6 +48,8 @@
 //! restricted credentials. Older owners ignore unknown PrincipalCtx fields and
 //! would execute as legacy bypass. There is deliberately no version negotiation.
 //! Updated owners deserialize `host_capability` and enforce it in execute_txn.
+//! `owner_scope` and `insert_values` carry the same requirement: an owner that
+//! predates either field runs the write without that restriction.
 //!
 //! ## Gating
 //!

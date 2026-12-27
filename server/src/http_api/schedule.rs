@@ -119,13 +119,18 @@ pub(crate) async fn claim_schedules_handler(
         .unwrap_or(scheduler::LEASE_DEFAULT_MS)
         .clamp(scheduler::LEASE_MIN_MS, scheduler::LEASE_MAX_MS);
     let now = now_ms();
+    let ctx = principal.row_ctx();
+    let schema = match ctx.insert_values {
+        Some(_) => Some(state.schemas.get(&state.pool, &body.db).await?),
+        None => None,
+    };
     let claimed = scheduler::claim_external(
         &state.pool,
         &body.db,
         now,
         limit,
         lease_ms,
-        principal.row_ctx().tables.as_deref(),
+        Some((&ctx, schema.as_deref())),
     )
     .await?;
     let jobs = claimed

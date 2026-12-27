@@ -51,6 +51,7 @@ pub(in crate::committer) async fn handle_bulk_delete_start(
     if table_def.insert_only {
         return Err(insert_only_violation(table_name));
     }
+    crate::auth::authorize_owner_scope_table(table_def, principal_ctx)?;
     // Admission capture mirrors the purge/reaper arms: quiesce state read
     // off-turn, the generation re-verified transactionally below.
     let (quiesced_at_admission, admission_generation) =
@@ -135,7 +136,7 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
     ctx: &CommitterCtx,
     table_name: &str,
     ids: &[String],
-    owner: Option<&str>,
+    principal_ctx: &crate::auth::PrincipalCtx,
     admission_epoch: i64,
 ) -> Result<u64, RtDbError> {
     let schema = ctx.schemas.get(&ctx.pool, &ctx.db).await?;
@@ -148,6 +149,8 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
     if table_def.insert_only {
         return Err(insert_only_violation(table_name));
     }
+    // A schema push can drop `ownerField` between the freeze turn and here.
+    crate::auth::authorize_owner_scope_table(table_def, principal_ctx)?;
     let (quiesced_at_admission, admission_generation) =
         crate::db::quiesce_admission(&ctx.read_pool, &ctx.db).await?;
     if quiesced_at_admission {
@@ -208,7 +211,7 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
             write_set: &mut write_set,
             visited: &mut visited,
             force_hard: false,
-            caller: crate::txn::CascadeCaller::Owner(owner),
+            caller: crate::txn::CascadeCaller::Principal(principal_ctx),
         };
         crate::txn::delete_row_cascade(&mut cctx, table_name, id, &mut cascade_rows).await?;
         deleted += 1;
@@ -222,6 +225,7 @@ pub(in crate::committer) async fn handle_bulk_delete_chunk(
         // owner = None, matching a machine-initiated mutate).
         crate::change_log::append(&mut tx, &pg_schema_name, &schema, &write_set).await?;
         tx.commit().await?;
+        let owner = principal_ctx.user_id.as_deref();
         publish_taps(ctx, &schema, &write_set, owner, "bulk", true, false).await;
     } else {
         tx.commit().await?;

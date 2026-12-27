@@ -394,7 +394,10 @@ constraints:
    issued.** Under `RTDB_MULTI_INSTANCE`, an older lease owner would deserialize
    a forwarded write's capability and ignore it, executing the write
    unrestricted. Upgrade every replica first; only then mint or accept
-   restricted credentials.
+   restricted credentials. The same applies to a token's `owner` scope and
+   `insertValues` rules: an owner predating either field drops it and commits
+   the write without that restriction, so set them only once every replica
+   runs a version that has them.
 3. **The mutation replay cache is now generation v2.** Idempotency identities
    encode the structured authorization identity (`[host_capability, tables,
    key]`) instead of the legacy raw key, so old cache rows are never read by
