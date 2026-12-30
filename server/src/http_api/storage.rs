@@ -608,7 +608,7 @@ async fn serve_original(
                 .await?
                 .ok_or_else(|| RtDbError::not_found("unknown file"))?;
             let chunk_stream =
-                storage::stream_chunks(pool.clone(), db.to_string(), id.to_string(), size);
+                storage::stream_chunks(pool.clone(), db.to_string(), id.to_string(), 0..size);
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, served_ct)
@@ -640,14 +640,13 @@ async fn serve_original(
     }
 }
 
-/// SEC-123: builds the response for a `Range:` request against a stored blob by
-/// fetching ONLY the requested byte slice from Postgres (`substring(...)`) — the
-/// whole bytea is never materialized in server memory. The total resource size
-/// is resolved cheaply up front via `octet_length(bytes)`; then the byte slice
-/// fetch uses `substring(bytes FROM $start FOR $len)` for the `Partial`
-/// outcome, fetches nothing for `Unsatisfiable`, and falls through to the
-/// whole-blob path for `Full` (a malformed/unsupported Range the server is
-/// entitled to ignore per RFC 7233).
+/// SEC-123: builds the response for a `Range:` request against a stored blob.
+/// The total size comes from the metadata row. A `Partial` range on a chunked
+/// blob streams the covering chunks as the client reads them, like a whole
+/// download; on a legacy inline blob it reads only the slice, with
+/// `substring(...)`. `Unsatisfiable` reads no bytes, and `Full` (a
+/// malformed/unsupported Range the server is entitled to ignore per RFC 7233)
+/// falls through to the whole-blob path.
 async fn build_range_response(
     pool: &sqlx::PgPool,
     db: &str,
@@ -666,10 +665,22 @@ async fn build_range_response(
         // full body, as a fetch without the header does.
         RangeOutcome::Full => serve_original(pool, db, id, cache_control, true).await,
         RangeOutcome::Partial { start, end } => {
-            // Fetch ONLY the requested slice — the whole bytea stays in Postgres.
-            let (slice, content_type) = match storage::get_range(pool, db, id, start, end).await? {
-                Some(t) => t,
-                None => return Err(RtDbError::not_found("unknown file")),
+            let (layout, content_type) = storage::probe_layout(pool, db, id)
+                .await?
+                .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+            let body = match layout {
+                storage::BlobLayout::Chunked => Body::from_stream(storage::stream_chunks(
+                    pool.clone(),
+                    db.to_string(),
+                    id.to_string(),
+                    start..end + 1,
+                )),
+                storage::BlobLayout::Inline => {
+                    let (slice, _) = storage::get_range(pool, db, id, start, end)
+                        .await?
+                        .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+                    Body::from(slice)
+                }
             };
             let ct = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
             let (served_ct, force_attachment) = resolve_served_content_type(&ct);
@@ -689,8 +700,8 @@ async fn build_range_response(
                     header::CONTENT_RANGE,
                     format!("bytes {start}-{end}/{total}"),
                 )
-                .header(header::CONTENT_LENGTH, slice.len() as u64)
-                .body(Body::from(slice))
+                .header(header::CONTENT_LENGTH, end - start + 1)
+                .body(body)
                 .map_err(|err| {
                     tracing::error!(error = %err, "failed to build range response");
                     RtDbError::internal("failed to build range response; see server logs")

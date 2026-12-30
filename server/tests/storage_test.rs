@@ -2002,3 +2002,75 @@ async fn admin_upload_over_the_limit_is_413_and_at_the_limit_is_ok() -> anyhow::
 
     Ok(())
 }
+
+/// A honored range on a chunked blob answers the same bytes and headers
+/// whichever chunks it covers.
+#[tokio::test]
+async fn chunked_ranges_answer_the_exact_bytes_and_headers() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    const MIB: usize = 1024 * 1024;
+    let n = 3 * MIB + 77;
+    let body: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+    let id = upload(&addr, &db, &token, &body).await;
+    assert_eq!(chunk_row_count(&state, &db, &id).await, 4);
+
+    for (range, start, end) in [
+        ("bytes=10-29".to_string(), 10, 29),
+        (
+            format!("bytes={}-{}", MIB - 5, 2 * MIB + 5),
+            MIB - 5,
+            2 * MIB + 5,
+        ),
+        ("bytes=-100".to_string(), n - 100, n - 1),
+        ("bytes=0-".to_string(), 0, n - 1),
+        (format!("bytes={}-", n - 1), n - 1, n - 1),
+    ] {
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/storage/{id}"))
+            .header("range", &range)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+        for (name, want) in [
+            ("content-range", format!("bytes {start}-{end}/{n}")),
+            ("content-length", (end - start + 1).to_string()),
+            ("accept-ranges", "bytes".to_string()),
+            ("content-type", "application/octet-stream".to_string()),
+            ("content-disposition", "attachment".to_string()),
+            ("x-content-type-options", "nosniff".to_string()),
+        ] {
+            assert_eq!(resp.headers()[name], want.as_str(), "{range} {name}");
+        }
+        assert!(resp.headers().contains_key("cache-control"), "{range}");
+        assert!(
+            resp.bytes().await?.as_ref() == &body[start..=end],
+            "{range}: body differs"
+        );
+    }
+    Ok(())
+}
+
+/// A range reply reads its chunks as the client does, so a blob deleted during
+/// the reply aborts the body and never ends it short.
+#[tokio::test]
+async fn a_range_reply_aborts_when_the_blob_is_deleted_mid_download() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let id = upload(&addr, &db, &token, &vec![3u8; 24 * 1024 * 1024]).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/storage/{id}"))
+        .header("range", "bytes=1-")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(storage::delete(&state.pool, &db, &id).await?);
+    // The unread body is far larger than the socket buffers.
+    assert!(resp.bytes().await.is_err());
+    Ok(())
+}

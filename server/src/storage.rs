@@ -880,12 +880,13 @@ pub async fn probe_layout(
 /// download is abandoned.
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Streams a chunked blob's `size` bytes, one chunk per statement, so no pool
-/// connection is held while the client is slow or has stopped reading
-/// (RT-615). The stream ends in an `Err` whenever it cannot deliver all `size`
-/// bytes (blob deleted mid-download, read failure, send timeout), so the HTTP
-/// response aborts instead of ending as a clean short body. The caller MUST
-/// have already validated `db` (the serve path does via `resolve_db`).
+/// Streams the bytes `span` of a chunked blob, one chunk per statement, so no
+/// pool connection is held while the client is slow or has stopped reading
+/// (RT-615). Only the chunks covering the span are read. The stream ends in an
+/// `Err` whenever it cannot deliver the whole span (blob deleted mid-download,
+/// read failure, send timeout), so the HTTP response aborts instead of ending
+/// as a clean short body. The caller MUST have already validated `db` (the
+/// serve path does via `resolve_db`).
 ///
 /// This is the chunked-layout counterpart to the legacy inline `get`. For
 /// transforms and other callers that need one contiguous buffer, use `get`.
@@ -893,8 +894,9 @@ pub fn stream_chunks(
     pool: PgPool,
     db: String,
     id: String,
-    size: u64,
+    span: std::ops::Range<u64>,
 ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    let size = span.end.saturating_sub(span.start);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
     tokio::spawn(async move {
         if let Err(e) = validate_db_name(&db) {
@@ -905,9 +907,9 @@ pub fn stream_chunks(
         let query = format!(
             "SELECT bytes FROM \"{schema}\".storage_chunks WHERE blob_id = $1 AND seq = $2"
         );
-        let mut sent: u64 = 0;
-        let mut seq: i32 = 0;
-        while sent < size {
+        let chunk_size = STORAGE_CHUNK_BYTES as u64;
+        let mut seq = (span.start / chunk_size) as i32;
+        while (seq as u64) * chunk_size < span.end {
             let row: Result<Option<(Vec<u8>,)>, sqlx::Error> =
                 sqlx::query_as(AssertSqlSafe(query.as_str()))
                     .bind(&id)
@@ -925,12 +927,16 @@ pub fn stream_chunks(
                     return;
                 }
             };
-            sent += bytes.len() as u64;
+            let chunk_start = (seq as u64) * chunk_size;
+            let len = bytes.len() as u64;
+            let from = span.start.saturating_sub(chunk_start).min(len);
+            let to = (span.end - chunk_start).min(len);
+            let bytes = Bytes::from(bytes).slice(from as usize..to as usize);
             seq += 1;
             // A dropped receiver (client disconnect) and a stalled one both end
             // the task.
             if tx
-                .send_timeout(Ok(Bytes::from(bytes)), STREAM_SEND_TIMEOUT)
+                .send_timeout(Ok(bytes), STREAM_SEND_TIMEOUT)
                 .await
                 .is_err()
             {
