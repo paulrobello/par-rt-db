@@ -608,8 +608,14 @@ async fn apply_set_default(
     // then refresh their typed columns (`recompute_all_indexed` — the
     // dependent computed fields may be indexed even when `field` is not).
     let dependents = computed_fields_referencing(derived_table, field);
+    let backs_vector = derived_table
+        .indexes
+        .iter()
+        .any(|ix| ix.vector.is_some() && ix.fields.iter().any(|f| f == field));
     if !dependents.is_empty() {
         restamp_computed_fields(tx, schema_name, &t, table, derived, &dependents, &ids).await?;
+    }
+    if backs_vector || !dependents.is_empty() {
         recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
     }
     let n = ids.len() as i64;

@@ -2,7 +2,7 @@
 //! machinery the DB appliers lean on — computed-field re-stamping, typed
 //! column recomputation, doc-key rewrites, id scans, and value coercion.
 
-use crate::ddl::{backfill_expr, indexed_fields, pg_col, pg_table};
+use crate::ddl::{backfill_expr, indexed_fields, pg_col, pg_table, pg_vector_col};
 use crate::error::RtDbError;
 use crate::schema::{SchemaDef, TableDef, indexed_column_type};
 use crate::txn::{DocOp, OpKind};
@@ -174,7 +174,9 @@ pub(crate) async fn backfill_computed(
         return Ok(());
     }
     restamp_computed_fields(tx, pg_schema_name, &t, table_logical, derived, fields, &ids).await?;
-    recompute_all_indexed(tx, pg_schema_name, &t, table_logical, derived, &ids).await?;
+    // Not the vector columns: a push adds those after this backfill, and no
+    // computed field holds a vector.
+    recompute_scalar_columns(tx, pg_schema_name, &t, table_logical, derived, &ids).await?;
     Ok(())
 }
 
@@ -260,7 +262,7 @@ pub(super) async fn recompute_columns_for_ids(
 /// table has no indexed fields or `ids` is empty. Field types come from the
 /// `derived` (post-migration) schema — the authoritative source for each
 /// column's current type.
-pub(super) async fn recompute_all_indexed(
+async fn recompute_scalar_columns(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema_name: &str,
     table_pg: &str,
@@ -300,6 +302,48 @@ pub(super) async fn recompute_all_indexed(
     .await
     .map_err(|e| {
         stored_values_rejected(e, is_data_exception, table_logical, "its indexed columns")
+    })?;
+    Ok(())
+}
+
+/// [`recompute_scalar_columns`] plus every vector index's `v_` column, for a
+/// directive that may have rewritten a vector field.
+pub(super) async fn recompute_all_indexed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table_pg: &str,
+    table_logical: &str,
+    derived: &SchemaDef,
+    ids: &[String],
+) -> Result<(), RtDbError> {
+    recompute_scalar_columns(tx, schema_name, table_pg, table_logical, derived, ids).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut sets = Vec::new();
+    for index in &table_def(derived, table_logical)?.indexes {
+        if index.vector.is_none() {
+            continue;
+        }
+        let Some(field) = index.fields.first() else {
+            continue;
+        };
+        require_field_ident(field)?;
+        let col = pg_vector_col(&index.name);
+        sets.push(format!("\"{col}\" = (doc->>'{field}')::vector"));
+    }
+    if sets.is_empty() {
+        return Ok(());
+    }
+    let sets_clause = sets.join(", ");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema_name}\".\"{table_pg}\" SET {sets_clause} WHERE id = ANY($1)"
+    )))
+    .bind(ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| {
+        stored_values_rejected(e, is_data_exception, table_logical, "its vector columns")
     })?;
     Ok(())
 }

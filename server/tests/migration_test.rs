@@ -2804,3 +2804,54 @@ async fn change_type_refuses_values_outside_the_target_type() {
     drop_db(&db).await;
 }
 
+/// Names (`n`) of the two nearest rows to the origin, nearest first.
+async fn nearest_names(db: &Db) -> Vec<String> {
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT doc->>'n' FROM \"db_{}\".\"t_a\" WHERE \"v_v\" IS NOT NULL \
+         ORDER BY \"v_v\" <-> '[0,0]'::vector",
+        db.name
+    )))
+    .fetch_all(&db.state.pool)
+    .await
+    .expect("vector order");
+    rows.into_iter().map(|r| r.0).collect()
+}
+
+#[tokio::test]
+async fn eval_expr_and_set_default_refresh_the_vector_column() {
+    let schema = r#"{"tables":{"a":{"fields":{"n":{"type":"string"},
+        "e":{"type":"vector","dimensions":2}},
+        "indexes":[{"name":"v","fields":["e"],"vector":{"dimensions":2,"metric":"l2"}}]}}}"#;
+    let mut db = setup_db_with_schema(schema).await;
+    insert_doc(&db, "a", r#"{"n":"x","e":[0,0]}"#).await;
+    insert_doc(&db, "a", r#"{"n":"y","e":[5,5]}"#).await;
+    // A vector-indexed field cannot be optional, so a row without one is made
+    // behind the schema's back.
+    let bare = insert_doc(&db, "a", r#"{"n":"z","e":[9,9]}"#).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{}\".\"t_a\" SET doc = doc - 'e', \"v_v\" = NULL WHERE id = $1",
+        db.name
+    )))
+    .bind(&bare)
+    .execute(&db.state.pool)
+    .await
+    .expect("strip the vector");
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"evalExpr","table":"a","set":"e",
+            "expr":{"op":"literal","value":[100,100]},
+            "where":{"op":"eq","field":"n","value":"x"}}]),
+    )
+    .await
+    .expect("evalExpr");
+    assert_eq!(nearest_names(&db).await, ["y", "x"]);
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"setDefault","table":"a","field":"e","value":[1,1]}]),
+    )
+    .await
+    .expect("setDefault");
+    assert_eq!(nearest_names(&db).await, ["z", "y", "x"]);
+    drop_db(&db).await;
+}
+
