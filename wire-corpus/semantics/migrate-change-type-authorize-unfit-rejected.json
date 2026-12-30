@@ -1,0 +1,58 @@
+{
+  "name": "migrate-change-type-authorize-unfit-rejected",
+  "$comment": "r2-sql-schema-04: the authorize literal would no longer fit the new type, so every user scan would fail.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "n": {
+            "type": "string"
+          }
+        },
+        "indexes": [],
+        "authorize": {
+          "op": "eq",
+          "field": "n",
+          "value": "5"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "n": "5"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "n",
+          "to": {
+            "type": "number"
+          },
+          "cast": "toNumber"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "n": "5"
+      }
+    ],
+    "unordered": true
+  }
+}

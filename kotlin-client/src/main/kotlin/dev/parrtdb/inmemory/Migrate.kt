@@ -298,6 +298,7 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
         }
     val updated = td.copy(fields = LinkedHashMap(td.fields).also { it[t.field] = newTy })
     checkPredicatesFit(updated, t.table, t.field)
+    checkAuthorizeFits(updated, t.table, t.field)
     var affected = 0L
     for (row in tableRows(s, t.table).sortedBy { it.id }) {
         val original = row.doc[t.field]?.takeUnless { it is JsonNull } ?: continue
@@ -323,6 +324,18 @@ private fun checkPredicatesFit(td: TableDef, table: String, field: String) {
         }
     if (unfit.isNotEmpty()) {
         throw badRequest("drop index '${unfit.joinToString("', '") { it.name }}' before changing the type of field '$table.$field'")
+    }
+}
+
+/** A user scan checks `authorize` against the field types, so a literal that no longer fits fails every scan. */
+private fun checkAuthorizeFits(td: TableDef, table: String, field: String) {
+    val rule = td.authorize ?: return
+    var reads = false
+    walkFilterExprFieldNames(rule) { reads = reads || it == field }
+    if (reads && runCatching { validateFilterExpr(withSamplePrincipal(rule), td) }.isFailure) {
+        throw badRequest(
+            "cannot change the type of field '$table.$field': the authorize predicate would no longer fit it (amend authorize first)",
+        )
     }
 }
 

@@ -230,6 +230,9 @@ func (s *Store) PushSchema(schema wire.JSONValue) error {
 	// index that already existed before this push declared it, before the
 	// (deliberately trgm-blind) destructive-change check.
 	grandfatherTrgm(s.schema, parsed)
+	if err := rejectUnfitAuthorize(s.schema, parsed); err != nil {
+		return err
+	}
 	if s.schema != nil {
 		if err := detectDestructiveChanges(s.schema, parsed); err != nil {
 			return err

@@ -30,8 +30,8 @@ import {
   clone,
   filterContainsOlderThan,
   indexColumnType,
-  validateFilter,
   isInt64String,
+  validateFilter,
   walkFilterExprFields,
   walkValueExprFields,
 } from "./validate.js";
@@ -942,6 +942,37 @@ function checkPredicatesFit(t: TableJson, table: string, field: string): void {
   }
 }
 
+/** `node` with every principal marker replaced by a sample string. */
+function withSamplePrincipal(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withSamplePrincipal);
+  if (node === null || typeof node !== "object") return node;
+  const keys = Object.keys(node);
+  if (keys.length === 1 && (keys[0] === "$user" || keys[0] === "$email")) return "sample";
+  return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, withSamplePrincipal(v)]));
+}
+
+/** A user scan checks `authorize` against the field types, so a literal that
+ *  no longer fits would fail every scan. A sample string stands in for the
+ *  principal markers. */
+function checkAuthorizeFits(t: TableJson, table: string, field: string): void {
+  const rule = t.authorize;
+  if (rule === undefined) return;
+  let reads = false;
+  walkFilterExprFields(rule, (f) => {
+    if (f === field) reads = true;
+  });
+  if (!reads) return;
+  try {
+    validateFilter(withSamplePrincipal(rule) as FilterExpr, t);
+  } catch (e) {
+    if (!(e instanceof RtDbError)) throw e;
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `cannot change the type of field '${table}.${field}': the authorize predicate would no longer fit it (amend authorize first)`,
+    );
+  }
+}
+
 function applyChangeTypeDirective(
   planned: SchemaJson,
   d: ChangeTypeDirective,
@@ -978,6 +1009,7 @@ function applyChangeTypeDirective(
   // directive discards `planned`.
   t.fields[d.field] = d.to;
   checkPredicatesFit(t, d.table, d.field);
+  checkAuthorizeFits(t, d.table, d.field);
   const rows = [...store.rowsFor(d.table).values()];
   let affected = 0;
   for (const row of rows) {

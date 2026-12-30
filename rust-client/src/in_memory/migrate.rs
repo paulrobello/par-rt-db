@@ -273,6 +273,7 @@ impl InMemoryRtDbClient {
         // failed directive discards `planned`.
         t.fields.insert(field.to_string(), to.clone());
         check_predicates_fit(t, table, field)?;
+        check_authorize_fits(t, table, field)?;
         let field_owned = field.to_string();
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
@@ -1376,4 +1377,49 @@ fn check_predicates_fit(t: &TableDef, table: &str, field: &str) -> Result<(), Rt
             unfit.join("', '")
         ),
     ))
+}
+
+/// `node` with every principal marker replaced by a sample string.
+#[cfg(feature = "admin")]
+fn with_sample_principal(node: Value) -> Value {
+    match node {
+        Value::Array(items) => items.into_iter().map(with_sample_principal).collect(),
+        Value::Object(map)
+            if map.len() == 1 && (map.contains_key("$user") || map.contains_key("$email")) =>
+        {
+            Value::String("sample".to_string())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, with_sample_principal(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// A user scan checks `authorize` against the field types, so a literal that no
+/// longer fits would fail every scan.
+#[cfg(feature = "admin")]
+fn check_authorize_fits(t: &TableDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let Some(rule) = &t.authorize else {
+        return Ok(());
+    };
+    let mut reads = false;
+    crate::value_expr::walk_filter_expr_fields(rule, &mut |f| reads |= f == field);
+    if !reads {
+        return Ok(());
+    }
+    let sampled = serde_json::to_value(rule)
+        .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
+        .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
+    super::validate::validate_filter(&sampled, t).map_err(|_| {
+        RtDbError::new(
+            ErrorCode::BadRequest,
+            format!(
+                "cannot change the type of field '{table}.{field}': the authorize predicate \
+                 would no longer fit it (amend authorize first)"
+            ),
+        )
+    })
 }

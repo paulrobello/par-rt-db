@@ -564,6 +564,40 @@ def _check_predicates_fit(t: TableDef, table: str, field: str) -> None:
         )
 
 
+def _with_sample_principal(node: Any) -> Any:
+    """``node`` with every principal marker replaced by a sample string."""
+    if isinstance(node, list):
+        return [_with_sample_principal(v) for v in node]
+    if isinstance(node, dict):
+        if len(node) == 1 and next(iter(node)) in ("$user", "$email"):
+            return "sample"
+        return {k: _with_sample_principal(v) for k, v in node.items()}
+    return node
+
+
+def _check_authorize_fits(t: TableDef, table: str, field: str) -> None:
+    """A user scan checks ``authorize`` against the field types, so a literal
+    that no longer fits would fail every scan."""
+    # Deferred import: ``validate`` imports ``store``, which imports this module.
+    from .validate import _validate_filter
+
+    if t.authorize is None:
+        return
+    reads: list[str] = []
+    walk_filter_expr_fields(t.authorize, reads.append)
+    if field not in reads:
+        return
+    try:
+        raw = _FILTER_ADAPTER.dump_python(t.authorize, mode="json", by_alias=True)
+        _validate_filter(_FILTER_ADAPTER.validate_python(_with_sample_principal(raw)), t)
+    except RtDbError as err:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"cannot change the type of field '{table}.{field}': the authorize predicate "
+            "would no longer fit it (amend authorize first)",
+        ) from err
+
+
 class _MigrateEngine(_Core):
     """``migrate_schema`` and the per-directive appliers over ``self._docs``."""
 
@@ -830,6 +864,7 @@ class _MigrateEngine(_Core):
         # directive discards `planned`.
         t.fields[d.field] = d.to
         _check_predicates_fit(t, d.table, d.field)
+        _check_authorize_fits(t, d.table, d.field)
         affected = 0
         for (tname, row_id), row in self._docs.items():
             if tname != d.table:

@@ -685,6 +685,9 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 	if err := checkPredicatesFit(td, t.Table, t.Field); err != nil {
 		return admin.DirectiveReport{}, "", err
 	}
+	if err := checkAuthorizeFits(td, t.Table, t.Field); err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
 	var rows []rowKey
 	for key := range s.docs {
 		if key.Table == t.Table {
@@ -734,6 +737,21 @@ func checkPredicatesFit(td *TableDef, table, field string) error {
 	if len(unfit) > 0 {
 		return rtdberrors.New(rtdberrors.CodeBadRequest,
 			"drop index '"+strings.Join(unfit, "', '")+"' before changing the type of field '"+table+"."+field+"'")
+	}
+	return nil
+}
+
+// checkAuthorizeFits: a user scan checks authorize against the field types, so
+// a literal that no longer fits would fail every scan.
+func checkAuthorizeFits(td *TableDef, table, field string) error {
+	if td.Authorize == nil {
+		return nil
+	}
+	reads := false
+	walkFilterExprFieldNames(td.Authorize, func(name string) { reads = reads || name == field })
+	if reads && validateFilterExpr(withSamplePrincipal(td.Authorize), td) != nil {
+		return rtdberrors.New(rtdberrors.CodeBadRequest, "cannot change the type of field '"+table+"."+field+
+			"': the authorize predicate would no longer fit it (amend authorize first)")
 	}
 	return nil
 }

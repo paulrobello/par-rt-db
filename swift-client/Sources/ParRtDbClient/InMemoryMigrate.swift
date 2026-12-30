@@ -1312,6 +1312,7 @@ private func applyChangeTypeDirective(
     planned.tables[table]?.fields[field] = to
     if let def = planned.tables[table] {
         try checkPredicatesFit(def, table, field)
+        try checkAuthorizeFits(def, table, field)
     }
     let rows = Array(store.rowsFor(table).values)
     var affected: Int64 = 0
@@ -1350,6 +1351,41 @@ private func checkPredicatesFit(_ def: TableDef, _ table: String, _ field: Strin
             code: .badRequest,
             message: "drop index '\(unfit.joined(separator: "', '"))' before changing the type of field "
                 + "'\(table).\(field)'"
+        )
+    }
+}
+
+/// `node` with every principal marker replaced by a sample string.
+private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
+    switch node {
+    case let .array(items):
+        return .array(items.map(withSamplePrincipal))
+    case let .object(map):
+        if map.count == 1, map["$user"] != nil || map["$email"] != nil {
+            return .string("sample")
+        }
+        return .object(map.mapValues(withSamplePrincipal))
+    default:
+        return node
+    }
+}
+
+/// A user scan checks `authorize` against the field types, so a literal that no
+/// longer fits would fail every scan.
+private func checkAuthorizeFits(_ def: TableDef, _ table: String, _ field: String) throws {
+    guard let rule = def.authorize else { return }
+    var reads = false
+    walkFilterExprFieldNames(rule) { reads = reads || $0 == field }
+    guard reads else { return }
+    let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
+    let sampled = try JSONDecoder().decode(
+        FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
+    )
+    if (try? validateFilter(sampled, def)) == nil {
+        throw RtDbError(
+            code: .badRequest,
+            message: "cannot change the type of field '\(table).\(field)': the authorize predicate "
+                + "would no longer fit it (amend authorize first)"
         )
     }
 }
