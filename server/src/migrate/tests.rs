@@ -954,3 +954,59 @@ fn rename_table_rewrites_id_references_in_every_container_type() {
         );
     }
 }
+
+#[test]
+fn plan_set_default_refuses_a_computed_field() {
+    let mut old = one_table_schema();
+    let users = old.tables.get_mut("users").expect("users table");
+    users.computed.insert(
+        "name".into(),
+        ValueExpr::Literal {
+            value: serde_json::json!("derived"),
+        },
+    );
+    let d = vec![Directive::SetDefault {
+        table: "users".into(),
+        field: "name".into(),
+        value: serde_json::json!("forged"),
+    }];
+    let err = plan_migration(&old, &d).unwrap_err();
+    assert_eq!(err.code, crate::error::ErrorCode::BadRequest);
+    assert_eq!(
+        err.message,
+        "setDefault target 'users.name' is a computed field"
+    );
+}
+
+#[test]
+fn plan_field_descriptions_follow_rename_and_drop() {
+    let mut old = one_table_schema();
+    let users = old.tables.get_mut("users").expect("users table");
+    users.field_descriptions = [
+        ("name".to_string(), "about name".to_string()),
+        ("age".to_string(), "about age".to_string()),
+        ("never".to_string(), "never declared".to_string()),
+    ]
+    .into();
+    let d = vec![
+        Directive::RenameField {
+            table: "users".into(),
+            from: "name".into(),
+            to: "fullName".into(),
+        },
+        Directive::DropField {
+            table: "users".into(),
+            field: "age".into(),
+        },
+    ];
+    let got = plan_migration(&old, &d).unwrap();
+    let kept: Vec<(&str, &str)> = got.tables["users"]
+        .field_descriptions
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        [("fullName", "about name"), ("never", "never declared")]
+    );
+}

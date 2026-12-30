@@ -11,8 +11,11 @@ use crate::schema::{
     validate_value,
 };
 
+use crate::auth::PrincipalCtx;
+use crate::query::{Query, compile_filter_literal, compile_query};
 use crate::value_expr::{Cast, ValueExpr};
 
+use super::index::indexes_reading;
 use super::{CondSource, Directive, ExprSource};
 
 /// Validates `directives` against `old`, folding each into a working copy of
@@ -164,6 +167,9 @@ fn plan_rename_field(
     if let Some(fc) = t.constraints.remove(from) {
         t.constraints.insert(to.to_string(), fc);
     }
+    if let Some(text) = t.field_descriptions.remove(from) {
+        t.field_descriptions.insert(to.to_string(), text);
+    }
     rename_field_refs(t, from, to);
     Ok(())
 }
@@ -229,7 +235,58 @@ fn plan_change_type(
     if let Some(fc) = t.constraints.get(field) {
         validate_constraints_entry(field, new_ty, fc)?;
     }
+    check_predicates_fit(t, table, field)?;
+    let authorize_reads = t
+        .authorize
+        .as_ref()
+        .is_some_and(|expr| filter_expr_references_field(expr, field));
+    if authorize_reads {
+        check_authorize_fits(schema, table, field)?;
+    }
     Ok(())
+}
+
+/// A user scan compiles `authorize` against the field types, so a literal or
+/// marker that no longer fits would turn every scan into a 400. A sample user
+/// stands in for the markers.
+fn check_authorize_fits(schema: &SchemaDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let ctx = PrincipalCtx {
+        user_id: Some("sample".into()),
+        email: Some("sample@example.invalid".into()),
+        ..PrincipalCtx::bypass()
+    };
+    let scan = Query {
+        table: table.into(),
+        ..Query::default()
+    };
+    if compile_query("sample", schema, &scan, &ctx, false).is_ok() {
+        return Ok(());
+    }
+    Err(RtDbError::bad_request(format!(
+        "cannot change the type of field '{table}.{field}': the authorize predicate would no \
+         longer fit it (amend authorize first)"
+    )))
+}
+
+/// The applier rebuilds every partial index whose predicate reads a retyped
+/// field, so each predicate's literals must fit the new type.
+fn check_predicates_fit(t: &TableDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let unfit: Vec<&str> = indexes_reading(t, &[field])
+        .into_iter()
+        .filter(|ix| {
+            ix.r#where
+                .as_ref()
+                .is_some_and(|pred| compile_filter_literal(pred, t).is_err())
+        })
+        .map(|ix| ix.name.as_str())
+        .collect();
+    if unfit.is_empty() {
+        return Ok(());
+    }
+    Err(RtDbError::bad_request(format!(
+        "drop index '{}' before changing the type of field '{table}.{field}'",
+        unfit.join("', '")
+    )))
 }
 
 fn plan_drop_field(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(), RtDbError> {
@@ -323,6 +380,7 @@ fn plan_drop_field(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(
     t.computed.remove(field);
     t.defaults.remove(field);
     t.constraints.remove(field);
+    t.field_descriptions.remove(field);
     Ok(())
 }
 
@@ -358,6 +416,12 @@ fn plan_set_default(
             "setDefault target '{table}.{field}' does not exist"
         )));
     };
+    // A computed field holds what its expression gives, never a supplied value.
+    if t.computed.contains_key(field) {
+        return Err(RtDbError::bad_request(format!(
+            "setDefault target '{table}.{field}' is a computed field"
+        )));
+    }
     // RT-060: the backfilled value is written straight into `doc`, so it must
     // satisfy the same type and constraint rules a client write does — checked
     // here, before any row is touched.

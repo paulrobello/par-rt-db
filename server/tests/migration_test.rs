@@ -2975,3 +2975,119 @@ async fn rename_table_onto_another_tables_primary_key_index_name() {
     }
     drop_db(&db).await;
 }
+
+fn retyped_predicate_schema(extra_index: &str, soft_delete: bool) -> String {
+    format!(
+        r#"{{"tables":{{"a":{{"fields":{{"k":{{"type":"string"}},"st":{{"type":"string"}}}},
+        "indexes":[{{"name":"u","fields":["k"],"unique":true,
+        "where":{{"op":"gt","field":"st","value":"5"}}}}{extra_index}],
+        "softDelete":{soft_delete}}}}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn change_type_rebuilds_the_partial_indexes_reading_the_field() {
+    for (extra_index, soft_delete) in [
+        ("", false),
+        (r#",{"name":"by_st","fields":["st"]}"#, false),
+        ("", true),
+    ] {
+        let mut db =
+            setup_db_with_schema(&retyped_predicate_schema(extra_index, soft_delete)).await;
+        try_insert(&db, "a", serde_json::json!({"k":"1","st":"10"}))
+            .await
+            .expect("first insert");
+        commit_migration(
+            &mut db,
+            serde_json::json!([{"op":"changeType","table":"a","field":"st",
+                "to":{"type":"int64"},"cast":"toInt64"}]),
+        )
+        .await
+        .expect("changeType of a field a partial predicate reads");
+        assert_duplicate_refused(&db, "a", serde_json::json!({"k":"1","st":"10"})).await;
+        // 4 is outside `st > 5` as a number.
+        try_insert(&db, "a", serde_json::json!({"k":"1","st":"4"}))
+            .await
+            .expect("a row outside the predicate is not constrained");
+        drop_db(&db).await;
+    }
+}
+
+#[tokio::test]
+async fn change_type_refuses_a_predicate_literal_the_new_type_cannot_hold() {
+    let mut db = setup_db_with_schema(&retyped_predicate_schema("", false)).await;
+    let err = commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"changeType","table":"a","field":"st",
+            "to":{"type":"number"},"cast":"toNumber"}]),
+    )
+    .await
+    .expect_err("'5' is not a number literal");
+    assert_eq!(
+        err.code,
+        rtdb_server::error::ErrorCode::BadRequest,
+        "{err:?}"
+    );
+    assert_eq!(
+        err.message,
+        "drop index 'u' before changing the type of field 'a.st'"
+    );
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn change_type_that_makes_rows_collide_is_a_conflict_and_rolls_back() {
+    let mut db = setup_db_with_schema(&retyped_predicate_schema("", false)).await;
+    // As text "10" is not past "5", so the index does not cover either row yet.
+    for _ in 0..2 {
+        try_insert(&db, "a", serde_json::json!({"k":"1","st":"10"}))
+            .await
+            .expect("outside the predicate");
+    }
+    let err = commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"changeType","table":"a","field":"st",
+            "to":{"type":"int64"},"cast":"toInt64"}]),
+    )
+    .await
+    .expect_err("the rows collide as numbers");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::Conflict, "{err:?}");
+    for doc in query_docs(&db, "a").await {
+        assert_eq!(doc["st"], "10");
+    }
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn change_type_refuses_to_leave_authorize_unable_to_compile() {
+    let eq = serde_json::json!({"op":"eq","field":"n","value":"5"});
+    for predicate in [
+        eq.clone(),
+        serde_json::json!({"op":"in","field":"n","values":["5","6"]}),
+        serde_json::json!({"op":"not","expr":eq}),
+        serde_json::json!({"op":"eq","field":"n","value":{"$user":true}}),
+    ] {
+        let schema = serde_json::json!({"tables":{"a":{
+            "fields":{"n":{"type":"string"}},"indexes":[],"authorize":predicate}}});
+        let mut db = setup_db_with_schema(&schema.to_string()).await;
+        let err = commit_migration(
+            &mut db,
+            serde_json::json!([{"op":"changeType","table":"a","field":"n",
+                "to":{"type":"number"},"cast":"toNumber"}]),
+        )
+        .await
+        .expect_err("authorize would fail every scan");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::BadRequest,
+            "{err:?}"
+        );
+        assert_eq!(
+            err.message,
+            "cannot change the type of field 'a.n': the authorize predicate would no longer \
+             fit it (amend authorize first)",
+            "{predicate}"
+        );
+        drop_db(&db).await;
+    }
+}
