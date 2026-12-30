@@ -42,7 +42,7 @@ from ..schema import (
 )
 from ..value_expr import ValueExpr
 from ..wire import FilterExpr
-from .value_expr import _validate_computed, walk_value_expr_fields
+from .value_expr import _validate_computed, walk_filter_expr_fields, walk_value_expr_fields
 
 if TYPE_CHECKING:
     from .store import _InMemoryStoreCore as _Core
@@ -829,12 +829,17 @@ class _MigrateEngine(_Core):
             )
         # Server ``migrate::apply_drop_field``: an index that names the field
         # must be dropped first.
-        blocking = [
-            ix.name
-            for ix in t.indexes
-            if d.field in ix.fields
-            or (ix.vector is not None and d.field in ix.vector.filter_fields)
-        ]
+        blocking = []
+        for ix in t.indexes:
+            where_fields: list[str] = []
+            if ix.where is not None:
+                walk_filter_expr_fields(ix.where, where_fields.append)
+            if (
+                d.field in ix.fields
+                or (ix.vector is not None and d.field in ix.vector.filter_fields)
+                or d.field in where_fields
+            ):
+                blocking.append(ix.name)
         if blocking:
             names = "', '".join(blocking)
             raise RtDbError(

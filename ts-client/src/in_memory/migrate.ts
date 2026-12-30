@@ -31,6 +31,7 @@ import {
   filterContainsOlderThan,
   indexColumnType,
   isInt64String,
+  walkFilterExprFields,
   walkValueExprFields,
 } from "./validate.js";
 
@@ -940,8 +941,20 @@ function applyDropFieldDirective(
   }
   // Server `migrate::apply_drop_field`: an index that names the field must be
   // dropped first.
+  const predicateReads = (where: FilterExpr): boolean => {
+    let reads = false;
+    walkFilterExprFields(where, (f) => {
+      if (f === d.field) reads = true;
+    });
+    return reads;
+  };
   const blocking = (t.indexes ?? [])
-    .filter((ix) => ix.fields.includes(d.field) || ix.vector?.filterFields?.includes(d.field))
+    .filter(
+      (ix) =>
+        ix.fields.includes(d.field) ||
+        ix.vector?.filterFields?.includes(d.field) ||
+        (ix.where !== undefined && predicateReads(ix.where)),
+    )
     .map((ix) => ix.name);
   if (blocking.length > 0) {
     throw new RtDbError(

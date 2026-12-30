@@ -1311,7 +1311,14 @@ private func applyDropFieldDirective(
     // Server `migrate::apply_drop_field`: an index that names the field must
     // be dropped first.
     let blocking = (planned.tables[table]?.indexes ?? [])
-        .filter { $0.fields.contains(field) || $0.vector?.filterFields.contains(field) == true }
+        .filter { index in
+            var reads = false
+            if let predicate = index.whereClause {
+                walkFilterExprFieldNames(predicate) { reads = reads || $0 == field }
+            }
+            return reads || index.fields.contains(field)
+                || index.vector?.filterFields.contains(field) == true
+        }
         .map(\.name)
     if !blocking.isEmpty {
         throw RtDbError(

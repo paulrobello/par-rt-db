@@ -1,0 +1,55 @@
+{
+  "name": "migrate-drop-field-index-where-rejected",
+  "$comment": "dropField of a field a partial index predicate reads is BAD_REQUEST.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "k": {
+            "type": "string"
+          },
+          "st": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "u",
+            "fields": [
+              "k"
+            ],
+            "unique": true,
+            "where": {
+              "op": "eq",
+              "field": "st",
+              "value": "on"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "k": "a",
+      "st": "on"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "dropField",
+          "table": "items",
+          "field": "st"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

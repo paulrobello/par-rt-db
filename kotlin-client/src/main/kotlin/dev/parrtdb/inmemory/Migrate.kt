@@ -306,7 +306,12 @@ private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: S
         }
     }
     // Server migrate::apply_drop_field: an index that names the field must be dropped first.
-    val blocking = td.indexes.filter { field in it.fields || it.vector?.filterFields?.contains(field) == true }
+    val blocking =
+        td.indexes.filter { ix ->
+            var reads = false
+            ix.whereClause?.let { pred -> walkFilterExprFieldNames(pred) { reads = reads || it == field } }
+            reads || field in ix.fields || ix.vector?.filterFields?.contains(field) == true
+        }
     if (blocking.isNotEmpty()) {
         throw badRequest("drop index '${blocking.joinToString("', '") { it.name }}' before dropping field '$table.$field'")
     }

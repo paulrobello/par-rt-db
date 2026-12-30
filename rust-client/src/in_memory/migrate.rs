@@ -354,6 +354,13 @@ impl InMemoryRtDbClient {
                         .vector
                         .as_ref()
                         .is_some_and(|v| v.filter_fields.iter().any(|f| f == field))
+                    || ix.r#where.as_ref().is_some_and(|pred| {
+                        let mut reads = false;
+                        crate::value_expr::walk_filter_expr_fields(pred, &mut |f| {
+                            reads |= f == field;
+                        });
+                        reads
+                    })
             })
             .map(|ix| ix.name.as_str())
             .collect();

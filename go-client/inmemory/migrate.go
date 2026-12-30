@@ -710,7 +710,11 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 	// dropped first.
 	var blocking []string
 	for _, ix := range td.Indexes {
-		if slices.Contains(ix.Fields, field) || (ix.Vector != nil && slices.Contains(ix.Vector.FilterFields, field)) {
+		reads := false
+		if ix.WhereClause != nil {
+			walkFilterExprFieldNames(ix.WhereClause, func(name string) { reads = reads || name == field })
+		}
+		if reads || slices.Contains(ix.Fields, field) || (ix.Vector != nil && slices.Contains(ix.Vector.FilterFields, field)) {
 			blocking = append(blocking, ix.Name)
 		}
 	}
