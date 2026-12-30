@@ -90,7 +90,7 @@ func executeQuery(s *Store, q *wire.Query, table *TableDef) (wire.JSONValue, err
 		return executeVectorSearchTerminal(s, q, q.VectorSearch, table)
 	}
 	if q.HybridSearch != nil {
-		return executeHybridSearchTerminal(s, q, q.HybridSearch)
+		return executeHybridSearchTerminal(s, q, q.HybridSearch, table)
 	}
 	if q.Search != nil {
 		return executeSearchTerminal(s, q, q.Search, table)

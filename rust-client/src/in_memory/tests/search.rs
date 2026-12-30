@@ -658,7 +658,7 @@ async fn query_vector_search_returns_empty_array_stub() {
     // terminal (including `take`) — unlike `search`, vectorSearch carries
     // its own `limit`. So the bare-stub path is exercised without a
     // trailing terminal.
-    let c = new_client();
+    let c = vector_client();
     let v = c
         .run::<Vec<Value>>(
             &TableQuery::new("items")
@@ -698,7 +698,7 @@ async fn query_vector_search_with_filter_returns_empty_after_narrowing() {
     // carried `filter` (a `FilterExpr`) is still validated and run through
     // `matches_filter` on the (empty) candidate set, exercising the same
     // narrowing path as the `search` terminal.
-    let c = new_client();
+    let c = vector_client();
     let v = c
         .run::<Vec<Value>>(
             &TableQuery::new("items")
@@ -724,7 +724,7 @@ async fn query_vector_search_with_unknown_filter_field_is_bad_request() {
     // The vector-search filter runs through `validate_filter` against the
     // table's declared fields, so an unknown field surfaces as BadRequest
     // before the (stub) result is returned.
-    let c = new_client();
+    let c = vector_client();
     let err = c
         .run::<Vec<Value>>(
             &TableQuery::new("items")

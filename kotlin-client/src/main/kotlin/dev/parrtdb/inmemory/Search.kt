@@ -250,8 +250,32 @@ internal fun executeSearchTerminal(s: Store, q: Query, search: SearchQuery, tabl
     return JsonArray(result)
 }
 
+private const val vectorSearchMaxLimit = 256
+
+private fun requireVectorIndex(table: TableDef, name: String): IndexDef =
+    table.indexes.firstOrNull { it.name == name && it.vector != null } ?: throw bad("vector index '$name' not found")
+
+/** The server's query-vector length check; [terminal] and [noun] are its wording. */
+private fun requireDimensions(terminal: String, length: Int, index: IndexDef, noun: String) {
+    val dimensions = index.vector?.dimensions
+    if (length != dimensions) {
+        throw bad("$terminal vector length $length != $noun '${index.name}' dimensions $dimensions")
+    }
+}
+
+private fun checkHybridVector(table: TableDef, hybrid: HybridSearchQuery) {
+    val index = hybrid.vectorIndex?.let { requireVectorIndex(table, it) }
+        ?: table.indexes.firstOrNull { it.vector != null }
+        ?: throw bad("hybrid search requires both a search index and a vector index on the table")
+    requireDimensions("hybridSearch", hybrid.vector.size, index, "vector index")
+    if (hybrid.limit > maxTake) throw bad("hybridSearch limit exceeds maximum of $maxTake")
+}
+
 /** Every live doc is a candidate narrowed by the carried filter and capped at limit. */
 internal fun executeVectorSearchTerminal(s: Store, q: Query, vector: VectorSearchQuery, table: TableDef): JsonElement {
+    val index = requireVectorIndex(table, vector.index)
+    requireDimensions("vectorSearch", vector.vector.size, index, "index")
+    if (vector.limit !in 1..vectorSearchMaxLimit) throw bad("vectorSearch limit must be 1..=$vectorSearchMaxLimit")
     vector.filter?.let { validateFilterExpr(it, table) }
     var rows = allDocs(s, q.table)
     vector.filter?.let { rows = filterDocs(rows, it, table.fields) }
@@ -263,8 +287,9 @@ internal fun executeVectorSearchTerminal(s: Store, q: Query, vector: VectorSearc
 }
 
 /** Over-approximates the fused rank; a paginated hybrid returns an empty page. */
-internal fun executeHybridSearchTerminal(s: Store, q: Query, hybrid: HybridSearchQuery): JsonElement {
+internal fun executeHybridSearchTerminal(s: Store, q: Query, hybrid: HybridSearchQuery, table: TableDef): JsonElement {
     validateQueryText("hybridSearch", hybrid.query)
+    checkHybridVector(table, hybrid)
     q.paginate?.let { return paginateRanked(it, emptyList(), true) }
     return JsonArray(allDocs(s, q.table).take(hybrid.limit.coerceAtLeast(0)))
 }

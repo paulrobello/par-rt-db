@@ -1,0 +1,58 @@
+{
+  "name": "error-hybrid-search-vector-length",
+  "$comment": "A hybridSearch vector whose length differs from the vector index dimensions is refused.",
+  "schema": {
+    "tables": {
+      "d": {
+        "fields": {
+          "s": {
+            "type": "string"
+          },
+          "v": {
+            "type": "optional",
+            "inner": {
+              "type": "vector",
+              "dimensions": 2
+            }
+          }
+        },
+        "indexes": [
+          {
+            "name": "fts",
+            "fields": [
+              "s"
+            ],
+            "search": true
+          },
+          {
+            "name": "ve",
+            "fields": [
+              "v"
+            ],
+            "vector": {
+              "dimensions": 2
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "query": {
+      "table": "d",
+      "hybridSearch": {
+        "query": "a",
+        "vector": [
+          1
+        ],
+        "limit": 5
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

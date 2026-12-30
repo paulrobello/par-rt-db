@@ -18,12 +18,14 @@ internal object BSupport {
                     "big" to FieldType("int64"),
                     "owner" to FieldType("optional", inner = FieldType("id", table = "owners")),
                     "tags" to FieldType("array", inner = FieldType("id", table = "owners")),
+                    "embedding" to FieldType("optional", inner = FieldType("vector", dimensions = 1)),
                 ),
             indexes =
                 listOf(
                     IndexDef("by_status_score", listOf("status", "score")),
                     IndexDef("by_status_big", listOf("status", "big")),
                     IndexDef("by_content", listOf("name"), search = true, trgm = true),
+                    IndexDef("v", listOf("embedding"), vector = VectorIndexSpec(1)),
                 ),
         )
 

@@ -62,7 +62,7 @@ private fun executeQuery(s: Store, q: Query, table: TableDef): JsonElement {
         return if (row == null || row.deletedAt != null) JsonNull else mergeDoc(row)
     }
     q.vectorSearch?.let { return executeVectorSearchTerminal(s, q, it, table) }
-    q.hybridSearch?.let { return executeHybridSearchTerminal(s, q, it) }
+    q.hybridSearch?.let { return executeHybridSearchTerminal(s, q, it, table) }
     q.search?.let { return executeSearchTerminal(s, q, it, table) }
 
     val plan = prepareScan(q, table, hasRange)

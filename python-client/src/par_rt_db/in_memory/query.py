@@ -651,6 +651,44 @@ def _int64_group_key(pg: _PgType, value: Any) -> Any:
     return value
 
 
+_VECTOR_SEARCH_MAX_LIMIT = 256
+
+
+def _require_vector_index(table_def: TableDef, name: str) -> IndexDef:
+    for index in table_def.indexes:
+        if index.name == name and index.vector is not None:
+            return index
+    raise RtDbError(ErrorCode.BAD_REQUEST, f"vector index '{name}' not found")
+
+
+def _require_dimensions(terminal: str, vector: list[float], index: IndexDef, noun: str) -> None:
+    """The server's query-vector length check; ``terminal`` and ``noun`` are its
+    wording."""
+    assert index.vector is not None
+    if len(vector) != index.vector.dimensions:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"{terminal} vector length {len(vector)} != {noun} '{index.name}' "
+            f"dimensions {index.vector.dimensions}",
+        )
+
+
+def _check_hybrid_vector(table_def: TableDef, hybrid: Any) -> None:
+    if hybrid.vector_index is not None:
+        index = _require_vector_index(table_def, hybrid.vector_index)
+    else:
+        found = next((i for i in table_def.indexes if i.vector is not None), None)
+        if found is None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                "hybrid search requires both a search index and a vector index on the table",
+            )
+        index = found
+    _require_dimensions("hybridSearch", hybrid.vector, index, "vector index")
+    if hybrid.limit > MAX_TAKE:
+        raise RtDbError(ErrorCode.BAD_REQUEST, f"hybridSearch limit exceeds maximum of {MAX_TAKE}")
+
+
 def _validate_query_text(terminal: str, text: str) -> None:
     """The text checks ``search`` and ``hybridSearch`` share; ``terminal``
     opens the message."""
@@ -1077,7 +1115,7 @@ class _QueryEngine(_Core):
             )
         if q.hybrid_search is not None:
             return _project_ranked_result(
-                _expand(self._execute_hybrid_search_terminal(q, eq, has_range)), fields
+                _expand(self._execute_hybrid_search_terminal(q, table_def, eq, has_range)), fields
             )
 
         plan = _prepare_scan(q, table_def, eq, has_range)
@@ -1197,6 +1235,13 @@ class _QueryEngine(_Core):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 "vectorSearch cannot be combined with any other terminal",
+            )
+        vector_index = _require_vector_index(table_def, q.vector_search.index)
+        _require_dimensions("vectorSearch", q.vector_search.vector, vector_index, "index")
+        if not 1 <= q.vector_search.limit <= _VECTOR_SEARCH_MAX_LIMIT:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"vectorSearch limit must be 1..={_VECTOR_SEARCH_MAX_LIMIT}",
             )
         if q.vector_search.filter is not None:
             _validate_filter(q.vector_search.filter, table_def)
@@ -1482,7 +1527,9 @@ class _QueryEngine(_Core):
         limit = q.take if q.take is not None else MAX_TAKE
         return [_merge_doc(row) for _score, row in scored[:limit]]
 
-    def _execute_hybrid_search_terminal(self, q: Query, eq: list[Any], has_range: bool) -> Any:
+    def _execute_hybrid_search_terminal(
+        self, q: Query, table_def: TableDef, eq: list[Any], has_range: bool
+    ) -> Any:
         """``hybridSearch`` terminal.
 
         Lift of the former inline ``if q.hybrid_search is not None:`` arm of
@@ -1513,6 +1560,7 @@ class _QueryEngine(_Core):
                 "hybridSearch cannot be combined with any other terminal",
             )
         _validate_query_text("hybridSearch", q.hybrid_search.query)
+        _check_hybrid_vector(table_def, q.hybrid_search)
         if q.paginate is not None:
             # ENH-030: RRF ranking is not modeled, so the unpaginated stub has
             # no rows — a paginated hybridSearch is therefore an empty PAGE

@@ -693,7 +693,9 @@ private func executeQueryUnprojected(
     }
 
     if let hybrid = query.hybridSearch {
-        return try executeHybridSearchTerminal(query, text: hybrid.query, eq: eq, hasRange: hasRange)
+        return try executeHybridSearchTerminal(
+            query, hybrid: hybrid, tableDef: tableDef, eq: eq, hasRange: hasRange
+        )
     }
 
     if let search = query.search {
@@ -990,6 +992,43 @@ private func executeGetTerminal(
 }
 
 // swiftlint:disable function_parameter_count
+private let vectorSearchMaxLimit: UInt32 = 256
+
+private func requireVectorIndex(_ tableDef: TableDef, _ name: String) throws -> IndexDef {
+    guard let index = (tableDef.indexes ?? []).first(where: { $0.name == name && $0.vector != nil }) else {
+        throw RtDbError(code: .badRequest, message: "vector index '\(name)' not found")
+    }
+    return index
+}
+
+/// The server's query-vector length check; `terminal` and `noun` are its wording.
+private func requireDimensions(_ terminal: String, _ length: Int, _ index: IndexDef, _ noun: String) throws {
+    let dimensions = Int(index.vector?.dimensions ?? 0)
+    if length != dimensions {
+        throw RtDbError(
+            code: .badRequest,
+            message: "\(terminal) vector length \(length) != \(noun) '\(index.name)' dimensions \(dimensions)"
+        )
+    }
+}
+
+private func checkHybridVector(_ tableDef: TableDef, _ hybrid: HybridSearchQuery) throws {
+    let found = try hybrid.vectorIndex.map { try requireVectorIndex(tableDef, $0) }
+        ?? (tableDef.indexes ?? []).first(where: { $0.vector != nil })
+    guard let index = found else {
+        throw RtDbError(
+            code: .badRequest,
+            message: "hybrid search requires both a search index and a vector index on the table"
+        )
+    }
+    try requireDimensions("hybridSearch", hybrid.vector.count, index, "vector index")
+    if hybrid.limit > InMemoryLimits.maxTake {
+        throw RtDbError(
+            code: .badRequest, message: "hybridSearch limit exceeds maximum of \(InMemoryLimits.maxTake)"
+        )
+    }
+}
+
 /// `vectorSearch` terminal (query.ts `executeVectorSearchTerminal`):
 /// filter-narrowed candidates — the in-memory engine does not rank by vector
 /// distance; rows return in insertion order as a deterministic stand-in.
@@ -1011,11 +1050,10 @@ private func executeVectorSearchTerminal(
             message: "vectorSearch cannot be combined with any other terminal"
         )
     }
-    guard (tableDef.indexes ?? []).contains(where: { $0.name == vectorSearch.index && $0.vector != nil })
-    else {
-        throw RtDbError(
-            code: .badRequest, message: "vector index '\(vectorSearch.index)' not found"
-        )
+    let vectorIndex = try requireVectorIndex(tableDef, vectorSearch.index)
+    try requireDimensions("vectorSearch", vectorSearch.vector.count, vectorIndex, "index")
+    if vectorSearch.limit < 1 || vectorSearch.limit > vectorSearchMaxLimit {
+        throw RtDbError(code: .badRequest, message: "vectorSearch limit must be 1..=\(vectorSearchMaxLimit)")
     }
     // Validate the vector-search-level filter once (server compile_filter).
     if let filter = vectorSearch.filter {
@@ -1087,7 +1125,7 @@ private func validateQueryText(_ terminal: String, _ text: String) throws {
 /// in-memory engine returns an empty result (no ts_rank + vector distance
 /// fusion) rather than silently misranking.
 private func executeHybridSearchTerminal(
-    _ query: Query, text: String, eq: [JSONValue], hasRange: Bool
+    _ query: Query, hybrid: HybridSearchQuery, tableDef: TableDef, eq: [JSONValue], hasRange: Bool
 ) throws -> JSONValue {
     let combined = query.index != nil || !eq.isEmpty || hasRange || query.order != nil
         || query.unique || query.first || query.count || query.distinct
@@ -1099,7 +1137,8 @@ private func executeHybridSearchTerminal(
             message: "hybridSearch cannot be combined with any other terminal"
         )
     }
-    try validateQueryText("hybridSearch", text)
+    try validateQueryText("hybridSearch", hybrid.query)
+    try checkHybridVector(tableDef, hybrid)
     // ENH-030: `paginate` composes, but there is nothing to page — this engine
     // fuses no ranking, so every page of an empty result is an empty page, and
     // an empty page is by definition the last one (no `nextCursor`).

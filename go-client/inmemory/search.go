@@ -4,7 +4,9 @@
 package inmemory
 
 import (
+	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
@@ -501,11 +503,77 @@ func filterDocs(rows wire.Array, expr wire.FilterExpr, fields map[string]FieldTy
 	return out
 }
 
+const vectorSearchMaxLimit = 256
+
+// requireVectorIndex returns the named vector index of table.
+func requireVectorIndex(table *TableDef, name string) (*IndexDef, error) {
+	for i := range table.Indexes {
+		if table.Indexes[i].Name == name && table.Indexes[i].Vector != nil {
+			return &table.Indexes[i], nil
+		}
+	}
+	return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "vector index '"+name+"' not found")
+}
+
+// requireDimensions is the server's query-vector length check; terminal and
+// noun are its wording.
+func requireDimensions(terminal string, length int, index *IndexDef, noun string) error {
+	if length == index.Vector.Dimensions {
+		return nil
+	}
+	return rtdberrors.New(rtdberrors.CodeBadRequest, fmt.Sprintf(
+		"%s vector length %d != %s '%s' dimensions %d",
+		terminal, length, noun, index.Name, index.Vector.Dimensions))
+}
+
+// checkHybridVector resolves the named (or first) vector index and applies the
+// server's length and limit checks.
+func checkHybridVector(table *TableDef, hybrid *wire.HybridSearchQuery) error {
+	var index *IndexDef
+	if hybrid.VectorIndex != nil {
+		named, err := requireVectorIndex(table, *hybrid.VectorIndex)
+		if err != nil {
+			return err
+		}
+		index = named
+	} else {
+		for i := range table.Indexes {
+			if table.Indexes[i].Vector != nil {
+				index = &table.Indexes[i]
+				break
+			}
+		}
+	}
+	if index == nil {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"hybrid search requires both a search index and a vector index on the table")
+	}
+	if err := requireDimensions("hybridSearch", len(hybrid.Vector), index, "vector index"); err != nil {
+		return err
+	}
+	if hybrid.Limit > maxTake {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"hybridSearch limit exceeds maximum of "+strconv.Itoa(maxTake))
+	}
+	return nil
+}
+
 // executeVectorSearchTerminal over-approximates vector search: every live
 // doc is a candidate, narrowed by the carried filter, capped at limit. With
 // paginate the pool is sorted [created_at desc, id desc] first so the pages
 // are stable.
 func executeVectorSearchTerminal(s *Store, q *wire.Query, vector *wire.VectorSearchQuery, table *TableDef) (wire.JSONValue, error) {
+	index, err := requireVectorIndex(table, vector.Index)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDimensions("vectorSearch", len(vector.Vector), index, "index"); err != nil {
+		return nil, err
+	}
+	if vector.Limit < 1 || vector.Limit > vectorSearchMaxLimit {
+		return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+			"vectorSearch limit must be 1..="+strconv.Itoa(vectorSearchMaxLimit))
+	}
 	if vector.Filter != nil {
 		if err := validateFilterExpr(vector.Filter, table); err != nil {
 			return nil, err
@@ -537,8 +605,11 @@ func executeVectorSearchTerminal(s *Store, q *wire.Query, vector *wire.VectorSea
 // executeHybridSearchTerminal over-approximates the fused rank: every live
 // doc is a candidate capped at limit. A paginated hybrid returns an empty
 // page (no honest fused ordering exists in-memory).
-func executeHybridSearchTerminal(s *Store, q *wire.Query, hybrid *wire.HybridSearchQuery) (wire.JSONValue, error) {
+func executeHybridSearchTerminal(s *Store, q *wire.Query, hybrid *wire.HybridSearchQuery, table *TableDef) (wire.JSONValue, error) {
 	if err := validateQueryText("hybridSearch", hybrid.Query); err != nil {
+		return nil, err
+	}
+	if err := checkHybridVector(table, hybrid); err != nil {
 		return nil, err
 	}
 	if q.Paginate != nil {

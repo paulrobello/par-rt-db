@@ -1,0 +1,58 @@
+{
+  "name": "error-vector-search-wrong-length",
+  "$comment": "A vectorSearch vector whose length differs from the index dimensions is refused.",
+  "schema": {
+    "tables": {
+      "d": {
+        "fields": {
+          "s": {
+            "type": "string"
+          },
+          "v": {
+            "type": "optional",
+            "inner": {
+              "type": "vector",
+              "dimensions": 2
+            }
+          }
+        },
+        "indexes": [
+          {
+            "name": "fts",
+            "fields": [
+              "s"
+            ],
+            "search": true
+          },
+          {
+            "name": "ve",
+            "fields": [
+              "v"
+            ],
+            "vector": {
+              "dimensions": 2
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "query": {
+      "table": "d",
+      "vectorSearch": {
+        "index": "ve",
+        "vector": [
+          1
+        ],
+        "limit": 5
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

@@ -49,7 +49,7 @@ def _id_of(res: StepResult) -> str:
     return str(res.model_dump()["id"])
 
 
-def _test_schema() -> Any:
+def _test_schema(*, vector: bool = False) -> Any:
     """The ``items`` schema mirrored from the Rust/TS harnesses."""
     return (
         Schema.builder()
@@ -67,6 +67,19 @@ def _test_schema() -> Any:
                 # tests need a real search surface (the shared prologue rejects
                 # btree names for both modes, as the server does).
                 .search_index("search_name", ["name"])
+            )
+            if not vector
+            else (
+                tb.field("name", t.string())
+                .field("status", t.string())
+                .field("order", t.number())
+                .field("note", t.optional(t.string()))
+                .field("embedding", t.optional(t.vector(2)))
+                .index("by_name", ["name"])
+                .index("by_status", ["status"])
+                .index("by_status_and_order", ["status", "order"])
+                .search_index("search_name", ["name"])
+                .vector_index("vec", "embedding", 2)
             ),
         )
         .build()
@@ -1117,6 +1130,27 @@ def _new_search_client() -> InMemoryRtDbClient:
     return c
 
 
+def _notes_vector_schema() -> Any:
+    """The ``notes`` schema of ``_new_search_client`` plus a vector index."""
+    return (
+        Schema.builder()
+        .table(
+            "notes",
+            lambda tb: (
+                tb.field("title", t.string())
+                .field("body", t.string())
+                .field("status", t.string())
+                .field("embedding", t.optional(t.vector(2)))
+                .search_index("search_all", ["title", "body"])
+                .trgm()
+                .index("by_status", ["status"])
+                .vector_index("vec", "embedding", 2)
+            ),
+        )
+        .build()
+    )
+
+
 def _seed_trgm_rows(c: InMemoryRtDbClient) -> None:
     # Four notes; trgm scores for query "conv" (len 4) annotated per row —
     # score = 4 / len(matching field), max across the index's two fields:
@@ -1464,6 +1498,7 @@ def test_vector_search_filter_narrows_the_candidate_set() -> None:
     from par_rt_db.wire import FilterExpr
 
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)  # a/todo/2, b/todo/1, c/done/3
     flt = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "status", "value": "todo"})
     docs = c.run_query(
@@ -1495,6 +1530,7 @@ def test_vector_search_filter_rejects_unknown_field() -> None:
     from par_rt_db.wire import FilterExpr
 
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)
     flt = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "nope", "value": 1})
     with pytest.raises(RtDbError) as ei:
@@ -1670,6 +1706,7 @@ def test_vector_search_paginate_bounds_the_pool_by_limit() -> None:
     # candidate set ordered by the tie-breakers (created_at desc, id desc) and
     # cut to `limit` — `numItems` then slices that pool into pages.
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)  # a, b, c inserted in that order (created_at ascends)
 
     def q(cursor: str | None, n: int, limit: int = 5) -> Query:
@@ -1705,6 +1742,7 @@ def test_vector_search_paginate_applies_the_terminal_filter() -> None:
     from par_rt_db.wire import FilterExpr
 
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)  # a/todo, b/todo, c/done
     flt = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "status", "value": "todo"})
     page = c.run_query(
@@ -1722,6 +1760,7 @@ def test_hybrid_search_paginate_returns_an_empty_page() -> None:
     # paginated hybridSearch is an empty PAGE with no cursor to mint.
     c = _new_search_client()
     _seed_ranked_notes(c)
+    c.push_schema(_notes_vector_schema())
     page = c.run_query(
         TableQuery("notes").hybrid_search("task", [1.0, 0.0], limit=5).paginate(num_items=2).build()
     )

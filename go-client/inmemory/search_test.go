@@ -11,8 +11,29 @@ import (
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
 
+// vectorTestSchema is testSchema plus a vector index on items.
+func vectorTestSchema() wire.JSONValue {
+	return buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("items", func(t *dsl.TableBuilder) {
+			t.Field("name", dsl.Str()).
+				Field("status", dsl.Str()).
+				Field("order", dsl.Num()).
+				Field("note", dsl.Optional(dsl.Str())).
+				Field("embedding", dsl.Optional(dsl.VectorF(2))).
+				Index("by_name", "name").
+				Index("by_status", "status").
+				Index("by_status_and_order", "status", "order").
+				SearchIndex("by_content", "", "name").Trgm().
+				VectorIndex("by_embedding", "embedding", 2, nil, "")
+		})
+	})
+}
+
 func searchStore(t *testing.T) *Store {
 	s := newTestStore(t)
+	if err := s.PushSchema(vectorTestSchema()); err != nil {
+		t.Fatalf("push vector schema: %v", err)
+	}
 	seedRow(t, s, "items", 100, docObj("name", "alpha document here", "status", "todo", "order", int64(1)))
 	seedRow(t, s, "items", 200, docObj("name", "beta paper alpha", "status", "todo", "order", int64(2)))
 	seedRow(t, s, "items", 300, docObj("name", "gamma unrelated", "status", "todo", "order", int64(3)))
@@ -187,21 +208,21 @@ func TestSearchErrors(t *testing.T) {
 func TestVectorSearchNarrowsByFilterAndLimit(t *testing.T) {
 	s := searchStore(t)
 	v := mustEval(t, s, wire.Query{Table: "items", VectorSearch: &wire.VectorSearchQuery{
-		Index: "by_content", Vector: []float32{0.1, 0.2}, Limit: 2,
+		Index: "by_embedding", Vector: []float32{0.1, 0.2}, Limit: 2,
 	}})
 	if got := names(v); len(got) != 2 {
 		t.Fatalf("vector limit: %v", got)
 	}
 	f := dsl.Eq("status", wire.String("todo"))
 	v = mustEval(t, s, wire.Query{Table: "items", VectorSearch: &wire.VectorSearchQuery{
-		Index: "by_content", Vector: []float32{0.1, 0.2}, Limit: 2, Filter: f,
+		Index: "by_embedding", Vector: []float32{0.1, 0.2}, Limit: 2, Filter: f,
 	}})
 	if got := names(v); len(got) != 2 {
 		t.Fatalf("vector filtered: %v", got)
 	}
 	skip := dsl.Eq("status", wire.String("nope"))
 	v = mustEval(t, s, wire.Query{Table: "items", VectorSearch: &wire.VectorSearchQuery{
-		Index: "by_content", Vector: []float32{0.1, 0.2}, Limit: 2, Filter: skip,
+		Index: "by_embedding", Vector: []float32{0.1, 0.2}, Limit: 2, Filter: skip,
 	}})
 	if got := names(v); len(got) != 0 {
 		t.Fatalf("vector filter should empty the set: %v", got)
@@ -211,13 +232,13 @@ func TestVectorSearchNarrowsByFilterAndLimit(t *testing.T) {
 func TestHybridSearchCapsAndPaginatesEmpty(t *testing.T) {
 	s := searchStore(t)
 	v := mustEval(t, s, wire.Query{Table: "items", HybridSearch: &wire.HybridSearchQuery{
-		Query: "alpha", Vector: []float32{0.1}, Limit: 1,
+		Query: "alpha", Vector: []float32{0.1, 0.2}, Limit: 1,
 	}})
 	if got := names(v); len(got) != 1 {
 		t.Fatalf("hybrid limit: %v", got)
 	}
 	v = mustEval(t, s, wire.Query{Table: "items", Paginate: &wire.Paginate{NumItems: 5},
-		HybridSearch: &wire.HybridSearchQuery{Query: "alpha", Vector: []float32{0.1}, Limit: 5}})
+		HybridSearch: &wire.HybridSearchQuery{Query: "alpha", Vector: []float32{0.1, 0.2}, Limit: 5}})
 	obj := v.(wire.Object)
 	if docs := obj["docs"].(wire.Array); len(docs) != 0 {
 		t.Fatalf("paginated hybrid must be empty: %v", docs)
