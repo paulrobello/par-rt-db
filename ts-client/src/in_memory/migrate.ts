@@ -857,6 +857,30 @@ function applyRenameFieldDirective(
   return { report: { op: "renameField", affectedRows: affected }, table: d.table };
 }
 
+/** `ty` with every `id` reference to `from`, at any depth, renamed to `to`. */
+function renameIdRefs(ty: FieldTypeJson, from: string, to: string): FieldTypeJson {
+  const walk = (inner: FieldTypeJson) => renameIdRefs(inner, from, to);
+  switch (ty.type) {
+    case "id":
+      return ty.table === from ? { ...ty, table: to } : ty;
+    case "optional":
+      return { ...ty, inner: walk(ty.inner) };
+    case "array":
+      return { ...ty, element: walk(ty.element) };
+    case "record":
+      return { ...ty, value: walk(ty.value) };
+    case "union":
+      return { ...ty, variants: ty.variants.map(walk) };
+    case "object":
+      return {
+        ...ty,
+        fields: Object.fromEntries(Object.entries(ty.fields).map(([k, v]) => [k, walk(v)])),
+      };
+    default:
+      return ty;
+  }
+}
+
 function applyRenameTableDirective(
   planned: SchemaJson,
   d: RenameTableDirective,
@@ -870,12 +894,11 @@ function applyRenameTableDirective(
     throw new RtDbError("BAD_REQUEST", `renamed table '${d.from}' does not exist`);
   }
   delete planned.tables[d.from];
-  // Id references to `from` in other tables follow the rename.
-  for (const other of Object.values(planned.tables)) {
+  // Id references to `from` follow the rename, the renamed table's own
+  // included.
+  for (const other of [...Object.values(planned.tables), def]) {
     for (const [fname, ftype] of Object.entries(other.fields)) {
-      if (ftype.type === "id" && ftype.table === d.from) {
-        other.fields[fname] = { type: "id", table: d.to };
-      }
+      other.fields[fname] = renameIdRefs(ftype, d.from, d.to);
     }
   }
   planned.tables[d.to] = def;

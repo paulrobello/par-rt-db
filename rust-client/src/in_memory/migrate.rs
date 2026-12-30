@@ -179,21 +179,21 @@ impl InMemoryRtDbClient {
                 format!("rename target table '{to}' already exists"),
             ));
         }
-        let def = planned.tables.remove(from).ok_or_else(|| {
+        let mut def = planned.tables.remove(from).ok_or_else(|| {
             RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("renamed table '{from}' does not exist"),
             )
         })?;
-        // Id references to `from` in other tables follow the rename.
-        for other in planned.tables.values_mut() {
-            for ft in other.fields.values_mut() {
-                if let FieldType::Id { table, .. } = ft
-                    && table == from
-                {
-                    *table = to.to_string();
-                }
-            }
+        // Id references to `from` follow the rename, the renamed table's own
+        // included.
+        for ft in planned
+            .tables
+            .values_mut()
+            .chain(std::iter::once(&mut def))
+            .flat_map(|t| t.fields.values_mut())
+        {
+            rename_id_refs(ft, from, to);
         }
         planned.tables.insert(to.to_string(), def);
         // Rename the live doc keys `(from, id)` → `(to, id)`.
@@ -536,6 +536,24 @@ impl InMemoryRtDbClient {
             ErrorCode::BadRequest,
             format!("evalExpr unsupported in-memory (table '{table}')"),
         ))
+    }
+}
+
+/// Rewrite `Id.table` from `from` to `to` at any depth, keeping `on_delete`.
+#[cfg(feature = "admin")]
+fn rename_id_refs(ty: &mut FieldType, from: &str, to: &str) {
+    match ty {
+        FieldType::Id { table, .. } if table == from => *table = to.to_string(),
+        FieldType::Optional { inner } => rename_id_refs(inner, from, to),
+        FieldType::Array { element } => rename_id_refs(element, from, to),
+        FieldType::Record { value } => rename_id_refs(value, from, to),
+        FieldType::Union { variants } => {
+            variants.iter_mut().for_each(|v| rename_id_refs(v, from, to));
+        }
+        FieldType::Object { fields } => {
+            fields.values_mut().for_each(|f| rename_id_refs(f, from, to));
+        }
+        _ => {}
     }
 }
 

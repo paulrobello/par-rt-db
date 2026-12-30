@@ -60,6 +60,22 @@ def _migrate_table_mut(schema: SchemaDef, table: str) -> TableDef:
     return t
 
 
+def _rename_id_refs(ty: Any, from_: str, to: str) -> None:
+    """Rewrite every ``id`` reference to ``from_``, at any depth, to ``to``."""
+    match ty:
+        case _FId():
+            if ty.table == from_:
+                ty.table = to
+        case _FOptional(inner=inner) | _FArray(element=inner) | _FRecord(value=inner):
+            _rename_id_refs(inner, from_, to)
+        case _FUnion(variants=variants):
+            for v in variants:
+                _rename_id_refs(v, from_, to)
+        case _FObject(fields=fields):
+            for v in fields.values():
+                _rename_id_refs(v, from_, to)
+
+
 def _cast_valid_for(cast: Cast, old_ty: Any) -> bool:
     """Mirror of ``server::migrate::cast_valid_for`` — true if ``cast`` can
     coerce from the ``old_ty`` field type."""
@@ -726,11 +742,11 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"renamed table '{d.from_}' does not exist",
             )
-        # Id references to `from_` in other tables follow the rename.
-        for other in planned.tables.values():
+        # Id references to `from_` follow the rename, the renamed table's own
+        # included.
+        for other in [*planned.tables.values(), def_]:
             for ft in other.fields.values():
-                if isinstance(ft, _FId) and ft.table == d.from_:
-                    ft.table = d.to
+                _rename_id_refs(ft, d.from_, d.to)
         planned.tables[d.to] = def_
         # Re-key the live doc store: (from_, id) → (to, id).
         keys_to_move = [k for k in self._docs if k[0] == d.from_]

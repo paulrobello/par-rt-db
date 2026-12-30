@@ -476,6 +476,33 @@ func renamedValueExpr(ve wire.ValueExpr, from, to string) wire.ValueExpr {
 	}
 }
 
+// renameIDRefs returns ty with every id reference to from, at any depth,
+// renamed to to.
+func renameIDRefs(ty FieldType, from, to string) FieldType {
+	if ty.Kind == "id" && ty.Table == from {
+		ty.Table = to
+	}
+	if ty.Inner != nil {
+		inner := renameIDRefs(*ty.Inner, from, to)
+		ty.Inner = &inner
+	}
+	if ty.Variants != nil {
+		variants := make([]FieldType, len(ty.Variants))
+		for i, v := range ty.Variants {
+			variants[i] = renameIDRefs(v, from, to)
+		}
+		ty.Variants = variants
+	}
+	if ty.Fields != nil {
+		fields := make(map[string]FieldType, len(ty.Fields))
+		for k, v := range ty.Fields {
+			fields[k] = renameIDRefs(v, from, to)
+		}
+		ty.Fields = fields
+	}
+	return ty
+}
+
 func applyRenameTable(s *Store, planned **SchemaDef, from, to string) (admin.DirectiveReport, string, error) {
 	if _, exists := (*planned).Tables[to]; exists || hasCaseTwin((*planned).Tables, from, to) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
@@ -487,21 +514,15 @@ func applyRenameTable(s *Store, planned **SchemaDef, from, to string) (admin.Dir
 			"renamed table '"+from+"' does not exist")
 	}
 	delete((*planned).Tables, from)
-	// Id references to `from` in other tables follow the rename (onDelete
-	// preserved — the rust engine's behavior).
-	var names []string
-	for name := range (*planned).Tables {
-		names = append(names, name)
+	// Id references to `from` follow the rename (onDelete preserved), the
+	// renamed table's own included.
+	tables := []*TableDef{def}
+	for _, td := range (*planned).Tables {
+		tables = append(tables, td)
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		td := (*planned).Tables[name]
+	for _, td := range tables {
 		for fieldName, fieldTy := range td.Fields {
-			if fieldTy.Kind == "id" && fieldTy.Table == from {
-				nt := fieldTy
-				nt.Table = to
-				td.Fields[fieldName] = nt
-			}
+			td.Fields[fieldName] = renameIDRefs(fieldTy, from, to)
 		}
 	}
 	(*planned).Tables[to] = def

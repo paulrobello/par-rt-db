@@ -203,18 +203,24 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
     return Applied(planned.withTable(table, updated), DirectiveReport("renameField", affected), table)
 }
 
+private fun renameIdRefs(ty: FieldType, from: String, to: String): FieldType =
+    ty.copy(
+        table = if (ty.kind == "id" && ty.table == from) to else ty.table,
+        inner = ty.inner?.let { renameIdRefs(it, from, to) },
+        variants = ty.variants.map { renameIdRefs(it, from, to) },
+        fields = ty.fields.mapValues { renameIdRefs(it.value, from, to) },
+    )
+
 private fun applyRenameTable(s: Store, planned: SchemaDef, from: String, to: String): Applied {
     if (to in planned.tables || hasCaseTwin(planned.tables.keys, from, to)) throw badRequest("rename target table '$to' already exists")
     val def = planned.tables[from] ?: throw badRequest("renamed table '$from' does not exist")
+    // Id references to `from` follow the rename (onDelete preserved), the renamed table's own included.
+    fun renamedRefs(td: TableDef) = td.copy(fields = LinkedHashMap(td.fields.mapValues { renameIdRefs(it.value, from, to) }))
     val tables = LinkedHashMap<String, TableDef>()
     for ((name, td) in planned.tables) {
-        if (name == from) continue
-        // Id references to `from` follow the rename (onDelete preserved).
-        val fields = LinkedHashMap<String, FieldType>()
-        for ((fn, fty) in td.fields) fields[fn] = if (fty.kind == "id" && fty.table == from) fty.copy(table = to) else fty
-        tables[name] = td.copy(fields = fields)
+        if (name != from) tables[name] = renamedRefs(td)
     }
-    tables[to] = def
+    tables[to] = renamedRefs(def)
     val keys = s.docs.keys.filter { it.table == from }
     for (key in keys) {
         val row = s.docs.remove(key) ?: continue

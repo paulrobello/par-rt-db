@@ -1216,6 +1216,28 @@ private func renamedValueExpr(_ ve: ValueExpr, _ from: String, _ to: String) -> 
 
 // swiftlint:enable cyclomatic_complexity
 
+private func renamedIdRefs(_ ty: FieldType, _ from: String, _ to: String) -> FieldType {
+    func walk(_ inner: FieldType) -> FieldType {
+        renamedIdRefs(inner, from, to)
+    }
+    switch ty {
+    case let .id(table, onDelete):
+        return .id(table: table == from ? to : table, onDelete: onDelete)
+    case let .optional(inner):
+        return .optional(inner: walk(inner))
+    case let .array(element):
+        return .array(element: walk(element))
+    case let .record(value):
+        return .record(value: walk(value))
+    case let .union(variants):
+        return .union(variants: variants.map(walk))
+    case let .object(fields):
+        return .object(fields: fields.mapValues(walk))
+    default:
+        return ty
+    }
+}
+
 private func applyRenameTableDirective(
     _ planned: inout SchemaDef, _ from: String, _ to: String, _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
@@ -1228,17 +1250,13 @@ private func applyRenameTableDirective(
     guard let def = planned.tables.removeValue(forKey: from) else {
         throw RtDbError(code: .badRequest, message: "renamed table '\(from)' does not exist")
     }
-    // Id references to `from` in other tables follow the rename. The onDelete
-    // action is preserved — the rust engine's behavior; the TS port's
-    // fresh-id rewrite silently drops it.
-    for name in Array(planned.tables.keys) {
-        for (fieldName, fieldTy) in planned.tables[name]?.fields ?? [:] {
-            if case let .id(refTable, onDelete) = fieldTy, refTable == from {
-                planned.tables[name]?.fields[fieldName] = .id(table: to, onDelete: onDelete)
-            }
-        }
-    }
     planned.tables[to] = def
+    // Id references to `from` follow the rename (onDelete preserved), the
+    // renamed table's own included.
+    for name in Array(planned.tables.keys) {
+        planned.tables[name]?.fields = (planned.tables[name]?.fields ?? [:])
+            .mapValues { renamedIdRefs($0, from, to) }
+    }
     store.moveTableRows(from: from, to: to)
     return (DirectiveReport(op: "renameTable", affectedRows: 0), to)
 }
