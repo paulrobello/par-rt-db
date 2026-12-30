@@ -35,7 +35,7 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
     };
     let mut entries = HashMap::from([((1, "a".into()), entry()), ((1, "b".into()), entry())]);
     let mut checks = 0;
-    let states = principal_liveness(&entries, |_, _| {
+    let states = principal_liveness(&entries.values().collect::<Vec<_>>(), |_, _| {
         checks += 1;
         std::future::ready(Err(RtDbError::internal("temporary")))
     })
@@ -52,7 +52,7 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
             .values()
             .all(|entry| !principal_may_push(entry, &states))
     );
-    let states = principal_liveness(&entries, |_, _| {
+    let states = principal_liveness(&entries.values().collect::<Vec<_>>(), |_, _| {
         std::future::ready(Err(RtDbError::unauthorized("revoked")))
     })
     .await;
@@ -95,7 +95,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
 
     // Transient: both retained (one shared check), but no push allowed.
     let mut checks = 0;
-    let states = session_liveness(&entries, |_| {
+    let states = session_liveness(&entries.values().collect::<Vec<_>>(), |_| {
         checks += 1;
         std::future::ready(Err(RtDbError::internal("temporary")))
     })
@@ -106,7 +106,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
     assert!(entries.values().all(|e| !session_may_push(e, &states)));
 
     // Dead: both removed.
-    let states = session_liveness(&entries, |_| {
+    let states = session_liveness(&entries.values().collect::<Vec<_>>(), |_| {
         std::future::ready(Err(RtDbError::unauthorized("revoked")))
     })
     .await;

@@ -1056,24 +1056,30 @@ impl SubscriptionManager {
 
         // One bounded-concurrency live lookup per credential, after queries and
         // before publication. No awaited lookups remain in the apply pass.
-        let principal_states = principal_liveness(&db_subs, |principal, admin| async move {
+        // Only what re-ran can push, so only its credentials are looked up.
+        let ran: Vec<_> = results
+            .iter()
+            .filter_map(|(key, ..)| db_subs.get_key_value(key))
+            .collect();
+        let ran_entries: Vec<&SubEntry> = ran.iter().map(|(_, entry)| *entry).collect();
+        let principal_states = principal_liveness(&ran_entries, |principal, admin| async move {
             crate::auth::push_still_authorized(pool, &principal, db, admin).await
         })
         .await;
-        apply_principal_liveness(&mut db_subs, &principal_states);
 
         // Session liveness (same bounded shape): a user session revoked by any
         // path — or expired — has its subscriptions dropped before publication,
         // closing the push hole the per-op checks can't reach (a stale fan-out
         // has no "next op"). Subs without a session hash (machine/system) are
         // unaffected.
-        let session_states = session_liveness(&db_subs, |hash| async move {
+        let session_states = session_liveness(&ran_entries, |hash| async move {
             crate::auth::session::session_fan_out_alive(pool, &hash).await
         })
         .await;
+        let token_scopes = token_scope(pool, &ran).await;
+        // A dead credential ends all of its subscriptions, re-run or not.
+        apply_principal_liveness(&mut db_subs, &principal_states);
         apply_session_liveness(&mut db_subs, &session_states);
-
-        let token_scopes = token_scope(pool, &db_subs).await;
         apply_token_scope(&mut db_subs, &token_scopes);
 
         // A write set can reach a non-owner replica before its schema cache
@@ -1299,6 +1305,49 @@ mod dirty_tests {
             ),
             "got {message:?}"
         );
+    }
+
+    /// Credentials are looked up only for the subscriptions a pass re-ran: a
+    /// revoked one survives a write that re-runs nothing and ends with the
+    /// first write that re-runs it.
+    #[tokio::test]
+    async fn a_write_that_reruns_nothing_checks_no_credential() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".to_string());
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        crate::db::bootstrap(&pool).await.unwrap();
+        let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+            "tables": {"agents": {"fields": {"name": {"type": "string"}}}}
+        }))
+        .unwrap();
+        let manager = SubscriptionManager::new();
+        let tx = crate::ws::Outbound::for_test();
+        let key = (1, "q".to_string());
+        manager.shard_insert("db").await.lock().await.insert(
+            key.clone(),
+            SubEntry {
+                query: serde_json::from_value(serde_json::json!({"table": "agents"})).unwrap(),
+                tx: tx.clone(),
+                slot: Arc::new(OutboundSlot::default()),
+                live: tx.live_share(0),
+                last: "[]".into(),
+                read_set: ReadSet::Table,
+                table_def: schema.tables.get("agents").cloned(),
+                principal_ctx: PrincipalCtx {
+                    session_hash: Some("no-such-session".into()),
+                    ..PrincipalCtx::bypass()
+                },
+                live_principal: None,
+            },
+        );
+        let mut write_set = WriteSet::default();
+        write_set.tables.insert("other".to_string());
+        manager.fan_out(&pool, "db", &schema, &write_set).await;
+        assert!(manager.holds("db", 1, "q").await);
+
+        write_set.tables.insert("agents".to_string());
+        manager.fan_out(&pool, "db", &schema, &write_set).await;
+        assert!(!manager.holds("db", 1, "q").await);
     }
 
     #[test]

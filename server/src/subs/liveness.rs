@@ -62,7 +62,7 @@ fn principal_key(entry: &SubEntry) -> Option<String> {
 /// (unauthorized/forbidden) is terminal; any other error is `Transient` and
 /// must not sever healthy subscribers.
 pub(super) async fn principal_liveness<F, Fut>(
-    entries: &DbSubs,
+    entries: &[&SubEntry],
     mut check: F,
 ) -> HashMap<String, HostLive>
 where
@@ -70,7 +70,7 @@ where
     Fut: std::future::Future<Output = Result<(), RtDbError>>,
 {
     let principals: HashMap<_, _> = entries
-        .values()
+        .iter()
         .filter_map(|entry| {
             Some((
                 principal_key(entry)?,
@@ -112,7 +112,7 @@ pub(super) fn principal_may_push(entry: &SubEntry, states: &HashMap<String, Host
 /// `Transient` suppresses nothing — a DB failure must not sever healthy
 /// subscriptions, mirroring `apply_principal_liveness`.
 pub(super) async fn session_liveness<F, Fut>(
-    entries: &DbSubs,
+    entries: &[&SubEntry],
     mut check: F,
 ) -> HashMap<String, HostLive>
 where
@@ -120,7 +120,7 @@ where
     Fut: std::future::Future<Output = Result<(), RtDbError>>,
 {
     let hashes: std::collections::HashSet<String> = entries
-        .values()
+        .iter()
         .filter_map(|entry| entry.principal_ctx.session_hash.clone())
         .collect();
     futures::stream::iter(hashes)
@@ -190,10 +190,13 @@ pub(super) struct TokenScope {
     unknown: bool,
 }
 
-pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
+pub(super) async fn token_scope(
+    pool: &PgPool,
+    entries: &[(&(ConnId, String), &SubEntry)],
+) -> TokenScope {
     let ids: Vec<String> = entries
-        .values()
-        .filter_map(machine_token_id)
+        .iter()
+        .filter_map(|(_, entry)| machine_token_id(entry))
         .collect::<HashSet<_>>()
         .into_iter()
         .map(str::to_string)
@@ -228,7 +231,7 @@ pub(super) async fn token_scope(pool: &PgPool, entries: &DbSubs) -> TokenScope {
     };
     let denied = entries
         .iter()
-        .filter_map(|(key, entry)| {
+        .filter_map(|&(key, entry)| {
             let token_id = machine_token_id(entry)?;
             let tables = live.get(token_id)?;
             // The allowlist left the base/lookup table, OR the owner scope the
