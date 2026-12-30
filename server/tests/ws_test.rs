@@ -4,12 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    admin_post, fresh_db, mint_user_session, spawn_app, test_state, test_state_with_rate_limits,
+    admin_post, background_guard, fresh_db, mint_user_session, spawn_app, test_state,
+    test_state_with_presence, test_state_with_rate_limits, wrap_test_db,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -39,10 +43,14 @@ async fn send_json(ws: &mut WsStream, msg: Value) {
         .expect("send frame");
 }
 
+/// The next text frame. The server's liveness Ping may arrive at any time.
 async fn recv_json(ws: &mut WsStream) -> Value {
-    match ws.next().await.expect("stream ended").expect("frame ok") {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Text(text) => break serde_json::from_str(&text).expect("parse json"),
+            Message::Ping(_) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
 }
 
@@ -592,6 +600,178 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
         "expected a protocolErr for exceeding the rate limit"
     );
     expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+/// Sends protocol pings, one more than the rate limit at a time, until a frame
+/// satisfies `is_refusal`. Another burst follows once the last one is answered,
+/// or after a silence longer than the limiter's window (PONGs can coalesce), so
+/// a server slower than the window gets more and, on a fast one, the close does
+/// not race unread input.
+async fn flood_pings_until(ws: &mut WsStream, is_refusal: fn(&Message) -> bool) -> Message {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let mut owed = 0;
+        loop {
+            if owed == 0 {
+                // A send fails once the server has closed: the refusal is
+                // then already on its way.
+                for _ in 0..201 {
+                    let _ = ws.feed(Message::Ping(Vec::new().into())).await;
+                }
+                let _ = ws.flush().await;
+                owed = 201;
+            }
+            let Ok(next) = tokio::time::timeout(Duration::from_secs(15), ws.next()).await else {
+                owed = 0;
+                continue;
+            };
+            match next.expect("stream ended").expect("frame ok") {
+                msg if is_refusal(&msg) => break msg,
+                Message::Pong(_) => owed -= 1,
+                Message::Ping(_) | Message::Text(_) => {}
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the flood was never refused")
+}
+
+/// Floods `/sync` with pings and expects the text flood's answer: the
+/// `error_type` frame, then `4400`.
+async fn expect_ping_flood_refused(ws: &mut WsStream, error_type: &str) {
+    let refusal = flood_pings_until(ws, |msg| matches!(msg, Message::Text(_))).await;
+    let Message::Text(text) = refusal else {
+        unreachable!()
+    };
+    let msg: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(msg["type"], json!(error_type));
+    assert_eq!(msg["error"]["message"], json!("rate limit exceeded"));
+    // Pongs already owed may still precede the close.
+    loop {
+        match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Pong(_) | Message::Ping(_) => {}
+            Message::Close(Some(frame)) => break assert_eq!(u16::from(frame.code), 4400),
+            other => panic!("expected a close frame with code 4400, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn protocol_ping_flood_is_rate_limited() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    expect_ping_flood_refused(&mut ws, "protocolErr").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protocol_ping_flood_before_auth_is_rate_limited() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let mut ws = ws_connect(addr).await;
+    expect_ping_flood_refused(&mut ws, "authErr").await;
+    Ok(())
+}
+
+fn fragment(payload: &str, op: Data, fin: bool) -> Message {
+    Message::Frame(Frame::message(
+        payload.as_bytes().to_vec(),
+        OpCode::Data(op),
+        fin,
+    ))
+}
+
+/// Starts a message it never finishes, then sends empty continuation frames
+/// until the server answers. Each frame spells its zero length the long way
+/// (14 bytes).
+async fn expect_fragment_flood_refused(mut ws: WsStream, error_type: &str) {
+    ws.send(fragment("{", Data::Text, false))
+        .await
+        .expect("send first fragment");
+    let MaybeTlsStream::Plain(tcp) = ws.get_mut() else {
+        panic!("plain stream expected");
+    };
+    let (mut read, mut write) = tcp.split();
+    let mut empty = vec![0x00, 0xff];
+    empty.extend_from_slice(&[0; 12]);
+    let batch = empty.repeat(4096);
+    let flood = async { while write.write_all(&batch).await.is_ok() {} };
+    let answer = async {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Ends with the close frame: opcode 8, a 2-byte payload, code 4400.
+        while !out.windows(4).any(|w| w == [0x88, 0x02, 0x11, 0x30]) {
+            let n = read.read(&mut buf).await.expect("read the refusal");
+            assert!(n > 0, "closed without a close frame");
+            out.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(300), async {
+        tokio::pin!(answer);
+        tokio::select! {
+            out = &mut answer => out,
+            () = flood => answer.await,
+        }
+    })
+    .await
+    .expect("the flood was never refused");
+    assert!(answer.contains(error_type), "{answer}");
+    assert!(answer.contains("rate limit exceeded"), "{answer}");
+}
+
+#[tokio::test]
+async fn fragment_flood_is_closed() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    // Without this the server must read faster than the bucket refills.
+    let _no_refill = rtdb_server::serve::stop_byte_meter_refill();
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    expect_fragment_flood_refused(ws, "protocolErr").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragment_flood_before_auth_is_closed() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    expect_fragment_flood_refused(ws_connect(addr).await, "authErr").await;
+    Ok(())
+}
+
+// The byte allowance is out of reach of a client inside the documented limits.
+#[tokio::test]
+async fn full_size_messages_inside_the_frame_rate_pass() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    let frame = padded_frame(64 * 1024);
+    let (head, tail) = frame.split_at(1000);
+    for i in 0..199 {
+        if i % 10 == 0 {
+            ws.feed(fragment(head, Data::Text, false)).await?;
+            ws.send(fragment(tail, Data::Continue, true)).await?;
+        } else {
+            send_raw(&mut ws, frame.clone()).await;
+        }
+        assert_eq!(recv_json(&mut ws).await["type"], json!("pong"), "{i}");
+    }
     Ok(())
 }
 
@@ -2625,5 +2805,430 @@ async fn patch_token_tables_updates_scope_in_place() -> anyhow::Result<()> {
 
     let resp = patch_token(addr, "does-not-exist", serde_json::json!([])).await;
     assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// The next text frame matching `pred`, skipping every other frame.
+async fn recv_until(ws: &mut WsStream, pred: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            match ws.next().await.expect("stream ended").expect("frame ok") {
+                Message::Text(text) => {
+                    let msg: Value = serde_json::from_str(&text).expect("json");
+                    if pred(&msg) {
+                        break msg;
+                    }
+                }
+                Message::Close(frame) => panic!("socket closed: {frame:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the expected frame never arrived")
+}
+
+/// Whether `msg` is a result of `q0` holding exactly `bodies`, all owned by `owner`.
+fn shows_notes(msg: &Value, owner: &str, bodies: &[&str]) -> bool {
+    let Some(rows) = msg["result"].as_array() else {
+        return false;
+    };
+    let mut got: Vec<&str> = rows.iter().filter_map(|r| r["body"].as_str()).collect();
+    got.sort_unstable();
+    got == bodies && rows.iter().all(|r| r["owner"] == json!(owner))
+}
+
+fn insert_note(mut_id: &str, body: &str) -> Value {
+    json!({"type": "mutate", "mutId": mut_id, "txn": {"steps": [
+        {"op": "insert", "table": "notes", "doc": {"body": body}}
+    ]}})
+}
+
+// r2-auth-01: an open socket follows its session through an anon-to-real merge.
+#[tokio::test]
+async fn open_sockets_are_promoted_by_an_anonymous_merge() -> anyhow::Result<()> {
+    let state = test_state_with_presence().await;
+    let _bg = background_guard(&state);
+    state
+        .background
+        .track(state.realtime.presence.run_flush_task());
+    let addr = spawn_app(state.clone()).await;
+
+    let db = wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, db.as_str()).await?;
+    let schema = serde_json::from_value(json!({"tables": {"notes": {
+        "fields": {"owner": {"type": "string"}, "body": {"type": "string"}},
+        "ownerField": "owner"
+    }}}))?;
+    rtdb_server::ddl::push_schema(&state.pool, db.as_str(), schema).await?;
+    sqlx::query("UPDATE rtdb_auth.databases SET anonymous_enabled = TRUE WHERE name = $1")
+        .bind(db.as_str())
+        .execute(&state.pool)
+        .await?;
+
+    let suffix = uuid::Uuid::now_v7().simple();
+    let anon = format!("u-promo-anon-{suffix}");
+    let real = format!("u-promo-real-{suffix}");
+    let anon_token = mint_user_session(&state.pool, &anon, &format!("{anon}@example.com")).await;
+    sqlx::query("UPDATE rtdb_auth.users SET anonymous = TRUE, email = NULL WHERE id = $1")
+        .bind(&anon)
+        .execute(&state.pool)
+        .await?;
+    let real_email = format!("{real}@example.com");
+    mint_user_session(&state.pool, &real, &real_email).await;
+    let add = admin_post(
+        addr,
+        "/admin/allowlist",
+        json!({"db": db.as_str(), "action": "add", "email": real_email}),
+    )
+    .await;
+    assert_eq!(add.status(), reqwest::StatusCode::OK);
+
+    let subscribe = json!({"type": "subscribe", "queryId": "q0", "query": {"table": "notes"}});
+    let mut active = ws_connect(addr).await;
+    send_json(
+        &mut active,
+        json!({"type": "auth", "token": anon_token, "db": db.as_str(), "protocolVersion": 3}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut active).await["type"], json!("authOk"));
+    send_json(&mut active, subscribe.clone()).await;
+    recv_until(&mut active, |m| m["queryId"] == json!("q0")).await;
+    send_json(&mut active, insert_note("m1", "d1")).await;
+    recv_until(&mut active, |m| shows_notes(m, &anon, &["d1"])).await;
+    send_json(&mut active, json!({"type": "presence", "room": "r"})).await;
+    recv_until(&mut active, |m| m["type"] == json!("presenceSnapshot")).await;
+
+    let mut idle = ws_connect(addr).await;
+    auth(&mut idle, &anon_token, db.as_str()).await;
+    send_json(&mut idle, subscribe).await;
+    recv_until(&mut idle, |m| shows_notes(m, &anon, &["d1"])).await;
+
+    rtdb_server::merge::merge_users(&state, &anon, &real).await?;
+
+    send_json(&mut active, insert_note("m2", "d2")).await;
+    // The reply, the held subscription and the presence member, in any order.
+    let (mut wrote, mut held, mut member) = (false, false, false);
+    while !(wrote && held && member) {
+        let msg = recv_until(&mut active, |_| true).await;
+        wrote |= msg["type"] == json!("mutateOk") && msg["mutId"] == json!("m2");
+        held |= shows_notes(&msg, &real, &["d1", "d2"]);
+        member |= msg["type"] == json!("presenceDelta")
+            && msg["stateChanged"][0]["user"]["userId"] == json!(real);
+    }
+
+    recv_until(&mut idle, |m| shows_notes(m, &real, &["d1", "d2"])).await;
+    Ok(())
+}
+
+/// Subscribes `marker`, a second live query that the same write changes.
+async fn subscribe_marker(ws: &mut WsStream, query: Value) {
+    send_json(
+        ws,
+        json!({"type": "subscribe", "queryId": "marker", "query": query}),
+    )
+    .await;
+    assert_eq!(recv_json(ws).await["queryId"], json!("marker"));
+}
+
+/// After a write: waits for the marker's push, so the fan-out pass has run,
+/// then expects no push for `q1` up to the pong.
+async fn expect_only_the_marker_pushed(ws: &mut WsStream) {
+    let mut marker = false;
+    let mut pinged = false;
+    loop {
+        let msg = recv_json(ws).await;
+        assert_ne!(msg["queryId"], json!("q1"), "the replaced query pushed");
+        marker |= msg["queryId"] == json!("marker");
+        if marker && !pinged {
+            send_json(ws, json!({"type": "ping"})).await;
+            pinged = true;
+        }
+        if msg["type"] == json!("pong") {
+            break;
+        }
+    }
+}
+
+/// Holds the rate limiter's clock mid-minute, so a slow run cannot roll into a
+/// fresh allowance. Drop restores the wall clock.
+struct PinnedMinute;
+
+impl PinnedMinute {
+    fn pin() -> Self {
+        let now = u64::try_from(rtdb_server::db::now_ms()).expect("clock after epoch") / 1000;
+        rtdb_server::rate_limit::pin_rate_limit_clock((now / 60) * 60 + 30);
+        PinnedMinute
+    }
+}
+
+impl Drop for PinnedMinute {
+    fn drop(&mut self) {
+        rtdb_server::rate_limit::unpin_rate_limit_clock();
+    }
+}
+
+/// Sends `query` under the live queryId `q1`, expects it to be refused with
+/// `code`, then writes and expects the replaced query to stay silent.
+async fn expect_refusal_ends_q1(
+    addr: SocketAddr,
+    writer: &str,
+    db: &str,
+    ws: &mut WsStream,
+    query: Value,
+    code: &str,
+) {
+    send_json(
+        ws,
+        json!({"type": "subscribe", "queryId": "q1", "query": query}),
+    )
+    .await;
+    let msg = recv_json(ws).await;
+    assert_eq!(msg["type"], json!("subscribeErr"), "{msg}");
+    assert_eq!(msg["error"]["code"], json!(code), "{msg}");
+    write_via_second_client(addr, writer, db, "after-refusal").await;
+    expect_only_the_marker_pushed(ws).await;
+}
+
+// r2-txn-subs-02: a refused re-subscribe ends the subscription it replaces.
+#[tokio::test]
+async fn refused_resubscribe_with_a_bad_query_ends_the_old_subscription() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    subscribe_work_items(&mut ws).await;
+    subscribe_marker(&mut ws, json!({"table": "workItems"})).await;
+
+    let bad = json!({"table": "workItems", "index": "no_such_index", "eq": ["x"]});
+    expect_refusal_ends_q1(addr, &token, db.as_str(), &mut ws, bad, "BAD_REQUEST").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_resubscribe_over_the_rate_limit_ends_the_old_subscription() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
+    let state = test_state_with_rate_limits(2, 0).await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    // The writer needs its own bucket.
+    let writer = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    subscribe_work_items(&mut ws).await;
+    subscribe_marker(&mut ws, json!({"table": "workItems"})).await;
+
+    let query = json!({"table": "workItems"});
+    expect_refusal_ends_q1(addr, &writer, db.as_str(), &mut ws, query, "RATE_LIMITED").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_resubscribe_with_a_too_large_result_ends_the_old_subscription()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    // 17 MB of backlog rows: over the live-result ceiling for the replacement.
+    let writer_id = "0".repeat(32);
+    for _ in 0..34 {
+        let docs: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({"projectId": writer_id, "title": "x".repeat(50_000),
+                       "status": "backlog", "order": i, "completedAt": null})
+            })
+            .collect();
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/mutate"))
+            .bearer_auth(&token)
+            .json(&json!({"db": db.as_str(), "txn": {"steps": [
+                {"op": "insertMany", "table": "workItems", "docs": docs}
+            ]}}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q1",
+               "query": {"table": "workItems", "index": "by_status", "eq": ["done"]}}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("queryUpdate"));
+    let done = json!({"table": "workItems", "index": "by_status", "eq": ["done"], "count": true});
+    subscribe_marker(&mut ws, done).await;
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q1", "query": {"table": "workItems"}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(
+        msg["error"]["code"],
+        json!("PAYLOAD_TOO_LARGE"),
+        "{}",
+        msg["type"]
+    );
+    // A row the replaced query would push.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .bearer_auth(&token)
+        .json(&json!({"db": db.as_str(), "txn": {"steps": [
+            {"op": "insert", "table": "workItems", "doc": {"projectId": writer_id,
+             "title": "t", "status": "done", "order": 1, "completedAt": null}}
+        ]}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    expect_only_the_marker_pushed(&mut ws).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_feed_resubscribe_ends_the_old_feed() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
+    let state = test_state_with_rate_limits(1, 0).await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    // One request per token per minute, so every request gets its own token.
+    let mut tokens = Vec::new();
+    for _ in 0..5 {
+        tokens.push(mint_token(addr, &db).await);
+    }
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &tokens[0], db.as_str()).await;
+    let subscribe = json!({"type": "feedSubscribe", "feedId": "f1", "tables": ["workItems"]});
+    send_json(&mut ws, subscribe.clone()).await;
+    // The live feed delivers its confirmation, so a refusal has something to end.
+    assert_eq!(recv_json(&mut ws).await["type"], json!("feedEvents"));
+
+    send_json(&mut ws, subscribe).await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("feedErr"), "{msg}");
+    assert_eq!(msg["error"]["code"], json!("RATE_LIMITED"));
+
+    // A feed on another connection marks that a write reached the feeds.
+    let mut marker = ws_connect(addr).await;
+    auth(&mut marker, &tokens[1], db.as_str()).await;
+    let marker_feed = json!({"type": "feedSubscribe", "feedId": "m", "tables": ["workItems"]});
+    send_json(&mut marker, marker_feed).await;
+    for writer in &tokens[2..4] {
+        write_via_second_client(addr, writer, db.as_str(), "after").await;
+        loop {
+            let msg = recv_json(&mut marker).await;
+            if msg["ops"].as_array().is_some_and(|ops| !ops.is_empty()) {
+                break;
+            }
+        }
+    }
+    send_json(&mut ws, json!({"type": "ping"})).await;
+    let next = recv_json(&mut ws).await;
+    assert_eq!(
+        next["type"],
+        json!("pong"),
+        "the old feed delivered: {next}"
+    );
+    Ok(())
+}
+
+/// Sends `Close(1000)` and expects the server's Close frame, then the end of
+/// the stream.
+async fn expect_close_handshake(mut ws: WsStream) {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    ws.close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    }))
+    .await
+    .expect("send close");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    assert_eq!(frame.code, CloseCode::Normal);
+                    break;
+                }
+                // Stream traffic already on its way.
+                Some(Ok(Message::Text(_) | Message::Ping(_))) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+        match ws.next().await {
+            None => {}
+            other => panic!("expected the end of the stream, got {other:?}"),
+        }
+    })
+    .await
+    .expect("the close handshake never finished");
+}
+
+async fn admin_stream(addr: SocketAddr) -> WsStream {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{addr}/admin/stream")
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "Authorization",
+        "Bearer test-admin-key".parse().expect("header"),
+    );
+    connect_async(request).await.expect("connect stream").0
+}
+
+// r2-transport-2-02: a client's close is acknowledged and its ping answered.
+#[tokio::test]
+async fn sync_acknowledges_a_client_close() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    expect_close_handshake(ws_connect(addr).await).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    expect_close_handshake(ws).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_stream_answers_pings_and_close() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let mut ws = admin_stream(addr).await;
+    ws.send(Message::Ping(b"hi".to_vec().into())).await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match ws.next().await.expect("stream ended").expect("frame ok") {
+                Message::Pong(payload) => break assert_eq!(&payload[..], b"hi"),
+                Message::Text(_) => {}
+                other => panic!("expected a pong, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the ping was never answered");
+    expect_close_handshake(ws).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_stream_ping_flood_is_closed() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let mut ws = admin_stream(addr).await;
+    let refusal = flood_pings_until(&mut ws, |msg| matches!(msg, Message::Close(_))).await;
+    let Message::Close(Some(frame)) = refusal else {
+        panic!("expected a close frame with a code, got {refusal:?}");
+    };
+    assert_eq!(u16::from(frame.code), 4400);
     Ok(())
 }

@@ -1328,3 +1328,64 @@ async fn pushes_to_a_lagging_subscriber_coalesce_to_the_latest_result() -> anyho
     );
     Ok(())
 }
+
+// r2-txn-subs-01: a patch can move a row out of a live count's `filter` while
+// it stays inside the index window. Skip verification is off here, so only the
+// read set can trigger the re-run.
+#[tokio::test]
+async fn filtered_count_updates_when_only_the_filter_result_changes() -> anyhow::Result<()> {
+    let state = test_state().await;
+    assert_eq!(state.config.subs_verify_skip_every, 0);
+    let db = fresh_db(&state).await;
+    let inserted = state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            insert_work_item("backlog", 1.0),
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let id = serde_json::to_value(&inserted.results)?[0]["id"].clone();
+
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+    let query: Query = serde_json::from_value(serde_json::json!({
+        "table": "workItems",
+        "index": "by_status",
+        "eq": ["backlog"],
+        "filter": {"op": "lt", "field": "order", "value": 5},
+        "count": true
+    }))?;
+    state
+        .realtime
+        .committers
+        .subscribe(
+            &db,
+            next_conn_id(),
+            "q1".to_string(),
+            query,
+            tx,
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    match rx.try_recv_msg().expect("initial query update") {
+        ServerMessage::QueryUpdate { result, .. } => assert_eq!(result, serde_json::json!(1)),
+        other => panic!("expected QueryUpdate, got {other:?}"),
+    }
+
+    let patch: Transaction = serde_json::from_value(serde_json::json!({"steps": [
+        {"op": "patch", "table": "workItems", "id": id, "fields": {"order": 10}}
+    ]}))?;
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, patch, PrincipalCtx::bypass())
+        .await?;
+
+    match rx.try_recv_msg().expect("update after the filter change") {
+        ServerMessage::QueryUpdate { result, .. } => assert_eq!(result, serde_json::json!(0)),
+        other => panic!("expected QueryUpdate, got {other:?}"),
+    }
+    Ok(())
+}

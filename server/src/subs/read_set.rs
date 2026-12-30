@@ -10,6 +10,7 @@
 //! `ReadSet::Indexed` window: a write provably outside the eq-prefix/range
 //! window cannot move an aggregate scoped to that window.
 
+use crate::auth::PrincipalCtx;
 use crate::query::{Order, Query, QueryResult};
 use crate::schema::{FieldType, IndexDef, TableDef, TableDefExt};
 use crate::txn::{DocValues, EqBind, eq_bind_for, eq_binds};
@@ -70,10 +71,11 @@ pub(super) struct Window {
 /// `fan_out` re-runs only when a written document may have crossed the window
 /// boundary.
 ///
-/// `content_bearing` is true for `collect`, `unique`, and `aggregate` (the
-/// result is a function of a member's field VALUES — a body change inside the
-/// window can change it) and false for `count` (pure membership: only a
-/// window-crossing changes the cardinality).
+/// `content_bearing` is true when a change inside the window can change the
+/// result: for `collect`, `unique` and `aggregate` (a function of a member's
+/// field VALUES), and for a `count` with a `filter` or under a row-gated
+/// context (the body decides whether a row is counted). It is false only for a
+/// plain `count`, which only a window-crossing changes.
 #[derive(Debug, Clone)]
 pub(super) struct IndexedRead {
     pub(super) window: Window,
@@ -215,12 +217,12 @@ fn satisfies_upper(have: &EqBind, bound: &EqBind, inclusive: bool) -> bool {
 /// - deleted (after None) ⇒ `true` (values gone, must re-run).
 /// - created (before None, after Some) ⇒ `in_window(after)` (entered iff now in).
 /// - updated (both Some) ⇒ `content_bearing ? (in_window(before) || in_window(after))`
-///   `(collect/unique — a member's body change matters)` else
-///   `(in_window(before) != in_window(after))` `(count — only membership flips matter)`.
+///   else `(in_window(before) != in_window(after))` `(plain count — only
+///   membership flips matter)`.
 ///
-/// Owner filtering and `filter` are intentionally NOT consulted here: they can
-/// only narrow the real result, so ignoring them over-approximates (re-runs a
-/// matching-but-filtered-out or not-visible doc), never under-approximates.
+/// Owner filtering and `filter` are not evaluated here. A write can move a row
+/// into or out of either without crossing the window, so a subscription that
+/// has one is `content_bearing` (see `IndexedRead`).
 pub(super) fn indexed_affects(indexed: &IndexedRead, values: &DocValues) -> bool {
     match (&values.before, &values.after) {
         // after None ⇒ deleted this txn. Always re-run.
@@ -233,7 +235,7 @@ pub(super) fn indexed_affects(indexed: &IndexedRead, values: &DocValues) -> bool
                 // collect / unique: a body change to a current/past member matters.
                 indexed.window.contains(before) || indexed.window.contains(after)
             } else {
-                // count: only a membership flip (in↔out) matters.
+                // plain count: only a membership flip (in↔out) matters.
                 indexed.window.contains(before) != indexed.window.contains(after)
             }
         }
@@ -559,11 +561,11 @@ fn try_window<'a>(
 }
 
 impl ReadSet {
-    pub(super) fn from_query(query: &Query, table_def: &TableDef) -> Self {
+    pub(super) fn from_query(query: &Query, table_def: &TableDef, ctx: &PrincipalCtx) -> Self {
         if let Some(id) = &query.get {
             return ReadSet::Point { id: id.clone() };
         }
-        if let Some(indexed) = Self::try_indexed(query, table_def) {
+        if let Some(indexed) = Self::try_indexed(query, table_def, ctx) {
             return ReadSet::Indexed(indexed);
         }
         match Self::try_ordered(query, table_def) {
@@ -604,7 +606,7 @@ impl ReadSet {
     /// branch here.
     ///
     /// `from_query` never panics.
-    fn try_indexed(query: &Query, table_def: &TableDef) -> Option<IndexedRead> {
+    fn try_indexed(query: &Query, table_def: &TableDef, ctx: &PrincipalCtx) -> Option<IndexedRead> {
         // "No terminal" (collect) = none of the terminals below is set. `take`
         // is checked here too: a `take`-less collect is the eligible shape.
         let is_collect = !query.unique
@@ -631,12 +633,17 @@ impl ReadSet {
             return None;
         }
 
+        // Per-row rules decide which rows these contexts see.
+        let row_gated =
+            ctx.user_id.is_some() || ctx.owner_scope.is_some() || ctx.host_capability.is_some();
+
         Some(IndexedRead {
             window,
-            // collect / unique / aggregate return or depend on doc field
-            // values (a member's content change matters); count returns only
-            // a cardinality.
-            content_bearing: query.unique || is_aggregate || is_collect,
+            content_bearing: query.unique
+                || is_aggregate
+                || is_collect
+                || query.filter.is_some()
+                || row_gated,
         })
     }
 

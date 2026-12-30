@@ -106,7 +106,29 @@ pub async fn resolve_admin_session(pool: &PgPool, token: &str) -> Result<bool, R
 /// none and for anonymous users.
 pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Principal>, RtDbError> {
     let hash = sha256_hex(token);
+    let Some(principal) = lookup_session(pool, &hash).await? else {
+        return Ok(None);
+    };
+    if let Principal::User { expires_at, .. } = &principal
+        && *expires_at < now_ms()
+    {
+        sqlx::query("DELETE FROM rtdb_auth.sessions WHERE token_hash = $1")
+            .bind(&hash)
+            .execute(pool)
+            .await?;
+        return Ok(None);
+    }
+    Ok(Some(principal))
+}
 
+/// The principal behind the un-revoked session row `hash` as it stands now.
+/// Unlike [`resolve_session`] it neither judges expiry nor deletes the row:
+/// an open connection re-reads its session through this, because an
+/// anonymous-to-real merge re-points the row to another user.
+pub(crate) async fn lookup_session(
+    pool: &PgPool,
+    hash: &str,
+) -> Result<Option<Principal>, RtDbError> {
     // `(user_id, expires_at, email, github_id, login, anonymous, name,
     // session_id, has_capability)` — the last two feed the wire-only
     // `sessionId` binding (AuthedUser.sessionId): the public identifier is
@@ -130,7 +152,7 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
          FROM rtdb_auth.sessions s JOIN rtdb_auth.users u ON u.id = s.user_id \
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL",
     )
-    .bind(&hash)
+    .bind(hash)
     .fetch_optional(pool)
     .await?;
 
@@ -149,14 +171,6 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
         return Ok(None);
     };
 
-    if expires_at < now_ms() {
-        sqlx::query("DELETE FROM rtdb_auth.sessions WHERE token_hash = $1")
-            .bind(&hash)
-            .execute(pool)
-            .await?;
-        return Ok(None);
-    }
-
     Ok(Some(Principal::User {
         user_id,
         email,
@@ -165,7 +179,7 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
         anonymous,
         github_id,
         github_login: github_id.is_some().then_some(login),
-        session_hash: Some(hash),
+        session_hash: Some(hash.to_string()),
         // Capability-less rows carry a NULL `session_id`; decode it as
         // `Option` so a cookie-mode row resolves normally.
         session_id: has_capability.then(|| session_id.unwrap_or_default()),

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::http_api::ApiPath;
 use crate::http_api::{ApiJson, ApiQuery};
+use crate::serve::ByteMeter;
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request, State};
@@ -283,6 +284,7 @@ pub(super) async fn admin_stream(
     } else {
         Some(token.to_string())
     };
+    let meter = req.extensions().get::<ByteMeter>().cloned();
     let mut ws = WebSocketUpgrade::from_request(req, &state)
         .await
         .map_err(|_| RtDbError::bad_request("expected websocket upgrade request"))?;
@@ -290,6 +292,9 @@ pub(super) async fn admin_stream(
         ws = ws.protocols([proto]);
     }
     Ok(ws.on_upgrade(move |socket| {
+        if let Some(meter) = &meter {
+            crate::ws::arm_stream_meter(meter);
+        }
         run_admin_stream(socket, state, params.db, params.table, revocable_token)
     }))
 }
@@ -315,10 +320,32 @@ async fn run_admin_stream(
         }
     }
     let mut rx = state.realtime.op_feed.subscribe();
+    // Each inbound Ping queues a Pong, so input is rate limited like `/sync`.
+    let mut rate_limiter = crate::ws::ConnRateLimiter::new();
     let mut gauge_tick = tokio::time::interval(GAUGE_TICK);
     gauge_tick.tick().await; // skip immediate
     loop {
         tokio::select! {
+            // The protocol layer answers a Ping or a Close only while the
+            // socket is read. The stream takes no input otherwise.
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) => {
+                    crate::ws::flush_close_reply(&mut socket).await;
+                    break;
+                }
+                Some(Ok(_)) => {
+                    if rate_limiter.hit(tokio::time::Instant::now()) {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: crate::ws::CLOSE_PROTOCOL_VIOLATION,
+                                reason: "rate limit exceeded".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
+                Some(Err(_)) | None => break,
+            },
             ev = rx.recv() => {
                 match ev {
                     Ok(ev) => {

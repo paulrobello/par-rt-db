@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -26,6 +26,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, interval};
 
 use crate::AppState;
+use crate::auth::session::lookup_session;
 use crate::auth::{
     Principal, PrincipalCtx, authed_user, authorize, is_admin, resolve_bearer, session_still_valid,
 };
@@ -36,6 +37,7 @@ use crate::http_api::workflow::{authorize_run_scope, list_workflows_scoped};
 use crate::protocol::{ClientMessage, ScheduleWhen, ServerMessage, WorkflowSpec, WorkflowStatus};
 use crate::rate_limit::{RateDecision, evaluate, evaluate_mutate};
 use crate::scheduler;
+use crate::serve::ByteMeter;
 use crate::subs::{ConnId, next_conn_id};
 use crate::workflows;
 use crate::ws_feed::{self, Feeds};
@@ -57,6 +59,9 @@ const MAX_PROTOCOL_FRAME_BYTES: usize = MAX_FRAME_BYTES * 2;
 const OVERSIZE_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const RATE_LIMIT_MAX: u32 = 200;
+/// Inbound bytes allowed before authentication succeeds: room for the one
+/// frame the handshake takes and the read-ahead behind it.
+const PRE_AUTH_BYTE_ALLOWANCE: usize = MAX_PROTOCOL_FRAME_BYTES * 2;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
 /// Outbound-queue high-water mark (frames): once a connection's unsent
@@ -472,7 +477,7 @@ impl FrameRecvExt for mpsc::Receiver<OutboundFrame> {
 const CLOSE_AUTH_FAILED: u16 = 4401;
 /// WS close code for any other protocol violation (oversized/malformed
 /// frame, rate limit exceeded, out-of-order message).
-const CLOSE_PROTOCOL_VIOLATION: u16 = 4400;
+pub(crate) const CLOSE_PROTOCOL_VIOLATION: u16 = 4400;
 
 /// WS close code for a graceful server shutdown (RT-038): the standard
 /// `1001 Going Away`, so clients distinguish a deliberate restart from an
@@ -485,9 +490,20 @@ pub fn ws_routes() -> Router<Arc<AppState>> {
     Router::new().route("/sync", get(ws_upgrade))
 }
 
+/// Arms the byte allowance of an authenticated stream. No client inside the
+/// frame-size and frame-rate limits can use it up.
+pub(crate) fn arm_stream_meter(meter: &ByteMeter) {
+    meter.arm_bucket(
+        RATE_LIMIT_MAX as usize * MAX_PROTOCOL_FRAME_BYTES,
+        RATE_LIMIT_WINDOW,
+    );
+}
+
 async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    // Absent when the router is not served by `serve::serve`.
+    meter: Option<Extension<ByteMeter>>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     // A plain GET (no upgrade headers) answers the JSON envelope like every
@@ -514,15 +530,19 @@ async fn ws_upgrade(
         .max_frame_size(MAX_PROTOCOL_FRAME_BYTES)
         // `headers` are forwarded so SEC-001 phase 2 can authenticate a
         // tokenless Auth message from the `rtdb_session` cookie.
-        .on_upgrade(move |socket| handle_socket(socket, state, headers))
+        .on_upgrade(move |socket| {
+            let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+            handle_socket(socket, state, headers, meter)
+        })
 }
 
-/// Tracks a sliding 10s message-count window per connection: more than 200
-/// messages within ANY 10s span closes the connection (see
-/// `handle_text_frame`). Sliding, not tumbling: a fixed window that resets on
+/// Tracks a sliding 10s count of inbound frames per connection: more than 200
+/// within ANY 10s span closes the connection. On `/sync` it counts text
+/// messages (`handle_text_frame`) and PING and PONG frames, before
+/// authentication too; `/admin/stream` counts what it reads. Sliding, not tumbling: a fixed window that resets on
 /// a boundary admitted ~400 messages in under a second when a client burst
 /// on both sides of it (RT-042), twice the rate the README promises.
-struct ConnRateLimiter {
+pub(crate) struct ConnRateLimiter {
     /// Arrival time of each counted message still inside the window, oldest
     /// first. Bounded by `RATE_LIMIT_MAX`: a message that finds the window
     /// full is refused without being recorded.
@@ -530,7 +550,7 @@ struct ConnRateLimiter {
 }
 
 impl ConnRateLimiter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             arrivals: VecDeque::new(),
         }
@@ -538,7 +558,7 @@ impl ConnRateLimiter {
 
     /// Records one message received at `now` and returns whether it pushed
     /// the connection over the limit.
-    fn hit(&mut self, now: Instant) -> bool {
+    pub(crate) fn hit(&mut self, now: Instant) -> bool {
         while self
             .arrivals
             .front()
@@ -554,6 +574,57 @@ impl ConnRateLimiter {
     }
 }
 
+/// The answer to a connection that passed [`ConnRateLimiter`]'s window.
+fn rate_limit_exceeded() -> RtDbError {
+    RtDbError::bad_request("rate limit exceeded")
+}
+
+/// The principal a session-backed connection must now run as, when its session
+/// row was re-pointed to another user since the principal was read (an
+/// anonymous-to-real merge). `None` keeps the current one: revocation, expiry
+/// and lookup failures are left to [`authorize_op`].
+async fn follow_session(pool: &sqlx::PgPool, principal: &Principal) -> Option<Principal> {
+    let Principal::User {
+        user_id,
+        session_hash: Some(hash),
+        ..
+    } = principal
+    else {
+        return None;
+    };
+    match lookup_session(pool, hash).await {
+        Ok(Some(fresh)) if matches!(&fresh, Principal::User { user_id: now, .. } if now != user_id) => {
+            Some(fresh)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "session re-read failed; keeping the connection's principal");
+            None
+        }
+    }
+}
+
+/// Moves what the connection registered under its old identity, live
+/// subscriptions and presence sessions, to `principal`.
+async fn rebind_connection(state: &AppState, db: &str, conn_id: ConnId, principal: &Principal) {
+    // A principal the database does not admit keeps its row-gated context; the
+    // fan-out re-authorization then ends its subscriptions.
+    let ctx = match authorize_op(&state.pool, principal, db).await {
+        Ok((ctx, _)) => ctx,
+        Err(_) => principal.row_ctx(),
+    };
+    state
+        .realtime
+        .subs
+        .rebind_principal(&state.pool, db, conn_id, principal, ctx)
+        .await;
+    state
+        .realtime
+        .presence
+        .rebind_user(db, conn_id, authed_user(principal))
+        .await;
+}
+
 /// Drives one WebSocket connection end to end: auth handshake, then a single
 /// `tokio::select!` loop serializing inbound frames, outbound channel
 /// messages, and liveness pings through one socket handle (no read/write
@@ -563,7 +634,13 @@ impl ConnRateLimiter {
 /// `subs.remove_conn` runs once auth has registered the connection (see the
 /// `let ... else { return }` above the loop: before that point nothing has
 /// been registered yet).
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: HeaderMap) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    meter: ByteMeter,
+) {
+    meter.arm_total(PRE_AUTH_BYTE_ALLOWANCE);
     let conn_id = next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(MAX_OUT_QUEUE);
     let outbound = Arc::new(Outbound {
@@ -574,10 +651,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
         live_bytes: Arc::new(AtomicU64::new(0)),
     });
 
-    let Some((principal, db, protocol_version)) = authenticate(&mut socket, &state, &headers).await
+    let mut rate_limiter = ConnRateLimiter::new();
+    let Some((mut principal, db, protocol_version)) =
+        authenticate(&mut socket, &state, &headers, &mut rate_limiter, &meter).await
     else {
         return;
     };
+    arm_stream_meter(&meter);
     state.runtime.metrics.ws_connect();
 
     // RT-008: register the connection with the liveness registry so the
@@ -601,7 +681,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                 // frames already queued never reach the revoked client.
                 let kick = outbound.clone();
                 Box::pin(async move {
-                    match authorize_op(&pool, &principal, &db).await {
+                    let followed = follow_session(&pool, &principal).await;
+                    let current = followed.as_ref().unwrap_or(&principal);
+                    match authorize_op(&pool, current, &db).await {
                         Ok(_) => true,
                         Err(error) => {
                             tracing::debug!(conn = conn_id, error = %error, "liveness check failed; closing");
@@ -615,8 +697,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     }
 
     let feeds = ws_feed::new_registry();
-    let mut rate_limiter = ConnRateLimiter::new();
     let mut last_activity = Instant::now();
+    // Set while a liveness ping of ours is unanswered. Only that pong counts as
+    // activity among control frames, so unsolicited ones cannot keep a
+    // connection alive.
+    let mut awaiting_pong = false;
     let mut ping_timer = interval(PING_INTERVAL);
     ping_timer.tick().await; // interval's first tick fires immediately; skip it
     // Set once a terminal frame is queued: the loop then only drains the
@@ -629,9 +714,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                  incoming = socket.recv(), if !closing => {
                      let msg = match incoming {
                          Some(Ok(msg)) => msg,
+                         Some(Err(_)) if meter.tripped() => {
+                             refuse_unread(&mut socket, true, rate_limit_exceeded()).await;
+                             break;
+                         }
                          // Larger than the protocol layer will hand over (RT-030).
                          Some(Err(err)) if is_oversize(&err) => {
-                             refuse_oversize(&mut socket, true).await;
+                             refuse_unread(&mut socket, true, frame_too_large()).await;
                              break;
                          }
                          // The payload was read whole, so the queue can still
@@ -646,10 +735,22 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                          }
                          _ => break,
                      };
-                     last_activity = Instant::now();
+                     match &msg {
+                         Message::Ping(_) => {}
+                         Message::Pong(_) if !std::mem::take(&mut awaiting_pong) => {}
+                         _ => last_activity = Instant::now(),
+                     }
                      match msg {
-                         Message::Close(_) => break,
-                         Message::Ping(_) | Message::Pong(_) => {}
+                         Message::Close(_) => {
+                             flush_close_reply(&mut socket).await;
+                             break;
+                         }
+                         Message::Ping(_) | Message::Pong(_) => {
+                             if rate_limiter.hit(Instant::now()) {
+                                 terminate(&outbound, rate_limit_exceeded());
+                                 closing = true;
+                             }
+                         }
                          Message::Binary(_) => {
                              terminate(
                                  &outbound,
@@ -667,8 +768,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                                  out_tx: &outbound,
                                  feeds: &feeds,
                              };
-                             if handle_text_frame(&fctx, &mut rate_limiter, &text).await {
+                             let mut promoted = None;
+                             if handle_text_frame(&fctx, &mut rate_limiter, &text, &mut promoted)
+                                 .await
+                             {
                                  closing = true;
+                             }
+                             if let Some(fresh) = promoted {
+                                 principal = fresh;
                              }
                          }
                      }
@@ -716,13 +823,17 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
         // close code — `remove_conn` below evicts the connection's
                      // subscriptions and presence sessions, so watchers stop
                      // seeing it and it stops seeing them.
+                     if let Some(fresh) = follow_session(&state.pool, &principal).await {
+                         rebind_connection(&state, &db, conn_id, &fresh).await;
+                         principal = fresh;
+                     }
                      match authorize_op(&state.pool, &principal, &db).await {
                          Err(error) => {
                              terminate(&outbound, error);
                              closing = true;
                          }
                          Ok(_) if socket.send(Message::Ping(Bytes::new())).await.is_err() => break,
-                         Ok(_) => {}
+                         Ok(_) => awaiting_pong = true,
                      }
                  }
                  // RT-038: graceful shutdown. The socket answers `1001 Going
@@ -751,7 +862,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
 }
 
 /// Waits up to `AUTH_TIMEOUT` (in total, across any leading `Ping`/`Pong`
-/// frames — a client that opens with a keepalive isn't penalized) for the
+/// frames — a client that opens with a keepalive isn't penalized, though each
+/// one counts against `rate_limiter`) for the
 /// first data frame and requires it to be a valid `Auth` message; any other
 /// outcome (timeout, wrong message, bad frame) sends `AuthErr` and closes.
 /// Returns the resolved principal, the authorized database name, and the
@@ -766,6 +878,8 @@ async fn authenticate(
     socket: &mut WebSocket,
     state: &Arc<AppState>,
     headers: &HeaderMap,
+    rate_limiter: &mut ConnRateLimiter,
+    meter: &ByteMeter,
 ) -> Option<(Principal, String, Option<u32>)> {
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let text = loop {
@@ -773,8 +887,18 @@ async fn authenticate(
         tokio::select! {
             res = tokio::time::timeout(remaining, socket.recv()) => match res {
                 Ok(Some(Ok(Message::Text(text)))) => break text,
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
-                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                Ok(Some(Ok(Message::Close(_)))) => {
+                    flush_close_reply(socket).await;
+                    return None;
+                }
+                Ok(None) => return None,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                    if rate_limiter.hit(Instant::now()) {
+                        reject_handshake(socket, rate_limit_exceeded()).await;
+                        return None;
+                    }
+                    continue;
+                }
                 Ok(Some(Ok(Message::Binary(_)))) => {
                     reject_handshake(
                         socket,
@@ -783,8 +907,12 @@ async fn authenticate(
                     .await;
                     return None;
                 }
+                Ok(Some(Err(_))) if meter.tripped() => {
+                    refuse_unread(socket, false, rate_limit_exceeded()).await;
+                    return None;
+                }
                 Ok(Some(Err(err))) if is_oversize(&err) => {
-                    refuse_oversize(socket, false).await;
+                    refuse_unread(socket, false, frame_too_large()).await;
                     return None;
                 }
                 // The client may hold a valid token that arrived late, so this
@@ -957,6 +1085,7 @@ async fn handle_text_frame(
     fctx: &FrameCtx<'_>,
     rate_limiter: &mut ConnRateLimiter,
     text: &str,
+    promoted: &mut Option<Principal>,
 ) -> bool {
     if text.len() > MAX_FRAME_BYTES {
         terminate(fctx.out_tx, RtDbError::bad_request("frame too large"));
@@ -964,7 +1093,7 @@ async fn handle_text_frame(
     }
 
     if rate_limiter.hit(Instant::now()) {
-        terminate(fctx.out_tx, RtDbError::bad_request("rate limit exceeded"));
+        terminate(fctx.out_tx, rate_limit_exceeded());
         return true;
     }
 
@@ -991,6 +1120,26 @@ async fn handle_text_frame(
                 return true;
             }
         };
+
+    // Every other frame authorizes, so it must run as whoever the session
+    // belongs to now.
+    if !matches!(
+        client_msg,
+        ClientMessage::Auth { .. }
+            | ClientMessage::Ping
+            | ClientMessage::Unsubscribe { .. }
+            | ClientMessage::FeedAck { .. }
+            | ClientMessage::FeedUnsubscribe { .. }
+    ) {
+        *promoted = follow_session(&fctx.state.pool, fctx.principal).await;
+        if let Some(fresh) = promoted {
+            rebind_connection(fctx.state, fctx.db, fctx.conn_id, fresh).await;
+        }
+    }
+    let fctx = &FrameCtx {
+        principal: promoted.as_ref().unwrap_or(fctx.principal),
+        ..*fctx
+    };
 
     if let Some(capability) = &fctx.principal.row_ctx().host_capability
         && !matches!(
@@ -1225,6 +1374,19 @@ async fn check_rate_limit_mutate(
     }
 }
 
+/// Answers a refused `Subscribe`. `subscribeErr` ends a queryId, so the
+/// subscription it was meant to replace goes first.
+async fn refuse_subscribe(fctx: &FrameCtx<'_>, query_id: String, error: RtDbError) {
+    fctx.state
+        .realtime
+        .subs
+        .remove(fctx.db, fctx.conn_id, &query_id)
+        .await;
+    let _ = fctx
+        .out_tx
+        .send(ServerMessage::SubscribeErr { query_id, error });
+}
+
 /// `Subscribe` arm: re-run [`authorize_op`] (SEC-004), check the RPM limiter,
 /// then register the subscription via the committer. The initial-query
 /// duration is timed end to end (channel enqueue → committer queue →
@@ -1246,7 +1408,7 @@ async fn handle_subscribe(
     let (principal_ctx, _admin) = match authorize_or_close(fctx).await {
         AuthzOutcome::Ok(ctx, admin) => (*ctx, admin),
         AuthzOutcome::Reply(error) => {
-            let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
+            refuse_subscribe(fctx, query_id, error).await;
             return false;
         }
         AuthzOutcome::Closed => return true,
@@ -1258,10 +1420,7 @@ async fn handle_subscribe(
             .bind_principal(fctx.conn_id, principal)
             .await;
         if let Err(retry_after_secs) = check_rate_limit(state, principal, db).await {
-            let _ = out_tx.send(ServerMessage::SubscribeErr {
-                query_id,
-                error: RtDbError::rate_limited(retry_after_secs),
-            });
+            refuse_subscribe(fctx, query_id, RtDbError::rate_limited(retry_after_secs)).await;
             return false;
         }
         let t = Instant::now();
@@ -1283,9 +1442,7 @@ async fn handle_subscribe(
                 state.runtime.metrics.record_subscribe_duration(elapsed_us);
                 state.runtime.metrics.record_query();
             }
-            Err(error) => {
-                let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
-            }
+            Err(error) => refuse_subscribe(fctx, query_id, error).await,
         }
     }
     false
@@ -1308,6 +1465,7 @@ async fn handle_feed_subscribe(
         Err(error) => Err(error),
     };
     if let Err(error) = gate {
+        ws_feed::unsubscribe(fctx.feeds, &feed_id).await;
         let _ = fctx.out_tx.send(ServerMessage::FeedErr { feed_id, error });
         return false;
     }
@@ -1905,6 +2063,13 @@ fn is_invalid_utf8(err: &axum::Error) -> bool {
     )
 }
 
+/// Finishes a close the client started. The protocol layer has queued the
+/// reply and writes it on the next read, which then ends the stream; dropping
+/// the socket instead leaves the client with a bare EOF.
+pub(crate) async fn flush_close_reply(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(FINAL_FRAME_TIMEOUT, socket.recv()).await;
+}
+
 /// Sends a dropped connection's last error frame and its close frame,
 /// best effort within `FINAL_FRAME_TIMEOUT`.
 async fn send_final(socket: &mut WebSocket, text: String, code: u16) {
@@ -1920,12 +2085,16 @@ async fn send_final(socket: &mut WebSocket, text: String, code: u16) {
     .await;
 }
 
-/// Refuses a frame the protocol layer rejected for size (RT-030). The frame
-/// never reached the handler, so nothing is queued to drain: the error frame
+fn frame_too_large() -> RtDbError {
+    RtDbError::bad_request("frame too large")
+}
+
+/// Refuses input the receive side gave up on: a frame the protocol layer
+/// rejected for size (RT-030), or a spent byte allowance. It never reached the
+/// handler, so nothing is queued to drain: the error frame
 /// and the close go straight to the socket, then the socket is held for
 /// `OVERSIZE_CLOSE_GRACE` before it is dropped.
-async fn refuse_oversize(socket: &mut WebSocket, authenticated: bool) {
-    let error = RtDbError::bad_request("frame too large");
+async fn refuse_unread(socket: &mut WebSocket, authenticated: bool, error: RtDbError) {
     if authenticated {
         let (frame, code) = session_failure(error);
         close_with(socket, frame, code).await;
