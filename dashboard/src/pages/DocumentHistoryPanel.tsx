@@ -21,8 +21,6 @@ import { useAdmin } from "../lib/admin";
 import { Button, Placard } from "../components/ui";
 import s from "./DataBrowserPage.module.css";
 
-const HISTORY_SCAN_LIMIT = 5000;
-
 const DIFF_CLASS: Record<FieldDifference["kind"], string> = {
   added: s.diffAdded,
   removed: s.diffRemoved,
@@ -134,9 +132,9 @@ export function DocumentHistoryPanel({
       )}
       {history && (
         <>
-          {history.bounded && (
+          {history.skipped && (
             <p className={s.historyNote}>
-              Scan stopped after {HISTORY_SCAN_LIMIT} ops — older history may be trimmed.
+              {`Changes between seq ${history.skipped.from} and seq ${history.skipped.to} were not scanned.`}
             </p>
           )}
           <p className={s.historyHint}>

@@ -6,7 +6,8 @@ const PAGE_SIZE = 500;
 export interface DocumentHistory {
   entries: ChangeOp[];
   scanned: number;
-  bounded: boolean;
+  /** Seqs between the two scans that neither read; `null` when nothing was left out. */
+  skipped: { from: number; to: number } | null;
 }
 
 export async function loadDocumentHistory(
@@ -17,32 +18,44 @@ export async function loadDocumentHistory(
   signal: AbortSignal,
 ): Promise<DocumentHistory> {
   const entries: ChangeOp[] = [];
-  // Unset on the first page: the server then starts at the oldest retained op.
-  let since: number | undefined;
   let scanned = 0;
   let logId: string | undefined;
   let snapshotHead: number | undefined;
-  // Counted in ops, not pages: the server also cuts a page by bytes.
-  while (scanned < HISTORY_SCAN_LIMIT) {
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-    const page: ChangeFeedResponse = await client.adminChanges(db, {
-      ...(since === undefined ? {} : { since }),
-      table,
-      limit: Math.min(PAGE_SIZE, HISTORY_SCAN_LIMIT - scanned),
-    });
-    if (logId !== undefined && logId !== page.logId) {
-      throw new Error("The database was recreated during the scan. Load history again.");
+
+  // Reads at most HISTORY_SCAN_LIMIT ops after `since` (unset: the oldest
+  // retained op). Returns the cursor it stopped at, or null once at the head.
+  const scan = async (since: number | undefined): Promise<number | null> => {
+    let count = 0;
+    // Counted in ops, not pages: the server also cuts a page by bytes.
+    while (count < HISTORY_SCAN_LIMIT) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      const page: ChangeFeedResponse = await client.adminChanges(db, {
+        ...(since === undefined ? {} : { since }),
+        table,
+        limit: Math.min(PAGE_SIZE, HISTORY_SCAN_LIMIT - count),
+      });
+      if (logId !== undefined && logId !== page.logId) {
+        throw new Error("The database was recreated during the scan. Load history again.");
+      }
+      logId = page.logId;
+      snapshotHead ??= page.head;
+      count += page.ops.length;
+      scanned += page.ops.length;
+      const head = snapshotHead;
+      entries.push(...page.ops.filter((op) => op.docId === id && op.seq <= head));
+      if (page.nextSeq >= head) return null;
+      if (page.nextSeq <= (since ?? 0)) throw new Error("Change feed cursor did not advance.");
+      since = page.nextSeq;
     }
-    logId = page.logId;
-    snapshotHead ??= page.head;
-    scanned += page.ops.length;
-    const head = snapshotHead;
-    entries.push(...page.ops.filter((op) => op.docId === id && op.seq <= head));
-    if (page.nextSeq >= snapshotHead) return { entries, scanned, bounded: false };
-    if (page.nextSeq <= (since ?? 0)) throw new Error("Change feed cursor did not advance.");
-    since = page.nextSeq;
-  }
-  return { entries, scanned, bounded: true };
+    return since ?? null;
+  };
+
+  const cursor = await scan(undefined);
+  if (cursor === null) return { entries, scanned, skipped: null };
+  // The newest versions matter most, so the second scan ends at the head.
+  const tail = Math.max(cursor, (snapshotHead ?? cursor) - HISTORY_SCAN_LIMIT);
+  await scan(tail);
+  return { entries, scanned, skipped: tail > cursor ? { from: cursor + 1, to: tail } : null };
 }
 
 const SYSTEM_FIELDS = new Set(["_id", "_creationTime", "_version", "_deletedAt"]);

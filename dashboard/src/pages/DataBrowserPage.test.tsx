@@ -125,19 +125,21 @@ describe("document history", () => {
     });
     await screen.findByRole("status");
   });
-  it("caps scanning at ten pages and shows the bound/retention disclosure", async () => {
+  it("caps each scan at ten pages and names the changes it did not scan", async () => {
     mocks.adminChanges.mockImplementation((_db: string, opts: { since?: number }) => {
       const since = opts.since ?? 0;
       const ops = Array.from({ length: 500 }, (_, i) => op(since + i + 1, { value: i }, "other"));
-      return feed(ops, since + 500, 6000);
+      return feed(ops, since + 500, 20_000);
     });
     mount();
     await openHistory();
-    expect(await screen.findByText(/Scan stopped after 5000 ops/)).toBeInTheDocument();
-    expect(mocks.adminChanges).toHaveBeenCalledTimes(10);
+    expect(
+      await screen.findByText("Changes between seq 5001 and seq 15000 were not scanned."),
+    ).toBeInTheDocument();
     expect(mocks.adminChanges.mock.calls.map((call) => call[1].since)).toEqual([
       undefined,
       ...Array.from({ length: 9 }, (_, i) => (i + 1) * 500),
+      ...Array.from({ length: 10 }, (_, i) => 15_000 + i * 500),
     ]);
   });
   it("surfaces expired retention without inventing versions", async () => {
