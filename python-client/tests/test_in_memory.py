@@ -1845,12 +1845,10 @@ def test_distinct_over_number_field_still_returns_numbers() -> None:
     assert all(isinstance(x, int) and not isinstance(x, bool) for x in v)
 
 
-def test_distinct_int64_values_are_decimal_strings_in_string_order() -> None:
+def test_distinct_int64_values_are_decimal_strings_in_numeric_order() -> None:
     # RT-014 (wire-corpus/semantics/distinct-int64-string-convention.json):
-    # the server projects DISTINCT over an int64 field to its decimal-string
-    # form (`to_jsonb(col)::text`) — values past 2^53 keep their exact digits,
-    # and the result sorts lexicographically by the projected string, not by
-    # the int8 column's numeric order.
+    # decimal strings, ordered as numbers; values past 2^53 keep their exact
+    # digits.
     c = _int64_events_client()
     _seed_int64_events(c, [("1", "a"), ("9007199254740993", "b"), ("9223372036854775807", "c")])
     v = c.run_query(TableQuery("events").with_index("by_ts").distinct().build())
@@ -4559,5 +4557,7 @@ def test_soft_delete_stays_while_deleted_rows_exist() -> None:
     client = _push_one({"fields": fields, "softDelete": True})
     [res] = client.mutate(Mutation.builder().insert("t", {"n": 1}).build())
     client.mutate(Mutation.builder().delete("t", res.id).build())  # type: ignore[union-attr]
-    with pytest.raises(RtDbError, match="cannot remove softDelete"):
+    with pytest.raises(
+        RtDbError, match="cannot remove softDelete from table 't': it holds deleted rows"
+    ):
         client.push_schema(plain)
