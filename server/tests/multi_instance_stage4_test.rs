@@ -1202,3 +1202,16 @@ async fn forwarded_nul_string_gets_the_owners_refusal() -> anyhow::Result<()> {
     assert_eq!(forwarded.code, local.code, "forwarded: {forwarded}");
     Ok(())
 }
+
+#[tokio::test]
+async fn forwarded_write_as_deep_as_the_owner_accepts_lands() -> anyhow::Result<()> {
+    let (cluster, owner, other) = any_cluster().await?;
+    // The deepest value a client body `{db, txn:{steps:[{doc:{v}}]}}` can hold.
+    let mut deep = serde_json::json!([]);
+    for _ in 1..122 {
+        deep = serde_json::Value::Array(vec![deep]);
+    }
+    keyed(&cluster, owner, "deep-a", deep.clone()).await?;
+    keyed(&cluster, other, "deep-b", deep).await?;
+    Ok(())
+}

@@ -161,13 +161,34 @@ pub(crate) async fn spool_load_broadcast(
 /// only the executing owner deletes, after it has replied.
 async fn spool_load_request(pool: &PgPool, id: uuid::Uuid) -> Option<ForwardRequest> {
     let row = spool_load_broadcast(pool, id, "request").await?;
-    match serde_json::from_str::<ForwardRequest>(&row) {
+    match decode_request(&row) {
         Ok(req) => Some(req),
         Err(e) => {
             tracing::warn!(error = %e, "forward: spooled request failed to decode; skipping");
             None
         }
     }
+}
+
+/// Decodes the envelope and its write apart. The envelope puts the write deeper
+/// than it was in the client's body, so one pass could hit serde_json's nesting
+/// limit on a write the owner accepts; the second parse starts a new count.
+fn decode_request(row: &str) -> Result<ForwardRequest, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        request_id: String,
+        origin: String,
+        db: String,
+        write: Box<serde_json::value::RawValue>,
+    }
+    let envelope: Envelope = serde_json::from_str(row)?;
+    Ok(ForwardRequest {
+        request_id: envelope.request_id,
+        origin: envelope.origin,
+        db: envelope.db,
+        write: serde_json::from_str(envelope.write.get())?,
+    })
 }
 
 /// Claim a spooled reply addressed to `target`. The `DELETE … RETURNING` makes
