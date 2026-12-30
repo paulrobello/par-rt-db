@@ -79,7 +79,7 @@ func TestGetPointReadOverlays(t *testing.T) {
 			t.Fatalf("kind %v", proj.Kind)
 		}
 		got := proj.Value.(wire.Object)
-		if len(got) != 1 || got["n"] != wire.JSONValue(wire.Number("7")) {
+		if len(got) != 2 || got["_id"] != wire.JSONValue(wire.String("a")) || got["n"] != wire.JSONValue(wire.Number("7")) {
 			t.Fatalf("replace wrong: %v", got)
 		}
 	})
@@ -384,12 +384,10 @@ func TestLayerObserveAndApply(t *testing.T) {
 	if len(results) != 1 || results[0].ID == nil || *results[0].ID != "doc1" {
 		t.Fatalf("results %+v", results)
 	}
-	// The overlay stuck in the cache.
-	layer.mu.Lock()
-	got := layer.cache[mustKey(t, q)]
-	layer.mu.Unlock()
-	if arr := got.(wire.Array); arr[0].(wire.Object)["n"] != wire.JSONValue(wire.Number("9")) {
-		t.Fatalf("overlay not cached: %v", got)
+	// The overlay ends with the call.
+	got, _ := layer.Value(q)
+	if arr := got.(wire.Array); arr[0].(wire.Object)["n"] != wire.JSONValue(wire.Number("1")) {
+		t.Fatalf("overlay outlived the call: %v", got)
 	}
 }
 

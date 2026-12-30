@@ -2,8 +2,8 @@
 package optimistic
 
 // The Layer glues the pure projection to a mutation applier: overlay first,
-// roll back on applier error, and let the authoritative queryUpdate replace
-// the overlay afterwards.
+// then drop the overlay when the call ends. A server pushes a queryUpdate
+// before it replies, so whatever Observe holds by then is the truth.
 
 import (
 	"context"
@@ -28,12 +28,17 @@ type Layer struct {
 	applier MutationApplier
 
 	mu    sync.Mutex
-	cache map[string]wire.JSONValue // canonical query marshal → cached result
+	cache map[string]entry // canonical query marshal → cached result
+}
+
+type entry struct {
+	observed wire.JSONValue // last authoritative result
+	shown    wire.JSONValue // observed, or an overlay while a call is in flight
 }
 
 // New builds a Layer over an applier.
 func New(applier MutationApplier) *Layer {
-	return &Layer{applier: applier, cache: map[string]wire.JSONValue{}}
+	return &Layer{applier: applier, cache: map[string]entry{}}
 }
 
 // Observe records the authoritative result for a query (call on every
@@ -44,47 +49,70 @@ func (l *Layer) Observe(query wire.Query, value wire.JSONValue) {
 		return
 	}
 	l.mu.Lock()
-	l.cache[key] = value
+	l.cache[key] = entry{observed: value, shown: value}
 	l.mu.Unlock()
 }
 
-// Apply projects txn onto every tracked query that the txn touches, sends
-// the mutation, and restores the pre-projection values on failure.
-func (l *Layer) Apply(ctx context.Context, txn wire.Transaction, queries []wire.Query, idempotencyKey string) ([]wire.StepResult, error) {
-	now := timeNowMs()
-	type overlay struct {
-		key  string
-		Prev wire.JSONValue
-		Next wire.JSONValue
+// Value returns the query's overlaid result while a call is in flight and
+// otherwise the last observed one. A call that ends drops the query's overlay,
+// including what a concurrent call added. It reports false for a query that was never
+// observed. The result is shared: do not modify it.
+func (l *Layer) Value(query wire.Query) (wire.JSONValue, bool) {
+	key, err := canonicalKey(query)
+	if err != nil {
+		return nil, false
 	}
-	var overlays []overlay
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.cache[key]
+	return e.shown, ok
+}
+
+// Apply projects txn onto every tracked query that the txn touches, sends
+// the mutation, and drops those overlays when the call ends, on success and on
+// failure.
+func (l *Layer) Apply(ctx context.Context, txn wire.Transaction, queries []wire.Query, idempotencyKey string) ([]wire.StepResult, error) {
+	defer l.restore(l.overlay(txn, queries))
+	results, err := l.applier.Mutate(ctx, txn, idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// overlay projects txn onto the shown values and returns the keys it changed.
+func (l *Layer) overlay(txn wire.Transaction, queries []wire.Query) []string {
+	now := timeNowMs()
+	var keys []string
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	for _, q := range queries {
 		key, err := canonicalKey(q)
 		if err != nil {
 			continue
 		}
-		last, ok := l.cache[key]
+		e, ok := l.cache[key]
 		if !ok {
 			continue
 		}
-		proj := Project(q, last, txn, now)
-		if proj.Kind == ProjectionOverlaid {
-			overlays = append(overlays, overlay{key: key, Prev: last, Next: proj.Value})
-			l.cache[key] = proj.Value
+		if proj := Project(q, e.shown, txn, now); proj.Kind == ProjectionOverlaid {
+			e.shown = proj.Value
+			l.cache[key] = e
+			keys = append(keys, key)
 		}
 	}
-	l.mu.Unlock()
-	results, err := l.applier.Mutate(ctx, txn, idempotencyKey)
-	if err != nil {
-		l.mu.Lock()
-		for _, o := range overlays {
-			l.cache[o.key] = o.Prev
-		}
-		l.mu.Unlock()
-		return nil, err
+	return keys
+}
+
+// restore shows the observed value again for keys.
+func (l *Layer) restore(keys []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, key := range keys {
+		e := l.cache[key]
+		e.shown = e.observed
+		l.cache[key] = e
 	}
-	return results, nil
 }
 
 // canonicalKey marshals the query — the marshal output is canonical.

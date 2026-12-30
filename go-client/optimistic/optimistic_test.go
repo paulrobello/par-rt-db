@@ -3,6 +3,7 @@ package optimistic
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -56,9 +57,7 @@ func TestDeleteRemovesAndFailedApplierRollsBack(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("apply err %v", err)
 	}
-	layer.mu.Lock()
-	got := layer.cache[mustKey(t, q)]
-	layer.mu.Unlock()
+	got, _ := layer.Value(q)
 	arr2 := got.(wire.Array)
 	if len(arr2) != 2 {
 		t.Fatalf("rollback lost rows: %d", len(arr2))
@@ -96,15 +95,6 @@ func (f failingApplier) Mutate(ctx context.Context, txn wire.Transaction, idem s
 	return nil, f.err
 }
 
-func mustKey(t *testing.T, q wire.Query) string {
-	t.Helper()
-	k, err := canonicalKey(q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k
-}
-
 func TestExpectNoMatchHasNoDataEffect(t *testing.T) {
 	q := wire.Query{Table: "items"}
 	cached := wire.Array{doc("a", wire.Number("1"))}
@@ -126,5 +116,38 @@ func TestExpectNoMatchHasNoDataEffect(t *testing.T) {
 	got := Project(q, cached, only, 1000)
 	if got.Kind != ProjectionOverlaid || len(got.Value.(wire.Array)) != 1 {
 		t.Fatalf("unexpected projection: %+v", got)
+	}
+}
+
+// The same table of declined shapes runs in all six clients.
+func TestDeclinedQueryShapes(t *testing.T) {
+	const lookups = `[{"field":"owner","table":"users","as":"ownerDoc"}]`
+	txns := []wire.Transaction{
+		{Steps: []wire.Step{wire.StepDelete{Table: "items", ID: "a"}}},
+		{Steps: []wire.Step{wire.StepInsert{Table: "items", Doc: wire.Object{}}}},
+	}
+	for _, shape := range []string{
+		`{"table":"items","fields":["n"]}`,
+		`{"table":"items","get":"a","fields":["n"]}`,
+		`{"table":"items","lookups":` + lookups + `}`,
+		`{"table":"items","get":"a","lookups":` + lookups + `}`,
+		`{"table":"items","index":"i","distinct":true}`,
+		`{"table":"items","search":{"index":"s","query":"q"}}`,
+		`{"table":"items","vectorSearch":{"index":"v","vector":[1],"limit":5}}`,
+		`{"table":"items","hybridSearch":{"query":"q","vector":[1],"limit":5}}`,
+	} {
+		var query wire.Query
+		if err := json.Unmarshal([]byte(shape), &query); err != nil {
+			t.Fatalf("%s: %v", shape, err)
+		}
+		var last wire.JSONValue = wire.Array{wire.Object{"_id": wire.String("a")}}
+		if query.Get != nil {
+			last = wire.Object{"_id": wire.String("a")}
+		}
+		for _, txn := range txns {
+			if Project(query, last, txn, 99).Kind != ProjectionSkip {
+				t.Errorf("must decline %s", shape)
+			}
+		}
 	}
 }

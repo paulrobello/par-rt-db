@@ -92,7 +92,8 @@ pub struct Config {
     /// When true, a `mutate` overlays [`project_optimistic_update`]'s projected
     /// effect on each matching subscription immediately (before the server
     /// round-trip); the overlay is reconciled to the authoritative `queryUpdate`
-    /// and rolled back on `mutateErr`/reject/close. Off ⇒ byte-for-byte the
+    /// and rolled back at `mutateOk` if none preceded it, and on
+    /// `mutateErr`/reject/close. Off ⇒ byte-for-byte the
     /// pre-optimistic behavior.
     pub optimistic_updates: bool,
 }

@@ -391,14 +391,6 @@ async def test_overlay_applied_on_mutate_then_reconciled_by_query_update():
         assert isinstance(cur[1]["_id"], str)
         assert cur[1]["_id"].startswith("__optimistic__")
 
-        mid = _id(conn, "mutate")
-        # mutateOk drops the reverse-index entry but does NOT revert — the
-        # reconciling queryUpdate will supersede.
-        await conn.deliver('{"type":"mutateOk","mutId":"' + mid + '","results":[{"id":"srv1"}]}')
-        await _drain()
-        cur = sub.current()
-        assert isinstance(cur, list) and len(cur) == 2  # still overlaid
-
         # Authoritative queryUpdate reconciles (server-wins).
         await conn.deliver(
             '{"type":"queryUpdate","queryId":"'
@@ -412,11 +404,73 @@ async def test_overlay_applied_on_mutate_then_reconciled_by_query_update():
         assert len(cur) == 2
         assert cur[1]["_id"] == "srv1"  # real server id replaces the synthetic one
 
+        reconciled = sub.current()
+        mid = _id(conn, "mutate")
+        version = next(iter(client._subs_by_id.values())).version
+        await conn.deliver('{"type":"mutateOk","mutId":"' + mid + '","results":[{"id":"srv1"}]}')
+        await _drain()
+        assert sub.current() == reconciled
+        assert next(iter(client._subs_by_id.values())).version == version
+
         results = await asyncio.wait_for(task, 1.0)
         assert results[0] is not None
         assert results[0].model_dump()["id"] == "srv1"
     finally:
         await client.close()
+
+
+async def _seeded(conn: FakeConn) -> tuple[RtDbClient, Any, str]:
+    client = await _connected_optimistic(conn)
+    sub = client.subscribe(TableQuery("items").collect())
+    await _drain()
+    qid = _qid(conn, "subscribe")
+    await conn.deliver(
+        '{"type":"queryUpdate","queryId":"' + qid + '","result":[{"_id":"a","_creationTime":1}]}'
+    )
+    await _drain()
+    return client, sub, qid
+
+
+async def test_mutate_ok_without_query_update_restores_server_value():
+    conn = FakeConn()
+    client, sub, _ = await _seeded(conn)
+    try:
+        txn = Mutation.builder().insert("items", {"n": 2}).build()
+        task = asyncio.create_task(client.mutate(txn, idempotency_key="key"))
+        await _drain()
+        assert len(sub.current()) == 2
+        mid = _id(conn, "mutate")
+        await conn.deliver('{"type":"mutateOk","mutId":"' + mid + '","results":[{"id":"a"}]}')
+        await _drain()
+        await asyncio.wait_for(task, 30)
+        assert sub.current() == [{"_id": "a", "_creationTime": 1}]
+    finally:
+        await client.close()
+
+
+async def test_reconciled_mutate_ok_keeps_a_later_overlay():
+    conn = FakeConn()
+    client, sub, qid = await _seeded(conn)
+    try:
+        insert = Mutation.builder().insert("items", {"n": 2}).build()
+        first = asyncio.create_task(client.mutate(insert))
+        await _drain()
+        first_id = _id(conn, "mutate")
+        await conn.deliver(
+            '{"type":"queryUpdate","queryId":"'
+            + qid
+            + '","result":[{"_id":"a","_creationTime":1},{"_id":"b","_creationTime":2}]}'
+        )
+        await _drain()
+        second = asyncio.create_task(client.mutate(insert))
+        await _drain()
+        await conn.deliver('{"type":"mutateOk","mutId":"' + first_id + '","results":[{"id":"b"}]}')
+        await _drain()
+        await asyncio.wait_for(first, 30)
+        assert len(sub.current()) == 3
+    finally:
+        await client.close()
+    await asyncio.gather(second, return_exceptions=True)
 
 
 async def test_overlay_rolled_back_on_mutate_err():
@@ -563,3 +617,29 @@ async def test_optimistic_off_does_not_overlay():
         await asyncio.wait_for(task, 1.0)
     finally:
         await client.close()
+
+
+# The same table of declined shapes runs in all six clients.
+_LOOKUPS = [{"field": "owner", "table": "users", "as": "ownerDoc"}]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"table": "items", "fields": ["n"]},
+        {"table": "items", "get": "a", "fields": ["n"]},
+        {"table": "items", "lookups": _LOOKUPS},
+        {"table": "items", "get": "a", "lookups": _LOOKUPS},
+        {"table": "items", "index": "i", "distinct": True},
+        {"table": "items", "search": {"index": "s", "query": "q"}},
+        {"table": "items", "vectorSearch": {"index": "v", "vector": [1.0], "limit": 5}},
+        {"table": "items", "hybridSearch": {"query": "q", "vector": [1.0], "limit": 5}},
+    ],
+)
+def test_declined_query_shapes(query: dict[str, Any]) -> None:
+    last: Any = {"_id": "a"} if "get" in query else [{"_id": "a"}]
+    for step in (
+        {"op": "delete", "table": "items", "id": "a"},
+        {"op": "insert", "table": "items", "doc": {"n": 2}},
+    ):
+        assert project(query, last, [step], 99) == (None, False)

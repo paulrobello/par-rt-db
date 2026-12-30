@@ -4,7 +4,11 @@ package dsl
 // Mirrors rust-client/src/query.rs::Query builder — a chainable value-type
 // builder producing wire.Query.
 
-import "github.com/paulrobello/par-rt-db/go-client/wire"
+import (
+	"slices"
+
+	"github.com/paulrobello/par-rt-db/go-client/wire"
+)
 
 // TableQuery builds a wire.Query fluently.
 type TableQuery struct {
@@ -25,13 +29,13 @@ func (q TableQuery) Get(id string) TableQuery {
 // WithIndex selects the index and binds the eq prefix values.
 func (q TableQuery) WithIndex(name string, eq ...wire.JSONValue) TableQuery {
 	q.q.Index = &name
-	q.q.Eq = append(q.q.Eq, eq...)
+	q.q.Eq = append(slices.Clip(q.q.Eq), eq...)
 	return q
 }
 
 // Eq appends one eq-prefix bind.
 func (q TableQuery) Eq(v wire.JSONValue) TableQuery {
-	q.q.Eq = append(q.q.Eq, v)
+	q.q.Eq = append(slices.Clip(q.q.Eq), v)
 	return q
 }
 
@@ -189,7 +193,9 @@ func (q TableQuery) HybridSearch(h wire.HybridSearchQuery) TableQuery {
 	return q
 }
 
-// Build returns the wire shape (shallow copy).
+// Build returns the wire shape (shallow copy). Appending to its Eq never
+// changes another value.
 func (q TableQuery) Build() wire.Query {
+	q.q.Eq = slices.Clip(q.q.Eq)
 	return q.q
 }

@@ -81,7 +81,7 @@ func TestWorkflowStartAndSignal(t *testing.T) {
 			if !bytesHas(b, `"name":"go"`) {
 				t.Errorf("signal body %s", b)
 			}
-			w.Write([]byte(`{"ok":true}`))
+			w.Write([]byte(`{"delivered":true}`))
 		default:
 			t.Errorf("path %s", r.URL.Path)
 		}

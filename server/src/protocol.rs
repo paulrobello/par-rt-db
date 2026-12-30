@@ -193,6 +193,23 @@ mod tests {
     fn http_shapes_fixture_parity() {
         let fx = http_shapes_fixture();
 
+        assert_eq!(
+            serde_json::to_value(crate::http_api::workflow::CancelWorkflowResponse {
+                cancelled: true
+            })
+            .unwrap(),
+            fx["cancelWorkflowResponse"],
+            "cancel-workflow reply drifted"
+        );
+        assert_eq!(
+            serde_json::to_value(crate::http_api::workflow::SignalWorkflowResponse {
+                delivered: true
+            })
+            .unwrap(),
+            fx["signalWorkflowResponse"],
+            "signal-workflow reply drifted"
+        );
+
         let cron_claim = ClaimedSchedule {
             id: "job_cron_1".to_string(),
             kind: ScheduleKind::Cron,

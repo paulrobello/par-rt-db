@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use crate::query::TableQuery;
 use crate::wire::WorkflowStepSpec;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn q(table: &str) -> Query {
     TableQuery::new(table).collect()
@@ -860,55 +860,85 @@ async fn mutate_err_rolls_back_overlay() {
     );
 }
 
-/// `MutateOk` drops the reverse-index entry without reverting: the
-/// reconciling `QueryUpdate`(s) will supersede any overlay.
-#[tokio::test]
-async fn mutate_ok_drops_overlay_without_revert() {
-    let (inner, rx) = rig_with_sub();
-    let overlaid = json!([{"_id":"a","n":2}]);
-    {
-        let mut maps = inner.subs.lock().unwrap();
-        let sub = only_sub(&maps);
-        {
-            let mut opt = sub.optimistic.lock().unwrap();
-            opt.active = true;
-            opt.server_last = Some(json!([{"_id":"a","n":1}]));
-        }
-        let _ = sub.tx.send(Snapshot::Value(Box::new(overlaid.clone())));
-        let mut set = HashSet::new();
-        set.insert("sub-1".to_string());
-        maps.overlays.insert("mut-1".into(), set);
-    }
-
+/// Sends `MutateOk` for `mut_id`, whose overlay covers `sub-1`.
+fn ack_overlaid_mutation(inner: &Arc<ClientInner>, mut_id: &str) {
     let mut queues = PendingQueues::default();
     let (reply_tx, _reply_rx) = oneshot::channel();
-    queues.mutate.insert("mut-1".into(), reply_tx);
+    queues.mutate.insert(mut_id.into(), reply_tx);
     apply_server_message(
-        &inner,
+        inner,
         ServerMessage::MutateOk {
-            mut_id: "mut-1".into(),
+            mut_id: mut_id.into(),
             results: vec![json!({"id":"a"})],
         },
         &mut queues,
     );
+}
 
-    // Receiver is unchanged — the overlaid value stays until the QueryUpdate
-    // arrives to reconcile.
-    match rx.borrow().clone() {
-        Snapshot::Value(v) => assert_eq!(*v, overlaid, "MutateOk does not revert"),
-        other => panic!("expected overlaid value to persist, got {other:?}"),
-    }
-    let maps = inner.subs.lock().unwrap();
-    assert!(
-        maps.overlays.is_empty(),
-        "reverse-index dropped on MutateOk"
-    );
+/// Overlays `sub-1` with `overlaid` over `base` on behalf of `mut_id`.
+fn seed_overlay(inner: &Arc<ClientInner>, mut_id: &str, base: Value, overlaid: Value) {
+    let mut maps = inner.subs.lock().unwrap();
     let sub = only_sub(&maps);
-    let opt = sub.optimistic.lock().unwrap();
-    assert!(
-        opt.active,
-        "overlay still active until QueryUpdate reconciles"
+    {
+        let mut opt = sub.optimistic.lock().unwrap();
+        opt.active = true;
+        opt.server_last = Some(base);
+    }
+    let _ = sub.tx.send(Snapshot::Value(Box::new(overlaid)));
+    maps.overlays
+        .entry(mut_id.into())
+        .or_default()
+        .insert("sub-1".to_string());
+}
+
+/// A server replies after its push, so an overlay still active at `MutateOk`
+/// will not be reconciled by that write.
+#[tokio::test]
+async fn mutate_ok_without_query_update_restores_server_value() {
+    let (inner, rx) = rig_with_sub();
+    let base = json!([{"_id":"a","n":1}]);
+    seed_overlay(&inner, "mut-1", base.clone(), json!([{"_id":"a","n":2}]));
+
+    ack_overlaid_mutation(&inner, "mut-1");
+
+    match rx.borrow().clone() {
+        Snapshot::Value(v) => assert_eq!(*v, base),
+        other => panic!("expected the server value, got {other:?}"),
+    }
+    assert!(inner.subs.lock().unwrap().overlays.is_empty());
+}
+
+#[tokio::test]
+async fn reconciled_mutate_ok_keeps_a_later_overlay() {
+    let (inner, mut rx) = rig_with_sub();
+    let pushed = json!([{"_id":"a","n":2}]);
+    let later = json!([{"_id":"a","n":3}]);
+    seed_overlay(&inner, "mut-1", json!([{"_id":"a","n":1}]), pushed.clone());
+    apply_server_message(
+        &inner,
+        ServerMessage::QueryUpdate {
+            query_id: "sub-1".into(),
+            result: pushed.clone(),
+        },
+        &mut PendingQueues::default(),
     );
+    seed_overlay(&inner, "mut-2", pushed.clone(), later.clone());
+    rx.borrow_and_update();
+
+    ack_overlaid_mutation(&inner, "mut-1");
+
+    assert!(!rx.has_changed().unwrap(), "no extra value");
+    match rx.borrow().clone() {
+        Snapshot::Value(v) => assert_eq!(*v, later),
+        other => panic!("expected the later overlay, got {other:?}"),
+    }
+
+    ack_overlaid_mutation(&inner, "mut-2");
+
+    match rx.borrow().clone() {
+        Snapshot::Value(v) => assert_eq!(*v, pushed, "no push covered mut-2"),
+        other => panic!("expected the pushed value, got {other:?}"),
+    }
 }
 
 // Mirror of `mutate_ok_and_err_resolve_pending` for the schedule track:

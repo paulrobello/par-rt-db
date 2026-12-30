@@ -46,7 +46,20 @@ function isArrayQuery(q: QueryJson): boolean {
   );
 }
 
-/** A query with an eq/range filter whose membership we cannot evaluate without the schema. */
+/** Shapes whose cached value is not made of full documents, or is rank-based. */
+function isUnprojectable(q: QueryJson): boolean {
+  // `fields`/`lookups` cache docs that txn steps (full docs/fields) cannot reproduce.
+  return (
+    q.fields !== undefined ||
+    q.lookups !== undefined ||
+    q.distinct === true ||
+    q.search !== undefined ||
+    q.vectorSearch !== undefined ||
+    q.hybridSearch !== undefined
+  );
+}
+
+/** A query with a filter whose membership we cannot evaluate without the schema. */
 function hasFilter(q: QueryJson): boolean {
   return (
     q.index !== undefined ||
@@ -54,7 +67,8 @@ function hasFilter(q: QueryJson): boolean {
     q.gt !== undefined ||
     q.gte !== undefined ||
     q.lt !== undefined ||
-    q.lte !== undefined
+    q.lte !== undefined ||
+    q.filter !== undefined
   );
 }
 
@@ -87,11 +101,7 @@ export function projectOptimisticUpdate(
   now: () => number = Date.now,
 ): OptimisticProjection {
   if (txn.steps.some((step) => step.op === "expectBefore")) return SKIP;
-  // A projected query (`fields` set) caches docs that carry only the projected
-  // fields, while txn steps carry full docs/fields — an overlay computed from
-  // the two would surface fields the authoritative (projected) result drops.
-  // Decline, per the file rule: a wrong overlay is worse than a brief wait.
-  if (query.fields !== undefined) {
+  if (isUnprojectable(query)) {
     return SKIP;
   }
   if (query.get !== undefined) {

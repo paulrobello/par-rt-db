@@ -2245,18 +2245,6 @@ struct WsClientTests {
         if case let .value(docs) = sub.current {
             #expect(docs[1].id.hasPrefix("__optimistic__"))
         }
-        // mutateOk does NOT revert — the reconciling queryUpdate supersedes.
-        await harness.fake.release(
-            #"{"type":"mutateOk","mutId":"mut-1","results":[{"id":"srv-1"}]}"#
-        )
-        _ = try await mutateTask.value
-        try await Task.sleep(nanoseconds: 150_000_000)
-        guard case let .value(afterAck) = sub.current else {
-            Issue.record("expected the overlay to survive mutateOk")
-            await harness.client.close()
-            return
-        }
-        #expect(afterAck.count == 2)
         // The authoritative queryUpdate reconciles to server truth and
         // becomes the new projection base.
         await harness.fake.release(
@@ -2264,6 +2252,11 @@ struct WsClientTests {
         )
         let reconciled = [Task14Doc(id: "a", num: 1), Task14Doc(id: "srv-1", num: 2)]
         try await waitUntil("reconciled") { sub.current == .value(reconciled) }
+        await harness.fake.release(
+            #"{"type":"mutateOk","mutId":"mut-1","results":[{"id":"srv-1"}]}"#
+        )
+        _ = try await mutateTask.value
+        #expect(sub.current == .value(reconciled))
         // A second mutate projects from the RECONCILED base.
         let txn2 = try MutationBuilder().patch("t", "srv-1", ["n": .int(3)]).build()
         let secondTask = Task { try await harness.client.mutate(txn2) }
@@ -2277,6 +2270,8 @@ struct WsClientTests {
             #"{"type":"mutateOk","mutId":"mut-2","results":[null]}"#
         )
         _ = try await secondTask.value
+        // No queryUpdate preceded this mutateOk, so the server value returns.
+        try await waitUntil("restored") { sub.current == .value(reconciled) }
         await harness.client.close()
     }
 

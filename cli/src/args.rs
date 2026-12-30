@@ -134,7 +134,8 @@ pub(crate) enum Command {
     /// others. (machine token)
     MutateBatch {
         /// JSON array of `{txn: <Transaction>, idempotencyKey?: string}`
-        /// entries. Prefix with `@` to read from a file (`@batch.json`).
+        /// entries; any other name or type refuses the whole batch. Prefix with
+        /// `@` to read from a file (`@batch.json`).
         txns: String,
     },
     /// Bulk-load a JSONL file into one table of `--db`: one JSON object per

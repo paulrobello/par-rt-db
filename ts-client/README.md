@@ -839,6 +839,8 @@ not.
 
 `RtDbClient` also accepts an opt-in `optimisticUpdates` option that applies
 mutations to local state before the server confirms them.
+The next `queryUpdate` replaces the overlay; a confirmation that no
+`queryUpdate` preceded (a replayed idempotency key) reverts it.
 
 ## API reference
 

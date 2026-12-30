@@ -30,8 +30,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
-private fun <T> run10(block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T =
-    runBlocking(kotlinx.coroutines.Dispatchers.Default) { withTimeout(10_000) { block() } }
+private fun <T> run10(timeoutMs: Long = 10_000, block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T =
+    runBlocking(kotlinx.coroutines.Dispatchers.Default) { withTimeout(timeoutMs) { block() } }
 
 private const val AUTH_OK = """{"type":"authOk","user":{"kind":"machine","email":null,"name":null},"protocolVersion":3}"""
 
@@ -42,10 +42,10 @@ class WsClientTest {
     private fun connected(srv: FakeWsServer, opts: WsOptions = WsOptions(heartbeatMs = 600_000)): RtDbWsClient =
         RtDbWsClient(srv.url, "app", { "tok" }, opts)
 
-    private suspend fun RtDbWsClient.connectAuthed(srv: FakeWsServer) {
+    private suspend fun RtDbWsClient.connectAuthed(srv: FakeWsServer, timeoutMs: Long = 5_000) {
         kotlinx.coroutines.coroutineScope {
             val d = async { connect() }
-            val auth = obj(srv.next())
+            val auth = obj(srv.next(timeoutMs))
             assertEquals("auth", auth["type"]!!.jsonPrimitive.content)
             assertEquals("tok", auth["token"]!!.jsonPrimitive.content)
             assertEquals("app", auth["db"]!!.jsonPrimitive.content)
@@ -222,6 +222,50 @@ class WsClientTest {
             assertTrue(pending.await().isFailure)
             assertEquals("new", (updates.receive() as kotlinx.serialization.json.JsonArray)[0].jsonObject["name"]!!.jsonPrimitive.content)
             assertEquals("old", (updates.receive() as kotlinx.serialization.json.JsonArray)[0].jsonObject["name"]!!.jsonPrimitive.content)
+            collector.cancel()
+            c.close()
+        }
+    }
+
+    @Test
+    fun `mutateOk restores the server value only for an unreconciled overlay`() = run10(60_000) {
+        FakeWsServer().use { srv ->
+            val c = connected(srv, WsOptions(heartbeatMs = 600_000, optimisticUpdates = true))
+            c.connectAuthed(srv, 60_000)
+            val updates = Channel<kotlinx.serialization.json.JsonElement>(10)
+            val collector = launch { c.subscribe(Query("items")).collect { updates.send(it) } }
+            val qid = obj(srv.next(60_000))["queryId"]!!.jsonPrimitive.content
+            suspend fun push(vararg names: String) {
+                val docs = names.joinToString(",") { "{\"_id\":\"$it\",\"name\":\"$it\"}" }
+                srv.send("{\"type\":\"queryUpdate\",\"queryId\":\"$qid\",\"result\":[$docs]}")
+            }
+            suspend fun seen() = (updates.receive() as kotlinx.serialization.json.JsonArray).size
+            suspend fun insert(): Pair<kotlinx.coroutines.Deferred<List<dev.parrtdb.wire.StepResult>>, String> {
+                val pending = async { c.mutate(Transaction(listOf(Step.Insert("items", jsonObj("name" to jsonStr("n")))))) }
+                return pending to obj(srv.next(60_000))["mutId"]!!.jsonPrimitive.content
+            }
+            fun ok(mutId: String) = srv.send("""{"type":"mutateOk","mutId":"$mutId","results":[{"id":"a"}]}""")
+            push("a")
+            assertEquals(1, seen())
+
+            val (replay, replayId) = insert()
+            assertEquals(2, seen())
+            ok(replayId)
+            replay.await()
+            assertEquals(1, seen())
+
+            val (first, firstId) = insert()
+            assertEquals(2, seen())
+            push("a", "b")
+            assertEquals(2, seen())
+            val (second, secondId) = insert()
+            assertEquals(3, seen())
+            ok(firstId)
+            first.await()
+            push("a", "b", "c", "d")
+            assertEquals(4, seen())
+            ok(secondId)
+            second.await()
             collector.cancel()
             c.close()
         }

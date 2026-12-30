@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/paulrobello/par-rt-db/go-client/wire"
@@ -52,7 +53,7 @@ func TestCancelWorkflow(t *testing.T) {
 		if got := r.URL.EscapedPath(); got != "/api/workflows/run%2Fx/cancel" {
 			t.Errorf("path %s", got)
 		}
-		w.Write([]byte(`{"ok":true}`))
+		w.Write([]byte(`{"cancelled":true}`))
 	}))
 	defer srv.Close()
 	c := NewClient(srv.URL, "d1", "tk")
@@ -80,7 +81,7 @@ func TestSignalWorkflow(t *testing.T) {
 			t.Errorf("name %v", body["name"])
 		}
 		_, gotPayload = body["payload"]
-		w.Write([]byte(`{"ok":true}`))
+		w.Write([]byte(`{"delivered":true}`))
 	}))
 	defer srv.Close()
 	c := NewClient(srv.URL, "d1", "tk")
@@ -99,6 +100,25 @@ func TestSignalWorkflow(t *testing.T) {
 	}
 	if gotPayload {
 		t.Fatal("payload must be omitted when nil")
+	}
+}
+
+// A false reply is a no-op result, not an error.
+func TestWorkflowFalseReplies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cancel") {
+			w.Write([]byte(`{"cancelled":false}`))
+			return
+		}
+		w.Write([]byte(`{"delivered":false}`))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "d1", "tk")
+	if ok, err := c.CancelWorkflow(context.Background(), "r"); ok || err != nil {
+		t.Fatalf("cancel: ok %v err %v", ok, err)
+	}
+	if ok, err := c.SignalWorkflow(context.Background(), "r", "go", nil); ok || err != nil {
+		t.Fatalf("signal: ok %v err %v", ok, err)
 	}
 }
 

@@ -59,6 +59,9 @@ public func projectOptimisticUpdate(
     }) {
         return .skip
     }
+    if isUnprojectable(query) {
+        return .skip
+    }
     if query.get != nil {
         return projectGet(query, last, txn)
     }
@@ -71,21 +74,25 @@ public func projectOptimisticUpdate(
     return projectUnfilteredArray(query, last, txn, now)
 }
 
-/// `get` point-read, `unique`/`first`/`count`/`distinct`/`aggregate`, `paginate`, and the
-/// `search`/`vectorSearch` terminals are non-array shapes (or rank-based)
-/// whose result cannot be projected from cached documents alone. A `filter`
-/// predicate is NOT excluded here: a filtered collect is still an array
-/// read, just one whose membership is handled by `hasFilter`.
+/// Projected (`fields`) or expanded (`lookups`) docs cannot be reproduced from
+/// a step's full docs, and a `distinct` or ranked result's membership cannot be
+/// known.
+private func isUnprojectable(_ query: Query) -> Bool {
+    let ranked = query.search != nil || query.vectorSearch != nil || query.hybridSearch != nil
+    return ranked || query.distinct || query.fields != nil || !query.lookups.isEmpty
+}
+
+/// `get` point-read, `unique`/`first`/`count`/`aggregate` and `paginate` are
+/// non-array shapes whose result cannot be projected from cached documents. A
+/// `filter` predicate is NOT excluded here: a filtered collect is still an
+/// array read, just one whose membership is handled by `hasFilter`.
 private func isArrayQuery(_ query: Query) -> Bool {
     query.get == nil
         && !query.unique
         && !query.first
         && !query.count
-        && !query.distinct
         && query.aggregate == nil
         && query.paginate == nil
-        && query.search == nil
-        && query.vectorSearch == nil
 }
 
 /// A query whose result membership depends on a predicate that cannot be

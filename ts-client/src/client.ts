@@ -162,7 +162,8 @@ export interface RtDbClientOptions {
    * When true, a locally-submitted mutation's projected effect is overlaid on
    * each active subscription's last result (via `onUpdate`) before the
    * authoritative server update arrives, then replaced by the server value on
-   * the next `queryUpdate`. Off by default; the subscribe/mutate contract is
+   * the next `queryUpdate`. A `mutateOk` that no `queryUpdate` preceded
+   * reverts it (a replayed key or a write without effect pushes nothing). Off by default; the subscribe/mutate contract is
    * unchanged when disabled.
    */
   optimisticUpdates?: boolean;
@@ -416,9 +417,8 @@ export class RtDbClient {
         feed.onClose();
       }
     }
-    // Drop any overlay left by mutations that already resolved but whose
-    // reconciling queryUpdate will now never arrive (no notify — the client is
-    // closing). The state is reset to the last authoritative value.
+    // Drop any remaining overlay (no notify — the client is closing). The state
+    // is reset to the last authoritative value.
     this.optimisticOverlays.clear();
     for (const sub of this.subsByKey.values()) {
       if (sub.optimistic && sub.serverLast !== undefined) {
@@ -635,7 +635,8 @@ export class RtDbClient {
       }
       // Overlay the projected effect on every active subscription before the
       // round-trip. Computed synchronously so `onUpdate` fires before this
-      // promise even resolves; reconciled (server wins) on the next queryUpdate.
+      // promise even resolves; replaced by the next queryUpdate, else reverted at
+      // mutateOk or on failure.
       if (this.optimistic) {
         this.applyOptimistic(mutId, txn);
       }
@@ -1078,9 +1079,9 @@ export class RtDbClient {
   }
 
   /** Restores every subscription overlaid by `mutId` to its authoritative server
-   * value, if it has not already been reconciled by a queryUpdate. Called on every
-   * rejection path (server error, dropped connection, teardown) so an optimistic
-   * overlay can never outlive the mutation that produced it. */
+   * value, if it has not already been reconciled by a queryUpdate. Called on
+   * every way a mutation ends (success, server error, dropped connection,
+   * teardown) so an overlay never outlives the mutation that produced it. */
   private revertOptimistic(mutId: string): void {
     const subs = this.optimisticOverlays.get(mutId);
     if (!subs) {
@@ -1323,6 +1324,10 @@ export class RtDbClient {
         sub.serverLast = msg.result;
         sub.optimistic = false;
         sub.retries = 0;
+        // No mutation may roll this subscription back past this value.
+        for (const overlaid of this.optimisticOverlays.values()) {
+          overlaid.delete(sub);
+        }
         this.pushValue(sub, msg.result);
       }
       return;
@@ -1378,9 +1383,9 @@ export class RtDbClient {
     const pending = this.pendingMutates.get(msg.mutId);
     this.pendingMutates.delete(msg.mutId);
     if (msg.type === "mutateOk") {
-      // Succeeded: a queryUpdate will reconcile the overlay, so just drop the
-      // tracking — do not revert.
-      this.optimisticOverlays.delete(msg.mutId);
+      // The server pushes before it replies, so an overlay that no queryUpdate
+      // cleared (a replayed key, a no-op write) will never be reconciled.
+      this.revertOptimistic(msg.mutId);
       try {
         pending?.resolve(parseStepResults(msg.results));
       } catch (error) {

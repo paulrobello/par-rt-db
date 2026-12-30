@@ -244,7 +244,8 @@ Optimistic updates (off by default — `RtDbClientConfig.optimisticUpdates`):
 with the flag on, every `mutate` overlays its projected effect on each
 matching subscription immediately (synthetic `__optimistic__` ids for
 inserts), reconciles to the authoritative `queryUpdate`, and rolls back to
-the last server value on `mutateErr`, a disconnect-reject, or `close()`. The
+the last server value on a `mutateOk` that no `queryUpdate` preceded,
+`mutateErr`, a disconnect-reject, or `close()`. The
 projection is conservative — only unambiguous `collect`/`take`/`get`/filter-
 delete shapes overlay; everything else waits for server truth.
 
@@ -659,7 +660,7 @@ Published reference: https://paulrobello.github.io/par-rt-db/swift/
 | HTTP client — query/query-batch/mutate (+ idempotency key, retry helper), schedule ops, workflow ops, change feed (`changes(since:table:limit:)`), full storage surface, `pushSchema`/`previewSchema`, `authMe` | ✅ |
 | WS client — auth/reconnect/heartbeat, shared subscriptions with replay, mutate-over-WS, schedule + workflow ops | ✅ |
 | Presence (ENH-015) — `presence(room:state:)` / `updatePresence(room:state:ttlMs:)` / `leavePresence(room:)`, `PresenceSnapshot` fan-out, reconnect replay of joined rooms | ✅ |
-| Optimistic updates — `RtDbClientConfig.optimisticUpdates` (default off), overlay on mutate, reconcile on `queryUpdate`, rollback on `mutateErr`/reject/close | ✅ |
+| Optimistic updates — `RtDbClientConfig.optimisticUpdates` (default off), overlay on mutate, reconcile on `queryUpdate`, rollback on a `mutateOk` that no `queryUpdate` preceded and on `mutateErr`/reject/close | ✅ |
 | `ParRtDbUI` — `@Observable LiveQuery<T>` | ✅ |
 | Admin client — the full `/admin/*` control plane (db CRUD/clone/export/import, schema push/preview/get/history/restore, tokens, allowlist, admins, metrics, hot config, op feed, audit, sessions, merge-users, owner-bypass query/mutate, explain, slow queries, backups, webhooks + deliveries, admin workflow/schedule/file views) | ✅ |
 | Migrate DSL — `Migration` builder for every directive kind (incl. the typed `ValueExpr` evalExpr path), `Directive` wire family pinned by the corpus | ✅ |

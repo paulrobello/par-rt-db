@@ -47,6 +47,13 @@ private func loadHttpShapesObject(forKey key: String) throws -> [String: Any] {
 }
 
 struct HttpShapesTests {
+    @Test func workflowRepliesCarryTheirOwnFlag() throws {
+        let cancel = try loadHttpShapesObject(forKey: "cancelWorkflowResponse")
+        #expect(Set(cancel.keys) == ["cancelled"])
+        let signal = try loadHttpShapesObject(forKey: "signalWorkflowResponse")
+        #expect(Set(signal.keys) == ["delivered"])
+    }
+
     @Test func metricsSnapshotReadsEveryCounter() throws {
         let data = try loadHttpShapesData(forKey: "metricsSnapshot")
         let snapshot = try JSONDecoder().decode(MetricsSnapshot.self, from: data)

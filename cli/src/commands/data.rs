@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use par_rt_db_client::{
     ConnectionState, ErrorCode, Query, RtDbClient, RtDbError, Snapshot, Transaction,
 };
+use serde::Deserialize;
 
 use crate::args::Cli;
 use crate::output::map_err;
@@ -113,6 +114,15 @@ pub(crate) async fn run_mutate(cli: &Cli, txn: &str) -> Result<()> {
     Ok(())
 }
 
+/// One `mutate-batch` entry. Unknown names are refused: a misspelled
+/// `idempotencyKey` would silently lose the retry protection.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchEntry {
+    txn: Transaction,
+    idempotency_key: Option<String>,
+}
+
 /// `mutate-batch`: N independent transactions in one HTTP round trip. Each
 /// entry is `{txn, idempotencyKey?}`; outcomes print as one aligned JSON
 /// array of per-slot `{ok, results|error}`. Deliberately NOT atomic — one
@@ -123,27 +133,18 @@ pub(crate) async fn run_mutate_batch(cli: &Cli, txns: &str) -> Result<()> {
     let json = read_json_arg(txns)?;
     let parsed: Vec<serde_json::Value> =
         serde_json::from_str(&json).context("parsing mutate-batch entries JSON array")?;
-    let mut txns = Vec::with_capacity(parsed.len());
-    let mut keys = Vec::with_capacity(parsed.len());
-    for (i, v) in parsed.iter().enumerate() {
-        let txn: Transaction = serde_json::from_value(
-            v.get("txn")
-                .cloned()
-                .with_context(|| format!("entry {i} missing `txn`"))?,
-        )
-        .with_context(|| format!("parsing entry {i} txn"))?;
-        txns.push(txn);
-        keys.push(
-            v.get("idempotencyKey")
-                .and_then(|k| k.as_str())
-                .map(str::to_string),
-        );
-    }
+    // Every entry is parsed before anything is sent.
+    let entries = parsed
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            serde_json::from_value::<BatchEntry>(v).with_context(|| format!("parsing entry {i}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let c = data_client(cli, &db, &token);
-    let refs: Vec<(&Transaction, Option<&str>)> = txns
+    let refs: Vec<(&Transaction, Option<&str>)> = entries
         .iter()
-        .zip(&keys)
-        .map(|(t, k)| (t, k.as_deref()))
+        .map(|e| (&e.txn, e.idempotency_key.as_deref()))
         .collect();
     let outcomes = c.batch_mutate(&refs).await.map_err(map_err)?;
     println!("{}", serde_json::to_string_pretty(&outcomes)?);

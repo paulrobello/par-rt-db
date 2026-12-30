@@ -11,10 +11,15 @@
 package wire_test
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
+	"github.com/paulrobello/par-rt-db/go-client/httpclient"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
 
@@ -177,5 +182,24 @@ func TestHttpShapesScheduleInfo(t *testing.T) {
 	}
 	if got, want := canonicalStruct(t, minimal), canonicalJSON(t, json.RawMessage(shapes["scheduleInfoMinimal"])); got != want {
 		t.Errorf("scheduleInfoMinimal re-marshal drift:\n got  %s\n want %s", got, want)
+	}
+}
+
+func TestHttpShapesWorkflowReplies(t *testing.T) {
+	shapes := loadHttpShapes(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := "signalWorkflowResponse"
+		if strings.HasSuffix(r.URL.Path, "/cancel") {
+			key = "cancelWorkflowResponse"
+		}
+		w.Write(shapes[key])
+	}))
+	defer srv.Close()
+	c := httpclient.NewClient(srv.URL, "app", "t")
+	if ok, err := c.CancelWorkflow(context.Background(), "w1"); !ok || err != nil {
+		t.Errorf("cancel: ok %v err %v", ok, err)
+	}
+	if ok, err := c.SignalWorkflow(context.Background(), "w1", "go", nil); !ok || err != nil {
+		t.Errorf("signal: ok %v err %v", ok, err)
 	}
 }

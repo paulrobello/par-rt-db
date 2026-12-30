@@ -38,7 +38,7 @@ way).
 | `wsclient` | Reactive WebSocket client over `/sync`: live-query subscriptions with snapshot channels, presence, mutate-over-WS, reconnect/backoff/dedupe. A redial rejected with `UNAUTHORIZED`/`FORBIDDEN` is terminal: subscriptions and feeds end with that error and you build a new client. Any other `authErr` code is retried with backoff. |
 | `admin` | The `/admin/*` control plane: db lifecycle, schema push/preview, tokens, sessions, webhooks, backups, ops feed, admin query/mutate, workflows, schedules, storage, anonymous access. |
 | `inmemory` | The in-memory engine (`inmemory.Client`) — a similar API to httpclient/wsclient (method names differ; there is no shared interface) with server-identical semantics for tests (schema validation, queries, transactions, migrate, scheduler, presence, subscriptions). |
-| `optimistic` | Optimistic-update layer: compose over any `MutationApplier` (httpclient or wsclient) with `optimistic.New`; the wsclient composition is manual (no wsclient option yet). |
+| `optimistic` | Optimistic-update layer: compose over any `MutationApplier` (httpclient or wsclient) with `optimistic.New`; the wsclient composition is manual (no wsclient option yet). `Value(query)` reads the overlaid result while `Apply` is in flight and otherwise the last `Observe`d one; feed `Observe` from every `queryUpdate`. |
 | `internal/corpus` | The wire-corpus semantics runner harness (internal; drives the engine in the repo's corpus tests). |
 
 The server drops a connection on a frame over 64 KiB, so `wsclient` refuses
