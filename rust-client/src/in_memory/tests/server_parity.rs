@@ -1,5 +1,6 @@
 //! Adversarial round 1: rules the server enforces that this engine mirrors.
 use super::*;
+use crate::query::HybridSearchOpts;
 use crate::schema::DistanceMetric;
 use crate::schema::TableBuilder;
 
@@ -59,4 +60,28 @@ fn a_vector_index_is_not_a_btree_index() {
     q.count = false;
     q.eq = vec![json!("x")];
     refused(&c, &q, message);
+}
+
+#[test]
+fn hybrid_search_checks_its_text_as_search_does() {
+    let c = client(docs_table());
+    let hybrid = |text: &str| {
+        TableQuery::new("t")
+            .hybrid_search(text, vec![1.0, 0.0, 0.0], 5, HybridSearchOpts::default())
+            .collect()
+    };
+    for (text, message) in [
+        (" ".to_string(), "hybridSearch query text must not be empty"),
+        (
+            "a".repeat(4097),
+            "hybridSearch query text must be at most 4096 bytes",
+        ),
+        (
+            "a\0".to_string(),
+            "hybridSearch query text must not contain NUL (U+0000)",
+        ),
+    ] {
+        refused(&c, &hybrid(&text), message);
+    }
+    c.run_query(&hybrid(&"a".repeat(4096))).expect("at the cap");
 }

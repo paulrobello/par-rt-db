@@ -376,6 +376,7 @@ impl InMemoryRtDbClient {
     ) -> Result<Value, RtDbError> {
         // Peer-rejection now runs once, up front, in `execute_query`'s call
         // to `check_query_combinations` — see the ENH-028 phase 2 note there.
+        validate_query_text("hybridSearch", &hybrid.query)?;
         if let Some(pag) = &q.paginate {
             // ENH-030. There is no in-memory ts_rank + distance fusion, so
             // there is no fused score to page by and no honest ordering to
@@ -436,28 +437,7 @@ impl InMemoryRtDbClient {
         // Shared prologue (empty query → search index → filter), run
         // before the mode branch so both modes reject identically — mirrors
         // server `compile_search` and the ts/python harnesses.
-        if search.query.trim().is_empty() {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "search query text must not be empty",
-            ));
-        }
-        // SEC-007: bound the raw search text before any compilation work
-        // happens. Mirrors `server/src/query/search.rs::MAX_SEARCH_QUERY_BYTES`.
-        if search.query.len() > MAX_SEARCH_QUERY_BYTES {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!("search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"),
-            ));
-        }
-        // Postgres text cannot carry U+0000; reject before the text reaches
-        // a bind (adversarial round 1 RT-012).
-        if search.query.contains('\0') {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "search query text must not contain NUL (U+0000)",
-            ));
-        }
+        validate_query_text("search", &search.query)?;
         let search_not_found = || {
             RtDbError::new(
                 ErrorCode::BadRequest,
@@ -718,6 +698,26 @@ impl InMemoryRtDbClient {
             .collect();
         Ok(Value::Array(out))
     }
+}
+
+/// The text checks `search` and `hybridSearch` share; `terminal` opens the
+/// message. Mirrors `server/src/query/search.rs::validate_query_text`.
+fn validate_query_text(terminal: &str, text: &str) -> Result<(), RtDbError> {
+    let problem = if text.trim().is_empty() {
+        "must not be empty".to_string()
+    } else if text.len() > MAX_SEARCH_QUERY_BYTES {
+        // SEC-007: bound the raw text before any work happens on it.
+        format!("must be at most {MAX_SEARCH_QUERY_BYTES} bytes")
+    } else if text.contains('\0') {
+        // Postgres text cannot carry U+0000 (RT-012).
+        "must not contain NUL (U+0000)".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(RtDbError::new(
+        ErrorCode::BadRequest,
+        format!("{terminal} query text {problem}"),
+    ))
 }
 
 /// Dedup key of an index value. A number column is float8 on the server, so
