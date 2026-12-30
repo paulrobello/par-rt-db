@@ -412,6 +412,12 @@ fn plan_set_default(
             "setDefault target '{table}.{field}' does not exist"
         )));
     };
+    // A computed field holds what its expression gives, never a supplied value.
+    if t.computed.contains_key(field) {
+        return Err(RtDbError::bad_request(format!(
+            "setDefault target '{table}.{field}' is a computed field"
+        )));
+    }
     // RT-060: the backfilled value is written straight into `doc`, so it must
     // satisfy the same type and constraint rules a client write does — checked
     // here, before any row is touched.

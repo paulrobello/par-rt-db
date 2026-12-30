@@ -954,3 +954,26 @@ fn rename_table_rewrites_id_references_in_every_container_type() {
         );
     }
 }
+
+#[test]
+fn plan_set_default_refuses_a_computed_field() {
+    let mut old = one_table_schema();
+    let users = old.tables.get_mut("users").expect("users table");
+    users.computed.insert(
+        "name".into(),
+        ValueExpr::Literal {
+            value: serde_json::json!("derived"),
+        },
+    );
+    let d = vec![Directive::SetDefault {
+        table: "users".into(),
+        field: "name".into(),
+        value: serde_json::json!("forged"),
+    }];
+    let err = plan_migration(&old, &d).unwrap_err();
+    assert_eq!(err.code, crate::error::ErrorCode::BadRequest);
+    assert_eq!(
+        err.message,
+        "setDefault target 'users.name' is a computed field"
+    );
+}
