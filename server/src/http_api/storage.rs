@@ -570,79 +570,72 @@ async fn serve_bytes(
             supports_range,
             range_header,
         ),
-        Some(Resolved::Raw {
-            bytes,
-            content_type,
-        }) => build_serve_response(
-            bytes.to_vec(),
-            &content_type,
-            cache_control,
-            supports_range,
-            range_header,
-        ),
-        None => {
-            // Plain non-range serve. ENH-021: for a chunked blob, stream the
-            // chunks straight to the HTTP body via `Body::from_stream` so a 1
-            // GiB download never holds more than ~1 chunk (1 MiB) in memory at
-            // a time. Legacy inline blobs still reassemble the bytea (they have
-            // no chunk rows; the whole column is one TOAST row either way).
-            let probe = storage::probe_layout(&state.pool, db, id)
-                .await?
-                .ok_or_else(|| RtDbError::not_found("unknown file"))?;
-            let content_type = probe
-                .1
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+        Some(Resolved::Raw) | None => {
+            serve_original(&state.pool, db, id, cache_control, supports_range).await
+        }
+    }
+}
+
+/// Serves a blob's stored bytes whole. ENH-021: a chunked blob streams its
+/// chunks straight to the HTTP body via `Body::from_stream`, so a 1 GiB download
+/// never holds more than ~1 chunk (1 MiB) in memory at a time. A legacy inline
+/// blob is one buffer (it has no chunk rows; the whole column is one TOAST row
+/// either way).
+async fn serve_original(
+    pool: &sqlx::PgPool,
+    db: &str,
+    id: &str,
+    cache_control: &str,
+    accept_ranges: bool,
+) -> Result<Response, RtDbError> {
+    let probe = storage::probe_layout(pool, db, id)
+        .await?
+        .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+    let content_type = probe
+        .1
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    match probe.0 {
+        storage::BlobLayout::Chunked => {
             let (served_ct, force_attachment) = resolve_served_content_type(&content_type);
             let disposition = if force_attachment {
                 "attachment"
             } else {
                 "inline"
             };
-            match probe.0 {
-                storage::BlobLayout::Chunked => {
-                    // Stream chunks directly — no materialization. A pool
-                    // connection is taken per chunk, never for the lifetime of
-                    // the response (RT-615).
-                    let size = storage::total_bytes(&state.pool, db, id)
-                        .await?
-                        .ok_or_else(|| RtDbError::not_found("unknown file"))?;
-                    let chunk_stream = storage::stream_chunks(
-                        state.pool.clone(),
-                        db.to_string(),
-                        id.to_string(),
-                        size,
-                    );
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, served_ct)
-                        .header(header::CACHE_CONTROL, cache_control)
-                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                        .header(header::CONTENT_DISPOSITION, disposition)
-                        .header(header::ACCEPT_RANGES, ACCEPT_RANGES_BYTES)
-                        .body(Body::from_stream(chunk_stream))
-                        .map_err(|err| {
-                            tracing::error!(error = %err, "failed to build streaming serve response");
-                            RtDbError::internal(
-                                "failed to build streaming serve response; see server logs",
-                            )
-                        })
-                }
-                storage::BlobLayout::Inline => {
-                    // Legacy inline bytea — fetch and serve as one buffer. The
-                    // serve path for an inline blob was always whole-body; this
-                    // matches pre-ENH-021 behavior.
-                    let (raw, _) = storage::get(&state.pool, db, id)
-                        .await?
-                        .ok_or_else(|| RtDbError::not_found("unknown file"))?;
-                    build_serve_response(
-                        raw.to_vec(),
-                        &content_type,
-                        cache_control,
-                        supports_range,
-                        range_header,
-                    )
-                }
+            // A pool connection is taken per chunk, never for the lifetime of
+            // the response (RT-615).
+            let size = storage::total_bytes(pool, db, id)
+                .await?
+                .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+            let chunk_stream =
+                storage::stream_chunks(pool.clone(), db.to_string(), id.to_string(), size);
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, served_ct)
+                .header(header::CACHE_CONTROL, cache_control)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::CONTENT_DISPOSITION, disposition);
+            if accept_ranges {
+                builder = builder.header(header::ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
             }
+            builder
+                .body(Body::from_stream(chunk_stream))
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed to build streaming serve response");
+                    RtDbError::internal("failed to build streaming serve response; see server logs")
+                })
+        }
+        storage::BlobLayout::Inline => {
+            let (raw, _) = storage::get(pool, db, id)
+                .await?
+                .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+            build_serve_response(
+                raw.to_vec(),
+                &content_type,
+                cache_control,
+                accept_ranges,
+                None,
+            )
         }
     }
 }
@@ -669,18 +662,9 @@ async fn build_range_response(
     };
     let outcome = resolve_byte_range(Some(raw_range), total);
     match outcome {
-        RangeOutcome::Full => {
-            // Range was malformed/unsupported — RFC 7233 says ignore and serve
-            // the full body. The whole bytea must be loaded here.
-            let (bytes, content_type) = match storage::get(pool, db, id).await? {
-                Some(t) => t,
-                None => return Err(RtDbError::not_found("unknown file")),
-            };
-            let ct = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
-            // Pass `range_header=None` so `build_serve_response` does not try
-            // to re-resolve (it would, to Full again, but this is clearer).
-            build_serve_response(bytes.to_vec(), &ct, cache_control, true, None)
-        }
+        // Range was malformed/unsupported — RFC 7233 says ignore and serve the
+        // full body, as a fetch without the header does.
+        RangeOutcome::Full => serve_original(pool, db, id, cache_control, true).await,
         RangeOutcome::Partial { start, end } => {
             // Fetch ONLY the requested slice — the whole bytea stays in Postgres.
             let (slice, content_type) = match storage::get_range(pool, db, id, start, end).await? {

@@ -978,7 +978,7 @@ calls and are mirrored in the ts/rust/python admin clients.
 Enable the built-in managed backup loop with `RTDB_BACKUP_ENABLED=true`
 (default `false`) plus `RTDB_BACKUP_CRON` (5-field UTC cron, default
 `0 3 * * *`), `RTDB_BACKUP_DIR` (Compose default `/backups`), and
-`RTDB_BACKUP_RETENTION` (count, default `7`). The canonical Compose file mounts
+`RTDB_BACKUP_RETENTION` (count, default `7`; `0` keeps every dump). The canonical Compose file mounts
 `/backups` from the persistent `rtdb-backups` named volume. Keep
 `RTDB_BACKUP_DIR=/backups` for retained backups; changing it requires mounting
 another persistent path. The generic server and `.env.example` default remains

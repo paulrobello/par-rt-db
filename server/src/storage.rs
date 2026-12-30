@@ -295,8 +295,14 @@ pub async fn put_with_epoch(
 /// abandoned.
 pub(crate) const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Age past which an unfinished upload's chunks are presumed abandoned.
-const STAGED_CHUNK_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// Age of its newest chunk past which an unfinished upload is presumed
+/// abandoned. Its chunks count against the storage cap until then.
+const STAGED_CHUNK_MAX_AGE_MS: i64 = 15 * 60 * 1000;
+
+/// How long a live upload goes without staging before it refreshes its newest
+/// chunk. Must stay below [`STAGED_CHUNK_MAX_AGE_MS`] by more than
+/// [`UPLOAD_IDLE_TIMEOUT`].
+const STAGED_CHUNK_REFRESH_MS: i64 = 5 * 60 * 1000;
 
 /// The next body frame, or an error when none arrives within `idle`.
 async fn next_within<S>(stream: &mut S, idle: Duration) -> Result<Option<S::Item>, RtDbError>
@@ -328,18 +334,21 @@ async fn discard_staged(pool: &PgPool, db: &str, blob_id: &str) -> Result<(), Rt
     Ok(())
 }
 
-/// Removes staged chunks older than [`STAGED_CHUNK_MAX_AGE_MS`]: what a crash,
-/// or a cleanup refused by quiesce, left behind. A quiesced database is left
+/// Removes the staged chunks of uploads whose newest chunk is older than
+/// [`STAGED_CHUNK_MAX_AGE_MS`]: what a crash, or a cleanup refused by quiesce,
+/// left behind. A quiesced database is left
 /// alone.
 async fn sweep_staged(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
     let schema = pg_schema(db);
     let cutoff = now_ms() - STAGED_CHUNK_MAX_AGE_MS;
-    let stale: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM \"{schema}\".storage_chunks WHERE staged_at < $1)"
-    )))
-    .bind(cutoff)
-    .fetch_one(pool)
-    .await?;
+    let abandoned = format!(
+        "SELECT blob_id FROM \"{schema}\".storage_chunks WHERE staged_at IS NOT NULL \
+         GROUP BY blob_id HAVING max(staged_at) < $1"
+    );
+    let stale: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS ({abandoned})")))
+        .bind(cutoff)
+        .fetch_one(pool)
+        .await?;
     let (quiesced, generation) = crate::db::quiesce_admission(pool, db).await?;
     if !stale || quiesced {
         return Ok(());
@@ -347,8 +356,8 @@ async fn sweep_staged(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
     let mut tx = pool.begin().await?;
     crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
     sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{schema}\".storage_chunks c WHERE c.staged_at < $1 \
-         AND NOT EXISTS (SELECT 1 FROM \"{schema}\".storage s WHERE s.id = c.blob_id)"
+        "DELETE FROM \"{schema}\".storage_chunks c WHERE c.staged_at IS NOT NULL \
+         AND c.blob_id IN ({abandoned}) AND NOT EXISTS (SELECT 1 FROM \"{schema}\".storage s WHERE s.id = c.blob_id)"
     )))
     .bind(cutoff)
     .execute(&mut *tx)
@@ -371,6 +380,8 @@ struct StagedUpload {
     seq: i32,
     /// Whether uncommitted-to-a-blob chunks may exist.
     pending: bool,
+    /// When a chunk was last staged or refreshed.
+    touched_ms: i64,
 }
 
 impl StagedUpload {
@@ -418,6 +429,27 @@ impl StagedUpload {
         .await?;
         tx.commit().await?;
         self.seq += 1;
+        self.touched_ms = now_ms();
+        Ok(())
+    }
+
+    /// Keeps the sweep off an upload that is slow to fill its next chunk.
+    async fn keep_alive(&mut self) -> Result<(), RtDbError> {
+        if self.seq == 0 || now_ms() - self.touched_ms < STAGED_CHUNK_REFRESH_MS {
+            return Ok(());
+        }
+        let schema = pg_schema(&self.db);
+        let mut tx = self.fenced_tx(true).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{schema}\".storage_chunks SET staged_at = $1 WHERE blob_id = $2 AND seq = $3"
+        )))
+        .bind(now_ms())
+        .bind(&self.id)
+        .bind(self.seq - 1)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.touched_ms = now_ms();
         Ok(())
     }
 
@@ -538,6 +570,7 @@ where
         epoch,
         seq: 0,
         pending: false,
+        touched_ms: now_ms(),
     };
     let result = receive_and_finalize(
         &mut staged,
@@ -582,6 +615,7 @@ where
             tracing::warn!(error = %e, "storage: upload body stream error");
             RtDbError::bad_request("upload body read failed")
         })?;
+        staged.keep_alive().await?;
         // Incremental size + quota enforcement: reject the moment the running
         // total crosses the line, rather than buffering the whole body first.
         total = total
@@ -1172,5 +1206,66 @@ mod tests {
         let mut idle = futures::stream::pending::<()>();
         let err = next_within(&mut idle, Duration::from_millis(20)).await;
         assert!(err.is_err());
+    }
+
+    // A slow upload stays clear of the sweep by refreshing its newest chunk.
+    #[tokio::test]
+    async fn a_slow_upload_keeps_its_newest_chunk_fresh() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".into());
+        let pool = PgPool::connect(&url).await.expect("connect");
+        crate::db::bootstrap(&pool).await.expect("bootstrap");
+        let db = format!("t{}", uuid::Uuid::now_v7().simple());
+        crate::db::create_database(&pool, &db)
+            .await
+            .expect("create database");
+        let schema = pg_schema(&db);
+        let (_, generation) = crate::db::quiesce_admission(&pool, &db)
+            .await
+            .expect("admission");
+        let mut staged = StagedUpload {
+            pool: pool.clone(),
+            db: db.clone(),
+            id: new_random_id(),
+            generation,
+            epoch: crate::db::admission_epoch(&pool).await.expect("epoch"),
+            seq: 0,
+            pending: false,
+            touched_ms: now_ms(),
+        };
+        staged.stage(b"first", 0).await.expect("stage");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{schema}\".storage_chunks SET staged_at = 1"
+        )))
+        .execute(&pool)
+        .await
+        .expect("age the chunk");
+        staged.touched_ms -= STAGED_CHUNK_REFRESH_MS;
+
+        // The second frame is asked for once the first has been handled.
+        let newest = format!("SELECT max(staged_at) FROM \"{schema}\".storage_chunks");
+        let started = now_ms();
+        let seen = std::sync::Mutex::new(None::<i64>);
+        let body = futures::stream::unfold(0, |frame| {
+            let (pool, newest, seen) = (&pool, newest.clone(), &seen);
+            async move {
+                if frame == 1 {
+                    let at = sqlx::query_scalar(AssertSqlSafe(newest))
+                        .fetch_one(pool)
+                        .await
+                        .expect("read staged_at");
+                    *seen.lock().expect("seen") = Some(at);
+                }
+                (frame < 2).then(|| (Ok::<_, std::io::Error>(Bytes::from("x")), frame + 1))
+            }
+        });
+        let quota = |_| async { Ok::<_, RtDbError>(()) };
+        receive_and_finalize(&mut staged, None, None, 100, 0, quota, body)
+            .await
+            .expect("finalize");
+
+        let seen = seen.lock().expect("seen").expect("a second frame");
+        crate::db::drop_database(&pool, &db).await.expect("drop");
+        assert!(seen >= started, "staged_at was not refreshed: {seen}");
     }
 }

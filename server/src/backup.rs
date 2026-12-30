@@ -2,9 +2,8 @@
 //! (`RTDB_BACKUP_ENABLED=true`), a single background task runs `pg_dump`
 //! against the configured Postgres on a 5-field UTC cron (`scheduler::next_fire`
 //! — the same calculator the scheduled-txn feature uses) and retains the
-//! newest `N` dumps in `backup_dir`. The connection string is parsed into
-//! `PGUSER`/`PGPASSWORD`/`PGHOST`/`PGPORT`/`PGDATABASE` env vars on the child
-//! process; the URL never appears in argv (it would leak credentials in `ps`).
+//! newest `N` dumps in `backup_dir`. The connection string, query part
+//! included, is parsed into `PG*` env vars on the child process; the URL never appears in argv (it would leak credentials in `ps`).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -86,12 +85,19 @@ pub async fn run_backup_task(
 /// the child. Each field is `Option` because the URL may legitimately omit any
 /// of them (e.g. password, port). `pg_dump` falls back to its own defaults for
 /// any unset `PG*` var.
+#[derive(Default)]
 struct PgEnv {
     user: Option<String>,
     password: Option<String>,
     host: Option<String>,
     port: Option<u16>,
     database: Option<String>,
+    hostaddr: Option<String>,
+    sslmode: Option<String>,
+    sslrootcert: Option<String>,
+    sslcert: Option<String>,
+    sslkey: Option<String>,
+    options: Option<String>,
 }
 
 /// Parses a `postgres://` / `postgresql://` connection string into its `PG*`
@@ -99,6 +105,8 @@ struct PgEnv {
 /// password is not visible in `ps` / `/proc/<pid>/cmdline`. URL-encoded
 /// credentials (decoded here — `url::Url::username`/`password`/path return the
 /// raw percent-encoded form) and missing port/password are handled gracefully.
+/// Query pairs win over the authority, as they do in sqlx, so the child tools
+/// reach the server the same way this process does.
 fn parse_pg_env(database_url: &str) -> Result<PgEnv, RtDbError> {
     use percent_encoding::percent_decode_str;
     let parsed =
@@ -116,7 +124,10 @@ fn parse_pg_env(database_url: &str) -> Result<PgEnv, RtDbError> {
         Some(decode(parsed.username()))
     };
     let password = parsed.password().map(decode);
-    let host = parsed.host_str().map(str::to_string);
+    // IPv6 brackets are URL syntax; a socket directory arrives percent-encoded.
+    let host = parsed
+        .host_str()
+        .map(|h| decode(h.trim_matches(['[', ']'])));
     let port = parsed.port();
     // The dbname is the path with the leading '/' stripped; an empty path
     // means "no database specified" (pg_dump then uses PGDATABASE or the
@@ -129,13 +140,71 @@ fn parse_pg_env(database_url: &str) -> Result<PgEnv, RtDbError> {
             Some(decode(path))
         }
     };
-    Ok(PgEnv {
+    let mut pg = PgEnv {
         user,
         password,
         host,
         port,
         database,
-    })
+        ..PgEnv::default()
+    };
+    for (key, value) in parsed.query_pairs() {
+        let value = value.into_owned();
+        match &*key {
+            // sqlx prefers a socket directory over any host name, in either order.
+            "host" => {
+                let on_socket = pg.host.as_deref().is_some_and(|h| h.starts_with('/'));
+                if value.starts_with('/') || !on_socket {
+                    pg.host = Some(value);
+                }
+            }
+            // Where to connect; `host` still names the server for TLS.
+            "hostaddr" => pg.hostaddr = Some(value),
+            "port" => {
+                pg.port = Some(
+                    value
+                        .parse()
+                        .map_err(|_| RtDbError::internal("invalid database_url"))?,
+                );
+            }
+            "user" => pg.user = Some(value),
+            "password" => pg.password = Some(value),
+            "dbname" => pg.database = Some(value),
+            // libpq accepts the lowercase spelling only; sqlx accepts any.
+            "sslmode" | "ssl-mode" => pg.sslmode = Some(value.to_ascii_lowercase()),
+            "sslrootcert" | "ssl-root-cert" | "ssl-ca" => pg.sslrootcert = Some(value),
+            "sslcert" | "ssl-cert" => pg.sslcert = Some(value),
+            "sslkey" | "ssl-key" => pg.sslkey = Some(value),
+            "options" => push_option(&mut pg.options, &value),
+            _ => {
+                if let Some(name) = key
+                    .strip_prefix("options[")
+                    .and_then(|k| k.strip_suffix(']'))
+                {
+                    let setting = format!("{name}={value}")
+                        .replace('\\', "\\\\")
+                        .replace(' ', "\\ ");
+                    push_option(&mut pg.options, &format!("-c {setting}"));
+                }
+            }
+        }
+    }
+    // sqlx ignores hostaddr on a socket; libpq would connect to it over TCP.
+    if pg.host.as_deref().is_some_and(|h| h.starts_with('/')) {
+        pg.hostaddr = None;
+    }
+    Ok(pg)
+}
+
+/// Appends to a space-separated `PGOPTIONS` value.
+fn push_option(options: &mut Option<String>, more: &str) {
+    match options {
+        Some(options) => {
+            options.push(' ');
+            options.push_str(more);
+        }
+        None => *options = Some(more.to_string()),
+    }
 }
 
 /// Formats a UTC timestamp (epoch millis) as `YYYYmmddTHHMMSSZ` — an ISO-8601
@@ -293,21 +362,7 @@ pub(crate) async fn perform_backup(database_url: &str, dir: &str) -> Result<Path
     cmd.arg("--format=custom");
     cmd.arg("--file");
     cmd.arg(&partial);
-    if let Some(user) = pg.user.as_deref() {
-        cmd.env("PGUSER", user);
-    }
-    if let Some(pw) = pg.password.as_deref() {
-        cmd.env("PGPASSWORD", pw);
-    }
-    if let Some(host) = pg.host.as_deref() {
-        cmd.env("PGHOST", host);
-    }
-    if let Some(port) = pg.port {
-        cmd.env("PGPORT", port.to_string());
-    }
-    if let Some(db) = pg.database.as_deref() {
-        cmd.env("PGDATABASE", db);
-    }
+    apply_pg_env(&mut cmd, &pg, pg.database.as_deref());
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
@@ -344,24 +399,26 @@ pub(crate) async fn perform_backup(database_url: &str, dir: &str) -> Result<Path
 }
 
 /// Sets the `PG*` env vars on `cmd` from the parsed connection URL, overriding
-/// the database to `db_override`. Mirrors `perform_backup`'s env discipline:
-/// credentials travel via env, never argv. `db_override = None` means "do not
-/// set PGDATABASE" (used by `createdb`, which connects to the maintenance db).
+/// the database to `db_override`. Credentials travel via env, never argv.
+/// `db_override = None` means "do not set PGDATABASE".
 fn apply_pg_env(cmd: &mut tokio::process::Command, pg: &PgEnv, db_override: Option<&str>) {
-    if let Some(user) = pg.user.as_deref() {
-        cmd.env("PGUSER", user);
-    }
-    if let Some(pw) = pg.password.as_deref() {
-        cmd.env("PGPASSWORD", pw);
-    }
-    if let Some(host) = pg.host.as_deref() {
-        cmd.env("PGHOST", host);
-    }
-    if let Some(port) = pg.port {
-        cmd.env("PGPORT", port.to_string());
-    }
-    if let Some(db) = db_override {
-        cmd.env("PGDATABASE", db);
+    let port = pg.port.map(|p| p.to_string());
+    for (name, value) in [
+        ("PGUSER", pg.user.as_deref()),
+        ("PGPASSWORD", pg.password.as_deref()),
+        ("PGHOST", pg.host.as_deref()),
+        ("PGHOSTADDR", pg.hostaddr.as_deref()),
+        ("PGPORT", port.as_deref()),
+        ("PGDATABASE", db_override),
+        ("PGSSLMODE", pg.sslmode.as_deref()),
+        ("PGSSLROOTCERT", pg.sslrootcert.as_deref()),
+        ("PGSSLCERT", pg.sslcert.as_deref()),
+        ("PGSSLKEY", pg.sslkey.as_deref()),
+        ("PGOPTIONS", pg.options.as_deref()),
+    ] {
+        if let Some(value) = value {
+            cmd.env(name, value);
+        }
     }
 }
 
@@ -536,12 +593,16 @@ async fn carry_live_hot_config(database_url: &str, target: &str) -> Result<(), R
     Ok(())
 }
 
-/// Deletes all but the newest `retention` `rtdb-*.dump` files in `dir`. Files
+/// Deletes all but the newest `retention` `rtdb-*.dump` files in `dir`
+/// (`retention` 0 keeps every file). Files
 /// are sorted by name descending (ISO-8601 stamps make lexicographic order
 /// chronological); everything past the first `retention` is removed. Per-file
 /// deletion errors are logged and skipped — a single unreadable file does not
 /// abort the sweep.
 async fn prune_old(dir: &str, retention: u32) -> Result<(), RtDbError> {
+    if retention == 0 {
+        return Ok(());
+    }
     let mut names: Vec<String> = Vec::new();
     let mut reader = match tokio::fs::read_dir(dir).await {
         Ok(r) => r,
@@ -698,6 +759,120 @@ mod tests {
         assert_eq!(pg.database, None);
     }
 
+    /// The `PG*` variables a child of this module would be given for `url`.
+    fn child_env(url: &str) -> std::collections::BTreeMap<String, String> {
+        let pg = parse_pg_env(url).expect("parse");
+        let mut cmd = tokio::process::Command::new("pg_dump");
+        apply_pg_env(&mut cmd, &pg, pg.database.as_deref());
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_pg_env_takes_a_socket_directory_from_query_or_host() {
+        let expected = env_of(&[
+            ("PGUSER", "u"),
+            ("PGPASSWORD", "p"),
+            ("PGHOST", "/var/run/pg"),
+            ("PGPORT", "5433"),
+            ("PGDATABASE", "d"),
+        ]);
+        for url in [
+            "postgres://u:p@localhost/d?host=/var/run/pg&port=5433",
+            "postgres://u:p@%2Fvar%2Frun%2Fpg:5433/d",
+            // sqlx keeps the socket whatever host name follows it.
+            "postgres://u:p@%2Fvar%2Frun%2Fpg:5433/d?host=elsewhere",
+        ] {
+            assert_eq!(child_env(url), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn parse_pg_env_applies_the_query_over_the_authority() {
+        let url = "postgres://a:b@h:1/d?user=u&password=p%20w&dbname=e&host=db.internal\
+                   &sslmode=VERIFY-FULL&sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/k.pem\
+                   &options=-c%20geqo%3Doff&options[search_path]=a%20b";
+        assert_eq!(
+            child_env(url),
+            env_of(&[
+                ("PGUSER", "u"),
+                ("PGPASSWORD", "p w"),
+                ("PGHOST", "db.internal"),
+                ("PGPORT", "1"),
+                ("PGDATABASE", "e"),
+                ("PGSSLMODE", "verify-full"),
+                ("PGSSLROOTCERT", "/ca.pem"),
+                ("PGSSLCERT", "/c.pem"),
+                ("PGSSLKEY", "/k.pem"),
+                ("PGOPTIONS", "-c geqo=off -c search_path=a\\ b"),
+            ])
+        );
+        let aliased = child_env(
+            "postgres://h/d?ssl-mode=require&ssl-ca=/ca&ssl-cert=/c&ssl-key=/k&hostaddr=10.0.0.1",
+        );
+        assert_eq!(
+            aliased,
+            env_of(&[
+                ("PGHOST", "h"),
+                ("PGHOSTADDR", "10.0.0.1"),
+                ("PGDATABASE", "d"),
+                ("PGSSLMODE", "require"),
+                ("PGSSLROOTCERT", "/ca"),
+                ("PGSSLCERT", "/c"),
+                ("PGSSLKEY", "/k"),
+            ])
+        );
+        assert_eq!(child_env("postgres://[::1]/d")["PGHOST"], "::1");
+    }
+
+    // `host` names the server the certificate is verified against; `hostaddr`
+    // only says where to connect.
+    #[test]
+    fn parse_pg_env_keeps_hostaddr_beside_the_host() {
+        for url in [
+            "postgres://db.example/d?sslmode=verify-full&hostaddr=10.0.0.1",
+            "postgres:///d?host=db.example&hostaddr=10.0.0.1&sslmode=verify-full",
+            "postgres:///d?hostaddr=10.0.0.1&host=db.example&sslmode=verify-full",
+        ] {
+            assert_eq!(
+                child_env(url),
+                env_of(&[
+                    ("PGHOST", "db.example"),
+                    ("PGHOSTADDR", "10.0.0.1"),
+                    ("PGDATABASE", "d"),
+                    ("PGSSLMODE", "verify-full"),
+                ]),
+                "{url}"
+            );
+        }
+        // libpq would connect over TCP to hostaddr; sqlx stays on the socket.
+        for url in [
+            "postgres:///d?host=/var/run/pg&hostaddr=10.0.0.1",
+            "postgres:///d?hostaddr=10.0.0.1&host=/var/run/pg",
+            "postgres://%2Fvar%2Frun%2Fpg/d?hostaddr=10.0.0.1",
+        ] {
+            assert_eq!(
+                child_env(url),
+                env_of(&[("PGHOST", "/var/run/pg"), ("PGDATABASE", "d")]),
+                "{url}"
+            );
+        }
+    }
+
     #[test]
     fn parse_pg_env_rejects_non_postgres_scheme() {
         assert!(parse_pg_env("mysql://u:p@h/db").is_err());
@@ -841,6 +1016,24 @@ mod tests {
                 "rtdb-20260724T030000Z.dump".to_string(),
             ]
         );
+    }
+
+    // 0 means "keep every dump", as it does for the audit-log and webhook
+    // retention settings.
+    #[tokio::test]
+    async fn prune_old_with_retention_zero_keeps_every_dump() {
+        let dir = std::env::temp_dir().join(format!("rtdb-keep-{}", uuid::Uuid::now_v7().simple()));
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+        for name in ["rtdb-20260101T000000Z.dump", "rtdb-20260102T000000Z.dump"] {
+            tokio::fs::write(dir.join(name), b"d").await.expect("write");
+        }
+        let dir_path = dir.to_string_lossy().into_owned();
+
+        prune_old(&dir_path, 0).await.expect("prune ok");
+
+        let left = list_backups(&dir_path).await.expect("list").len();
+        tokio::fs::remove_dir_all(&dir).await.expect("cleanup");
+        assert_eq!(left, 2);
     }
 
     #[tokio::test]

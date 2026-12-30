@@ -209,3 +209,106 @@ async fn source_over_max_pixels_is_refused_whatever_its_color_type() -> anyhow::
     assert_eq!(image::load_from_memory(&out)?.dimensions(), (31, 31));
     Ok(())
 }
+
+/// A blob of more than two storage chunks that starts with `prefix`.
+fn chunked_blob(prefix: &[u8]) -> Vec<u8> {
+    let mut body = prefix.to_vec();
+    body.extend((0..2 * 1024 * 1024 + 7).map(|i| (i % 251) as u8));
+    body
+}
+
+/// Serves a chunked blob with `query` and `range` and checks it answers like
+/// the plain serve: the original bytes, streamed (no `Content-Length`).
+async fn assert_streamed_original(
+    content_type: &str,
+    prefix: &[u8],
+    served_type: &str,
+    disposition: &str,
+    query: &str,
+    range: Option<&str>,
+) -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = bare_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let body = chunked_blob(prefix);
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/storage/{}", &*db))
+        .bearer_auth(&token)
+        .header("content-type", content_type)
+        .body(body.clone())
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let id = resp.json::<serde_json::Value>().await?["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let mut request = reqwest::Client::new().get(format!("http://{addr}/storage/{id}{query}"));
+    if let Some(range) = range {
+        request = request.header("range", range);
+    }
+    let r = request.send().await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    let header = |name: &str| {
+        r.headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    assert_eq!(header("content-type").as_deref(), Some(served_type));
+    assert_eq!(header("content-disposition").as_deref(), Some(disposition));
+    assert_eq!(header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(
+        header("cache-control").as_deref(),
+        Some("public, max-age=31536000, immutable")
+    );
+    // Range is ignored on a transform request, and only a plain fetch offers it.
+    assert_eq!(
+        header("accept-ranges").as_deref(),
+        query.is_empty().then_some("bytes")
+    );
+    assert_eq!(header("content-length"), None, "served from one buffer");
+    let served = r.bytes().await?;
+    assert!(served.as_ref() == body.as_slice(), "bytes differ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn transform_params_on_a_chunked_non_image_stream_it() -> anyhow::Result<()> {
+    assert_streamed_original(
+        "text/html",
+        b"not an image\n",
+        "application/octet-stream",
+        "attachment",
+        "?w=1",
+        Some("bytes=0-1"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn transform_params_on_a_chunked_corrupt_png_stream_it() -> anyhow::Result<()> {
+    assert_streamed_original(
+        "image/png",
+        b"\x89PNG\r\n\x1a\nbroken",
+        "image/png",
+        "inline",
+        "?w=1",
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_ignored_range_on_a_chunked_blob_streams_it() -> anyhow::Result<()> {
+    assert_streamed_original(
+        "application/pdf",
+        b"%PDF-1.7\n",
+        "application/pdf",
+        "inline",
+        "",
+        Some("bytes=0-1,5-6"),
+    )
+    .await
+}
