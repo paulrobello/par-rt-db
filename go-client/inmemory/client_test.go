@@ -126,10 +126,6 @@ func TestSchedulerIntervalReArms(t *testing.T) {
 	}
 }
 
-// TestSchedulerIntervalRecordsMissedWindowsAfterBigClockJump is the
-// restart-equivalent shape: a stale DueAt (several windows in the past) is
-// observationally identical to process downtime. ENH: the skip must be
-// counted, not silent.
 func TestSchedulerFailedIntervalFireCountsMissedWindows(t *testing.T) {
 	var clock int64 = 1000
 	c := New(Options{Now: func() int64 { return clock }})
@@ -153,6 +149,10 @@ func TestSchedulerFailedIntervalFireCountsMissedWindows(t *testing.T) {
 	}
 }
 
+// TestSchedulerIntervalRecordsMissedWindowsAfterBigClockJump is the
+// restart-equivalent shape: a stale DueAt (several windows in the past) is
+// observationally identical to process downtime. ENH: the skip must be
+// counted, not silent.
 func TestSchedulerIntervalRecordsMissedWindowsAfterBigClockJump(t *testing.T) {
 	var clock int64 = 1000
 	c := New(Options{Now: func() int64 { return clock }})

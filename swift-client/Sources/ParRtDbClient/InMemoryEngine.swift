@@ -228,6 +228,7 @@ public final class InMemoryRtDbClient: MigrationStore {
         // search index that already existed before this push declared it,
         // before the (deliberately trgm-blind) destructive-change check.
         grandfatherTrgm(old: self.schema, next: &schema)
+        try rejectUnfitAuthorize(self.schema, schema)
         if let current = self.schema {
             try detectDestructiveChanges(current, schema)
             try rejectRevealingDeletedRows(current, schema)
@@ -241,7 +242,6 @@ public final class InMemoryRtDbClient: MigrationStore {
                 tables[tableName] = RowStore()
             }
         }
-        try rejectUnfitAuthorize(self.schema, schema)
         repositionAutoIncrementCounters(from: self.schema, to: schema)
         self.schema = schema
     }

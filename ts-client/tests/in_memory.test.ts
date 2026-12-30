@@ -1936,11 +1936,11 @@ describe("validateFilter: SEC-126 kind-mismatch rejection", () => {
     expect(() => validateFilter({ op: "in", field: "title", values: ["a", 5] }, table)).toThrow(
       /eq value must be a string/,
     );
-    // RT-002: an int64 decimal string is a legal kind, so mixed kinds are
-    // what the server's same-type rule rejects here.
-    expect(() => validateFilter({ op: "in", field: "bigJsonb", values: [1, "2"] }, table)).toThrow(
-      /in filter values must all be the same type/,
-    );
+    // RT-002: a number and an int64 decimal string are both legal int64 kinds,
+    // and the server accepts them mixed in one list.
+    expect(() =>
+      validateFilter({ op: "in", field: "bigJsonb", values: [1, "2"] }, table),
+    ).not.toThrow();
   });
 
   it("int64 kinds are consistent across indexed and non-indexed paths (RT-002)", () => {

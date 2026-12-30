@@ -1022,9 +1022,9 @@ private func checkHybridVector(_ tableDef: TableDef, _ hybrid: HybridSearchQuery
         )
     }
     try requireDimensions("hybridSearch", hybrid.vector.count, index, "vector index")
-    if hybrid.limit > InMemoryLimits.maxTake {
+    if hybrid.limit > maxQueryTake {
         throw RtDbError(
-            code: .badRequest, message: "hybridSearch limit exceeds maximum of \(InMemoryLimits.maxTake)"
+            code: .badRequest, message: "hybridSearch limit exceeds maximum of \(maxQueryTake)"
         )
     }
 }
