@@ -4607,12 +4607,12 @@ describe("validateFilter: total value cap", () => {
 });
 
 describe("InMemoryRtDbClient — int64 ttl default", () => {
-  it("stamps a decimal string capped at the int64 maximum", async () => {
+  const stamped = async (type: "int64" | "number") => {
     const c = new InMemoryRtDbClient({ now: () => 1000 });
     c.pushSchema({
       tables: {
         t: {
-          fields: { at: { type: "int64" } },
+          fields: { at: { type } },
           indexes: [{ name: "by_at", fields: ["at"] }],
           ttl: { field: "at", defaultDurationMs: 1e19 },
         },
@@ -4620,6 +4620,14 @@ describe("InMemoryRtDbClient — int64 ttl default", () => {
     });
     await c.mutate({ steps: [{ op: "insert", table: "t", doc: {} }] });
     const docs = (await c.query({ json: { table: "t" } })) as { at: unknown }[];
-    expect(docs[0].at).toBe("9223372036854775807");
+    return docs[0].at;
+  };
+
+  it("stamps a decimal string capped at the int64 maximum", async () => {
+    await expect(stamped("int64")).resolves.toBe("9223372036854775807");
+  });
+
+  it("caps a number field at the int64 maximum too", async () => {
+    await expect(stamped("number")).resolves.toBe(2 ** 63);
   });
 });

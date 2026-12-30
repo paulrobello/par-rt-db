@@ -244,7 +244,7 @@ export function stampTtlDefault(
   const ttl = table.ttl;
   if (ttl?.defaultDurationMs != null && !(ttl.field in doc)) {
     const out: Record<string, unknown> = { ...doc };
-    // int64 is a decimal string, capped at its maximum as the server saturates.
+    // Capped at the int64 maximum as the server saturates; int64 is a decimal string.
     const ty = table.fields[ttl.field];
     const inner = ty?.type === "optional" ? ty.inner : ty;
     if (inner?.type === "int64") {
@@ -252,7 +252,7 @@ export function stampTtlDefault(
       const at = BigInt(now) + BigInt(ttl.defaultDurationMs);
       out[ttl.field] = (at > max ? max : at).toString();
     } else {
-      out[ttl.field] = now + ttl.defaultDurationMs;
+      out[ttl.field] = Math.min(now + ttl.defaultDurationMs, 2 ** 63);
     }
     return out;
   }
