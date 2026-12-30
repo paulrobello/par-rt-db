@@ -167,6 +167,9 @@ fn plan_rename_field(
     if let Some(fc) = t.constraints.remove(from) {
         t.constraints.insert(to.to_string(), fc);
     }
+    if let Some(text) = t.field_descriptions.remove(from) {
+        t.field_descriptions.insert(to.to_string(), text);
+    }
     rename_field_refs(t, from, to);
     Ok(())
 }
@@ -377,6 +380,7 @@ fn plan_drop_field(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(
     t.computed.remove(field);
     t.defaults.remove(field);
     t.constraints.remove(field);
+    t.field_descriptions.remove(field);
     Ok(())
 }
 
