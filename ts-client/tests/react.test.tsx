@@ -952,12 +952,15 @@ async function renderPages() {
     sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
   });
   const socket = sockets[0];
+  // a refused subscription ends without an unsubscribe frame
+  const refused = new Set<string>();
   const live = () => {
     const open = new Map<string, string | undefined>();
     for (const m of socket.parsed()) {
       if (m.type === "subscribe") open.set(m.queryId, m.query.paginate?.cursor);
       if (m.type === "unsubscribe") open.delete(m.queryId);
     }
+    for (const queryId of refused) open.delete(queryId);
     return open;
   };
   const idAt = (cursor: string | undefined) => {
@@ -975,10 +978,22 @@ async function renderPages() {
       });
     });
   };
+  const refuse = async (cursor: string | undefined) => {
+    const queryId = idAt(cursor);
+    refused.add(queryId);
+    await act(async () => {
+      socket.deliver({
+        type: "subscribeErr",
+        queryId,
+        error: { code: "BAD_REQUEST", message: "index 'nope' not found" },
+      });
+    });
+  };
   const frames = () => socket.parsed().filter((m) => m.type.endsWith("subscribe")).length;
   return {
     ...view,
     page,
+    refuse,
     frames,
     cursors: () => [...live().values()],
     ids: () => view.result.current.data.map((d) => d._id),
@@ -1042,6 +1057,67 @@ describe("usePaginatedQuery re-anchors following pages", () => {
     await h.page(undefined, ["15", "20"], "a20");
     expect(h.ids()).toEqual(["15", "20", "30", "40", "50", "60"]);
     expect(h.frames()).toBe(before);
+  });
+});
+
+describe("usePaginatedQuery errors", () => {
+  it("reports a refused first page and stops loading", async () => {
+    const h = await renderPages();
+    await h.refuse(undefined);
+    expect(h.result.current.error?.message).toContain("not found");
+    expect(h.result.current.loading).toBe(false);
+  });
+
+  it("keeps delivered rows when a later page is refused", async () => {
+    const h = await renderPages();
+    await h.page(undefined, ["10", "20"], "a20");
+    await h.more();
+    await h.refuse("a20");
+    expect(h.ids()).toEqual(["10", "20"]);
+    expect(h.result.current.error?.message).toContain("not found");
+    expect(h.result.current.loading).toBe(false);
+  });
+
+  it("clears the error on refetch and on a change of query", async () => {
+    const h = await renderPages();
+    await h.refuse(undefined);
+    await act(() => h.result.current.refetch());
+    expect(h.result.current.error).toBeNull();
+    expect(h.result.current.loading).toBe(true);
+    await h.refuse(undefined);
+    await act(async () => h.rerender({ table: "other" }));
+    expect(h.result.current.error).toBeNull();
+    await h.page(undefined, ["1"]);
+    expect(h.ids()).toEqual(["1"]);
+  });
+});
+
+describe("usePaginatedQuery enabled", () => {
+  it("subscribes again after being disabled, without the old error", async () => {
+    const { client, sockets } = setup();
+    const view = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        usePaginatedQuery(() => ({ table: "items" }), { enabled }),
+      { wrapper: wrapperFor(client), initialProps: { enabled: true } },
+    );
+    await act(async () => {
+      sockets[0].open();
+      sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    });
+    const subs = () => sockets[0].parsed().filter((m) => m.type === "subscribe");
+    await act(async () => {
+      sockets[0].deliver({
+        type: "subscribeErr",
+        queryId: subs()[0].queryId,
+        error: { code: "BAD_REQUEST", message: "nope" },
+      });
+    });
+    expect(view.result.current.error).not.toBeNull();
+    await act(async () => view.rerender({ enabled: false }));
+    expect(view.result.current.error).toBeNull();
+    await act(async () => view.rerender({ enabled: true }));
+    expect(subs()).toHaveLength(2);
+    expect(view.result.current.loading).toBe(true);
   });
 });
 

@@ -52,9 +52,27 @@ interface Page {
   readonly cursor: string | undefined;
   /** Latest page result, or `null` while the subscription has not delivered. */
   result: PaginatedResultJson | null;
+  /** Why the subscription at `cursor` ended, if it did. */
+  error?: Error;
 }
 
 const DEFAULT_PAGE_SIZE = 20;
+
+/** Records why a page's subscription ended. */
+function applyError(
+  prev: Page[],
+  index: number,
+  cursor: string | undefined,
+  error: Error,
+): Page[] {
+  const page = prev[index];
+  if (!page || page.cursor !== cursor) {
+    return prev; // page dropped or moved since it subscribed — stale write
+  }
+  const next = prev.slice();
+  next[index] = { cursor, result: page.result, error };
+  return next;
+}
 
 /** Stores a page's result and re-anchors the page that follows it. */
 function applyResult(
@@ -143,13 +161,12 @@ export function usePaginatedQuery<T>(
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed by client + serialized query shape + cursor set + refetch nonce; baseQuery/pages are captured via queryKey/cursorsKey
   useEffect(() => {
-    if (!enabled || pages.length === 0) {
-      return;
-    }
     const subs = subsRef.current;
     const pageKey = (cursor: string | undefined, index: number) =>
       `${index} ${queryKey} ${pageSize} ${cursor ?? ""} ${refetchNonce}`;
-    const desired = new Set(pages.map((p, i) => pageKey(p.cursor, i)));
+    // A disabled hook wants no subscription, so re-enabling starts a fresh one.
+    const wanted = enabled ? pages : [];
+    const desired = new Set(wanted.map((p, i) => pageKey(p.cursor, i)));
     // Tear down stale subs BEFORE creating new ones: `client.subscribe` dedupes
     // by serialized query and replays the cached value to a new listener, so an
     // add-before-remove ordering would replay a stale page on refetch instead of
@@ -160,7 +177,7 @@ export function usePaginatedQuery<T>(
         subs.delete(key);
       }
     }
-    for (const [index, page] of pages.entries()) {
+    for (const [index, page] of wanted.entries()) {
       const cursor = page.cursor;
       const key = pageKey(cursor, index);
       if (!subs.has(key)) {
@@ -175,12 +192,19 @@ export function usePaginatedQuery<T>(
         };
         // A throw out of an effect unmounts the React tree.
         try {
-          const off = client.subscribe<PaginatedResultJson>(q, (result) => {
-            setPages((prev) => applyResult(prev, index, cursor, result));
-          });
+          const off = client.subscribe<PaginatedResultJson>(
+            q,
+            (result) => {
+              setPages((prev) => applyResult(prev, index, cursor, result));
+            },
+            (error) => {
+              setPages((prev) => applyError(prev, index, cursor, error));
+            },
+          );
           subs.set(key, off);
         } catch (error) {
           console.error("usePaginatedQuery could not subscribe", error);
+          setPages((prev) => applyError(prev, index, cursor, error as Error));
         }
       }
     }
@@ -204,12 +228,10 @@ export function usePaginatedQuery<T>(
   }, []);
 
   const data = pages.flatMap((p) => (p.result ? (p.result.docs as T[]) : []));
-  const loading = enabled && pages.some((p) => p.result === null);
+  const loading = enabled && pages.some((p) => p.result === null && !p.error);
   const lastResult = pages.length > 0 ? pages[pages.length - 1].result : null;
   const hasNextPage = lastResult ? lastResult.nextCursor != null : false;
-  // This hook passes no `onError` to `subscribe` (a failed page stays `null`);
-  // surfaced for API parity.
-  const error: Error | null = null;
+  const error = [...pages].reverse().find((p) => p.error)?.error ?? null;
 
   return { data, loading, error, hasNextPage, loadMore, refetch };
 }
