@@ -1992,3 +1992,115 @@ async fn unchanged_repush_does_not_push() -> anyhow::Result<()> {
     expect_no_update(&mut rx, "unchanged re-push");
     Ok(())
 }
+
+// ---- 16. schema changes under a live subscription ----
+
+/// `items` with one string and one number index, rows `title = "a"`, `n = 5`.
+async fn evolving_db(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+) -> anyhow::Result<crate::common::TestDb> {
+    let db = bare_db(state).await?;
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables": {"items": {
+        "fields": { "title": { "type": "string" }, "n": { "type": "number" } },
+        "indexes": [
+            { "name": "by_title", "fields": ["title"] },
+            { "name": "by_n", "fields": ["n"] }
+        ]
+    }}}))?;
+    state.realtime.committers.push_schema(&db, schema).await?;
+    insert_row(state, &db, serde_json::json!({"title": "a", "n": 5})).await?;
+    Ok(db)
+}
+
+async fn insert_row(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    doc: serde_json::Value,
+) -> anyhow::Result<()> {
+    let txn: Transaction = serde_json::from_value(serde_json::json!({"steps": [
+        { "op": "insert", "table": "items", "doc": doc }
+    ]}))?;
+    state
+        .realtime
+        .committers
+        .mutate(db, None, txn, PrincipalCtx::bypass())
+        .await?;
+    Ok(())
+}
+
+async fn migrate_one(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    directive: serde_json::Value,
+) -> anyhow::Result<()> {
+    let request = serde_json::from_value(serde_json::json!({ "directives": [directive] }))?;
+    state.realtime.committers.migrate(db, request).await?;
+    Ok(())
+}
+
+/// The `collect`, `count` and `take` shapes of one indexed eq query.
+fn three_shapes(index: &str, eq: serde_json::Value) -> Vec<(&'static str, Query)> {
+    [
+        ("collect", serde_json::json!({})),
+        ("count", serde_json::json!({ "count": true })),
+        ("take", serde_json::json!({ "take": 5 })),
+    ]
+    .into_iter()
+    .map(|(label, extra)| {
+        let mut query = serde_json::json!({ "table": "items", "index": index, "eq": [eq] });
+        query
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        (label, serde_json::from_value(query).expect("parse query"))
+    })
+    .collect()
+}
+
+async fn assert_pushes_after_migrate(
+    index: &str,
+    eq: serde_json::Value,
+    directive: serde_json::Value,
+    matching: serde_json::Value,
+) -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = evolving_db(&state).await?;
+    let mut subs = Vec::new();
+    for (label, query) in three_shapes(index, eq) {
+        subs.push((label, sub(&state, &db, query).await));
+    }
+    migrate_one(&state, &db, directive).await?;
+    for (_, rx) in &mut subs {
+        while rx.try_recv_msg().is_ok() {}
+    }
+    insert_row(&state, &db, matching).await?;
+    for (label, rx) in &mut subs {
+        expect_update(rx, label).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rename_of_an_indexed_field_keeps_live_queries_pushing() -> anyhow::Result<()> {
+    assert_pushes_after_migrate(
+        "by_title",
+        "a".into(),
+        serde_json::json!({"op": "renameField", "table": "items", "from": "title", "to": "name"}),
+        serde_json::json!({"name": "a", "n": 1}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn retype_of_an_indexed_field_keeps_live_queries_pushing() -> anyhow::Result<()> {
+    assert_pushes_after_migrate(
+        "by_n",
+        5.into(),
+        serde_json::json!({
+            "op": "changeType", "table": "items", "field": "n",
+            "to": {"type": "int64"}, "cast": "toInt64"
+        }),
+        serde_json::json!({"title": "b", "n": "5"}),
+    )
+    .await
+}

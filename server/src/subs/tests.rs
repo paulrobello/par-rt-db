@@ -28,6 +28,7 @@ async fn revoked_host_subscriptions_are_removed_but_transient_errors_retained() 
         live: tx.live_share(0),
         last: "[]".into(),
         read_set: ReadSet::Table,
+        table_def: None,
         principal_ctx: principal.row_ctx(),
         live_principal: Some(principal.clone()),
     };
@@ -80,6 +81,7 @@ async fn revoked_session_subs_removed_transient_retained_but_suppressed() {
         live: tx.live_share(0),
         last: "[]".into(),
         read_set: ReadSet::Table,
+        table_def: None,
         principal_ctx: PrincipalCtx {
             owner_scope: None,
             insert_values: None,
@@ -126,6 +128,7 @@ fn session_may_push_bypass_unaffected() {
         slot: std::sync::Arc::new(crate::ws::OutboundSlot::default()),
         last: "[]".into(),
         read_set: ReadSet::Table,
+        table_def: None,
         principal_ctx: PrincipalCtx::bypass(),
         live_principal: None,
     };
@@ -159,6 +162,7 @@ fn out_of_scope_keys_covers_lookup_tables() {
         live: tx.live_share(0),
         last: "[]".into(),
         read_set: ReadSet::Table,
+        table_def: None,
         principal_ctx: PrincipalCtx::bypass(),
         live_principal: Some(principal.clone()),
     };
@@ -1140,4 +1144,54 @@ fn ordered_reruns_when_a_doc_cannot_be_ranked() {
             "unrankable doc must re-run: {bad}"
         );
     }
+}
+
+/// A non-owner replica can handle a write set before its schema cache has
+/// heard of the migration behind it. The failed re-run must recover under the
+/// database's own schema, not retry under the stale one.
+#[tokio::test]
+async fn a_retry_pass_runs_under_the_stored_schema_not_the_stale_one() {
+    let url = std::env::var("RTDB_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".to_string());
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    crate::db::bootstrap(&pool).await.unwrap();
+    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    crate::db::create_database(&pool, &db).await.unwrap();
+    let schema = |field: &str| -> SchemaDef {
+        serde_json::from_value(serde_json::json!({"tables": {"items": {
+            "fields": { field: { "type": "string" } },
+            "indexes": [{ "name": "by_key", "fields": [field] }]
+        }}}))
+        .unwrap()
+    };
+    crate::ddl::push_schema(&pool, &db, schema("name"))
+        .await
+        .unwrap();
+    let stale = schema("title");
+
+    let manager = SubscriptionManager::new();
+    let (tx, mut rx) = crate::ws::Outbound::channel(8);
+    let query = q(serde_json::json!({"table": "items", "index": "by_key", "eq": ["a"]}));
+    manager.shard_insert(&db).await.lock().await.insert(
+        (1, "q".to_string()),
+        SubEntry {
+            table_def: stale.tables.get("items").cloned(),
+            read_set: ReadSet::Table,
+            query,
+            tx: tx.clone(),
+            slot: Arc::new(crate::ws::OutboundSlot::default()),
+            live: tx.live_share(0),
+            last: "before".into(),
+            principal_ctx: PrincipalCtx::bypass(),
+            live_principal: None,
+        },
+    );
+    let mut write_set = WriteSet::default();
+    write_set.tables.insert("items".to_string());
+
+    manager.fan_out(&pool, &db, &stale, &write_set).await;
+    let pushed = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await;
+
+    crate::db::drop_database(&pool, &db).await.unwrap();
+    assert!(matches!(pushed, Ok(Some(_))), "no push after the retry");
 }
