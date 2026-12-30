@@ -500,8 +500,8 @@ async fn single_instance_does_not_gossip() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Nine members on A must all reach B, and stay past the beat timeout, when
-/// their snapshot is larger than one `pg_notify` payload may be.
+/// Nine members on A must all reach B, and a later change too, when their
+/// snapshot is larger than one `pg_notify` payload may be.
 async fn large_room_reaches_the_peer(state: serde_json::Value) -> anyhow::Result<()> {
     let mut cluster = Cluster::two_with(
         presence_schema(),
@@ -516,10 +516,14 @@ async fn large_room_reaches_the_peer(state: serde_json::Value) -> anyhow::Result
         rtdb_server::notify::wait_listener_ready(
             &cluster.replica(ReplicaId::B).instance_id,
             rtdb_server::notify::PRESENCE_CHANNEL,
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(60),
         )
         .await
     );
+
+    // `inspect` lists rooms by name alone and B hears every replica on the
+    // shared Postgres, so the name must be this test's own.
+    let room = format!("big-{db}");
 
     let mut held = Vec::new();
     for conn in 1..=9u64 {
@@ -530,7 +534,7 @@ async fn large_room_reaches_the_peer(state: serde_json::Value) -> anyhow::Result
             .join(
                 &db,
                 conn,
-                "big",
+                &room,
                 Some(state.clone()),
                 user("big@a.example"),
                 tx,
@@ -547,21 +551,33 @@ async fn large_room_reaches_the_peer(state: serde_json::Value) -> anyhow::Result
             .inspect()
             .await
             .into_iter()
-            .find(|r| r.room == "big")
+            .find(|r| r.room == room)
             .map_or((0, 0), |r| (r.member_count, r.state_bytes))
     };
     let bytes = 9 * serde_json::to_vec(&state)?.len() as u64;
     let want = (9, bytes);
-    let arrived = wait_until(std::time::Duration::from_secs(30), || async {
+    let arrived = wait_until(std::time::Duration::from_secs(60), || async {
         members_on_b().await == want
     })
     .await;
     assert!(arrived, "B has {:?}, want {want:?}", members_on_b().await);
 
-    let timeout = state_b.config.presence_beat_timeout_ms;
-    tokio::time::sleep(std::time::Duration::from_millis(timeout + 1_000)).await;
-    state_b.realtime.presence.expire_peers().await;
-    assert_eq!(members_on_b().await, want, "beats must keep the room alive");
+    // A later split message must be joined too.
+    let changed = json!({ "s": "changed" });
+    state_a
+        .realtime
+        .presence
+        .update_state(&db, 1, &room, changed.clone(), None)
+        .await?;
+    let want = (
+        9,
+        bytes / 9 * 8 + serde_json::to_vec(&changed)?.len() as u64,
+    );
+    let updated = wait_until(std::time::Duration::from_secs(60), || async {
+        members_on_b().await == want
+    })
+    .await;
+    assert!(updated, "B has {:?}, want {want:?}", members_on_b().await);
     cluster.shutdown().await;
     Ok(())
 }

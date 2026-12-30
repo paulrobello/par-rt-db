@@ -259,8 +259,10 @@ fn spawn_listeners(
             deps.metrics.clone(),
         ));
         // ARC-004: cross-replica schema-cache invalidation. A push/migrate/
-        // restore on one replica drops the cached schema entry on every
-        // other replica; the next read reloads from Postgres. Reads only.
+        // restore/import/clone on one replica drops the cached schema entry on
+        // every other replica; the next read reloads from Postgres. A
+        // delete-db instead evicts the dropped database completely (schema
+        // cache, subscriptions, committer, quota entry). No document writes.
         background.spawn(notify::run_schema_listener(
             pool.clone(),
             schemas.clone(),

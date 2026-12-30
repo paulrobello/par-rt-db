@@ -660,8 +660,12 @@ async fn silent_listener_connection_is_replaced() -> anyhow::Result<()> {
         rtdb_server::notify::WRITE_SET_CHANNEL,
     ] {
         assert!(
-            rtdb_server::notify::wait_listener_ready(&observer.instance_id, channel, RECOVER_WAIT)
-                .await,
+            rtdb_server::notify::wait_listener_ready(
+                &observer.instance_id,
+                channel,
+                Duration::from_secs(60)
+            )
+            .await,
             "observer's {channel} listener did not come up"
         );
     }

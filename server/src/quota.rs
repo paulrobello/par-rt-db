@@ -35,8 +35,8 @@ pub struct UsageCache {
     // held across .await).
     inner: Arc<RwLock<HashMap<String, StorageUsage>>>,
     // RT-125: the cross-replica subscription-count registry. Owned here so
-    // the committer arms and the per-db quota warmer both reach it through
-    // the `Arc<UsageCache>` they already hold.
+    // the committer arms and the per-process `SubHeartbeat` task both reach it
+    // through the `Arc<UsageCache>`.
     sub_registry: Arc<SubRegistry>,
 }
 
@@ -55,7 +55,7 @@ impl UsageCache {
     }
 
     /// The cross-replica per-db subscription registry (RT-125). Shared by the
-    /// subscribe arm (check + publish) and the per-db quota warmer (heartbeat).
+    /// subscribe arm (check + publish) and the per-process [`SubHeartbeat`] task.
     pub fn sub_registry(&self) -> &Arc<SubRegistry> {
         &self.sub_registry
     }
@@ -334,7 +334,7 @@ impl SubRegistry {
     /// Upsert this instance's row for `db` with the current local count and a
     /// fresh heartbeat. Called from the subscribe arm (before the cap check
     /// with the unchanged local count, and after a successful register with
-    /// the new one) and from the quota warmer's heartbeat.
+    /// the new one) and from the per-process [`SubHeartbeat`] task.
     pub async fn publish(
         &self,
         pool: &PgPool,
@@ -407,8 +407,9 @@ impl SubRegistry {
     }
 
     /// Opportunistic garbage collection of rows whose heartbeat died more
-    /// than the 24 h registry GC window. Called from the quota warmer's
-    /// heartbeat so the tiny table never accumulates dead instances' rows.
+    /// than the 24 h registry GC window. Called once per pass of the
+    /// per-process [`SubHeartbeat`] task so the tiny table never accumulates
+    /// dead instances' rows.
     /// Delete-stale-by-heartbeat only: a live instance's row is never old
     /// enough to match, so no coordination is needed.
     pub async fn gc(&self, pool: &PgPool) -> Result<(), RtDbError> {
