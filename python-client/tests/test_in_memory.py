@@ -3043,6 +3043,18 @@ def test_tick_interval_re_arms_from_the_fire_time_and_fires_again() -> None:
     assert len(c.run_query(TableQuery("items").build())) == 2
 
 
+def test_tick_failed_interval_fire_counts_missed_windows() -> None:
+    c, clock = _new_clock_client()
+    failing = Mutation.builder().patch("items", "0" * 32, {"order": 1}).build()
+    c.schedule(failing, _when.validate_python({"type": "interval", "everyMs": 5_000}))
+    clock[0] += 50_000
+    c.tick()
+    info = c.list_schedules()[0]
+    assert info.status == "error"
+    assert info.missed_count == 8
+    assert info.last_missed_at == clock[0]
+
+
 def test_tick_interval_skips_missed_windows_on_a_big_clock_jump() -> None:
     every = 5_000
     c, clock = _new_clock_client()

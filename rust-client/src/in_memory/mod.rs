@@ -412,6 +412,19 @@ impl InMemoryRtDbClientOptions {
     }
 }
 
+/// Adds the whole interval windows between `prev_due_at` and `now` to the job's
+/// missed count. Exact for intervals; cron stays 0 in this harness.
+fn count_missed_intervals(job: &mut ScheduledJob, prev_due_at: i64, every_ms: i64, now: i64) {
+    let delta = now - prev_due_at;
+    if every_ms > 0 && delta > 0 {
+        let missed = (delta - 1) / every_ms;
+        if missed > 0 {
+            job.missed_count += missed;
+            job.last_missed_at = Some(now);
+        }
+    }
+}
+
 /// In-memory par-rt-db client for unit tests. See the
 /// [module docs](crate::in_memory) for the parity scope and deferred gaps.
 pub struct InMemoryRtDbClient {
@@ -2489,14 +2502,7 @@ impl InMemoryRtDbClient {
                                 Some(ms) => {
                                     j.due_at = now.saturating_add(ms);
                                     j.status = ScheduleStatus::Pending;
-                                    let delta = now - prev_due_at;
-                                    if ms > 0 && delta > 0 {
-                                        let missed = (delta - 1) / ms;
-                                        if missed > 0 {
-                                            j.missed_count += missed;
-                                            j.last_missed_at = Some(now);
-                                        }
-                                    }
+                                    count_missed_intervals(j, prev_due_at, ms, now);
                                 }
                                 None => {
                                     j.status = ScheduleStatus::Error;
@@ -2516,6 +2522,7 @@ impl InMemoryRtDbClient {
                         if kind == ScheduleKind::Interval
                             && let Some(ms) = every_ms
                         {
+                            count_missed_intervals(j, j.due_at, ms, now);
                             j.due_at = now.saturating_add(ms);
                         }
                     }

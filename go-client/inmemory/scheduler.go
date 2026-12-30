@@ -43,6 +43,7 @@ func (s *Store) Tick(now int64) int {
 					j.DueAt = now + cronStepMs
 				}
 				if kind == ScheduleKindInterval && everyMs != nil {
+					countMissedIntervals(j, j.DueAt, *everyMs, now)
 					j.DueAt = now + *everyMs
 				}
 			}
@@ -63,17 +64,7 @@ func (s *Store) Tick(now int64) int {
 				if everyMs != nil {
 					// Re-arm from each actual fire time: windows missed
 					// during the fire's latency are skipped, not backfilled.
-					// The elapsed-window count is exact here (unlike cron,
-					// which this harness approximates on a fixed cronStepMs).
-					delta := now - prevDueAt
-					if delta > 0 {
-						missed := (delta - 1) / *everyMs
-						if missed > 0 {
-							j.MissedCount += missed
-							missedAt := now
-							j.LastMissedAt = &missedAt
-						}
-					}
+					countMissedIntervals(j, prevDueAt, *everyMs, now)
 					j.DueAt = now + *everyMs
 					j.Status = ScheduleStatusPending
 				} else {
@@ -92,6 +83,16 @@ func (s *Store) Tick(now int64) int {
 		f.callback(f.value)
 	}
 	return reaped
+}
+
+// countMissedIntervals adds the whole interval windows between prevDueAt and
+// now to the job's missed count. Exact for intervals; cron stays 0 here.
+func countMissedIntervals(j *ScheduledJob, prevDueAt, everyMs, now int64) {
+	if missed := (now - prevDueAt - 1) / everyMs; missed > 0 {
+		j.MissedCount += missed
+		missedAt := now
+		j.LastMissedAt = &missedAt
+	}
 }
 
 func (s *Store) findJob(id string) *ScheduledJob {

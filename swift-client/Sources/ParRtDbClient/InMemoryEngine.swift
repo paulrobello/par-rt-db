@@ -971,6 +971,7 @@ public final class InMemoryRtDbClient: MigrationStore {
                 // Interval re-arms after a failure too — recurring kinds keep
                 // firing; only a one-shot records the error and stops.
                 if job.kind == .interval, let ms = job.everyMs {
+                    recordMissedIntervalWindows(on: job, prevDueAt: job.dueAt, now: now, everyMs: ms)
                     job.dueAt = now + ms
                 }
             }

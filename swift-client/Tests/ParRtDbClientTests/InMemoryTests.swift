@@ -177,6 +177,22 @@ struct InMemoryTests {
         #expect(descendingDocs.map(\.objectValue?["title"]) == [.string("a"), .string("c"), .string("b")])
     }
 
+    // MARK: failed interval fire
+
+    @Test func failedIntervalFireCountsMissedWindows() throws {
+        let client = deterministicClient()
+        try client.pushSchema(itemsSchema())
+        let missing = String(repeating: "0", count: 32)
+        _ = try client.schedule(
+            Transaction(steps: [.patch(table: "items", id: missing, fields: ["n": .int(1)])]),
+            when: .interval(everyMs: 100)
+        )
+        _ = try client.tick(nowMs: pinnedNow + 1100)
+        let info = try #require(client.listSchedules().first)
+        #expect(info.status == .error)
+        #expect(info.missedCount == 9)
+    }
+
     // MARK: signal payload depth
 
     @Test func signalPayloadDepthIsCappedAt100Levels() throws {

@@ -1373,6 +1373,17 @@ describe("InMemoryRtDbClient — schedules", () => {
     expect(info.dueAt).toBe(BASE + 6500); // re-armed from the fire time
   });
 
+  it("a failed interval fire counts its missed windows too", async () => {
+    const { c, setNow } = newClockClient();
+    setNow(BASE);
+    const failing = mutation().patch("items", "0".repeat(32), { order: 1 }).build();
+    const { id } = await c.schedule(failing, { type: "interval", everyMs: 1000 });
+    setNow(BASE + 5500);
+    c.tick();
+    const info = (await c.listSchedules()).find((s) => s.id === id) as ScheduleInfo;
+    expect(info).toMatchObject({ status: "error", missedCount: 4, lastMissedAt: BASE + 5500 });
+  });
+
   it("pause halts an interval job; resume shifts its dueAt from the resume point", async () => {
     const { c, setNow } = newClockClient();
     setNow(BASE);

@@ -298,6 +298,21 @@ function diffCanonical(value: unknown, q: QueryJson): string {
   return canonical(q.fields === undefined ? value : stripVersionForDiff(value, q));
 }
 
+/** Adds the whole interval windows between `prevDueAt` and `now` to the job's
+ * missed count. */
+function countMissedIntervals(
+  job: { kind: string; everyMs?: number; missedCount: number; lastMissedAt?: number },
+  prevDueAt: number,
+  now: number,
+): void {
+  if (job.kind !== "interval" || job.everyMs === undefined || now <= prevDueAt) return;
+  const missed = Math.floor((now - prevDueAt - 1) / job.everyMs);
+  if (missed > 0) {
+    job.missedCount += missed;
+    job.lastMissedAt = now;
+  }
+}
+
 /**
  * In-memory par-rt-db client for unit tests. No network, no Postgres; mirrors
  * server DSL/step-result/system-field semantics. See the file-level doc for the
@@ -993,16 +1008,7 @@ export class InMemoryRtDbClient {
           // cron, which this harness approximates on a fixed CRON_STEP_MS).
           const stepMs =
             job.kind === "interval" && job.everyMs !== undefined ? job.everyMs : CRON_STEP_MS;
-          if (job.kind === "interval" && job.everyMs !== undefined) {
-            const delta = now - prevDueAt;
-            if (delta > 0) {
-              const missed = Math.floor((delta - 1) / job.everyMs);
-              if (missed > 0) {
-                job.missedCount += missed;
-                job.lastMissedAt = now;
-              }
-            }
-          }
+          countMissedIntervals(job, prevDueAt, now);
           job.dueAt = now + stepMs;
           job.status = "pending";
         }
@@ -1012,6 +1018,7 @@ export class InMemoryRtDbClient {
         if (job.kind === "cron") {
           job.dueAt = now + CRON_STEP_MS;
         } else if (job.kind === "interval" && job.everyMs !== undefined) {
+          countMissedIntervals(job, job.dueAt, now);
           job.dueAt = now + job.everyMs;
         }
       }
