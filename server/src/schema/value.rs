@@ -479,8 +479,10 @@ fn compiled_pattern(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
 mod tests {
     use super::*;
 
+    // One test, because the cache is process-wide and `cargo test` runs tests as
+    // threads: filling it evicts arbitrary entries, so the count comes first.
     #[test]
-    fn a_pattern_is_compiled_once_across_checks() {
+    fn a_pattern_compiles_once_and_the_cache_stays_bounded() {
         let table: TableDef = serde_json::from_value(serde_json::json!({
             "fields": {"k": {"type": "string"}},
             "constraints": {"k": {"pattern": "^cached-[0-9]+$"}}
@@ -494,10 +496,7 @@ mod tests {
         check_constraints_for_field(&table, "k", &serde_json::json!("other"))
             .expect_err("unmatched");
         assert_eq!(PATTERN_COMPILES.get() - before, 1);
-    }
 
-    #[test]
-    fn the_pattern_cache_stays_bounded_and_keeps_answering() {
         for i in 0..PATTERN_CACHE_CAP + 20 {
             let re = compiled_pattern(&format!("^bounded-{i}$")).expect("compiles");
             assert!(re.is_match(&format!("bounded-{i}")));
