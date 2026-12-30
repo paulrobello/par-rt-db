@@ -645,21 +645,6 @@ def _int64_group_key(pg: _PgType, value: Any) -> Any:
     return value
 
 
-def _distinct_int64_cmp(a: Any, b: Any) -> int:
-    """DISTINCT ordering for an int64 field: the server's ``ORDER BY v`` runs
-    over the projected jsonb STRING form (``to_jsonb(col)::text``, RT-014),
-    whose comparison is bytewise lexicographic — not the int8 column's numeric
-    order (``"100"`` < ``"20"`` < ``"3"``). Nulls keep the server's NULLS-last
-    default."""
-    if a is None and b is None:
-        return 0
-    if a is None:
-        return 1
-    if b is None:
-        return -1
-    return (a > b) - (a < b)
-
-
 def _dir_order(o: int, direction: str) -> int:
     return o if direction == "asc" else -o
 
@@ -1548,9 +1533,7 @@ class _QueryEngine(_Core):
         last — the server's ``SELECT DISTINCT to_jsonb("<col>")`` keeps a
         single NULL row and ``ORDER BY v`` defaults to NULLS LAST. An int64
         field projects through the decimal-string wire convention (RT-014):
-        values emit as decimal strings sorted lexicographically
-        (:func:`_distinct_int64_cmp`), not as the raw numbers the int8 column
-        order would give.
+        values emit as decimal strings, ordered and capped as numbers.
 
         Lift of the former inline ``if q.distinct:`` arm of :meth:`run_query`;
         mirrors ``ts-client``'s ``executeDistinctTerminal``.
@@ -1578,10 +1561,7 @@ class _QueryEngine(_Core):
             if key not in seen:
                 seen.add(key)
                 distinct_values.append(v)
-        if field_pg == _INT64:
-            distinct_values.sort(key=cmp_to_key(_distinct_int64_cmp))
-        else:
-            distinct_values.sort(key=cmp_to_key(lambda a, b: _compare_index_values(a, b, field_pg)))
+        distinct_values.sort(key=cmp_to_key(lambda a, b: _compare_index_values(a, b, field_pg)))
         return distinct_values[:MAX_TAKE]
 
     def _execute_aggregate_terminal(

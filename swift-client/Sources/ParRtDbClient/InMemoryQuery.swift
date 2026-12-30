@@ -1269,10 +1269,8 @@ private func executeDistinctTerminal(
     let fieldPg = try indexColumnType(requireFieldType(tableDef, field)).pg
     // RT-014: an int64 field projects through the decimal-string wire
     // convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
-    // precision as strings, and the ordering runs over the jsonb string
-    // projection — lexicographic on the string forms, not int64-numeric.
+    // precision as strings; the ordering and the cap stay numeric.
     let fieldIsInt64 = fieldPg == .int64
-    let sortPg: PgType? = fieldIsInt64 ? .text : fieldPg
     var seen = Set<JSONValue>()
     var values: [JSONValue] = []
     for row in filtered {
@@ -1285,7 +1283,7 @@ private func executeDistinctTerminal(
             values.append(value)
         }
     }
-    values.sort { compareIndexValues($0, $1, sortPg) < 0 }
+    values.sort { compareIndexValues($0, $1, fieldPg) < 0 }
     return .array(Array(values.prefix(maxQueryTake)))
 }
 

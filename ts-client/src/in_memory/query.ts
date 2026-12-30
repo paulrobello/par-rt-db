@@ -206,29 +206,6 @@ function compareIndexValues(a: unknown, b: unknown, pg?: PgType): number {
   return 0;
 }
 
-/** DISTINCT ordering for an int64 field: the server's `ORDER BY v` runs over
- *  the projected jsonb STRING form (`to_jsonb(col)::text`, RT-014), whose
- *  comparison is bytewise lexicographic — not the int8 column's numeric order
- *  (`"100"` < `"20"` < `"3"`). Nulls keep the server's NULLS-last default. */
-function compareDistinctInt64Values(a: string | null, b: string | null): number {
-  if (a === null && b === null) {
-    return 0;
-  }
-  if (a === null) {
-    return 1;
-  }
-  if (b === null) {
-    return -1;
-  }
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
-    return 1;
-  }
-  return 0;
-}
-
 /** Applies one aggregate op over a non-empty `values` array. Mirrors the SQL
  *  semantics: SUM/AVG require all entries numeric; MIN/MAX pick the smallest/
  *  largest per `compareIndexValues` so a string field's MIN/MAX matches Postgres
@@ -1231,9 +1208,8 @@ function executeCountTerminal(filtered: StoredRow[]): number {
 
 /** `distinct` terminal: unique values of the index field after the eq prefix
  *  over the matching set. An int64 field projects through the decimal-string
- *  wire convention (RT-014) — values emit as decimal strings sorted
- *  lexicographically (`compareDistinctInt64Values`), not as the raw numbers
- *  the int8 column order would give. */
+ *  wire convention (RT-014): values emit as decimal strings, ordered and
+ *  capped as numbers. */
 function executeDistinctTerminal(
   tableDef: TableJson,
   indexDef: IndexJson | null,
@@ -1275,11 +1251,7 @@ function executeDistinctTerminal(
       values.push(out);
     }
   }
-  values.sort((a, b) =>
-    isInt64Field
-      ? compareDistinctInt64Values(a as string | null, b as string | null)
-      : compareIndexValues(a, b, fieldPg),
-  );
+  values.sort((a, b) => compareIndexValues(a, b, fieldPg));
   return values.slice(0, MAX_TAKE);
 }
 
