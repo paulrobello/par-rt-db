@@ -733,7 +733,7 @@ fn value_key(v: &Value) -> String {
 
 /// Index-value equality, comparing numbers by value like the server's float8
 /// column.
-pub(super) fn same_value(a: &Value, b: &Value) -> bool {
+pub(in crate::in_memory) fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(_), Value::Number(_)) => {
             compare_index_values(a, b, PgType::Number) == std::cmp::Ordering::Equal

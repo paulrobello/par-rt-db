@@ -85,3 +85,44 @@ fn hybrid_search_checks_its_text_as_search_does() {
     }
     c.run_query(&hybrid(&"a".repeat(4096))).expect("at the cap");
 }
+
+#[tokio::test]
+async fn any_and_union_fields_compare_by_json_kind() {
+    let mut c = client(Table::new().field("x", FieldType::Any));
+    for x in [json!(5), json!("5"), json!(true)] {
+        insert(&mut c, json!({ "x": x })).await;
+    }
+    let found = |filter: FilterExpr| -> Vec<Value> {
+        let docs = c
+            .run_query(&TableQuery::new("t").filter(filter).collect())
+            .expect("query");
+        docs.as_array()
+            .expect("array")
+            .iter()
+            .map(|d| d["x"].clone())
+            .collect()
+    };
+    let field = || "x".to_string();
+    assert_eq!(
+        found(FilterExpr::Eq {
+            field: field(),
+            value: json!("5")
+        }),
+        [json!("5")]
+    );
+    assert_eq!(
+        found(FilterExpr::In {
+            field: field(),
+            values: vec![json!(5.0)]
+        }),
+        [json!(5)]
+    );
+    assert_eq!(
+        found(FilterExpr::Neq {
+            field: field(),
+            value: json!("true")
+        })
+        .len(),
+        3
+    );
+}

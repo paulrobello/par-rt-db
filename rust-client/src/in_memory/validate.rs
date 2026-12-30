@@ -1107,6 +1107,11 @@ fn compare_leaf(
         Some(v) if !v.is_null() => v,
         _ => return false,
     };
+    // A field with no fixed scalar kind compares by JSON kind, as the server's
+    // jsonb comparison does.
+    if matches!(op, FilterOp::Eq | FilterOp::Neq) && !has_scalar_kind(fields.get(field)) {
+        return query::same_value(doc_val, filter_value) == (op == FilterOp::Eq);
+    }
     if is_int64_field(fields.get(field))
         && (matches!(filter_value, Value::String(_)) || filter_value.as_i64().is_some())
     {
@@ -1161,6 +1166,26 @@ fn compare_leaf(
         // number/boolean values); defensively treat as no-match.
         _ => false,
     }
+}
+
+/// Whether the declared type fixes one scalar kind (through `Optional`). A
+/// field with no declaration counts as scalar.
+fn has_scalar_kind(ty: Option<&FieldType>) -> bool {
+    let inner = match ty {
+        Some(FieldType::Optional { inner }) => Some(inner.as_ref()),
+        other => other,
+    };
+    matches!(
+        inner,
+        None | Some(
+            FieldType::String
+                | FieldType::Id { .. }
+                | FieldType::Bytes
+                | FieldType::Number
+                | FieldType::Int64
+                | FieldType::Boolean
+        )
+    )
 }
 
 /// Whether a declared field type is `int64` (an `optional<int64>` unwraps to
