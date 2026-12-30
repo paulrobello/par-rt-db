@@ -544,7 +544,7 @@ extension WsClientTests {
         let txn = try MutationBuilder().insert("t", ["n": .int(1)]).build()
         let cases = [
             (
-                #"{"type":"mutateOk","mutId":"mut-1","results":[],"newField":1}"#,
+                #"{"type":"mutateOk","mutId":"mut-1","results":"none"}"#,
                 "may have been applied"
             ),
             (

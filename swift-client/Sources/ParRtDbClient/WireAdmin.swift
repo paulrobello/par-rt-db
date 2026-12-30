@@ -818,9 +818,11 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         case presenceUpdatesTotal, presenceBroadcastsTotal, presenceTtlExpiriesTotal
     }
 
-    // swiftlint:disable:next function_body_length
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        func counter(_ key: CodingKeys) throws -> Int64 {
+            try container.decodeIfPresent(Int64.self, forKey: key) ?? 0
+        }
         queriesTotal = try container.decode(Int64.self, forKey: .queriesTotal)
         mutationsTotal = try container.decode(Int64.self, forKey: .mutationsTotal)
         uploadsTotal = try container.decode(Int64.self, forKey: .uploadsTotal)
@@ -832,62 +834,35 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         queryLatency = try container.decode(LatencyStats.self, forKey: .queryLatency)
         mutateLatency = try container.decode(LatencyStats.self, forKey: .mutateLatency)
         subscribeLatency = try container.decode(LatencyStats.self, forKey: .subscribeLatency)
-        subsRerunsTotal = try container.decodeIfPresent(Int64.self, forKey: .subsRerunsTotal) ?? 0
-        subsSkipsPointTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .subsSkipsPointTotal) ?? 0
-        subsSkipsIndexedTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .subsSkipsIndexedTotal) ?? 0
-        subsSkipsOrderedTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .subsSkipsOrderedTotal) ?? 0
-        subsSkipVerificationsTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .subsSkipVerificationsTotal) ?? 0
-        subsMissedPushesTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .subsMissedPushesTotal) ?? 0
+        subsRerunsTotal = try counter(.subsRerunsTotal)
+        subsSkipsPointTotal = try counter(.subsSkipsPointTotal)
+        subsSkipsIndexedTotal = try counter(.subsSkipsIndexedTotal)
+        subsSkipsOrderedTotal = try counter(.subsSkipsOrderedTotal)
+        subsSkipVerificationsTotal = try counter(.subsSkipVerificationsTotal)
+        subsMissedPushesTotal = try counter(.subsMissedPushesTotal)
         perDbSubs = try container.decodeIfPresent([DbSubCounters].self, forKey: .perDbSubs) ?? []
-        presenceDetail =
-            try container.decodeIfPresent([PresenceRoomInspect].self, forKey: .presenceDetail) ?? []
-        presenceRooms =
-            try container.decodeIfPresent(Int64.self, forKey: .presenceRooms) ?? 0
-        presenceSessions =
-            try container.decodeIfPresent(Int64.self, forKey: .presenceSessions) ?? 0
-        quotaRejectionsTablesTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .quotaRejectionsTablesTotal) ?? 0
-        quotaRejectionsStorageTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .quotaRejectionsStorageTotal) ?? 0
-        quotaRejectionsSubsTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .quotaRejectionsSubsTotal) ?? 0
-        adminAuthFailuresTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .adminAuthFailuresTotal) ?? 0
+        presenceDetail = try container.decodeIfPresent([PresenceRoomInspect].self, forKey: .presenceDetail) ?? []
+        presenceRooms = try counter(.presenceRooms)
+        presenceSessions = try counter(.presenceSessions)
+        quotaRejectionsTablesTotal = try counter(.quotaRejectionsTablesTotal)
+        quotaRejectionsStorageTotal = try counter(.quotaRejectionsStorageTotal)
+        quotaRejectionsSubsTotal = try counter(.quotaRejectionsSubsTotal)
+        adminAuthFailuresTotal = try counter(.adminAuthFailuresTotal)
         perDbQuota = try container.decodeIfPresent([DbQuotaCounters].self, forKey: .perDbQuota) ?? []
-        workflowStepsSuccessTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .workflowStepsSuccessTotal) ?? 0
-        workflowStepsRetryTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .workflowStepsRetryTotal) ?? 0
-        workflowStepsFailTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .workflowStepsFailTotal) ?? 0
-        perDbWorkflows =
-            try container.decodeIfPresent([DbWorkflowStatusCounts].self, forKey: .perDbWorkflows)
-                ?? []
-        ttlExpiredTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .ttlExpiredTotal) ?? 0
-        scheduledMissedTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .scheduledMissedTotal) ?? 0
-        mergeDocsTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .mergeDocsTotal) ?? 0
-        imageTransformsHitTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .imageTransformsHitTotal) ?? 0
-        imageTransformsMissTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .imageTransformsMissTotal) ?? 0
-        imageTransformsErrorTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .imageTransformsErrorTotal) ?? 0
-        imageTransformBytesTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .imageTransformBytesTotal) ?? 0
-        presenceUpdatesTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .presenceUpdatesTotal) ?? 0
-        presenceBroadcastsTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .presenceBroadcastsTotal) ?? 0
-        presenceTtlExpiriesTotal =
-            try container.decodeIfPresent(Int64.self, forKey: .presenceTtlExpiriesTotal) ?? 0
+        workflowStepsSuccessTotal = try counter(.workflowStepsSuccessTotal)
+        workflowStepsRetryTotal = try counter(.workflowStepsRetryTotal)
+        workflowStepsFailTotal = try counter(.workflowStepsFailTotal)
+        perDbWorkflows = try container.decodeIfPresent([DbWorkflowStatusCounts].self, forKey: .perDbWorkflows) ?? []
+        ttlExpiredTotal = try counter(.ttlExpiredTotal)
+        scheduledMissedTotal = try counter(.scheduledMissedTotal)
+        mergeDocsTotal = try counter(.mergeDocsTotal)
+        imageTransformsHitTotal = try counter(.imageTransformsHitTotal)
+        imageTransformsMissTotal = try counter(.imageTransformsMissTotal)
+        imageTransformsErrorTotal = try counter(.imageTransformsErrorTotal)
+        imageTransformBytesTotal = try counter(.imageTransformBytesTotal)
+        presenceUpdatesTotal = try counter(.presenceUpdatesTotal)
+        presenceBroadcastsTotal = try counter(.presenceBroadcastsTotal)
+        presenceTtlExpiriesTotal = try counter(.presenceTtlExpiriesTotal)
     }
 }
 
