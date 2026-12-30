@@ -102,6 +102,8 @@ export { InMemoryAdminClient } from "./admin_view.js";
 export { PresenceRooms } from "./presence.js";
 export { MAX_EVERY_MS, MAX_STEPS } from "./workflow.js";
 
+const MAX_IDEMPOTENCY_KEY_BYTES = 256;
+
 /** Normalizes any {@link UploadInput} to `Uint8Array` for hashing/storage.
  *  The in-memory harness is not a real transport, so streaming inputs are
  *  read into memory in full (ENH-021). `Blob.arrayBuffer` handles `File` too
@@ -488,6 +490,15 @@ export class InMemoryRtDbClient {
     },
   ): Promise<StepResult[]> {
     const idempotencyKey = opts?.idempotencyKey ?? opts?.mutId;
+    if (
+      idempotencyKey &&
+      new TextEncoder().encode(idempotencyKey).length > MAX_IDEMPOTENCY_KEY_BYTES
+    ) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `idempotencyKey exceeds the maximum of ${MAX_IDEMPOTENCY_KEY_BYTES} bytes`,
+      );
+    }
     // JS has one number type, so `1` and `1.0` already share a canonical form.
     const fingerprint = idempotencyKey ? canonical(withRetryDefaults(txn)) : "";
     if (idempotencyKey) {

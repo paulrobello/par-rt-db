@@ -34,11 +34,18 @@ const (
 	maxEveryMs = 365 * 24 * 60 * 60 * 1000
 )
 
+// maxIdempotencyKeyBytes mirrors the server's MAX_IDEMPOTENCY_KEY_BYTES.
+const maxIdempotencyKeyBytes = 256
+
 // ApplyTxn executes a transaction atomically and returns one StepResult per
 // step, in order. A mutID seen before with an equal transaction short-circuits
 // with the cached results; with a different one it fails with
 // IDEMPOTENCY_MISMATCH. The Go mirror of rust mutate + execute_transaction.
 func ApplyTxn(s *Store, txn wire.Transaction, mutID string) ([]wire.StepResult, error) {
+	if len(mutID) > maxIdempotencyKeyBytes {
+		return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+			"idempotencyKey exceeds the maximum of "+strconv.Itoa(maxIdempotencyKeyBytes)+" bytes")
+	}
 	var fingerprint string
 	if mutID != "" {
 		var err error

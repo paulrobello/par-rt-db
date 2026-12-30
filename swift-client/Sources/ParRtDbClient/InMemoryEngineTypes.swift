@@ -41,6 +41,9 @@ public enum InMemoryLimits {
     /// `search::MAX_SEARCH_QUERY_BYTES`), enforced right after the
     /// not-empty check.
     public static let maxSearchQueryBytes = 4096
+    /// Longest accepted idempotency key, in UTF-8 bytes (server
+    /// `MAX_IDEMPOTENCY_KEY_BYTES`).
+    public static let maxIdempotencyKeyBytes = 256
 }
 
 /// SEC-104: total documents a txn could touch in the worst case (store.ts
@@ -165,4 +168,13 @@ final class CascadeContext {
     var touched: Set<String> = []
     /// Set when the row budget, not a restrict child, stopped the cascade.
     var overBudget = false
+}
+
+func checkIdempotencyKeyLength(_ key: String?) throws {
+    if let key, key.utf8.count > InMemoryLimits.maxIdempotencyKeyBytes {
+        throw RtDbError(
+            code: .badRequest,
+            message: "idempotencyKey exceeds the maximum of \(InMemoryLimits.maxIdempotencyKeyBytes) bytes"
+        )
+    }
 }

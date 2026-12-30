@@ -348,6 +348,7 @@ public final class InMemoryRtDbClient: MigrationStore {
         _ txn: Transaction, idempotencyKey: String? = nil
     ) throws -> [StepResult] {
         let idempotencyKey = idempotencyKey.flatMap { $0.isEmpty ? nil : $0 }
+        try checkIdempotencyKeyLength(idempotencyKey)
         let fingerprint = try idempotencyKey.map { _ in try idempotencyFingerprint(txn) }
         if let idempotencyKey, let cached = idempotency[idempotencyKey] {
             guard cached.fingerprint == fingerprint else {

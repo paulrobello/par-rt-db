@@ -84,6 +84,7 @@ from .value_expr import (
 
 #: Maximum number of steps in a single transaction (mirrors the server cap).
 MAX_STEPS = 1024
+MAX_IDEMPOTENCY_KEY_BYTES = 256
 #: Maximum number of steps in one workflow spec (mirrors
 #: ``server/src/workflows.rs::MAX_WORKFLOW_STEPS``).
 MAX_WORKFLOW_STEPS = 64
@@ -1787,6 +1788,11 @@ class _InMemoryStoreCore:
         raises ``IDEMPOTENCY_MISMATCH``. On any step error the whole txn rolls
         back atomically and reactive subscriptions see nothing."""
         mut_id = mut_id or None  # the server treats "" as no key
+        if mut_id is not None and len(mut_id.encode("utf-8")) > MAX_IDEMPOTENCY_KEY_BYTES:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"idempotencyKey exceeds the maximum of {MAX_IDEMPOTENCY_KEY_BYTES} bytes",
+            )
         fingerprint = "" if mut_id is None else _idempotency_fingerprint(txn)
         if mut_id is not None:
             cached = self._idempotency.get(mut_id)

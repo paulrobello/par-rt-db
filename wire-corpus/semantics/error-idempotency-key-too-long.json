@@ -1,0 +1,54 @@
+{
+  "name": "error-idempotency-key-too-long",
+  "$comment": "An idempotency key over 256 UTF-8 bytes is refused; this one is 257 bytes but 129 characters.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "title": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_order",
+            "fields": [
+              "order"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "idempotencyKey": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééa",
+    "txn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "tasks",
+          "doc": {
+            "title": "second",
+            "order": 1
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "tasks",
+      "count": true
+    },
+    "expect": 0
+  }
+}

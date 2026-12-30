@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal const val MAX_AFFECTED_ROWS_PER_TXN = 10_000
 internal const val MAX_CASCADE_ROWS = 10_000
+internal const val MAX_IDEMPOTENCY_KEY_BYTES = 256
 internal const val MAX_BY_QUERY_ROWS = 1000
 internal const val MAX_BY_QUERY_STEPS_PER_TXN = 16
 internal const val CRON_STEP_MS = 60_000L
@@ -34,6 +35,9 @@ fun applyTxn(s: Store, txn: Transaction, mutId: String?): List<StepResult> {
     var failure: RtDbException? = null
     var results: List<StepResult> = emptyList()
     val fires: List<NotifyFire>
+    if (mutId != null && mutId.encodeToByteArray().size > MAX_IDEMPOTENCY_KEY_BYTES) {
+        throw RtDbException(ErrorCode.BAD_REQUEST, "idempotencyKey exceeds the maximum of $MAX_IDEMPOTENCY_KEY_BYTES bytes")
+    }
     val fingerprint = if (mutId.isNullOrEmpty()) "" else idempotencyFingerprint(txn)
     s.lock.lock()
     try {
