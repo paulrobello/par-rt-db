@@ -103,8 +103,11 @@ def _validate_filter_at(
             for v in values:
                 _check_leaf_value(fld, v, table_def)
             first_kind = _in_value_kind(values[0])
+            # An int64 list may mix both spellings: the server converts each
+            # value to the declared type before it compares them.
+            mixable = _is_int64_field(table_def.fields.get(fld))
             for v in values[1:]:
-                if _in_value_kind(v) != first_kind:
+                if not mixable and _in_value_kind(v) != first_kind:
                     raise RtDbError(
                         ErrorCode.BAD_REQUEST,
                         "in filter values must all be the same type",

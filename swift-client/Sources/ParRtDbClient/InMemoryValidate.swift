@@ -378,7 +378,9 @@ private func validateFilterAt(
         }
         guard let first = values.first else { break }
         let firstKind = inValueKind(first)
-        for value in values.dropFirst() where inValueKind(value) != firstKind {
+        // An int64 list may mix both spellings: the server converts each value first.
+        let mixable = isInt64Field(table.fields[field])
+        for value in values.dropFirst() where !mixable && inValueKind(value) != firstKind {
             throw RtDbError(
                 code: .badRequest, message: "in filter values must all be the same type"
             )

@@ -78,8 +78,10 @@ private fun validateFilterExprAt(expr: FilterExpr, table: TableDef, allowRelativ
             if (expr.values.size > MAX_IN_VALUES) throw badRequest("in: at most $MAX_IN_VALUES values")
             expr.values.forEach { checkLeafValue(expr.field, it, table) }
             val first = inValueKind(expr.values[0])
+            // An int64 list may mix both spellings: the server converts each value first.
+            val mixable = isInt64Field(table.fields[expr.field])
             for (v in expr.values.drop(1)) {
-                if (inValueKind(v) != first) throw badRequest("in filter values must all be the same type")
+                if (!mixable && inValueKind(v) != first) throw badRequest("in filter values must all be the same type")
             }
             expr.values.forEach { checkLeafKind(expr.field, it, table) }
         }

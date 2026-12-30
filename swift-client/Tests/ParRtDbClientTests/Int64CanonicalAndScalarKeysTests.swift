@@ -186,3 +186,18 @@ struct Int64CanonicalAndScalarKeysTests {
         #expect((try? JSONDecoder().decode(MigrateRequest.self, from: Data(ok.utf8))) != nil)
     }
 }
+
+@Test func int64InListMayMixStringsAndNumbers() throws {
+    let schema = countersSchema()
+    let db = client()
+    try db.pushSchema(schema)
+    let table = try #require(schema.tables["counters"])
+    let mixed: [JSONValue] = [.string("1"), .int(0)]
+    try validateFilter(.inValues(field: "total", values: mixed), table)
+    #expect(throws: RtDbError.self) {
+        try validateFilter(.inValues(field: "total", values: [.string("x"), .int(0)]), table)
+    }
+    #expect(throws: RtDbError.self) {
+        try validateFilter(.inValues(field: "name", values: mixed), table)
+    }
+}

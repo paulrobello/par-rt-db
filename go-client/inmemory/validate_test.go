@@ -258,3 +258,24 @@ func TestApplyPatchRejectsUnknownField(t *testing.T) {
 		t.Fatalf("got: %s", re.Message)
 	}
 }
+
+func TestInt64InListMayMixStringsAndNumbers(t *testing.T) {
+	optional := FieldType{Kind: "optional", Inner: ptrField(FieldType{Kind: "int64"})}
+	table := &TableDef{
+		Fields:  map[string]FieldType{"total": {Kind: "int64"}, "plain": optional, "any": {Kind: "any"}},
+		Indexes: []IndexDef{{Name: "by_total", Fields: []string{"total"}}},
+	}
+	mixed := []wire.JSONValue{wire.String("1"), wire.Number("0")}
+	for _, field := range []string{"total", "plain"} {
+		if err := validateFilterExpr(wire.FilterIn{Field: field, Values: mixed}, table); err != nil {
+			t.Fatalf("%s: %v", field, err)
+		}
+		bad := []wire.JSONValue{wire.String("x"), wire.Number("0")}
+		if err := validateFilterExpr(wire.FilterIn{Field: field, Values: bad}, table); err == nil {
+			t.Fatalf("%s: an invalid int64 was accepted", field)
+		}
+	}
+	if err := validateFilterExpr(wire.FilterIn{Field: "any", Values: mixed}, table); err == nil {
+		t.Fatal("a mixed list on an any field was accepted")
+	}
+}

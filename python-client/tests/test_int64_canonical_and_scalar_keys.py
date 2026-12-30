@@ -12,6 +12,7 @@ from par_rt_db import Mutation, TableQuery
 from par_rt_db.errors import ErrorCode, RtDbError
 from par_rt_db.in_memory import InMemoryRtDbClient, InMemoryRtDbClientOptions, is_int64_string
 from par_rt_db.migration import Cast, Migration
+from par_rt_db.query import Query
 from par_rt_db.schema import SchemaDef
 
 GOOD = ["0", "5", "-5", "9223372036854775807", "-9223372036854775808"]
@@ -175,3 +176,32 @@ def test_change_type_target_with_extra_key_is_rejected() -> None:
         Migration.builder().change_type(
             "things", "f", {"type": "int64", "optional": True}, Cast.TO_INT64
         )
+
+
+@pytest.mark.parametrize("field", ["total", "plain"])
+def test_int64_in_list_may_mix_strings_and_numbers(field: str) -> None:
+    c = _client()
+    c.push_schema(
+        SchemaDef.model_validate(
+            {
+                "tables": {
+                    "counters": {
+                        "fields": {
+                            "total": {"type": "int64"},
+                            "plain": {"type": "optional", "inner": {"type": "int64"}},
+                        },
+                        "indexes": [{"name": "by_total", "fields": ["total"]}],
+                    }
+                }
+            }
+        )
+    )
+    for n in ("1", "0", "7"):
+        c.mutate(Mutation.builder().insert("counters", {"total": n, "plain": n}).build())
+    query = {"table": "counters", "filter": {"op": "in", "field": field, "values": ["1", 0]}}
+    rows = c.run_query(Query.model_validate(query))
+    assert sorted(row["total"] for row in rows) == ["0", "1"]
+    query["filter"]["values"] = ["1", "x"]
+    with pytest.raises(RtDbError) as ei:
+        c.run_query(Query.model_validate(query))
+    assert ei.value.code == ErrorCode.BAD_REQUEST

@@ -115,8 +115,11 @@ func validateFilterExprAt(expr wire.FilterExpr, table *TableDef, allowRelativeTi
 			}
 		}
 		first := inValueKind(e.Values[0])
+		// An int64 list may mix both spellings: the server converts each value
+		// to the declared type before it compares them.
+		mixable := isInt64Field2(table.Fields[e.Field])
 		for _, v := range e.Values[1:] {
-			if inValueKind(v) != first {
+			if !mixable && inValueKind(v) != first {
 				return rtdberrors.New(rtdberrors.CodeBadRequest, "in filter values must all be the same type")
 			}
 		}

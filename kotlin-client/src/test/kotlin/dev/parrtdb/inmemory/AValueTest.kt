@@ -193,4 +193,18 @@ class AValueTest {
         val p = applyPatch(t, obj("""{"n":1,"s":"ab","big":"1","b":true,"tags":[]}"""), obj("""{"s":"ac","o":null}"""), 0)
         assertEquals(j("\"ac\""), p["s"])
     }
+
+    @Test
+    fun int64InListMayMixStringsAndNumbers() {
+        val t =
+            TableDef(
+                fields = mapOf("total" to ty("""{"type":"int64"}"""), "plain" to ty("""{"type":"optional","inner":{"type":"int64"}}"""), "any" to ty("""{"type":"any"}""")),
+                indexes = listOf(),
+            )
+        val mixed = listOf(j("\"1\""), j("0"))
+        validateFilterExpr(FilterExpr.In("total", mixed), t)
+        validateFilterExpr(FilterExpr.In("plain", mixed), t)
+        assertFailsWith<RtDbException> { validateFilterExpr(FilterExpr.In("total", listOf(j("\"x\""), j("0"))), t) }
+        assertFailsWith<RtDbException> { validateFilterExpr(FilterExpr.In("any", mixed), t) }
+    }
 }
