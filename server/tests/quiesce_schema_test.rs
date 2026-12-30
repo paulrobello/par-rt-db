@@ -666,6 +666,11 @@ async fn a_dropped_import_connection_releases_its_transaction() -> anyhow::Resul
     let before = import_footprint(&other, &db).await?;
 
     let sent = snapshot_lines(v2(), &["a"]).concat();
+    // The state's pool holds one connection, so this backend is the one the
+    // import runs on; other tests' imports share the server.
+    let importer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&state.pool)
+        .await?;
     let mut socket = tokio::net::TcpStream::connect(addr).await?;
     let request = format!(
         "POST /admin/import-db?db={db} HTTP/1.1\r\nHost: localhost\r\n\
@@ -678,8 +683,10 @@ async fn a_dropped_import_connection_releases_its_transaction() -> anyhow::Resul
     for _ in 0..3000 {
         staging = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE \
-             state = 'idle in transaction' AND query LIKE 'CREATE TEMPORARY TABLE rtdb_import%')",
+             pid = $1 AND state = 'idle in transaction' \
+             AND query LIKE 'CREATE TEMPORARY TABLE rtdb_import%')",
         )
+        .bind(importer)
         .fetch_one(&other)
         .await?;
         if staging {
