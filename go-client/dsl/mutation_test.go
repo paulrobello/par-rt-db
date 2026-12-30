@@ -118,3 +118,27 @@ func TestInsertIfReturnsEncodeErrorInsteadOfPanicking(t *testing.T) {
 		t.Fatalf("error text: %v", err)
 	}
 }
+
+// Two branches of one base must not share steps, at any backing capacity.
+func TestMutationBranchesAreIndependent(t *testing.T) {
+	last := func(txn wire.Transaction) string {
+		return txn.Steps[len(txn.Steps)-1].(wire.StepDelete).ID
+	}
+	for n := 1; n <= 8; n++ {
+		base := NewMutation()
+		for i := 0; i < n; i++ {
+			base = base.Delete("t", "base")
+		}
+		a := base.Delete("t", "A")
+		b := base.Delete("t", "B")
+		if last(a.Build()) != "A" || last(b.Build()) != "B" {
+			t.Fatalf("base of %d steps: a ends %q, b ends %q", n, last(a.Build()), last(b.Build()))
+		}
+		built := base.Build()
+		x := append(built.Steps, wire.StepDelete{Table: "t", ID: "X"})
+		y := append(base.Build().Steps, wire.StepDelete{Table: "t", ID: "Y"})
+		if x[n].(wire.StepDelete).ID != "X" || y[n].(wire.StepDelete).ID != "Y" {
+			t.Fatalf("base of %d steps: appends to Build results overwrote each other", n)
+		}
+	}
+}

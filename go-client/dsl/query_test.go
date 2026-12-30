@@ -106,3 +106,27 @@ func TestTableQueryAggregatesGroupByTrue(t *testing.T) {
 }
 
 func bytesHas(b []byte, s string) bool { return bytes.Contains(b, []byte(s)) }
+
+// Two branches of one base must not share eq binds, through Eq or WithIndex.
+func TestTableQueryBranchesAreIndependent(t *testing.T) {
+	a, b := wire.String("A"), wire.String("B")
+	for n := 1; n <= 8; n++ {
+		base := NewTableQuery("t").WithIndex("i")
+		for i := 0; i < n; i++ {
+			base = base.Eq(wire.String("p"))
+		}
+		x, y := base.Eq(a), base.Eq(b)
+		if x.Build().Eq[n] != a || y.Build().Eq[n] != b {
+			t.Fatalf("Eq, base of %d: %v / %v", n, x.Build().Eq[n], y.Build().Eq[n])
+		}
+		x, y = base.WithIndex("i", a), base.WithIndex("i", b)
+		if x.Build().Eq[n] != a || y.Build().Eq[n] != b {
+			t.Fatalf("WithIndex, base of %d: %v / %v", n, x.Build().Eq[n], y.Build().Eq[n])
+		}
+		u := append(base.Build().Eq, a)
+		v := append(base.Build().Eq, b)
+		if u[n] != a || v[n] != b {
+			t.Fatalf("base of %d: appends to Build results overwrote each other", n)
+		}
+	}
+}
