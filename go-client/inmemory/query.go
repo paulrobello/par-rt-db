@@ -225,6 +225,11 @@ func prepareScan(q *wire.Query, table *TableDef, hasRange bool) (*scanPlan, erro
 		if err != nil {
 			return nil, err
 		}
+		// A vector index has no column to order or filter by.
+		if plan.indexDef.Vector != nil {
+			return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+				"index "+plan.indexDef.Name+" is a vector index; use vectorSearch")
+		}
 	} else if len(q.Eq) > 0 {
 		return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq requires an index")
 	}

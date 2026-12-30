@@ -103,6 +103,8 @@ internal class ScanPlan(
 /** Resolves the index, binds the eq prefix, coerces range bounds, validates the filter once. */
 private fun prepareScan(q: Query, table: TableDef, hasRange: Boolean): ScanPlan {
     val indexDef = q.index?.let { requireIndex(table, it) }
+    // A vector index has no column to order or filter by.
+    if (indexDef?.vector != null) throw bad("index ${indexDef.name} is a vector index; use vectorSearch")
     val eq = q.eq ?: emptyList()
     if (indexDef == null && eq.isNotEmpty()) throw bad("eq requires an index")
     if (indexDef != null && eq.size > indexDef.fields.size) {

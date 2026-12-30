@@ -407,6 +407,12 @@ def _prepare_scan(q: Query, table_def: TableDef, eq: list[Any], has_range: bool)
     index_def: IndexDef | None = None
     if q.index is not None:
         index_def = _require_index(table_def, q.index)
+        # A vector index has no column to order or filter by.
+        if index_def.vector is not None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"index {index_def.name} is a vector index; use vectorSearch",
+            )
     elif eq:
         raise RtDbError(ErrorCode.BAD_REQUEST, "eq requires an index")
 

@@ -777,6 +777,12 @@ private func prepareScan(
     var plan = ScanPlan()
     if let indexName = query.index {
         plan.indexDef = try requireIndex(tableDef, indexName)
+        // A vector index has no column to order or filter by.
+        if plan.indexDef?.vector != nil {
+            throw RtDbError(
+                code: .badRequest, message: "index \(indexName) is a vector index; use vectorSearch"
+            )
+        }
     } else if !eq.isEmpty {
         throw RtDbError(code: .badRequest, message: "eq requires an index")
     }

@@ -708,6 +708,14 @@ function prepareScan(
         })()
       : null;
 
+  // A vector index has no column to order or filter by.
+  if (indexDef?.vector !== undefined) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `index ${indexDef.name} is a vector index; use vectorSearch`,
+    );
+  }
+
   const eqLen = eq.length;
   if (indexDef && eqLen > indexDef.fields.length) {
     throw new RtDbError(
