@@ -50,7 +50,7 @@ use crate::txn::WriteSet;
 use decide::{Decision, decide};
 use liveness::{
     OWNER_CHANGED_MSG, all_token_keys, apply_principal_liveness, apply_session_liveness,
-    apply_token_scope, end_out_of_scope, end_out_of_scope_with, out_of_scope_keys,
+    apply_token_scope, end_out_of_scope, end_out_of_scope_with, end_with_error, out_of_scope_keys,
     principal_liveness, principal_may_push, session_liveness, session_may_push, token_may_push,
     token_scope,
 };
@@ -824,9 +824,10 @@ impl SubscriptionManager {
     }
 
     /// Re-runs every subscription on `db` whose query table is in
-    /// `write_set`, pushing a `QueryUpdate` only when the canonical result
-    /// changed. A subscriber whose re-run errors (e.g. an evolved schema) is
-    /// logged and skipped, never fails the caller. Send errors (receiver
+    /// `write_set`, and every one reading a table `schema` no longer has,
+    /// pushing a `QueryUpdate` only when the canonical result changed. A
+    /// re-run that fails never fails the caller: a retryable error is retried
+    /// later, any other ends the subscription with `subscribeErr`. Send errors (receiver
     /// dropped) are ignored; connection teardown is expected to call
     /// `remove_conn` separately.
     ///
@@ -900,8 +901,9 @@ impl SubscriptionManager {
         // A retry pass reads the stored schema, under the shard lock. A
         // non-owner replica can handle a write set before its cache hears of
         // the migration behind it, and retrying under that would never heal.
+        let given = schema;
         let stored;
-        let schema = match schema {
+        let schema = match given {
             Some(schema) => schema,
             None => match crate::db::load_schema(pool, db).await {
                 Ok(Some(schema)) => {
@@ -961,7 +963,14 @@ impl SubscriptionManager {
                 .lookups
                 .iter()
                 .any(|lk| write_set.tables.contains(&lk.table));
-            if !parent_touched && !lookup_touched {
+            // A renamed or dropped table may not be named in the write set.
+            let table_gone = !schema.tables.contains_key(&entry.query.table)
+                || entry
+                    .query
+                    .lookups
+                    .iter()
+                    .any(|lk| !schema.tables.contains_key(&lk.table));
+            if !parent_touched && !lookup_touched && !table_gone {
                 continue;
             }
             // When only a lookup table was written, the parent-table window
@@ -971,7 +980,7 @@ impl SubscriptionManager {
             // joined tables is deferred).
             // A dirty entry's read set may describe a result the subscriber
             // never received, so it cannot justify a skip.
-            let verifying = if lookup_touched || is_dirty || rebuilt.contains(key) {
+            let verifying = if lookup_touched || is_dirty || table_gone || rebuilt.contains(key) {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_subs_rerun(db);
                 }
@@ -1037,6 +1046,23 @@ impl SubscriptionManager {
         let token_scopes = token_scope(pool, &db_subs).await;
         apply_token_scope(&mut db_subs, &token_scopes);
 
+        // A write set can reach a non-owner replica before its schema cache
+        // catches up, so a failure ends nothing while the stored schema
+        // differs: the retry pass decides under that one.
+        let outdated = match given {
+            Some(given)
+                if results
+                    .iter()
+                    .any(|(.., rerun)| matches!(rerun, Err(e) if !is_retryable(e))) =>
+            {
+                !matches!(
+                    crate::db::load_schema(pool, db).await,
+                    Ok(Some(stored)) if stored == *given
+                )
+            }
+            _ => false,
+        };
+
         // Apply pass: the same bookkeeping as the former sequential loop,
         // driven from the reduced re-runs instead of an in-place iteration.
         for (key, verifying, rerun) in results {
@@ -1051,9 +1077,21 @@ impl SubscriptionManager {
                         error = %err,
                         db,
                         query_id,
-                        "subscription re-run failed; skipping"
+                        "subscription re-run failed"
                     );
-                    self.set_dirty(db, &key, is_retryable(&err));
+                    // A permanent failure ends the subscription, once the
+                    // push gates allow telling the subscriber.
+                    if is_retryable(&err)
+                        || outdated
+                        || !principal_may_push(entry, &principal_states)
+                        || !session_may_push(entry, &session_states)
+                        || !token_may_push(entry, &token_scopes)
+                    {
+                        self.set_dirty(db, &key, true);
+                    } else {
+                        self.set_dirty(db, &key, false);
+                        end_with_error(&mut db_subs, &key, err);
+                    }
                     continue;
                 }
             };
@@ -1178,6 +1216,59 @@ mod dirty_tests {
 
         assert!(manager.dirty_keys("db").contains(&key));
         assert!(manager.dirty_map()["db"].retrying);
+    }
+
+    /// A pass holding a schema older than a subscription (a non-owner replica's
+    /// listener racing a push) must not end it for reading an "unknown" table.
+    #[tokio::test]
+    async fn a_pass_under_an_outdated_schema_does_not_end_the_subscription() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".to_string());
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        crate::db::bootstrap(&pool).await.unwrap();
+        let db = format!("t{}", uuid::Uuid::now_v7().simple());
+        crate::db::create_database(&pool, &db).await.unwrap();
+        let current: SchemaDef = serde_json::from_value(serde_json::json!({"tables": {"items": {
+            "fields": { "name": { "type": "string" } }
+        }}}))
+        .unwrap();
+        crate::ddl::push_schema(&pool, &db, current.clone())
+            .await
+            .unwrap();
+        let outdated: SchemaDef =
+            serde_json::from_value(serde_json::json!({"tables": {}})).unwrap();
+
+        let manager = SubscriptionManager::new();
+        let (tx, mut rx) = crate::ws::Outbound::channel(8);
+        manager.shard_insert(&db).await.lock().await.insert(
+            (1, "q".to_string()),
+            SubEntry {
+                table_def: current.tables.get("items").cloned(),
+                read_set: ReadSet::Table,
+                query: serde_json::from_value(serde_json::json!({"table": "items"})).unwrap(),
+                tx: tx.clone(),
+                slot: Arc::new(crate::ws::OutboundSlot::default()),
+                live: tx.live_share(0),
+                last: "before".into(),
+                principal_ctx: PrincipalCtx::bypass(),
+                live_principal: None,
+            },
+        );
+        let mut write_set = WriteSet::default();
+        write_set.tables.insert("items".to_string());
+
+        manager.fan_out(&pool, &db, &outdated, &write_set).await;
+        let frame = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await;
+
+        crate::db::drop_database(&pool, &db).await.unwrap();
+        let message = frame.ok().flatten().and_then(|f| f.into_msg().ok());
+        assert!(
+            matches!(
+                message,
+                Some(crate::protocol::ServerMessage::QueryUpdate { .. })
+            ),
+            "got {message:?}"
+        );
     }
 
     #[test]

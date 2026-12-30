@@ -2104,3 +2104,62 @@ async fn retype_of_an_indexed_field_keeps_live_queries_pushing() -> anyhow::Resu
     )
     .await
 }
+
+// ---- 17. a live query that starts to fail ----
+
+/// Exactly one `subscribeErr` is queued and the subscription is gone.
+async fn expect_ended(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    rx: &mut tokio::sync::mpsc::Receiver<rtdb_server::ws::OutboundFrame>,
+) {
+    match rx.try_recv_msg() {
+        Ok(ServerMessage::SubscribeErr { query_id, .. }) => assert_eq!(query_id, "q"),
+        other => panic!("expected subscribeErr, got {other:?}"),
+    }
+    assert!(rx.try_recv_msg().is_err(), "exactly one frame");
+    assert_eq!(state.realtime.subs.count_for_db(db).await, 0);
+}
+
+#[tokio::test]
+async fn unique_query_that_starts_to_fail_ends_with_subscribe_err() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = evolving_db(&state).await?;
+    let query = serde_json::from_value(serde_json::json!({
+        "table": "items", "index": "by_title", "eq": ["a"], "unique": true
+    }))?;
+    let mut rx = sub(&state, &db, query).await;
+    insert_row(&state, &db, serde_json::json!({"title": "a", "n": 6})).await?;
+    expect_ended(&state, &db, &mut rx).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_index_ends_the_live_query_with_subscribe_err() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = evolving_db(&state).await?;
+    let mut rx = sub(&state, &db, collect_by_title("a")).await;
+    migrate_one(
+        &state,
+        &db,
+        serde_json::json!({"op": "dropIndex", "table": "items", "name": "by_title"}),
+    )
+    .await?;
+    expect_ended(&state, &db, &mut rx).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn renamed_table_ends_the_live_query_with_subscribe_err() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = evolving_db(&state).await?;
+    let mut rx = sub(&state, &db, collect_by_title("a")).await;
+    migrate_one(
+        &state,
+        &db,
+        serde_json::json!({"op": "renameTable", "from": "items", "to": "things"}),
+    )
+    .await?;
+    expect_ended(&state, &db, &mut rx).await;
+    Ok(())
+}

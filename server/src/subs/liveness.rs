@@ -271,12 +271,17 @@ pub(super) const OWNER_CHANGED_MSG: &str = "token owner scope changed; re-subscr
 /// so a push still waiting in the connection's queue is replaced by it rather
 /// than delivered.
 pub(super) fn end_out_of_scope_with(entries: &mut DbSubs, key: &(ConnId, String), msg: &str) {
+    end_with_error(entries, key, RtDbError::forbidden(msg));
+}
+
+/// Ends a subscription with `subscribeErr`, through its outbound slot.
+pub(super) fn end_with_error(entries: &mut DbSubs, key: &(ConnId, String), error: RtDbError) {
     if let Some(entry) = entries.remove(key) {
         let _ = entry.tx.send_coalesced(
             &entry.slot,
             ServerMessage::SubscribeErr {
                 query_id: key.1.clone(),
-                error: RtDbError::forbidden(msg),
+                error,
             },
         );
     }
