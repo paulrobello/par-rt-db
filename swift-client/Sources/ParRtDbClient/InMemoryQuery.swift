@@ -768,7 +768,7 @@ private func checkQueryCombinations(_ query: Query) throws {
     }
 }
 
-// swiftlint:disable cyclomatic_complexity
+// swiftlint:disable cyclomatic_complexity function_body_length
 /// Index resolution, eq-prefix binding, range-bound coercion, and one-time
 /// filter validation (query.ts `prepareScan`).
 private func prepareScan(
@@ -839,7 +839,7 @@ private func prepareScan(
     return plan
 }
 
-// swiftlint:enable cyclomatic_complexity
+// swiftlint:enable cyclomatic_complexity function_body_length
 
 // swiftlint:disable cyclomatic_complexity
 /// Row fetch + filter (eq prefix -> range -> filter hook) — query.ts
@@ -1406,6 +1406,12 @@ private func executeAggregateTerminal(
                 code: .badRequest, message: "aggregate groupBy field is not a declared index field"
             )
         }
+    }
+    var seenGroups = Set<String>()
+    for field in groupFields where !seenGroups.insert(field).inserted {
+        throw RtDbError(
+            code: .badRequest, message: "aggregate groupBy field '\(field)' is listed more than once"
+        )
     }
 
     var aggField: String?

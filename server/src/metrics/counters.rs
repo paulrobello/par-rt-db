@@ -12,7 +12,7 @@ pub(super) const LATENCY_BUF_CAP: usize = 1024;
 
 /// p50/p95/p99 latency in microseconds. The field names are already lowercase,
 /// so they serialize as `p50`/`p95`/`p99` verbatim; the surrounding
-/// [`MetricsSnapshot`] carries the `queryLatency`/`mutateLatency`/
+/// [`super::MetricsSnapshot`] carries the `queryLatency`/`mutateLatency`/
 /// `subscribeLatency` camelCase keys via its own `rename_all`.
 #[derive(Default, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatencyStats {

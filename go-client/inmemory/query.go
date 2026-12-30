@@ -784,6 +784,14 @@ func planAggregate(agg *wire.AggregateSpec, table *TableDef, plan *scanPlan) (*a
 			}
 		}
 	}
+	seenGroups := make(map[string]bool, len(groupFields))
+	for _, field := range groupFields {
+		if seenGroups[field] {
+			return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+				"aggregate groupBy field '"+field+"' is listed more than once")
+		}
+		seenGroups[field] = true
+	}
 
 	var aggField string
 	if needsField {

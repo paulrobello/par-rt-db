@@ -505,7 +505,7 @@ final class MessageLog: @unchecked Sendable {
 }
 
 /// Doc model shared by the Task 14 subscription tests (wire fields `_id`/`n`).
-private struct Task14Doc: Codable, Equatable, Sendable {
+struct Task14Doc: Codable, Equatable, Sendable {
     var id: String
     var num: Int
 

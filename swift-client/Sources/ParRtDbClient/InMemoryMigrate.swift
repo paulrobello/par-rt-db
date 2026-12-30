@@ -1254,14 +1254,14 @@ private func applyRenameTableDirective(
     // Id references to `from` follow the rename (onDelete preserved), the
     // renamed table's own included.
     for name in Array(planned.tables.keys) {
-        planned.tables[name]?.fields = (planned.tables[name]?.fields ?? [:])
-            .mapValues { renamedIdRefs($0, from, to) }
+        guard let fields = planned.tables[name]?.fields else { continue }
+        planned.tables[name]?.fields = fields.mapValues { renamedIdRefs($0, from, to) }
     }
     store.moveTableRows(from: from, to: to)
     return (DirectiveReport(op: "renameTable", affectedRows: 0), to)
 }
 
-// swiftlint:disable function_parameter_count
+// swiftlint:disable function_parameter_count function_body_length
 private func applyChangeTypeDirective(
     _ planned: inout SchemaDef, _ table: String, _ field: String, _ to: FieldType,
     _ cast: Cast, _ defaultValue: JSONValue?, _ store: MigrationStore
@@ -1325,9 +1325,9 @@ private func applyChangeTypeDirective(
     return (DirectiveReport(op: "changeType", affectedRows: affected), table)
 }
 
-// swiftlint:enable function_parameter_count
+// swiftlint:enable function_parameter_count function_body_length
 
-// swiftlint:disable:next cyclomatic_complexity
+// swiftlint:disable:next cyclomatic_complexity function_body_length
 private func applyDropFieldDirective(
     _ planned: inout SchemaDef, _ table: String, _ field: String, _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
