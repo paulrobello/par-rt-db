@@ -114,10 +114,6 @@ pub(crate) async fn run_mutate(cli: &Cli, txn: &str) -> Result<()> {
     Ok(())
 }
 
-/// `mutate-batch`: N independent transactions in one HTTP round trip. Each
-/// entry is `{txn, idempotencyKey?}`; outcomes print as one aligned JSON
-/// array of per-slot `{ok, results|error}`. Deliberately NOT atomic — one
-/// failing entry never rolls back the others.
 /// One `mutate-batch` entry. Unknown names are refused: a misspelled
 /// `idempotencyKey` would silently lose the retry protection.
 #[derive(Deserialize)]
@@ -127,6 +123,10 @@ struct BatchEntry {
     idempotency_key: Option<String>,
 }
 
+/// `mutate-batch`: N independent transactions in one HTTP round trip. Each
+/// entry is `{txn, idempotencyKey?}`; outcomes print as one aligned JSON
+/// array of per-slot `{ok, results|error}`. Deliberately NOT atomic — one
+/// failing entry never rolls back the others.
 pub(crate) async fn run_mutate_batch(cli: &Cli, txns: &str) -> Result<()> {
     let db = require_db(cli)?;
     let token = require_token(cli)?;

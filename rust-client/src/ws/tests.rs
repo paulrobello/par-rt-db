@@ -860,15 +860,15 @@ async fn mutate_err_rolls_back_overlay() {
     );
 }
 
-/// Sends `MutateOk` for `mut-1`, whose overlay covers `sub-1`.
-fn ack_overlaid_mutation(inner: &Arc<ClientInner>) {
+/// Sends `MutateOk` for `mut_id`, whose overlay covers `sub-1`.
+fn ack_overlaid_mutation(inner: &Arc<ClientInner>, mut_id: &str) {
     let mut queues = PendingQueues::default();
     let (reply_tx, _reply_rx) = oneshot::channel();
-    queues.mutate.insert("mut-1".into(), reply_tx);
+    queues.mutate.insert(mut_id.into(), reply_tx);
     apply_server_message(
         inner,
         ServerMessage::MutateOk {
-            mut_id: "mut-1".into(),
+            mut_id: mut_id.into(),
             results: vec![json!({"id":"a"})],
         },
         &mut queues,
@@ -899,7 +899,7 @@ async fn mutate_ok_without_query_update_restores_server_value() {
     let base = json!([{"_id":"a","n":1}]);
     seed_overlay(&inner, "mut-1", base.clone(), json!([{"_id":"a","n":2}]));
 
-    ack_overlaid_mutation(&inner);
+    ack_overlaid_mutation(&inner, "mut-1");
 
     match rx.borrow().clone() {
         Snapshot::Value(v) => assert_eq!(*v, base),
@@ -922,15 +922,22 @@ async fn reconciled_mutate_ok_keeps_a_later_overlay() {
         },
         &mut PendingQueues::default(),
     );
-    seed_overlay(&inner, "mut-2", pushed, later.clone());
+    seed_overlay(&inner, "mut-2", pushed.clone(), later.clone());
     rx.borrow_and_update();
 
-    ack_overlaid_mutation(&inner);
+    ack_overlaid_mutation(&inner, "mut-1");
 
     assert!(!rx.has_changed().unwrap(), "no extra value");
     match rx.borrow().clone() {
         Snapshot::Value(v) => assert_eq!(*v, later),
         other => panic!("expected the later overlay, got {other:?}"),
+    }
+
+    ack_overlaid_mutation(&inner, "mut-2");
+
+    match rx.borrow().clone() {
+        Snapshot::Value(v) => assert_eq!(*v, pushed, "no push covered mut-2"),
+        other => panic!("expected the pushed value, got {other:?}"),
     }
 }
 
