@@ -15,6 +15,53 @@ references in server entries are relative to `server/src/`.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Upgrade all replicas together.** An older owner cannot decode the forwarded bulk delete, and an older replica skips the parts of a large presence snapshot.
+- **OAuth logins in flight across the upgrade answer `expired`** and must be started again.
+- **Idle connections are now closed.** Keep a proxy's or client's idle connection pool below 120 s.
+- **A live query that starts to fail now ends with `subscribeErr`**, so the app has to subscribe again.
+- **Check schemas and queries against the new refusals** under Changed: `softDelete` removal, an index `where` that names an undeclared field, very large filters, and `eq` on `any` and `union` fields.
+
+### Changed
+
+- **Breaking, `any` and `union` fields**: `eq`, `neq` and `in` compare by JSON kind, so `eq "5"` no longer finds the number 5. A partial index created earlier keeps its old predicate until it is dropped and pushed again.
+- **Breaking, `softDelete` removal** (push, import or restore) is refused with `SCHEMA_VIOLATION` while the table holds deleted rows, which would otherwise become visible again.
+- **New limits**: an index `where` may name only declared fields, refused at push. A filter holds at most 60000 values in total and answers `BAD_REQUEST` above that; one with more than about 65535 values used to answer a retryable `OVERLOADED`. `hybridSearch` query text follows the `search` rules (at most 4096 bytes, no NUL).
+- **Over-wide indexes answer `SCHEMA_VIOLATION`** naming the index and the limit instead of a 500: a vector index takes at most 2000 dimensions, a non-unique btree index 31 fields, and a unique btree or `trgm` search index 32. Such a push always failed.
+- **HTTP request timeouts**: a request head must arrive within 120 s, which also closes a keep-alive connection idle that long, and a request body may pause at most 90 s between chunks.
+- **A write transaction is bounded at 75 s**, and at 30 s idle in transaction. A write whose commit outcome is unknown answers `OVERLOADED`; retry it with the same `idempotencyKey`.
+- **Breaking, a live query that starts to fail** ends with `subscribeErr` instead of keeping its last result, so the app has to subscribe again.
+- **`import-db` receives the whole body before it alters or locks a table**, and answers `409 CONFLICT` if the schema changed or documents were written meanwhile.
+- **Breaking, a TTL default on an `int64` field** is stored and returned as a decimal string where it was a number, including rows that a schema push repairs. A very large `ttl.defaultDurationMs` saturates.
+- **Breaking, `count` with a vector index in `index`** answered 200 and is now `BAD_REQUEST`, as is every other query that names a vector index there.
+- **Clients retry a subscription refused with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED`**; any other code ends it. A reply a client cannot decode fails its call, subscription or feed with `INTERNAL` instead of hanging.
+- **Admin clients expose the counters and stage timings the server already sends** in `GET /admin/metrics` and `GET /admin/slow-queries`. The Kotlin constructors changed, so recompile callers.
+
+### Security
+
+- **The OAuth poll cookie `rtdb-oauth-state` is a server-keyed HMAC of `state`**, and `GET /auth/login` no longer sets it. Knowing a `state` value was enough to collect the session token.
+- **`authorize` rules on point reads and writes compare by the declared field type**, as queries do. `int64` values compare as numbers (they compared as text, so forbidden rows could be read and changed), `5` equals `5.0`, and a null or absent field matches no operator, `neq` included. A rule using `$email` no longer fails every scan for a user without an email; the comparison matches nothing.
+- **A `fit=cover` image transform of an extreme-aspect source could abort the server** from one unauthenticated request. The source is now cropped first.
+- **A transform parameter on a non-image blob, or an ignored `Range` header, streams** like a plain fetch instead of loading the whole blob into memory.
+- **Unfinished HTTP requests are no longer held forever** (see the request timeouts above).
+
+### Fixed
+
+- **Schema and migrations**: `renameField` carries partial-index predicates and vector `filterFields` along, and `dropIndex` or a restore keeps surviving partial indexes, so unique constraints are no longer lost. Dropping a vector index no longer blocks inserts. `dropField` refuses a field a partial index reads, `renameField` a name documents still hold, and `changeType` a value or default outside the new type. `changeType` on a searched field, redeclaring a removed field over values that do not fit, and `renameTable` onto `x_pkey` no longer answer 500, and tables `x` and `x_pkey` can coexist. `evalExpr` and `setDefault` refresh vector columns. `renameTable` follows `id` references inside container types; to repair a schema damaged earlier, rename the table to its old name and back. The computed-field backfill stores what a write stores (rows backfilled earlier keep their value until rewritten).
+- **Queries**: an indexed value too large for Postgres is a `400` instead of a 500, `vectorSearch` returns up to `limit` rows instead of stopping early in the HNSW scan, `distinct` over `int64` orders as numbers, and paginated ranked searches resume over NaN and infinite distances. A `pattern` constraint is compiled once instead of per written value, which stalled writes during large imports.
+- **Live queries and the change feed**: subscriptions keep updating after a migration renames or retypes an indexed field, after delete, undelete and patch in one transaction, and after a subscribe that overlapped a write on a non-owner replica. A paginated query drops a stale `nextCursor`. A quiet WebSocket change feed is no longer ended with `CURSOR_EXPIRED`, and it pauses at 2000 unacknowledged ops as documented.
+- **Scheduling and workflows**: a lost lease, a Postgres restart or another transient fault no longer strands or ends claimed work, a job cancelled while queued does not run, a huge `afterMs` no longer fires at once, idle reclaim no longer retires a database that has a running job or workflow run, and a table-scoped or insert-ruled worker claims past older jobs it is refused.
+- **Writes**: a silent Postgres connection no longer blocks a database's writes, a commit of unknown outcome re-runs live queries, a keyed retry of a committed write replays even over the storage cap, and an idle reclaim that met a full queue no longer leaves the database refusing writes until restart.
+- **Large settings** no longer wrap: a huge `idempotencyTtlMs` disabled deduplication, and a huge `changeLogMaxRows` emptied the change log.
+- **Multi-instance**: `POST /api/bulk/delete` works on a replica that does not own the database, `import-db` and `clone-db` reach peers' schema caches, `delete-db` evicts the database everywhere, a silent `LISTEN` connection is replaced, subscription counts stay correct for `maxSubsPerDb` across replicas and restarts, and large presence rooms reach peers. `import-db` into an empty database now pushes to its live queries.
+- **Operations**: `RTDB_BACKUP_RETENTION=0` keeps every dump instead of deleting all of them, backups and restores honor the query part of `RTDB_DATABASE_URL`, chunks of a cut-off upload are swept after 15 minutes instead of 24 hours, a timed-out wake-sweep probe frees its connection, and the `READ_ONLY` message names quiesce and its release route.
+- **`rtdb import`**: `--dry-run` accepts rows whose missing fields the server fills, and `--on-conflict skip` no longer writes to existing rows.
+- **In-memory engines** match the server on migration refusals, `int64` index lookups, length and `pattern` constraints, string order (TypeScript), boolean literals (Python), aggregate checks, count without an index and number equality (Rust) and expiry of `int64` TTL values (Go), and follow the new query, TTL and `softDelete` rules above.
+- **Clients**: the Python client no longer drops `RATE_LIMITED` replies, and the Python, Go and Kotlin admin clients read the current `GET /admin/metrics` again, and Go and Kotlin read `GET /admin/slow-queries` once it holds an entry. On the operator page, a blank hot-config number is no longer saved as 0, a transaction over two tables refreshes the open table, and a refused live subscription shows its error.
+
+Commits: `514d135` `992f457` `c75ae5e` `c7c6dda` `0697292` `a731bae` `cfd96f6` `048e2a0` `a5f682f` `6c8a4aa` `db5fb6a` `fd5d634` `1c2d0b8` `bb8b509` `6a336e5` `f8bb624` `58854fd` `dff6f21` `63aee6e` `d52bd63` `707d0dc` `f82c83a` `6079e58` `87495eb` `0cf8a87` `da8ed0b` `8df9315` `0c0dea6` `c075474` `aae7d7c` `dd847d5` `de343b4` `aad945a` `c38856c` `d091daf` `f268e7c` `f41f277` `46498f6` `b909115` `737300c` `b8f8629` `9f699ac` `db71ab9` `23ab986` `1625f99` `df83f45` `d86da38` `5daa090` `16c4df5` `084ba03` `cecd47d` `6084dc7` `cac1bef` `1c422c8` `7211830` `4626e51` `06c130f` `37d3355` `0fe6f99` `9ed4933` `ed832cb` `9af697d` `a064558` `4ba717b` `4a37ad4` `5c4b6bd` `ef86cba` `586ae43` `4b2674d` `93134ba` `d1f746b` `4738ee1` `ebcd712` `6dc7972` `f616762` `12ea1b1` `fe6514d` `6652a38` `7cd965e` `f6d5422` `25a4813` `54cb518` `c340253` `ca5403e` `7cc8f79` `d0f735c` `deb21ba` `c30e817` `2f48304` `2b184f8` `0d67627` `3fcc63f` `a92bfde` `4c6d705` `c97a07b` `61f85c4` `335e1dc` `1d69f5c` `8988505` `e212ae4` `ced4a6d` `e06fb9d` `41b6927` `7f6b8f6` `bc52d13` `2d1c975` `e969d49` `d45005c` `089f064` `88bbef2` `e151fb3` `587aa38` `4d9e21d` `ee4e3a5`
+
 ## [1.2.0] - 2026-12-27
 
 ### Upgrade notes
