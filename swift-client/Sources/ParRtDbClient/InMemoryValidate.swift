@@ -235,24 +235,32 @@ public func coerceIndexValue(
         }
         return value
     case .int64:
-        // RT-002: an integral JSON number is accepted alongside the canonical
-        // decimal string, mirroring `eq_bind_for`.
-        if isInt64String(value) {
-            return value
+        guard let canonical = canonicalInt64Bind(value) else {
+            throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
         }
-        if case let .int(number) = value {
-            return .string(String(number))
-        }
-        if case let .double(number) = value, number == number.rounded(), abs(number) <= 9_007_199_254_740_992 {
-            return .string(String(Int64(number)))
-        }
-        throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
+        return .string(canonical)
     case .boolean:
         guard case .bool = value else {
             throw RtDbError(code: .badRequest, message: "eq value must be a boolean")
         }
         return value
     }
+}
+
+/// The canonical decimal string of an int64 bind, nil when `value` is none.
+/// RT-002: an integral JSON number is accepted alongside the string, mirroring
+/// `eq_bind_for`.
+private func canonicalInt64Bind(_ value: JSONValue) -> String? {
+    if case let .string(text) = value, isInt64String(value) {
+        return text
+    }
+    if case let .int(number) = value {
+        return String(number)
+    }
+    if case let .double(number) = value, number == number.rounded(), abs(number) <= 9_007_199_254_740_992 {
+        return String(Int64(number))
+    }
+    return nil
 }
 
 // MARK: - Filter validation
