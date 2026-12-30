@@ -176,7 +176,10 @@ fun indexColumnType(ty: FieldType): IndexedType {
     throw RtDbException(ErrorCode.SCHEMA_VIOLATION, "field type '${ty.kind}' is not indexable")
 }
 
-/** Type-checks an eq/range bind value against the field's indexed storage type; the value passes through unchanged. */
+/**
+ * Type-checks an eq/range bind value against the field's indexed storage type and returns it in the
+ * stored form: an int64 bind becomes its canonical decimal string.
+ */
 fun coerceIndexValue(table: TableDef, fieldName: String, value: JsonElement): JsonElement {
     val fty = table.fields[fieldName] ?: throw RtDbException(ErrorCode.INTERNAL, "index references unknown field '$fieldName'")
     when (indexColumnType(fty).pg) {
@@ -191,9 +194,15 @@ fun coerceIndexValue(table: TableDef, fieldName: String, value: JsonElement): Js
         PgType.Number -> if (!isJsonNumber(value)) throw badRequest("eq value must be a number")
         // RT-002: an integral JSON number is accepted alongside the
         // canonical decimal string (mirrors the server's eq_bind_for).
-        PgType.Int64 ->
-            if (!isInt64String(value) && !integralNumber(value))
-                throw badRequest("eq value must be an int64 string or integer number")
+        PgType.Int64 -> {
+            if (isInt64String(value)) return value
+            val number = numOf(value)?.content?.let { text ->
+                parseI64(text) ?: text.toDoubleOrNull()
+                    ?.takeIf { it == Math.floor(it) && Math.abs(it) <= 9_007_199_254_740_992.0 }
+                    ?.toLong()
+            } ?: throw badRequest("eq value must be an int64 string or integer number")
+            return JsonPrimitive(number.toString())
+        }
         PgType.Boolean -> if (boolOf(value) == null) throw badRequest("eq value must be a boolean")
     }
     return value

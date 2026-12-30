@@ -1,0 +1,59 @@
+{
+ "name": "int64-numeric-bind-eq-count",
+ "$comment": "A JSON number bound on an int64 index finds the row stored as a decimal string, for docs and count.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "i": {
+      "type": "int64"
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_i",
+      "fields": [
+       "i"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "i": "1"
+  },
+  {
+   "i": "2"
+  },
+  {
+   "i": "10"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "t",
+   "index": "by_i",
+   "eq": [
+    10
+   ]
+  }
+ },
+ "expect": [
+  {
+   "i": "10"
+  }
+ ],
+ "then": {
+  "query": {
+   "table": "t",
+   "index": "by_i",
+   "eq": [
+    10
+   ],
+   "count": true
+  },
+  "expect": 1
+ }
+}

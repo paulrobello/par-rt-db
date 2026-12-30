@@ -4542,3 +4542,31 @@ describe("RT-012: NUL (U+0000) and float4-range vector validation", () => {
     expect((res as { id: string }).id).toMatch(/^[0-9a-f]{32}$/);
   });
 });
+
+describe("InMemoryRtDbClient — server-compatible index values", () => {
+  const push = () => {
+    const c = newClient();
+    c.pushSchema({
+      tables: {
+        t: {
+          fields: { i: { type: "int64" }, s: { type: "string" } },
+          indexes: [
+            { name: "by_i", fields: ["i"] },
+            { name: "by_s", fields: ["s"] },
+          ],
+        },
+      },
+    });
+    return c;
+  };
+
+  it("accepts the server's numeric int64 bind range", () => {
+    const c = push();
+    for (const bound of [2 ** 63, -(2 ** 64), 1.5]) {
+      expect(() => c.query({ table: "t", index: "by_i", gt: bound })).toThrowError(RtDbError);
+    }
+    c.mutate([{ op: "insert", table: "t", doc: { i: "9007199254740992", s: "a" } }]);
+    expect(c.query({ table: "t", index: "by_i", eq: [2 ** 53], count: true })).toBe(1);
+  });
+
+});

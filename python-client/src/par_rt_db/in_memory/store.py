@@ -1363,7 +1363,8 @@ def _pg_for_field(table_def: TableDef, field: str) -> _PgType:
 
 
 def _coerce_index_value(table_def: TableDef, field_name: str, value: Any) -> Any:
-    """Type-check an eq/range bind value. Returns the value unchanged on success."""
+    """Type-check an eq/range bind value and return it in the stored form: an
+    int64 bind becomes its canonical decimal string."""
     field_ty = table_def.fields.get(field_name)
     if field_ty is None:
         raise RtDbError(ErrorCode.INTERNAL, f"index references unknown field '{field_name}'")
@@ -1376,13 +1377,12 @@ def _coerce_index_value(table_def: TableDef, field_name: str, value: Any) -> Any
         ok = isinstance(value, bool)
     elif pg == _INT64:
         # RT-002: an integral JSON number is accepted alongside the canonical
-        # decimal string (mirrors the server's ``eq_bind_for``). Python ints
-        # are arbitrary precision, so a JSON integer arrives exact.
-        ok = (
-            is_int64_string(value)
-            or (isinstance(value, int) and not isinstance(value, bool))
-            or (isinstance(value, float) and value.is_integer())
-        )
+        # decimal string (mirrors the server's ``eq_bind_for``).
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
+        elif isinstance(value, float) and value.is_integer() and abs(value) <= 2**53:
+            value = str(int(value))
+        ok = is_int64_string(value)
     else:
         ok = True
     if not ok:

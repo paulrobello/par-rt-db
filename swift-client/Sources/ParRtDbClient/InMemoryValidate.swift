@@ -206,8 +206,8 @@ func jsonEq(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
 // swiftlint:enable cyclomatic_complexity
 
 /// Type-checks an eq/range bind value, mirroring server `eq_bind_for`
-/// (validate.ts `coerceIndexValue`). The value passes through unchanged; only
-/// its kind is validated against the field's indexed storage type.
+/// (validate.ts `coerceIndexValue`), and returns it in the stored form: an
+/// int64 bind becomes its canonical decimal string.
 public func coerceIndexValue(
     _ table: TableDef, _ fieldName: String, _ value: JSONValue
 ) throws -> JSONValue {
@@ -235,13 +235,18 @@ public func coerceIndexValue(
         }
         return value
     case .int64:
-        // Canonical decimal string, validated exactly as on insert
-        // (`isInt64String` mirrors the server's `i64::from_str`). RT-002: an
-        // integral JSON number is accepted too, mirroring `eq_bind_for`.
-        guard isInt64String(value) || isIntegralJSONNumber(value) else {
-            throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
+        // RT-002: an integral JSON number is accepted alongside the canonical
+        // decimal string, mirroring `eq_bind_for`.
+        if isInt64String(value) {
+            return value
         }
-        return value
+        if case let .int(number) = value {
+            return .string(String(number))
+        }
+        if case let .double(number) = value, number == number.rounded(), abs(number) <= 9_007_199_254_740_992 {
+            return .string(String(Int64(number)))
+        }
+        throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
     case .boolean:
         guard case .bool = value else {
             throw RtDbError(code: .badRequest, message: "eq value must be a boolean")

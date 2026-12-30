@@ -340,8 +340,8 @@ func indexColumnType(ty FieldType) (IndexedType, error) {
 }
 
 // coerceIndexValue type-checks an eq/range bind value against the field's
-// indexed storage type (server eq_bind_for). The value passes through
-// unchanged.
+// indexed storage type (server eq_bind_for) and returns it in the stored form:
+// an int64 bind becomes its canonical decimal string.
 func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (wire.JSONValue, error) {
 	fty, ok := table.Fields[fieldName]
 	if !ok {
@@ -368,15 +368,15 @@ func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (
 	case PgInt64:
 		// RT-002: an integral JSON number is accepted alongside the canonical
 		// decimal string (mirrors the server's eq_bind_for).
-		integralNumber := false
 		if n, isNum := value.(wire.Number); isNum {
-			if _, parsed := parseI64(jsonNumberText(n)); parsed {
-				integralNumber = true
-			} else if f, ferr := strconv.ParseFloat(jsonNumberText(n), 64); ferr == nil {
-				integralNumber = integralF64(f)
+			if i, parsed := parseI64(string(n)); parsed {
+				return wire.String(strconv.FormatInt(i, 10)), nil
+			}
+			if f, ferr := strconv.ParseFloat(string(n), 64); ferr == nil && integralF64(f) {
+				return wire.String(strconv.FormatInt(int64(f), 10)), nil
 			}
 		}
-		if !isInt64String(value) && !integralNumber {
+		if !isInt64String(value) {
 			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be an int64 string or integer number")
 		}
 	case PgBoolean:

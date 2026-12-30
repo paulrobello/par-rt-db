@@ -106,7 +106,9 @@ export function indexColumnType(ty: TableJson["fields"][string]): IndexedType {
   }
 }
 
-/** Type-checks an eq/range bind value, mirroring server `eq_bind_for`. */
+/** Type-checks an eq/range bind value, mirroring server `eq_bind_for`, and
+ *  returns it in the stored form: an int64 bind becomes its decimal string, so
+ *  callers compare the returned value, not the one they passed. */
 export function coerceIndexValue(table: TableJson, fieldName: string, value: unknown): unknown {
   const fieldTy = table.fields[fieldName];
   if (!fieldTy) {
@@ -131,17 +133,17 @@ export function coerceIndexValue(table: TableJson, fieldName: string, value: unk
         throw new RtDbError("BAD_REQUEST", "eq value must be a number");
       }
       return value;
-    case "int64":
-      // Canonical decimal string, validated exactly as on insert: `isInt64String`
-      // mirrors the server's `i64::from_str` (rejects a leading `+` and
-      // out-of-range values). eq is string === string, so the value is returned
-      // as-is; only the comparator parses to BigInt for ordering.
+    case "int64": {
       // RT-002: an integral JSON number is accepted alongside the canonical
-      // decimal string (mirrors the server's `eq_bind_for`).
-      if (!isInt64String(value) && !(typeof value === "number" && Number.isInteger(value))) {
-        throw new RtDbError("BAD_REQUEST", "eq value must be an int64 string or integer number");
+      // decimal string. BigInt, not String(), so large numbers do not become
+      // exponent text.
+      if (isInt64String(value)) return value;
+      if (typeof value === "number" && Number.isInteger(value)) {
+        const text = BigInt(value).toString();
+        if (isInt64String(text)) return text;
       }
-      return value;
+      throw new RtDbError("BAD_REQUEST", "eq value must be an int64 string or integer number");
+    }
     case "boolean":
       if (typeof value !== "boolean") {
         throw new RtDbError("BAD_REQUEST", "eq value must be a boolean");

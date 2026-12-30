@@ -1,0 +1,62 @@
+{
+ "name": "int64-numeric-bind-range",
+ "$comment": "JSON-number range bounds on an int64 index order by value.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "i": {
+      "type": "int64"
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_i",
+      "fields": [
+       "i"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "i": "1"
+  },
+  {
+   "i": "2"
+  },
+  {
+   "i": "10"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "t",
+   "index": "by_i",
+   "gt": 2
+  }
+ },
+ "expect": [
+  {
+   "i": "10"
+  }
+ ],
+ "then": {
+  "query": {
+   "table": "t",
+   "index": "by_i",
+   "gte": 1,
+   "lt": 3
+  },
+  "expect": [
+   {
+    "i": "1"
+   },
+   {
+    "i": "2"
+   }
+  ]
+ }
+}
