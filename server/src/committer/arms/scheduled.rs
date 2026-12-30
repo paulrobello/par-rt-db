@@ -174,6 +174,10 @@ pub(in crate::committer) async fn handle_scheduled(
         Err(err) if crate::txn::is_claim_gone(&err) => {
             tracing::debug!(db = %ctx.db, %id, "scheduled job cancelled before it ran");
         }
+        Err(err) if crate::txn::is_unknown_commit(&err) => {
+            publish_unknown_commit(ctx, &schema).await;
+            defer(ctx, &id, &err).await;
+        }
         Err(err) if fence_refused(ctx, &err, admission_epoch).await => release_job(ctx, &id).await,
         Err(err) if err.code == ErrorCode::Overloaded => defer(ctx, &id, &err).await,
         Err(err) => {

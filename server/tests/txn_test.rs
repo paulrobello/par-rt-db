@@ -1994,7 +1994,7 @@ async fn ops_on_schema_less_registered_db_are_not_found() -> anyhow::Result<()> 
 
 mod relay {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -2002,6 +2002,9 @@ mod relay {
     pub struct Faults {
         /// Connections accepted before the last bump carry nothing any more.
         pub silent_before: AtomicU64,
+        /// The COMMIT after the next `t_projects` insert reaches Postgres and its
+        /// connection is then cut.
+        pub cut_commit: AtomicBool,
         accepted: AtomicU64,
     }
 
@@ -2033,6 +2036,8 @@ mod relay {
 
     async fn carry(mut client: TcpStream, mut server: TcpStream, number: u64, faults: Arc<Faults>) {
         let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+        // Background tasks commit too, so only this write's COMMIT is cut.
+        let mut inserted = false;
         loop {
             let silent = || number < faults.silent_before.load(Ordering::SeqCst);
             tokio::select! {
@@ -2041,7 +2046,15 @@ mod relay {
                     if silent() {
                         continue;
                     }
+                    let has = |text: &[u8]| up[..n].windows(text.len()).any(|w| w == text);
+                    inserted |= has(b"INSERT INTO") && has(b"t_projects");
+                    let commit = inserted && has(b"COMMIT\0");
                     if server.write_all(&up[..n]).await.is_err() {
+                        return;
+                    }
+                    if commit && faults.cut_commit.swap(false, Ordering::SeqCst) {
+                        // Postgres has answered, so the write is durable.
+                        let _ = server.read(&mut down).await;
                         return;
                     }
                 }
@@ -2140,5 +2153,56 @@ async fn a_write_on_a_silent_connection_ends_and_frees_the_database() -> anyhow:
         .expect_err("the silent write cannot have succeeded");
     assert_eq!(err.code, ErrorCode::Overloaded, "{err}");
     tokio::time::timeout(limit, write("after")).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_commit_with_an_unknown_outcome_still_reaches_subscribers() -> anyhow::Result<()> {
+    use rtdb_server::ws::FrameRecvExt;
+
+    let direct = test_state().await;
+    let db = fresh_db(&direct).await;
+    let (state, faults) = relayed_state().await;
+    let committers = &state.realtime.committers;
+    let query: Query = serde_json::from_value(serde_json::json!({"table": "projects"}))?;
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+    committers
+        .subscribe(
+            &db,
+            rtdb_server::subs::next_conn_id(),
+            "q".to_string(),
+            query,
+            tx,
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let first = format!("{:?}", rx.try_recv_msg());
+    assert!(!first.contains("Alpha"), "{first}");
+
+    faults
+        .cut_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![Step::Insert {
+                    table: "projects".into(),
+                    doc: valid_project_doc(),
+                }],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await
+        .expect_err("the commit reply was cut");
+    assert_eq!(err.code, ErrorCode::Overloaded, "{err}");
+    assert!(err.message.contains("unknown"), "{err}");
+    let pushed = crate::common::wait_until(std::time::Duration::from_secs(60), || {
+        let seen = format!("{:?}", rx.try_recv_msg()).contains("Alpha");
+        async move { seen }
+    })
+    .await;
+    assert!(pushed, "the subscriber never saw the committed row");
     Ok(())
 }

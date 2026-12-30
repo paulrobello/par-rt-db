@@ -378,6 +378,18 @@ pub(crate) fn is_claim_gone(err: &RtDbError) -> bool {
     err.code == ErrorCode::Internal && err.message == CLAIM_GONE_MSG
 }
 
+const UNKNOWN_COMMIT_MSG: &str = "the database connection failed during commit, so the outcome \
+     is unknown; retry with the same idempotencyKey";
+
+fn unknown_commit() -> RtDbError {
+    RtDbError::new(ErrorCode::Overloaded, UNKNOWN_COMMIT_MSG)
+}
+
+/// The commit may or may not have happened.
+pub(crate) fn is_unknown_commit(err: &RtDbError) -> bool {
+    err.code == ErrorCode::Overloaded && err.message == UNKNOWN_COMMIT_MSG
+}
+
 /// Bound on one write transaction, above [`STATEMENT_TIMEOUT_MS`]. A silent
 /// connection answers neither a statement nor the server's timeouts.
 const TXN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
@@ -540,6 +552,7 @@ pub(crate) async fn execute_txn_with_side(
         // answering can be closed: returning it to the pool would ping it
         // for ever.
         let mut conn = pool.acquire().await?;
+        let mut committing = false;
         let turn = async {
             let mut tx = conn.begin().await?;
             // IMP-004: compute the fingerprint once when a key is present — it
@@ -615,14 +628,30 @@ pub(crate) async fn execute_txn_with_side(
             if deadline.is_some_and(|value| now_ms() >= value) {
                 return Err(RtDbError::precondition("transaction deadline expired"));
             }
-            tx.commit().await?;
+            committing = true;
+            tx.commit().await.map_err(|err| {
+                let err = RtDbError::from(err);
+                if err.code == ErrorCode::Overloaded {
+                    unknown_commit()
+                } else {
+                    err
+                }
+            })?;
             Ok(TxnOutcome { results, write_set })
         };
         let done = tokio::time::timeout(TXN_TIMEOUT, turn).await;
         done.unwrap_or_else(|_| {
-            tracing::error!(db, "write transaction timed out; closing its connection");
+            tracing::error!(
+                db,
+                committing,
+                "write transaction timed out; closing its connection"
+            );
             conn.close_on_drop();
-            Err(RtDbError::overloaded())
+            Err(if committing {
+                unknown_commit()
+            } else {
+                RtDbError::overloaded()
+            })
         })
     }
     .instrument(span)

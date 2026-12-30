@@ -69,7 +69,7 @@ use lease::{
 pub(crate) use lease::SHADOW_CONFLICT_MARKER;
 use registry::ChannelRegistry;
 use supervisor::{reclaim_idle_pass, run_quota_warmer};
-use taps::{publish_taps, publish_taps_skip_side_writes};
+use taps::{publish_taps, publish_taps_skip_side_writes, publish_unknown_commit};
 
 /// Cap on the idle-reclamation sweep's cadence (`spawn_idle_reclaimer`):
 /// `min(idle_threshold, RECLAIM_INTERVAL)`, so a db is retired within roughly

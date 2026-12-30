@@ -146,7 +146,12 @@ pub(in crate::committer) async fn handle_mutate(
                 caller_key.as_deref(),
             ));
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            if crate::txn::is_unknown_commit(&err) {
+                publish_unknown_commit(ctx, &schema).await;
+            }
+            return Err(err);
+        }
     };
     // Four-tap publication (fan_out → op-feed → [audit+webhook already done
     // in-transaction] → quota-refresh).

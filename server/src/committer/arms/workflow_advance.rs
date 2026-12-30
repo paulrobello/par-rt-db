@@ -447,6 +447,11 @@ async fn advance_txn_step(
             }
             release_or_continue(ctx, row, now).await
         }
+        Err(err) if crate::txn::is_unknown_commit(&err) => {
+            publish_unknown_commit(ctx, run.schema).await;
+            defer(ctx, row, &err).await;
+            Flow::Return
+        }
         Err(err) if fence_refused(ctx, &err, run.admission_epoch).await => {
             release_run(ctx, &row.id).await;
             Flow::Return
