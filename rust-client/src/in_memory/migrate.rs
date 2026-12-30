@@ -499,6 +499,13 @@ impl InMemoryRtDbClient {
                 format!("setDefault target '{table}.{field}' does not exist"),
             ));
         };
+        // A computed field holds what its expression gives, never a supplied value.
+        if t.computed.contains_key(field) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("setDefault target '{table}.{field}' is a computed field"),
+            ));
+        }
         if !validate_value(ty, value) {
             return Err(RtDbError::new(
                 ErrorCode::SchemaViolation,

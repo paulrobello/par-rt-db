@@ -1141,6 +1141,13 @@ function applySetDefaultDirective(
   if (!fieldType) {
     throw new RtDbError("BAD_REQUEST", `setDefault target '${d.table}.${d.field}' does not exist`);
   }
+  // A computed field holds what its expression gives, never a supplied value.
+  if (Object.hasOwn(t.computed ?? {}, d.field)) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `setDefault target '${d.table}.${d.field}' is a computed field`,
+    );
+  }
   if (!validateValue(fieldType, d.value)) {
     throw new RtDbError(
       "SCHEMA_VIOLATION",

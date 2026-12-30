@@ -1501,6 +1501,12 @@ private func applySetDefaultDirective(
             code: .badRequest, message: "setDefault target '\(table).\(field)' does not exist"
         )
     }
+    // A computed field holds what its expression gives, never a supplied value.
+    if def.computed?[field] != nil {
+        throw RtDbError(
+            code: .badRequest, message: "setDefault target '\(table).\(field)' is a computed field"
+        )
+    }
     guard validateValue(fieldType, value) else {
         throw RtDbError(
             code: .schemaViolation,

@@ -1003,6 +1003,12 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"setDefault target '{d.table}.{d.field}' does not exist",
             )
+        # A computed field holds what its expression gives, never a supplied value.
+        if d.field in t.computed:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"setDefault target '{d.table}.{d.field}' is a computed field",
+            )
         if not validate_value(t.fields[d.field], d.value):
             raise RtDbError(
                 ErrorCode.SCHEMA_VIOLATION,

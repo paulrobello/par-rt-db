@@ -876,6 +876,11 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"setDefault target '"+table+"."+field+"' does not exist")
 	}
+	// A computed field holds what its expression gives, never a supplied value.
+	if _, computed := td.Computed[field]; computed {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+			"setDefault target '"+table+"."+field+"' is a computed field")
+	}
 	if !validateValue(td.Fields[field], value) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeSchemaViolation,
 			"setDefault value for '"+table+"."+field+"' does not match the field's declared type")

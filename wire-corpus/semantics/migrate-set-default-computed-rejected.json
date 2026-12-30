@@ -1,0 +1,63 @@
+{
+  "name": "migrate-set-default-computed-rejected",
+  "$comment": "r2-sql-schema-07: a computed field holds what its expression gives, never a supplied value.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "c": {
+            "type": "optional",
+            "inner": {
+              "type": "string"
+            }
+          }
+        },
+        "indexes": [],
+        "computed": {
+          "c": {
+            "op": "field",
+            "field": "a"
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "setDefault",
+          "table": "items",
+          "field": "c",
+          "value": "planted"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "a": "x",
+        "c": "x"
+      }
+    ],
+    "unordered": true
+  }
+}

@@ -394,6 +394,8 @@ private fun applyDropIndex(s: Store, planned: SchemaDef, table: String, name: St
 private fun applySetDefault(s: Store, planned: SchemaDef, table: String, field: String, value: JsonElement): Applied {
     val td = requireMigrateTable(planned, table)
     val fty = td.fields[field] ?: throw badRequest("setDefault target '$table.$field' does not exist")
+    // A computed field holds what its expression gives, never a supplied value.
+    if (field in td.computed) throw badRequest("setDefault target '$table.$field' is a computed field")
     if (!validateValue(fty, value)) {
         throw schemaViolation("setDefault value for '$table.$field' does not match the field's declared type")
     }
