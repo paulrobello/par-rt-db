@@ -6,6 +6,7 @@ package inmemory
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -1380,6 +1381,10 @@ func scheduleJob(s *Store, txn wire.Transaction, when wire.ScheduleWhen, externa
 func dueAtFor(when wire.ScheduleWhen, now int64) int64 {
 	switch w := when.(type) {
 	case wire.WhenAfterMs:
+		// Past the int64 limit the sum wraps into the past; saturate instead.
+		if w.Ms > math.MaxInt64-now {
+			return math.MaxInt64
+		}
 		return now + w.Ms
 	case wire.WhenRunAt:
 		return w.Ms

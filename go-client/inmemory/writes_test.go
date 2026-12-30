@@ -4,6 +4,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -718,4 +719,18 @@ func TestDefaultEngineMintsDistinctIDsInSameMillisecond(t *testing.T) {
 		seen[id] = true
 	}
 	s.mu.Unlock()
+}
+
+func TestScheduleAfterMsSaturatesInsteadOfWrapping(t *testing.T) {
+	s := newTestStore(t)
+	_, err := ApplyTxn(s, wire.Transaction{Steps: []wire.Step{wire.StepSchedule{
+		When: wire.WhenAfterMs{Ms: math.MaxInt64},
+		Txn:  wire.Transaction{Steps: []wire.Step{}},
+	}}}, "")
+	if err != nil {
+		t.Fatalf("schedule: %v", err)
+	}
+	if due := s.scheduledJobs[0].DueAt; due != math.MaxInt64 {
+		t.Fatalf("dueAt: %d", due)
+	}
 }

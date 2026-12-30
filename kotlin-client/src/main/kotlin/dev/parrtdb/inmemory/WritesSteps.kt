@@ -283,7 +283,8 @@ internal fun scheduleJob(s: Store, txn: Transaction, whenSpec: ScheduleWhen, ext
     }
     val dueAt =
         when (whenSpec) {
-            is ScheduleWhen.AfterMs -> now + whenSpec.ms
+            // Past the Long limit the sum wraps into the past; saturate instead.
+            is ScheduleWhen.AfterMs -> if (whenSpec.ms > Long.MAX_VALUE - now) Long.MAX_VALUE else now + whenSpec.ms
             is ScheduleWhen.RunAt -> whenSpec.ms
             is ScheduleWhen.Cron -> now + CRON_STEP_MS
             is ScheduleWhen.Interval -> now + whenSpec.everyMs

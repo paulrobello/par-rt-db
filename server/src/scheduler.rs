@@ -160,7 +160,7 @@ pub(crate) fn resolve_when(when: ScheduleWhen, now: i64) -> Result<ResolvedWhen,
             if ms < 0 {
                 return Err(RtDbError::bad_request("afterMs must be non-negative"));
             }
-            Ok(("oneshot", now + ms, None, None, None))
+            Ok(("oneshot", now.saturating_add(ms), None, None, None))
         }
         ScheduleWhen::RunAt { ms } => Ok(("oneshot", ms, None, None, None)),
         ScheduleWhen::Cron { expr, tz } => {
@@ -2003,6 +2003,13 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn resolve_when_after_ms_saturates_instead_of_wrapping_into_the_past() {
+        let when = ScheduleWhen::AfterMs { ms: i64::MAX };
+        let (_, due, ..) = resolve_when(when, ANCHOR_MS).unwrap();
+        assert_eq!(due, i64::MAX);
     }
 
     #[test]
