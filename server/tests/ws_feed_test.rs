@@ -341,3 +341,51 @@ async fn unacked_ops_stop_at_the_window() {
     }
     assert_eq!(seqs, (1..=4000).collect::<Vec<i64>>());
 }
+
+/// r2-txn-subs-04: a feed skips other databases' wake-ups without losing its
+/// own, and a neighbour's steady traffic must not hold off the backstop poll.
+#[tokio::test]
+async fn feed_delivers_while_another_database_publishes_without_pause() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let _guard = crate::common::background_guard(&state);
+    let token = mint(addr, &db.0, None).await;
+    let mut ws = WsClient::connect(addr, &db.0, &token).await;
+    ws.send(&subscribe(Some(0), None, &[])).await;
+    match ws.recv_timeout(WAIT).await {
+        Some(ServerMessage::FeedEvents { .. }) => {}
+        other => panic!("expected the confirmation frame, got {other:?}"),
+    }
+
+    let op_feed = state.realtime.op_feed.clone();
+    let noise = tokio::spawn(async move {
+        let op = rtdb_server::txn::DocOp {
+            table: "projects".to_string(),
+            id: "x".to_string(),
+            kind: rtdb_server::txn::OpKind::Delete,
+        };
+        loop {
+            op_feed
+                .publish("another-db", None, std::slice::from_ref(&op))
+                .await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    // A direct write publishes no wake-up, so only the poll can deliver it.
+    project(&state.pool, &db.0, "polled").await;
+    assert_eq!(collect(&mut ws, 1).await.1, vec![1]);
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "db": db.0, "txn": { "steps": [ {
+            "op": "insert", "table": "projects", "doc": {
+                "name": "own", "description": null, "status": "active",
+                "tags": [], "updatedAt": 1.0 } } ] } }))
+        .send()
+        .await
+        .expect("mutate");
+    assert!(resp.status().is_success());
+    assert_eq!(collect(&mut ws, 1).await.1, vec![2]);
+    noise.abort();
+}
