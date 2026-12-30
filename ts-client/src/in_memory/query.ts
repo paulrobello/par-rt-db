@@ -949,10 +949,7 @@ function executeVectorSearchTerminal(
   const vectorDef = requireVectorIndex(tableDef, vs.index);
   requireDimensions("vectorSearch", vs.vector, vectorDef, "index");
   if (vs.limit < 1 || vs.limit > VECTOR_SEARCH_MAX_LIMIT) {
-    throw new RtDbError(
-      "BAD_REQUEST",
-      `vectorSearch limit must be 1..=${VECTOR_SEARCH_MAX_LIMIT}`,
-    );
+    throw new RtDbError("BAD_REQUEST", `vectorSearch limit must be 1..=${VECTOR_SEARCH_MAX_LIMIT}`);
   }
   // Validate the vector-search-level filter against declared fields once
   // (mirrors server `compile_filter` composed into the vector WHERE) via the

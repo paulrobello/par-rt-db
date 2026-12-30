@@ -617,6 +617,6 @@ async fn failed_interval_fire_counts_missed_windows() {
     c.tick(Some(now));
     let info = &c.list_schedules()[0];
     assert_eq!(info.status, ScheduleStatus::Error);
-    assert!(info.missed_count >= 8, "missed {}", info.missed_count);
+    assert_eq!(info.missed_count, 8);
     assert_eq!(info.last_missed_at, Some(now));
 }

@@ -9,11 +9,8 @@
             "type": "string"
           },
           "v": {
-            "type": "optional",
-            "inner": {
-              "type": "vector",
-              "dimensions": 2
-            }
+            "type": "vector",
+            "dimensions": 2
           }
         },
         "indexes": [

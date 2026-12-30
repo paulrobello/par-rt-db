@@ -4652,7 +4652,11 @@ describe("InMemoryRtDbClient — vectorSearch system fields", () => {
   function seeded(): InMemoryRtDbClient {
     const c = new InMemoryRtDbClient();
     c.pushSchema(vectorSchema);
-    c.mutate(mutation().insert("docs", { name: "a", v: [1, 0] }).build());
+    c.mutate(
+      mutation()
+        .insert("docs", { name: "a", v: [1, 0] })
+        .build(),
+    );
     return c;
   }
 
