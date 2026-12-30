@@ -1142,7 +1142,7 @@ describe("stampComputed — int64 decimal-string normalization (RT-164)", () => 
   });
 });
 
-describe("number text (server parity)", () => {
+describe("number text and int64 `in` lists (server parity)", () => {
   it("writes a fraction below 0.00001 with an unpadded exponent", async () => {
     const c = new InMemoryRtDbClient();
     c.pushSchema(
@@ -1175,5 +1175,14 @@ describe("number text (server parity)", () => {
     c.migrate(new Migration().changeType("docs", "n", { type: "string" }, "toString").build());
     const [doc] = (await c.query({ json: { table: "docs" } })) as Array<Record<string, unknown>>;
     expect(doc?.n).toBe("1.5e-6");
+  });
+
+  it("accepts an int64 `in` list mixing strings and numbers", async () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(defineSchema({ docs: defineTable({ n: t.int64() }) }));
+    await c.mutate(mutation().insert("docs", { n: "1" }).build());
+    const filter = { op: "in" as const, field: "n", values: [1, "0"] };
+    const docs = await c.query({ json: { table: "docs", filter } });
+    expect(docs).toHaveLength(1);
   });
 });

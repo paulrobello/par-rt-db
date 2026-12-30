@@ -237,9 +237,13 @@ function validateFilterAt(
         throw new RtDbError("BAD_REQUEST", `in: at most ${MAX_IN_VALUES} values`);
       }
       for (const v of node.values) checkLeafValue(node.field, v, table);
+      // An int64 value is converted before it is compared, so strings and
+      // numbers may mix.
+      let declared = table.fields[node.field];
+      if (declared?.type === "optional") declared = declared.inner;
       const firstKind = inValueKind(node.values[0]);
       for (const v of node.values.slice(1)) {
-        if (inValueKind(v) !== firstKind) {
+        if (declared?.type !== "int64" && inValueKind(v) !== firstKind) {
           throw new RtDbError("BAD_REQUEST", "in filter values must all be the same type");
         }
       }
