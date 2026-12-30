@@ -946,6 +946,7 @@ accompany `search`/`vectorSearch`/`hybridSearch` (see
 | --- | --- |
 | `count` | An uncapped `SELECT COUNT(*)`. |
 | `first` | Sugar over `take(1)`. |
+| `unique` | Returns the single matching document, or null when none matches, and answers `PRECONDITION_FAILED` (409) when more than one matches. |
 | `search` | Ranks by `ts_rank` over a generated tsvector — see [Search modes](#search-modes). |
 | `vectorSearch` | Ranks by the index's declared metric distance over a write-maintained pgvector column (also accepting an optional full `filter`). |
 | `hybridSearch` | Fuses the full-text (`ts_rank`) and `vectorSearch` rankings for the same table into one list via Reciprocal Rank Fusion. |
@@ -956,7 +957,7 @@ accompany `search`/`vectorSearch`/`hybridSearch` (see
 #### Index clauses
 
 - `index` prefix binds; range predicates (`gt`/`gte`/`lt`/`lte`) follow the `eq` prefix. Each range bound takes a single value, not the array used by `eq`. Type errors name the offending bound.
-- `order: "asc"|"desc"`; `take` is capped at 4096; `unique` de-duplicates on the indexed fields.
+- `order: "asc"|"desc"`; `take` is capped at 4096; `unique` returns the single matching document, or null when none matches, and answers `PRECONDITION_FAILED` (409) when more than one matches.
 - Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`).
 - `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL.
 
