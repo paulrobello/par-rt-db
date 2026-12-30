@@ -19,7 +19,10 @@
 
 use std::time::{Duration, Instant};
 
-use crate::common::{fresh_db, test_state_with_idle_reclaim};
+use crate::common::{
+    connect_and_bootstrap_pooled, fresh_db, test_config, test_hot, test_state_with_idle_reclaim,
+    wait_until,
+};
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db::now_ms;
 use rtdb_server::query::Query;
@@ -249,5 +252,129 @@ async fn a_write_through_a_stale_sender_lands_via_the_respawned_committer() -> a
     .fetch_one(&state.pool)
     .await?;
     assert_eq!(landed, 3, "all three writes landed exactly once");
+    Ok(())
+}
+
+/// A reclaim that meets a full committer queue cannot deliver `Shutdown`, so it
+/// must leave the entry live instead of draining forever.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_full_queue_does_not_leave_an_idle_db_draining() -> anyhow::Result<()> {
+    // A roomy pool: the blocker, the blocked turn and the sweep's own reads
+    // each need a connection, or the sweep skips the db for the wrong reason.
+    let mut config = test_config();
+    config.db_idle_reclaim_secs = IDLE_SECS;
+    let pool = connect_and_bootstrap_pooled(&config.database_url, 8).await?;
+    let state = rtdb_server::AppState::new(pool, config, test_hot());
+    let db = fresh_db(&state).await;
+    let committers = &state.realtime.committers;
+    committers
+        .mutate(&db, None, insert_work_item(), PrincipalCtx::bypass())
+        .await?;
+    scheduler::ensure_table(&state.pool, &db).await?;
+    rtdb_server::workflows::ensure_table(&state.pool, &db).await?;
+    // Holds the committer inside one turn so its queue can be filled.
+    let mut blocker = state.pool.begin().await?;
+    let table = format!(
+        "\"{}\".\"{}\"",
+        rtdb_server::ddl::pg_schema(&db),
+        rtdb_server::ddl::pg_table("workItems")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *blocker)
+    .await?;
+    let _first = committers.fill_queue(&db, insert_work_item()).await;
+    // Once a turn waits on the lock nothing leaves the queue, so the top-up
+    // leaves it full.
+    let stuck = wait_until(Duration::from_secs(60), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = $1::regclass",
+        )
+        .bind(&table)
+        .fetch_one(&state.pool)
+        .await
+        .is_ok_and(|waiting| waiting > 0)
+    })
+    .await;
+    assert!(stuck, "no committer turn reached the locked table");
+    let _rest = committers.fill_queue(&db, insert_work_item()).await;
+    idle().await;
+    let reclaimed = committers.reclaim_idle_once().await;
+    blocker.rollback().await?;
+    assert_eq!(reclaimed, 0, "no Shutdown was delivered");
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        committers.mutate(&db, None, insert_work_item(), PrincipalCtx::bypass()),
+    )
+    .await??;
+    Ok(())
+}
+
+/// A `running` job or workflow is work in progress: `next_due` does not report
+/// it, and the database must stay spawned.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_running_job_or_workflow_protects_db() -> anyhow::Result<()> {
+    const TABLES: [&str; 2] = ["scheduled_txns", "workflows"];
+    let state = test_state_with_idle_reclaim(IDLE_SECS).await;
+    for table in TABLES {
+        let db = fresh_db(&state).await;
+        let committers = &state.realtime.committers;
+        // A subscription keeps the server's own sweep off the db during setup.
+        let conn = next_conn_id();
+        let (tx, _rx) = rtdb_server::ws::Outbound::channel(64);
+        committers
+            .subscribe(
+                &db,
+                conn,
+                "q".to_string(),
+                count_work_items(),
+                tx,
+                PrincipalCtx::bypass(),
+            )
+            .await?;
+        // The scheduler's start resets `running` rows, so let it finish first.
+        assert!(scheduler::wait_scheduler_ready(&db, Duration::from_secs(60)).await);
+        rtdb_server::workflows::ensure_table(&state.pool, &db).await?;
+        let schema = rtdb_server::ddl::pg_schema(&db);
+        let insert = if table == "scheduled_txns" {
+            scheduler::insert(
+                &state.pool,
+                &db,
+                "oneshot",
+                now_ms() + 3_600_000,
+                &insert_work_item(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?;
+            format!("UPDATE \"{schema}\".scheduled_txns SET status = 'running'")
+        } else {
+            let spec = serde_json::from_value(serde_json::json!({
+                "name": "w",
+                "steps": [{"sleepBeforeMs": 3_600_000, "txn": {"steps": []}}]
+            }))?;
+            rtdb_server::workflows::insert(&state.pool, &db, &spec, None).await?;
+            format!("UPDATE \"{schema}\".workflows SET status = 'running'")
+        };
+        sqlx::query(sqlx::AssertSqlSafe(insert))
+            .execute(&state.pool)
+            .await?;
+        state.realtime.subs.remove_conn(&db, conn).await;
+        idle().await;
+        // Both checks: a drain still in progress reads as spawned, and the
+        // server's own sweep may have got there before this call.
+        let reclaimed = committers.reclaim_idle_once().await;
+        assert!(
+            reclaimed == 0 && committers.is_spawned(&db).await,
+            "a running row in {table} must keep the db spawned"
+        );
+    }
     Ok(())
 }

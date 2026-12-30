@@ -986,6 +986,35 @@ impl Committers {
         self.channels.is_spawned(db).await
     }
 
+    /// Queues mutations on `db`'s committer until its inbox is full, without
+    /// waiting for room. The returned receivers keep the replies open.
+    #[cfg(feature = "test-support")]
+    pub async fn fill_queue(
+        &self,
+        db: &str,
+        txn: Transaction,
+    ) -> Vec<oneshot::Receiver<Result<TxnOutcome, RtDbError>>> {
+        let mut replies = Vec::new();
+        let Ok((sender, _)) = self.channel_for(db, false).await else {
+            return replies;
+        };
+        loop {
+            let (reply, reply_rx) = oneshot::channel();
+            let request = CommitterRequest::Mutate {
+                idempotency_key: None,
+                txn: txn.clone(),
+                principal_ctx: PrincipalCtx::bypass(),
+                admission_epoch: None,
+                enqueued_at: std::time::Instant::now(),
+                reply,
+            };
+            if sender.try_send(request).is_err() {
+                return replies;
+            }
+            replies.push(reply_rx);
+        }
+    }
+
     /// One idle-reclamation sweep pass (ARC-102 step 4). A no-op when
     /// `idle_threshold` is zero. Delegates to `reclaim_idle_pass`; tests call
     /// this directly for determinism instead of waiting on the sweep loop's
