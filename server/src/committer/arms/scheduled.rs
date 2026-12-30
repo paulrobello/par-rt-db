@@ -2,6 +2,7 @@
 
 use crate::committer::*;
 
+use super::mutate::txn_only_shrinks;
 use super::recheck::{Refire, fence_refused, release_job, token_principal, write_claim};
 use crate::error::ErrorCode;
 
@@ -78,15 +79,20 @@ pub(in crate::committer) async fn handle_scheduled(
             return Ok(());
         }
     };
+    let timing = Timing {
+        kind: &kind,
+        cron: cron.as_deref(),
+        tz: tz.as_deref(),
+        every_ms,
+    };
     // ENH-011 / ARC-004: enforce per-db storage cap (best-effort stale-read,
-    // kept current by the background warmer) before the scheduled write. A
-    // scheduled job has no interactive principal; on rejection, mirror the
-    // execute_txn-failure path below — record the quota metric, mark the job
-    // row errored (so it surfaces in the scheduler admin UI), and return
-    // `Ok(())` (the scheduler records the error rather than propagating —
-    // fire-and-forget, no caller to surface it to). Uniform — no admin bypass.
+    // kept current by the background warmer) before the scheduled write,
+    // admitting what `handle_mutate` admits (RT-026). A refusal is a failed
+    // fire: recorded in lastError, a recurring job keeps its schedule.
+    // Uniform — no admin bypass.
     let storage_cap = ctx.hot.load().max_storage_bytes_per_db;
     if storage_cap > 0
+        && !txn_only_shrinks(&txn)
         && let Err(e) = ctx.quotas.enforce(&ctx.pool, &ctx.db, storage_cap).await
     {
         if e.code != ErrorCode::QuotaExceeded {
@@ -95,7 +101,7 @@ pub(in crate::committer) async fn handle_scheduled(
         }
         ctx.metrics
             .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Storage);
-        fail(ctx, &id, e.message).await;
+        failed_fire(ctx, &id, &timing, e.message).await;
         return Ok(());
     }
     // ENH-047: the audit and webhook side-writes run INSIDE the write's
@@ -180,32 +186,43 @@ pub(in crate::committer) async fn handle_scheduled(
         }
         Err(err) if fence_refused(ctx, &err, admission_epoch).await => release_job(ctx, &id).await,
         Err(err) if err.code == ErrorCode::Overloaded => defer(ctx, &id, &err).await,
-        Err(err) => {
-            // Execution failed (precondition/step error). No retry (see spec):
-            // one-shot records the error and stops; cron logs and reschedules.
-            let msg = err.message.clone();
-            let next = match kind.as_str() {
-                "cron" => cron
-                    .as_deref()
-                    .and_then(|expr| scheduler::next_fire(expr, now_ms(), tz.as_deref()).ok()),
-                "interval" => every_ms.map(|ms| now_ms().saturating_add(ms)),
-                _ => None,
-            };
-            match next {
-                Some(next) => {
-                    write_claim(ctx, &id, move |pool, db, id| {
-                        let msg = msg.clone();
-                        async move {
-                            scheduler::reschedule_recurring_error(&pool, &db, &id, next, &msg).await
-                        }
-                    })
-                    .await;
-                }
-                None => fail(ctx, &id, msg).await,
-            }
-        }
+        // Execution failed (precondition/step error). No retry (see spec).
+        Err(err) => failed_fire(ctx, &id, &timing, err.message).await,
     }
     Ok(())
+}
+
+/// When a claimed row fires.
+struct Timing<'a> {
+    kind: &'a str,
+    cron: Option<&'a str>,
+    tz: Option<&'a str>,
+    every_ms: Option<i64>,
+}
+
+/// Finalizes a fire that failed and is not retried: a recurring job goes to its
+/// next window with `msg` as lastError, a one-shot stops in `error`.
+async fn failed_fire(ctx: &CommitterCtx, id: &str, timing: &Timing<'_>, msg: String) {
+    let now = now_ms();
+    let next = match timing.kind {
+        "cron" => timing
+            .cron
+            .and_then(|expr| scheduler::next_fire(expr, now, timing.tz).ok()),
+        "interval" => timing.every_ms.map(|ms| now.saturating_add(ms)),
+        _ => None,
+    };
+    match next {
+        Some(next) => {
+            write_claim(ctx, id, move |pool, db, id| {
+                let msg = msg.clone();
+                async move {
+                    scheduler::reschedule_recurring_error(&pool, &db, &id, next, &msg).await
+                }
+            })
+            .await;
+        }
+        None => fail(ctx, id, msg).await,
+    }
 }
 
 /// Stops a claimed job with `msg`.
