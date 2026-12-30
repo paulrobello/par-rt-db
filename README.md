@@ -984,7 +984,9 @@ via an `aggregates: {alias: op, …}` map, and `groupBy` widened to an explicit
 list of declared index fields for composite grouping (`count per
 (status, priority)`); the map form returns `{alias: value, …}` ungrouped or
 `[{keys, values}]` rows grouped, and composes with the legacy single-`op` +
-field-list combination the same way.
+field-list combination the same way. A `groupBy` list that names a field twice
+is `BAD_REQUEST`. An ungrouped `aggregates` map whose ops are all `count` needs
+no index.
 
 Result forms:
 
