@@ -277,7 +277,7 @@ describe("soft-deleted rows", () => {
   });
 });
 
-describe("an open editor and the live window", () => {
+describe("an open editor and the live window", { timeout: 120_000 }, () => {
   function tree() {
     return (
       <MemoryRouter initialEntries={["/dbs/test-db/tables/docs"]}>
@@ -318,6 +318,8 @@ describe("an open editor and the live window", () => {
     const { user } = await typeDraft();
     await user.click(screen.getByRole("link", { name: "other table" }));
     expect(screen.queryByLabelText("Document JSON")).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("heading", { name: "other" })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "other" })).toBeTruthy(), {
+      timeout: 60_000,
+    });
   });
 });

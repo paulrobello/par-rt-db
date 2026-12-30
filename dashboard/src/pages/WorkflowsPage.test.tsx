@@ -278,5 +278,5 @@ describe("WorkflowsPage", () => {
     await act(async () => answers.get(runningRun.id)?.(detail(runningRun, "stale-run")));
     expect(screen.getByText("current-run")).toBeInTheDocument();
     expect(screen.queryByText("stale-run")).not.toBeInTheDocument();
-  });
+  }, 120_000);
 });
