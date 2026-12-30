@@ -14,10 +14,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
 from par_rt_db.admin_models import MetricsSnapshot, SlowQueryEntry
+from par_rt_db.http_client import RtDbHttpClient
 from par_rt_db.wire import BatchMutateOutcome, BatchQueryOutcome, ClaimedSchedule, ScheduleInfo
 
 _FIXTURE = Path(__file__).resolve().parents[2] / "wire-corpus" / "http-shapes.json"
@@ -143,3 +145,15 @@ def test_slow_query_entry_shape() -> None:
     fixture = _shapes()["slowQueryEntry"]
     model = SlowQueryEntry.model_validate(fixture)
     assert model.model_dump(by_alias=True, mode="json") == fixture
+
+
+def test_workflow_replies_decode() -> None:
+    shapes = _shapes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        verb = "cancel" if request.url.path.endswith("/cancel") else "signal"
+        return httpx.Response(200, json=shapes[f"{verb}WorkflowResponse"])
+
+    client = RtDbHttpClient("http://rtdb.test", "app", "t", transport=httpx.MockTransport(handler))
+    assert client.cancel_workflow("w1") is True
+    assert client.signal_workflow("w1", "go") is True

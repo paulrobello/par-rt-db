@@ -199,12 +199,12 @@ class RtDbHttpClient(
 
     /** Cancels a run; false = unknown or already terminal. */
     suspend fun cancelWorkflow(id: String): Boolean =
-        okOf(core.json("POST", "/api/workflows/${pathEscape(id)}/cancel", jsonObj("db" to jsonStr(db))), "cancelWorkflow")
+        flagOf(core.json("POST", "/api/workflows/${pathEscape(id)}/cancel", jsonObj("db" to jsonStr(db))), "cancelled", "cancelWorkflow")
 
     /** Delivers a named signal to a waiting run; false = not delivered. */
     suspend fun signalWorkflow(id: String, name: String, payload: JsonElement? = null): Boolean {
         val body = jsonObj("db" to jsonStr(db), "name" to jsonStr(name), "payload" to payload)
-        return okOf(core.json("POST", "/api/workflows/${pathEscape(id)}/signal", body), "signalWorkflow")
+        return flagOf(core.json("POST", "/api/workflows/${pathEscape(id)}/signal", body), "delivered", "signalWorkflow")
     }
 
     /** POST /api/workflows/list, optionally filtered by [status]. */
@@ -349,6 +349,9 @@ internal fun idOf(resp: JsonElement, what: String): String {
     val o = StrictObj.of(resp, what)
     return o.str("id")
 }
+
+internal fun flagOf(resp: JsonElement, field: String, what: String): Boolean =
+    StrictObj.of(resp, what).bool(field)
 
 internal fun okOf(resp: JsonElement, what: String): Boolean {
     val o = StrictObj.of(resp, what)

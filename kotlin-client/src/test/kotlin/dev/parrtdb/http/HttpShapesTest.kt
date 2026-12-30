@@ -1,5 +1,6 @@
 package dev.parrtdb.http
 
+import dev.parrtdb.net.TestHttpServer
 import dev.parrtdb.wire.ScheduleInfo
 import dev.parrtdb.wire.StepResult
 import dev.parrtdb.wire.StrictObj
@@ -14,6 +15,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import java.io.File
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
@@ -34,6 +36,19 @@ class HttpShapesTest {
         while (dir != null && !File(dir, "wire-corpus/wire-corpus.json").isFile) dir = dir.parentFile
         val root = dir ?: error("wire-corpus not found above ${File("").absolutePath}")
         WireJson.parse(File(root, "wire-corpus/http-shapes.json").readText()) as JsonObject
+    }
+
+    @Test
+    fun workflowRepliesDecode() {
+        runBlocking {
+            TestHttpServer().use { srv ->
+                val c = RtDbHttpClient(srv.baseUrl, "app", "t")
+                srv.reply(200, shapes["cancelWorkflowResponse"].toString())
+                assertEquals(true, c.cancelWorkflow("w1"))
+                srv.reply(200, shapes["signalWorkflowResponse"].toString())
+                assertEquals(true, c.signalWorkflow("w1", "go"))
+            }
+        }
     }
 
     @Test

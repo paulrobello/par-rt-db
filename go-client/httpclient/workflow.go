@@ -24,34 +24,34 @@ func (c *Client) StartWorkflow(ctx context.Context, spec wire.WorkflowSpec) (str
 }
 
 // CancelWorkflow cancels a run (false = unknown/already-terminal no-op).
-// POST /api/workflows/{id}/cancel {db} → {ok}.
+// POST /api/workflows/{id}/cancel {db} → {cancelled}.
 func (c *Client) CancelWorkflow(ctx context.Context, id string) (bool, error) {
 	body := map[string]any{"db": c.db}
 	var resp struct {
-		OK bool `json:"ok"`
+		Cancelled bool `json:"cancelled"`
 	}
 	path := "/api/workflows/" + url.PathEscape(id) + "/cancel"
 	if err := c.do(ctx, http_POST, path, body, &resp); err != nil {
 		return false, err
 	}
-	return resp.OK, nil
+	return resp.Cancelled, nil
 }
 
 // SignalWorkflow delivers a named signal to a waiting run; false = not
-// delivered. POST /api/workflows/{id}/signal {db, name, payload?} → {ok}.
+// delivered. POST /api/workflows/{id}/signal {db, name, payload?} → {delivered}.
 func (c *Client) SignalWorkflow(ctx context.Context, id, name string, payload wire.JSONValue) (bool, error) {
 	body := map[string]any{"db": c.db, "name": name}
 	if payload != nil {
 		body["payload"] = payload
 	}
 	var resp struct {
-		OK bool `json:"ok"`
+		Delivered bool `json:"delivered"`
 	}
 	path := "/api/workflows/" + url.PathEscape(id) + "/signal"
 	if err := c.do(ctx, http_POST, path, body, &resp); err != nil {
 		return false, err
 	}
-	return resp.OK, nil
+	return resp.Delivered, nil
 }
 
 // ListWorkflows lists runs, optionally filtered by status.

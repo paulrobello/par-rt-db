@@ -8,6 +8,7 @@ import type {
   ScheduleWhen,
   ServerMessage,
 } from "../src/protocol.js";
+import { RtDbHttpClient } from "../src/http.js";
 
 /** wire-corpus/http-shapes.json (repo root — the single source of truth; same fixture the other six runners consume). */
 const HTTP_SHAPES_PATH = resolve(__dirname, "../../wire-corpus/http-shapes.json");
@@ -255,5 +256,25 @@ describe("schedule wire types", () => {
     it("claimSchedulesResponse.jobs[0] equals the cron claim instance", () => {
       expect(shapes.claimSchedulesResponse).toEqual({ jobs: [shapes.claimedScheduleCron] });
     });
+  });
+});
+
+describe("wire-corpus/http-shapes.json workflow replies", () => {
+  const shapes = loadHttpShapes();
+  const client = (body: unknown) =>
+    new RtDbHttpClient({
+      url: "http://rtdb.test",
+      db: "app",
+      token: "t",
+      fetch: async () =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+  it("cancelWorkflow reads `cancelled`, signalWorkflow reads `delivered`", async () => {
+    await expect(client(shapes.cancelWorkflowResponse).cancelWorkflow("w1")).resolves.toBe(true);
+    await expect(client(shapes.signalWorkflowResponse).signalWorkflow("w1", "go")).resolves.toBe(true);
   });
 });

@@ -155,7 +155,7 @@ pub(crate) async fn list_workflows_handler(
 
 #[derive(Serialize)]
 pub(crate) struct CancelWorkflowResponse {
-    cancelled: bool,
+    pub(crate) cancelled: bool,
 }
 
 /// `POST /api/workflows/{id}/cancel`: flip a non-terminal run to `cancelled`
@@ -184,7 +184,7 @@ pub(crate) struct SignalWorkflowRequest {
 
 #[derive(Serialize)]
 pub(crate) struct SignalWorkflowResponse {
-    delivered: bool,
+    pub(crate) delivered: bool,
 }
 
 /// `POST /api/workflows/{id}/signal`: deliver an out-of-band signal to a
