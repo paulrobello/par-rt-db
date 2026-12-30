@@ -15,6 +15,7 @@ use crate::ddl::{
 use crate::error::RtDbError;
 use crate::schema::{
     FieldType, SchemaDef, TableDef, TableDefExt, check_constraints_for_field, indexed_column_type,
+    validate_value,
 };
 use crate::txn::{DocOp, OpKind};
 use std::collections::BTreeSet;
@@ -648,12 +649,22 @@ async fn apply_change_type(
     // just wrote; an unrepresentable default would otherwise break the
     // `ALTER ... USING` cast on the defaulted rows with a Postgres error
     // instead of a clean BadRequest naming the misconfiguration.
+    // A cast can succeed and still miss the target (a literal union, or
+    // `toString` into a number field).
+    let fit = |v: &serde_json::Value| coerce_value(*cast, v).filter(|c| validate_value(to, c));
     if let Some(d) = default
         && coerce_value(*cast, d).is_none()
     {
         return Err(RtDbError::bad_request(format!(
             "changeType default for {table}.{field} is not representable under cast {}",
             cast_name(*cast)
+        )));
+    }
+    if let Some(d) = default
+        && fit(d).is_none()
+    {
+        return Err(RtDbError::bad_request(format!(
+            "changeType default for {table}.{field} does not match the target type"
         )));
     }
     // The typed `f_` column exists iff the source field was indexed on
@@ -681,8 +692,7 @@ async fn apply_change_type(
         .fetch_optional(&mut **tx)
         .await?;
         let Some((Some(val),)) = row else { continue };
-        let coerced = coerce_value(*cast, &val);
-        let new_val = match (coerced, default) {
+        let new_val = match (fit(&val), default) {
             (Some(v), _) => v,
             // Up-front validation guarantees `coerce_value(*cast, d)` is
             // `Some`, so store the coerced form — otherwise the doc would
@@ -847,7 +857,7 @@ async fn apply_eval_expr(
                 .map_err(|e| typed_expr_rejected(e, table, set))?;
                 for (id, doc) in rows {
                     let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
-                    if !crate::schema::validate_value(ty, v) {
+                    if !validate_value(ty, v) {
                         return Err(RtDbError::schema(format!(
                             "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
                         )));

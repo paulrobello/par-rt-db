@@ -2759,3 +2759,48 @@ async fn rename_field_refuses_a_target_name_that_documents_still_hold() {
     drop_db(&db).await;
 }
 
+#[tokio::test]
+async fn change_type_refuses_values_outside_the_target_type() {
+    let schema = r#"{"tables":{"a":{"fields":{"s":{"type":"string"}},"indexes":[]}}}"#;
+    let colours = serde_json::json!({"type":"union","variants":[
+        {"type":"literal","value":"red"},{"type":"literal","value":"blue"}]});
+    for (target, default) in [
+        (colours.clone(), serde_json::Value::Null),
+        (
+            serde_json::json!({"type":"number"}),
+            serde_json::Value::Null,
+        ),
+        (colours.clone(), serde_json::json!("green")),
+    ] {
+        let mut db = setup_db_with_schema(schema).await;
+        let id = insert_doc(&db, "a", r#"{"s":"purple"}"#).await;
+        let err = commit_migration(
+            &mut db,
+            serde_json::json!([{"op":"changeType","table":"a","field":"s",
+                "to":target,"cast":"toString","default":default}]),
+        )
+        .await
+        .expect_err("a value outside the target type must be refused");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::BadRequest,
+            "{err:?}"
+        );
+        assert_eq!(get_doc(&db, "a", &id).await["s"], "purple");
+        drop_db(&db).await;
+    }
+
+    // A value outside the target takes a default that is inside it.
+    let mut db = setup_db_with_schema(schema).await;
+    let id = insert_doc(&db, "a", r#"{"s":"purple"}"#).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"changeType","table":"a","field":"s",
+            "to":colours,"cast":"toString","default":"red"}]),
+    )
+    .await
+    .expect("the default applies");
+    assert_eq!(get_doc(&db, "a", &id).await["s"], "red");
+    drop_db(&db).await;
+}
+
