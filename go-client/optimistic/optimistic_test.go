@@ -57,9 +57,7 @@ func TestDeleteRemovesAndFailedApplierRollsBack(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("apply err %v", err)
 	}
-	layer.mu.Lock()
-	got := layer.cache[mustKey(t, q)]
-	layer.mu.Unlock()
+	got, _ := layer.Value(q)
 	arr2 := got.(wire.Array)
 	if len(arr2) != 2 {
 		t.Fatalf("rollback lost rows: %d", len(arr2))
@@ -95,15 +93,6 @@ type failingApplier struct{ err error }
 
 func (f failingApplier) Mutate(ctx context.Context, txn wire.Transaction, idem string) ([]wire.StepResult, error) {
 	return nil, f.err
-}
-
-func mustKey(t *testing.T, q wire.Query) string {
-	t.Helper()
-	k, err := canonicalKey(q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k
 }
 
 func TestExpectNoMatchHasNoDataEffect(t *testing.T) {
