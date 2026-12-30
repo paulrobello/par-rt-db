@@ -9,6 +9,32 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// A read whose client went away closes its connection (`query::ReadConn`), but
+/// Postgres only looks while a statement runs when asked to. Not every platform
+/// can, so a refusal is logged and the connection is used as it is.
+async fn stop_statements_of_gone_clients(conn: &mut sqlx::PgConnection) {
+    let set = sqlx::query("SET client_connection_check_interval = '1s'")
+        .execute(conn)
+        .await;
+    if let Err(err) = set {
+        tracing::warn!(error = %err, "failed to set client_connection_check_interval");
+    }
+}
+
+/// Once a minute, for the process lifetime. Replicas may all run it.
+async fn sweep_expired_share_grants(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    interval.tick().await; // skip the immediate first tick
+    loop {
+        interval.tick().await;
+        match rtdb_server::http_api::sweep_expired_grants(&pool).await {
+            Ok(n) if n > 0 => tracing::debug!(expired = n, "share grant sweep: pruned rows"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "share grant sweep failed"),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Config is parsed BEFORE the tracing subscriber is installed so the
@@ -81,6 +107,12 @@ async fn main() {
         // is long enough to ride out a brief fan-out spike, short enough that
         // a saturated pool surfaces a diagnosable error to the client.
         .acquire_timeout(std::time::Duration::from_secs(10))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                stop_statements_of_gone_clients(conn).await;
+                Ok(())
+            })
+        })
         .connect(&config.database_url)
         .await
         .unwrap_or_else(|err| {
@@ -111,6 +143,7 @@ async fn main() {
     // best-effort (errors logged, never aborts).
     {
         let sweep_pool = pool.clone();
+        let guest_ttl_days = config.anonymous_session_ttl_days;
         let token = main_shutdown_token.clone();
         main_bg_handles.push(tokio::spawn(async move {
             tokio::select! {
@@ -136,8 +169,30 @@ async fn main() {
                                 tracing::warn!(error = %err, "session tombstone sweep failed")
                             }
                         }
+                        match auth::guest_sweep::sweep_abandoned_guests(&sweep_pool, guest_ttl_days)
+                            .await
+                        {
+                            Ok(n) if n > 0 => {
+                                tracing::debug!(pruned = n, "abandoned guest sweep: pruned rows");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %err, "abandoned guest sweep failed")
+                            }
+                        }
                     }
                 } => {}
+            }
+        }));
+    }
+
+    if config.storage.share_grants_enabled {
+        let sweep = sweep_expired_share_grants(pool.clone());
+        let token = main_shutdown_token.clone();
+        main_bg_handles.push(tokio::spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = sweep => {}
             }
         }));
     }

@@ -1124,3 +1124,100 @@ async fn scheduled_job_fires_after_delete_on_a_peer_and_recreate() -> anyhow::Re
     cluster.shutdown().await;
     Ok(())
 }
+
+/// A cluster with an `any` table, its owner and the other replica.
+async fn any_cluster() -> anyhow::Result<(Cluster, ReplicaId, ReplicaId)> {
+    let schema = serde_json::from_value(serde_json::json!({
+        "tables": { "items": { "fields": { "v": { "type": "any" } }, "indexes": [] } }
+    }))?;
+    // A forward that times out under load would turn into a refused takeover.
+    let patient = |label: &str| ReplicaOpts {
+        label: label.to_string(),
+        forward_timeout_ms: 60_000,
+        ..ReplicaOpts::default()
+    };
+    let cluster = Cluster::two_with(schema, patient("any-a"), patient("any-b")).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    mutate_until_landed(
+        &a,
+        cluster.db.as_str(),
+        insert_v(0.into()),
+        PrincipalCtx::bypass(),
+    )
+    .await?;
+    let owner = cluster.owner().await;
+    let other = match owner {
+        ReplicaId::A => ReplicaId::B,
+        ReplicaId::B => ReplicaId::A,
+    };
+    Ok((cluster, owner, other))
+}
+
+fn insert_v(v: serde_json::Value) -> Transaction {
+    Transaction {
+        steps: vec![Step::Insert {
+            table: "items".to_string(),
+            doc: serde_json::Map::from_iter([("v".to_string(), v)]),
+        }],
+    }
+}
+
+async fn keyed(
+    cluster: &Cluster,
+    replica: ReplicaId,
+    key: &str,
+    v: serde_json::Value,
+) -> Result<rtdb_server::txn::TxnOutcome, rtdb_server::error::RtDbError> {
+    cluster
+        .replica(replica)
+        .state
+        .realtime
+        .committers
+        .mutate(
+            cluster.db.as_str(),
+            Some(key.to_string()),
+            insert_v(v),
+            PrincipalCtx::bypass(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn keyed_retry_through_a_peer_keeps_the_number_text() -> anyhow::Result<()> {
+    let (cluster, owner, other) = any_cluster().await?;
+    let big = serde_json::json!(1e16);
+    let first = keyed(&cluster, owner, "big", big.clone()).await?;
+    let again = keyed(&cluster, other, "big", big.clone()).await?;
+    assert_eq!(again.results, first.results, "the retry replays");
+    let forwarded = keyed(&cluster, other, "big2", big.clone()).await?;
+    let replayed = keyed(&cluster, owner, "big2", big).await?;
+    assert_eq!(replayed.results, forwarded.results);
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarded_nul_string_gets_the_owners_refusal() -> anyhow::Result<()> {
+    let (cluster, owner, other) = any_cluster().await?;
+    let nul = serde_json::json!("a\u{0}b");
+    let local = keyed(&cluster, owner, "nul-a", nul.clone())
+        .await
+        .expect_err("the owner refuses a NUL");
+    let forwarded = keyed(&cluster, other, "nul-b", nul)
+        .await
+        .expect_err("so does a forwarded copy");
+    assert_eq!(forwarded.code, local.code, "forwarded: {forwarded}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarded_write_as_deep_as_the_owner_accepts_lands() -> anyhow::Result<()> {
+    let (cluster, owner, other) = any_cluster().await?;
+    // The deepest value a client body `{db, txn:{steps:[{doc:{v}}]}}` can hold.
+    let mut deep = serde_json::json!([]);
+    for _ in 1..122 {
+        deep = serde_json::Value::Array(vec![deep]);
+    }
+    keyed(&cluster, owner, "deep-a", deep.clone()).await?;
+    keyed(&cluster, other, "deep-b", deep).await?;
+    Ok(())
+}

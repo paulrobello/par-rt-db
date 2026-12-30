@@ -42,7 +42,8 @@
 //!   step) and is re-verified at mint-url time in case the blob was deleted
 //!   or moved.
 //! - **Revocation** = `DELETE /api/db/{db}/share-grants/{token}` (idempotent,
-//!   db-scoped) or expiry; expired grants are lazily deleted on read.
+//!   db-scoped) or expiry; an expired grant is deleted when its token is next
+//!   presented, and by [`sweep_expired_grants`] once a minute.
 //! - Rate limiting: the public routes share the per-IP public-storage budget
 //!   (`RTDB_STORAGE_RATE_LIMIT_PER_IP_RPM`) — both are unauthenticated
 //!   capability-bearing surfaces keyed only by client IP.
@@ -111,6 +112,20 @@ async fn ensure_grants_table(pool: &sqlx::PgPool) -> Result<(), RtDbError> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Deletes every expired grant. A missing table means no grant was ever minted
+/// on this database; only the mint path creates it.
+pub async fn sweep_expired_grants(pool: &sqlx::PgPool) -> Result<u64, RtDbError> {
+    match sqlx::query("DELETE FROM rtdb.share_grants WHERE expires_at < $1")
+        .bind(now_ms())
+        .execute(pool)
+        .await
+    {
+        Ok(done) => Ok(done.rows_affected()),
+        Err(err) if is_undefined_table(&err) => Ok(0),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub(crate) fn is_undefined_table(err: &sqlx::Error) -> bool {
@@ -318,6 +333,9 @@ pub(crate) async fn mint_share_grant_handler(
     ApiJson(body): ApiJson<ShareGrantRequest>,
 ) -> Result<Json<ShareGrantResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
     check_http_rate_limits(&state, &principal, &db, 1).await?;
     if !state.config.storage.share_grants_enabled {
         return Err(RtDbError::forbidden(
@@ -406,6 +424,9 @@ pub(crate) async fn revoke_share_grant_handler(
     ApiPath((db, token)): ApiPath<(String, String)>,
 ) -> Result<Json<crate::http_api::storage::OkResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
     check_http_rate_limits(&state, &principal, &db, 1).await?;
     if !state.config.storage.share_grants_enabled {
         return Err(RtDbError::forbidden(

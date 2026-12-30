@@ -68,7 +68,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 tower-http = { version = "0.7", features = ["trace", "cors", "fs", "compression-gzip", "timeout"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
 thiserror.workspace = true
 tracing = "0.1"

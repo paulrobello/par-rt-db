@@ -24,7 +24,7 @@ pub(super) const BOOTSTRAP_LOCK_KEY: i64 = 727_001;
 /// DDL (and its locks) only ever runs on a genuinely stale or fresh cluster.
 /// Bump the version when changing the DDL of its bootstrap fn, or the new
 /// statements will be skipped on already-bootstrapped clusters.
-const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "13";
+const RTDB_AUTH_BOOTSTRAP_VERSION: &str = "14";
 const AUDIT_LOG_BOOTSTRAP_VERSION: &str = "1";
 // v2 (IMP-039): additive rotation columns on rtdb.webhooks.
 const WEBHOOKS_BOOTSTRAP_VERSION: &str = "3";
@@ -187,9 +187,17 @@ async fn forward_queue(conn: &mut PgConnection) -> Result<(), RtDbError> {
             id uuid PRIMARY KEY,
             kind text NOT NULL CHECK (kind IN ('request','reply','writeset')),
             target text NOT NULL,
-            payload jsonb NOT NULL,
+            payload json NOT NULL,
             created_at timestamptz NOT NULL DEFAULT now()
         )",
+    )
+    .execute(&mut *conn)
+    .await?;
+    // `json`, not `jsonb`: the owner must read the bytes the origin sent.
+    // jsonb rewrites `1e16` as an integer, which changes the idempotency
+    // fingerprint of the forwarded copy, and it refuses `\u0000`.
+    sqlx::query(
+        "ALTER TABLE rtdb_auth.forward_queue ALTER COLUMN payload TYPE json USING payload::json",
     )
     .execute(&mut *conn)
     .await?;
@@ -445,6 +453,17 @@ async fn session_tables(conn: &mut PgConnection) -> Result<(), RtDbError> {
     sqlx::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS sessions_session_id_idx \
          ON rtdb_auth.sessions (session_id)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    // The guest sweep (`auth/guest_sweep.rs`) reads both: the anonymous users
+    // by age, and each one's sessions.
+    sqlx::query("CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON rtdb_auth.sessions (user_id)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS users_anonymous_created_idx \
+         ON rtdb_auth.users (created_at) WHERE anonymous",
     )
     .execute(&mut *conn)
     .await?;

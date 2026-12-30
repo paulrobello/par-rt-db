@@ -26,7 +26,7 @@
 //! A `pg_notify` payload is capped at 8000 bytes and Postgres rejects anything
 //! larger, so neither channel carries the body: both carry a 36-byte row id
 //! into `rtdb_auth.forward_queue`, and the request/reply JSON lives in that
-//! table's `payload jsonb` column. A request row is read by every replica (the
+//! table's `payload json` column. A request row is read by every replica (the
 //! lease on `request.db` decides who acts) and deleted by the one that
 //! executed; a reply row is claimed with an atomic `DELETE … RETURNING` that
 //! doubles as the target filter. `run_forward_sweeper` reclaims anything left
@@ -82,7 +82,7 @@ pub const WRITE_FORWARD_CHANNEL: &str = "rtdb_write_fwd";
 pub const WRITE_REPLY_CHANNEL: &str = "rtdb_write_replies";
 
 /// Hard ceiling on a spooled forward payload (ARC-002). Postgres would happily
-/// take far more into a `jsonb` column, but a forwarded write this large is a
+/// take far more into a `json` column, but a forwarded write this large is a
 /// client bug rather than a workload — reject it at the edge instead of
 /// pushing tens of megabytes through the fleet's shared Postgres.
 const MAX_FORWARD_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -99,7 +99,7 @@ async fn spool_insert(
 ) -> Result<(), RtDbError> {
     sqlx::query(
         "INSERT INTO rtdb_auth.forward_queue (id, kind, target, payload) \
-         VALUES ($1::uuid, $2, $3, $4::jsonb)",
+         VALUES ($1::uuid, $2, $3, $4::json)",
     )
     .bind(id.to_string())
     .bind(kind)
@@ -161,13 +161,34 @@ pub(crate) async fn spool_load_broadcast(
 /// only the executing owner deletes, after it has replied.
 async fn spool_load_request(pool: &PgPool, id: uuid::Uuid) -> Option<ForwardRequest> {
     let row = spool_load_broadcast(pool, id, "request").await?;
-    match serde_json::from_str::<ForwardRequest>(&row) {
+    match decode_request(&row) {
         Ok(req) => Some(req),
         Err(e) => {
             tracing::warn!(error = %e, "forward: spooled request failed to decode; skipping");
             None
         }
     }
+}
+
+/// Decodes the envelope and its write apart. The envelope puts the write deeper
+/// than it was in the client's body, so one pass could hit serde_json's nesting
+/// limit on a write the owner accepts; the second parse starts a new count.
+fn decode_request(row: &str) -> Result<ForwardRequest, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        request_id: String,
+        origin: String,
+        db: String,
+        write: Box<serde_json::value::RawValue>,
+    }
+    let envelope: Envelope = serde_json::from_str(row)?;
+    Ok(ForwardRequest {
+        request_id: envelope.request_id,
+        origin: envelope.origin,
+        db: envelope.db,
+        write: serde_json::from_str(envelope.write.get())?,
+    })
 }
 
 /// Claim a spooled reply addressed to `target`. The `DELETE … RETURNING` makes

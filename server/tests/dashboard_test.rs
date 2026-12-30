@@ -1667,3 +1667,43 @@ async fn admin_stream_reconnect_dedup_by_seq_and_epoch() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// A path the filesystem cannot name is an unknown path like any other: the SPA
+// shell, not a 500.
+#[tokio::test]
+async fn static_dir_answers_the_shell_for_unnameable_paths() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rtdb-static-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(dir.join("assets"))?;
+    std::fs::write(
+        dir.join("index.html"),
+        "<html><body>dashboard</body></html>",
+    )?;
+    let mut cfg = crate::common::test_config();
+    cfg.static_dir = Some(dir.to_string_lossy().to_string());
+    let pool = crate::common::test_pool(&cfg.database_url).await?;
+    rtdb_server::db::bootstrap(&pool).await?;
+    let state = rtdb_server::AppState::new(pool, cfg, crate::common::test_hot());
+    let addr = crate::common::spawn_app(state).await;
+
+    let paths = [
+        "a".repeat(256),
+        format!("assets/{}", "a".repeat(300)),
+        vec!["a".repeat(200); 30].join("/"),
+    ];
+    let client = reqwest::Client::new();
+    for path in paths {
+        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+            let resp = client
+                .request(method.clone(), format!("http://{addr}/{path}"))
+                .send()
+                .await?;
+            let what = format!("{method} of {} bytes", path.len());
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{what}");
+            let kind = resp.headers()["content-type"].to_str()?;
+            assert!(kind.starts_with("text/html"), "{what}: {kind}");
+            assert!(resp.headers().contains_key("cache-control"), "{what}");
+        }
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

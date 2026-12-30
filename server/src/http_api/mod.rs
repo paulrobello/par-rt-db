@@ -994,6 +994,7 @@ pub(crate) mod changes;
 mod data;
 pub(crate) mod schedule;
 mod share;
+pub use share::sweep_expired_grants;
 mod storage;
 pub(crate) mod workflow;
 
