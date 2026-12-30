@@ -164,3 +164,35 @@ func TestStampComputedInt64ResultsStoreDecimalStrings(t *testing.T) {
 		t.Fatalf("non-i64 result must pass through, got %#v", out["frac"])
 	}
 }
+
+func TestFractionTextFollowsTheServer(t *testing.T) {
+	for in, want := range map[string]string{
+		"12.5": "12.5", "1234567.89": "1234567.89", "1700000000000.5": "1700000000000.5",
+		"0.00001": "0.00001", "-0.000015": "-0.000015", "1e-05": "0.00001",
+		"0.0000015": "1.5e-6", "-1e-7": "-1e-7",
+	} {
+		if got, _ := valueText(wire.Number(in)); got != want {
+			t.Errorf("%s: got %s, want %s", in, got, want)
+		}
+		if got, _ := valueText(wire.Array{wire.Number(in)}); got != "["+want+"]" {
+			t.Errorf("[%s]: got %s", in, got)
+		}
+	}
+}
+
+func TestFieldTextIsThatOfTheStoredForm(t *testing.T) {
+	for in, want := range map[string]string{
+		"1e16": "10000000000000000", "1.5e+17": "150000000000000000", "-1e17": "-100000000000000000",
+		"100000000000000000": "100000000000000000", "1e20": "1e+20", "5.0": "5", "-0.0": "0",
+		"[1e17]": "[100000000000000000]",
+	} {
+		value, err := wire.UnmarshalJSON([]byte(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := EvalValueExpr(wire.ValueField{Field: "n"}, wire.Object{"n": value}, 0, nil)
+		if err != nil || got != wire.String(want) {
+			t.Errorf("%s: got %v (%v), want %s", in, got, err, want)
+		}
+	}
+}

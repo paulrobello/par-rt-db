@@ -115,8 +115,11 @@ func validateFilterExprAt(expr wire.FilterExpr, table *TableDef, allowRelativeTi
 			}
 		}
 		first := inValueKind(e.Values[0])
+		// An int64 list may mix both spellings: the server converts each value
+		// to the declared type before it compares them.
+		mixable := isInt64Field2(table.Fields[e.Field])
 		for _, v := range e.Values[1:] {
-			if inValueKind(v) != first {
+			if !mixable && inValueKind(v) != first {
 				return rtdberrors.New(rtdberrors.CodeBadRequest, "in filter values must all be the same type")
 			}
 		}
@@ -564,7 +567,7 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	// A field with no fixed scalar kind compares by JSON kind, as the server's
 	// jsonb comparison does.
 	if (op == opEq || op == opNeq) && !hasScalarKind(fields, field) {
-		return jsonEq(dv, filterValue) == (op == opEq)
+		return untypedEq(dv, filterValue) == (op == opEq)
 	}
 	if isInt64Field2(fields[field]) {
 		// RT-002: the server binds int64 filter comparisons (decimal string
@@ -630,6 +633,33 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	default:
 		return false
 	}
+}
+
+// untypedEq is equality on a field with no fixed scalar kind: two numbers that
+// are both integers in stored form compare exactly, any other pair as jsonEq.
+func untypedEq(lhs, rhs wire.JSONValue) bool {
+	l, lok := lhs.(wire.Number)
+	r, rok := rhs.(wire.Number)
+	if lok && rok {
+		a, aok := storedIntegerText(l)
+		b, bok := storedIntegerText(r)
+		if aok && bok {
+			return a == b
+		}
+	}
+	return jsonEq(lhs, rhs)
+}
+
+// storedIntegerText is the decimal text of a number that is an integer as
+// stored: one spelled as an integer, or a large one jsonb turns into one.
+func storedIntegerText(n wire.Number) (string, bool) {
+	if i, ok := parseI64(string(n)); ok {
+		return strconv.FormatInt(i, 10), true
+	}
+	if u, err := strconv.ParseUint(string(n), 10, 64); err == nil {
+		return strconv.FormatUint(u, 10), true
+	}
+	return largeIntegerText(n)
 }
 
 func hasScalarKind(fields map[string]FieldType, field string) bool {

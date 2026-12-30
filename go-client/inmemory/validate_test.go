@@ -258,3 +258,48 @@ func TestApplyPatchRejectsUnknownField(t *testing.T) {
 		t.Fatalf("got: %s", re.Message)
 	}
 }
+
+func TestInt64InListMayMixStringsAndNumbers(t *testing.T) {
+	optional := FieldType{Kind: "optional", Inner: ptrField(FieldType{Kind: "int64"})}
+	table := &TableDef{
+		Fields:  map[string]FieldType{"total": {Kind: "int64"}, "plain": optional, "any": {Kind: "any"}},
+		Indexes: []IndexDef{{Name: "by_total", Fields: []string{"total"}}},
+	}
+	mixed := []wire.JSONValue{wire.String("1"), wire.Number("0")}
+	for _, field := range []string{"total", "plain"} {
+		if err := validateFilterExpr(wire.FilterIn{Field: field, Values: mixed}, table); err != nil {
+			t.Fatalf("%s: %v", field, err)
+		}
+		bad := []wire.JSONValue{wire.String("x"), wire.Number("0")}
+		if err := validateFilterExpr(wire.FilterIn{Field: field, Values: bad}, table); err == nil {
+			t.Fatalf("%s: an invalid int64 was accepted", field)
+		}
+	}
+	if err := validateFilterExpr(wire.FilterIn{Field: "any", Values: mixed}, table); err == nil {
+		t.Fatal("a mixed list on an any field was accepted")
+	}
+}
+
+func TestUntypedNumbersCompareAsStored(t *testing.T) {
+	fields := map[string]FieldType{"f": {Kind: "any"}}
+	for _, c := range []struct {
+		stored, value string
+		same          bool
+	}{
+		{"9007199254740992", "9007199254740993", false},
+		{"9007199254740993", "9007199254740993", true},
+		{"9007199254740992.0", "9007199254740993", true},
+		{"1e17", "100000000000000000", true},
+		{"1e17", "100000000000000001", false},
+		{"5", "5.0", true},
+	} {
+		doc := wire.Object{"f": wire.Number(c.stored)}
+		value := wire.Number(c.value)
+		eq := matchesFilter(wire.FilterEq{Field: "f", Value: value}, doc, fields)
+		neq := matchesFilter(wire.FilterNeq{Field: "f", Value: value}, doc, fields)
+		in := matchesFilter(wire.FilterIn{Field: "f", Values: []wire.JSONValue{value}}, doc, fields)
+		if eq != c.same || neq == c.same || in != c.same {
+			t.Errorf("%s vs %s: eq=%v neq=%v in=%v", c.stored, c.value, eq, neq, in)
+		}
+	}
+}

@@ -78,8 +78,10 @@ private fun validateFilterExprAt(expr: FilterExpr, table: TableDef, allowRelativ
             if (expr.values.size > MAX_IN_VALUES) throw badRequest("in: at most $MAX_IN_VALUES values")
             expr.values.forEach { checkLeafValue(expr.field, it, table) }
             val first = inValueKind(expr.values[0])
+            // An int64 list may mix both spellings: the server converts each value first.
+            val mixable = isInt64Field(table.fields[expr.field])
             for (v in expr.values.drop(1)) {
-                if (inValueKind(v) != first) throw badRequest("in filter values must all be the same type")
+                if (!mixable && inValueKind(v) != first) throw badRequest("in filter values must all be the same type")
             }
             expr.values.forEach { checkLeafKind(expr.field, it, table) }
         }
@@ -276,7 +278,7 @@ private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, d
     if (dv is JsonNull) return false
     // A field with no fixed scalar kind compares by JSON kind, as the server's jsonb comparison does.
     if ((op == FilterOp.Eq || op == FilterOp.Neq) && !hasScalarKind(fields[field])) {
-        return jsonEq(dv, filterValue) == (op == FilterOp.Eq)
+        return untypedEq(dv, filterValue) == (op == FilterOp.Eq)
     }
     val fs = strOf(filterValue)
     if (isInt64Field(fields[field])) {
@@ -304,6 +306,13 @@ private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, d
     val fb = boolOf(filterValue) ?: return false
     val db = boolOf(dv) ?: return false
     return cmp(op, db.compareTo(fb))
+}
+
+/** Equality without a fixed scalar kind: two stored-form integers compare exactly, any other pair as [jsonEq]. */
+private fun untypedEq(lhs: JsonElement, rhs: JsonElement): Boolean {
+    val l = numOf(lhs)?.let { storedIntegerText(it) }
+    val r = numOf(rhs)?.let { storedIntegerText(it) }
+    return if (l != null && r != null) l == r else jsonEq(lhs, rhs)
 }
 
 private fun hasScalarKind(ty: FieldType?): Boolean {

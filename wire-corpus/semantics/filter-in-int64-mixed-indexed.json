@@ -1,0 +1,97 @@
+{
+  "name": "filter-in-int64-mixed-indexed",
+  "$comment": "An int64 `in` list may mix decimal strings and integral numbers: the server converts each value to the declared type before it compares them.",
+  "schema": {
+    "tables": {
+      "t": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "n": {
+            "type": "int64"
+          },
+          "plain": {
+            "type": "optional",
+            "inner": {
+              "type": "int64"
+            }
+          },
+          "extra": {
+            "type": "optional",
+            "inner": {
+              "type": "any"
+            }
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_n",
+            "fields": [
+              "n"
+            ]
+          },
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "name": "a",
+      "n": "1",
+      "plain": "1",
+      "extra": 1
+    },
+    {
+      "name": "b",
+      "n": "0",
+      "plain": "0",
+      "extra": 1
+    },
+    {
+      "name": "c",
+      "n": "9007199254740993",
+      "plain": "9007199254740993",
+      "extra": 1
+    }
+  ],
+  "op": {
+    "query": {
+      "table": "t",
+      "index": "by_name",
+      "filter": {
+        "op": "in",
+        "field": "n",
+        "values": [
+          "1",
+          0
+        ]
+      }
+    }
+  },
+  "expect": [
+    {
+      "name": "a",
+      "n": "1",
+      "plain": "1",
+      "extra": 1
+    },
+    {
+      "name": "b",
+      "n": "0",
+      "plain": "0",
+      "extra": 1
+    }
+  ],
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version"
+  ]
+}

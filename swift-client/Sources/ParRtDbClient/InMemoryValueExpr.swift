@@ -19,21 +19,65 @@ import Foundation
 func valueText(_ value: JSONValue) -> String? {
     switch value {
     case .null:
-        return nil
+        nil
     case let .string(string):
-        return string
+        string
     case let .int(int):
-        return String(int)
+        String(int)
     case let .double(double):
-        return jsNumberString(double)
+        jsNumberString(double)
     case let .bool(bool):
-        return bool ? "true" : "false"
+        bool ? "true" : "false"
     case .array, .object:
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        guard let data = try? encoder.encode(value) else { return nil }
+        compactText(value, stored: false)
+    }
+}
+
+/// Compact JSON with sorted keys whose numbers follow `jsNumberString`, which
+/// `JSONEncoder` cannot be told to do.
+private func compactText(_ value: JSONValue, stored: Bool) -> String? {
+    switch value {
+    case let .array(items):
+        let texts = items.compactMap { compactText($0, stored: stored) }
+        return "[" + texts.joined(separator: ",") + "]"
+    case let .object(object):
+        let members = object.keys.sorted().compactMap { key -> String? in
+            guard let name = compactText(.string(key), stored: stored), let child = object[key],
+                  let text = compactText(child, stored: stored) else { return nil }
+            return name + ":" + text
+        }
+        return "{" + members.joined(separator: ",") + "}"
+    case let .double(double) where double != double.rounded():
+        return jsNumberString(double)
+    case let .double(double) where stored && double == 0:
+        return "0"
+    case let .double(double) where stored && largeIntegerText(double) != nil:
+        return largeIntegerText(double)
+    default:
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
         return String(data: data, encoding: .utf8)
     }
+}
+
+/// `valueText` of a stored value as jsonb gives it back: -0.0 reads as 0, and a
+/// double of magnitude 1e16 or more whose decimal text fits Int64 or UInt64
+/// reads as that integer. Arithmetic results are not stored values.
+private func fieldText(_ value: JSONValue) -> String? {
+    switch value {
+    case let .double(double):
+        largeIntegerText(double) ?? valueText(value)
+    case .array, .object:
+        compactText(value, stored: true)
+    default:
+        valueText(value)
+    }
+}
+
+func largeIntegerText(_ double: Double) -> String? {
+    guard abs(double) >= 1e16, let text = Decimal(string: String(double))?.description else {
+        return nil
+    }
+    return Int64(text) != nil || UInt64(text) != nil ? text : nil
 }
 
 /// JSON value -> Double for the arithmetic nodes, mirroring `to_numeric`:
@@ -154,7 +198,7 @@ func evalValueExpr(
 ) throws -> JSONValue {
     switch ve {
     case let .field(field):
-        if let text = doc[field].flatMap(valueText) {
+        if let text = doc[field].flatMap(fieldText) {
             return .string(text)
         }
         return .null

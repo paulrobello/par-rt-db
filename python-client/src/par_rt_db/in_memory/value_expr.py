@@ -24,6 +24,7 @@ import math
 import re
 from collections.abc import Callable
 from copy import deepcopy
+from decimal import Decimal
 from typing import Any
 
 from ..errors import ErrorCode, RtDbError
@@ -86,7 +87,7 @@ def to_text(v: Any) -> str | None:
     compile path emits. ``None`` means SQL NULL (JSON ``null``) — only a JSON
     null maps to ``None``. Numbers use their JSON number text form (``42`` →
     ``"42"``, ``42.5`` → ``"42.5"``, ``43.0`` → ``"43.0"`` — the serde_json
-    float rendering); objects/arrays use compact JSON text (``{"a":1}`` —
+    float rendering, see ``_float_text``); objects/arrays use compact JSON text (``{"a":1}`` —
     deliberately not Postgres's spaced jsonb text; the semantics table pins
     this convention for all five implementations)."""
     if v is None:
@@ -95,11 +96,49 @@ def to_text(v: Any) -> str | None:
         return "true" if v else "false"
     if isinstance(v, int):
         return str(v)
-    if isinstance(v, float):
-        return json.dumps(v)
     if isinstance(v, str):
         return v
+    return _compact_json(v)
+
+
+def _float_text(v: float) -> str:
+    """The server's text for a float. A fraction is plain shortest decimal
+    down to 0.00001 and an unpadded exponent below it."""
+    if v.is_integer() or not math.isfinite(v):
+        return json.dumps(v)
+    if abs(v) >= 1e-5:
+        return format(Decimal(repr(v)), "f")
+    return repr(v).replace("e-0", "e-")
+
+
+def _compact_json(v: Any) -> str:
+    """Compact JSON text whose floats are written by ``_float_text``."""
+    if isinstance(v, float):
+        return _float_text(v)
+    if isinstance(v, list):
+        return "[" + ",".join(_compact_json(x) for x in v) + "]"
+    if isinstance(v, dict):
+        items = (f"{json.dumps(k)}:{_compact_json(x)}" for k, x in v.items())
+        return "{" + ",".join(items) + "}"
     return json.dumps(v, separators=(",", ":"))
+
+
+def stored_form(v: Any) -> Any:
+    """A stored value as jsonb gives it back: ``-0.0`` reads as ``0.0``, and a
+    float of magnitude 1e16 or more whose decimal text fits i64 or u64 reads as
+    that integer. Arithmetic results are not stored values and keep their form."""
+    if isinstance(v, float):
+        if v == 0.0:
+            return 0.0
+        if 1e16 <= abs(v) < 2.0**64:
+            n = int(Decimal(repr(v)))
+            return n if -(2**63) <= n < 2**64 else v
+        return v
+    if isinstance(v, list):
+        return [stored_form(x) for x in v]
+    if isinstance(v, dict):
+        return {k: stored_form(x) for k, x in v.items()}
+    return v
 
 
 def to_numeric(v: Any) -> float | None:
@@ -198,7 +237,7 @@ def eval_value_expr(
     needed. Returns a JSON value (``None`` for a null result)."""
     match ve:
         case _ValueField(field=name):
-            return to_text(doc.get(name))
+            return to_text(stored_form(doc.get(name)))
         case _ValueLiteral(value=v):
             return deepcopy(v)
         case _ValueConcat(parts=parts):

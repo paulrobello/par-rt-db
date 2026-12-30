@@ -149,8 +149,19 @@ private fun goFormatG(f: Double): String {
     return sb.toString()
 }
 
-/** Renders a double the way the Go engine does: integral values below 1e15 print without a fraction. */
+/** The server's text for a number with a fraction: plain shortest decimal down to 0.00001, an unpadded exponent below. */
+private fun fractionText(f: Double): String {
+    val bd = BigDecimal(java.lang.Double.toString(f)).stripTrailingZeros()
+    if (Math.abs(f) >= 1e-5) return bd.toPlainString()
+    val digits = bd.unscaledValue().abs().toString()
+    val mantissa = if (digits.length == 1) digits else digits.take(1) + "." + digits.drop(1)
+    val sign = if (f < 0) "-" else ""
+    return "$sign${mantissa}e${digits.length - 1 - bd.scale()}"
+}
+
+/** Numbers with a fraction follow the server; integral values below 1e15 print without a fraction. */
 fun jsNumberString(f: Double): String {
+    if (f != Math.floor(f) && !f.isNaN()) return fractionText(f)
     if (f == Math.floor(f) && !f.isInfinite() && Math.abs(f) < 1e15) return f.toLong().toString()
     return goFormatG(f)
 }
@@ -243,8 +254,46 @@ fun valueText(v: JsonElement?): String? =
         strOf(v) != null -> strOf(v)
         numOf(v) != null -> jsonNumberText(v)
         boolOf(v) != null -> if (boolOf(v) == true) "true" else "false"
-        else -> compactJson(v)
+        else -> compactJson(numberForms(v, false))
     }
+
+/**
+ * [valueText] of a stored value as jsonb gives it back: -0.0 reads as 0, and a number of magnitude
+ * 1e16 or more that fits i64 or u64 reads as that integer. Arithmetic results keep their form.
+ */
+internal fun fieldText(v: JsonElement?): String? =
+    when {
+        v is JsonArray || v is JsonObject -> compactJson(numberForms(v, true))
+        else -> numOf(v)?.let { largeIntegerText(it) } ?: valueText(v)
+    }
+
+/** The decimal text of a number that is an integer as stored: spelled as one, or a large one jsonb turns into one. */
+internal fun storedIntegerText(n: JsonPrimitive): String? =
+    parseI64(n.content)?.toString() ?: n.content.toULongOrNull()?.toString() ?: largeIntegerText(n)
+
+private fun largeIntegerText(n: JsonPrimitive): String? {
+    val f = jsonNumberF64(n)
+    if (f.isInfinite() || Math.abs(f) < 1e16) return null
+    val spelled = n.content
+    val text =
+        if (spelled.any { it in ".eE" }) BigDecimal(java.lang.Double.toString(f)).toBigInteger().toString() else spelled
+    return text.takeIf { parseI64(it) != null || it.toULongOrNull() != null }
+}
+
+/** Rewrites the numbers inside arrays and objects into the server's text. */
+private fun numberForms(v: JsonElement, stored: Boolean): JsonElement {
+    if (v is JsonArray) return JsonArray(v.map { numberForms(it, stored) })
+    if (v is JsonObject) return JsonObject(v.mapValues { numberForms(it.value, stored) })
+    val n = numOf(v) ?: return v
+    val f = jsonNumberF64(n)
+    val large = if (stored) largeIntegerText(n) else null
+    return when {
+        large != null -> jsonNum(large)
+        stored && f == 0.0 -> jsonNum(n.content.removePrefix("-"))
+        f != Math.floor(f) -> jsonNum(jsNumberString(f))
+        else -> v
+    }
+}
 
 private class NumRes(val value: Double?, val err: RtDbException?) {
     val nullProp: Boolean get() = value == null && err == null
@@ -329,7 +378,7 @@ fun evalValueExpr(ve: ValueExpr, doc: JsonObject, nowMs: Long, fields: Map<Strin
     }
 
     return when (ve) {
-        is ValueExpr.Field -> doc[ve.field]?.let { valueText(it) }?.let { jsonStr(it) } ?: JsonNull
+        is ValueExpr.Field -> doc[ve.field]?.let { fieldText(it) }?.let { jsonStr(it) } ?: JsonNull
         is ValueExpr.Literal -> ve.value
         is ValueExpr.Concat -> {
             val sb = StringBuilder()

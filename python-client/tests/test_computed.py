@@ -23,6 +23,7 @@ from par_rt_db.errors import ErrorCode, RtDbError
 from par_rt_db.in_memory import InMemoryRtDbClient, InMemoryRtDbClientOptions
 from par_rt_db.in_memory.value_expr import (
     eval_value_expr,
+    to_text,
     walk_value_expr_fields,
 )
 from par_rt_db.schema import SchemaDef
@@ -1074,3 +1075,37 @@ def test_stamp_computed_int64_results_store_decimal_strings() -> None:
             InMemoryRtDbClientOptions(now=lambda: 0, random=lambda: 0.5)
         ).push_schema(bad)
     assert "produces an int64, which the field type does not accept" in ei.value.message
+
+
+@pytest.mark.parametrize(
+    ("number", "text"),
+    [
+        (12.5, "12.5"),
+        (1234567.89, "1234567.89"),
+        (1700000000000.5, "1700000000000.5"),
+        (0.00001, "0.00001"),
+        (-0.000015, "-0.000015"),
+        (0.0000015, "1.5e-6"),
+        (-1e-7, "-1e-7"),
+    ],
+)
+def test_fraction_text_follows_the_server(number: float, text: str) -> None:
+    assert to_text(number) == text
+    assert to_text([number]) == f"[{text}]"
+
+
+@pytest.mark.parametrize(
+    ("stored", "text"),
+    [
+        (1e16, "10000000000000000"),
+        (1.5e17, "150000000000000000"),
+        (-1e17, "-100000000000000000"),
+        (1e20, "1e+20"),
+        (5.0, "5.0"),
+        (-0.0, "0.0"),
+        ([1e17], "[100000000000000000]"),
+    ],
+)
+def test_field_text_is_that_of_the_stored_form(stored: Any, text: str) -> None:
+    field = _e({"op": "field", "field": "n"})
+    assert eval_value_expr(field, {"n": stored}, 0, {}) == text

@@ -979,3 +979,24 @@ struct ComputedFieldTests {
         try expectPushError(bad, "produces an int64")
     }
 }
+
+@Test func fractionTextFollowsTheServer() {
+    let cases: [(Double, String)] = [
+        (12.5, "12.5"), (1_234_567.89, "1234567.89"), (1_700_000_000_000.5, "1700000000000.5"),
+        (0.00001, "0.00001"), (-0.000015, "-0.000015"), (0.0000015, "1.5e-6"), (-1e-7, "-1e-7")
+    ]
+    for (number, text) in cases {
+        #expect(valueText(.double(number)) == text)
+    }
+}
+
+@Test func fieldTextIsThatOfTheStoredForm() throws {
+    let cases: [(JSONValue, String)] = [
+        (.double(1e16), "10000000000000000"), (.double(1.5e17), "150000000000000000"),
+        (.double(-1e17), "-100000000000000000"), (.double(1e20), "1e+20"), (.double(5.0), "5"),
+        (.double(-0.0), "0"), (.array([.double(1e17)]), "[100000000000000000]")
+    ]
+    for (stored, text) in cases {
+        #expect(try evalValueExpr(.field(field: "n"), ["n": stored], 0, [:]) == .string(text))
+    }
+}

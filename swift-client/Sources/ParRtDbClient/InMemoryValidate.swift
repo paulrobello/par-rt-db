@@ -378,7 +378,9 @@ private func validateFilterAt(
         }
         guard let first = values.first else { break }
         let firstKind = inValueKind(first)
-        for value in values.dropFirst() where inValueKind(value) != firstKind {
+        // An int64 list may mix both spellings: the server converts each value first.
+        let mixable = isInt64Field(table.fields[field])
+        for value in values.dropFirst() where !mixable && inValueKind(value) != firstKind {
             throw RtDbError(
                 code: .badRequest, message: "in filter values must all be the same type"
             )
@@ -653,7 +655,7 @@ private func compareLeaf(
     // A field with no fixed scalar kind compares by JSON kind, as the server's
     // jsonb comparison does.
     if op == .eq || op == .neq, !hasScalarKind(fields[field]) {
-        return jsonEq(docVal, filterValue) == (op == .eq)
+        return untypedEq(docVal, filterValue) == (op == .eq)
     }
     if isInt64Field(fields[field]) {
         // RT-002: the server binds int64 filter comparisons (decimal string
@@ -675,6 +677,23 @@ private func compareLeaf(
         return compareValues(op, docBool, filterBool)
     }
     return false
+}
+
+/// Equality on a field with no fixed scalar kind: two numbers that are both
+/// integers in stored form compare exactly, any other pair as `jsonEq`.
+private func untypedEq(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
+    if let left = storedIntegerText(lhs), let right = storedIntegerText(rhs) {
+        return left == right
+    }
+    return jsonEq(lhs, rhs)
+}
+
+private func storedIntegerText(_ value: JSONValue) -> String? {
+    switch value {
+    case let .int(int): String(int)
+    case let .double(double): largeIntegerText(double)
+    default: nil
+    }
 }
 
 private func hasScalarKind(_ ty: FieldType?) -> Bool {
@@ -741,9 +760,25 @@ func docToNumber(_ docVal: JSONValue) -> Double? {
     }
 }
 
-/// JS number-to-string: integral doubles print without a fraction (`5.0` is
-/// `"5"`, matching `String(5)` in JS and `JSON.stringify`).
+/// The server's text for a number with a fraction: plain shortest decimal down
+/// to 0.00001, an unpadded exponent below it.
+private func fractionText(_ double: Double) -> String {
+    let text = String(double)
+    guard let mark = text.range(of: "e-"), let exponent = Int(text[mark.upperBound...]) else {
+        return text
+    }
+    let mantissa = text[..<mark.lowerBound]
+    guard abs(double) >= 1e-5 else { return "\(mantissa)e-\(exponent)" }
+    let zeros = String(repeating: "0", count: exponent - 1)
+    return (double < 0 ? "-0." : "0.") + zeros + mantissa.filter(\.isNumber)
+}
+
+/// Numbers with a fraction follow the server; integral doubles print without a
+/// fraction (`5.0` is `"5"`, matching `String(5)` in JS and `JSON.stringify`).
 func jsNumberString(_ double: Double) -> String {
+    if double.isFinite, double != double.rounded() {
+        return fractionText(double)
+    }
     if double.isFinite, double == double.rounded(), abs(double) < 1e15, let int = Int64(exactly: double) {
         return String(int)
     }

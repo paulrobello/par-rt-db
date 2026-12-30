@@ -7,6 +7,7 @@ import dev.parrtdb.wire.ValueExpr
 import dev.parrtdb.wire.WireJson
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -161,8 +162,8 @@ class AValueTest {
         assertEquals("5", jsNumberString(5.0))
         assertEquals("1.5", jsNumberString(1.5))
         assertEquals("1e+15", jsNumberString(1e15))
-        assertEquals("1.2345675e+06", jsNumberString(1234567.5))
-        assertEquals("1e-05", jsNumberString(0.00001))
+        assertEquals("1234567.5", jsNumberString(1234567.5))
+        assertEquals("0.00001", jsNumberString(0.00001))
         assertEquals("0.0001", jsNumberString(0.0001))
         assertEquals(3L, jsonNumberI64(j("3")))
         assertFailsWith<RtDbException> { jsonNumberI64(j("3.0")) }
@@ -192,5 +193,67 @@ class AValueTest {
         assertEquals(j("\"1100\""), stampTtlDefault(t2, obj("{}"), 1000)["big"].let { j("\"" + (it as kotlinx.serialization.json.JsonPrimitive).content + "\"") })
         val p = applyPatch(t, obj("""{"n":1,"s":"ab","big":"1","b":true,"tags":[]}"""), obj("""{"s":"ac","o":null}"""), 0)
         assertEquals(j("\"ac\""), p["s"])
+    }
+
+    @Test
+    fun int64InListMayMixStringsAndNumbers() {
+        val t =
+            TableDef(
+                fields = mapOf("total" to ty("""{"type":"int64"}"""), "plain" to ty("""{"type":"optional","inner":{"type":"int64"}}"""), "any" to ty("""{"type":"any"}""")),
+                indexes = listOf(),
+            )
+        val mixed = listOf(j("\"1\""), j("0"))
+        validateFilterExpr(FilterExpr.In("total", mixed), t)
+        validateFilterExpr(FilterExpr.In("plain", mixed), t)
+        assertFailsWith<RtDbException> { validateFilterExpr(FilterExpr.In("total", listOf(j("\"x\""), j("0"))), t) }
+        assertFailsWith<RtDbException> { validateFilterExpr(FilterExpr.In("any", mixed), t) }
+    }
+
+    @Test
+    fun fractionTextFollowsTheServer() {
+        val cases =
+            mapOf(
+                "12.5" to "12.5", "1234567.89" to "1234567.89", "1700000000000.5" to "1700000000000.5",
+                "0.00001" to "0.00001", "-0.000015" to "-0.000015", "1e-05" to "0.00001",
+                "0.0000015" to "1.5e-6", "-1e-7" to "-1e-7",
+            )
+        for ((input, want) in cases) {
+            assertEquals(want, valueText(j(input)), input)
+            assertEquals("[$want]", valueText(j("[$input]")), input)
+        }
+    }
+
+    @Test
+    fun fieldTextIsThatOfTheStoredForm() {
+        val cases =
+            mapOf(
+                "1e16" to "10000000000000000", "1.5e+17" to "150000000000000000", "-1e17" to "-100000000000000000",
+                "100000000000000000" to "100000000000000000", "1e20" to "1e+20", "5.0" to "5", "-0.0" to "0",
+                "[1e17]" to "[100000000000000000]",
+            )
+        for ((input, want) in cases) {
+            val got = evalValueExpr(ValueExpr.Field("n"), obj("""{"n":$input}"""), 0, emptyMap())
+            assertEquals(want, (got as JsonPrimitive).content, input)
+        }
+    }
+
+    @Test
+    fun untypedNumbersCompareAsStored() {
+        val fields = mapOf("f" to ty("""{"type":"any"}"""))
+        val cases =
+            listOf(
+                Triple("9007199254740992", "9007199254740993", false),
+                Triple("9007199254740993", "9007199254740993", true),
+                Triple("9007199254740992.0", "9007199254740993", true),
+                Triple("1e17", "100000000000000000", true),
+                Triple("1e17", "100000000000000001", false),
+                Triple("5", "5.0", true),
+            )
+        for ((stored, value, same) in cases) {
+            val doc = obj("""{"f":$stored}""")
+            assertEquals(same, matchesFilter(FilterExpr.Eq("f", j(value)), doc, fields), "$stored eq $value")
+            assertEquals(!same, matchesFilter(FilterExpr.Neq("f", j(value)), doc, fields), "$stored neq $value")
+            assertEquals(same, matchesFilter(FilterExpr.In("f", listOf(j(value))), doc, fields), "$stored in $value")
+        }
     }
 }

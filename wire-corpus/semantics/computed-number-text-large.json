@@ -1,0 +1,93 @@
+{
+  "name": "computed-number-text-large",
+  "$comment": "A computed text of a number is that of its stored form: a float of magnitude 1e16 or more that fits an integer reads as that integer, as it does after jsonb.",
+  "schema": {
+    "tables": {
+      "t": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "label": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ],
+        "computed": {
+          "label": {
+            "op": "concat",
+            "parts": [
+              {
+                "op": "literal",
+                "value": "EUR "
+              },
+              {
+                "op": "field",
+                "field": "price"
+              }
+            ]
+          },
+          "text": {
+            "op": "cast",
+            "value": {
+              "op": "field",
+              "field": "price"
+            },
+            "to": "toString"
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "name": "a",
+      "price": 1e+17
+    },
+    {
+      "name": "b",
+      "price": -1e+17
+    }
+  ],
+  "op": {
+    "query": {
+      "table": "t",
+      "index": "by_name",
+      "fields": [
+        "name",
+        "label",
+        "text"
+      ]
+    }
+  },
+  "expect": [
+    {
+      "name": "a",
+      "label": "EUR 100000000000000000",
+      "text": "100000000000000000"
+    },
+    {
+      "name": "b",
+      "label": "EUR -100000000000000000",
+      "text": "-100000000000000000"
+    }
+  ],
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version"
+  ]
+}
