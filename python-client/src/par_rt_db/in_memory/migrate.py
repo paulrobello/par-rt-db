@@ -7,6 +7,7 @@ kind."""
 from __future__ import annotations
 
 import math
+import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +91,11 @@ def _cast_valid_for(cast: Cast, old_ty: Any) -> bool:
     return False
 
 
+#: The finite decimal texts the server's ``str::parse::<f64>`` reads: ASCII
+#: digits, no blanks or digit separators.
+_DECIMAL_TEXT = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
+
+
 def _coerce_value(cast: Cast, v: Any) -> Any:
     """Pure-Python coercion mirroring ``server::migrate::coerce_value`` (and
     ``rust-client::in_memory::coerce_value``). Returns the coerced value or
@@ -114,10 +120,9 @@ def _coerce_value(cast: Cast, v: Any) -> Any:
         if isinstance(v, (int, float)):
             return float(v)
         if isinstance(v, str):
-            try:
-                f = float(v)
-            except ValueError:
+            if _DECIMAL_TEXT.fullmatch(v) is None:
                 return None
+            f = float(v)
             if not math.isfinite(f):
                 return None
             return f

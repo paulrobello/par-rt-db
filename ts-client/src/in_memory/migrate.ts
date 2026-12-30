@@ -590,6 +590,10 @@ function castValidFor(cast: Cast, old: FieldTypeJson): boolean {
   }
 }
 
+/** The finite decimal texts the server's `str::parse::<f64>` reads: ASCII
+ *  digits, no blanks, hex or digit separators. */
+const DECIMAL_TEXT = /^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/;
+
 /** Pure TS coercion mirroring server `migrate::coerce_value`. Returns the
  *  coerced JSON value, or `undefined` when the value cannot be coerced under
  *  `cast` — the caller then substitutes a (coerced) default or raises a
@@ -608,7 +612,7 @@ function coerceValue(cast: Cast, v: unknown): unknown {
       return undefined;
     case "toNumber": {
       if (typeof v === "string") {
-        const n = Number(v);
+        const n = DECIMAL_TEXT.test(v) ? Number(v) : Number.NaN;
         return Number.isFinite(n) ? n : undefined;
       }
       if (typeof v === "number") return v;

@@ -1,0 +1,53 @@
+{
+  "name": "migrate-change-type-hex-text-rejected",
+  "$comment": "r2-clients-22: the server parses text with f64::from_str / the exact words true, 1, false, 0 and no trimming, so '0x10' does not convert under toNumber.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "s": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "s": "0x10"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "s",
+          "to": {
+            "type": "number"
+          },
+          "cast": "toNumber"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "s": "0x10"
+      }
+    ],
+    "unordered": true
+  }
+}

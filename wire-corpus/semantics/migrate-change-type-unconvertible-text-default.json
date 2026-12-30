@@ -1,0 +1,82 @@
+{
+  "name": "migrate-change-type-unconvertible-text-default",
+  "$comment": "r2-clients-22: the default replaces a text the cast refuses; a plain decimal still converts.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "s": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "s": " 2"
+    },
+    {
+      "s": "1.5"
+    },
+    {
+      "s": ".5e1"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "s",
+          "to": {
+            "type": "number"
+          },
+          "cast": "toNumber",
+          "default": "-7"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "s": {
+              "type": "number"
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "changeType",
+        "affectedRows": 3
+      }
+    ]
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "s": -7
+      },
+      {
+        "s": 1.5
+      },
+      {
+        "s": 5
+      }
+    ],
+    "unordered": true
+  }
+}

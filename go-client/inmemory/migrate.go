@@ -7,6 +7,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -602,7 +603,7 @@ func coerceValue(cast wire.Cast, value wire.JSONValue) wire.JSONValue {
 		case wire.CastToBoolean:
 			switch t := value.(type) {
 			case wire.String:
-				switch strings.ToLower(string(t)) {
+				switch string(t) {
 				case "true", "1":
 					return wire.Bool(true), nil
 				case "false", "0":
@@ -623,12 +624,15 @@ func coerceValue(cast wire.Cast, value wire.JSONValue) wire.JSONValue {
 	return out
 }
 
+// decimalText is the finite decimal texts the server's str::parse::<f64> reads:
+// ASCII digits, no blanks, hex or digit separators.
+var decimalText = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
 func strconvParseFloatStrict(s string) (float64, error) {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return 0, rtdberrors.New(rtdberrors.CodeInternal, "empty")
+	if !decimalText.MatchString(s) {
+		return 0, rtdberrors.New(rtdberrors.CodeInternal, "not numeric")
 	}
-	f, err := strconv.ParseFloat(trimmed, 64)
+	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || isInfOrNaN(f) {
 		return 0, rtdberrors.New(rtdberrors.CodeInternal, "not numeric")
 	}

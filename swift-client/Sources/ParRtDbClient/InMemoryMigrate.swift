@@ -921,6 +921,10 @@ func castValidFor(_ cast: Cast, _ old: FieldType) -> Bool {
     }
 }
 
+/// The finite decimal texts the server's `str::parse::<f64>` reads: ASCII
+/// digits, no blanks or hex (`Double(String)` alone reads both).
+private let decimalTextPattern = #"\A[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?\z"#
+
 // swiftlint:disable cyclomatic_complexity
 /// Pure coercion mirroring server `migrate::coerce_value` (migrate.ts
 /// `coerceValue`). Returns nil when the value cannot be coerced under `cast` —
@@ -940,7 +944,8 @@ func coerceValue(_ cast: Cast, _ value: JSONValue) -> JSONValue? {
     case .toNumber:
         switch value {
         case let .string(string):
-            guard let number = Double(string), number.isFinite else { return nil }
+            guard string.range(of: decimalTextPattern, options: .regularExpression) != nil,
+                  let number = Double(string), number.isFinite else { return nil }
             return jsonNumber(number)
         case let .int(int): return .int(int)
         case let .double(double): return .double(double)

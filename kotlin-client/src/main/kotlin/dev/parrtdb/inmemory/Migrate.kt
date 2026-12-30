@@ -239,6 +239,9 @@ private fun castValidFor(cast: Cast, old: FieldType): Boolean {
     }
 }
 
+/** The finite decimal texts the server's str::parse::<f64> reads: ASCII digits, no blanks or hex. */
+private val DECIMAL_TEXT = Regex("""[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?""")
+
 /** Pure coercion (server migrate::coerce_value): null when [value] cannot coerce under [cast]. */
 internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
     val prim = value as? JsonPrimitive
@@ -248,8 +251,7 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
             when {
                 prim == null -> null
                 prim.isString -> {
-                    val trimmed = prim.content.trim()
-                    val f = if (trimmed.isEmpty()) null else strictParseFloat(trimmed)
+                    val f = if (DECIMAL_TEXT.matches(prim.content)) prim.content.toDoubleOrNull() else null
                     if (f == null || f.isNaN() || f.isInfinite()) null else jsonNumberFromF64(f)
                 }
                 isJsonNumber(prim) -> value
@@ -268,7 +270,7 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
             when {
                 prim == null -> null
                 prim.isString ->
-                    when (prim.content.lowercase()) {
+                    when (prim.content) {
                         "true", "1" -> jsonBool(true)
                         "false", "0" -> jsonBool(false)
                         else -> null
