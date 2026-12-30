@@ -11,7 +11,8 @@ use crate::schema::{
     validate_value,
 };
 
-use crate::query::compile_filter_literal;
+use crate::auth::PrincipalCtx;
+use crate::query::{Query, compile_filter_literal, compile_query};
 use crate::value_expr::{Cast, ValueExpr};
 
 use super::index::indexes_reading;
@@ -231,7 +232,37 @@ fn plan_change_type(
     if let Some(fc) = t.constraints.get(field) {
         validate_constraints_entry(field, new_ty, fc)?;
     }
-    check_predicates_fit(t, table, field)
+    check_predicates_fit(t, table, field)?;
+    let authorize_reads = t
+        .authorize
+        .as_ref()
+        .is_some_and(|expr| filter_expr_references_field(expr, field));
+    if authorize_reads {
+        check_authorize_fits(schema, table, field)?;
+    }
+    Ok(())
+}
+
+/// A user scan compiles `authorize` against the field types, so a literal or
+/// marker that no longer fits would turn every scan into a 400. A sample user
+/// stands in for the markers.
+fn check_authorize_fits(schema: &SchemaDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let ctx = PrincipalCtx {
+        user_id: Some("sample".into()),
+        email: Some("sample@example.invalid".into()),
+        ..PrincipalCtx::bypass()
+    };
+    let scan = Query {
+        table: table.into(),
+        ..Query::default()
+    };
+    if compile_query("sample", schema, &scan, &ctx, false).is_ok() {
+        return Ok(());
+    }
+    Err(RtDbError::bad_request(format!(
+        "cannot change the type of field '{table}.{field}': the authorize predicate would no \
+         longer fit it (amend authorize first)"
+    )))
 }
 
 /// The applier rebuilds every partial index whose predicate reads a retyped

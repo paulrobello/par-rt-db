@@ -3056,3 +3056,37 @@ async fn change_type_that_makes_rows_collide_is_a_conflict_and_rolls_back() {
     }
     drop_db(&db).await;
 }
+
+#[tokio::test]
+async fn change_type_refuses_to_leave_authorize_unable_to_compile() {
+    let eq = serde_json::json!({"op":"eq","field":"n","value":"5"});
+    for predicate in [
+        eq.clone(),
+        serde_json::json!({"op":"in","field":"n","values":["5","6"]}),
+        serde_json::json!({"op":"not","expr":eq}),
+        serde_json::json!({"op":"eq","field":"n","value":{"$user":true}}),
+    ] {
+        let schema = serde_json::json!({"tables":{"a":{
+            "fields":{"n":{"type":"string"}},"indexes":[],"authorize":predicate}}});
+        let mut db = setup_db_with_schema(&schema.to_string()).await;
+        let err = commit_migration(
+            &mut db,
+            serde_json::json!([{"op":"changeType","table":"a","field":"n",
+                "to":{"type":"number"},"cast":"toNumber"}]),
+        )
+        .await
+        .expect_err("authorize would fail every scan");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::BadRequest,
+            "{err:?}"
+        );
+        assert_eq!(
+            err.message,
+            "cannot change the type of field 'a.n': the authorize predicate would no longer \
+             fit it (amend authorize first)",
+            "{predicate}"
+        );
+        drop_db(&db).await;
+    }
+}
