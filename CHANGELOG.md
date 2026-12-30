@@ -40,6 +40,7 @@ references in server entries are relative to `server/src/`.
 
 ### Security
 
+- **WebSocket ping and pong frames count toward the 200 frames per 10 s limit**, before and after `auth`. A client that flooded pings without reading the answers could grow server memory without logging in. Only the answer to a server ping now keeps an idle connection open. (`b6278959`)
 - **The OAuth poll cookie `rtdb-oauth-state` is a server-keyed HMAC of `state`**, and `GET /auth/login` no longer sets it. Knowing a `state` value was enough to collect the session token.
 - **`authorize` rules on point reads and writes compare by the declared field type**, as queries do. `int64` values compare as numbers (they compared as text, so forbidden rows could be read and changed), `5` equals `5.0`, and a null or absent field matches no operator, `neq` included. A rule using `$email` no longer fails every scan for a user without an email; the comparison matches nothing.
 - **A `fit=cover` image transform of an extreme-aspect source could abort the server** from one unauthenticated request. The source is now cropped first.

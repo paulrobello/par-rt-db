@@ -1115,7 +1115,7 @@ connection crosses one of these:
 | Limit | Value | Close code |
 | --- | --- | --- |
 | Frame size | 64 KB per frame | `4400` |
-| Frame rate | 200 frames per rolling 10 s window | `4400` |
+| Frame rate | 200 frames per rolling 10 s window, WebSocket ping and pong frames included | `4400` |
 | Malformed or out-of-order frame | — | `4400`. A malformed `mutate` with a string `mutId` and an object `txn` instead returns `mutateErr` and keeps the connection open. |
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
 | `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
