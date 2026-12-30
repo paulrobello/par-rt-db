@@ -1,10 +1,10 @@
 //! The `RunBulkDeleteStart`/`RunBulkDeleteChunk` arms: the background bulk
 //! delete (ARC-005). The start arm is the read-only id freeze; each chunk arm
 //! deletes exactly the ids it carries, skipping ids already gone (idempotent),
-//! and publishes through the four tap sites with `source = "bulk"`. Not
-//! forwardable (Stage 4c): a shadow replica's submit falls through to the
-//! local CONFLICT backstop — the honest "reach the owning replica" answer,
-//! same shape as the fire-and-forget arms.
+//! and publishes through the four tap sites with `source = "bulk"`. Both arms
+//! are forwarded from a non-owner to the lease owner (Stage 4c); the op and its
+//! driver stay on the replica that took the request. A resubmitted chunk is
+//! safe because ids already gone are skipped.
 
 use crate::committer::*;
 use std::collections::HashSet;
@@ -13,7 +13,7 @@ use std::collections::HashSet;
 /// `created_at, id` — stable across chunks) and the over-cap flag the HTTP
 /// handler maps to BadRequest. Public because integration tests exercise the
 /// over-cap branch by submitting the arm with a test-only tiny cap.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct BulkStartResult {
     pub ids: Vec<String>,
     pub matched_over_cap: bool,

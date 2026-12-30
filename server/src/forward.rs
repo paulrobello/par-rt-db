@@ -244,6 +244,21 @@ pub enum ForwardWrite {
         /// two must reject the write, not silently re-admit it).
         admission_epoch: i64,
     },
+    /// The id freeze of a bulk delete. Principal and admission epoch travel
+    /// verbatim, as for `Purge`.
+    BulkDeleteStart {
+        table: String,
+        filter: Option<crate::query::FilterExpr>,
+        principal: Box<PrincipalCtx>,
+        id_cap: usize,
+        admission_epoch: i64,
+    },
+    BulkDeleteChunk {
+        table: String,
+        ids: Vec<String>,
+        principal: Box<PrincipalCtx>,
+        admission_epoch: i64,
+    },
 }
 
 /// The owner's outcome for a forwarded write. Exactly one of `ok` / `error`
@@ -603,6 +618,52 @@ async fn execute_as_owner(
                 .ok()?;
             recv_forwarded(reply_rx).await.and_then(serialize_result)
         }
+        ForwardWrite::BulkDeleteStart {
+            table,
+            filter,
+            principal,
+            id_cap,
+            admission_epoch,
+        } => {
+            let (reply, reply_rx) = oneshot::channel();
+            committers
+                .submit_owned(
+                    db,
+                    CommitterRequest::RunBulkDeleteStart {
+                        table,
+                        filter,
+                        principal_ctx: *principal,
+                        id_cap,
+                        admission_epoch,
+                        reply,
+                    },
+                )
+                .await
+                .ok()?;
+            recv_forwarded(reply_rx).await.and_then(serialize_result)
+        }
+        ForwardWrite::BulkDeleteChunk {
+            table,
+            ids,
+            principal,
+            admission_epoch,
+        } => {
+            let (reply, reply_rx) = oneshot::channel();
+            committers
+                .submit_owned(
+                    db,
+                    CommitterRequest::RunBulkDeleteChunk {
+                        table,
+                        ids,
+                        principal,
+                        admission_epoch,
+                        reply,
+                    },
+                )
+                .await
+                .ok()?;
+            recv_forwarded(reply_rx).await.and_then(serialize_result)
+        }
     };
     match result {
         // ARC-016: the lease slipped away between our `is_owner` check and
@@ -916,6 +977,19 @@ mod tests {
                 ),
                 limit: 100,
                 confirm: Some("tok".into()),
+                admission_epoch: 7,
+            },
+            ForwardWrite::BulkDeleteStart {
+                table: "feed".into(),
+                filter: None,
+                principal: Box::new(PrincipalCtx::bypass()),
+                id_cap: 10,
+                admission_epoch: 7,
+            },
+            ForwardWrite::BulkDeleteChunk {
+                table: "feed".into(),
+                ids: vec!["a".into()],
+                principal: Box::new(PrincipalCtx::bypass()),
                 admission_epoch: 7,
             },
         ];

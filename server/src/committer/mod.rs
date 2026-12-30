@@ -760,6 +760,12 @@ impl Committers {
             CommitterRequest::RunPurge { reply, .. } => {
                 decode_or_internal::<PurgeResult>(value, reply)
             }
+            CommitterRequest::RunBulkDeleteStart { reply, .. } => {
+                decode_or_internal::<BulkStartResult>(value, reply)
+            }
+            CommitterRequest::RunBulkDeleteChunk { reply, .. } => {
+                decode_or_internal::<u64>(value, reply)
+            }
             CommitterRequest::RunRestoreSchema { reply, .. } => {
                 // ARC-004: same as migrate — invalidate for a lazy reload.
                 self.schemas.invalidate(db).await;
