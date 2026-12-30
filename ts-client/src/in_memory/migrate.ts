@@ -1071,10 +1071,11 @@ function applySetDefaultDirective(
   store: MigrationStore,
 ): { report: DirectiveReportJson; table?: string } {
   const t = migrateTable(planned, d.table);
-  if (!(d.field in t.fields)) {
+  const fieldType = t.fields[d.field];
+  if (!fieldType) {
     throw new RtDbError("BAD_REQUEST", `setDefault target '${d.table}.${d.field}' does not exist`);
   }
-  if (!validateValue(t.fields[d.field]!, d.value)) {
+  if (!validateValue(fieldType, d.value)) {
     throw new RtDbError(
       "SCHEMA_VIOLATION",
       `setDefault value for '${d.table}.${d.field}' does not match the field's declared type`,
