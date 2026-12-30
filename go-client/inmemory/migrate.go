@@ -91,6 +91,7 @@ func cloneTableDef(in *TableDef) *TableDef {
 	}
 	out.Indexes = append(out.Indexes, in.Indexes...)
 	for i := range out.Indexes {
+		out.Indexes[i].Fields = append([]string(nil), in.Indexes[i].Fields...)
 		if in.Indexes[i].Vector != nil {
 			v := *in.Indexes[i].Vector
 			v.FilterFields = append([]string(nil), in.Indexes[i].Vector.FilterFields...)

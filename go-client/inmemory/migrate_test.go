@@ -223,3 +223,22 @@ func TestMigrateEvalExprUnsupported(t *testing.T) {
 		t.Fatalf("got: %v", err)
 	}
 }
+
+func TestMigrateDryRunRenameLeavesTheInstalledSchema(t *testing.T) {
+	s := NewStore()
+	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("items", func(tb *dsl.TableBuilder) {
+			tb.Field("a", dsl.Str()).Index("by_a", "a")
+		})
+	})); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if _, err := ApplyMigration(s, []admin.Directive{admin.DirectiveRenameField{
+		Table: "items", From: "a", To: "b",
+	}}, true); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if got := s.SchemaSnapshot().Tables["items"].Indexes[0].Fields[0]; got != "a" {
+		t.Fatalf("dry run renamed the installed index field to %q", got)
+	}
+}
