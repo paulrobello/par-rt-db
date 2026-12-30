@@ -2911,3 +2911,25 @@ async fn rename_table_follows_id_references_inside_containers() {
     drop_db(&db).await;
 }
 
+// `t_x_pkey` is both a table name and the primary key index Postgres names for
+// table `x`.
+#[tokio::test]
+async fn rename_table_onto_another_tables_primary_key_index_name() {
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"x":{"fields":{"n":{"type":"string"}},"indexes":[]},
+            "other":{"fields":{"n":{"type":"string"}},"indexes":[]}}}"#,
+    )
+    .await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"renameTable","from":"other","to":"x_pkey"}]),
+    )
+    .await
+    .expect("renameTable onto x_pkey");
+    for table in ["x", "x_pkey"] {
+        try_insert(&db, table, serde_json::json!({"n":"1"}))
+            .await
+            .expect("insert");
+    }
+    drop_db(&db).await;
+}

@@ -311,6 +311,7 @@ async fn apply_rename_table(
     // table is recorded as touched so subscriptions re-run. A case-only
     // rename keeps every physical name.
     if pg_table(from) != pg_table(to) {
+        free_relation_name(tx, schema_name, &pg_table(to)).await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{schema_name}\".\"{}\" RENAME TO \"{}\"",
             pg_table(from),
@@ -353,6 +354,33 @@ async fn apply_rename_table(
         affected_rows: 0,
         ..Default::default()
     })
+}
+
+/// Tables and indexes share one namespace, and Postgres names a table's primary
+/// key index `t_<table>_pkey`, itself a legal table name. Nothing refers to the
+/// key by name, so an index holding `name` moves to `pk_<its oid>`.
+async fn free_relation_name(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    name: &str,
+) -> Result<(), RtDbError> {
+    let holder: Option<(String,)> = sqlx::query_as(
+        "SELECT c.oid::text FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace \
+         WHERE ns.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'",
+    )
+    .bind(schema_name)
+    .bind(name)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((oid,)) = holder {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER INDEX \"{schema_name}\".\"{name}\" RENAME TO \"pk_{oid}\""
+        )))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn apply_drop_field(
