@@ -69,6 +69,25 @@ pub(in crate::committer) async fn handle_mutate(
         && !txn_only_shrinks(&txn)
         && let Err(e) = ctx.quotas.enforce(&ctx.pool, &ctx.db, storage_cap).await
     {
+        // A retry of a write that committed still replays. Looked up only
+        // here, so an admitted write keeps its single round trip.
+        if let Some(key) = idempotency_key.as_deref() {
+            let payload_hash = crate::txn::idempotency_payload_hash(&txn)?;
+            match mutation_log::check(&ctx.pool, &ctx.db, key, &payload_hash).await? {
+                mutation_log::IdemLookup::Hit(results) => {
+                    return Ok(TxnOutcome {
+                        results,
+                        write_set: WriteSet::default(),
+                    });
+                }
+                mutation_log::IdemLookup::Mismatch => {
+                    return Err(crate::txn::idempotency_mismatch_error(
+                        caller_key.as_deref(),
+                    ));
+                }
+                mutation_log::IdemLookup::Absent => {}
+            }
+        }
         ctx.metrics
             .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Storage);
         return Err(e);
