@@ -1824,3 +1824,150 @@ async fn reset_running_preserves_external_leases() {
     .expect_err("generation-1 token must be stale after the re-claim");
     assert_eq!(err.code, ErrorCode::Conflict);
 }
+
+// ---------------------------------------------------------------------------
+// Claimed work: transient faults, cancel, lost lease, scoped external claims.
+
+use rtdb_server::committer::CommitterRequest;
+
+const WAIT: Duration = Duration::from_secs(120);
+const HOUR: i64 = 3_600_000;
+
+fn insert_n(n: i64) -> Transaction {
+    serde_json::from_value(serde_json::json!(
+        {"steps": [{"op": "insert", "table": "items", "doc": {"n": n}}]}
+    ))
+    .unwrap()
+}
+
+async fn row_json(pool: &PgPool, db: &str, table: &str, id: &str) -> serde_json::Value {
+    let row: Option<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT to_jsonb(t) FROM \"{}\".{table} t WHERE id = $1",
+        ddl::pg_schema(db)
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    row.unwrap_or_default()
+}
+
+async fn wait_row(
+    pool: &PgPool,
+    db: &str,
+    table: &str,
+    id: &str,
+    done: impl Fn(&serde_json::Value) -> bool,
+) {
+    let ok = crate::common::wait_until(WAIT, || async {
+        done(&row_json(pool, db, table, id).await)
+    })
+    .await;
+    assert!(ok, "{table}: {}", row_json(pool, db, table, id).await);
+}
+
+fn run_request(job: scheduler::ClaimedJob, admission_epoch: i64) -> CommitterRequest {
+    CommitterRequest::RunScheduled {
+        id: job.id,
+        kind: job.kind,
+        txn: Box::new(job.txn),
+        cron: job.cron,
+        every_ms: job.every_ms,
+        tz: job.tz,
+        due_at: job.due_at,
+        enqueuer: job.enqueuer,
+        enqueuer_token: job.enqueuer_token,
+        admission_epoch,
+    }
+}
+
+async fn add_job(pool: &PgPool, db: &str, kind: &str, due: i64, txn: &Transaction) -> String {
+    let every = (kind == "interval").then_some(HOUR);
+    scheduler::insert(
+        pool, db, kind, due, txn, None, every, None, false, None, None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_committer_without_the_lease_releases_claimed_work() {
+    use crate::common::cluster::{Cluster, ReplicaId};
+
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables":{
+        "items":{"fields":{"n":{"type":"number"}}}}}))
+    .unwrap();
+    let cluster = Cluster::two(schema).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    let b = cluster.replica(ReplicaId::B).state.clone();
+    let pool = b.pool.clone();
+    let db = cluster.db.as_str().to_string();
+    a.realtime
+        .committers
+        .mutate(&db, None, insert_n(0), PrincipalCtx::bypass())
+        .await
+        .unwrap();
+
+    let job = add_job(&pool, &db, "oneshot", db::now_ms() + HOUR, &insert_n(1)).await;
+    let spec = serde_json::from_value(serde_json::json!({"name": "w", "steps": [
+        {"sleepBeforeMs": HOUR, "txn": {"steps": [{"op": "insert", "table": "items",
+         "doc": {"n": 2}}]}}]}))
+    .unwrap();
+    let run = rtdb_server::workflows::insert(&pool, &db, &spec, None)
+        .await
+        .unwrap();
+    let epoch = db::admission_epoch(&pool).await.unwrap();
+    let claimed = scheduler::claim_due(&pool, &db, i64::MAX, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let row = rtdb_server::workflows::claim_due(&pool, &db, i64::MAX, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    b.realtime
+        .committers
+        .submit(&db, run_request(claimed, epoch))
+        .await
+        .unwrap();
+    b.realtime
+        .committers
+        .submit(
+            &db,
+            CommitterRequest::RunWorkflowAdvance {
+                row: Box::new(row),
+                admission_epoch: epoch,
+            },
+        )
+        .await
+        .unwrap();
+    wait_row(&pool, &db, "scheduled_txns", &job, |r| {
+        r["status"] == "pending"
+    })
+    .await;
+    wait_row(&pool, &db, "workflows", &run, |r| r["status"] == "pending").await;
+}
+
+#[tokio::test]
+async fn a_scheduler_that_loses_its_committer_releases_the_unsent_claims() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    for n in 0..3 {
+        add_job(&pool, &db, "oneshot", 1, &insert_n(n)).await;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(scheduler::run_scheduler(pool.clone(), db.to_string(), tx));
+    let claimed = crate::common::wait_until(WAIT, || async { rx.len() == 1 }).await;
+    assert!(claimed);
+    drop(rx);
+    tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    let running = scheduler::list(&pool, &db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.status == ScheduleStatus::Running)
+        .count();
+    // Only the job already in the channel went down with it.
+    assert_eq!(running, 1);
+}

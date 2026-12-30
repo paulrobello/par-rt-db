@@ -98,29 +98,37 @@ pub(super) async fn fence_refused(
     !matches!(fenced, Ok(Some(false) | None))
 }
 
-/// Delays before each later attempt to release a claimed row.
-const RELEASE_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
-
-/// Runs `release`, the write that returns a claimed row to `pending`. The fault
-/// that stopped the check may stop this write too, and a row left `running` is
-/// not claimed again before a restart, so a failure is retried off the
-/// committer turn. `release` must be guarded on `status = 'running'`.
-pub(super) async fn release_claim<F, Fut>(db: String, id: String, release: F)
+/// Runs `write`, the bookkeeping for a claimed row, with
+/// [`scheduler::write_claim`]'s retry. It goes to the shared pool: a lease
+/// connection that broke cannot carry it.
+pub(in crate::committer) async fn write_claim<F, Fut>(ctx: &CommitterCtx, id: &str, write: F)
 where
-    F: Fn() -> Fut + Send + 'static,
+    F: Fn(PgPool, String, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), RtDbError>> + Send,
 {
-    let Err(err) = release().await else {
-        return;
-    };
-    tracing::warn!(db, id, error = %err, "releasing a claimed row failed; retrying");
-    tokio::spawn(async move {
-        for secs in RELEASE_BACKOFF_SECS {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            if release().await.is_ok() {
-                return;
-            }
-        }
-        tracing::error!(db, id, "claimed row stays running until restart");
-    });
+    let (pool, db, row) = (ctx.read_pool.clone(), ctx.db.clone(), id.to_string());
+    scheduler::write_claim(
+        ctx.read_pool.clone(),
+        ctx.db.clone(),
+        id.to_string(),
+        ctx.lease_lost.clone(),
+        move || write(pool.clone(), db.clone(), row.clone()),
+    )
+    .await;
+}
+
+/// Returns a claimed job to `pending`, untouched.
+pub(in crate::committer) async fn release_job(ctx: &CommitterCtx, id: &str) {
+    write_claim(ctx, id, |pool, db, id| async move {
+        scheduler::release_claimed(&pool, &db, &id).await
+    })
+    .await;
+}
+
+/// Returns a claimed workflow run to `pending`, untouched.
+pub(in crate::committer) async fn release_run(ctx: &CommitterCtx, id: &str) {
+    write_claim(ctx, id, |pool, db, id| async move {
+        crate::workflows::release_claimed(&pool, &db, &id).await
+    })
+    .await;
 }

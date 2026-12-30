@@ -2,7 +2,7 @@
 
 use crate::committer::*;
 
-use super::recheck::{Refire, fence_refused, release_claim, token_principal};
+use super::recheck::{Refire, fence_refused, release_run, token_principal, write_claim};
 use super::workflow::failed_outcome;
 
 /// What the advance loop does after a step handler returns.
@@ -168,10 +168,8 @@ const RECHECK_RETRY_MS: u64 = 5_000;
 async fn defer(ctx: &CommitterCtx, row: &crate::workflows::WorkflowRow, err: &RtDbError) {
     tracing::warn!(db = %ctx.db, id = %row.id, error = %err, "workflow pre-step check failed");
     let gate = next_gate(now_ms(), RECHECK_RETRY_MS);
-    let (pool, db, run) = (ctx.pool.clone(), ctx.db.clone(), row.id.clone());
-    release_claim(ctx.db.clone(), row.id.clone(), move || {
-        let (pool, db, run) = (pool.clone(), db.clone(), run.clone());
-        async move { crate::workflows::set_pending(&pool, &db, &run, gate).await }
+    write_claim(ctx, &row.id, move |pool, db, id| async move {
+        crate::workflows::set_pending(&pool, &db, &id, gate).await
     })
     .await;
 }
@@ -405,12 +403,7 @@ async fn advance_txn_step(
             release_or_continue(ctx, row, now).await
         }
         Err(err) if fence_refused(ctx, &err, run.admission_epoch).await => {
-            let (pool, db, id) = (ctx.pool.clone(), ctx.db.clone(), row.id.clone());
-            release_claim(ctx.db.clone(), row.id.clone(), move || {
-                let (pool, db, id) = (pool.clone(), db.clone(), id.clone());
-                async move { crate::workflows::release_claimed(&pool, &db, &id).await }
-            })
-            .await;
+            release_run(ctx, &row.id).await;
             Ok(Flow::Return)
         }
         Err(err) => {

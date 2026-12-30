@@ -12,6 +12,8 @@ use crate::dsl::StepTableExt;
 use crate::error::RtDbError;
 use crate::protocol::{ScheduleKind, ScheduleStatus, ScheduleWhen};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Parses a cron expression with a superset of the grammar croner 2.x accepted
 /// by default: exactly 5 fields (croner 4's default would also accept 6-field
@@ -1473,6 +1475,82 @@ pub async fn reschedule_recurring_error(
     Ok(())
 }
 
+/// Delays before the first later attempts; the last one repeats.
+const WRITE_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
+
+/// Runs `write`, the bookkeeping that takes a claimed row out of `running`. The
+/// fault that stopped the fire may stop this write too, and a row left
+/// `running` is not claimed again before a restart, so a failure is retried off
+/// the caller's turn until it succeeds, the database is gone, or this replica
+/// loses the lease it held when the retry began. `write` must be guarded on
+/// `status = 'running'`.
+pub(crate) async fn write_claim<F, Fut>(
+    pool: PgPool,
+    db: String,
+    id: String,
+    lease_lost: Option<Arc<AtomicBool>>,
+    write: F,
+) where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), RtDbError>> + Send,
+{
+    let Err(err) = write().await else {
+        return;
+    };
+    tracing::warn!(db, id, error = %err, "writing a claimed row failed; retrying");
+    let lost = move || {
+        lease_lost
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
+    let lost_at_start = lost();
+    tokio::spawn(async move {
+        let mut step = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(WRITE_BACKOFF_SECS[step])).await;
+            step = (step + 1).min(WRITE_BACKOFF_SECS.len() - 1);
+            if !lost_at_start && lost() {
+                tracing::warn!(db, id, "lease lost; the new owner recovers the claimed row");
+                return;
+            }
+            if write().await.is_ok()
+                || matches!(crate::db::database_exists(&pool, &db).await, Ok(false))
+            {
+                return;
+            }
+        }
+    });
+}
+
+/// Gives back a claim the committer never accepted.
+async fn release_unsent(pool: &PgPool, db: &str, req: CommitterRequest) {
+    match req {
+        CommitterRequest::RunScheduled { id, .. } => release_job(pool, db, id).await,
+        CommitterRequest::RunWorkflowAdvance { row, .. } => release_run(pool, db, row.id).await,
+        _ => {}
+    }
+}
+
+/// [`release_claimed`] with [`write_claim`]'s retry.
+async fn release_job(pool: &PgPool, db: &str, id: String) {
+    let (p, d, job) = (pool.clone(), db.to_string(), id.clone());
+    write_claim(pool.clone(), db.to_string(), id, None, move || {
+        let (p, d, job) = (p.clone(), d.clone(), job.clone());
+        async move { release_claimed(&p, &d, &job).await }
+    })
+    .await;
+}
+
+/// `workflows::release_claimed` with [`write_claim`]'s retry.
+async fn release_run(pool: &PgPool, db: &str, id: String) {
+    let (p, d, run) = (pool.clone(), db.to_string(), id.clone());
+    write_claim(pool.clone(), db.to_string(), id, None, move || {
+        let (p, d, run) = (p.clone(), d.clone(), run.clone());
+        async move { crate::workflows::release_claimed(&p, &d, &run).await }
+    })
+    .await;
+}
+
 use tokio::sync::mpsc::Sender;
 use tokio::time::Duration;
 
@@ -1707,7 +1785,8 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                         Vec::new()
                     }
                 };
-            for job in claimed {
+            let mut jobs = claimed.into_iter();
+            while let Some(job) = jobs.next() {
                 let req = CommitterRequest::RunScheduled {
                     id: job.id,
                     kind: job.kind,
@@ -1720,9 +1799,13 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     enqueuer_token: job.enqueuer_token,
                     admission_epoch,
                 };
-                if committer_tx.send(req).await.is_err() {
+                if let Err(unsent) = committer_tx.send(req).await {
                     // Committer task is gone; this scheduler is now useless.
                     tracing::warn!(db = %db, "scheduler: committer channel closed, exiting");
+                    release_unsent(&pool, &db, unsent.0).await;
+                    for job in jobs {
+                        release_job(&pool, &db, job.id).await;
+                    }
                     return;
                 }
             }
@@ -1758,13 +1841,18 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     Vec::new()
                 }
             };
-            for row in claimed_wf {
+            let mut rows = claimed_wf.into_iter();
+            while let Some(row) = rows.next() {
                 let req = CommitterRequest::RunWorkflowAdvance {
                     row: Box::new(row),
                     admission_epoch,
                 };
-                if committer_tx.send(req).await.is_err() {
+                if let Err(unsent) = committer_tx.send(req).await {
                     tracing::warn!(db = %db, "scheduler: committer channel closed, exiting");
+                    release_unsent(&pool, &db, unsent.0).await;
+                    for row in rows {
+                        release_run(&pool, &db, row.id).await;
+                    }
                     return;
                 }
             }

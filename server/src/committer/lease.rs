@@ -2,6 +2,7 @@
 //! key, the lease acquisition, and the CONFLICT reply a SHADOW committer gives
 //! a write it must not execute.
 
+use super::arms::recheck::{release_job, release_run};
 use super::*;
 
 /// Stable advisory-lock key for `db`'s ownership lease (ENH-022 Stage 4,
@@ -177,9 +178,9 @@ pub(in crate::committer) async fn verify_lease(conn: &mut sqlx::PgConnection, db
 
 /// Replies OVERLOADED (lease contested, RT-041) to a write arm that reached
 /// a SHADOW (non-owner)
-/// committer (ENH-022 Stage 4). Fire-and-forget arms have no reply — the
-/// shadow runs no scheduler/reaper pollers, so those only arrive from a
-/// submit racing the takeover; log loudly instead.
+/// committer (ENH-022 Stage 4). Fire-and-forget arms have no reply: they come
+/// from a scheduler that outlived its lease, so the row it claimed goes back
+/// to `pending` for the owner to claim. A reaper sweep claims nothing.
 pub(in crate::committer) async fn reply_ownership_conflict(
     ctx: &CommitterCtx,
     req: CommitterRequest,
@@ -221,13 +222,16 @@ pub(in crate::committer) async fn reply_ownership_conflict(
         CommitterRequest::Quiesce { reply } => {
             let _ = reply.send(Err(err));
         }
-        CommitterRequest::RunScheduled { .. }
-        | CommitterRequest::RunReaper { .. }
-        | CommitterRequest::RunWorkflowAdvance { .. } => {
-            tracing::warn!(
-                db = %ctx.db,
-                "ownership conflict on a fire-and-forget write arm"
-            );
+        CommitterRequest::RunScheduled { id, .. } => {
+            tracing::warn!(db = %ctx.db, id, "scheduled job reached a non-owner; released");
+            release_job(ctx, &id).await;
+        }
+        CommitterRequest::RunWorkflowAdvance { row, .. } => {
+            tracing::warn!(db = %ctx.db, id = %row.id, "workflow reached a non-owner; released");
+            release_run(ctx, &row.id).await;
+        }
+        CommitterRequest::RunReaper { .. } => {
+            tracing::warn!(db = %ctx.db, "ownership conflict on a reaper sweep");
         }
         CommitterRequest::Subscribe { .. } | CommitterRequest::Shutdown => {}
     }

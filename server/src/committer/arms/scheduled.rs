@@ -2,7 +2,7 @@
 
 use crate::committer::*;
 
-use super::recheck::{Refire, fence_refused, release_claim, token_principal};
+use super::recheck::{Refire, fence_refused, release_job, token_principal, write_claim};
 
 /// Executes one claimed scheduled job through the normal write path and
 /// finalizes its row. Best-effort finalize: the txn has already committed +
@@ -198,12 +198,7 @@ pub(in crate::committer) async fn handle_scheduled(
             }
         }
         Err(err) if fence_refused(ctx, &err, admission_epoch).await => {
-            let (pool, db, job) = (ctx.pool.clone(), ctx.db.clone(), id.clone());
-            release_claim(ctx.db.clone(), id.clone(), move || {
-                let (pool, db, job) = (pool.clone(), db.clone(), job.clone());
-                async move { scheduler::release_claimed(&pool, &db, &job).await }
-            })
-            .await;
+            release_job(ctx, &id).await;
         }
         Err(err) => {
             // Execution failed (precondition/step error). No retry (see spec):
@@ -258,10 +253,8 @@ const RECHECK_RETRY_MS: i64 = 5_000;
 async fn defer(ctx: &CommitterCtx, id: &str, err: &RtDbError) {
     tracing::warn!(db = %ctx.db, id, error = %err, "scheduled job pre-fire check failed");
     let due_at = now_ms().saturating_add(RECHECK_RETRY_MS);
-    let (pool, db, job) = (ctx.pool.clone(), ctx.db.clone(), id.to_string());
-    release_claim(ctx.db.clone(), id.to_string(), move || {
-        let (pool, db, job) = (pool.clone(), db.clone(), job.clone());
-        async move { scheduler::defer_claimed(&pool, &db, &job, due_at).await }
+    write_claim(ctx, id, move |pool, db, id| async move {
+        scheduler::defer_claimed(&pool, &db, &id, due_at).await
     })
     .await;
 }
