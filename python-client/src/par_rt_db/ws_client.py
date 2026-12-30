@@ -901,7 +901,7 @@ class RtDbClient:
             self._retry_subscribe(sub)
             return
         self._cancel_retry(sub)
-        sub.error = RtDbError.from_envelope(msg.error.model_dump())
+        sub.error = RtDbError.from_envelope(msg.error.model_dump(by_alias=True))
         # The shape is dead: drop it so a reconnect never re-subscribes it.
         self._subs_by_key.pop(sub.key, None)
         self._subs_by_id.pop(sub.query_id, None)
@@ -1150,7 +1150,7 @@ class RtDbClient:
     def _on_mutate_err(self, msg: Any) -> None:
         mp = self._pending_mut.pop(msg.mut_id, None)
         if mp is not None and not mp.future.done():
-            mp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+            mp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump(by_alias=True)))
         self._revert_overlays_for(msg.mut_id)
 
     def _on_sched(self, msg: Any) -> None:
@@ -1163,12 +1163,14 @@ class RtDbClient:
         elif tag == "listSchedulesOk":
             sp.future.set_result(list(msg.schedules))
         elif tag == "scheduleErr":
-            sp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+            sp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump(by_alias=True)))
         elif tag == "scheduleAck":
             if msg.ok:
                 sp.future.set_result(True)
             elif msg.error is not None:
-                sp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+                sp.future.set_exception(
+                    RtDbError.from_envelope(msg.error.model_dump(by_alias=True))
+                )
             else:
                 # Bare ok:false = unknown/terminal job id: a no-op, not a
                 # failure. The server sends no error envelope for a legit
@@ -1188,12 +1190,14 @@ class RtDbClient:
         elif tag == "startWorkflowErr":
             # Also carries listWorkflows failures — the server types list
             # errors as this frame (no distinct list-error frame exists).
-            wp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+            wp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump(by_alias=True)))
         elif tag == "workflowAck":
             if msg.ok:
                 wp.future.set_result(True)
             elif msg.error is not None:
-                wp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+                wp.future.set_exception(
+                    RtDbError.from_envelope(msg.error.model_dump(by_alias=True))
+                )
             else:
                 # Bare ok:false = unknown/terminal run: a no-op, not a failure.
                 # The server sends no error envelope for a legit no-op cancel
@@ -1332,7 +1336,7 @@ class RtDbClient:
         rm = self._presence_by_room.get(msg.room)
         if rm is None:
             return
-        rm.error = RtDbError.from_envelope(msg.error.model_dump())
+        rm.error = RtDbError.from_envelope(msg.error.model_dump(by_alias=True))
         if rm.confirmed:
             # The membership stands (a rate-limited update, say): report only.
             _logger.warning("ws presence error for room %s: %s", rm.room, rm.error)
@@ -1440,7 +1444,7 @@ class RtDbClient:
             return
         # Terminal: dropped from the registry so a reconnect never re-subscribes.
         feed.closed = True
-        feed.queue.put_nowait(RtDbError.from_envelope(msg.error.model_dump()))
+        feed.queue.put_nowait(RtDbError.from_envelope(msg.error.model_dump(by_alias=True)))
 
     def _reject_inflight(self, reason: str) -> None:
         # Only in-flight (sent) entries die on a reconnectable drop; queued

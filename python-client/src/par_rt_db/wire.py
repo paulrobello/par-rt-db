@@ -29,7 +29,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic_core.core_schema import SerializerFunctionWrapHandler
+from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
 
 def to_camel(name: str) -> str:
@@ -1061,17 +1061,27 @@ class PresenceMember(_Camel):
 # still raises ``pydantic.ValidationError`` from ``TypeAdapter`` — tolerance of
 # a forward-compatible/unknown frame is implemented by the caller
 # (``ws_client._read_loop``), not by this type, matching the other four clients.
-# Embedded errors are the ``{code, message}`` envelope (a small
+# Embedded errors are the ``{code, message, retryAfter?}`` envelope (a small
 # ``_ErrorEnvelope`` model), not ``RtDbError`` (which is an Exception).
 # ``queryUpdate.result`` and ``mutateOk.results[]`` are opaque JSON (``object`` /
 # ``list[object]``); the untagged ``QueryResult`` parsing happens in Task 9.
 
 
 class _ErrorEnvelope(_Camel):
-    """The ``{code, message}`` body embedded in WS error frames."""
+    """The ``{code, message, retryAfter?}`` body embedded in WS error frames."""
 
     code: str
     message: str
+    retry_after: int | None = Field(default=None, alias="retryAfter")
+
+    @model_serializer(mode="wrap")
+    def _drop_retry_after(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, Any]:
+        out = handler(self)
+        if self.retry_after is None:
+            out.pop("retryAfter" if info.by_alias else "retry_after", None)
+        return out
 
 
 class BatchMutateOutcome(_Camel):

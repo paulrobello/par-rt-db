@@ -15,7 +15,7 @@ data class ErrorEnvelope(val code: String, val message: String, val retryAfter: 
         jsonObj(
             "code" to jsonStr(code),
             "message" to jsonStr(message),
-            "retryAfter" to retryAfter?.let { jsonNum(it) },
+            "retryAfter" to retryAfter?.let { if (it % 1.0 == 0.0) jsonNum(it.toLong()) else jsonNum(it) },
         )
 
     companion object {

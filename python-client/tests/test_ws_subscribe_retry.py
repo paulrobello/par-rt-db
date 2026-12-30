@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from par_rt_db.errors import ErrorCode, RtDbError
+from par_rt_db.mutation import Mutation
 
 from .test_ws_review_r8 import Clock, build, frames, q, settle, up
 from .test_ws_routing import FakeConn
@@ -98,5 +99,27 @@ async def test_a_reconnect_during_the_backoff_subscribes_once():
         await second.deliver('{"type":"authOk","user":{"kind":"machine"}}')
         await clock.advance(30.0)
         assert len(frames(second, "subscribe")) == 1
+    finally:
+        await client.close()
+
+
+async def test_a_rate_limited_answer_with_retry_after_is_retried_and_settles_a_call():
+    client, clock, conn, _ = await make()
+    try:
+        client.subscribe(q(1))
+        call = asyncio.create_task(client.mutate(Mutation.builder().insert("t", {}).build()))
+        await settle()
+        envelope = {"code": "RATE_LIMITED", "message": "x", "retryAfter": 7}
+        await conn.deliver(
+            json.dumps({"type": "subscribeErr", "queryId": "sub-1", "error": envelope})
+        )
+        await clock.advance(0.5)
+        assert len(frames(conn, "subscribe")) == 2
+        mut_id = frames(conn, "mutate")[0]["mutId"]
+        await conn.deliver(json.dumps({"type": "mutateErr", "mutId": mut_id, "error": envelope}))
+        with pytest.raises(RtDbError) as e:
+            await asyncio.wait_for(call, 60)
+        assert e.value.code == ErrorCode.RATE_LIMITED
+        assert e.value.retry_after == 7
     finally:
         await client.close()
