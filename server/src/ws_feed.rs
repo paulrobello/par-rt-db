@@ -226,6 +226,7 @@ async fn stream(
             )));
         }
         let full = page.more;
+        let (page_tables, page_blocked) = (effective.clone(), nothing_allowed);
         let last = page.ops.last().map(|op| op.seq);
         // RT-076: re-read the allowlist AFTER the page read, so any op still in
         // the page was committed before this read and a narrowing that
@@ -264,7 +265,7 @@ async fn stream(
         if !ops.is_empty() || (!confirmed && !full) {
             let frame = ServerMessage::FeedEvents {
                 feed_id: req.feed_id.clone(),
-                feed_epoch: head_now.log_id,
+                feed_epoch: head_now.log_id.clone(),
                 ops,
                 head: last.map_or(head_now.seq, |seq| head_now.seq.max(seq)),
             };
@@ -283,6 +284,12 @@ async fn stream(
         }
         if full || truncated {
             continue;
+        }
+        // The log was read to `head_now` for this table set, so a quiet
+        // feed's cursor moves with it and a trim cannot overtake it. Not when
+        // the set changed: a newly added table's ops were not looked for.
+        if !page_blocked && !nothing_allowed && page_tables == effective {
+            cursor = cursor.max(head_now.seq);
         }
         tokio::select! {
             r = wake.recv() => {
