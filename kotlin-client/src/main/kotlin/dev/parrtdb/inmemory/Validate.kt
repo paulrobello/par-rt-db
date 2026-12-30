@@ -245,7 +245,13 @@ fun stampTtlDefault(table: TableDef, doc: JsonObject, now: Long): JsonObject {
     val ttl = table.ttl ?: return doc
     val dur = ttl.defaultDurationMs ?: return doc
     if (doc.containsKey(ttl.field)) return doc
-    return doc.with(ttl.field, jsonNum((now + dur).toString()))
+    // Saturate like the server; an int64 field takes the decimal-string wire form.
+    val sum = now + dur
+    val expiresAt = if (dur > 0 && sum < now) Long.MAX_VALUE else sum
+    var ty = table.fields[ttl.field]
+    while (ty?.kind == "optional") ty = ty.inner
+    val value = if (ty?.kind == "int64") JsonPrimitive(expiresAt.toString()) else jsonNum(expiresAt.toString())
+    return doc.with(ttl.field, value)
 }
 
 /** Stamps the table's updatedAtField with [now], overwriting any client-supplied value. */

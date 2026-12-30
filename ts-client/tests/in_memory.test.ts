@@ -4605,3 +4605,21 @@ describe("validateFilter: total value cap", () => {
     expect(() => validateFilter(over, table)).toThrowError("filter: at most 60000 values in total");
   });
 });
+
+describe("InMemoryRtDbClient — int64 ttl default", () => {
+  it("stamps a decimal string capped at the int64 maximum", async () => {
+    const c = new InMemoryRtDbClient({ now: () => 1000 });
+    c.pushSchema({
+      tables: {
+        t: {
+          fields: { at: { type: "int64" } },
+          indexes: [{ name: "by_at", fields: ["at"] }],
+          ttl: { field: "at", defaultDurationMs: 1e19 },
+        },
+      },
+    });
+    await c.mutate({ steps: [{ op: "insert", table: "t", doc: {} }] });
+    const docs = (await c.query({ json: { table: "t" } })) as { at: unknown }[];
+    expect(docs[0].at).toBe("9223372036854775807");
+  });
+});
