@@ -11,8 +11,10 @@ use crate::schema::{
     validate_value,
 };
 
+use crate::query::compile_filter_literal;
 use crate::value_expr::{Cast, ValueExpr};
 
+use super::index::indexes_reading;
 use super::{CondSource, Directive, ExprSource};
 
 /// Validates `directives` against `old`, folding each into a working copy of
@@ -229,7 +231,28 @@ fn plan_change_type(
     if let Some(fc) = t.constraints.get(field) {
         validate_constraints_entry(field, new_ty, fc)?;
     }
-    Ok(())
+    check_predicates_fit(t, table, field)
+}
+
+/// The applier rebuilds every partial index whose predicate reads a retyped
+/// field, so each predicate's literals must fit the new type.
+fn check_predicates_fit(t: &TableDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let unfit: Vec<&str> = indexes_reading(t, &[field])
+        .into_iter()
+        .filter(|ix| {
+            ix.r#where
+                .as_ref()
+                .is_some_and(|pred| compile_filter_literal(pred, t).is_err())
+        })
+        .map(|ix| ix.name.as_str())
+        .collect();
+    if unfit.is_empty() {
+        return Ok(());
+    }
+    Err(RtDbError::bad_request(format!(
+        "drop index '{}' before changing the type of field '{table}.{field}'",
+        unfit.join("', '")
+    )))
 }
 
 fn plan_drop_field(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(), RtDbError> {

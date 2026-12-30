@@ -718,6 +718,11 @@ async fn apply_change_type(
     fx.log
         .capture(tx, schema_name, table, old_table, &ids)
         .await?;
+    // A partial predicate was built for the old type: Postgres would re-parse
+    // its literal against the recast column, or keep comparing the text.
+    for ix in indexes_reading(old_table, &[field]) {
+        drop_btree_index(tx, schema_name, table, &ix.name).await?;
+    }
     for id in &ids {
         let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(sqlx::AssertSqlSafe(
             format!("SELECT doc->'{field}' FROM \"{schema_name}\".\"{t}\" WHERE id = $1"),
@@ -804,6 +809,10 @@ async fn apply_change_type(
     if !dependents.is_empty() {
         restamp_computed_fields(tx, schema_name, &t, table, derived, &dependents, &ids).await?;
         recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
+    }
+    let new_table = table_def(derived, table)?;
+    for ix in indexes_reading(new_table, &[field]) {
+        create_btree_index(tx, schema_name, table, new_table, ix).await?;
     }
     fx.touched.insert(table.to_string());
     push_ops(&mut fx.ops, table, &ids, OpKind::Patch);
