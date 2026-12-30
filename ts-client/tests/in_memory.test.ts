@@ -2201,25 +2201,23 @@ describe("InMemoryRtDbClient — int64 index", () => {
     expect((lt as Array<{ kind: string }>).map((d) => d.kind)).toEqual(["c"]); // 3
   });
 
-  it("distinct returns unique int64 values as decimal strings in string order (RT-014)", async () => {
+  it("distinct returns unique int64 values as decimal strings in numeric order (RT-014)", async () => {
     const c = newClient();
     await seed(c);
     // Add a duplicate ts to confirm distinct collapses by string equality.
     await c.mutate(mutation().insert("events", { ts: "20", kind: "d" }).build());
 
     // RT-014: the server projects DISTINCT over an int64 field to its
-    // decimal-string form (`to_jsonb(col)::text`), so the result sorts
-    // lexicographically — "100" < "20" < "3" — not by the int8 column's
-    // numeric order.
+    // decimal-string form, ordered by the int8 column: 3, 20, 100.
     const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
-    expect(values).toEqual(["100", "20", "3"]);
+    expect(values).toEqual(["3", "20", "100"]);
   });
 
   it("distinct matches the corpus decimal-string convention past 2^53 (RT-014)", async () => {
     const c = newClient();
     // wire-corpus/semantics/distinct-int64-string-convention.json: values
-    // past 2^53 keep their exact digits as decimal strings, ordered by the
-    // projected string form.
+    // past 2^53 keep their exact digits as decimal strings, ordered as
+    // numbers.
     for (const [ts, kind] of [
       ["1", "a"],
       ["9007199254740993", "b"],
@@ -2231,10 +2229,9 @@ describe("InMemoryRtDbClient — int64 index", () => {
     expect(values).toEqual(["1", "9007199254740993", "9223372036854775807"]);
   });
 
-  it("distinct sorts int64 values lexicographically, not numerically (RT-014)", async () => {
+  it("distinct sorts int64 values numerically, not lexicographically (RT-014)", async () => {
     const c = newClient();
-    // "10" < "3" < "9" bytewise; the int8 column's numeric order would be
-    // 3 < 9 < 10.
+    // Bytewise order would be "10", "3", "9".
     for (const [ts, kind] of [
       ["3", "a"],
       ["10", "b"],
@@ -2243,7 +2240,7 @@ describe("InMemoryRtDbClient — int64 index", () => {
       await c.mutate(mutation().insert("events", { ts, kind }).build());
     }
     const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
-    expect(values).toEqual(["10", "3", "9"]);
+    expect(values).toEqual(["3", "9", "10"]);
   });
 
   it("eq matches an int64 by decimal-string equality", async () => {

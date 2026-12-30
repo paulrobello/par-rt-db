@@ -49,12 +49,9 @@ private func expectOutOfRange(_ body: () throws -> Void) {
 }
 
 struct RT014TerminalGuardTests {
-    /// Mirrors corpus `distinct-int64-string-convention`: distinct over an
-    /// int64 index returns decimal strings, ordered lexicographically (the
-    /// server's ORDER BY runs over the jsonb string projection). The 3/20
-    /// pair separates the lexicographic domain from int64-numeric
-    /// ("20" < "3" as strings).
-    @Test func int64DistinctIsDecimalStringsOrderedLexicographically() throws {
+    /// Distinct over an int64 index returns decimal strings, ordered as
+    /// numbers. The 3/20 pair separates that from string order.
+    @Test func int64DistinctIsDecimalStringsOrderedNumerically() throws {
         let client = makeClient()
         try client.pushSchema(makeEventsSchema())
         _ = try client.mutate(Transaction(steps: [
@@ -68,7 +65,7 @@ struct RT014TerminalGuardTests {
         #expect(
             try client.query(Query(table: "events", index: "by_ts", distinct: true))
                 == .array([
-                    .string("1"), .string("20"), .string("3"),
+                    .string("1"), .string("3"), .string("20"),
                     .string("9007199254740993"), .string("9223372036854775807")
                 ])
         )

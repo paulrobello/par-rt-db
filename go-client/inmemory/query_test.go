@@ -419,7 +419,7 @@ func TestQueryDistinctInt64DecimalStringConvention(t *testing.T) {
 		Eq:       []wire.JSONValue{wire.String("b")},
 		Distinct: true})
 	want := wire.Array{
-		wire.String("1"), wire.String("20"), wire.String("3"),
+		wire.String("1"), wire.String("3"), wire.String("20"),
 		wire.String("9007199254740993"), wire.String("9223372036854775807"),
 	}
 	if !jsonEq(v, want) {

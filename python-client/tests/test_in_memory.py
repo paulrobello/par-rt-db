@@ -1857,13 +1857,12 @@ def test_distinct_int64_values_are_decimal_strings_in_string_order() -> None:
     assert v == ["1", "9007199254740993", "9223372036854775807"]
 
 
-def test_distinct_int64_sorts_lexicographically_not_numerically() -> None:
-    # "10" < "3" < "9" bytewise; the int8 column's numeric order would be
-    # 3 < 9 < 10.
+def test_distinct_int64_sorts_numerically_not_lexicographically() -> None:
+    # Bytewise order would be "10", "3", "9".
     c = _int64_events_client()
     _seed_int64_events(c, [("3", "a"), ("10", "b"), ("9", "c")])
     v = c.run_query(TableQuery("events").with_index("by_ts").distinct().build())
-    assert v == ["10", "3", "9"]
+    assert v == ["3", "9", "10"]
 
 
 def test_distinct_empty_matching_set_returns_empty_list() -> None:
