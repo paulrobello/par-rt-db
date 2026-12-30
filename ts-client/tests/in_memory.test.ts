@@ -2935,8 +2935,14 @@ describe("InMemoryRtDbClient — migrate", () => {
     const c = newClient();
     await c.mutate(mutation().insert("items", { name: "a", status: "todo", order: 1 }).build());
 
-    const res = c.migrate(new Migration().dropField("items", "status").build());
-    expect(res.directives).toEqual([{ op: "dropField", affectedRows: 1 }]);
+    const res = c.migrate(
+      new Migration()
+        .dropIndex("items", "by_status")
+        .dropIndex("items", "by_status_and_order")
+        .dropField("items", "status")
+        .build(),
+    );
+    expect(res.directives.at(-1)).toEqual({ op: "dropField", affectedRows: 1 });
     expect(res.schema.tables.items.fields).not.toHaveProperty("status");
 
     const docs = await c.query(api.items.query().collect());
