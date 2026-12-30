@@ -97,7 +97,7 @@ pub(super) fn build_dependencies(
     // consumers — and cloned into `Runtime` (for the backup paths) and
     // `CommitterConfig` (for the DDL arms).
     let schema_gate = Arc::new(if config.multi_instance.enabled {
-        schema_gate::SchemaGate::for_replicas(&pool)
+        schema_gate::SchemaGate::for_replicas(pool)
     } else {
         schema_gate::SchemaGate::new()
     });
