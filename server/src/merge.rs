@@ -362,6 +362,8 @@ impl MergeScope {
 }
 
 /// Anon→real merge, crash-safe by ordering (spec §"Merge order"):
+/// 0. the enqueuer of scheduled jobs and workflow runs, per db, before the
+///    re-stamp so it catches rows a job wrote under the old identity;
 /// 1. document re-stamps per db, each inside that db's committer turn. A db
 ///    with nothing of the anon user's and no running committer is not
 ///    submitted, so no committer is started for it;
@@ -412,15 +414,22 @@ pub async fn merge_users(
     // Guard: the target must exist before anything is restamped. Restamping to
     // an unknown id commits per db and leaves the docs owned by a principal
     // that can never authenticate (RT-236).
-    let target: Option<(String,)> = sqlx::query_as("SELECT id FROM rtdb_auth.users WHERE id = $1")
-        .bind(real_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    if target.is_none() {
+    let target: Option<(Option<String>, bool)> =
+        sqlx::query_as("SELECT email, anonymous FROM rtdb_auth.users WHERE id = $1")
+            .bind(real_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((email, anonymous)) = target else {
         return Err(RtDbError::not_found(
             "target user not found; refusing merge",
         ));
-    }
+    };
+    // The identity the anon user's jobs and runs fire as from now on.
+    let enqueuer = crate::auth::EnqueuerIdentity {
+        user_id: real_id.to_string(),
+        email,
+        anonymous,
+    };
 
     let mut report = MergeReport::default();
     let mut dbs = crate::db::list_databases(&state.pool).await?;
@@ -456,6 +465,18 @@ pub async fn merge_users(
     for db in dbs {
         if !live_schemas.contains(&crate::ddl::pg_schema(&db)) {
             continue;
+        }
+        match repoint_enqueuers(&state.pool, &db, anon_id, &enqueuer).await {
+            Ok(0) => {}
+            Ok(rows) => tracing::info!(db = %db, rows, "merge: re-homed jobs and workflow runs"),
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => {
+                refused = Some(err);
+                continue;
+            }
+            Err(err) => match crate::db::database_exists(&state.pool, &db).await {
+                Ok(false) => continue,
+                Ok(true) | Err(_) => return Err(err),
+            },
         }
         let restamp = match restamp_needed(state, &db, anon_id).await {
             Ok(Restamp::Committer) => {
@@ -546,6 +567,59 @@ pub async fn merge_users(
     report.anon_deleted = deleted.rows_affected() == 1;
 
     Ok(report)
+}
+
+/// Hands the scheduled jobs and workflow runs `anon_id` enqueued in `db` to
+/// `target`, whatever their status, fenced against quiesce like
+/// [`repoint_blobs`]. A database holding none is not touched.
+async fn repoint_enqueuers(
+    pool: &sqlx::PgPool,
+    db: &str,
+    anon_id: &str,
+    target: &crate::auth::EnqueuerIdentity,
+) -> Result<u64, RtDbError> {
+    let schema_name = crate::ddl::pg_schema(db);
+    let (_, generation) = crate::db::quiesce_admission(pool, db).await?;
+    let mut held = Vec::new();
+    for table in ["scheduled_txns", "workflows"] {
+        let owns: Result<bool, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{schema_name}\".{table} \
+             WHERE enqueuer->>'user_id' = $1)"
+        )))
+        .bind(anon_id)
+        .fetch_one(pool)
+        .await;
+        match owns {
+            Ok(true) => held.push(table),
+            Ok(false) => {}
+            // No table yet, or one older than the column.
+            Err(err) if is_undefined_table(&err) || has_sql_state(&err, "42703") => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if held.is_empty() {
+        return Ok(0);
+    }
+    let identity = serde_json::to_value(target).map_err(|err| {
+        tracing::error!(error = %err, db, "failed to serialize merge enqueuer");
+        RtDbError::internal("failed to merge users")
+    })?;
+    let mut tx = pool.begin().await?;
+    crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
+    let mut rows = 0;
+    for table in held {
+        rows += sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE \"{schema_name}\".{table} SET enqueuer = $1 \
+             WHERE enqueuer->>'user_id' = $2"
+        )))
+        .bind(&identity)
+        .bind(anon_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// Re-homes `anon_id`'s blobs in `db` to `real_id`, fenced against quiesce

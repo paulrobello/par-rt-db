@@ -1560,3 +1560,145 @@ async fn oauth_login_merges_anon_footprint_end_to_end() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Inserts the anonymous and the real user of one merge.
+async fn merge_pair(pool: &sqlx::PgPool) -> anyhow::Result<(String, String)> {
+    let anon_id = format!("anon_{}", uuid::Uuid::now_v7().simple());
+    let real_id = format!("real_{}", uuid::Uuid::now_v7().simple());
+    for (id, email, anonymous) in [
+        (&anon_id, None, true),
+        (&real_id, Some(format!("{real_id}@example.com")), false),
+    ] {
+        sqlx::query(
+            "INSERT INTO rtdb_auth.users (id, login, email, anonymous, created_at) \
+             VALUES ($1, 'u', $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(email)
+        .bind(anonymous)
+        .bind(db::now_ms())
+        .execute(pool)
+        .await?;
+    }
+    Ok((anon_id, real_id))
+}
+
+/// r2-new-code-05: a merge hands the anonymous user's jobs and workflow runs
+/// to the real user, who can then cancel and signal them.
+#[tokio::test]
+async fn merge_users_hands_jobs_and_runs_to_the_real_user() -> anyhow::Result<()> {
+    use rtdb_server::auth::EnqueuerIdentity;
+    use rtdb_server::{scheduler, workflows};
+
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = owned_db(&state, false).await?;
+    let (anon_id, real_id) = merge_pair(&pool).await?;
+    let enqueuer = EnqueuerIdentity {
+        user_id: anon_id.clone(),
+        email: None,
+        anonymous: true,
+    };
+    workflows::ensure_table(&pool, &db).await?;
+    scheduler::ensure_table(&pool, &db).await?;
+    let job = scheduler::insert(
+        &pool,
+        &db,
+        "oneshot",
+        i64::MAX / 2,
+        &insert_doc("docs", json!({ "title": "j", "editors": [] })),
+        None,
+        None,
+        None,
+        false,
+        Some(&enqueuer),
+        None,
+    )
+    .await?;
+    let spec = serde_json::from_value(json!({
+        "name": "gate", "steps": [ { "awaitSignal": { "name": "go" } } ] }))?;
+    let run = workflows::insert(&pool, &db, &spec, Some(&enqueuer)).await?;
+
+    rtdb_server::merge::merge_users(&state, &anon_id, &real_id).await?;
+
+    for (table, id) in [("scheduled_txns", &job), ("workflows", &run)] {
+        let (stored,): (Value,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT enqueuer FROM \"{}\".{table} WHERE id = $1",
+            rtdb_server::ddl::pg_schema(&db)
+        )))
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            stored,
+            json!({ "user_id": real_id, "email": format!("{real_id}@example.com"),
+                    "anonymous": false }),
+            "{table}"
+        );
+    }
+    let real = rtdb_server::auth::Principal::User {
+        user_id: real_id.clone(),
+        email: Some(format!("{real_id}@example.com")),
+        name: None,
+        expires_at: i64::MAX,
+        anonymous: false,
+        github_id: None,
+        github_login: None,
+        session_hash: None,
+        session_id: None,
+    };
+    scheduler::check_owner_of(&pool, &db, &job, &real).await?;
+    assert!(scheduler::cancel(&pool, &db, &job).await?);
+    workflows::check_owner_of(&pool, &db, &run, &real).await?;
+    workflows::claim_due(&pool, &db, db::now_ms(), 10).await?;
+    workflows::park_waiting(&pool, &db, &run, 0, "go", i64::MAX).await?;
+    assert_eq!(
+        workflows::deliver_signal(&pool, &db, &run, "go", None).await?,
+        workflows::SignalDelivery::Delivered
+    );
+    Ok(())
+}
+
+/// r2-new-code-05: a quiesced database holding only a job of the anonymous
+/// user refuses the merge, which keeps that user for a retry.
+#[tokio::test]
+async fn merge_users_refuses_a_quiesced_database_holding_only_a_job() -> anyhow::Result<()> {
+    use rtdb_server::auth::EnqueuerIdentity;
+    use rtdb_server::scheduler;
+
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = owned_db(&state, false).await?;
+    let (anon_id, real_id) = merge_pair(&pool).await?;
+    scheduler::ensure_table(&pool, &db).await?;
+    scheduler::insert(
+        &pool,
+        &db,
+        "oneshot",
+        i64::MAX / 2,
+        &Transaction { steps: vec![] },
+        None,
+        None,
+        None,
+        false,
+        Some(&EnqueuerIdentity {
+            user_id: anon_id.clone(),
+            email: None,
+            anonymous: true,
+        }),
+        None,
+    )
+    .await?;
+    db::quiesce_database(&pool, &db).await?.expect("quiesced");
+
+    let err = rtdb_server::merge::merge_users(&state, &anon_id, &real_id)
+        .await
+        .expect_err("quiesced database");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::ReadOnly);
+    let (users,): (i64,) = sqlx::query_as("SELECT count(*) FROM rtdb_auth.users WHERE id = $1")
+        .bind(&anon_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(users, 1);
+    Ok(())
+}
