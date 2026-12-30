@@ -365,7 +365,7 @@ curl -s -X DELETE "$RTDB_URL/api/db/mydb/share-grants/<64-hex>" -H "Authorizatio
 | `POST /admin/create-db` | Bearer admin key | Creates a new database. Returns `{ ok, creationId }` — a stable identity minted at creation and never reused for a recreated name (also exposed as `creationId` on `GET /admin/dbs/{db}/stats`). If the database already exists, returns `409 CONFLICT`. |
 | `POST /admin/delete-db` | Bearer admin key | Deletes a database. Body `{ name, confirm, expectedCreationId? }` where `confirm` must equal the db name (typed guard). When `expectedCreationId` is given and differs from the db's current `creationId` (it was deleted and recreated), fails `CONFLICT` and deletes nothing; the check runs under the same row lock as the drop, so it is race-free. Retires the per-db committer/scheduler/reaper tasks cleanly. |
 | `POST /admin/clone-db` | Bearer admin key | Clones an existing database's schema and documents into a new db name (ids, `createdAt` and `version` preserved; storage blobs and scheduled jobs are not copied). Held to the per-db table and storage caps: a source that would put the clone over either is `507 QUOTA_EXCEEDED`, and the destination is left as an empty database to delete. |
-| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database, unless there is nothing to apply. |
+| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database, unless there is nothing to apply. A push that adds or changes `authorize`, or changes a field type of a table with `authorize`, is refused with `BAD_REQUEST` naming the table when the rule cannot compile against the field types. |
 | `POST /admin/db/{db}/schema/preview` | Bearer admin key | Previews the DDL a `push-schema` would run, without applying. |
 | `POST /admin/db/{db}/migrate` | Bearer admin key | Runs an ordered `Directive` list (rename/coerce/remove/default-backfill) transactionally inside the committer; live queries, op feed, audit, and webhooks all fire. See [Schema migration](#schema-migration). `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database (a `dryRun` migrate and a no-op push still answer). |
 | `GET /admin/dbs` | Bearer admin key | Lists all databases. |
@@ -2358,7 +2358,7 @@ notifications back to it.
 
 ### Connection budget
 
-Each replica consumes Postgres connections from three places, and
+Each replica consumes Postgres connections from four places, and
 `max_connections` on the server has to cover all of them for every replica:
 
 | Source | Connections per replica |
@@ -2369,7 +2369,8 @@ Each replica consumes Postgres connections from three places, and
 | Cross-replica listeners | six long-lived `LISTEN` connections (op feed, write sets, schema, config, presence, forward), each taken from the shared pool and held for the process lifetime, so they count against `RTDB_POOL_MAX_CONNECTIONS` rather than adding to it |
 
 A replica therefore needs at most
-`RTDB_POOL_MAX_CONNECTIONS + (databases it owns)`. The six listeners leave
+`RTDB_POOL_MAX_CONNECTIONS + (databases it owns)`, plus one while a dump runs on
+it. The six listeners leave
 `RTDB_POOL_MAX_CONNECTIONS - 6` pool connections for request work, so do not
 size the pool below roughly 10 under multi-instance. Set Postgres
 `max_connections` to at least `replicas × (RTDB_POOL_MAX_CONNECTIONS + databases
