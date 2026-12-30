@@ -997,3 +997,130 @@ async fn schema_push_invalidates_peer_cache() -> anyhow::Result<()> {
     assert_eq!(n, 2, "t2 and t3 exist in Postgres");
     Ok(())
 }
+
+fn numbers_schema() -> rtdb_server::schema::SchemaDef {
+    serde_json::from_value(serde_json::json!({
+        "tables": { "a": { "fields": { "n": { "type": "number" } } } }
+    }))
+    .expect("valid schema")
+}
+
+/// An import through a replica that does not own the database must reach the
+/// owner's schema cache, or the owner stores documents without the new typed
+/// columns and indexed reads miss them.
+#[tokio::test]
+async fn import_on_a_peer_reaches_the_owners_schema() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(numbers_schema()).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    let db = cluster.db.as_str().to_string();
+    a.schemas.get(&a.pool, &db).await?;
+
+    let body = concat!(
+        r#"{"kind":"schema","schema":{"tables":{"a":{"fields":{"n":{"type":"number"}},"indexes":[{"name":"by_n","fields":["n"]}]}}}}"#,
+        "\n",
+        r#"{"kind":"doc","table":"a","id":"d1","doc":{"n":5},"createdAt":1798600000000,"version":1}"#,
+        "\n",
+    );
+    let resp = crate::common::admin_post_raw(
+        cluster.replica(ReplicaId::B).addr,
+        &format!("/admin/import-db?db={db}"),
+        body.to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "import on B");
+
+    let seen = crate::common::wait_until(RETRY_DEADLINE, || async {
+        a.schemas
+            .get(&a.pool, &db)
+            .await
+            .is_ok_and(|s| !s.tables["a"].indexes.is_empty())
+    })
+    .await;
+    assert!(seen, "the owner kept the pre-import schema");
+
+    a.realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![Step::Insert {
+                    table: "a".to_string(),
+                    doc: serde_json::json!({ "n": 5 }).as_object().unwrap().clone(),
+                }],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let (indexed,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"db_{db}\".\"t_a\" WHERE \"f_n\" = 5"
+    )))
+    .fetch_one(&a.pool)
+    .await?;
+    assert_eq!(indexed, 2, "both documents carry the indexed column");
+    cluster.shutdown().await;
+    Ok(())
+}
+
+/// delete-db through a peer must evict the owner's committer, or a database
+/// recreated under the same name never gets a scheduler again.
+#[tokio::test]
+async fn scheduled_job_fires_after_delete_on_a_peer_and_recreate() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(items_schema(false)).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    let a_addr = cluster.replica(ReplicaId::A).addr;
+    let db = cluster.db.as_str().to_string();
+    assert!(a.realtime.committers.is_owner(&db).await);
+
+    let resp = crate::common::admin_post(
+        cluster.replica(ReplicaId::B).addr,
+        "/admin/delete-db",
+        serde_json::json!({ "name": db, "confirm": db }),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "delete on B");
+    let evicted = crate::common::wait_until(RETRY_DEADLINE, || async {
+        !a.realtime.committers.is_owner(&db).await
+    })
+    .await;
+    assert!(evicted, "the owner kept the deleted database's committer");
+
+    let resp = crate::common::admin_post(
+        a_addr,
+        "/admin/create-db",
+        serde_json::json!({ "name": db }),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "recreate");
+    a.realtime
+        .committers
+        .push_schema(&db, items_schema(false))
+        .await?;
+    a.realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![Step::Schedule {
+                    when: rtdb_server::protocol::ScheduleWhen::AfterMs { ms: 1 },
+                    txn: Box::new(insert_item("fired")),
+                    external: None,
+                }],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let fired = crate::common::wait_until(RETRY_DEADLINE, || async {
+        sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM \"db_{db}\".\"t_items\""
+        )))
+        .fetch_one(&a.pool)
+        .await
+        .is_ok_and(|(n,)| n == 1)
+    })
+    .await;
+    assert!(fired, "the job never fired in the recreated database");
+    cluster.shutdown().await;
+    Ok(())
+}

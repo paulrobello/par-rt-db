@@ -457,3 +457,83 @@ async fn acceptance_full_fixture_roundtrip_bounded_memory() -> anyhow::Result<()
     );
     Ok(())
 }
+
+/// An import into an empty database commits outside the committer, so it must
+/// re-run the live queries already subscribed there.
+#[tokio::test]
+async fn import_pushes_to_subscriptions_on_the_empty_target() -> anyhow::Result<()> {
+    use crate::common::cluster::WsClient;
+    use rtdb_server::protocol::{ClientMessage, ServerMessage};
+
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let target = create_bare_target(&state).await;
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": { "a": { "fields": { "n": { "type": "number" } } } }
+    }))?;
+    state
+        .realtime
+        .committers
+        .push_schema(target.as_str(), schema.clone())
+        .await?;
+    let tok: serde_json::Value = crate::common::admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({ "db": target.as_str(), "name": "import-subs" }),
+    )
+    .await
+    .json()
+    .await?;
+    let mut ws = WsClient::connect(addr, target.as_str(), tok["token"].as_str().unwrap()).await;
+
+    async fn next_update(ws: &mut WsClient) -> (String, serde_json::Value) {
+        loop {
+            match ws.recv_timeout(Duration::from_secs(30)).await {
+                Some(ServerMessage::QueryUpdate {
+                    query_id, result, ..
+                }) => return (query_id, result),
+                Some(_) => continue,
+                None => panic!("no queryUpdate arrived"),
+            }
+        }
+    }
+
+    for (id, query) in [
+        ("rows", serde_json::json!({ "table": "a" })),
+        ("count", serde_json::json!({ "table": "a", "count": true })),
+    ] {
+        ws.send(&ClientMessage::Subscribe {
+            query_id: id.to_string(),
+            query: Box::new(serde_json::from_value(query)?),
+        })
+        .await;
+        next_update(&mut ws).await;
+    }
+
+    let body = format!(
+        "{{\"kind\":\"schema\",\"schema\":{}}}\n\
+         {{\"kind\":\"doc\",\"table\":\"a\",\"id\":\"d1\",\"doc\":{{\"n\":1}},\"createdAt\":1735689600000,\"version\":1}}\n\
+         {{\"kind\":\"doc\",\"table\":\"a\",\"id\":\"d2\",\"doc\":{{\"n\":2}},\"createdAt\":1735689600000,\"version\":1}}\n",
+        serde_json::to_string(&schema)?
+    );
+    let resp = crate::common::admin_post_raw(
+        addr,
+        &format!("/admin/import-db?db={}", target.as_str()),
+        body,
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let mut pushed = BTreeMap::new();
+    while pushed.len() < 2 {
+        let (id, result) = next_update(&mut ws).await;
+        pushed.insert(id, result);
+    }
+    assert_eq!(
+        pushed["rows"].as_array().map(Vec::len),
+        Some(2),
+        "{pushed:?}"
+    );
+    assert_eq!(pushed["count"], serde_json::json!(2), "{pushed:?}");
+    Ok(())
+}

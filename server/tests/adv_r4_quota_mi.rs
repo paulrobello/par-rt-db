@@ -332,3 +332,119 @@ async fn sub_cap_is_global_across_replicas() -> anyhow::Result<()> {
     cluster.shutdown().await;
     Ok(())
 }
+
+/// A multi-instance replica whose heartbeat interval is one second.
+async fn fast_beat_replica() -> Arc<rtdb_server::AppState> {
+    let pool = crate::common::cluster::shared_pool().await;
+    let mut cfg = crate::common::test_config();
+    cfg.multi_instance.enabled = true;
+    cfg.multi_instance.instance_id = Some(crate::common::unique_instance_id(&format!(
+        "fast-beat-{}",
+        uuid::Uuid::now_v7().simple()
+    )));
+    cfg.quota_cache_ttl_secs = 1;
+    rtdb_server::AppState::new(pool, cfg, test_hot())
+}
+
+async fn registry_row(pool: &sqlx::PgPool, instance_id: &str, db: &str) -> Option<(i32, i64)> {
+    sqlx::query_as(
+        "SELECT subs, heartbeat_ms FROM rtdb.sub_registry \
+         WHERE instance_id = $1 AND db_name = $2",
+    )
+    .bind(instance_id)
+    .bind(db)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Ages the row past the stale window, then waits for a beat to refresh it
+/// with `subs` subscriptions.
+async fn beats_again(pool: &sqlx::PgPool, instance_id: &str, db: &str, subs: i32) -> bool {
+    let old = rtdb_server::db::now_ms() - 3_600_000;
+    sqlx::query(
+        "UPDATE rtdb.sub_registry SET heartbeat_ms = $3 \
+         WHERE instance_id = $1 AND db_name = $2",
+    )
+    .bind(instance_id)
+    .bind(db)
+    .bind(old)
+    .execute(pool)
+    .await
+    .expect("age the registry row");
+    crate::common::wait_until(Duration::from_secs(60), || async {
+        registry_row(pool, instance_id, db)
+            .await
+            .is_some_and(|(n, at)| n == subs && at > old + 1_800_000)
+    })
+    .await
+}
+
+/// A replica that does not own the database keeps its subscription count
+/// fresh in the registry, including a count that fell to zero.
+#[tokio::test]
+async fn shadow_replica_keeps_heartbeating_its_sub_count() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(items_schema()).await;
+    let db = cluster.db.as_str().to_string();
+    let shadow = fast_beat_replica().await;
+    let _background = crate::common::background_guard(&shadow);
+    let instance = shadow.config.multi_instance.instance_id.clone().unwrap();
+    let addr = spawn_app(shadow.clone()).await;
+    let tok: serde_json::Value = admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({ "db": db, "name": "shadow" }),
+    )
+    .await
+    .json()
+    .await?;
+    let mut ws = WsClient::connect(addr, &db, tok["token"].as_str().unwrap()).await;
+    subscribe_and_snapshot(&mut ws, "q").await;
+    assert!(!shadow.realtime.committers.is_owner(&db).await);
+
+    let listed = crate::common::wait_until(Duration::from_secs(60), || async {
+        registry_row(&shadow.pool, &instance, &db)
+            .await
+            .is_some_and(|(n, _)| n == 1)
+    })
+    .await;
+    assert!(listed, "the shadow never published its subscription count");
+    assert!(
+        beats_again(&shadow.pool, &instance, &db, 1).await,
+        "the shadow's row was not refreshed"
+    );
+
+    ws.send(&ClientMessage::Unsubscribe {
+        query_id: "q".to_string(),
+    })
+    .await;
+    assert!(
+        beats_again(&shadow.pool, &instance, &db, 0).await,
+        "a count that fell to zero was not published"
+    );
+    cluster.shutdown().await;
+    Ok(())
+}
+
+/// A clean stop removes this process's registry rows, so its successor does
+/// not count them against the subscription cap for the stale window.
+#[tokio::test]
+async fn graceful_shutdown_removes_the_instances_registry_rows() -> anyhow::Result<()> {
+    let state = fast_beat_replica().await;
+    let _background = crate::common::background_guard(&state);
+    let instance = state.config.multi_instance.instance_id.clone().unwrap();
+    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    SubRegistry::new()
+        .publish(&state.pool, &instance, &db, 3)
+        .await?;
+
+    state.background.shutdown(Duration::from_secs(30)).await;
+
+    assert_eq!(
+        registry_row(&state.pool, &instance, &db).await,
+        None,
+        "the stopped instance left its row behind"
+    );
+    Ok(())
+}

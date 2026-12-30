@@ -259,14 +259,34 @@ fn spawn_listeners(
             deps.metrics.clone(),
         ));
         // ARC-004: cross-replica schema-cache invalidation. A push/migrate/
-        // restore on one replica drops the cached schema entry on every
-        // other replica; the next read reloads from Postgres. Reads only.
+        // restore/import/clone on one replica drops the cached schema entry on
+        // every other replica; the next read reloads from Postgres. A
+        // delete-db instead evicts the dropped database completely (schema
+        // cache, subscriptions, committer, quota entry). No document writes.
         background.spawn(notify::run_schema_listener(
             pool.clone(),
             schemas.clone(),
+            deps.subs.clone(),
+            committers.clone(),
+            deps.quotas.clone(),
             deps.instance_id.clone(),
             deps.metrics.clone(),
         ));
+        // Not `spawn`: after cancellation the task still has its registry
+        // rows to delete, and shutdown waits for that.
+        let heartbeat = quota::SubHeartbeat::new(
+            deps.quotas.sub_registry().clone(),
+            deps.subs.clone(),
+            deps.instance_id.clone(),
+        );
+        // At most 60 s: a longer TTL would let a live row pass the registry's
+        // stale window.
+        let interval = Duration::from_secs(config.quota_cache_ttl_secs.clamp(1, 60));
+        background.track_graceful(tokio::spawn(heartbeat.run(
+            pool.clone(),
+            interval,
+            background.token.clone(),
+        )));
         // ARC-201: cross-replica hot-config coherence. Same shape as the
         // schema listener — reads the rtdb_config row and swaps the local
         // ArcSwap only; performs NO write and NO committer interaction.

@@ -21,6 +21,83 @@ pub struct PresenceNotifyPayload {
     pub members: Vec<PresenceMember>,
 }
 
+/// A gossip payload of this many bytes or more is split: Postgres refuses a
+/// `pg_notify` payload of 8000 bytes.
+const NOTIFY_LIMIT: usize = 7500;
+
+/// First line of one part of a split payload. Not JSON, so a replica that
+/// predates splitting fails to decode a part and skips it.
+const PART_MARK: &str = "part";
+
+/// `json` unchanged when it fits one notification, else its text cut at
+/// character boundaries into parts headed by
+/// `part\n<message id>\n<index>\n<count>\n<instance id>\n`.
+pub(super) fn split_notify_payload(
+    json: String,
+    instance_id: &str,
+    message_id: u64,
+) -> Vec<String> {
+    if json.len() < NOTIFY_LIMIT {
+        return vec![json];
+    }
+    // Mark, three numbers of at most 20 digits and five separators.
+    let room = NOTIFY_LIMIT
+        .saturating_sub(PART_MARK.len() + 65 + instance_id.len())
+        .max(4);
+    let mut chunks = Vec::new();
+    let mut rest = json.as_str();
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(rest.floor_char_boundary(room));
+        chunks.push(chunk);
+        rest = tail;
+    }
+    let count = chunks.len();
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            format!("{PART_MARK}\n{message_id}\n{index}\n{count}\n{instance_id}\n{chunk}")
+        })
+        .collect()
+}
+
+/// Joins split gossip payloads, one pending message per peer instance.
+#[derive(Default)]
+pub(crate) struct PresenceParts {
+    pending: HashMap<String, (u64, usize, String)>,
+}
+
+impl PresenceParts {
+    /// The whole JSON payload once `payload` completes one. A new message id
+    /// from a peer drops its unfinished one.
+    pub(crate) fn accept(&mut self, payload: &str) -> Option<String> {
+        let mut fields = payload.splitn(6, '\n');
+        if fields.next() != Some(PART_MARK) {
+            return Some(payload.to_string());
+        }
+        let message_id: u64 = fields.next()?.parse().ok()?;
+        let index: usize = fields.next()?.parse().ok()?;
+        let count: usize = fields.next()?.parse().ok()?;
+        let instance_id = fields.next()?.to_string();
+        let chunk = fields.next()?;
+        if index == 0 {
+            self.pending
+                .insert(instance_id.clone(), (message_id, 0, String::new()));
+        }
+        let (id, next, text) = self.pending.get_mut(&instance_id)?;
+        if *id != message_id || *next != index {
+            self.pending.remove(&instance_id);
+            return None;
+        }
+        text.push_str(chunk);
+        *next += 1;
+        if *next < count {
+            return None;
+        }
+        self.pending.remove(&instance_id).map(|(_, _, text)| text)
+    }
+}
+
 /// Boot-only presence tuning (mirrors the relevant `Config` fields).
 #[derive(Clone, Copy, Debug)]
 pub struct PresenceConfig {

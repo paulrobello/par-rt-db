@@ -70,7 +70,7 @@ use sqlx::postgres::{PgListener, PgNotification};
 use crate::db::now_ms;
 use crate::metrics::{Metrics, NotifyListener};
 use crate::op_feed::{OpEvent, OpFeed};
-use crate::presence::{PresenceManager, PresenceNotifyPayload};
+use crate::presence::{PresenceManager, PresenceNotifyPayload, PresenceParts};
 use crate::txn::{DocOp, OpKind, WriteSet};
 
 /// Postgres NOTIFY channel name for op-feed fan-out. Fixed across every
@@ -135,10 +135,12 @@ pub const PRESENCE_CHANNEL: &str = "rtdb_presence";
 pub const WRITE_SET_CHANNEL: &str = "rtdb_write_sets";
 
 /// Postgres NOTIFY channel for cross-replica schema-cache invalidation
-/// (ARC-004). After a replica pushes/migrates/restores a schema, it publishes
-/// `{"i": instance_id, "db": db}` here so every OTHER replica invalidates its
-/// in-memory [`crate::db::SchemaCache`] entry; the next read reloads from
-/// Postgres. Server-internal payload — not part of the wire protocol.
+/// (ARC-004). After a replica pushes, migrates, restores, imports or clones a
+/// schema, it publishes `{"i": instance_id, "db": db}` here so every OTHER
+/// replica invalidates its in-memory [`crate::db::SchemaCache`] entry; the next
+/// read reloads from Postgres. A delete-db adds `"dropped": true`, and every
+/// other replica then evicts all its in-memory state for that database.
+/// Server-internal payload — not part of the wire protocol.
 pub const SCHEMA_CHANNEL: &str = "rtdb_schema";
 
 /// Postgres NOTIFY channel for cross-replica hot-config coherence (ARC-201).
@@ -407,9 +409,49 @@ pub async fn publish_write_set(pool: &PgPool, instance_id: &str, db: &str, write
     }
 }
 
+/// Ask every peer to re-run all its subscriptions on `db`, best-effort. For a
+/// commit that has no write set to publish, such as an import.
+pub async fn publish_invalidate_all(pool: &PgPool, instance_id: &str, db: &str) {
+    let payload = WriteSetNotifyPayload {
+        instance_id: instance_id.to_string(),
+        db: db.to_string(),
+        write_set: WriteSet::default(),
+        all: true,
+    };
+    let json = match serde_json::to_string(&payload) {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::warn!(db = %db, error = %e, "notify: invalidation failed to serialize; skipping");
+            return;
+        }
+    };
+    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(WRITE_SET_CHANNEL)
+        .bind(&json)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(db = %db, error = %e, "notify: invalidate-all pg_notify failed (best-effort)");
+    }
+}
+
+/// Publish that `db` was deleted (multi-instance only), best-effort: the
+/// scheduler's own "database removed" exit covers a lost notification.
+pub async fn publish_db_dropped(pool: &PgPool, instance_id: &str, db: &str) {
+    let payload = serde_json::json!({ "i": instance_id, "db": db, "dropped": true }).to_string();
+    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(SCHEMA_CHANNEL)
+        .bind(&payload)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(db = %db, error = %e, "notify: db-dropped pg_notify failed (best-effort)");
+    }
+}
+
 /// Publish a schema-changed notification (ARC-004), best-effort. Called after a
-/// successful `schemas.put` on push, restore, and migrate arms (multi-instance
-/// only). Receivers self-dedupe by `instance_id` — the publisher already put
+/// successful `schemas.put` on push, restore, migrate, import and clone
+/// (multi-instance only). Receivers self-dedupe by `instance_id` — the publisher already put
 /// the fresh schema into its own cache.
 pub async fn publish_schema_changed(pool: &PgPool, instance_id: &str, db: &str) {
     let payload = serde_json::json!({ "i": instance_id, "db": db }).to_string();
@@ -431,6 +473,14 @@ pub async fn publish_schema_changed(pool: &PgPool, instance_id: &str, db: &str) 
 /// Short enough that a brief Postgres restart recovers within a tick, long
 /// enough not to spin during an outage.
 const LISTENER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Quiet time on a LISTEN connection before it is probed. A connection that
+/// goes silent without a close (dead peer, dropped NAT entry) never errors on
+/// its own, so only a round trip finds it.
+const LISTENER_IDLE_PROBE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long that round trip may take before the connection counts as lost.
+const LISTENER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What differs between the cross-replica LISTEN loops. [`run_pg_listener`]
 /// owns connecting, LISTENing, reconnecting, and the readiness/metric hooks
@@ -504,12 +554,28 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
             mark_listener_ready(own_instance_id, channel);
         }
         loop {
-            match listener.try_recv().await {
-                Ok(Some(notification)) => handler.on_notification(notification).await,
-                Ok(None) => break,
-                Err(e) => {
+            match tokio::time::timeout(LISTENER_IDLE_PROBE, listener.try_recv()).await {
+                Ok(Ok(Some(notification))) => handler.on_notification(notification).await,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
                     tracing::warn!(error = %e, "{name} listener: recv failed");
                     break;
+                }
+                // Notifications arriving during the probe are buffered and
+                // returned by the next `try_recv`.
+                Err(_) => {
+                    let probe = sqlx::query("SELECT 1").execute(&mut listener);
+                    match tokio::time::timeout(LISTENER_PROBE_TIMEOUT, probe).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "{name} listener: probe failed");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("{name} listener: probe got no answer");
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -526,10 +592,15 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
 struct SchemaNotifyPayload {
     i: String,
     db: String,
+    #[serde(default)]
+    dropped: bool,
 }
 
 struct SchemaHandler {
     schemas: crate::db::SchemaCache,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    committers: crate::committer::Committers,
+    quotas: Arc<crate::quota::UsageCache>,
     own_instance_id: String,
 }
 
@@ -557,7 +628,15 @@ impl ListenerHandler for SchemaHandler {
         if payload.i == self.own_instance_id {
             return;
         }
-        self.schemas.invalidate(&payload.db).await;
+        if payload.dropped {
+            crate::ddl::evict_ensure_registry(&payload.db);
+            self.schemas.invalidate(&payload.db).await;
+            self.subs.drop_db(&payload.db).await;
+            self.committers.drop_db(&payload.db).await;
+            self.quotas.evict(&payload.db);
+        } else {
+            self.schemas.invalidate(&payload.db).await;
+        }
     }
 }
 
@@ -565,16 +644,24 @@ impl ListenerHandler for SchemaHandler {
 /// `AppState::new` only when `RTDB_MULTI_INSTANCE` is true. On a notification
 /// from ANOTHER instance it invalidates THIS replica's in-memory schema cache
 /// entry for that database; the next `schemas.get` reloads from Postgres. A
+/// `dropped` notification also evicts the subscriptions, committer and quota
+/// entry, the same eviction the deleting replica ran on itself. A
 /// reconnect drops the whole cache (see `SchemaHandler::on_connect`).
 /// Performs NO write and NO committer interaction.
 pub async fn run_schema_listener(
     pool: PgPool,
     schemas: crate::db::SchemaCache,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    committers: crate::committer::Committers,
+    quotas: Arc<crate::quota::UsageCache>,
     own_instance_id: String,
     metrics: Arc<Metrics>,
 ) {
     let handler = SchemaHandler {
         schemas,
+        subs,
+        committers,
+        quotas,
         own_instance_id: own_instance_id.clone(),
     };
     run_pg_listener(
@@ -963,6 +1050,7 @@ pub async fn run_listener(
 
 struct PresenceHandler {
     presence: Arc<PresenceManager>,
+    parts: PresenceParts,
     own_instance_id: String,
 }
 
@@ -970,6 +1058,7 @@ struct PresenceHandler {
 impl ListenerHandler for PresenceHandler {
     async fn on_connect(&mut self, reconnected: bool) {
         if reconnected {
+            self.parts = PresenceParts::default();
             // Peers re-publish full room snapshots on their broadcast
             // interval, so presence converges without a sweep here.
             tracing::warn!(
@@ -979,7 +1068,10 @@ impl ListenerHandler for PresenceHandler {
     }
 
     async fn on_notification(&mut self, notification: PgNotification) {
-        let payload = match serde_json::from_str::<PresenceNotifyPayload>(notification.payload()) {
+        let Some(json) = self.parts.accept(notification.payload()) else {
+            return;
+        };
+        let payload = match serde_json::from_str::<PresenceNotifyPayload>(&json) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
@@ -1029,6 +1121,7 @@ pub async fn run_presence_listener(
 ) {
     let handler = PresenceHandler {
         presence,
+        parts: PresenceParts::default(),
         own_instance_id: own_instance_id.clone(),
     };
     run_pg_listener(

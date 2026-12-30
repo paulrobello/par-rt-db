@@ -558,3 +558,136 @@ async fn db_only_write_set_invalidation_refans_the_database() -> anyhow::Result<
     assert_peer_converges(&mut rx, "q-db-only").await;
     Ok(())
 }
+
+/// A TCP relay to Postgres that can make the LISTEN connections open right now
+/// go silent: both sockets stay open and nothing is carried any more (a dead
+/// peer, a dropped NAT entry). Connections made later work.
+struct SilencingRelay {
+    port: u16,
+    listeners: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+}
+
+impl SilencingRelay {
+    async fn start(host: String, port: u16) -> anyhow::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let relay = Self {
+            port: socket.local_addr()?.port(),
+            listeners: Arc::default(),
+        };
+        let listeners: Arc<Mutex<Vec<Arc<AtomicBool>>>> = relay.listeners.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = socket.accept().await {
+                let Ok(server) = tokio::net::TcpStream::connect((host.as_str(), port)).await else {
+                    continue;
+                };
+                let silent = Arc::new(AtomicBool::new(false));
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                for (mut from, mut to, from_client) in [
+                    (client_read, server_write, true),
+                    (server_read, client_write, false),
+                ] {
+                    let silent = silent.clone();
+                    let listeners = listeners.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65_536];
+                        while let Ok(n @ 1..) = from.read(&mut buf).await {
+                            if from_client && buf[..n].windows(8).any(|w| w == b"LISTEN \"") {
+                                listeners
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(silent.clone());
+                            }
+                            if silent.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            if to.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        if silent.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                }
+            }
+        });
+        Ok(relay)
+    }
+
+    fn silence_listeners(&self) -> usize {
+        let listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        for silent in listeners.iter() {
+            silent.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        listeners.len()
+    }
+}
+
+/// A LISTEN connection that goes silent without a close must be noticed and
+/// replaced: without a liveness probe the replica serves stale live queries
+/// and reports its listeners connected for ever.
+#[tokio::test]
+async fn silent_listener_connection_is_replaced() -> anyhow::Result<()> {
+    let _cluster = two_bare_cluster().await;
+    let upstream: sqlx::postgres::PgConnectOptions =
+        crate::common::test_config().database_url.parse()?;
+    let relay = SilencingRelay::start(upstream.get_host().to_string(), upstream.get_port()).await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(crate::common::TEST_POOL_ACQUIRE_TIMEOUT)
+        .connect_lazy_with(
+            upstream
+                .host("127.0.0.1")
+                .port(relay.port)
+                .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+        );
+    let observer = standalone_replica(
+        &pool,
+        ReplicaOpts {
+            label: unique_app("silent"),
+            ..ReplicaOpts::default()
+        },
+    )
+    .await;
+    let _background = crate::common::background_guard(&observer.state);
+    for channel in [
+        rtdb_server::notify::SCHEMA_CHANNEL,
+        rtdb_server::notify::WRITE_SET_CHANNEL,
+    ] {
+        assert!(
+            rtdb_server::notify::wait_listener_ready(
+                &observer.instance_id,
+                channel,
+                Duration::from_secs(60)
+            )
+            .await,
+            "observer's {channel} listener did not come up"
+        );
+    }
+    assert!(
+        relay.silence_listeners() >= 2,
+        "relay saw no LISTEN session"
+    );
+
+    let recovered = crate::common::wait_until(Duration::from_secs(120), || async {
+        for listener in ["schema", "write_set"] {
+            let ok = healthz_listener(observer.addr, listener)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|l| l["connected"] == true && l["reconnects"].as_u64() >= Some(1));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    assert!(recovered, "a silent LISTEN connection was never replaced");
+    Ok(())
+}
