@@ -298,7 +298,7 @@ pub fn apply(
     let mut img = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
     img.apply_orientation(orientation);
 
-    let img = resize(&img, params);
+    let img = resize(&img, params, cfg.max_pixels);
 
     let out_format = pick_format(params, src_format);
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -323,7 +323,8 @@ pub fn apply(
 }
 
 /// Resize per `fit`. Only-`w` scales to width; only-`h` to height.
-fn resize(img: &DynamicImage, params: &TransformParams) -> DynamicImage {
+/// `max_pixels` also bounds the intermediate a cover render may allocate.
+fn resize(img: &DynamicImage, params: &TransformParams, max_pixels: u64) -> DynamicImage {
     use image::imageops::FilterType;
     let filter = FilterType::Triangle;
     let (ow, oh) = img.dimensions();
@@ -351,6 +352,15 @@ fn resize(img: &DynamicImage, params: &TransformParams) -> DynamicImage {
                 let scale = ((want_w as f64) / (ow as f64)).max((want_h as f64) / (oh as f64));
                 let sw = ((ow as f64) * scale).round() as u32;
                 let sh = ((oh as f64) * scale).round() as u32;
+                if u64::from(sw) * u64::from(sh) > max_pixels {
+                    // Crop the source first: scaling all of an extreme-aspect
+                    // image before cropping it allocates without bound.
+                    let cw = ((f64::from(want_w) / scale).round() as u32).clamp(1, ow);
+                    let ch = ((f64::from(want_h) / scale).round() as u32).clamp(1, oh);
+                    let window =
+                        image::imageops::crop_imm(img, (ow - cw) / 2, (oh - ch) / 2, cw, ch);
+                    return image::imageops::resize(&*window, want_w, want_h, filter).into();
+                }
                 let scaled = image::imageops::resize(img, sw, sh, filter);
                 let (cw, ch) = (want_w.min(sw), want_h.min(sh));
                 let x = (sw - cw) / 2;
@@ -637,6 +647,30 @@ mod tests {
             image::load_from_memory(&out).unwrap().dimensions(),
             (100, 100)
         );
+    }
+
+    // cover scales the source up to the box before cropping; for an extreme
+    // aspect ratio that intermediate is billions of pixels unless the source is
+    // cropped first.
+    #[test]
+    fn apply_cover_of_extreme_aspect_source_is_bounded() {
+        let c = cfg();
+        for (w, h) in [(1, 16_384), (16_384, 1)] {
+            let src = png_bytes(w, h);
+            let p = TransformParams {
+                w: Some(2048),
+                h: Some(2048),
+                fit: Fit::Cover,
+                q: None,
+                format: OutFormat::Auto,
+            };
+            let (out, _) = apply(&src, Some("image/png"), &p, &c).unwrap();
+            assert_eq!(
+                image::load_from_memory(&out).unwrap().dimensions(),
+                (2048, 2048),
+                "{w}x{h}"
+            );
+        }
     }
 
     #[test]
