@@ -525,8 +525,27 @@ async fn quiesce_during_import_leaves_the_database_as_it_was() -> anyhow::Result
     Ok(())
 }
 
+/// Waits until some backend waits on a lock inside a statement like `pattern`.
+async fn wait_for_lock_wait(pool: &sqlx::PgPool, pattern: &str) -> anyhow::Result<()> {
+    for _ in 0..3000 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE $1)",
+        )
+        .bind(pattern)
+        .fetch_one(pool)
+        .await?;
+        if blocked {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::bail!("no backend waits on a lock in {pattern}")
+}
+
 /// A committer write takes the quiesce key and then needs the `change_head`
-/// row the import already holds, so the import must not wait for the key.
+/// row the replaying import already holds, so the import must not wait for the
+/// key.
 #[tokio::test]
 async fn import_and_a_concurrent_write_do_not_deadlock() -> anyhow::Result<()> {
     let state = test_state().await;
@@ -540,60 +559,45 @@ async fn import_and_a_concurrent_write_do_not_deadlock() -> anyhow::Result<()> {
     // A committer starting mid-import would block in its own table ensures,
     // before it takes the quiesce key.
     insert_item(writer_addr, &db, &token, "warm").await?;
+    let items = format!("\"{}\".\"t_items\"", pg_schema(&db));
+    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {items}")))
+        .execute(&pool)
+        .await?;
 
-    // Past one stamp flush, so the import holds `change_head`.
+    // An uncommitted row under the last document's id stops the replay past
+    // one stamp flush, so the import holds `change_head`.
+    let holder_pool = connect_and_bootstrap(&test_config().database_url).await?;
+    let mut holder = holder_pool.begin().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {items} (id, doc, created_at) VALUES ('d1000', '{{}}', 1)"
+    )))
+    .execute(&mut *holder)
+    .await?;
+
     let names: Vec<String> = (0..1001).map(|n| format!("d{n}")).collect();
     let lines = snapshot_lines(v1(), &names.iter().map(String::as_str).collect::<Vec<_>>());
-    let (started, write) = tokio::sync::oneshot::channel();
-    let started = Arc::new(std::sync::Mutex::new(Some(started)));
-    let name = db.to_string();
-    let body = futures::stream::unfold(0, move |at| {
-        let (pool, name, token) = (pool.clone(), name.clone(), token.clone());
-        let line = lines.get(at).cloned();
-        let started = started.clone();
-        async move {
-            let Some(line) = line else {
-                let writing = tokio::spawn({
-                    let name = name.clone();
-                    async move { insert_item(writer_addr, &name, &token, "w").await }
-                });
-                for _ in 0..200 {
-                    let blocked: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE \
-                         wait_event_type = 'Lock' AND query LIKE 'UPDATE%' || $1 || '%change_head%')",
-                    )
-                    .bind(&name)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("pg_stat_activity");
-                    if blocked {
-                        let sender = started.lock().expect("sender").take();
-                        let _ = sender.expect("one write").send(writing);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                return None;
-            };
-            Some((Ok::<_, String>(line), at + 1))
-        }
+    let mut reader = snapshot::jsonl_lines(futures::stream::iter(
+        lines.into_iter().map(Ok::<_, String>),
+    ));
+    let (import_pool, name) = (state.pool.clone(), db.to_string());
+    let importing = tokio::spawn(async move {
+        snapshot::import_lines(&import_pool, &name, &mut reader, &Default::default()).await
     });
-    let mut reader = snapshot::jsonl_lines(Box::pin(body));
+    wait_for_lock_wait(&pool, &format!("INSERT INTO%{}%t_items%", &*db)).await?;
 
-    let imported = tokio::time::timeout(
-        Duration::from_secs(60),
-        snapshot::import_lines(&state.pool, &db, &mut reader, &Default::default()),
-    )
-    .await?;
-    let written = tokio::time::timeout(Duration::from_secs(30), write.await?).await??;
-    written?;
-    let err = imported.expect_err("the database stopped being empty mid-import");
+    let name = db.to_string();
+    let write = tokio::spawn(async move { insert_item(writer_addr, &name, &token, "w").await });
+    wait_for_lock_wait(&pool, &format!("UPDATE%{}%change_head%", &*db)).await?;
+    holder.rollback().await?;
+
+    let imported = tokio::time::timeout(Duration::from_secs(60), importing).await??;
+    tokio::time::timeout(Duration::from_secs(60), write).await???;
+    let err = imported.expect_err("the write holds the quiesce key the import needs");
     assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
     Ok(())
 }
 
-/// A pushed, empty database, and an import that widens `items` then stalls.
-/// `probe` reports whether the altered table can still be share-locked.
+/// Whether the table an import would alter can still be share-locked.
 async fn can_share_lock(pool: &sqlx::PgPool, db: &str) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     let locked = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -608,7 +612,7 @@ async fn can_share_lock(pool: &sqlx::PgPool, db: &str) -> anyhow::Result<bool> {
 }
 
 #[tokio::test]
-async fn a_stalled_import_body_releases_its_table_locks() -> anyhow::Result<()> {
+async fn a_stalled_import_body_locks_no_table_and_ends() -> anyhow::Result<()> {
     let state = test_state().await;
     let other = connect_and_bootstrap(&test_config().database_url).await?;
     let db = empty_db(&state).await?;
@@ -616,51 +620,42 @@ async fn a_stalled_import_body_releases_its_table_locks() -> anyhow::Result<()> 
     assert_ok(&push(addr, &db, v1()).await?);
     let before = import_footprint(&other, &db).await?;
 
-    // The schema line and one document, then nothing.
+    // The schema line and one document, then nothing. `stalled` fires when the
+    // import asks for what comes after them.
+    let (at_stall, stalled) = tokio::sync::oneshot::channel();
     let body = futures::StreamExt::chain(
         futures::stream::iter(
             snapshot_lines(v2(), &["a"])
                 .into_iter()
                 .map(Ok::<_, String>),
         ),
-        futures::stream::pending(),
+        futures::StreamExt::flatten(futures::stream::once(async move {
+            let _ = at_stall.send(());
+            futures::stream::pending()
+        })),
     );
     let mut reader =
-        snapshot::jsonl_lines(Box::pin(body)).with_idle_timeout(Duration::from_secs(2));
+        snapshot::jsonl_lines(Box::pin(body)).with_idle_timeout(Duration::from_secs(5));
     let (pool, name) = (state.pool.clone(), db.to_string());
     let importing = tokio::spawn(async move {
         snapshot::import_lines(&pool, &name, &mut reader, &Default::default()).await
     });
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    stalled.await?;
     assert!(
-        !can_share_lock(&other, &db).await?,
-        "the import did not reach the stall holding its DDL locks"
+        can_share_lock(&other, &db).await?,
+        "a stalled body must not hold the table"
     );
-    let mut read = other.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout = '200ms'")
-        .execute(&mut *read)
-        .await?;
-    let blocked = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM \"{}\".\"t_items\"",
-        pg_schema(&db)
-    )))
-    .fetch_one(&mut *read)
-    .await
-    .is_err();
-    assert!(blocked, "a read of the altered table waits for the import");
-    read.rollback().await?;
 
-    let err = tokio::time::timeout(Duration::from_secs(10), importing)
+    let err = tokio::time::timeout(Duration::from_secs(60), importing)
         .await??
         .expect_err("a stalled import must end");
     assert_eq!(err.code, ErrorCode::BadRequest, "{err:?}");
-    assert!(can_share_lock(&other, &db).await?);
     assert_eq!(import_footprint(&other, &db).await?, before);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_dropped_import_connection_releases_its_table_locks() -> anyhow::Result<()> {
+async fn a_dropped_import_connection_releases_its_transaction() -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let state = test_state().await;
@@ -679,27 +674,26 @@ async fn a_dropped_import_connection_releases_its_table_locks() -> anyhow::Resul
         sent.len() + 1000,
     );
     socket.write_all(request.as_bytes()).await?;
-    let mut locked = false;
-    for _ in 0..200 {
-        locked = !can_share_lock(&other, &db).await?;
-        if locked {
+    let mut staging = false;
+    for _ in 0..3000 {
+        staging = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE \
+             state = 'idle in transaction' AND query LIKE 'CREATE TEMPORARY TABLE rtdb_import%')",
+        )
+        .fetch_one(&other)
+        .await?;
+        if staging {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(locked, "the import never took its DDL locks");
+    assert!(staging, "the import never started receiving documents");
+    assert!(can_share_lock(&other, &db).await?);
 
     drop(socket);
-    // Well inside the idle limit, so only the disconnect can free the table.
-    let mut released = false;
-    for _ in 0..250 {
-        released = can_share_lock(&other, &db).await?;
-        if released {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(released, "the dropped connection left the table locked");
+    // The state's pool holds one connection, so getting it proves the import
+    // let go. Well inside the idle limit: only the disconnect can do that.
+    tokio::time::timeout(Duration::from_secs(30), state.pool.acquire()).await??;
     assert_eq!(import_footprint(&other, &db).await?, before);
     Ok(())
 }

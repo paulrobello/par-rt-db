@@ -20,7 +20,10 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::common::{fresh_db, spawn_app, test_state, wrap_test_db};
+use crate::common::{
+    connect_and_bootstrap_pooled, fresh_db, spawn_app, test_config, test_hot, test_state,
+    wrap_test_db,
+};
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::change_log;
 use rtdb_server::db;
@@ -458,5 +461,161 @@ async fn http_import_rejects_oversized_line_as_bad_request() -> anyhow::Result<(
             .is_none(),
         "the schema rolls back with the rows"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The body is received before the import takes any table lock.
+// ---------------------------------------------------------------------------
+
+type Chunk = Result<Vec<u8>, std::convert::Infallible>;
+
+/// A body the test feeds by hand. `asked` yields once per chunk the import
+/// waits for, so the test knows the earlier ones were handled.
+fn hand_fed_body() -> (
+    futures_util::stream::BoxStream<'static, Chunk>,
+    tokio::sync::mpsc::UnboundedSender<String>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (asked_tx, asked_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let body = stream::unfold((chunk_rx, asked_tx), |(mut rx, asked)| async move {
+        let _ = asked.send(());
+        let chunk = rx.recv().await?;
+        Some((Ok(chunk.into_bytes()), (rx, asked)))
+    })
+    .boxed();
+    (body, chunk_tx, asked_rx)
+}
+
+async fn exclusive_locks(pool: &sqlx::PgPool, db_name: &str) -> anyhow::Result<i64> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND l.mode = 'AccessExclusiveLock'",
+    )
+    .bind(pg_schema(db_name))
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+/// The kanban schema plus a new indexed field, so importing it alters `projects`.
+fn widened_schema_line() -> String {
+    let mut schema = crate::common::kanban_schema_json();
+    let projects = &mut schema["tables"]["projects"];
+    projects["fields"]["extra"] =
+        serde_json::json!({ "type": "optional", "inner": { "type": "number" } });
+    projects["indexes"]
+        .as_array_mut()
+        .expect("indexes")
+        .push(serde_json::json!({ "name": "by_extra", "fields": ["extra"] }));
+    format!("{{\"kind\":\"schema\",\"schema\":{schema}}}\n")
+}
+
+/// A state whose pool has room for the import's connection and the test's own
+/// statements beside it; the default test pool holds one.
+async fn roomy_state() -> anyhow::Result<std::sync::Arc<rtdb_server::AppState>> {
+    let config = test_config();
+    let pool = connect_and_bootstrap_pooled(&config.database_url, 4).await?;
+    Ok(rtdb_server::AppState::new(pool, config, test_hot()))
+}
+
+/// Runs an import whose body pauses after `first`, calls `during`, then sends
+/// `rest`.
+async fn import_with_pause<F>(
+    pool: &sqlx::PgPool,
+    db_name: &str,
+    first: String,
+    during: F,
+    rest: String,
+) -> Result<SchemaDef, rtdb_server::error::RtDbError>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let (body, chunks, mut asked) = hand_fed_body();
+    let mut reader = snapshot::jsonl_lines(body);
+    let quotas = snapshot::ImportQuotas::default();
+    let feed = async move {
+        asked.recv().await.expect("first chunk asked");
+        chunks.send(first).expect("send first");
+        asked.recv().await.expect("second chunk asked");
+        during.await;
+        chunks.send(rest).expect("send rest");
+    };
+    let (result, ()) = tokio::join!(
+        snapshot::import_lines(pool, db_name, &mut reader, &quotas),
+        feed
+    );
+    result
+}
+
+#[tokio::test]
+async fn import_takes_no_table_lock_while_the_body_streams() -> anyhow::Result<()> {
+    let state = roomy_state().await?;
+    let target = fresh_db(&state).await;
+    let pool = state.pool.clone();
+    import_with_pause(
+        &pool,
+        &target,
+        widened_schema_line(),
+        async {
+            assert_eq!(
+                exclusive_locks(&pool, &target).await.expect("locks"),
+                0,
+                "a streaming import must not lock the target's tables"
+            );
+        },
+        doc_line("projects", "row-1", project_doc("one", "d1")),
+    )
+    .await?;
+    assert_eq!(projects_row_count(&pool, &target).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_conflicts_when_the_target_changed_while_streaming() -> anyhow::Result<()> {
+    let state = roomy_state().await?;
+    let pool = state.pool.clone();
+    let code = rtdb_server::error::ErrorCode::Conflict;
+
+    let filled = fresh_db(&state).await;
+    let err = import_with_pause(
+        &pool,
+        &filled,
+        schema_line_json(),
+        async {
+            insert_project(&pool, &filled, "early", "written mid-import")
+                .await
+                .expect("insert");
+        },
+        doc_line("projects", "row-1", project_doc("one", "d1")),
+    )
+    .await
+    .expect_err("the target now has rows");
+    assert_eq!(err.code, code, "{}", err.message);
+    assert_eq!(projects_row_count(&pool, &filled).await?, 1);
+
+    let pushed = fresh_db(&state).await;
+    let other: SchemaDef = serde_json::from_value(serde_json::json!({ "tables": {
+        "other": { "fields": { "x": { "type": "string" } } }
+    } }))?;
+    let mut widened: SchemaDef = kanban_schema();
+    widened.tables.extend(other.tables);
+    let err = import_with_pause(
+        &pool,
+        &pushed,
+        schema_line_json(),
+        async {
+            rtdb_server::ddl::push_schema(&pool, &pushed, widened.clone())
+                .await
+                .expect("concurrent push");
+        },
+        doc_line("projects", "row-1", project_doc("one", "d1")),
+    )
+    .await
+    .expect_err("the stored schema changed");
+    assert_eq!(err.code, code, "{}", err.message);
+    assert_eq!(projects_row_count(&pool, &pushed).await?, 0);
     Ok(())
 }

@@ -928,42 +928,77 @@ async fn apply_push_ddl(
     Ok(())
 }
 
-/// Snapshot import's push: applies `schema` and returns the still-open
-/// transaction, so the DDL commits or rolls back with the documents. The
-/// extensions commit on their own first, because holding EXTENSION_LOCK_KEY
-/// while a client streams the body would stall every push and database create.
-pub(crate) async fn begin_import_push(
+/// Snapshot import's push, planned before the body arrives and applied by
+/// [`ImportPush::apply`] after it, so no table is locked while a client streams.
+pub(crate) struct ImportPush {
+    /// The schema the import arrives at.
+    pub schema: SchemaDef,
+    /// The stored schema the plan was made against.
+    pub previous: Option<SchemaDef>,
+    apply: bool,
+}
+
+impl ImportPush {
+    /// Applies the DDL on the import's transaction, under the gate's permit and
+    /// a transaction-scoped `lock_timeout`.
+    pub(crate) async fn apply(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        db: &str,
+        gate: Option<&crate::schema_gate::SchemaGate>,
+    ) -> Result<(), RtDbError> {
+        if !self.apply {
+            return Ok(());
+        }
+        let _ddl_permit = match gate {
+            Some(gate) => Some(gate.begin_ddl().await?),
+            None => None,
+        };
+        sqlx::query(AssertSqlSafe(
+            crate::schema_gate::set_local_lock_timeout_sql(),
+        ))
+        .execute(&mut **tx)
+        .await?;
+        apply_push_ddl(tx, db, self.previous.as_ref(), &self.schema).await?;
+        sqlx::query("SET LOCAL lock_timeout = DEFAULT")
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Plans an import's push. The extensions commit on their own, because holding
+/// EXTENSION_LOCK_KEY while a client streams the body would stall every push
+/// and database create. A gate that refuses DDL now refuses before the body.
+pub(crate) async fn prepare_import_push(
     pool: &PgPool,
     db: &str,
     schema: SchemaDef,
     gate: Option<&crate::schema_gate::SchemaGate>,
-) -> Result<(SchemaDef, sqlx::Transaction<'static, sqlx::Postgres>), RtDbError> {
+) -> Result<ImportPush, RtDbError> {
     let (schema, previous) = match prepare_push(pool, db, schema).await? {
-        PreparedPush::NoOp(schema) => return Ok((schema, pool.begin().await?)),
+        PreparedPush::NoOp(schema) => {
+            return Ok(ImportPush {
+                previous: Some(schema.clone()),
+                schema,
+                apply: false,
+            });
+        }
         PreparedPush::Apply {
             schema, previous, ..
         } => (schema, previous),
     };
-    // The permit covers the DDL pass only: the transaction then stays open for
-    // as long as the client streams, and permits are server-wide.
-    let _ddl_permit = match gate {
-        Some(gate) => Some(gate.begin_ddl().await?),
-        None => None,
-    };
+    if let Some(gate) = gate {
+        drop(gate.begin_ddl().await?);
+    }
     let mut tx = pool.begin().await?;
     ensure_extensions(&mut tx).await?;
     tx.commit().await?;
-    let mut tx = pool.begin().await?;
-    sqlx::query(AssertSqlSafe(
-        crate::schema_gate::set_local_lock_timeout_sql(),
-    ))
-    .execute(&mut *tx)
-    .await?;
-    apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
-    sqlx::query("SET LOCAL lock_timeout = DEFAULT")
-        .execute(&mut *tx)
-        .await?;
-    Ok((schema, tx))
+    Ok(ImportPush {
+        schema,
+        previous,
+        apply: true,
+    })
 }
 
 /// Validates `schema`, diffs it against whatever is currently pushed for `db`
