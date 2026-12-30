@@ -430,7 +430,7 @@ impl SubRegistry {
 const SUB_REGISTRY_REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Rewrites this replica's registry rows from the in-memory local counts.
-/// Multi-instance only: one task per process ([`SubHeartbeat::run`]), because
+/// Multi-instance only: one task per process (`SubHeartbeat::run`), because
 /// a replica holds subscriptions for databases it runs no pollers for.
 pub struct SubHeartbeat {
     registry: Arc<SubRegistry>,
