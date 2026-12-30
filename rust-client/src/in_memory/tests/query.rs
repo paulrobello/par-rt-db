@@ -1041,3 +1041,35 @@ async fn projection_search_keeps_snippet_synthetic() {
     assert_eq!(hit["name"], json!("hello world"));
     assert!(hit.get("status").is_none() && hit.get("order").is_none());
 }
+
+#[tokio::test]
+async fn number_eq_and_unique_compare_by_value() {
+    let schema = Schema::builder()
+        .table(
+            "t",
+            Table::new()
+                .field("n", FieldType::Number)
+                .index("by_n", &["n"])
+                .unique(),
+        )
+        .build();
+    let mut client = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+    client.push_schema(&schema).expect("schema");
+    let insert = |n: Value| Mutation::new().insert("t", json!({ "n": n })).build();
+    client.mutate(&insert(json!(1)), None).await.expect("first");
+    for eq in [json!(1), json!(1.0)] {
+        let q = TableQuery::new("t").with_index("by_n", &[eq]).collect();
+        let docs = client.run_query(&q).expect("query");
+        assert_eq!(docs.as_array().map(Vec::len), Some(1), "{q:?}");
+    }
+    let err = client.mutate(&insert(json!(1.0)), None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let upsert = Mutation::new()
+        .upsert("t", "by_n", &[json!(1.0)], json!({ "n": 1.0 }), json!({}))
+        .build();
+    client.mutate(&upsert, None).await.expect("upsert");
+    let all = client
+        .run_query(&TableQuery::new("t").collect())
+        .expect("query");
+    assert_eq!(all.as_array().map(Vec::len), Some(1));
+}

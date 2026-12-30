@@ -239,7 +239,7 @@ impl InMemoryRtDbClient {
                 let mut ok = true;
                 for (i, tv) in plan.typed_eq.iter().enumerate() {
                     match row.doc.get(&idx.fields[i]) {
-                        Some(v) if !v.is_null() && v == tv => {}
+                        Some(v) if !v.is_null() && same_value(v, tv) => {}
                         _ => {
                             ok = false;
                             break;
@@ -687,7 +687,7 @@ impl InMemoryRtDbClient {
                 v
             };
             // Canonical JSON key so equal scalars dedupe.
-            if seen.insert(v.to_string()) {
+            if seen.insert(value_key(&v)) {
                 values.push(v);
             }
         }
@@ -725,6 +725,28 @@ impl InMemoryRtDbClient {
             .map(|row| merge_doc(&row))
             .collect();
         Ok(Value::Array(out))
+    }
+}
+
+/// Dedup key of an index value. A number column is float8 on the server, so
+/// `1` and `1.0` are one value.
+fn value_key(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n
+            .as_f64()
+            .map_or_else(|| n.to_string(), |f| (f + 0.0).to_string()),
+        other => other.to_string(),
+    }
+}
+
+/// Index-value equality, comparing numbers by value like the server's float8
+/// column.
+pub(super) fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => {
+            compare_index_values(a, b, PgType::Number) == std::cmp::Ordering::Equal
+        }
+        _ => a == b,
     }
 }
 
