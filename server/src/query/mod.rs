@@ -666,6 +666,7 @@ mod tests {
                 value: json!({"$user": true}),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Different principal -> no match.
         assert!(!filter_matches(
@@ -679,6 +680,7 @@ mod tests {
                 email: None,
                 ..Default::default()
             },
+            &TableDef::default(),
         ));
         // Neq: a present-and-unequal field matches; present-and-equal does not.
         assert!(filter_matches(
@@ -688,6 +690,7 @@ mod tests {
                 value: json!("u9"),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -696,6 +699,7 @@ mod tests {
                 value: json!("u1"),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Gt/Gte/Lt/Lte over a numeric field (doc.n == 5).
         assert!(filter_matches(
@@ -705,6 +709,7 @@ mod tests {
                 value: json!(3),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -713,6 +718,7 @@ mod tests {
                 value: json!(7),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(filter_matches(
             &doc,
@@ -721,6 +727,7 @@ mod tests {
                 value: json!(5),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(filter_matches(
             &doc,
@@ -729,6 +736,7 @@ mod tests {
                 value: json!(7),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(filter_matches(
             &doc,
@@ -737,6 +745,7 @@ mod tests {
                 value: json!(5),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -745,6 +754,7 @@ mod tests {
                 value: json!(3),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // In: member present -> true; absent -> false.
         assert!(filter_matches(
@@ -754,6 +764,7 @@ mod tests {
                 values: vec![json!("u1"), json!("u3")],
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -762,6 +773,7 @@ mod tests {
                 values: vec![json!("u9")],
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Contains with `$user` marker against editors[] (deep-equality semantics).
         assert!(filter_matches(
@@ -771,6 +783,7 @@ mod tests {
                 value: json!({"$user": true}),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // And: both children true -> true; one false -> false.
         assert!(filter_matches(
@@ -788,6 +801,7 @@ mod tests {
                 ],
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -804,6 +818,7 @@ mod tests {
                 ],
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Or: visibility public OR owner is caller.
         assert!(filter_matches(
@@ -821,6 +836,7 @@ mod tests {
                 ],
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Not(Exists{archivedat}) -> Exists is false (field present but null) -> Not is true.
         // The absent-field case is covered in the over-approximation companion.
@@ -832,6 +848,7 @@ mod tests {
                 }),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // `$email` marker resolves to ctx.email. Here ctx.email == "u1" matches owner.
         assert!(filter_matches(
@@ -845,6 +862,7 @@ mod tests {
                 email: Some("u1".to_string()),
                 ..Default::default()
             },
+            &TableDef::default(),
         ));
     }
 
@@ -873,6 +891,7 @@ mod tests {
                 value: json!(1),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // `Neq` over a missing field is ALSO false: `is_some_and` means "absent"
         // is treated as "not a match" rather than "trivially unequal". This is
@@ -885,6 +904,7 @@ mod tests {
                 value: json!("x"),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Eq over a missing field is likewise false.
         assert!(!filter_matches(
@@ -894,6 +914,7 @@ mod tests {
                 value: json!("x"),
             },
             &ctx,
+            &TableDef::default(),
         ));
 
         // 2. Type mismatch on a comparison leaf -> false. `doc.owner` is a
@@ -906,6 +927,7 @@ mod tests {
                 value: json!(1),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -914,6 +936,7 @@ mod tests {
                 value: json!(1),
             },
             &ctx,
+            &TableDef::default(),
         ));
 
         // 3. Not(Exists) over an ABSENT field -> true. Distinct from the
@@ -928,6 +951,7 @@ mod tests {
                 }),
             },
             &ctx,
+            &TableDef::default(),
         ));
 
         // 4. Not(Eq) over an absent field -> true (the permissive direction
@@ -947,6 +971,7 @@ mod tests {
                 }),
             },
             &ctx,
+            &TableDef::default(),
         ));
     }
 

@@ -275,7 +275,12 @@ pub(crate) fn verify_authorize_doc(
 ) -> Result<(), RtDbError> {
     if let Some(authorize) = &table_def.authorize
         && ctx.user_id.is_some()
-        && !filter_matches(&serde_json::Value::Object(doc.clone()), authorize, ctx)
+        && !filter_matches(
+            &serde_json::Value::Object(doc.clone()),
+            authorize,
+            ctx,
+            table_def,
+        )
     {
         return Err(RtDbError::forbidden(
             "write conflicts with the table's authorize predicate",
@@ -402,9 +407,10 @@ pub(crate) fn stamp_computed(
     now: i64,
 ) -> Result<serde_json::Map<String, serde_json::Value>, RtDbError> {
     for (name, expr) in &table_def.computed {
-        let value = eval_value_expr(expr, &doc, now, &PrincipalCtx::bypass()).map_err(|e| {
-            RtDbError::bad_request(format!("computed field '{name}': {}", e.message))
-        })?;
+        let value =
+            eval_value_expr(expr, &doc, now, &PrincipalCtx::bypass(), table_def).map_err(|e| {
+                RtDbError::bad_request(format!("computed field '{name}': {}", e.message))
+            })?;
         if value.is_null() {
             doc.remove(name);
         } else {

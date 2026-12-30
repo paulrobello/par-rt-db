@@ -1858,7 +1858,7 @@ pub(crate) async fn point_read(
             // Convex-style point-read filtering above.
             if let Some(expr) = &table_def.authorize
                 && ctx.user_id.is_some()
-                && !filter_matches(&doc, expr, ctx)
+                && !filter_matches(&doc, expr, ctx, table_def)
             {
                 return Ok(QueryResult::Doc(None));
             }

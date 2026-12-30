@@ -170,9 +170,11 @@ pub fn eval_value_expr(
     doc: &serde_json::Map<String, serde_json::Value>,
     now_ms: i64,
     ctx: &PrincipalCtx,
+    table: &TableDef,
 ) -> Result<serde_json::Value, RtDbError> {
     let cx = EvalCtx {
         doc,
+        table,
         now_ms,
         principal: ctx,
     };
@@ -186,6 +188,7 @@ struct EvalCtx<'a> {
     doc: &'a serde_json::Map<String, serde_json::Value>,
     now_ms: i64,
     principal: &'a PrincipalCtx,
+    table: &'a TableDef,
 }
 
 /// One grammar node → one handler. Every arm is a single call, keeping the
@@ -324,7 +327,7 @@ fn eval_case(
     // only on the Case arm — the no-Case hot path never builds one.
     let doc_value = serde_json::Value::Object(cx.doc.clone());
     for cw in whens {
-        if crate::dsl::filter_matches(&doc_value, &cw.when, cx.principal) {
+        if crate::dsl::filter_matches(&doc_value, &cw.when, cx.principal, cx.table) {
             return eval_node(&cw.then, cx);
         }
     }
@@ -454,7 +457,7 @@ mod tests {
     ) -> Result<serde_json::Value, RtDbError> {
         // Markers are push-rejected inside computed exprs, so the bypass ctx
         // every machine-principal path uses is semantically equivalent here.
-        eval_value_expr(ve, doc, 0, &PrincipalCtx::bypass())
+        eval_value_expr(ve, doc, 0, &PrincipalCtx::bypass(), &TableDef::default())
     }
 
     fn field(name: &str) -> ValueExpr {
@@ -520,7 +523,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            eval_value_expr(&expr, &d, 0, &PrincipalCtx::bypass()).unwrap(),
+            eval_value_expr(&expr, &d, 0, &PrincipalCtx::bypass(), &TableDef::default()).unwrap(),
             serde_json::json!("Ada42")
         );
     }
@@ -896,7 +899,8 @@ mod tests {
                 &ValueExpr::Now,
                 &doc(&[]),
                 1234567890,
-                &PrincipalCtx::bypass()
+                &PrincipalCtx::bypass(),
+                &TableDef::default()
             )
             .unwrap(),
             serde_json::json!(1234567890)

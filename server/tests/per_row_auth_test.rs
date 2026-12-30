@@ -5013,7 +5013,7 @@ async fn sec117_assert_agree(predicate: FilterExpr, expect_visible: bool) {
 
     // Rust doc evaluator path: the enforcement point for point-reads and all
     // four write pre-checks.
-    let rust_visible = filter_matches(&stored_doc, &predicate, &user_ctx);
+    let rust_visible = filter_matches(&stored_doc, &predicate, &user_ctx, &schema.tables["items"]);
 
     assert_eq!(
         sql_visible, rust_visible,
@@ -5200,4 +5200,202 @@ async fn rt480_upsert_still_updates_the_callers_own_row() -> anyhow::Result<()> 
     assert_eq!(outcome.results[0]["inserted"].as_bool(), Some(false));
     assert_eq!(outcome.results[0]["id"].as_str(), Some(own.as_str()));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// r1-sql-schema-01/-18/-08: the scan (collect) and the point paths (get,
+// patch) must admit the same rows under every `authorize` operator.
+// ---------------------------------------------------------------------------
+
+async fn authorize_matrix_db(
+    tables: serde_json::Map<String, serde_json::Value>,
+) -> (sqlx::PgPool, crate::common::TestDb, SchemaDef) {
+    let state = test_state().await;
+    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &db)
+        .await
+        .expect("create db");
+    let db = crate::common::wrap_test_db(db);
+    let schema: SchemaDef =
+        serde_json::from_value(json!({ "tables": tables })).expect("parse matrix schema");
+    push_schema(&state.pool, &db, schema.clone())
+        .await
+        .expect("push matrix schema");
+    (state.pool.clone(), db, schema)
+}
+
+async fn insert_row(
+    pool: &PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    table: &str,
+    doc: serde_json::Value,
+) -> String {
+    let outcome = execute_txn(
+        pool,
+        db,
+        schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: table.into(),
+                doc: doc.as_object().expect("object").clone(),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("insert row");
+    outcome.results[0]["id"].as_str().expect("id").to_string()
+}
+
+fn table_query(table: &str) -> Query {
+    serde_json::from_value(json!({ "table": table })).expect("query")
+}
+
+/// The names `collect` returns to `ctx`, checked row by row against `get` and
+/// `patch`. Returns the sorted visible names.
+async fn visible_on_every_path(
+    pool: &PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    table: &str,
+    rows: &[(String, String)],
+    ctx: &PrincipalCtx,
+) -> Vec<String> {
+    let q = table_query(table);
+    let res = execute_query(pool, db, schema, &q, ctx, false)
+        .await
+        .unwrap_or_else(|e| panic!("{table}: collect failed: {}", e.message));
+    let mut seen: Vec<String> = match res {
+        QueryResult::Docs(docs) => docs
+            .iter()
+            .map(|d| d["n"].as_str().expect("n").to_string())
+            .collect(),
+        other => panic!("expected Docs, got {other:?}"),
+    };
+    seen.sort();
+    for (name, id) in rows {
+        let expected = seen.contains(name);
+        let mut get = table_query(table);
+        get.get = Some(id.clone());
+        let got = match execute_query(pool, db, schema, &get, ctx, false)
+            .await
+            .unwrap_or_else(|e| panic!("{table}: get failed: {}", e.message))
+        {
+            QueryResult::Doc(doc) => doc.is_some(),
+            other => panic!("expected Doc, got {other:?}"),
+        };
+        assert_eq!(
+            got, expected,
+            "{table}: get disagrees with collect on {name}"
+        );
+        let patched = execute_txn(
+            pool,
+            db,
+            schema,
+            &Transaction {
+                steps: vec![Step::Patch {
+                    table: table.into(),
+                    id: id.clone(),
+                    fields: json!({ "n": name }).as_object().expect("object").clone(),
+                }],
+            },
+            ctx,
+            None,
+        )
+        .await;
+        match patched {
+            Ok(_) => assert!(expected, "{table}: patch admitted hidden row {name}"),
+            Err(e) => {
+                assert!(!expected, "{table}: patch refused {name}: {}", e.message);
+                assert_eq!(e.code, ErrorCode::NotFound, "{table}: {name}");
+            }
+        }
+    }
+    seen
+}
+
+fn user_ctx(email: Option<&str>) -> PrincipalCtx {
+    PrincipalCtx {
+        user_id: Some("u1".into()),
+        email: email.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn authorize_scan_and_point_paths_agree_for_every_operator_and_type() {
+    let ops = ["eq", "neq", "lt", "lte", "gt", "gte", "in", "not"];
+    // (kind, field type, predicate value, stored values; null = field absent)
+    let kinds = [
+        (
+            "int64",
+            json!({"type":"optional","inner":{"type":"int64"}}),
+            json!("5"),
+            vec![json!("10"), json!("3"), json!("9"), json!("5"), json!(null)],
+        ),
+        (
+            "number",
+            json!({"type":"optional","inner":{"type":"number"}}),
+            json!(5),
+            vec![json!(10), json!(3), json!(5), json!(5.0), json!(null)],
+        ),
+        (
+            "string",
+            json!({"type":"optional","inner":{"type":"string"}}),
+            json!("5"),
+            vec![json!("10"), json!("3"), json!("9"), json!("5"), json!(null)],
+        ),
+        (
+            "any",
+            json!({"type":"optional","inner":{"type":"any"}}),
+            json!(5),
+            vec![json!(5), json!(5.0), json!("5"), json!(true), json!(null)],
+        ),
+    ];
+    let mut tables = serde_json::Map::new();
+    let mut cases = Vec::new();
+    for (kind, ty, value, stored) in &kinds {
+        for op in ops {
+            // Ordering operators are rejected at push on non-scalar types.
+            if *kind == "any" && matches!(op, "lt" | "lte" | "gt" | "gte") {
+                continue;
+            }
+            let predicate = match op {
+                "in" => json!({"op":"in","field":"level","values":[value]}),
+                "not" => json!({"op":"not","expr":{"op":"eq","field":"level","value":value}}),
+                _ => json!({"op":op,"field":"level","value":value}),
+            };
+            let table = format!("{kind}_{op}");
+            tables.insert(
+                table.clone(),
+                json!({"fields":{"n":{"type":"string"},"level":ty},"indexes":[],
+                       "authorize":predicate}),
+            );
+            cases.push((table, stored.clone()));
+        }
+    }
+    let (pool, db, schema) = authorize_matrix_db(tables).await;
+    let ctx = user_ctx(None);
+    for (table, stored) in &cases {
+        let mut rows = Vec::new();
+        for (i, level) in stored.iter().enumerate() {
+            let name = format!("r{i}");
+            let mut doc = json!({"n": name});
+            if !level.is_null() {
+                doc["level"] = level.clone();
+            }
+            rows.push((name, insert_row(&pool, &db, &schema, table, doc).await));
+        }
+        let seen = visible_on_every_path(&pool, &db, &schema, table, &rows, &ctx).await;
+        match table.as_str() {
+            "int64_lte" => assert_eq!(seen, ["r1", "r3"]),
+            "number_eq" => assert_eq!(seen, ["r2", "r3"]),
+            "number_neq" => assert_eq!(seen, ["r0", "r1"]),
+            "number_not" => assert_eq!(seen, ["r0", "r1", "r4"]),
+            "any_eq" | "any_in" => assert_eq!(seen, ["r0", "r1"]),
+            _ => {}
+        }
+    }
 }
