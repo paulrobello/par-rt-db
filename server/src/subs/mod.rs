@@ -800,7 +800,7 @@ impl SubscriptionManager {
                 "host subscription requires live identity",
             ));
         }
-        let mut read_set = ReadSet::from_query(&query, table_def);
+        let mut read_set = ReadSet::from_query(&query, table_def, &principal_ctx);
         if let ReadSet::Ordered(ordered) = &mut read_set {
             ordered.boundary = ordered.boundary_from_result(initial);
         }
@@ -933,8 +933,9 @@ impl SubscriptionManager {
             };
             let table_def = schema.tables.get(&entry.query.table);
             if examined && entry.table_def.as_ref() != table_def {
-                entry.read_set =
-                    table_def.map_or(ReadSet::Table, |def| ReadSet::from_query(&entry.query, def));
+                entry.read_set = table_def.map_or(ReadSet::Table, |def| {
+                    ReadSet::from_query(&entry.query, def, &entry.principal_ctx)
+                });
                 entry.table_def = table_def.cloned();
                 rebuilt.insert(key.clone());
             }

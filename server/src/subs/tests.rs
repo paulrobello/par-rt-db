@@ -259,7 +259,7 @@ fn test_table_def() -> TableDef {
 fn get_query_is_a_point_read() {
     let query = q(serde_json::json!({ "table": "t", "get": "abc" }));
     assert!(matches!(
-        ReadSet::from_query(&query, &test_table_def()),
+        ReadSet::from_query(&query, &test_table_def(), &PrincipalCtx::bypass()),
         ReadSet::Point { id } if id == "abc"
     ));
 }
@@ -285,7 +285,10 @@ fn value_sensitive_queries_are_table_level() {
     for case in cases {
         let query = q(case);
         assert!(
-            matches!(ReadSet::from_query(&query, &td), ReadSet::Table),
+            matches!(
+                ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+                ReadSet::Table
+            ),
             "expected Table-level for {:?}",
             query
         );
@@ -299,7 +302,7 @@ fn aggregate_on_eq_prefix_derives_indexed() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "eq": ["backlog"], "aggregate": { "op": "sum" } }),
     );
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => {
             assert_eq!(idx.window.eq.len(), 1);
             assert_eq!(idx.window.eq[0].0, "status");
@@ -316,7 +319,7 @@ fn aggregate_on_eq_prefix_derives_indexed() {
         serde_json::json!({ "table": "t", "index": "by_status", "eq": ["backlog"], "aggregate": { "op": "count", "groupBy": true } }),
     );
     assert!(matches!(
-        ReadSet::from_query(&query, &td),
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
         ReadSet::Indexed(_)
     ));
 
@@ -324,11 +327,17 @@ fn aggregate_on_eq_prefix_derives_indexed() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "aggregate": { "op": "count" } }),
     );
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
 
     // No index at all ⇒ Table (same as count/collect without an index).
     let query = q(serde_json::json!({ "table": "t", "aggregate": { "op": "count" } }));
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
 }
 
 #[test]
@@ -338,7 +347,7 @@ fn count_collect_unique_on_eq_prefix_derive_indexed() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status", "eq": ["backlog"], "count": true }),
     );
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => {
             assert_eq!(idx.window.eq.len(), 1);
             assert_eq!(idx.window.eq[0].0, "status");
@@ -352,7 +361,7 @@ fn count_collect_unique_on_eq_prefix_derive_indexed() {
 
     // collect (no terminal) → Indexed, content_bearing=true
     let query = q(serde_json::json!({ "table": "t", "index": "by_status", "eq": ["backlog"] }));
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => assert!(idx.content_bearing),
         other => panic!("collect+eq should be Indexed, got {other:?}"),
     }
@@ -361,7 +370,7 @@ fn count_collect_unique_on_eq_prefix_derive_indexed() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status", "eq": ["backlog"], "unique": true }),
     );
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => assert!(idx.content_bearing),
         other => panic!("unique+eq should be Indexed, got {other:?}"),
     }
@@ -374,7 +383,7 @@ fn range_bound_is_captured_when_present() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "eq": ["backlog"], "gte": 10 }),
     );
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => {
             assert_eq!(idx.window.eq.len(), 1);
             let r = idx.window.range.expect("range bound present");
@@ -393,7 +402,7 @@ fn range_bound_is_captured_when_present() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "eq": ["backlog"], "lt": 100 }),
     );
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => {
             let r = idx.window.range.expect("range");
             let (upper, inc) = r.upper.expect("upper");
@@ -411,7 +420,7 @@ fn range_only_no_eq_derives_indexed() {
     // eq=[] + a range bound on index.fields[0]. Eligible per the spec
     // ("eq non-empty OR a range bound present").
     let query = q(serde_json::json!({ "table": "t", "index": "by_status_order", "gte": "m" }));
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Indexed(idx) => {
             assert!(idx.window.eq.is_empty());
             let r = idx.window.range.expect("range");
@@ -428,7 +437,10 @@ fn wrong_typed_eq_value_falls_back_to_table() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "eq": ["backlog", "oops"] }),
     );
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
 }
 
 // ---- Window::contains unit cases (spec test #8: null/wrong-typed/missing ⇒ false) ----
@@ -670,6 +682,49 @@ fn affects_count_only_membership_flip() {
 }
 
 #[test]
+fn a_count_reruns_in_window_updates_when_a_filter_or_row_rule_applies() {
+    let td = test_table_def();
+    let plain = serde_json::json!({
+        "table": "t", "index": "by_status", "eq": ["backlog"], "count": true
+    });
+    let mut filtered = plain.clone();
+    filtered["filter"] = serde_json::json!({"op": "lt", "field": "order", "value": 5});
+    let user = PrincipalCtx {
+        user_id: Some("u1".into()),
+        ..PrincipalCtx::bypass()
+    };
+    let owner = PrincipalCtx {
+        owner_scope: Some("u1".into()),
+        ..PrincipalCtx::bypass()
+    };
+    let host = PrincipalCtx {
+        host_capability: Some(crate::auth::host_policy::HostCapability::ParMeshV1 {
+            host: "testhost".into(),
+        }),
+        ..PrincipalCtx::bypass()
+    };
+    let in_window_update = DocValues {
+        before: Some(doc_with_status("backlog")),
+        after: Some(doc_with_status("backlog")),
+        created_at: None,
+    };
+    for (name, query, ctx, reruns) in [
+        ("plain", &plain, PrincipalCtx::bypass(), false),
+        ("filter", &filtered, PrincipalCtx::bypass(), true),
+        ("user", &plain, user, true),
+        ("owner scope", &plain, owner, true),
+        ("host", &plain, host, true),
+    ] {
+        match ReadSet::from_query(&q(query.clone()), &td, &ctx) {
+            ReadSet::Indexed(idx) => {
+                assert_eq!(indexed_affects(&idx, &in_window_update), reruns, "{name}")
+            }
+            other => panic!("{name}: expected Indexed, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn affects_collect_is_content_bearing() {
     let idx = indexed_status_eq("backlog", true); // collect
     // body-only change to a member — collect re-runs (content matters)
@@ -703,7 +758,7 @@ fn take_first_paginate_derive_ordered() {
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "eq": ["backlog"], "take": 5 }),
     );
-    match ReadSet::from_query(&query, &td) {
+    match ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()) {
         ReadSet::Ordered(o) => {
             assert!(matches!(o.terminal, OrderedTerminal::Take(5)));
             assert_eq!(o.window.eq.len(), 1);
@@ -719,7 +774,7 @@ fn take_first_paginate_derive_ordered() {
     let query =
         q(serde_json::json!({ "table": "t", "index": "by_status", "eq": ["x"], "first": true }));
     assert!(matches!(
-        ReadSet::from_query(&query, &td),
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
         ReadSet::Ordered(o) if matches!(o.terminal, OrderedTerminal::First)
     ));
 
@@ -728,14 +783,14 @@ fn take_first_paginate_derive_ordered() {
         serde_json::json!({ "table": "t", "index": "by_status", "eq": ["x"], "paginate": { "numItems": 10 } }),
     );
     assert!(matches!(
-        ReadSet::from_query(&query, &td),
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
         ReadSet::Ordered(o) if matches!(o.terminal, OrderedTerminal::Paginate)
     ));
 
     // desc order is carried.
     let query = q(serde_json::json!({ "table": "t", "take": 3, "order": "desc" }));
     assert!(matches!(
-        ReadSet::from_query(&query, &td),
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
         ReadSet::Ordered(o) if o.desc
     ));
 }
@@ -756,21 +811,30 @@ fn paginated_ranked_terminals_fall_back_to_table() {
         "search": {"index": "search_body", "query": "x"},
         "paginate": {"numItems": 10}
     }));
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
     // vectorSearch + paginate ⇒ Table.
     let query = q(serde_json::json!({
         "table": "t",
         "vectorSearch": {"index": "by_embedding", "vector": [0.0, 0.0, 0.0], "limit": 5},
         "paginate": {"numItems": 10}
     }));
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
     // hybridSearch + paginate ⇒ Table.
     let query = q(serde_json::json!({
         "table": "t",
         "hybridSearch": {"query": "x", "vector": [0.0, 0.0, 0.0], "limit": 5},
         "paginate": {"numItems": 10}
     }));
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
 }
 
 #[test]
@@ -778,7 +842,7 @@ fn bare_take_without_index_is_ordered_on_created_at() {
     // No index at all: the window matches everything and `created_at` is
     // the only sort component — still bounded by the top-N boundary.
     let query = q(serde_json::json!({ "table": "t", "take": 5 }));
-    match ReadSet::from_query(&query, &test_table_def()) {
+    match ReadSet::from_query(&query, &test_table_def(), &PrincipalCtx::bypass()) {
         ReadSet::Ordered(o) => {
             assert!(o.window.eq.is_empty());
             assert!(o.window.range.is_none());
@@ -793,12 +857,18 @@ fn ordered_falls_back_to_table_on_unresolvable_index() {
     let td = test_table_def();
     // Unknown index ⇒ no window can be derived ⇒ Table (over-approximate).
     let query = q(serde_json::json!({ "table": "t", "index": "nope", "take": 5 }));
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
     // Wrongly-typed eq value ⇒ Table for the ordered path too.
     let query = q(
         serde_json::json!({ "table": "t", "index": "by_status_order", "eq": ["backlog", "oops"], "take": 5 }),
     );
-    assert!(matches!(ReadSet::from_query(&query, &td), ReadSet::Table));
+    assert!(matches!(
+        ReadSet::from_query(&query, &td, &PrincipalCtx::bypass()),
+        ReadSet::Table
+    ));
 }
 
 // ---- fixtures ----
@@ -1181,7 +1251,7 @@ fn a_doc_deleted_first_and_restored_outside_the_window_reruns() {
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let read_set = ReadSet::from_query(&q(query), &td);
+        let read_set = ReadSet::from_query(&q(query), &td, &PrincipalCtx::bypass());
         assert!(
             matches!(decide(&read_set, "items", &write_set), Decision::Rerun),
             "{extra} skipped"
@@ -1193,6 +1263,7 @@ fn a_doc_deleted_first_and_restored_outside_the_window_reruns() {
     let read_set = ReadSet::from_query(
         &q(serde_json::json!({"table": "items", "index": "by_status", "eq": ["open"]})),
         &td,
+        &PrincipalCtx::bypass(),
     );
     assert!(matches!(
         decide(&read_set, "items", &write_set),
