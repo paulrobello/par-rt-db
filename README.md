@@ -1119,6 +1119,7 @@ connection crosses one of these:
 | Frame size | 64 KB per frame | `4400` |
 | Frame rate | 200 complete messages or control frames (PING, PONG) per rolling 10 s window | `4400` |
 | Inbound bytes | 256 KiB in total until auth succeeds, then a 25 MiB allowance refilled over 10 s (also on `/admin/stream`) | `4400` (`/admin/stream` drops the connection) |
+| Idle connection | More than 75 s with no message and no answer to a server PING (sent every 30 s, which is also when the limit is checked). Unsolicited PING and PONG frames do not count. | none (the socket is dropped) |
 | Malformed or out-of-order frame | — | `4400`. A malformed `mutate` with a string `mutId` and an object `txn` instead returns `mutateErr` and keeps the connection open. |
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
 | `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
