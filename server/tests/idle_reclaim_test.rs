@@ -2,8 +2,8 @@
 //!
 //! A database whose committer was spawned is retired by `reclaim_idle_once`
 //! once it has had no client activity for `RTDB_DB_IDLE_RECLAIM_SECS` AND has no
-//! live subscriptions AND no pending scheduled jobs. These cover the three
-//! gates plus the respawn contract:
+//! live subscriptions AND no pending or running job or workflow run. These
+//! cover the three gates plus the respawn contract:
 //!
 //! 1. a genuinely-idle db is reclaimed (its committer exits) and the next
 //!    request respawns a fresh committer cleanly;

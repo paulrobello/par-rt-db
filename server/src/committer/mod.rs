@@ -181,9 +181,9 @@ pub enum CommitterRequest {
     /// capped at `id_cap + 1` rows so over-cap is detectable); each
     /// `RunBulkDeleteChunk` deletes exactly the ids it carries inside one
     /// serialized turn and publishes through the four tap sites with
-    /// `source = "bulk"`. The arms are deliberately NOT forwardable (see
-    /// `arms::bulk`'s module docs): the op lives in the submitting replica's
-    /// registry, so a shadow's submit falls to the local CONFLICT backstop.
+    /// `source = "bulk"`. Both arms are forwarded from a non-owner to the lease
+    /// owner, while the op and its driver stay in the registry of the replica
+    /// that took the request (see `arms::bulk`'s module docs).
     RunBulkDeleteStart {
         table: String,
         filter: Option<crate::query::FilterExpr>,
@@ -270,8 +270,8 @@ pub struct Committers {
     /// 0 = idle reclamation off (default, preserves today's behavior — a db's
     /// tasks live for the process once spawned). When non-zero, a background
     /// sweep retires per-db committers whose last client activity is older than
-    /// this and which hold no live subscriptions and no pending scheduled jobs
-    /// (ARC-102 step 4). See `reclaim_idle_once` / `spawn_idle_reclaimer`.
+    /// this and which hold no live subscriptions and no pending or running job
+    /// or workflow run (ARC-102 step 4). See `reclaim_idle_once` / `spawn_idle_reclaimer`.
     idle_threshold: std::time::Duration,
     /// This process's replica id, used to tag cross-instance NOTIFY payloads so
     /// a receiving instance can skip its own notifications (ENH-022 Stage 2).
