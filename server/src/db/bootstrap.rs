@@ -187,9 +187,17 @@ async fn forward_queue(conn: &mut PgConnection) -> Result<(), RtDbError> {
             id uuid PRIMARY KEY,
             kind text NOT NULL CHECK (kind IN ('request','reply','writeset')),
             target text NOT NULL,
-            payload jsonb NOT NULL,
+            payload json NOT NULL,
             created_at timestamptz NOT NULL DEFAULT now()
         )",
+    )
+    .execute(&mut *conn)
+    .await?;
+    // `json`, not `jsonb`: the owner must read the bytes the origin sent.
+    // jsonb rewrites `1e16` as an integer, which changes the idempotency
+    // fingerprint of the forwarded copy, and it refuses `\u0000`.
+    sqlx::query(
+        "ALTER TABLE rtdb_auth.forward_queue ALTER COLUMN payload TYPE json USING payload::json",
     )
     .execute(&mut *conn)
     .await?;

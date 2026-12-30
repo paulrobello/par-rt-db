@@ -26,7 +26,7 @@
 //! A `pg_notify` payload is capped at 8000 bytes and Postgres rejects anything
 //! larger, so neither channel carries the body: both carry a 36-byte row id
 //! into `rtdb_auth.forward_queue`, and the request/reply JSON lives in that
-//! table's `payload jsonb` column. A request row is read by every replica (the
+//! table's `payload json` column. A request row is read by every replica (the
 //! lease on `request.db` decides who acts) and deleted by the one that
 //! executed; a reply row is claimed with an atomic `DELETE … RETURNING` that
 //! doubles as the target filter. `run_forward_sweeper` reclaims anything left
@@ -99,7 +99,7 @@ async fn spool_insert(
 ) -> Result<(), RtDbError> {
     sqlx::query(
         "INSERT INTO rtdb_auth.forward_queue (id, kind, target, payload) \
-         VALUES ($1::uuid, $2, $3, $4::jsonb)",
+         VALUES ($1::uuid, $2, $3, $4::json)",
     )
     .bind(id.to_string())
     .bind(kind)
