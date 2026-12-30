@@ -2210,3 +2210,113 @@ async fn paginate_pushes_when_the_only_next_page_row_fails_the_filter() -> anyho
     expect_update(&mut rx, "next-page row left by a filter field").await;
     Ok(())
 }
+
+// =====================================================================
+// A pushed change of a row rule reaches the live queries already open
+// =====================================================================
+
+/// `t` with rows `stays` (a = b = u1) and `hidden` (a = u1, b = u2), a live
+/// query of user u1 under `before`, then a push of `after`.
+async fn push_of_a_row_rule_reaches_live_query(
+    before: serde_json::Value,
+    after: serde_json::Value,
+) -> anyhow::Result<()> {
+    let schema = |rule: serde_json::Value| -> SchemaDef {
+        let mut table = serde_json::json!({ "fields": {
+            "s": { "type": "string" },
+            "a": { "type": "string" },
+            "b": { "type": "string" },
+            "ac": { "type": "array", "element": { "type": "string" } },
+            "bc": { "type": "array", "element": { "type": "string" } }
+        }});
+        for (key, value) in rule.as_object().expect("rule object") {
+            table[key] = value.clone();
+        }
+        serde_json::from_value(serde_json::json!({ "tables": { "t": table } })).expect("schema")
+    };
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name).await?;
+    let db = crate::common::wrap_test_db(name);
+    state
+        .realtime
+        .committers
+        .push_schema(&db, schema(before))
+        .await?;
+    let steps = [("stays", "u1"), ("hidden", "u2")]
+        .map(|(s, b)| Step::Insert {
+            table: "t".to_string(),
+            doc: serde_json::json!({"s": s, "a": "u1", "b": b, "ac": ["u1"], "bc": [b]})
+                .as_object()
+                .expect("doc")
+                .clone(),
+        })
+        .to_vec();
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, Transaction { steps }, PrincipalCtx::bypass())
+        .await?;
+
+    let user = PrincipalCtx {
+        user_id: Some("u1".to_string()),
+        ..Default::default()
+    };
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+    let query = serde_json::from_value(serde_json::json!({ "table": "t" }))?;
+    state
+        .realtime
+        .committers
+        .subscribe(&db, next_conn_id(), "q".to_string(), query, tx, user)
+        .await?;
+    let initial = rx.try_recv_msg();
+    let Ok(ServerMessage::QueryUpdate { result, .. }) = initial else {
+        panic!("expected initial QueryUpdate, got {initial:?}");
+    };
+    assert_eq!(result.as_array().map(Vec::len), Some(2));
+
+    state
+        .realtime
+        .committers
+        .push_schema(&db, schema(after.clone()))
+        .await?;
+    // The push reply follows its fan-out, so the update is already queued.
+    let pushed = rx.try_recv_msg();
+    let Ok(ServerMessage::QueryUpdate { result, .. }) = pushed else {
+        panic!("expected a QueryUpdate under the new rule, got {pushed:?}");
+    };
+    assert_eq!(result.as_array().map(Vec::len), Some(1));
+    assert_eq!(result[0]["s"], "stays");
+
+    state
+        .realtime
+        .committers
+        .push_schema(&db, schema(after))
+        .await?;
+    expect_no_update(&mut rx, "no-op re-push");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pushed_owner_field_change_reruns_live_queries() -> anyhow::Result<()> {
+    push_of_a_row_rule_reaches_live_query(
+        serde_json::json!({ "ownerField": "a" }),
+        serde_json::json!({ "ownerField": "b" }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pushed_collaborators_field_change_reruns_live_queries() -> anyhow::Result<()> {
+    push_of_a_row_rule_reaches_live_query(
+        serde_json::json!({ "collaboratorsField": "ac" }),
+        serde_json::json!({ "collaboratorsField": "bc" }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pushed_authorize_change_reruns_live_queries() -> anyhow::Result<()> {
+    let rule = |field: &str| serde_json::json!({ "authorize": { "op": "eq", "field": field, "value": { "$user": true } } });
+    push_of_a_row_rule_reaches_live_query(rule("a"), rule("b")).await
+}

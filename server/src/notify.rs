@@ -901,6 +901,11 @@ impl ListenerHandler for WriteSetHandler {
         if !self.subs.has_db(&payload.db).await {
             return;
         }
+        // Push, restore and migrate name tables only. Their schema notice
+        // arrives on another listener, which may not have run yet.
+        if payload.write_set.docs.is_empty() {
+            self.schemas.invalidate(&payload.db).await;
+        }
         let (schema, schema_recovered) = match self.schemas.get(&self.pool, &payload.db).await {
             Ok(schema) => (schema, false),
             Err(first) => {

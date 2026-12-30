@@ -30,7 +30,7 @@ use crate::schema::SchemaDefExt;
 /// Schema push inside the serialized committer turn. The backfill UPDATEs a
 /// push can run (ttl `defaultDurationMs`, computed entries) are document
 /// writes, so they belong here rather than on the HTTP task; afterwards the
-/// backfill-affected tables' subscriptions re-run table-level (the
+/// subscriptions of backfilled and changed tables re-run table-level (the
 /// restore/migrate over-approximation — no per-doc `doc_values`, no DocOps,
 /// so `publish_taps` runs with `docop_taps=false`: push backfills are
 /// invisible to the op feed/audit/webhooks by the same discipline restore
@@ -61,7 +61,7 @@ pub(in crate::committer) async fn handle_push_schema(
         }
     }
     let write_set = WriteSet {
-        tables: outcome.backfilled,
+        tables: outcome.rerun,
         ..Default::default()
     };
     publish_taps(ctx, &applied, &write_set, None, "push", false, false).await;

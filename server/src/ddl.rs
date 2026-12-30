@@ -608,7 +608,9 @@ async fn validate_search_languages(pool: &PgPool, schema: &SchemaDef) -> Result<
 /// no-op re-push.
 pub(crate) struct PushOutcome {
     pub schema: SchemaDef,
-    pub backfilled: std::collections::BTreeSet<String>,
+    /// Tables whose live queries must re-run: rows backfilled, or the
+    /// declaration (and with it possibly a row rule) changed.
+    pub rerun: std::collections::BTreeSet<String>,
     pub ddl_executed: bool,
 }
 
@@ -629,7 +631,7 @@ enum PreparedPush {
     Apply {
         schema: SchemaDef,
         previous: Option<SchemaDef>,
-        backfilled: std::collections::BTreeSet<String>,
+        rerun: std::collections::BTreeSet<String>,
     },
 }
 
@@ -674,12 +676,13 @@ async fn prepare_push(
         );
         return Ok(PreparedPush::NoOp(schema));
     }
-    let mut backfilled = backfill_affected_tables(previous.as_ref(), &schema);
-    backfilled.extend(repaired);
+    let mut rerun = backfill_affected_tables(previous.as_ref(), &schema);
+    rerun.extend(repaired);
+    rerun.extend(changed_tables(previous.as_ref(), &schema));
     Ok(PreparedPush::Apply {
         schema,
         previous,
-        backfilled,
+        rerun,
     })
 }
 
@@ -694,7 +697,7 @@ async fn execute_push(
     db: &str,
     schema: SchemaDef,
     previous: Option<SchemaDef>,
-    backfilled: std::collections::BTreeSet<String>,
+    rerun: std::collections::BTreeSet<String>,
     lock_timeout: Option<std::time::Duration>,
     quiesce_generation: Option<i64>,
 ) -> Result<(SchemaDef, std::collections::BTreeSet<String>), RtDbError> {
@@ -740,7 +743,7 @@ async fn execute_push(
     apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
 
     tx.commit().await?;
-    Ok((schema, backfilled))
+    Ok((schema, rerun))
 }
 
 /// A field that becomes required on an existing table (newly added, or
@@ -1007,10 +1010,9 @@ pub(crate) async fn prepare_import_push(
 /// upsert, all inside a single transaction. A push whose tables map already
 /// matches the committed schema applies nothing and returns immediately (see
 /// `PreparedPush`). Returns the applied schema plus
-/// the set of tables whose EXISTING documents the apply rewrites (the
-/// backfills below) — callers use it to re-run subscriptions, which a
-/// backfill otherwise leaves serving stale values until the table's next
-/// write.
+/// the set of tables whose live queries must re-run (backfilled rows or a
+/// changed declaration) — a subscription otherwise keeps serving stale values,
+/// or the old row rule, until the table's next write.
 pub async fn push_schema(
     pool: &PgPool,
     db: &str,
@@ -1021,8 +1023,8 @@ pub async fn push_schema(
         PreparedPush::Apply {
             schema,
             previous,
-            backfilled,
-        } => execute_push(pool, db, schema, previous, backfilled, None, None).await,
+            rerun,
+        } => execute_push(pool, db, schema, previous, rerun, None, None).await,
     }
 }
 
@@ -1047,31 +1049,31 @@ pub(crate) async fn push_schema_gated(
     match prepare_push(pool, db, schema).await? {
         PreparedPush::NoOp(schema) => Ok(PushOutcome {
             schema,
-            backfilled: std::collections::BTreeSet::new(),
+            rerun: std::collections::BTreeSet::new(),
             ddl_executed: false,
         }),
         PreparedPush::Apply {
             schema,
             previous,
-            backfilled,
+            rerun,
         } => {
             if quiesced {
                 return Err(RtDbError::read_only());
             }
             let _ddl_permit = gate.begin_ddl().await?;
-            let (schema, backfilled) = execute_push(
+            let (schema, rerun) = execute_push(
                 pool,
                 db,
                 schema,
                 previous,
-                backfilled,
+                rerun,
                 Some(crate::schema_gate::DDL_LOCK_TIMEOUT),
                 Some(generation),
             )
             .await?;
             Ok(PushOutcome {
                 schema,
-                backfilled,
+                rerun,
                 ddl_executed: true,
             })
         }
@@ -1122,6 +1124,19 @@ pub(crate) fn backfill_affected_tables(
         }
     }
     out
+}
+
+/// Tables present in both schemas whose declaration differs. A changed
+/// `ownerField`, `collaboratorsField` or `authorize` rewrites no row, yet
+/// changes what every open query on the table may see.
+fn changed_tables<'a>(
+    previous: Option<&'a SchemaDef>,
+    schema: &'a SchemaDef,
+) -> impl Iterator<Item = String> + 'a {
+    schema.tables.iter().filter_map(move |(name, table)| {
+        let old = previous?.tables.get(name)?;
+        (old != table).then(|| name.clone())
+    })
 }
 
 /// Column DDL for a brand-new table: fixed columns (`id`, `doc`, `created_at`,

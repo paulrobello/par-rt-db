@@ -152,7 +152,8 @@ pub enum CommitterRequest {
     /// raced concurrent committer txns and left subscriptions serving stale
     /// values until the table's next write. After the apply, the
     /// backfill-affected tables' subscriptions re-run (table-level, no
-    /// per-doc captures). `reply` carries the applied schema.
+    /// per-doc captures); so do those of tables whose declaration changed.
+    /// `reply` carries the applied schema.
     RunPushSchema {
         schema: crate::schema::SchemaDef,
         reply: oneshot::Sender<Result<crate::schema::SchemaDef, RtDbError>>,
@@ -918,8 +919,8 @@ impl Committers {
     /// Applies a schema push on `db` and waits for the commit-then-fan-out
     /// cycle to complete. Funneled through the per-db committer like `mutate`
     /// so the push's backfill UPDATEs are serialized with concurrent writes
-    /// (single-writer invariant) and the backfill-affected tables'
-    /// subscriptions re-run on the durable result. Returns the applied
+    /// (single-writer invariant) and the subscriptions of backfilled and
+    /// changed tables re-run on the durable result. Returns the applied
     /// schema. See `handle_push_schema`.
     pub async fn push_schema(
         &self,
