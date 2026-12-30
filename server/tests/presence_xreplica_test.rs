@@ -499,3 +499,79 @@ async fn single_instance_does_not_gossip() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Nine members on A must all reach B, and stay past the beat timeout, when
+/// their snapshot is larger than one `pg_notify` payload may be.
+async fn large_room_reaches_the_peer(state: serde_json::Value) -> anyhow::Result<()> {
+    let mut cluster = Cluster::two_with(
+        presence_schema(),
+        presence_opts("replica-a"),
+        presence_opts("replica-b"),
+    )
+    .await;
+    let state_a = cluster.replica(ReplicaId::A).state.clone();
+    let state_b = cluster.replica(ReplicaId::B).state.clone();
+    let db = cluster.db.as_str().to_string();
+    assert!(
+        rtdb_server::notify::wait_listener_ready(
+            &cluster.replica(ReplicaId::B).instance_id,
+            rtdb_server::notify::PRESENCE_CHANNEL,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    );
+
+    let mut held = Vec::new();
+    for conn in 1..=9u64 {
+        let (tx, rx) = rtdb_server::ws::Outbound::channel(64);
+        state_a
+            .realtime
+            .presence
+            .join(
+                &db,
+                conn,
+                "big",
+                Some(state.clone()),
+                user("big@a.example"),
+                tx,
+                Some(3),
+            )
+            .await?;
+        held.push(rx);
+    }
+
+    let members_on_b = || async {
+        state_b
+            .realtime
+            .presence
+            .inspect()
+            .await
+            .into_iter()
+            .find(|r| r.room == "big")
+            .map_or((0, 0), |r| (r.member_count, r.state_bytes))
+    };
+    let bytes = 9 * serde_json::to_vec(&state)?.len() as u64;
+    let want = (9, bytes);
+    let arrived = wait_until(std::time::Duration::from_secs(30), || async {
+        members_on_b().await == want
+    })
+    .await;
+    assert!(arrived, "B has {:?}, want {want:?}", members_on_b().await);
+
+    let timeout = state_b.config.presence_beat_timeout_ms;
+    tokio::time::sleep(std::time::Duration::from_millis(timeout + 1_000)).await;
+    state_b.realtime.presence.expire_peers().await;
+    assert_eq!(members_on_b().await, want, "beats must keep the room alive");
+    cluster.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn presence_room_over_the_notify_limit_reaches_the_peer() -> anyhow::Result<()> {
+    large_room_reaches_the_peer(json!({ "s": "x".repeat(1000) })).await
+}
+
+#[tokio::test]
+async fn presence_room_with_multibyte_state_over_the_notify_limit() -> anyhow::Result<()> {
+    large_room_reaches_the_peer(json!({ "s": "é€😀a".repeat(100) })).await
+}

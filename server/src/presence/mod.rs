@@ -4,6 +4,7 @@
 //! connection's existing `out_tx`.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ws::Outbound;
 use tokio::sync::Mutex;
@@ -26,9 +27,12 @@ mod model;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use model::PresenceParts;
 pub use model::{PresenceConfig, PresenceNotifyPayload, RoomInspect};
 
-use model::{DbPresence, PeerSnapshot, Session, diff_members, supports_presence_delta};
+use model::{
+    DbPresence, PeerSnapshot, Session, diff_members, split_notify_payload, supports_presence_delta,
+};
 
 pub struct PresenceManager {
     dbs: Mutex<HashMap<String, Arc<Mutex<DbPresence>>>>,
@@ -50,6 +54,8 @@ pub struct PresenceManager {
     /// can skip its own self-echoed notifications (Postgres delivers a
     /// session's own `pg_notify` back to it).
     instance_id: String,
+    /// Numbers this process's split gossip payloads.
+    next_message_id: AtomicU64,
     /// Cloned `PgPool` used for best-effort `pg_notify` publishes from the
     /// mutation ops and the beat task. Held on the manager so every op
     /// site can publish without threading the pool through each call.
@@ -82,6 +88,7 @@ impl PresenceManager {
             peers: Mutex::new(HashMap::new()),
             multi_instance,
             instance_id,
+            next_message_id: AtomicU64::new(0),
             pool,
         })
     }
@@ -404,9 +411,12 @@ impl PresenceManager {
                 return;
             }
         };
-        if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        let message_id = self.next_message_id.fetch_add(1, Ordering::Relaxed);
+        let parts = split_notify_payload(payload_json, &self.instance_id, message_id);
+        // One statement, so the parts are delivered together and in order.
+        if let Err(e) = sqlx::query("SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p")
             .bind(crate::notify::PRESENCE_CHANNEL)
-            .bind(&payload_json)
+            .bind(&parts)
             .execute(pool)
             .await
         {

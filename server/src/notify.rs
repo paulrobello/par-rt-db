@@ -70,7 +70,7 @@ use sqlx::postgres::{PgListener, PgNotification};
 use crate::db::now_ms;
 use crate::metrics::{Metrics, NotifyListener};
 use crate::op_feed::{OpEvent, OpFeed};
-use crate::presence::{PresenceManager, PresenceNotifyPayload};
+use crate::presence::{PresenceManager, PresenceNotifyPayload, PresenceParts};
 use crate::txn::{DocOp, OpKind, WriteSet};
 
 /// Postgres NOTIFY channel name for op-feed fan-out. Fixed across every
@@ -140,7 +140,7 @@ pub const WRITE_SET_CHANNEL: &str = "rtdb_write_sets";
 /// replica invalidates its in-memory [`crate::db::SchemaCache`] entry; the next
 /// read reloads from Postgres. A delete-db adds `"dropped": true`, and every
 /// other replica then evicts all its in-memory state for that database.
-/// /// Server-internal payload — not part of the wire protocol.
+/// Server-internal payload — not part of the wire protocol.
 pub const SCHEMA_CHANNEL: &str = "rtdb_schema";
 
 /// Postgres NOTIFY channel for cross-replica hot-config coherence (ARC-201).
@@ -1050,6 +1050,7 @@ pub async fn run_listener(
 
 struct PresenceHandler {
     presence: Arc<PresenceManager>,
+    parts: PresenceParts,
     own_instance_id: String,
 }
 
@@ -1057,6 +1058,7 @@ struct PresenceHandler {
 impl ListenerHandler for PresenceHandler {
     async fn on_connect(&mut self, reconnected: bool) {
         if reconnected {
+            self.parts = PresenceParts::default();
             // Peers re-publish full room snapshots on their broadcast
             // interval, so presence converges without a sweep here.
             tracing::warn!(
@@ -1066,7 +1068,10 @@ impl ListenerHandler for PresenceHandler {
     }
 
     async fn on_notification(&mut self, notification: PgNotification) {
-        let payload = match serde_json::from_str::<PresenceNotifyPayload>(notification.payload()) {
+        let Some(json) = self.parts.accept(notification.payload()) else {
+            return;
+        };
+        let payload = match serde_json::from_str::<PresenceNotifyPayload>(&json) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
@@ -1116,6 +1121,7 @@ pub async fn run_presence_listener(
 ) {
     let handler = PresenceHandler {
         presence,
+        parts: PresenceParts::default(),
         own_instance_id: own_instance_id.clone(),
     };
     run_pg_listener(
