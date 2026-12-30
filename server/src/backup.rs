@@ -593,8 +593,9 @@ async fn carry_live_hot_config(database_url: &str, target: &str) -> Result<(), R
     Ok(())
 }
 
-/// Deletes all but the newest `retention` `rtdb-*.dump` files in `dir`
-/// (`retention` 0 keeps every file). Files
+/// Deletes all but the newest `retention` managed dumps in `dir`, the files
+/// named `rtdb-<stamp>.dump` (`retention` 0 keeps every file). Other files are
+/// neither counted nor deleted. Dumps
 /// are sorted by name descending (ISO-8601 stamps make lexicographic order
 /// chronological); everything past the first `retention` is removed. Per-file
 /// deletion errors are logged and skipped — a single unreadable file does not
@@ -619,7 +620,7 @@ async fn prune_old(dir: &str, retention: u32) -> Result<(), RtDbError> {
         RtDbError::internal("failed to read dir entry; see server logs")
     })? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("rtdb-") && name.ends_with(".dump") {
+        if validate_dump_name(&name).is_ok() {
             names.push(name);
         }
     }
@@ -1479,6 +1480,33 @@ mod tests {
         .expect_err("missing dump must be rejected");
         assert_eq!(err.code, crate::error::ErrorCode::NotFound);
         assert_eq!(err.message, "backup file not found");
+    }
+
+    /// r2-lifecycle-02: retention counts and deletes managed dumps only.
+    #[tokio::test]
+    async fn retention_covers_stamped_dumps_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        for name in [
+            "rtdb-20260727T030000Z.dump",
+            "rtdb-20260728T030000Z.dump",
+            "rtdb-before-upgrade.dump",
+        ] {
+            tokio::fs::write(dir.path().join(name), b"x").await.unwrap();
+        }
+
+        prune_old(root, 1).await.unwrap();
+
+        let names: Vec<String> = list_backups(root)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["rtdb-before-upgrade.dump", "rtdb-20260728T030000Z.dump"]
+        );
     }
 
     /// Helper for the test: swap the dbname in a postgres:// URL.
