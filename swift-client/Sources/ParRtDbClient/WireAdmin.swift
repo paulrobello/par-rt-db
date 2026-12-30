@@ -666,6 +666,26 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
     /// Verifications that found a skip WRONG — alert on any increase
     /// (invalidation under-approximated: a dropped realtime update).
     public var subsMissedPushesTotal: Int64
+    /// Expired documents deleted by the TTL reaper.
+    public var ttlExpiredTotal: Int64
+    /// Recurring-job windows that elapsed before a fire.
+    public var scheduledMissedTotal: Int64
+    /// Documents re-stamped by the anonymous-to-real user merge.
+    public var mergeDocsTotal: Int64
+    /// Image-transform cache hits.
+    public var imageTransformsHitTotal: Int64
+    /// Image-transform cache misses.
+    public var imageTransformsMissTotal: Int64
+    /// Image-transform failures.
+    public var imageTransformsErrorTotal: Int64
+    /// Bytes emitted by image transforms.
+    public var imageTransformBytesTotal: Int64
+    /// `presence/update` frames processed.
+    public var presenceUpdatesTotal: Int64
+    /// Presence broadcasts fanned out.
+    public var presenceBroadcastsTotal: Int64
+    /// Presence sessions whose state TTL expired.
+    public var presenceTtlExpiriesTotal: Int64
     /// ENH-010 per-db breakdown of the subscription counters above.
     public var perDbSubs: [DbSubCounters]
     /// Per-room presence inspector rows (the `GET /admin/presence` rows,
@@ -725,7 +745,17 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         workflowStepsSuccessTotal: Int64 = 0,
         workflowStepsRetryTotal: Int64 = 0,
         workflowStepsFailTotal: Int64 = 0,
-        perDbWorkflows: [DbWorkflowStatusCounts] = []
+        perDbWorkflows: [DbWorkflowStatusCounts] = [],
+        ttlExpiredTotal: Int64 = 0,
+        scheduledMissedTotal: Int64 = 0,
+        mergeDocsTotal: Int64 = 0,
+        imageTransformsHitTotal: Int64 = 0,
+        imageTransformsMissTotal: Int64 = 0,
+        imageTransformsErrorTotal: Int64 = 0,
+        imageTransformBytesTotal: Int64 = 0,
+        presenceUpdatesTotal: Int64 = 0,
+        presenceBroadcastsTotal: Int64 = 0,
+        presenceTtlExpiriesTotal: Int64 = 0
     ) {
         self.queriesTotal = queriesTotal
         self.mutationsTotal = mutationsTotal
@@ -757,6 +787,16 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         self.workflowStepsRetryTotal = workflowStepsRetryTotal
         self.workflowStepsFailTotal = workflowStepsFailTotal
         self.perDbWorkflows = perDbWorkflows
+        self.ttlExpiredTotal = ttlExpiredTotal
+        self.scheduledMissedTotal = scheduledMissedTotal
+        self.mergeDocsTotal = mergeDocsTotal
+        self.imageTransformsHitTotal = imageTransformsHitTotal
+        self.imageTransformsMissTotal = imageTransformsMissTotal
+        self.imageTransformsErrorTotal = imageTransformsErrorTotal
+        self.imageTransformBytesTotal = imageTransformBytesTotal
+        self.presenceUpdatesTotal = presenceUpdatesTotal
+        self.presenceBroadcastsTotal = presenceBroadcastsTotal
+        self.presenceTtlExpiriesTotal = presenceTtlExpiriesTotal
     }
 
     enum CodingKeys: String, CodingKey {
@@ -772,6 +812,10 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         case perDbQuota
         case workflowStepsSuccessTotal, workflowStepsRetryTotal, workflowStepsFailTotal
         case perDbWorkflows
+        case ttlExpiredTotal, scheduledMissedTotal, mergeDocsTotal
+        case imageTransformsHitTotal, imageTransformsMissTotal, imageTransformsErrorTotal
+        case imageTransformBytesTotal
+        case presenceUpdatesTotal, presenceBroadcastsTotal, presenceTtlExpiriesTotal
     }
 
     public init(from decoder: Decoder) throws {
@@ -823,6 +867,26 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         perDbWorkflows =
             try container.decodeIfPresent([DbWorkflowStatusCounts].self, forKey: .perDbWorkflows)
                 ?? []
+        ttlExpiredTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .ttlExpiredTotal) ?? 0
+        scheduledMissedTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .scheduledMissedTotal) ?? 0
+        mergeDocsTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .mergeDocsTotal) ?? 0
+        imageTransformsHitTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .imageTransformsHitTotal) ?? 0
+        imageTransformsMissTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .imageTransformsMissTotal) ?? 0
+        imageTransformsErrorTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .imageTransformsErrorTotal) ?? 0
+        imageTransformBytesTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .imageTransformBytesTotal) ?? 0
+        presenceUpdatesTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .presenceUpdatesTotal) ?? 0
+        presenceBroadcastsTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .presenceBroadcastsTotal) ?? 0
+        presenceTtlExpiriesTotal =
+            try container.decodeIfPresent(Int64.self, forKey: .presenceTtlExpiriesTotal) ?? 0
     }
 }
 
@@ -2171,6 +2235,12 @@ public struct SlowQueryEntry: Equatable, Codable, Sendable {
     public var sql: String
     /// Bound parameters; nil when the server redacts them (the default).
     public var params: [String]?
+    /// Microseconds spent authenticating, when the server measured it.
+    public var authStageUs: UInt64?
+    /// Microseconds spent in the rate limiter, when measured.
+    public var rateLimitStageUs: UInt64?
+    /// Microseconds spent loading the schema, when measured.
+    public var schemaStageUs: UInt64?
 
     public init(
         startedAtMs: Int64,
@@ -2179,7 +2249,10 @@ public struct SlowQueryEntry: Equatable, Codable, Sendable {
         table: String,
         terminal: String,
         sql: String,
-        params: [String]? = nil
+        params: [String]? = nil,
+        authStageUs: UInt64? = nil,
+        rateLimitStageUs: UInt64? = nil,
+        schemaStageUs: UInt64? = nil
     ) {
         self.startedAtMs = startedAtMs
         self.durationMs = durationMs
@@ -2188,10 +2261,14 @@ public struct SlowQueryEntry: Equatable, Codable, Sendable {
         self.terminal = terminal
         self.sql = sql
         self.params = params
+        self.authStageUs = authStageUs
+        self.rateLimitStageUs = rateLimitStageUs
+        self.schemaStageUs = schemaStageUs
     }
 
     enum CodingKeys: String, CodingKey {
         case startedAtMs, durationMs, db, table, terminal, sql, params
+        case authStageUs, rateLimitStageUs, schemaStageUs
     }
 
     public init(from decoder: Decoder) throws {
@@ -2203,6 +2280,9 @@ public struct SlowQueryEntry: Equatable, Codable, Sendable {
         terminal = try container.decode(String.self, forKey: .terminal)
         sql = try container.decode(String.self, forKey: .sql)
         params = try container.decodeIfPresent([String].self, forKey: .params)
+        authStageUs = try container.decodeIfPresent(UInt64.self, forKey: .authStageUs)
+        rateLimitStageUs = try container.decodeIfPresent(UInt64.self, forKey: .rateLimitStageUs)
+        schemaStageUs = try container.decodeIfPresent(UInt64.self, forKey: .schemaStageUs)
     }
 }
 

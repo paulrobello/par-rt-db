@@ -160,5 +160,110 @@
         }
       }
     ]
+  },
+  "metricsSnapshot": {
+    "queriesTotal": 1,
+    "mutationsTotal": 2,
+    "uploadsTotal": 3,
+    "wsConnections": 4,
+    "activeSubscriptions": 5,
+    "poolSize": 6,
+    "poolIdle": 7,
+    "uptimeSeconds": 8,
+    "queryLatency": {
+      "p50": 10,
+      "p95": 11,
+      "p99": 12
+    },
+    "mutateLatency": {
+      "p50": 20,
+      "p95": 21,
+      "p99": 22
+    },
+    "subscribeLatency": {
+      "p50": 30,
+      "p95": 31,
+      "p99": 32
+    },
+    "subsRerunsTotal": 40,
+    "subsSkipsPointTotal": 41,
+    "subsSkipsIndexedTotal": 42,
+    "subsSkipsOrderedTotal": 43,
+    "subsSkipVerificationsTotal": 44,
+    "subsMissedPushesTotal": 45,
+    "ttlExpiredTotal": 46,
+    "scheduledMissedTotal": 47,
+    "mergeDocsTotal": 48,
+    "imageTransformsHitTotal": 49,
+    "imageTransformsMissTotal": 50,
+    "imageTransformsErrorTotal": 51,
+    "imageTransformBytesTotal": 52,
+    "presenceUpdatesTotal": 53,
+    "presenceBroadcastsTotal": 54,
+    "presenceTtlExpiriesTotal": 55,
+    "presenceRooms": 56,
+    "presenceSessions": 57,
+    "presenceDetail": [
+      {
+        "room": "lobby",
+        "memberCount": 3,
+        "localMemberCount": 2,
+        "stateBytes": 64,
+        "oldestMemberAgeMs": 1500,
+        "mergedWithPeers": true
+      }
+    ],
+    "perDbSubs": [
+      {
+        "db": "app1",
+        "reruns": 1,
+        "skipsPoint": 2,
+        "skipsIndexed": 3,
+        "skipsOrdered": 4,
+        "missed": 0,
+        "skips": 9,
+        "rerunRatio": 0.1
+      }
+    ],
+    "quotaRejectionsTablesTotal": 60,
+    "quotaRejectionsStorageTotal": 61,
+    "quotaRejectionsSubsTotal": 62,
+    "adminAuthFailuresTotal": 63,
+    "perDbQuota": [
+      {
+        "db": "app1",
+        "tables": 1,
+        "storage": 2,
+        "subs": 3
+      }
+    ],
+    "workflowStepsSuccessTotal": 64,
+    "workflowStepsRetryTotal": 65,
+    "workflowStepsFailTotal": 66,
+    "perDbWorkflows": [
+      {
+        "db": "app1",
+        "pending": 1,
+        "running": 2,
+        "waiting": 3,
+        "success": 4,
+        "failed": 5,
+        "cancelled": 6
+      }
+    ]
+  },
+  "slowQueryEntry": {
+    "startedAtMs": 1794470400000,
+    "durationMs": 900,
+    "db": "app1",
+    "table": "items",
+    "terminal": "collect",
+    "sql": "SELECT 1",
+    "params": [
+      "done"
+    ],
+    "authStageUs": 11,
+    "rateLimitStageUs": 12,
+    "schemaStageUs": 13
   }
 }

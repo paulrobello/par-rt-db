@@ -300,7 +300,12 @@ class MetricsSnapshot(_Wire):
     2026-07-29); 0 is the correct "not reported" value for a monotonic counter.
     ``per_db_subs`` defaults to empty for the same reason (added 2026-08-05 with
     the live subscription inspector, ENH-010).
+
+    Unlike the other admin models this one ignores unknown keys: the server
+    gains counters in most releases.
     """
+
+    model_config = ConfigDict(extra="ignore")
 
     queries_total: int
     mutations_total: int
@@ -319,12 +324,20 @@ class MetricsSnapshot(_Wire):
     subs_skips_ordered_total: int = 0
     subs_skip_verifications_total: int = 0
     subs_missed_pushes_total: int = 0
+    ttl_expired_total: int = 0
+    scheduled_missed_total: int = 0
+    merge_docs_total: int = 0
+    image_transforms_hit_total: int = 0
+    image_transforms_miss_total: int = 0
+    image_transforms_error_total: int = 0
+    image_transform_bytes_total: int = 0
+    presence_updates_total: int = 0
+    presence_broadcasts_total: int = 0
+    presence_ttl_expiries_total: int = 0
     per_db_subs: list[DbSubCounters] = Field(default_factory=list)
     # ``presence_*`` counters landed with ENH-015 (2026-08); the quota/workflow
     # fields with ENH-011 / FM-29. All default so a client built against this
-    # model still parses an older server's response. Without them, the
-    # ``extra="forbid"`` config rejects the live response and
-    # ``AdminClient.metrics()`` raises a validation error.
+    # model still parses an older server's response.
     presence_rooms: int = 0
     presence_sessions: int = 0
     presence_detail: list[PresenceRoomInspect] = Field(default_factory=list)

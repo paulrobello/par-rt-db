@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from par_rt_db.admin_models import MetricsSnapshot, SlowQueryEntry
 from par_rt_db.wire import BatchMutateOutcome, BatchQueryOutcome, ClaimedSchedule, ScheduleInfo
 
 _FIXTURE = Path(__file__).resolve().parents[2] / "wire-corpus" / "http-shapes.json"
@@ -124,3 +125,21 @@ def test_query_batch_slot_rejects_unknown_field() -> None:
     bogus["bogusKey"] = 1
     with pytest.raises(ValidationError):
         BatchQueryOutcome.model_validate(bogus)
+
+
+def test_metrics_snapshot_reads_every_counter_the_server_sends() -> None:
+    fixture = _shapes()["metricsSnapshot"]
+    model = MetricsSnapshot.model_validate(fixture)
+    assert model.model_dump(by_alias=True, mode="json") == fixture
+
+
+def test_metrics_snapshot_ignores_a_counter_added_later() -> None:
+    fixture = _shapes()["metricsSnapshot"]
+    model = MetricsSnapshot.model_validate({**fixture, "laterTotal": 1})
+    assert model.queries_total == fixture["queriesTotal"]
+
+
+def test_slow_query_entry_shape() -> None:
+    fixture = _shapes()["slowQueryEntry"]
+    model = SlowQueryEntry.model_validate(fixture)
+    assert model.model_dump(by_alias=True, mode="json") == fixture

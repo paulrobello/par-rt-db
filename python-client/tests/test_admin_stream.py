@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Generator
+from pathlib import Path
 
 import pytest
 
 import par_rt_db.admin as admin_mod
 from par_rt_db.admin_models import AdminGaugesFrame, AdminOpFrame
 from par_rt_db.errors import ErrorCode, RtDbError
+
+_HTTP_SHAPES = Path(__file__).resolve().parents[2] / "wire-corpus" / "http-shapes.json"
 
 
 def _op_frame(doc_id: str, seq: int = 1) -> str:
@@ -38,25 +41,9 @@ def _op_frame(doc_id: str, seq: int = 1) -> str:
 
 
 def _gauges_frame() -> str:
-    """A wire-shaped gauges frame with every required MetricsSnapshot field."""
-    return json.dumps(
-        {
-            "kind": "gauges",
-            "gauges": {
-                "queriesTotal": 1,
-                "mutationsTotal": 2,
-                "uploadsTotal": 0,
-                "wsConnections": 0,
-                "activeSubscriptions": 0,
-                "poolSize": 1,
-                "poolIdle": 1,
-                "uptimeSeconds": 1,
-                "queryLatency": {"p50": 1, "p95": 2, "p99": 3},
-                "mutateLatency": {"p50": 1, "p95": 2, "p99": 3},
-                "subscribeLatency": {"p50": 1, "p95": 2, "p99": 3},
-            },
-        }
-    )
+    """A gauges frame carrying the full snapshot the server sends."""
+    shapes = json.loads(_HTTP_SHAPES.read_text(encoding="utf-8"))
+    return json.dumps({"kind": "gauges", "gauges": shapes["metricsSnapshot"]})
 
 
 class _FakeWS:
