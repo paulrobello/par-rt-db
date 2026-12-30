@@ -595,6 +595,56 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sends one frame more than the rate limit as protocol pings and expects the
+/// text flood's answer: the `error_type` frame, then `4400`.
+async fn expect_ping_flood_refused(ws: &mut WsStream, error_type: &str) {
+    for _ in 0..201 {
+        ws.send(Message::Ping(Vec::new().into()))
+            .await
+            .expect("send ping frame");
+    }
+    let msg = loop {
+        match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Pong(_) => {}
+            Message::Text(text) => break serde_json::from_str::<Value>(&text).expect("json"),
+            other => panic!("expected pongs, then an error frame, got {other:?}"),
+        }
+    };
+    assert_eq!(msg["type"], json!(error_type));
+    assert_eq!(msg["error"]["message"], json!("rate limit exceeded"));
+    // Pongs already owed may still precede the close.
+    loop {
+        match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Pong(_) => {}
+            Message::Close(Some(frame)) => break assert_eq!(u16::from(frame.code), 4400),
+            other => panic!("expected a close frame with code 4400, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn protocol_ping_flood_is_rate_limited() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    expect_ping_flood_refused(&mut ws, "protocolErr").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protocol_ping_flood_before_auth_is_rate_limited() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let mut ws = ws_connect(addr).await;
+    expect_ping_flood_refused(&mut ws, "authErr").await;
+    Ok(())
+}
+
 // IMP-010 (adversarial round 1): a frame that fails to decode on an
 // authenticated connection is answered with `protocolErr`, not `authErr`.
 // `authErr` reads as a rejected credential to a client that treats that frame
