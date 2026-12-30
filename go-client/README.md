@@ -43,8 +43,18 @@ way).
 
 The server drops a connection on a frame over 64 KiB, so `wsclient` refuses
 such a subscription, feed, presence state or call with `BAD_REQUEST` before
-sending it. After a `SnapshotError`, the next `Subscribe` of the same query is
-sent to the server again; close the failed handle when you replace it.
+sending it.
+
+A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried on
+the same connection with the reconnect backoff and delivers no snapshot. Any
+other code is terminal: it arrives as a `SnapshotError`, and the next
+`Subscribe` of the same query is sent to the server again; close the failed
+handle when you replace it.
+
+A reply the client cannot decode (a field from a newer server) fails its call,
+subscription or feed with `INTERNAL`. For an error frame the
+message carries the raw code and message; for a success frame the call may have
+been applied.
 
 `OnPresenceError` reports `presenceErr` frames. The room stays registered and
 `LeavePresence` still leaves it. An error before the first member list may

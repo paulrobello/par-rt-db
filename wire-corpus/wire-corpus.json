@@ -862,6 +862,24 @@
     },
     {
       "type": "mutateErr",
+      "mutId": "m-limited",
+      "error": {
+        "code": "RATE_LIMITED",
+        "message": "rate limit exceeded",
+        "retryAfter": 42
+      }
+    },
+    {
+      "type": "subscribeErr",
+      "queryId": "q-limited",
+      "error": {
+        "code": "RATE_LIMITED",
+        "message": "rate limit exceeded",
+        "retryAfter": 1
+      }
+    },
+    {
+      "type": "mutateErr",
       "mutId": "m1",
       "error": {
         "code": "NOT_FOUND",

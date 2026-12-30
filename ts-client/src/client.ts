@@ -508,8 +508,8 @@ export class RtDbClient {
    * an unsubscribe function; the server subscription is torn down once its
    * last listener unsubscribes.
    *
-   * A `subscribeErr` with code `RATE_LIMITED` or `INTERNAL` is retried with
-   * the reconnect backoff. Any other code ends the subscription: `onError`
+   * A `subscribeErr` with code `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is
+   * retried with the reconnect backoff. Any other code ends the subscription: `onError`
    * receives it, and a later `subscribe` of the query asks the server again.
    */
   subscribe<R>(
@@ -1331,7 +1331,7 @@ export class RtDbClient {
     if (!sub) {
       return;
     }
-    if (msg.error.code === "RATE_LIMITED" || msg.error.code === "INTERNAL") {
+    if (["RATE_LIMITED", "INTERNAL", "OVERLOADED"].includes(msg.error.code)) {
       this.retrySubscribe(sub);
       return;
     }

@@ -24,6 +24,9 @@ import dev.parrtdb.wire.WorkflowStatus
 import java.io.IOException
 import java.net.http.HttpClient
 import java.util.UUID
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
@@ -74,9 +77,15 @@ data class WsOptions(
     val optimisticUpdates: Boolean = false,
 )
 
+private val TRANSIENT_SUBSCRIBE_ERRORS = setOf(ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL, ErrorCode.OVERLOADED)
+
 internal fun newCorrelationId(): String = UUID.randomUUID().toString().replace("-", "")
 
-internal fun ErrorEnvelope.toException(): RtDbException = RtDbException(ErrorCode.fromWire(code) ?: ErrorCode.INTERNAL, message, retryAfter)
+internal fun ErrorEnvelope.toException(): RtDbException {
+    // A code from a newer server becomes INTERNAL; the message keeps its name.
+    val known = ErrorCode.fromWire(code) ?: return RtDbException(ErrorCode.INTERNAL, "$code: $message", retryAfter)
+    return RtDbException(known, message, retryAfter)
+}
 
 /** Maps `http(s)://host[:port]` to `ws(s)://host[:port]/sync`. */
 fun syncUrl(baseUrl: String): String {
@@ -156,6 +165,9 @@ class RtDbWsClient(
         var optimisticLast: JsonElement? = null
         val overlays = linkedMapOf<String, Transaction>()
         var sentOn: WsSession? = null
+        /** A refused subscribe waiting out its backoff, and the refusals in a row. */
+        var retry: Job? = null
+        var retries = 0
     }
 
     private class Room(val name: String, var state: JsonElement?) {
@@ -317,6 +329,8 @@ class RtDbWsClient(
                     conn = null
                     pacer?.end()
                     pacer = null
+                    // The replay on the next session resubscribes everything.
+                    subs.values.forEach { it.retry?.cancel() }
                     pending.values.toList().also { pending.clear() }
                 }
             waiting.forEach { it.completeExceptionally(WsClosedException(1006, "connection lost")) }
@@ -374,13 +388,38 @@ class RtDbWsClient(
                     else withTimeoutOrNull(silenceMs) { c.incoming.receiveCatching() }
                         ?: return WsClosedException(1006, "no frame from the server in $silenceMs ms")
                 val text = frame.getOrNull() ?: return frame.exceptionOrNull() ?: WsClosedException(1006, "connection closed")
-                val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { continue }
+                val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { undecodable(text); continue }
                 dispatch(msg)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             return e
+        }
+    }
+
+    /**
+     * Fails whatever waits on a reply that strict decoding refused (a newer server's error code or
+     * field). Unknown types and ids are ignored.
+     */
+    private suspend fun undecodable(text: String) {
+        val frame = runCatching { WireJson.parse(text) as? JsonObject }.getOrNull() ?: return
+        fun JsonObject.string(name: String) = (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val detail = frame["error"] as? JsonObject
+        val message =
+            if (detail != null) "${detail.string("code")}: ${detail.string("message")}"
+            else "the reply could not be decoded; the call may have been applied"
+        val error = ErrorEnvelope(ErrorCode.INTERNAL.name, message)
+        when (frame.string("type")) {
+            "mutateOk", "mutateErr" -> frame.string("mutId")?.let { dispatch(ServerMessage.MutateErr(it, error)) }
+            "scheduleOk", "scheduleErr", "scheduleAck", "listSchedulesOk" ->
+                frame.string("scheduleId")?.let { dispatch(ServerMessage.ScheduleErr(it, error)) }
+            "startWorkflowOk", "startWorkflowErr", "workflowAck", "listWorkflowsOk" ->
+                frame.string("workflowId")?.let { dispatch(ServerMessage.StartWorkflowErr(it, error)) }
+            "feedErr" -> frame.string("feedId")?.let { dispatch(ServerMessage.FeedErr(it, error)) }
+            // Dispatched as a SubscribeErr this would be retried.
+            "subscribeErr" ->
+                frame.string("queryId")?.let { id -> synchronized(lock) { subs[id] }?.updates?.close(error.toException()) }
         }
     }
 
@@ -436,13 +475,14 @@ class RtDbWsClient(
         when (msg) {
             is ServerMessage.QueryUpdate -> synchronized(lock) {
                 subs[msg.queryId]?.let { sub ->
+                    sub.retries = 0
                     sub.serverLast = msg.result
                     sub.optimisticLast = null
                     sub.overlays.clear()
                     sub.updates.trySend(msg.result)
                 }
             }
-            is ServerMessage.SubscribeErr -> synchronized(lock) { subs[msg.queryId] }?.updates?.close(msg.error.toException())
+            is ServerMessage.SubscribeErr -> subscribeError(msg.queryId, msg.error)
             is ServerMessage.MutateOk -> {
                 if (options.optimisticUpdates) synchronized(lock) {
                     for (sub in subs.values) sub.overlays.remove(msg.mutId)
@@ -468,6 +508,38 @@ class RtDbWsClient(
             is ServerMessage.AuthErr,
             is ServerMessage.ProtocolErr,
             ServerMessage.Pong -> Unit
+        }
+    }
+
+    /**
+     * A transient refusal keeps the registration and re-sends the subscribe on the same session after
+     * the reconnect backoff (a subscribe is a read, so repeating it is safe). Any other code ends the
+     * flow.
+     */
+    private fun subscribeError(id: String, error: ErrorEnvelope) {
+        synchronized(lock) {
+            val sub = subs[id] ?: return
+            // The raw code: an unknown one reads as INTERNAL once converted, and must stay terminal.
+            if (ErrorCode.fromWire(error.code) !in TRANSIENT_SUBSCRIBE_ERRORS) {
+                sub.updates.close(error.toException())
+                return
+            }
+            val c = conn ?: return
+            var wait = options.backoffBaseMs
+            repeat(sub.retries) { wait = (wait * 2).coerceAtMost(options.backoffMaxMs) }
+            sub.retries++
+            sub.retry?.cancel()
+            sub.retry =
+                scope.launch {
+                    delay(wait / 2 + Random.nextLong(wait / 2 + 1))
+                    runCatching {
+                        transmit { s ->
+                            if (s !== c) return@transmit null
+                            sub.sentOn = null
+                            subscribeFrame(sub, s)
+                        }
+                    }.onFailure { logger.log(System.Logger.Level.DEBUG, "subscribe retry failed", it) }
+                }
         }
     }
 
@@ -639,7 +711,8 @@ class RtDbWsClient(
 
     /**
      * Subscribes on collect and emits each `queryUpdate` result; the subscription is unsubscribed when
-     * collection is cancelled. A `subscribeErr` ends the flow with an [RtDbException]. Updates are
+     * collection is cancelled. A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is
+     * retried with the reconnect backoff; any other code ends the flow with an [RtDbException]. Updates are
      * buffered (64, oldest dropped) so a slow collector never blocks the read loop. Live
      * subscriptions are replayed after a reconnect.
      */
@@ -658,7 +731,7 @@ class RtDbWsClient(
                 try { transmit { subscribeFrame(sub, it) } } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in sub.updates) emit(v)
             } finally {
-                synchronized(lock) { subs.remove(id) }
+                synchronized(lock) { subs.remove(id)?.retry?.cancel() }
                 withContext(NonCancellable) { sendLater("unsubscribe") { ClientMessage.Unsubscribe(id) } }
             }
         }

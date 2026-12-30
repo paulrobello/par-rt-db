@@ -1,4 +1,7 @@
-use super::server_msg::{apply_server_message, maybe_unsubscribe, reject_all, reject_inflight};
+use super::server_msg::{
+    apply_server_message, apply_undecodable, maybe_unsubscribe, reject_all, reject_inflight,
+    retry_frame,
+};
 use super::state::{
     ClientInner, Cmd, Config, ConnectionState, Liveness, MutReply, Pacer, PendingQueues,
     QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
@@ -462,6 +465,9 @@ async fn run_session(
         .collect();
     replay.extend(feed_frames);
 
+    // The replay above covers whatever the last session was still retrying.
+    queues.retries.clear();
+
     let mut pacer = Pacer::new(driver.inner.tuning);
     let mut sink = Counted { sink, sent: 0 };
     // Set while frames wait, and until what piled up behind them is out.
@@ -483,8 +489,19 @@ async fn run_session(
         let slot = pacer.next_slot(now);
         held = replaying || slot > now || (held && !driver.cmd_rx.is_empty());
         let read_commands = !replaying && slot <= now;
+        let retry_due = queues.retries.iter().map(|(due, _)| *due).min();
         tokio::select! {
             biased;
+            () = sleep_until(retry_due.unwrap_or(now)), if retry_due.is_some() => {
+                // Sent by the replay arm, so it obeys the pacer.
+                let now = Instant::now();
+                queues.retries.retain(|(due, query_id)| {
+                    if *due <= now {
+                        replay.extend(retry_frame(&driver.inner, query_id));
+                    }
+                    *due > now
+                });
+            }
             cmd = driver.cmd_rx.recv(), if read_commands => {
                 if held && cmd.as_ref().is_some_and(|c| superseded(&driver.inner, c)) {
                     continue;
@@ -644,15 +661,16 @@ async fn run_session(
             }
             incoming = stream.next() => match incoming {
                 Some(Ok(WsMessage::Text(t))) => {
-                    if let Ok(msg) = serde_json::from_str::<ServerMessage>(t.as_str()) {
-                        match msg {
+                    match serde_json::from_str::<ServerMessage>(t.as_str()) {
+                        Ok(msg) => match msg {
                             // The heartbeat is an app-level `{type:"ping"}` TEXT
                             // frame answered by `{type:"pong"}`; neither side
                             // sends protocol-level pings, so this is the only
                             // path that refreshes `Liveness` on a healthy link.
                             ServerMessage::Pong => liveness.note_pong(),
                             msg => apply_server_message(&driver.inner, msg, queues),
-                        }
+                        },
+                        Err(_) => apply_undecodable(&driver.inner, t.as_str(), queues),
                     }
                 }
                 Some(Ok(WsMessage::Ping(p))) => {

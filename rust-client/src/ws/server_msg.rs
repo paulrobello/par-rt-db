@@ -6,10 +6,11 @@ use crate::error::{ErrorCode, RtDbError};
 use crate::feed;
 use crate::mutation::Transaction;
 use crate::optimistic::{OptimisticProjection, project_optimistic_update};
-use crate::wire::ServerMessage;
+use crate::wire::{ClientMessage, ServerMessage};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::time::Instant;
 
 // ── pure routing ─────────────────────────────────────────────────────────────
 
@@ -24,7 +25,7 @@ pub(super) fn apply_server_message(
 ) {
     match msg {
         ServerMessage::QueryUpdate { .. } | ServerMessage::SubscribeErr { .. } => {
-            on_query_update(inner, msg);
+            on_query_update(inner, &mut queues.retries, msg);
         }
         ServerMessage::MutateOk { .. } | ServerMessage::MutateErr { .. } => {
             on_mutate_reply(inner, &mut queues.mutate, msg);
@@ -63,7 +64,11 @@ pub(super) fn apply_server_message(
 
 /// Route a `queryUpdate`/`subscribeErr` frame to its subscription's watch
 /// channel, reconciling or dropping the shape as appropriate.
-fn on_query_update(inner: &Arc<ClientInner>, msg: ServerMessage) {
+fn on_query_update(
+    inner: &Arc<ClientInner>,
+    retries: &mut Vec<(Instant, String)>,
+    msg: ServerMessage,
+) {
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
             let maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
@@ -72,6 +77,7 @@ fn on_query_update(inner: &Arc<ClientInner>, msg: ServerMessage) {
                 .get(&query_id)
                 .and_then(|key| maps.by_key.get(key))
             {
+                sub.retries.store(0, Ordering::SeqCst);
                 // Reconcile: the authoritative result supersedes any in-flight
                 // overlay; record it as the new projection base.
                 {
@@ -84,13 +90,71 @@ fn on_query_update(inner: &Arc<ClientInner>, msg: ServerMessage) {
         }
         ServerMessage::SubscribeErr { query_id, error } => {
             let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(key) = maps.by_id.remove(&query_id)
-                && let Some(sub) = maps.by_key.remove(&key)
+            // A subscribe is a read, so these are worth sending again.
+            if matches!(
+                error.code,
+                ErrorCode::RateLimited | ErrorCode::Internal | ErrorCode::Overloaded
+            ) && let Some(sub) = maps.by_id.get(&query_id).and_then(|k| maps.by_key.get(k))
             {
-                let _ = sub.tx.send(Snapshot::Error(error));
+                let attempt = sub.retries.fetch_add(1, Ordering::SeqCst);
+                let due = Instant::now() + inner.config.backoff_for(attempt);
+                retries.push((due, query_id));
+                return;
             }
+            end_subscription(&mut maps, &query_id, error);
         }
         _ => unreachable!("on_query_update called with a non-query message"),
+    }
+}
+
+fn end_subscription(maps: &mut SubMaps, query_id: &str, error: RtDbError) {
+    if let Some(key) = maps.by_id.remove(query_id)
+        && let Some(sub) = maps.by_key.remove(&key)
+    {
+        let _ = sub.tx.send(Snapshot::Error(error));
+    }
+}
+
+/// Fail whatever waits on a reply that strict decoding refused (a newer
+/// server's error code or field). Unknown types and ids are ignored.
+pub(super) fn apply_undecodable(inner: &Arc<ClientInner>, text: &str, queues: &mut PendingQueues) {
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let field = |name: &str| frame.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+    let message = match frame.get("error").filter(|e| e.is_object()) {
+        Some(error) => format!(
+            "{}: {}",
+            error["code"].as_str().unwrap_or_default(),
+            error["message"].as_str().unwrap_or_default()
+        ),
+        None => "the reply could not be decoded; the call may have been applied".into(),
+    };
+    let error = RtDbError::new(ErrorCode::Internal, message);
+    let msg = match frame.get("type").and_then(|v| v.as_str()) {
+        Some("mutateOk" | "mutateErr") => {
+            field("mutId").map(|mut_id| ServerMessage::MutateErr { mut_id, error })
+        }
+        Some("scheduleOk" | "scheduleErr" | "scheduleAck" | "listSchedulesOk") => {
+            field("scheduleId").map(|schedule_id| ServerMessage::ScheduleErr { schedule_id, error })
+        }
+        Some("startWorkflowOk" | "startWorkflowErr" | "workflowAck" | "listWorkflowsOk") => {
+            field("workflowId")
+                .map(|workflow_id| ServerMessage::StartWorkflowErr { workflow_id, error })
+        }
+        Some("feedErr") => field("feedId").map(|feed_id| ServerMessage::FeedErr { feed_id, error }),
+        // Routed as a `SubscribeErr` this would be retried.
+        Some("subscribeErr") => {
+            if let Some(query_id) = field("queryId") {
+                let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
+                end_subscription(&mut maps, &query_id, error);
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(msg) = msg {
+        apply_server_message(inner, msg, queues);
     }
 }
 
@@ -336,6 +400,17 @@ pub(super) fn maybe_unsubscribe(inner: &Arc<ClientInner>, query_id: &str) -> boo
         maps.by_id.remove(query_id);
     }
     was_last
+}
+
+/// The `subscribe` frame for a retry that came due; `None` once the last handle
+/// has dropped.
+pub(super) fn retry_frame(inner: &ClientInner, query_id: &str) -> Option<ClientMessage> {
+    let maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
+    let sub = maps.by_key.get(maps.by_id.get(query_id)?)?;
+    Some(ClientMessage::Subscribe {
+        query_id: sub.query_id.clone(),
+        query: Box::new(sub.query.clone()),
+    })
 }
 
 /// Mirror ts's `applyOptimistic`: for each live subscription whose `server_last`

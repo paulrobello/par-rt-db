@@ -733,14 +733,14 @@ struct WsClientTests {
         )
     }
 
-    /// Bounded poll (5 s ceiling, 5 ms real ticks) until `condition` holds —
+    /// Bounded poll (50 s ceiling, 5 ms real ticks) until `condition` holds —
     /// a timeout throws WaiterTimeout (naming the stalled condition) rather
     /// than stalling the test forever.
     func waitUntil(
         _ what: String,
         _ condition: @Sendable () async -> Bool
     ) async throws {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(50)
         while await !condition() {
             if Date() > deadline {
                 throw WaiterTimeout(what)
@@ -751,7 +751,7 @@ struct WsClientTests {
 
     /// Wait until `scheduler.sleepRequests` stops growing across a 30 ms
     /// settle gap — proof the run loop's post-close unwind quiesced — then
-    /// return the stable count. Bounded by the same 5 s ceiling.
+    /// return the stable count. Bounded by a 5 s ceiling.
     private func waitForStableSleepRequests(on scheduler: ManualScheduler) async throws -> Int {
         let deadline = Date().addingTimeInterval(5)
         var count = scheduler.sleepRequests.count

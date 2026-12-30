@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -298,5 +299,65 @@ func TestRvSubscribeRacesLastClose(t *testing.T) {
 	defer s2.mu.Unlock()
 	if s2.closed {
 		t.Fatal("Subscribe returned nil error and an already closed handle")
+	}
+}
+
+func TestAReplyThatCannotBeDecodedFailsItsCall(t *testing.T) {
+	frames, conns := make(chan map[string]any, 16), make(chan *websocket.Conn, 4)
+	c := r8Connect(t, r8Recorder(t, frames, conns), WithHeartbeat(0))
+	defer c.Close()
+	conn := r8Next(t, conns)
+	// the ceiling only catches a hang
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	send := func(v map[string]any) {
+		data, _ := json.Marshal(v)
+		_ = conn.Write(ctx, websocket.MessageText, data)
+	}
+	sub, err := c.Subscribe(ctx, wire.Query{Table: "items"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qid := r8Next(t, frames)["queryId"]
+	failure := map[string]any{"code": "BRAND_NEW_CODE", "message": "why"}
+	for _, reply := range []map[string]any{
+		{"type": "mutateOk", "results": []any{}},
+		{"type": "mutateErr", "error": failure},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Mutate(ctx, wire.Transaction{Steps: []wire.Step{}}, "")
+			done <- err
+		}()
+		reply["mutId"] = r8Next(t, frames)["mutId"]
+		send(map[string]any{"type": "brandNewFrame", "mutId": reply["mutId"]})
+		reply["newField"] = 1
+		send(reply)
+		err := <-done
+		var rerr *rtdberrors.RtDbError
+		if !errors.As(err, &rerr) || rerr.Code != rtdberrors.CodeInternal {
+			t.Fatalf("%s: err = %v", reply["type"], err)
+		}
+		want := "may have been applied"
+		if reply["type"] == "mutateErr" {
+			want = "BRAND_NEW_CODE: why"
+		}
+		if !strings.Contains(rerr.Message, want) {
+			t.Fatalf("%s: message = %q", reply["type"], rerr.Message)
+		}
+	}
+	send(map[string]any{"type": "subscribeErr", "queryId": qid, "error": failure, "newField": 1})
+	for {
+		select {
+		case snap := <-sub.Updates():
+			if snap.Kind == SnapshotError {
+				if snap.Err.Message != "BRAND_NEW_CODE: why" {
+					t.Fatalf("snapshot %+v", snap.Err)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("the subscription did not end")
+		}
 	}
 }

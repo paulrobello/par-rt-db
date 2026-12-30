@@ -12,6 +12,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,6 +87,9 @@ type liveQuery struct {
 	refs    int
 	last    Snapshot // seeds a handle that joins late
 	handles map[*Subscription]struct{}
+	// retry re-sends a refused subscribe; retries counts refusals in a row
+	retry   *time.Timer
+	retries int
 }
 
 // updatesChanCap bounds the snapshot buffer.
@@ -196,6 +201,7 @@ func (s *Subscription) release() bool {
 	if s.refs > 0 {
 		return false
 	}
+	s.stopRetryLocked()
 	delete(c.subs, s.queryID)
 	if c.byKey[s.key] == s.liveQuery {
 		delete(c.byKey, s.key)
@@ -231,6 +237,7 @@ func (c *Client) closeSubscriptions() {
 		}
 		clear(lq.handles)
 		lq.refs = 0
+		lq.stopRetryLocked()
 		lq.mu.Unlock()
 	}
 	clear(c.subs)
@@ -244,6 +251,9 @@ func (lq *liveQuery) deliver(snap Snapshot) {
 	lq.mu.Lock()
 	defer lq.mu.Unlock()
 	lq.last = snap
+	if snap.Kind == SnapshotValue {
+		lq.retries = 0
+	}
 	for h := range lq.handles {
 		h.push(snap)
 	}
@@ -278,6 +288,54 @@ func (lq *liveQuery) replayFrame() []byte {
 		return nil
 	}
 	return frame
+}
+
+// retryLater re-sends the subscribe on the session that refused it, after the
+// reconnect backoff with jitter.
+func (lq *liveQuery) retryLater(s *session) {
+	c := lq.client
+	lq.mu.Lock()
+	defer lq.mu.Unlock()
+	if lq.refs == 0 {
+		return
+	}
+	lq.stopRetryLocked()
+	delay := c.backoff.base
+	for i := 0; i < lq.retries && delay < c.backoff.max; i++ {
+		delay = c.delayAfter(delay)
+	}
+	lq.retries++
+	if delay > 1 {
+		delay = delay/2 + mrand.N(delay/2)
+	}
+	lq.retry = time.AfterFunc(delay, func() {
+		err := c.sendDeferred(c.ctx, func() []byte {
+			// a new session replays every query itself
+			if c.currentSession() != s {
+				return nil
+			}
+			return lq.replayFrame()
+		})
+		if err != nil {
+			slog.Debug("wsclient: subscribe retry failed", "err", err)
+		}
+	})
+}
+
+func (lq *liveQuery) stopRetryLocked() {
+	if lq.retry != nil {
+		lq.retry.Stop()
+		lq.retry = nil
+	}
+}
+
+// stopRetries drops every pending retry.
+func (c *Client) stopRetries() {
+	for _, lq := range c.liveQueries() {
+		lq.mu.Lock()
+		lq.stopRetryLocked()
+		lq.mu.Unlock()
+	}
 }
 
 // canonicalKey marshals the query — encoding/json sorts map keys, so the

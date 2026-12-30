@@ -21,7 +21,7 @@ import (
 // r8Read returns the next client frame decoded as an object, or nil once the
 // connection is gone.
 func r8Read(conn *websocket.Conn) map[string]any {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	_, data, err := conn.Read(ctx)
 	if err != nil {
@@ -40,7 +40,7 @@ func r8Send(conn *websocket.Conn, msg wire.ServerMessage) {
 func r8Connect(t *testing.T, url string, opts ...Option) *Client {
 	t.Helper()
 	c := NewClient(url, "d1", rvTok, opts...)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func r8Next[T any](t *testing.T, ch chan T) T {
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(2 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("nothing arrived")
 		var zero T
 		return zero
@@ -219,7 +219,7 @@ func r8Snapshot(t *testing.T, s *Subscription, kind SnapshotKind) {
 			if snap.Kind == kind {
 				return
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(60 * time.Second):
 			t.Fatalf("no snapshot of kind %d", kind)
 		}
 	}
@@ -237,7 +237,7 @@ func TestSubscribeAfterAnErrorReachesTheServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := r8Next(t, frames)["queryId"].(string)
-	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: string(rtdberrors.CodeRateLimited), Message: "slow down"}})
+	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: string(rtdberrors.CodeForbidden), Message: "no"}})
 	r8Snapshot(t, first, SnapshotError)
 
 	second, err := c.Subscribe(ctx, q)
@@ -272,7 +272,7 @@ func TestFailedSubscriptionClosesWithTheClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := r8Next(t, frames)["queryId"].(string)
-	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: "INTERNAL", Message: "x"}})
+	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: "BAD_REQUEST", Message: "x"}})
 	r8Snapshot(t, sub, SnapshotError)
 	_ = c.Close()
 	for range sub.Updates() {

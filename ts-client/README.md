@@ -316,7 +316,8 @@ a frame over 64 KiB. The client handles both:
 
 The reconnect backoff restarts only after a session has lasted 5 seconds.
 
-A `subscribeErr` with `RATE_LIMITED` or `INTERNAL` is retried with that backoff.
+A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried with
+that backoff.
 Any other code ends the subscription and reaches the optional third argument,
 `subscribe(query, onUpdate, onError)`. A listener that throws is logged with
 `console.error` and does not stop the client.

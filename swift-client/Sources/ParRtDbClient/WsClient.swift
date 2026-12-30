@@ -159,7 +159,7 @@ public actor RtDbClient {
     private let getToken: @Sendable () async -> String?
     private let config: RtDbClientConfig
     private let transportFactory: @Sendable (URL) -> any WebSocketTransport
-    private let scheduler: WScheduler
+    let scheduler: WScheduler
     private let random: @Sendable () -> Double
 
     // Lifecycle state — only touched on the actor.
@@ -796,7 +796,10 @@ public actor RtDbClient {
             } catch {
                 return .reconnect
             }
-            guard let message = Self.decodeServerMessage(frame) else { continue }
+            guard let message = Self.decodeServerMessage(frame) else {
+                onUndecodable(frame)
+                continue
+            }
             switch message {
             case .pong:
                 lastPongMs = scheduler.now()
@@ -807,6 +810,46 @@ public actor RtDbClient {
                     await hook(message)
                 }
             }
+        }
+    }
+
+    /// Fail whatever waits on a reply that strict decoding refused (a newer
+    /// server's error code or field). Unknown types and ids are ignored.
+    private func onUndecodable(_ text: String) { // swiftlint:disable:this cyclomatic_complexity
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
+              let frame = object as? [String: Any],
+              let type = frame["type"] as? String
+        else { return }
+        var message = "the reply could not be decoded; the call may have been applied"
+        if let detail = frame["error"] as? [String: Any] {
+            message = "\(detail["code"] as? String ?? ""): \(detail["message"] as? String ?? "")"
+        }
+        let error = RtDbError(code: .internal, message: message)
+        let id = { (field: String) in frame[field] as? String }
+        switch type {
+        case "mutateOk", "mutateErr":
+            if let mutId = id("mutId") {
+                onMutateReply(.mutateErr(mutId: mutId, error: error))
+            }
+        case "scheduleOk", "scheduleErr", "scheduleAck", "listSchedulesOk":
+            if let scheduleId = id("scheduleId") {
+                replySchedule(scheduleId, .failure(error))
+            }
+        case "startWorkflowOk", "startWorkflowErr", "workflowAck", "listWorkflowsOk":
+            if let workflowId = id("workflowId") {
+                replyWorkflow(workflowId, .failure(error))
+            }
+        case "subscribeErr":
+            // Routed as a `subscribeErr` this would be retried.
+            if let queryId = id("queryId") {
+                endSubscription(queryId: queryId, error: error)
+            }
+        case "feedErr":
+            if let feedId = id("feedId") {
+                onFeedErr(feedId: feedId, error: error)
+            }
+        default:
+            break
         }
     }
 
@@ -1225,6 +1268,8 @@ public actor RtDbClient {
             call.fail(error)
         }
         mutations.pending.removeAll()
+        // The next session's replay resubscribes everything.
+        cancelSubscribeRetries()
         schedules.rejectPending(error: error)
         workflows.rejectPending(error: error)
     }
@@ -1335,7 +1380,7 @@ public actor RtDbClient {
     /// `min(max, base * 2^min(attempt, 20)) * (0.5 + random * 0.5)`. The
     /// product saturates (rust `saturating_mul`) so an absurd config caps at
     /// the ceiling instead of trapping.
-    private func backoffDelay(attempt: Int) -> UInt64 {
+    func backoffDelay(attempt: Int) -> UInt64 {
         let exponent = UInt64(1) << UInt64(min(attempt, 20))
         let (product, overflow) = config.backoffBaseMs.multipliedReportingOverflow(by: exponent)
         guard !overflow else {

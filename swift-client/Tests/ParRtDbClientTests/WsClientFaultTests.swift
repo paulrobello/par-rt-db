@@ -438,3 +438,134 @@ extension WsClientTests {
         await harness.client.close()
     }
 }
+
+// MARK: - Transient subscribeErr
+
+extension WsClientTests {
+    private func retryingClient() async throws -> Task14Harness {
+        let fake = FakeTransport()
+        let scheduler = ManualScheduler()
+        var config = RtDbClientConfig()
+        config.heartbeatMs = 0
+        let client = makeClient(fake: fake, scheduler: scheduler, config: config)
+        await client.connect()
+        await fake.release(authOkFrame)
+        try await waitUntil("connected") { await client.status().state == .connected }
+        return Task14Harness(fake: fake, client: client, scheduler: scheduler)
+    }
+
+    private func refuse(_ queryId: String, _ code: String, on fake: FakeTransport) async {
+        await fake.release(
+            #"{"type":"subscribeErr","queryId":"\#(queryId)","error":{"code":"\#(code)","message":"x"}}"#
+        )
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func transientSubscribeErrIsRetried() async throws {
+        let harness = try await retryingClient()
+        let sub = try await harness.client.subscribe(
+            TableQuery("t").collect().build(), as: [Task14Doc].self
+        )
+        try await waitUntil("subscribe frame") {
+            await frames(ofType: "subscribe", in: harness.fake.sent).count == 1
+        }
+        for (index, code) in ["RATE_LIMITED", "INTERNAL", "OVERLOADED"].enumerated() {
+            await refuse("sub-1", code, on: harness.fake)
+            try await waitUntil("resend after \(code)") {
+                if await frames(ofType: "subscribe", in: harness.fake.sent).count == index + 2 {
+                    return true
+                }
+                harness.scheduler.advance(1000)
+                return false
+            }
+        }
+        #expect(sub.current == .pending)
+        await harness.client.close()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cancelDuringTheBackoffStopsTheRetry() async throws {
+        let harness = try await retryingClient()
+        let sub = try await harness.client.subscribe(
+            TableQuery("a").collect().build(), as: [Task14Doc].self
+        )
+        try await waitUntil("subscribe frame") {
+            await frames(ofType: "subscribe", in: harness.fake.sent).count == 1
+        }
+        let sleeps = harness.scheduler.sleepRequests.count
+        await refuse("sub-1", "RATE_LIMITED", on: harness.fake)
+        try await waitUntil("backoff") { harness.scheduler.sleepRequests.count > sleeps }
+        await sub.cancel()
+        harness.scheduler.advance(60000)
+        // A later frame marks that nothing else went out for the first shape.
+        let marker = try await harness.client.subscribe(
+            TableQuery("b").collect().build(), as: [Task14Doc].self
+        )
+        try await waitUntil("marker") {
+            await frames(ofType: "subscribe", in: harness.fake.sent).count >= 2
+        }
+        #expect(await frames(ofType: "subscribe", in: harness.fake.sent).count == 2)
+        await marker.cancel()
+        await harness.client.close()
+    }
+}
+
+// MARK: - Undecodable replies
+
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func anUndecodableSubscribeErrEndsTheSubscription() async throws {
+        // One unknown code, then one extra field.
+        for error in [
+            #"{"code":"BRAND_NEW_CODE","message":"why"}"#,
+            #"{"code":"RATE_LIMITED","message":"why","newField":1},"newField":1"#
+        ] {
+            let harness = try await connectedClient()
+            let sub = try await harness.client.subscribe(
+                TableQuery("t").collect().build(), as: [Task14Doc].self
+            )
+            try await waitUntil("subscribe frame") {
+                await frames(ofType: "subscribe", in: harness.fake.sent).count == 1
+            }
+            await harness.fake.release(#"{"type":"subscribeErr","queryId":"sub-1","error":\#(error)}"#)
+            try await waitUntil("failed snapshot") {
+                if case let .failed(failure) = sub.current { return failure.code == .internal }
+                return false
+            }
+            await harness.client.close()
+        }
+    }
+}
+
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func anUndecodableReplyFailsItsPendingMutate() async throws {
+        let harness = try await connectedClient()
+        let txn = try MutationBuilder().insert("t", ["n": .int(1)]).build()
+        let cases = [
+            (
+                #"{"type":"mutateOk","mutId":"mut-1","results":[],"newField":1}"#,
+                "may have been applied"
+            ),
+            (
+                #"{"type":"mutateErr","mutId":"mut-2","error":{"code":"BRAND_NEW_CODE","message":"why"}}"#,
+                "BRAND_NEW_CODE: why"
+            )
+        ]
+        for (index, (reply, expected)) in cases.enumerated() {
+            let call = Task { try await harness.client.mutate(txn) }
+            try await waitUntil("mutate frame \(index + 1)") {
+                await frames(ofType: "mutate", in: harness.fake.sent).count == index + 1
+            }
+            await harness.fake.release(reply)
+            do {
+                _ = try await call.value
+                Issue.record("an undecodable reply should fail the mutate call")
+            } catch let error as RtDbError {
+                #expect(error.code == .internal)
+                #expect(error.message.contains(expected))
+            }
+        }
+        await harness.client.close()
+    }
+}

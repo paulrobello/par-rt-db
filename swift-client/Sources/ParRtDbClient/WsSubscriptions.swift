@@ -12,7 +12,7 @@ public enum QuerySnapshot<T: Codable & Sendable>: Sendable {
     case pending
     /// The latest full result — sent only on change.
     case value(T)
-    /// The subscription was rejected (`subscribeErr`).
+    /// The subscription was rejected (`subscribeErr` with a terminal code).
     case failed(RtDbError)
 }
 
@@ -157,6 +157,9 @@ extension RtDbClient {
         var sinks: [any SubscriptionSink]
         var optimisticActive: Bool = false
         var serverLast: JSONValue?
+        /// A refused subscribe waiting out its backoff, and the refusals in a row.
+        var retry: Task<Void, Never>?
+        var retries = 0
     }
 
     // MARK: Task 14 — subscriptions
@@ -253,6 +256,7 @@ extension RtDbClient {
             subscriptionsByKey[key] = entry
             return
         }
+        entry.retry?.cancel()
         subscriptionsByKey.removeValue(forKey: key)
         queryIdToKey.removeValue(forKey: entry.queryId)
         subscriptionOrder.removeAll { $0 == key }
@@ -270,6 +274,7 @@ extension RtDbClient {
             // Reconcile (rust apply_server_message): the authoritative result
             // supersedes any in-flight overlay and becomes the new projection
             // base for the next optimistic apply.
+            entry.retries = 0
             entry.optimisticActive = false
             entry.serverLast = result
             entry.latest = .value(result)
@@ -278,18 +283,66 @@ extension RtDbClient {
                 sink.deliver(.value(result))
             }
         case let .subscribeErr(queryId, error):
-            // The shape is rejected and removed: every handle sees the error,
-            // a fresh subscribe to the same shape mints a new queryId.
-            guard let key = queryIdToKey.removeValue(forKey: queryId),
-                  let entry = subscriptionsByKey.removeValue(forKey: key)
-            else { return }
-            subscriptionOrder.removeAll { $0 == key }
-            for sink in entry.sinks {
-                sink.deliver(.failed(error))
-                sink.finish()
+            if [.rateLimited, .internal, .overloaded].contains(error.code) {
+                retrySubscribe(queryId: queryId)
+                return
             }
+            endSubscription(queryId: queryId, error: error)
         default:
             preconditionFailure("onQueryUpdate called with a non-query message")
+        }
+    }
+
+    /// The shape is rejected and removed: every handle sees the error, and a
+    /// fresh subscribe to the same shape mints a new queryId.
+    func endSubscription(queryId: String, error: RtDbError) {
+        guard let key = queryIdToKey.removeValue(forKey: queryId),
+              let entry = subscriptionsByKey.removeValue(forKey: key)
+        else { return }
+        entry.retry?.cancel()
+        subscriptionOrder.removeAll { $0 == key }
+        for sink in entry.sinks {
+            sink.deliver(.failed(error))
+            sink.finish()
+        }
+    }
+
+    /// A transient refusal keeps the shape and re-sends its subscribe on the
+    /// same session after the reconnect backoff (a subscribe is a read, so
+    /// repeating it is safe).
+    private func retrySubscribe(queryId: String) {
+        guard let key = queryIdToKey[queryId], var entry = subscriptionsByKey[key],
+              let transport = currentTransport
+        else { return }
+        let delay = backoffDelay(attempt: entry.retries)
+        entry.retries += 1
+        entry.retry?.cancel()
+        entry.retry = Task { [weak self, scheduler] in
+            await scheduler.sleep(delay)
+            // SystemScheduler.sleep swallows CancellationError.
+            guard !Task.isCancelled else { return }
+            await self?.resubscribe(queryId: queryId, on: transport)
+        }
+        subscriptionsByKey[key] = entry
+    }
+
+    private func resubscribe(queryId: String, on refusing: CountedTransport) async {
+        guard !Task.isCancelled, currentTransport === refusing,
+              let key = queryIdToKey[queryId], let entry = subscriptionsByKey[key]
+        else { return }
+        let message = ClientMessage.subscribe(queryId: queryId, query: entry.query)
+        if let transport = liveTransport() {
+            await sendReservedBestEffort("subscribe", message, on: transport)
+        } else {
+            // The window is full or a replay is running: it sends this in turn.
+            sentQueryIds.remove(queryId)
+            queueRegistration(queryId)
+        }
+    }
+
+    func cancelSubscribeRetries() {
+        for entry in subscriptionsByKey.values {
+            entry.retry?.cancel()
         }
     }
 

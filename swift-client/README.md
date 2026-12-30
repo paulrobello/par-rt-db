@@ -561,7 +561,12 @@ Every failure is the standard `RtDbError` envelope — `{code, message}` (plus
 `retryAfter` seconds on `.rateLimited`), with every `ErrorCode` in `wire-corpus/error-codes.json`. The
 HTTP client decodes the envelope on any non-2xx and never leaks raw response
 bodies into thrown errors; the WS client surfaces `subscribeErr`/op-error
-frames the same way. A handshake `authErr` is not thrown: it drives the
+frames the same way. A `subscribeErr` with `.rateLimited`, `.internal` or
+`.overloaded` is not surfaced: the subscription stays registered and is sent
+again on the same connection with the reconnect backoff. Any other code ends
+it. A reply the client cannot decode (an error code or field from a
+newer server) fails its call, subscription or feed with `.internal`; a call that
+got such a success frame may have been applied. A handshake `authErr` is not thrown: it drives the
 connection state (see the reactive client section).
 
 ```swift

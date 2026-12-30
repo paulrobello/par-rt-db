@@ -357,6 +357,7 @@ impl RtDbClient {
                     tx,
                     refcount: AtomicU64::new(1),
                     optimistic: Mutex::new(OptimisticState::default()),
+                    retries: Default::default(),
                 });
                 maps.by_key.insert(key.clone(), sub);
                 maps.by_id.insert(query_id.clone(), key);

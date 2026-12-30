@@ -136,6 +136,32 @@ class Connection(Protocol):
     async def close(self, code: int = 1000, reason: str = "") -> None: ...
 
 
+# The field that correlates each reply frame with what waits on it.
+_REPLY_ID = {
+    "mutateOk": "mutId",
+    "mutateErr": "mutId",
+    "scheduleOk": "scheduleId",
+    "scheduleErr": "scheduleId",
+    "scheduleAck": "scheduleId",
+    "listSchedulesOk": "scheduleId",
+    "startWorkflowOk": "workflowId",
+    "startWorkflowErr": "workflowId",
+    "workflowAck": "workflowId",
+    "listWorkflowsOk": "workflowId",
+    "subscribeErr": "queryId",
+    "feedErr": "feedId",
+}
+
+
+def _wire_error(envelope: Any) -> RtDbError:
+    """An error frame's envelope as an exception. A code from a newer server
+    becomes ``INTERNAL`` with the raw code kept in the message."""
+    body = envelope.model_dump(by_alias=True)
+    if body["code"] not in ErrorCode:
+        body["message"] = f"{body['code']}: {body['message']}"
+    return RtDbError.from_envelope(body)
+
+
 class _PeerClosed(Exception):
     """Translated socket-close: carries the peer's close code."""
 
@@ -564,7 +590,8 @@ class RtDbClient:
                     # An unrecognized `type` (e.g. a newer server sending a
                     # frame this client predates) is tolerated, matching the
                     # other four clients — skip the frame, keep the session.
-                    _logger.debug("ignoring unrecognized server frame: %s", raw)
+                    _logger.debug("undecodable server frame: %s", raw)
+                    self._on_undecodable(raw)
                     continue
                 self._dispatch(msg)
         except _PeerClosed as e:
@@ -897,11 +924,14 @@ class RtDbClient:
         sub = self._subs_by_id.get(msg.query_id)
         if sub is None:
             return
-        if msg.error.code in (ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL):
+        if msg.error.code in (ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL, ErrorCode.OVERLOADED):
             self._retry_subscribe(sub)
             return
+        self._end_sub(sub, _wire_error(msg.error))
+
+    def _end_sub(self, sub: _Sub, error: RtDbError) -> None:
         self._cancel_retry(sub)
-        sub.error = RtDbError.from_envelope(msg.error.model_dump())
+        sub.error = error
         # The shape is dead: drop it so a reconnect never re-subscribes it.
         self._subs_by_key.pop(sub.key, None)
         self._subs_by_id.pop(sub.query_id, None)
@@ -1150,7 +1180,7 @@ class RtDbClient:
     def _on_mutate_err(self, msg: Any) -> None:
         mp = self._pending_mut.pop(msg.mut_id, None)
         if mp is not None and not mp.future.done():
-            mp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+            mp.future.set_exception(_wire_error(msg.error))
         self._revert_overlays_for(msg.mut_id)
 
     def _on_sched(self, msg: Any) -> None:
@@ -1163,12 +1193,12 @@ class RtDbClient:
         elif tag == "listSchedulesOk":
             sp.future.set_result(list(msg.schedules))
         elif tag == "scheduleErr":
-            sp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+            sp.future.set_exception(_wire_error(msg.error))
         elif tag == "scheduleAck":
             if msg.ok:
                 sp.future.set_result(True)
             elif msg.error is not None:
-                sp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+                sp.future.set_exception(_wire_error(msg.error))
             else:
                 # Bare ok:false = unknown/terminal job id: a no-op, not a
                 # failure. The server sends no error envelope for a legit
@@ -1188,12 +1218,12 @@ class RtDbClient:
         elif tag == "startWorkflowErr":
             # Also carries listWorkflows failures — the server types list
             # errors as this frame (no distinct list-error frame exists).
-            wp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+            wp.future.set_exception(_wire_error(msg.error))
         elif tag == "workflowAck":
             if msg.ok:
                 wp.future.set_result(True)
             elif msg.error is not None:
-                wp.future.set_exception(RtDbError.from_envelope(msg.error.model_dump()))
+                wp.future.set_exception(_wire_error(msg.error))
             else:
                 # Bare ok:false = unknown/terminal run: a no-op, not a failure.
                 # The server sends no error envelope for a legit no-op cancel
@@ -1332,7 +1362,7 @@ class RtDbClient:
         rm = self._presence_by_room.get(msg.room)
         if rm is None:
             return
-        rm.error = RtDbError.from_envelope(msg.error.model_dump())
+        rm.error = _wire_error(msg.error)
         if rm.confirmed:
             # The membership stands (a rate-limited update, say): report only.
             _logger.warning("ws presence error for room %s: %s", rm.room, rm.error)
@@ -1435,12 +1465,51 @@ class RtDbClient:
             feed.last_seq = msg.head
 
     def _on_feed_err(self, msg: Any) -> None:
-        feed = self._feeds.pop(msg.feed_id, None)
+        self._end_feed(msg.feed_id, _wire_error(msg.error))
+
+    def _end_feed(self, feed_id: str, error: RtDbError) -> None:
+        feed = self._feeds.pop(feed_id, None)
         if feed is None or feed.closed:
             return
         # Terminal: dropped from the registry so a reconnect never re-subscribes.
         feed.closed = True
-        feed.queue.put_nowait(RtDbError.from_envelope(msg.error.model_dump()))
+        feed.queue.put_nowait(error)
+
+    def _on_undecodable(self, raw: str | bytes) -> None:
+        """Fail whatever waits on a reply that strict decoding refused (a newer
+        server's error code or field). Unknown types and ids are ignored."""
+        try:
+            frame = json.loads(raw)
+            tag = frame["type"]
+            corr = frame[_REPLY_ID[tag]]
+        except (ValueError, TypeError, KeyError):
+            return
+        if not isinstance(corr, str):
+            return
+        detail = frame.get("error")
+        if isinstance(detail, dict):
+            message = f"{detail.get('code')}: {detail.get('message')}"
+        else:
+            message = "the reply could not be decoded; the call may have been applied"
+        error = RtDbError(ErrorCode.INTERNAL, message)
+        if tag == "subscribeErr":
+            sub = self._subs_by_id.get(corr)
+            if sub is not None:
+                self._end_sub(sub, error)
+            return
+        if tag == "feedErr":
+            self._end_feed(corr, error)
+            return
+        pending: _MutPending | _SchedPending | _WfPending | None
+        if _REPLY_ID[tag] == "mutId":
+            pending = self._pending_mut.pop(corr, None)
+            self._revert_overlays_for(corr)
+        elif _REPLY_ID[tag] == "scheduleId":
+            pending = self._pending_sched.pop(corr, None)
+        else:
+            pending = self._pending_wf.pop(corr, None)
+        if pending is not None and not pending.future.done():
+            pending.future.set_exception(error)
 
     def _reject_inflight(self, reason: str) -> None:
         # Only in-flight (sent) entries die on a reconnectable drop; queued

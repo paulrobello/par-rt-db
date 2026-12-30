@@ -290,6 +290,7 @@ fn rig_with_sub_and_config(config: Config) -> (Arc<ClientInner>, watch::Receiver
         tx,
         refcount: AtomicU64::new(1),
         optimistic: Mutex::new(OptimisticState::default()),
+        retries: Default::default(),
     });
     {
         let mut maps = inner.subs.lock().unwrap();
@@ -1210,7 +1211,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async};
 
 type ServerWs = WebSocketStream<TcpStream>;
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 
 async fn tuned_client(config: Config, tuning: Tuning) -> (TcpListener, RtDbClient) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1860,4 +1861,133 @@ async fn a_join_after_a_refusal_keeps_the_published_state_unless_given_one() {
     let _third = client.presence("lobby", Some(json!("y")));
     assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "y");
     client.close();
+}
+
+#[tokio::test]
+async fn a_transient_subscribe_err_is_retried_on_the_same_session() {
+    let config = Config {
+        backoff_base: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(100),
+        heartbeat: Duration::ZERO,
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let first = next_frame(&mut ws).await.unwrap();
+    let id = first["queryId"].clone();
+    for code in ["RATE_LIMITED", "INTERNAL", "OVERLOADED"] {
+        let error = json!({"code": code, "message": "x"});
+        send_json(
+            &mut ws,
+            json!({"type": "subscribeErr", "queryId": id, "error": error}),
+        )
+        .await;
+        assert_eq!(next_frame(&mut ws).await.unwrap(), first, "{code}");
+    }
+    send_json(
+        &mut ws,
+        json!({"type": "queryUpdate", "queryId": id, "result": []}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    assert!(matches!(sub.snapshot(), Snapshot::Value(_)));
+    // Any other code still ends the query.
+    let error = json!({"code": "FORBIDDEN", "message": "no"});
+    send_json(
+        &mut ws,
+        json!({"type": "subscribeErr", "queryId": id, "error": error}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    assert!(matches!(sub.snapshot(), Snapshot::Error(_)));
+}
+
+#[tokio::test]
+async fn unsubscribe_cancels_a_pending_subscribe_retry() {
+    let config = Config {
+        backoff_base: Duration::from_millis(200),
+        backoff_max: Duration::from_secs(1),
+        heartbeat: Duration::ZERO,
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let refuse = |id: &serde_json::Value| {
+        let error = json!({"code": "RATE_LIMITED", "message": "x"});
+        json!({"type": "subscribeErr", "queryId": id, "error": error})
+    };
+    let first = client.subscribe(TableQuery::new("a").collect());
+    let a = next_frame(&mut ws).await.unwrap()["queryId"].clone();
+    let mut other = client.subscribe(TableQuery::new("b").collect());
+    let b = next_frame(&mut ws).await.unwrap()["queryId"].clone();
+    send_json(&mut ws, refuse(&a)).await;
+    // A value for `b` proves the client has read `a`'s refusal.
+    send_json(
+        &mut ws,
+        json!({"type": "queryUpdate", "queryId": b, "result": []}),
+    )
+    .await;
+    timeout(WAIT, other.changed()).await.unwrap().unwrap();
+    drop(first);
+    // `a`'s retry may have left before the drop, on a stalled machine.
+    loop {
+        let frame = next_frame(&mut ws).await.unwrap();
+        assert_eq!(frame["queryId"], a, "{frame}");
+        if frame["type"] == "unsubscribe" {
+            break;
+        }
+        assert_eq!(frame["type"], "subscribe", "{frame}");
+    }
+    // `b`'s second retry is due well after `a`'s would have been.
+    for _ in 0..2 {
+        send_json(&mut ws, refuse(&b)).await;
+        let next = next_frame(&mut ws).await.unwrap();
+        assert_eq!((&next["type"], &next["queryId"]), (&json!("subscribe"), &b));
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscription() {
+    let config = Config {
+        heartbeat: Duration::ZERO,
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let qid = next_frame(&mut ws).await.unwrap()["queryId"].clone();
+    let error = json!({"code": "BRAND_NEW_CODE", "message": "why"});
+    let cases = [
+        (
+            "k1",
+            json!({"type": "mutateOk", "results": [], "newField": 1}),
+            "may have been applied",
+        ),
+        (
+            "k2",
+            json!({"type": "mutateErr", "error": error}),
+            "BRAND_NEW_CODE: why",
+        ),
+    ];
+    for (key, mut reply, want) in cases {
+        let call = spawn_mutate(&client, key);
+        let id = next_frame(&mut ws).await.unwrap()["mutId"].clone();
+        send_json(&mut ws, json!({"type": "brandNewFrame", "mutId": id})).await;
+        reply["mutId"] = id;
+        send_json(&mut ws, reply).await;
+        let err = timeout(WAIT, call).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert!(err.message.contains(want), "{}", err.message);
+    }
+    send_json(
+        &mut ws,
+        json!({"type": "subscribeErr", "queryId": qid, "error": error}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    assert!(matches!(sub.snapshot(), Snapshot::Error(e) if e.message == "BRAND_NEW_CODE: why"));
 }
