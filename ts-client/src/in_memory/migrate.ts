@@ -789,6 +789,17 @@ function hasCaseTwin(names: object, from: string, to: string): boolean {
   return Object.keys(names).some((name) => name !== from && name.toLowerCase() === lower);
 }
 
+/** The `fieldDescriptions` entry of `from` moves to `to`, or goes with a
+ *  dropped field. An emptied map drops the key, as the server omits it. */
+function moveFieldDescription(t: TableJson, from: string, to?: string): void {
+  const descriptions = t.fieldDescriptions;
+  const text = descriptions?.[from];
+  if (descriptions === undefined || text === undefined) return;
+  delete descriptions[from];
+  if (to !== undefined) descriptions[to] = text;
+  if (Object.keys(descriptions).length === 0) delete t.fieldDescriptions;
+}
+
 function applyRenameFieldDirective(
   planned: SchemaJson,
   d: RenameFieldDirective,
@@ -851,6 +862,7 @@ function applyRenameFieldDirective(
       t.defaults[d.to] = keyed;
     }
   }
+  moveFieldDescription(t, d.from, d.to);
   let affected = 0;
   for (const row of store.rowsFor(d.table).values()) {
     if (d.from in row.doc) {
@@ -1092,6 +1104,7 @@ function applyDropFieldDirective(
       delete t.computed;
     }
   }
+  moveFieldDescription(t, d.field);
   const rows = store.rowsFor(d.table);
   let affected = 0;
   for (const row of rows.values()) {

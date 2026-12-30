@@ -131,6 +131,9 @@ impl InMemoryRtDbClient {
         if let Some(expr) = t.computed.remove(from) {
             t.computed.insert(to.to_string(), expr);
         }
+        if let Some(text) = t.field_descriptions.remove(from) {
+            t.field_descriptions.insert(to.to_string(), text);
+        }
         for expr in t.computed.values_mut() {
             rename_value_expr_fields(expr, from, to);
         }
@@ -395,6 +398,7 @@ impl InMemoryRtDbClient {
         // fail `validate_computed`'s declared-field rule on the derived
         // schema.
         t.computed.remove(field);
+        t.field_descriptions.remove(field);
         // `affected_rows` counts only rows whose `doc` actually changes
         // (rows carrying the field) — server parity. `obj.remove` returns
         // the removed value, so count the row iff the key was present.

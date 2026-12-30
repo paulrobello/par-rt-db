@@ -346,6 +346,10 @@ func applyRenameField(s *Store, planned **SchemaDef, table, from, to string) (ad
 		delete(td.Defaults, from)
 		td.Defaults[to] = keyed
 	}
+	if text, had := td.FieldDescriptions[from]; had {
+		delete(td.FieldDescriptions, from)
+		td.FieldDescriptions[to] = text
+	}
 	affected := int64(0)
 	for key, row := range s.docs {
 		if key.Table != table {
@@ -802,6 +806,7 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 			"drop index '"+strings.Join(blocking, "', '")+"' before dropping field '"+table+"."+field+"'")
 	}
 	delete(td.Fields, field)
+	delete(td.FieldDescriptions, field)
 	if td.OwnerField != nil && *td.OwnerField == field {
 		td.OwnerField = nil
 	}

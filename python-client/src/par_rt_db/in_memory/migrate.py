@@ -778,6 +778,8 @@ class _MigrateEngine(_Core):
         # is — the entry moves to the new key. Missed here previously.
         if d.from_ in t.defaults:
             t.defaults[d.to] = t.defaults.pop(d.from_)
+        if d.from_ in t.field_descriptions:
+            t.field_descriptions[d.to] = t.field_descriptions.pop(d.from_)
         affected = 0
         for (tname, _), row in self._docs.items():
             if tname != d.table:
@@ -944,6 +946,7 @@ class _MigrateEngine(_Core):
         # removes the stored key from every doc, so leaving the entry would
         # fail `validate_computed`'s declared-field rule on the derived schema.
         t.computed.pop(d.field, None)
+        t.field_descriptions.pop(d.field, None)
         affected = 0
         for (tname, _), row in self._docs.items():
             if tname != d.table:

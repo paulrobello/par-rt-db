@@ -181,8 +181,10 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
     for ((k, v) in td.computed) computed[if (k == from) to else k] = renamedValueExpr(v, from, to)
     val defaults = LinkedHashMap<String, JsonElement>()
     for ((k, v) in td.defaults) defaults[if (k == from) to else k] = v
+    val descriptions = td.fieldDescriptions?.mapKeys { if (it.key == from) to else it.key }
     val updated =
         td.copy(
+            fieldDescriptions = descriptions,
             fields = fields,
             indexes = indexes,
             ownerField = rn(td.ownerField),
@@ -366,6 +368,7 @@ private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: S
             ownerField = td.ownerField.takeIf { it != field },
             collaboratorsField = td.collaboratorsField.takeIf { it != field },
             computed = LinkedHashMap(td.computed).also { it.remove(field) },
+            fieldDescriptions = td.fieldDescriptions?.minus(field),
         )
     var affected = 0L
     for (row in tableRows(s, table)) {
