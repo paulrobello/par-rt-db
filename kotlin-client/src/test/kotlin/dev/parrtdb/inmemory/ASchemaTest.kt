@@ -1,13 +1,19 @@
 package dev.parrtdb.inmemory
 
+import dev.parrtdb.admin.Directive
 import dev.parrtdb.errors.ErrorCode
 import dev.parrtdb.errors.RtDbException
+import dev.parrtdb.wire.Query
+import dev.parrtdb.wire.Step
+import dev.parrtdb.wire.Transaction
 import dev.parrtdb.wire.WireJson
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 
 class ASchemaTest {
     private fun parse(json: String): SchemaDef = parseSchema(WireJson.parse(json))
@@ -126,5 +132,70 @@ class ASchemaTest {
         s.pushSchema(WireJson.parse("""{"tables":{"t":{"fields":{"a":{"type":"string"},"b":{"type":"optional","inner":{"type":"string"}}}}}}"""))
         assertEquals(setOf("a", "b"), s.tables.getValue("t").fields.keys)
         assertEquals(ErrorCode.BAD_REQUEST, code { s.pushSchema(WireJson.parse("""{"tables":{}}""")) })
+    }
+
+    @Test
+    fun setDefaultOnTheAutoIncrementFieldAdvancesTheCounter() {
+        fun schema(numbered: Boolean): String {
+            val no = if (numbered) ""","no":{"type":"int64"}""" else ""
+            val auto = if (numbered) ""","autoIncrementField":"no"""" else ""
+            return """{"tables":{"docs":{"fields":{"name":{"type":"string"}$no},"indexes":[]$auto}}}"""
+        }
+
+        fun nextNumber(dryRun: Boolean, rename: Boolean = false): String {
+            val c = InMemoryClient()
+            fun insert(name: String) =
+                c.mutate(Transaction(listOf(Step.Insert("docs", WireJson.parse("""{"name":"$name"}""")))))
+            c.pushSchema(WireJson.parse(schema(false)))
+            insert("a")
+            c.pushSchema(WireJson.parse(schema(true)))
+            insert("seed")
+            val set = Directive.SetDefault("docs", "no", WireJson.parse("\"40\""))
+            val renamed = listOfNotNull(Directive.RenameField("docs", "no", "num").takeIf { rename })
+            c.applyMigration(listOf(set) + renamed, dryRun)
+            insert("b")
+            val docs = c.query(Query(table = "docs")) as JsonArray
+            val inserted = docs.map { it as JsonObject }.single { it["name"].toString() == "\"b\"" }
+            return inserted[if (rename) "num" else "no"].toString()
+        }
+
+        assertEquals("\"41\"", nextNumber(false))
+        assertEquals("\"2\"", nextNumber(true))
+        assertEquals("\"41\"", nextNumber(false, rename = true))
+    }
+
+    @Test
+    fun setDefaultRefusesACounterValueWithNoSuccessor() {
+        val before = """{"tables":{"docs":{"fields":{"name":{"type":"string"}},"indexes":[]}}}"""
+        val after =
+            """{"tables":{"docs":{"fields":{"name":{"type":"string"},"no":{"type":"int64"}},""" +
+                """"indexes":[],"autoIncrementField":"no"}}}"""
+        val max = WireJson.parse("\"9223372036854775807\"")
+        for (dryRun in listOf(true, false)) {
+            val c = InMemoryClient()
+            c.pushSchema(WireJson.parse(before))
+            c.mutate(Transaction(listOf(Step.Insert("docs", WireJson.parse("""{"name":"a"}""")))))
+            c.pushSchema(WireJson.parse(after))
+            val error =
+                assertFailsWith<RtDbException> {
+                    c.applyMigration(listOf(Directive.SetDefault("docs", "no", max)), dryRun)
+                }
+            assertTrue(error.message.contains("setDefault on 'docs.no' leaves a value"), error.message)
+            val docs = c.query(Query(table = "docs")) as JsonArray
+            assertFalse("no" in (docs.single() as JsonObject))
+        }
+    }
+
+    @Test
+    fun repushLeavesTrgmOffOnAWideSearchIndex() {
+        val names = (0..32).map { "f$it" }
+        val fields = names.joinToString(",") { """"$it":{"type":"string"}""" }
+        val indexed = names.joinToString(",") { """"$it"""" }
+        val schema =
+            WireJson.parse("""{"tables":{"docs":{"fields":{$fields},"indexes":[{"name":"s","fields":[$indexed],"search":true}]}}}""")
+        val c = InMemoryClient()
+        c.pushSchema(schema)
+        c.pushSchema(schema)
+        assertFalse(c.store.schema!!.tables.getValue("docs").indexes[0].trgm)
     }
 }

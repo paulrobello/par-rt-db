@@ -195,4 +195,17 @@ struct MigrateTests {
             )
         }
     }
+
+    @Test func repushLeavesTrgmOffOnAWideSearchIndex() throws {
+        let names = (0 ..< 33).map { "f\($0)" }
+        let schema = SchemaDef(tables: ["docs": TableDef(
+            fields: Dictionary(uniqueKeysWithValues: names.map { ($0, FieldType.string) }),
+            indexes: [IndexDef(name: "s", fields: names, search: true)]
+        )])
+        let client = InMemoryRtDbClient()
+        try client.pushSchema(schema)
+        try client.pushSchema(schema)
+        let stored = try client.migrate(MigrateRequest(directives: [], dryRun: true)).schema
+        #expect(stored.tables["docs"]?.indexes?.first?.trgm == false)
+    }
 }

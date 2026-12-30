@@ -93,7 +93,7 @@ class DErrorPathTest {
         assertNull(coerceValue(Cast.ToInt64, jsonStr("1.5")))
         assertNull(coerceValue(Cast.ToInt64, j("""[1]""")))
         assertNull(coerceValue(Cast.ToBoolean, j("""{"a":1}""")))
-        assertEquals("1", WireJson.encode(coerceValue(Cast.ToNumber, jsonStr(" 1 "))!!))
+        assertNull(coerceValue(Cast.ToNumber, jsonStr(" 1 ")))
     }
 
     // --- bulk-write error paths (Writes.kt) ---

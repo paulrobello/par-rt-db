@@ -15,8 +15,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from par_rt_db import Mutation
+import pytest
+
+from par_rt_db import Mutation, RtDbError
 from par_rt_db.in_memory import InMemoryRtDbClient, InMemoryRtDbClientOptions
+from par_rt_db.migration import MigrateRequest
+from par_rt_db.query import Query
 from par_rt_db.schema import Schema, TableDef, t
 
 _TABLE = "tasks"
@@ -200,3 +204,117 @@ def test_ttl_default_wins_over_defaults_entry_on_same_field() -> None:
     doc = c.get("sessions", str(res.model_dump()["id"]))
     assert doc is not None
     assert doc["expiresAt"] == 11_000
+
+
+def test_set_default_on_the_auto_increment_field_advances_the_counter() -> None:
+    before = {"tables": {"docs": {"fields": {"name": {"type": "string"}}, "indexes": []}}}
+    after = {
+        "tables": {
+            "docs": {
+                "fields": {"name": {"type": "string"}, "no": {"type": "int64"}},
+                "indexes": [],
+                "autoIncrementField": "no",
+            }
+        }
+    }
+
+    def next_number(dry_run: bool, rename: bool = False) -> Any:
+        c = _new_client(Schema.model_validate(before))
+        c.mutate(Mutation.builder().insert("docs", {"name": "a"}).build())
+        c.push_schema(Schema.model_validate(after))
+        c.mutate(Mutation.builder().insert("docs", {"name": "seed"}).build())
+        request = MigrateRequest.model_validate(
+            {
+                "directives": [
+                    {"op": "setDefault", "table": "docs", "field": "no", "value": "40"},
+                    *([{"op": "renameField", "table": "docs", "from": "no", "to": "num"}] * rename),
+                ],
+                "dryRun": dry_run,
+            }
+        )
+        c.migrate_schema(list(request.directives), dry_run=dry_run)
+        [res] = c.mutate(Mutation.builder().insert("docs", {"name": "b"}).build())
+        assert res is not None
+        doc = c.get("docs", str(res.model_dump()["id"]))
+        assert doc is not None
+        return doc["num" if rename else "no"]
+
+    assert next_number(False) == "41"
+    assert next_number(True) == "2"
+    assert next_number(False, rename=True) == "41"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_set_default_refuses_a_counter_value_with_no_successor(dry_run: bool) -> None:
+    before = {"tables": {"docs": {"fields": {"name": {"type": "string"}}, "indexes": []}}}
+    after = {
+        "tables": {
+            "docs": {
+                "fields": {"name": {"type": "string"}, "no": {"type": "int64"}},
+                "indexes": [],
+                "autoIncrementField": "no",
+            }
+        }
+    }
+    c = _new_client(Schema.model_validate(before))
+    [res] = c.mutate(Mutation.builder().insert("docs", {"name": "a"}).build())
+    assert res is not None
+    c.push_schema(Schema.model_validate(after))
+    request = MigrateRequest.model_validate(
+        {
+            "directives": [
+                {
+                    "op": "setDefault",
+                    "table": "docs",
+                    "field": "no",
+                    "value": "9223372036854775807",
+                }
+            ],
+            "dryRun": dry_run,
+        }
+    )
+    with pytest.raises(RtDbError, match="setDefault on 'docs.no' leaves a value"):
+        c.migrate_schema(list(request.directives), dry_run=dry_run)
+    doc = c.get("docs", str(res.model_dump()["id"]))
+    assert doc is not None
+    assert "no" not in doc
+
+
+def test_repush_leaves_trgm_off_on_a_search_index_over_32_fields() -> None:
+    names = [f"f{i}" for i in range(33)]
+    schema = Schema.model_validate(
+        {
+            "tables": {
+                "docs": {
+                    "fields": {n: {"type": "string"} for n in names},
+                    "indexes": [{"name": "s", "fields": names, "search": True}],
+                }
+            }
+        }
+    )
+    c = _new_client(schema)
+    c.push_schema(schema)
+    stored = c.migrate_schema([], dry_run=True).model_dump(by_alias=True)["schema"]
+    assert not stored["tables"]["docs"]["indexes"][0].get("trgm")
+
+
+def test_change_type_to_string_writes_a_small_fraction_as_the_server_does() -> None:
+    schema = {"tables": {"docs": {"fields": {"n": {"type": "number"}}, "indexes": []}}}
+    c = _new_client(Schema.model_validate(schema))
+    c.mutate(Mutation.builder().insert("docs", {"n": 0.00001}).build())
+    request = MigrateRequest.model_validate(
+        {
+            "directives": [
+                {
+                    "op": "changeType",
+                    "table": "docs",
+                    "field": "n",
+                    "to": {"type": "string"},
+                    "cast": "toString",
+                }
+            ],
+            "dryRun": False,
+        }
+    )
+    c.migrate_schema(list(request.directives))
+    assert [doc["n"] for doc in c.run_query(Query.model_validate({"table": "docs"}))] == ["0.00001"]

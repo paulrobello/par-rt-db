@@ -280,3 +280,101 @@ async fn migrate_to_int64_cast_accepts_only_canonical_strings() {
     c.migrate_schema(&change, false).unwrap();
     assert_eq!(c.collect_all("t")[0]["s"], json!("-5"));
 }
+
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn migrate_set_default_advances_the_auto_increment_counter() {
+    let schema = |numbered: bool| -> SchemaDef {
+        let mut table = json!({"fields": {"name": {"type": "string"}}, "indexes": []});
+        if numbered {
+            table["fields"]["no"] = json!({"type": "int64"});
+            table["autoIncrementField"] = json!("no");
+        }
+        serde_json::from_value(json!({"tables": {"docs": table}})).expect("schema parses")
+    };
+    for (dry_run, rename, expected) in [
+        (false, false, "41"),
+        (true, false, "2"),
+        (false, true, "41"),
+    ] {
+        let mut c = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+        c.push_schema(&schema(false)).unwrap();
+        c.mutate(
+            &Mutation::new().insert("docs", json!({"name": "a"})).build(),
+            None,
+        )
+        .await
+        .unwrap();
+        c.push_schema(&schema(true)).unwrap();
+        c.mutate(
+            &Mutation::new()
+                .insert("docs", json!({"name": "seed"}))
+                .build(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut directives = vec![crate::wire::admin::Directive::SetDefault {
+            table: "docs".into(),
+            field: "no".into(),
+            value: json!("40"),
+        }];
+        if rename {
+            directives.push(crate::wire::admin::Directive::RenameField {
+                table: "docs".into(),
+                from: "no".into(),
+                to: "num".into(),
+            });
+        }
+        c.migrate_schema(&directives, dry_run).unwrap();
+        c.mutate(
+            &Mutation::new().insert("docs", json!({"name": "b"})).build(),
+            None,
+        )
+        .await
+        .unwrap();
+        let docs = c.collect_all("docs");
+        let inserted = docs.iter().find(|d| d["name"] == "b").expect("second doc");
+        let field = if rename { "num" } else { "no" };
+        assert_eq!(
+            inserted[field], expected,
+            "dry_run = {dry_run}, rename = {rename}"
+        );
+    }
+}
+
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn migrate_set_default_refuses_a_counter_value_with_no_successor() {
+    let schema = |numbered: bool| -> SchemaDef {
+        let mut table = json!({"fields": {"name": {"type": "string"}}, "indexes": []});
+        if numbered {
+            table["fields"]["no"] = json!({"type": "int64"});
+            table["autoIncrementField"] = json!("no");
+        }
+        serde_json::from_value(json!({"tables": {"docs": table}})).expect("schema parses")
+    };
+    for dry_run in [true, false] {
+        let mut c = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+        c.push_schema(&schema(false)).unwrap();
+        c.mutate(
+            &Mutation::new().insert("docs", json!({"name": "a"})).build(),
+            None,
+        )
+        .await
+        .unwrap();
+        c.push_schema(&schema(true)).unwrap();
+        let directives = vec![crate::wire::admin::Directive::SetDefault {
+            table: "docs".into(),
+            field: "no".into(),
+            value: json!("9223372036854775807"),
+        }];
+        let err = c.migrate_schema(&directives, dry_run).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("setDefault on 'docs.no' leaves a value"),
+            "{err}"
+        );
+        assert!(c.collect_all("docs")[0].get("no").is_none());
+    }
+}

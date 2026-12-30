@@ -1,0 +1,65 @@
+{
+  "name": "migrate-rename-field-descriptions",
+  "$comment": "r2-sql-schema-06: the fieldDescriptions entry follows the field.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "age": {
+            "type": "number"
+          }
+        },
+        "indexes": [],
+        "fieldDescriptions": {
+          "name": "Display name",
+          "age": "Years"
+        }
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "renameField",
+          "table": "items",
+          "from": "name",
+          "to": "title"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "title": {
+              "type": "string"
+            },
+            "age": {
+              "type": "number"
+            }
+          },
+          "indexes": [],
+          "fieldDescriptions": {
+            "title": "Display name",
+            "age": "Years"
+          }
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "renameField",
+        "affectedRows": 0
+      }
+    ]
+  }
+}

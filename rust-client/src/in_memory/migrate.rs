@@ -131,6 +131,9 @@ impl InMemoryRtDbClient {
         if let Some(expr) = t.computed.remove(from) {
             t.computed.insert(to.to_string(), expr);
         }
+        if let Some(text) = t.field_descriptions.remove(from) {
+            t.field_descriptions.insert(to.to_string(), text);
+        }
         for expr in t.computed.values_mut() {
             rename_value_expr_fields(expr, from, to);
         }
@@ -272,6 +275,8 @@ impl InMemoryRtDbClient {
         // The new type goes in first so the constraint check below reads it; a
         // failed directive discards `planned`.
         t.fields.insert(field.to_string(), to.clone());
+        check_predicates_fit(t, table, field)?;
+        check_authorize_fits(t, table, field)?;
         let field_owned = field.to_string();
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
@@ -393,6 +398,7 @@ impl InMemoryRtDbClient {
         // fail `validate_computed`'s declared-field rule on the derived
         // schema.
         t.computed.remove(field);
+        t.field_descriptions.remove(field);
         // `affected_rows` counts only rows whose `doc` actually changes
         // (rows carrying the field) — server parity. `obj.remove` returns
         // the removed value, so count the row iff the key was present.
@@ -497,6 +503,13 @@ impl InMemoryRtDbClient {
                 format!("setDefault target '{table}.{field}' does not exist"),
             ));
         };
+        // A computed field holds what its expression gives, never a supplied value.
+        if t.computed.contains_key(field) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("setDefault target '{table}.{field}' is a computed field"),
+            ));
+        }
         if !validate_value(ty, value) {
             return Err(RtDbError::new(
                 ErrorCode::SchemaViolation,
@@ -518,6 +531,16 @@ impl InMemoryRtDbClient {
                 affected += 1;
             }
         }
+        if t.auto_increment_field.as_deref() == Some(field)
+            && self.highest_stored(table, field) == i64::MAX
+        {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "setDefault on '{table}.{field}' leaves a value the autoIncrementField cannot count past"
+                ),
+            ));
+        }
         Ok((
             DirectiveReport {
                 op: "setDefault".into(),
@@ -526,6 +549,44 @@ impl InMemoryRtDbClient {
             },
             Some(table.to_string()),
         ))
+    }
+
+    /// The largest int64 the table's rows hold in `field`, or 0.
+    fn highest_stored(&self, table: &str, field: &str) -> i64 {
+        self.docs
+            .iter()
+            .filter(|(key, _)| key.0 == table)
+            .filter_map(|(_, row)| row.doc.get(field)?.as_str()?.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Moves every counter past the stored values after a committed
+    /// `setDefault`, so later inserts do not repeat them. It reads the final
+    /// schema, not the directive's names: a later rename changes those.
+    pub(super) fn advance_migrated_counters(
+        &mut self,
+        directives: &[crate::wire::admin::Directive],
+    ) {
+        use crate::wire::admin::Directive;
+        if !directives
+            .iter()
+            .any(|d| matches!(d, Directive::SetDefault { .. }))
+        {
+            return;
+        }
+        let highest: Vec<(String, i64)> = self
+            .tables
+            .iter()
+            .filter_map(|(name, def)| {
+                let field = def.auto_increment_field.as_deref()?;
+                Some((name.clone(), self.highest_stored(name, field)))
+            })
+            .collect();
+        for (name, value) in highest {
+            let counter = self.auto_increment_counters.entry(name).or_insert(0);
+            *counter = (*counter).max(value);
+        }
     }
 
     /// `evalExpr` directive — no in-memory SQL engine exists, so both the
@@ -1346,4 +1407,78 @@ fn field_has_nested_on_delete(ty: &FieldType) -> bool {
         FieldType::Object { fields } => fields.values().any(field_has_nested_on_delete),
         _ => false,
     }
+}
+
+/// The server rebuilds every partial index whose predicate reads a retyped
+/// field, so each predicate's literals must fit the new type.
+#[cfg(feature = "admin")]
+fn check_predicates_fit(t: &TableDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let unfit: Vec<&str> = t
+        .indexes
+        .iter()
+        .filter(|ix| !ix.search && ix.vector.is_none())
+        .filter(|ix| {
+            ix.r#where.as_ref().is_some_and(|pred| {
+                let mut reads = false;
+                crate::value_expr::walk_filter_expr_fields(pred, &mut |f| reads |= f == field);
+                reads && super::validate::validate_filter(pred, t).is_err()
+            })
+        })
+        .map(|ix| ix.name.as_str())
+        .collect();
+    if unfit.is_empty() {
+        return Ok(());
+    }
+    Err(RtDbError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "drop index '{}' before changing the type of field '{table}.{field}'",
+            unfit.join("', '")
+        ),
+    ))
+}
+
+/// `node` with every principal marker replaced by a sample string.
+#[cfg(feature = "admin")]
+fn with_sample_principal(node: Value) -> Value {
+    match node {
+        Value::Array(items) => items.into_iter().map(with_sample_principal).collect(),
+        Value::Object(map)
+            if map.len() == 1 && (map.contains_key("$user") || map.contains_key("$email")) =>
+        {
+            Value::String("sample".to_string())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, with_sample_principal(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// A user scan checks `authorize` against the field types, so a literal that no
+/// longer fits would fail every scan.
+#[cfg(feature = "admin")]
+fn check_authorize_fits(t: &TableDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let Some(rule) = &t.authorize else {
+        return Ok(());
+    };
+    let mut reads = false;
+    crate::value_expr::walk_filter_expr_fields(rule, &mut |f| reads |= f == field);
+    if !reads {
+        return Ok(());
+    }
+    let sampled = serde_json::to_value(rule)
+        .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
+        .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
+    super::validate::validate_filter(&sampled, t).map_err(|_| {
+        RtDbError::new(
+            ErrorCode::BadRequest,
+            format!(
+                "cannot change the type of field '{table}.{field}': the authorize predicate \
+                 would no longer fit it (amend authorize first)"
+            ),
+        )
+    })
 }

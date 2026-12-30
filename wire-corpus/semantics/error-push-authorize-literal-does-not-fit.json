@@ -1,0 +1,24 @@
+{
+  "name": "error-push-authorize-literal-does-not-fit",
+  "$comment": "r2-sql-schema-04: a pushed authorize literal that no scan can compile is refused.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "n": {
+            "type": "number"
+          }
+        },
+        "indexes": [],
+        "authorize": {
+          "op": "eq",
+          "field": "n",
+          "value": "x"
+        }
+      }
+    }
+  },
+  "pushError": {
+    "code": "BAD_REQUEST"
+  }
+}

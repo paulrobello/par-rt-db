@@ -7,6 +7,7 @@ kind."""
 from __future__ import annotations
 
 import math
+import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +43,12 @@ from ..schema import (
 )
 from ..value_expr import ValueExpr
 from ..wire import FilterExpr
-from .value_expr import _validate_computed, walk_filter_expr_fields, walk_value_expr_fields
+from .value_expr import (
+    _validate_computed,
+    to_text,
+    walk_filter_expr_fields,
+    walk_value_expr_fields,
+)
 
 if TYPE_CHECKING:
     from .store import _InMemoryStoreCore as _Core
@@ -90,6 +96,11 @@ def _cast_valid_for(cast: Cast, old_ty: Any) -> bool:
     return False
 
 
+#: The finite decimal texts the server's ``str::parse::<f64>`` reads: ASCII
+#: digits, no blanks or digit separators.
+_DECIMAL_TEXT = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
+
+
 def _coerce_value(cast: Cast, v: Any) -> Any:
     """Pure-Python coercion mirroring ``server::migrate::coerce_value`` (and
     ``rust-client::in_memory::coerce_value``). Returns the coerced value or
@@ -106,7 +117,7 @@ def _coerce_value(cast: Cast, v: Any) -> Any:
         if isinstance(v, bool):
             return "true" if v else "false"
         if isinstance(v, (int, float)):
-            return str(v)
+            return to_text(v)
         return None
     if cast == Cast.TO_NUMBER:
         if isinstance(v, bool):
@@ -114,10 +125,9 @@ def _coerce_value(cast: Cast, v: Any) -> Any:
         if isinstance(v, (int, float)):
             return float(v)
         if isinstance(v, str):
-            try:
-                f = float(v)
-            except ValueError:
+            if _DECIMAL_TEXT.fullmatch(v) is None:
                 return None
+            f = float(v)
             if not math.isfinite(f):
                 return None
             return f
@@ -241,7 +251,9 @@ def _grandfather_trgm(old: SchemaDef | None, new: SchemaDef) -> None:
         if old_table is None:
             continue
         for new_index in new_table.indexes:
-            if new_index.search and not new_index.trgm:
+            # A trigram index over more than 32 columns cannot be built, so such
+            # an index never had one to keep.
+            if new_index.search and not new_index.trgm and len(new_index.fields) <= 32:
                 was_search = any(i.name == new_index.name and i.search for i in old_table.indexes)
                 if was_search:
                     new_index.trgm = True
@@ -533,6 +545,66 @@ def _rename_filter_fields(expr: FilterExpr, from_: str, to: str) -> FilterExpr:
     return _FILTER_ADAPTER.validate_python(_rewrite_filter_fields(dumped, from_, to))
 
 
+def _check_predicates_fit(t: TableDef, table: str, field: str) -> None:
+    """The server rebuilds every partial index whose predicate reads a retyped
+    field, so each predicate's literals must fit the new type."""
+    # Deferred import: ``validate`` imports ``store``, which imports this module.
+    from .validate import _validate_filter
+
+    unfit: list[str] = []
+    for ix in t.indexes:
+        if ix.search or ix.vector is not None or ix.where is None:
+            continue
+        reads: list[str] = []
+        walk_filter_expr_fields(ix.where, reads.append)
+        if field not in reads:
+            continue
+        try:
+            _validate_filter(ix.where, t)
+        except RtDbError:
+            unfit.append(ix.name)
+    if unfit:
+        names = "', '".join(unfit)
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"drop index '{names}' before changing the type of field '{table}.{field}'",
+        )
+
+
+def _with_sample_principal(node: Any) -> Any:
+    """``node`` with every principal marker replaced by a sample string."""
+    if isinstance(node, list):
+        return [_with_sample_principal(v) for v in node]
+    if isinstance(node, dict):
+        if len(node) == 1 and next(iter(node)) in ("$user", "$email"):
+            return "sample"
+        return {k: _with_sample_principal(v) for k, v in node.items()}
+    return node
+
+
+def _check_authorize_fits(t: TableDef, table: str, field: str) -> None:
+    """A user scan checks ``authorize`` against the field types, so a literal
+    that no longer fits would fail every scan."""
+    # Deferred import: ``validate`` imports ``store``, which imports this module.
+    from .validate import _validate_filter
+
+    if t.authorize is None:
+        return
+    reads: list[str] = []
+    walk_filter_expr_fields(t.authorize, reads.append)
+    if field not in reads:
+        return
+    try:
+        raw = _FILTER_ADAPTER.dump_python(t.authorize, mode="json", by_alias=True)
+        _validate_filter(_FILTER_ADAPTER.validate_python(_with_sample_principal(raw)), t)
+    except RtDbError as err:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"cannot change the type of field '{table}.{field}': the authorize predicate "
+            "would no longer fit it (amend authorize first)",
+        ) from err
+
+
 class _MigrateEngine(_Core):
     """``migrate_schema`` and the per-directive appliers over ``self._docs``."""
 
@@ -605,8 +677,31 @@ class _MigrateEngine(_Core):
         self._tables.clear()
         for name, def_ in planned.tables.items():
             self._tables[name] = def_
+        self._advance_migrated_counters(directives)
         self._notify_subs(touched)
         return MigrateResult(applied=True, schema=planned, directives=reports)
+
+    def _highest_stored(self, table: str, field: str) -> int:
+        """The largest int64 the table's rows hold in ``field``, or 0."""
+        return max(
+            (
+                int(row.doc[field])
+                for (name, _), row in self._docs.items()
+                if name == table and isinstance(row.doc.get(field), str)
+            ),
+            default=0,
+        )
+
+    def _advance_migrated_counters(self, directives: list[Directive]) -> None:
+        """Moves every counter past the stored values after a committed
+        ``setDefault``, so later inserts do not repeat them. It reads the final
+        schema, not the directive's names: a later rename changes those."""
+        if not any(isinstance(d, _SetDefault) for d in directives):
+            return
+        for name, table in self._tables.items():
+            if table.auto_increment_field is not None:
+                highest = self._highest_stored(name, table.auto_increment_field)
+                self._auto_counters[name] = max(self._auto_counters.get(name, 0), highest)
 
     def _apply_migration_directive(
         self,
@@ -713,6 +808,8 @@ class _MigrateEngine(_Core):
         # is — the entry moves to the new key. Missed here previously.
         if d.from_ in t.defaults:
             t.defaults[d.to] = t.defaults.pop(d.from_)
+        if d.from_ in t.field_descriptions:
+            t.field_descriptions[d.to] = t.field_descriptions.pop(d.from_)
         affected = 0
         for (tname, _), row in self._docs.items():
             if tname != d.table:
@@ -798,6 +895,8 @@ class _MigrateEngine(_Core):
         # The new type goes in first so the constraint check reads it; a failed
         # directive discards `planned`.
         t.fields[d.field] = d.to
+        _check_predicates_fit(t, d.table, d.field)
+        _check_authorize_fits(t, d.table, d.field)
         affected = 0
         for (tname, row_id), row in self._docs.items():
             if tname != d.table:
@@ -877,6 +976,7 @@ class _MigrateEngine(_Core):
         # removes the stored key from every doc, so leaving the entry would
         # fail `validate_computed`'s declared-field rule on the derived schema.
         t.computed.pop(d.field, None)
+        t.field_descriptions.pop(d.field, None)
         affected = 0
         for (tname, _), row in self._docs.items():
             if tname != d.table:
@@ -936,6 +1036,12 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"setDefault target '{d.table}.{d.field}' does not exist",
             )
+        # A computed field holds what its expression gives, never a supplied value.
+        if d.field in t.computed:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"setDefault target '{d.table}.{d.field}' is a computed field",
+            )
         if not validate_value(t.fields[d.field], d.value):
             raise RtDbError(
                 ErrorCode.SCHEMA_VIOLATION,
@@ -950,4 +1056,12 @@ class _MigrateEngine(_Core):
             if d.field not in row.doc:
                 row.doc[d.field] = d.value
                 affected += 1
+        if t.auto_increment_field == d.field and self._highest_stored(d.table, d.field) >= (
+            2**63 - 1
+        ):
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"setDefault on '{d.table}.{d.field}' leaves a value "
+                "the autoIncrementField cannot count past",
+            )
         return DirectiveReport(op="setDefault", affected_rows=affected)

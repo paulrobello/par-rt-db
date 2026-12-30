@@ -6,6 +6,8 @@ package inmemory
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
 	"regexp"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
@@ -151,7 +153,9 @@ func grandfatherTrgm(old, next *SchemaDef) {
 		}
 		for i := range newTable.Indexes {
 			newIndex := &newTable.Indexes[i]
-			if !newIndex.Search || newIndex.Trgm {
+			// A trigram index over more than 32 columns cannot be built, so such
+			// an index never had one to keep.
+			if !newIndex.Search || newIndex.Trgm || len(newIndex.Fields) > 32 {
 				continue
 			}
 			for _, oldIndex := range oldTable.Indexes {
@@ -162,6 +166,93 @@ func grandfatherTrgm(old, next *SchemaDef) {
 			}
 		}
 	}
+}
+
+// withSamplePrincipal is expr with every principal marker replaced by a sample
+// string.
+func withSamplePrincipal(expr wire.FilterExpr) wire.FilterExpr {
+	value := func(v wire.JSONValue) wire.JSONValue {
+		if m, ok := v.(wire.Object); ok && len(m) == 1 && (m["$user"] != nil || m["$email"] != nil) {
+			return wire.String("sample")
+		}
+		return v
+	}
+	switch e := expr.(type) {
+	case wire.FilterEq:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterNeq:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterGt:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterGte:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterLt:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterLte:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterContains:
+		e.Value = value(e.Value)
+		return e
+	case wire.FilterIn:
+		values := make([]wire.JSONValue, len(e.Values))
+		for i, v := range e.Values {
+			values[i] = value(v)
+		}
+		e.Values = values
+		return e
+	case wire.FilterAnd:
+		e.Exprs = withSamplePrincipals(e.Exprs)
+		return e
+	case wire.FilterOr:
+		e.Exprs = withSamplePrincipals(e.Exprs)
+		return e
+	case wire.FilterNot:
+		e.Expr = withSamplePrincipal(e.Expr)
+		return e
+	default:
+		return expr
+	}
+}
+
+func withSamplePrincipals(exprs []wire.FilterExpr) []wire.FilterExpr {
+	out := make([]wire.FilterExpr, len(exprs))
+	for i, e := range exprs {
+		out[i] = withSamplePrincipal(e)
+	}
+	return out
+}
+
+// rejectUnfitAuthorize refuses an authorize rule that does not fit its field
+// types, which would fail every user's scan. A table whose rule and field types
+// are unchanged is skipped, so a schema already holding such a rule can re-push.
+func rejectUnfitAuthorize(old, next *SchemaDef) error {
+	for name, table := range next.Tables {
+		if table.Authorize == nil {
+			continue
+		}
+		if old != nil {
+			if prev, ok := old.Tables[name]; ok && reflect.DeepEqual(prev.Authorize, table.Authorize) &&
+				reflect.DeepEqual(prev.Fields, table.Fields) {
+				continue
+			}
+		}
+		if err := validateFilterExpr(withSamplePrincipal(table.Authorize), table); err != nil {
+			message := err.Error()
+			var rtErr *rtdberrors.RtDbError
+			if errors.As(err, &rtErr) {
+				message = rtErr.Message
+			}
+			return rtdberrors.New(rtdberrors.CodeBadRequest,
+				"authorize on table '"+name+"' does not fit its fields: "+message)
+		}
+	}
+	return nil
 }
 
 // detectDestructiveChanges rejects a second push that removes or retypes any

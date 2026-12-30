@@ -733,6 +733,7 @@ impl InMemoryRtDbClient {
         for (name, def) in &planned.tables {
             self.tables.insert(name.clone(), def.clone());
         }
+        self.advance_migrated_counters(directives);
         self.notify_subs(&touched);
         Ok(MigrateResult {
             applied: true,

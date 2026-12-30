@@ -53,6 +53,7 @@ fun applyMigration(s: Store, directives: List<Directive>, dryRun: Boolean): Migr
             s.schema = planned
             s.tables.clear()
             s.tables.putAll(planned.tables)
+            advanceMigratedCounters(s, directives)
             notifySubs(s, touched)
             result = MigrateResult(true, schemaJson, reports)
         }
@@ -63,6 +64,22 @@ fun applyMigration(s: Store, directives: List<Directive>, dryRun: Boolean): Migr
     for (f in fires) f.callback(f.value)
     return result
 }
+
+/** Moves a table's counter past the values a committed `setDefault` wrote into its `autoIncrementField`. */
+private fun advanceMigratedCounters(s: Store, directives: List<Directive>) {
+    // The final schema is read, not the directive's names: a later rename changes those.
+    if (directives.none { it is Directive.SetDefault }) return
+    for ((name, def) in s.tables) {
+        val field = def.autoIncrementField ?: continue
+        s.autoIncrementCounters[name] = maxOf(s.autoIncrementCounters[name] ?: 0L, highestStored(s, name, field))
+    }
+}
+
+/** The largest int64 the table's rows hold in [field], or 0. */
+private fun highestStored(s: Store, table: String, field: String): Long =
+    tableRows(s, table)
+        .mapNotNull { row -> (row.doc[field] as? JsonPrimitive)?.takeIf { it.isString }?.let { parseI64(it.content) } }
+        .maxOrNull() ?: 0L
 
 private data class Applied(val schema: SchemaDef, val report: DirectiveReport, val table: String)
 
@@ -181,8 +198,10 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
     for ((k, v) in td.computed) computed[if (k == from) to else k] = renamedValueExpr(v, from, to)
     val defaults = LinkedHashMap<String, JsonElement>()
     for ((k, v) in td.defaults) defaults[if (k == from) to else k] = v
+    val descriptions = td.fieldDescriptions?.mapKeys { if (it.key == from) to else it.key }
     val updated =
         td.copy(
+            fieldDescriptions = descriptions,
             fields = fields,
             indexes = indexes,
             ownerField = rn(td.ownerField),
@@ -239,6 +258,9 @@ private fun castValidFor(cast: Cast, old: FieldType): Boolean {
     }
 }
 
+/** The finite decimal texts the server's str::parse::<f64> reads: ASCII digits, no blanks or hex. */
+private val DECIMAL_TEXT = Regex("""[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?""")
+
 /** Pure coercion (server migrate::coerce_value): null when [value] cannot coerce under [cast]. */
 internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
     val prim = value as? JsonPrimitive
@@ -248,8 +270,7 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
             when {
                 prim == null -> null
                 prim.isString -> {
-                    val trimmed = prim.content.trim()
-                    val f = if (trimmed.isEmpty()) null else strictParseFloat(trimmed)
+                    val f = if (DECIMAL_TEXT.matches(prim.content)) prim.content.toDoubleOrNull() else null
                     if (f == null || f.isNaN() || f.isInfinite()) null else jsonNumberFromF64(f)
                 }
                 isJsonNumber(prim) -> value
@@ -268,7 +289,7 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
             when {
                 prim == null -> null
                 prim.isString ->
-                    when (prim.content.lowercase()) {
+                    when (prim.content) {
                         "true", "1" -> jsonBool(true)
                         "false", "0" -> jsonBool(false)
                         else -> null
@@ -295,6 +316,8 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
                 ?: throw badRequest("changeType default for ${t.table}.${t.field} is not representable under cast ${t.cast.wire}")
         }
     val updated = td.copy(fields = LinkedHashMap(td.fields).also { it[t.field] = newTy })
+    checkPredicatesFit(updated, t.table, t.field)
+    checkAuthorizeFits(updated, t.table, t.field)
     var affected = 0L
     for (row in tableRows(s, t.table).sortedBy { it.id }) {
         val original = row.doc[t.field]?.takeUnless { it is JsonNull } ?: continue
@@ -306,6 +329,33 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
         row.doc = row.doc.withField(t.field, next)
     }
     return Applied(planned.withTable(t.table, updated), DirectiveReport("changeType", affected), t.table)
+}
+
+/** The server rebuilds every partial index whose predicate reads a retyped field, so its literals must fit. */
+private fun checkPredicatesFit(td: TableDef, table: String, field: String) {
+    val unfit =
+        td.indexes.filter { ix ->
+            val pred = ix.whereClause
+            if (ix.search || ix.vector != null || pred == null) return@filter false
+            var reads = false
+            walkFilterExprFieldNames(pred) { reads = reads || it == field }
+            reads && runCatching { validateFilterExpr(pred, td) }.isFailure
+        }
+    if (unfit.isNotEmpty()) {
+        throw badRequest("drop index '${unfit.joinToString("', '") { it.name }}' before changing the type of field '$table.$field'")
+    }
+}
+
+/** A user scan checks `authorize` against the field types, so a literal that no longer fits fails every scan. */
+private fun checkAuthorizeFits(td: TableDef, table: String, field: String) {
+    val rule = td.authorize ?: return
+    var reads = false
+    walkFilterExprFieldNames(rule) { reads = reads || it == field }
+    if (reads && runCatching { validateFilterExpr(withSamplePrincipal(rule), td) }.isFailure) {
+        throw badRequest(
+            "cannot change the type of field '$table.$field': the authorize predicate would no longer fit it (amend authorize first)",
+        )
+    }
 }
 
 private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: String): Applied {
@@ -335,6 +385,7 @@ private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: S
             ownerField = td.ownerField.takeIf { it != field },
             collaboratorsField = td.collaboratorsField.takeIf { it != field },
             computed = LinkedHashMap(td.computed).also { it.remove(field) },
+            fieldDescriptions = td.fieldDescriptions?.minus(field),
         )
     var affected = 0L
     for (row in tableRows(s, table)) {
@@ -363,6 +414,8 @@ private fun applyDropIndex(s: Store, planned: SchemaDef, table: String, name: St
 private fun applySetDefault(s: Store, planned: SchemaDef, table: String, field: String, value: JsonElement): Applied {
     val td = requireMigrateTable(planned, table)
     val fty = td.fields[field] ?: throw badRequest("setDefault target '$table.$field' does not exist")
+    // A computed field holds what its expression gives, never a supplied value.
+    if (field in td.computed) throw badRequest("setDefault target '$table.$field' is a computed field")
     if (!validateValue(fty, value)) {
         throw schemaViolation("setDefault value for '$table.$field' does not match the field's declared type")
     }
@@ -373,6 +426,9 @@ private fun applySetDefault(s: Store, planned: SchemaDef, table: String, field: 
             row.doc = row.doc.withField(field, value)
             affected++
         }
+    }
+    if (td.autoIncrementField == field && highestStored(s, table, field) == Long.MAX_VALUE) {
+        throw badRequest("setDefault on '$table.$field' leaves a value the autoIncrementField cannot count past")
     }
     return Applied(planned, DirectiveReport("setDefault", affected), table)
 }

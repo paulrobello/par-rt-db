@@ -31,6 +31,8 @@ import {
   filterContainsOlderThan,
   indexColumnType,
   isInt64String,
+  numberText,
+  validateFilter,
   walkFilterExprFields,
   walkValueExprFields,
 } from "./validate.js";
@@ -196,7 +198,9 @@ export function grandfatherTrgm(old: SchemaJson | undefined, next: SchemaJson): 
       continue;
     }
     for (const newIndex of newTable.indexes ?? []) {
-      if (newIndex.search && !newIndex.trgm) {
+      // A trigram index over more than 32 columns cannot be built, so such an
+      // index never had one to keep.
+      if (newIndex.search && !newIndex.trgm && newIndex.fields.length <= 32) {
         const wasSearch = (oldTable.indexes ?? []).some(
           (oldIndex) => oldIndex.name === newIndex.name && oldIndex.search,
         );
@@ -590,6 +594,10 @@ function castValidFor(cast: Cast, old: FieldTypeJson): boolean {
   }
 }
 
+/** The finite decimal texts the server's `str::parse::<f64>` reads: ASCII
+ *  digits, no blanks, hex or digit separators. */
+const DECIMAL_TEXT = /^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/;
+
 /** Pure TS coercion mirroring server `migrate::coerce_value`. Returns the
  *  coerced JSON value, or `undefined` when the value cannot be coerced under
  *  `cast` — the caller then substitutes a (coerced) default or raises a
@@ -603,12 +611,12 @@ function coerceValue(cast: Cast, v: unknown): unknown {
   switch (cast) {
     case "toString":
       if (typeof v === "string") return v;
-      if (typeof v === "number") return String(v);
+      if (typeof v === "number") return numberText(v);
       if (typeof v === "boolean") return v ? "true" : "false";
       return undefined;
     case "toNumber": {
       if (typeof v === "string") {
-        const n = Number(v);
+        const n = DECIMAL_TEXT.test(v) ? Number(v) : Number.NaN;
         return Number.isFinite(n) ? n : undefined;
       }
       if (typeof v === "number") return v;
@@ -784,6 +792,17 @@ function hasCaseTwin(names: object, from: string, to: string): boolean {
   return Object.keys(names).some((name) => name !== from && name.toLowerCase() === lower);
 }
 
+/** The `fieldDescriptions` entry of `from` moves to `to`, or goes with a
+ *  dropped field. An emptied map drops the key, as the server omits it. */
+function moveFieldDescription(t: TableJson, from: string, to?: string): void {
+  const descriptions = t.fieldDescriptions;
+  const text = descriptions?.[from];
+  if (descriptions === undefined || text === undefined) return;
+  delete descriptions[from];
+  if (to !== undefined) descriptions[to] = text;
+  if (Object.keys(descriptions).length === 0) delete t.fieldDescriptions;
+}
+
 function applyRenameFieldDirective(
   planned: SchemaJson,
   d: RenameFieldDirective,
@@ -846,6 +865,7 @@ function applyRenameFieldDirective(
       t.defaults[d.to] = keyed;
     }
   }
+  moveFieldDescription(t, d.from, d.to);
   let affected = 0;
   for (const row of store.rowsFor(d.table).values()) {
     if (d.from in row.doc) {
@@ -910,6 +930,64 @@ function applyRenameTableDirective(
   return { report: { op: "renameTable", affectedRows: 0 }, table: d.to };
 }
 
+/** The server rebuilds every partial index whose predicate reads a retyped
+ *  field, so each predicate's literals must fit the new type. */
+function checkPredicatesFit(t: TableJson, table: string, field: string): void {
+  const unfit = (t.indexes ?? []).filter((ix) => {
+    if (ix.search || ix.vector || ix.where === undefined) return false;
+    let reads = false;
+    walkFilterExprFields(ix.where, (f) => {
+      if (f === field) reads = true;
+    });
+    if (!reads) return false;
+    try {
+      validateFilter(ix.where, t);
+      return false;
+    } catch (e) {
+      if (!(e instanceof RtDbError)) throw e;
+      return true;
+    }
+  });
+  if (unfit.length > 0) {
+    const names = unfit.map((ix) => ix.name).join("', '");
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `drop index '${names}' before changing the type of field '${table}.${field}'`,
+    );
+  }
+}
+
+/** `node` with every principal marker replaced by a sample string. */
+function withSamplePrincipal(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withSamplePrincipal);
+  if (node === null || typeof node !== "object") return node;
+  const keys = Object.keys(node);
+  if (keys.length === 1 && (keys[0] === "$user" || keys[0] === "$email")) return "sample";
+  return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, withSamplePrincipal(v)]));
+}
+
+/** A user scan checks `authorize` against the field types, so a literal that
+ *  no longer fits would fail every scan. A sample string stands in for the
+ *  principal markers. */
+function checkAuthorizeFits(t: TableJson, table: string, field: string): void {
+  const rule = t.authorize;
+  if (rule === undefined) return;
+  let reads = false;
+  walkFilterExprFields(rule, (f) => {
+    if (f === field) reads = true;
+  });
+  if (!reads) return;
+  try {
+    validateFilter(withSamplePrincipal(rule) as FilterExpr, t);
+  } catch (e) {
+    if (!(e instanceof RtDbError)) throw e;
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `cannot change the type of field '${table}.${field}': the authorize predicate would no longer fit it (amend authorize first)`,
+    );
+  }
+}
+
 function applyChangeTypeDirective(
   planned: SchemaJson,
   d: ChangeTypeDirective,
@@ -945,6 +1023,8 @@ function applyChangeTypeDirective(
   // The new type goes in first so the constraint check reads it; a failed
   // directive discards `planned`.
   t.fields[d.field] = d.to;
+  checkPredicatesFit(t, d.table, d.field);
+  checkAuthorizeFits(t, d.table, d.field);
   const rows = [...store.rowsFor(d.table).values()];
   let affected = 0;
   for (const row of rows) {
@@ -1027,6 +1107,7 @@ function applyDropFieldDirective(
       delete t.computed;
     }
   }
+  moveFieldDescription(t, d.field);
   const rows = store.rowsFor(d.table);
   let affected = 0;
   for (const row of rows.values()) {
@@ -1066,6 +1147,19 @@ function applyDropIndexDirective(
   return { report: { op: "dropIndex", affectedRows: 0 }, table: d.table };
 }
 
+/** No insert could be numbered after a row holding the highest int64. */
+function checkCounterSuccessor(store: MigrationStore, table: string, field: string): void {
+  for (const row of store.rowsFor(table).values()) {
+    const value = row.doc[field];
+    if (typeof value === "string" && BigInt(value) === 9223372036854775807n) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `setDefault on '${table}.${field}' leaves a value the autoIncrementField cannot count past`,
+      );
+    }
+  }
+}
+
 function applySetDefaultDirective(
   planned: SchemaJson,
   d: SetDefaultDirective,
@@ -1075,6 +1169,13 @@ function applySetDefaultDirective(
   const fieldType = t.fields[d.field];
   if (!fieldType) {
     throw new RtDbError("BAD_REQUEST", `setDefault target '${d.table}.${d.field}' does not exist`);
+  }
+  // A computed field holds what its expression gives, never a supplied value.
+  if (Object.hasOwn(t.computed ?? {}, d.field)) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `setDefault target '${d.table}.${d.field}' is a computed field`,
+    );
   }
   if (!validateValue(fieldType, d.value)) {
     throw new RtDbError(
@@ -1090,6 +1191,7 @@ function applySetDefaultDirective(
       affected++;
     }
   }
+  if (t.autoIncrementField === d.field) checkCounterSuccessor(store, d.table, d.field);
   return { report: { op: "setDefault", affectedRows: affected }, table: d.table };
 }
 

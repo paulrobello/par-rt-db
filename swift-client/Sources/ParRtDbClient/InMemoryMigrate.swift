@@ -163,7 +163,8 @@ func grandfatherTrgm(old: SchemaDef?, next: inout SchemaDef) {
     guard let old else { return }
     for (tableName, oldTable) in old.tables {
         guard var indexes = next.tables[tableName]?.indexes else { continue }
-        for idx in indexes.indices where indexes[idx].search && !indexes[idx].trgm {
+        // A trigram index over more than 32 columns cannot be built.
+        for idx in indexes.indices where indexes[idx].search && !indexes[idx].trgm && indexes[idx].fields.count <= 32 {
             let wasSearch = (oldTable.indexes ?? []).contains {
                 $0.name == indexes[idx].name && $0.search
             }
@@ -921,6 +922,10 @@ func castValidFor(_ cast: Cast, _ old: FieldType) -> Bool {
     }
 }
 
+/// The finite decimal texts the server's `str::parse::<f64>` reads: ASCII
+/// digits, no blanks or hex (`Double(String)` alone reads both).
+private let decimalTextPattern = #"\A[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?\z"#
+
 // swiftlint:disable cyclomatic_complexity
 /// Pure coercion mirroring server `migrate::coerce_value` (migrate.ts
 /// `coerceValue`). Returns nil when the value cannot be coerced under `cast` —
@@ -940,7 +945,8 @@ func coerceValue(_ cast: Cast, _ value: JSONValue) -> JSONValue? {
     case .toNumber:
         switch value {
         case let .string(string):
-            guard let number = Double(string), number.isFinite else { return nil }
+            guard string.range(of: decimalTextPattern, options: .regularExpression) != nil,
+                  let number = Double(string), number.isFinite else { return nil }
             return jsonNumber(number)
         case let .int(int): return .int(int)
         case let .double(double): return .double(double)
@@ -1120,6 +1126,9 @@ private func applyRenameFieldDirective(
     if var defaults = planned.tables[table]?.defaults, let keyed = defaults.removeValue(forKey: from) {
         defaults[to] = keyed
         planned.tables[table]?.defaults = defaults
+    }
+    if let text = planned.tables[table]?.fieldDescriptions?.removeValue(forKey: from) {
+        planned.tables[table]?.fieldDescriptions?[to] = text
     }
     var affected: Int64 = 0
     for row in store.rowsFor(table).values {
@@ -1305,6 +1314,7 @@ private func applyChangeTypeDirective(
     // The new type goes in first so the constraint check reads it; a failed
     // directive discards `planned`.
     planned.tables[table]?.fields[field] = to
+    try checkRetypedFieldFits(planned.tables[table], table, field)
     let rows = Array(store.rowsFor(table).values)
     var affected: Int64 = 0
     for row in rows {
@@ -1326,6 +1336,65 @@ private func applyChangeTypeDirective(
 }
 
 // swiftlint:enable function_parameter_count function_body_length
+
+private func checkRetypedFieldFits(_ def: TableDef?, _ table: String, _ field: String) throws {
+    guard let def else { return }
+    try checkPredicatesFit(def, table, field)
+    try checkAuthorizeFits(def, table, field)
+}
+
+/// The server rebuilds every partial index whose predicate reads a retyped
+/// field, so each predicate's literals must fit the new type.
+private func checkPredicatesFit(_ def: TableDef, _ table: String, _ field: String) throws {
+    let unfit = (def.indexes ?? []).filter { index in
+        guard !index.search, index.vector == nil, let predicate = index.whereClause else { return false }
+        var reads = false
+        walkFilterExprFieldNames(predicate) { reads = reads || $0 == field }
+        return reads && (try? validateFilter(predicate, def)) == nil
+    }.map(\.name)
+    if !unfit.isEmpty {
+        throw RtDbError(
+            code: .badRequest,
+            message: "drop index '\(unfit.joined(separator: "', '"))' before changing the type of field "
+                + "'\(table).\(field)'"
+        )
+    }
+}
+
+/// `node` with every principal marker replaced by a sample string.
+private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
+    switch node {
+    case let .array(items):
+        return .array(items.map(withSamplePrincipal))
+    case let .object(map):
+        if map.count == 1, map["$user"] != nil || map["$email"] != nil {
+            return .string("sample")
+        }
+        return .object(map.mapValues(withSamplePrincipal))
+    default:
+        return node
+    }
+}
+
+/// A user scan checks `authorize` against the field types, so a literal that no
+/// longer fits would fail every scan.
+private func checkAuthorizeFits(_ def: TableDef, _ table: String, _ field: String) throws {
+    guard let rule = def.authorize else { return }
+    var reads = false
+    walkFilterExprFieldNames(rule) { reads = reads || $0 == field }
+    guard reads else { return }
+    let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
+    let sampled = try JSONDecoder().decode(
+        FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
+    )
+    if (try? validateFilter(sampled, def)) == nil {
+        throw RtDbError(
+            code: .badRequest,
+            message: "cannot change the type of field '\(table).\(field)': the authorize predicate "
+                + "would no longer fit it (amend authorize first)"
+        )
+    }
+}
 
 // swiftlint:disable:next cyclomatic_complexity function_body_length
 private func applyDropFieldDirective(
@@ -1381,6 +1450,7 @@ private func applyDropFieldDirective(
         )
     }
     planned.tables[table]?.fields.removeValue(forKey: field)
+    planned.tables[table]?.fieldDescriptions?.removeValue(forKey: field)
     if planned.tables[table]?.ownerField == field {
         planned.tables[table]?.ownerField = nil
     }
@@ -1429,6 +1499,23 @@ private func applyDropIndexDirective(
     return (DirectiveReport(op: "dropIndex", affectedRows: 0), table)
 }
 
+/// No insert could be numbered after a row holding the highest int64.
+private func checkCounterSuccessor(
+    _ def: TableDef, _ store: MigrationStore, _ table: String, _ field: String
+) throws {
+    guard def.autoIncrementField == field else { return }
+    let full = store.rowsFor(table).values.contains { row in
+        guard case let .string(text)? = row.doc[field] else { return false }
+        return Int64(text) == Int64.max
+    }
+    if full {
+        throw RtDbError(
+            code: .badRequest,
+            message: "setDefault on '\(table).\(field)' leaves a value the autoIncrementField cannot count past"
+        )
+    }
+}
+
 private func applySetDefaultDirective(
     _ planned: inout SchemaDef, _ table: String, _ field: String, _ value: JSONValue,
     _ store: MigrationStore
@@ -1437,6 +1524,12 @@ private func applySetDefaultDirective(
     guard let def = planned.tables[table], let fieldType = def.fields[field] else {
         throw RtDbError(
             code: .badRequest, message: "setDefault target '\(table).\(field)' does not exist"
+        )
+    }
+    // A computed field holds what its expression gives, never a supplied value.
+    if def.computed[field] != nil {
+        throw RtDbError(
+            code: .badRequest, message: "setDefault target '\(table).\(field)' is a computed field"
         )
     }
     guard validateValue(fieldType, value) else {
@@ -1455,5 +1548,6 @@ private func applySetDefaultDirective(
             affected += 1
         }
     }
+    try checkCounterSuccessor(def, store, table, field)
     return (DirectiveReport(op: "setDefault", affectedRows: affected), table)
 }

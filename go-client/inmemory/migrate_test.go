@@ -4,6 +4,7 @@
 package inmemory
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -240,5 +241,118 @@ func TestMigrateDryRunRenameLeavesTheInstalledSchema(t *testing.T) {
 	}
 	if got := s.SchemaSnapshot().Tables["items"].Indexes[0].Fields[0]; got != "a" {
 		t.Fatalf("dry run renamed the installed index field to %q", got)
+	}
+}
+
+func TestMigrateSetDefaultAdvancesTheAutoIncrementCounter(t *testing.T) {
+	nextNumber := func(dryRun, rename bool) wire.JSONValue {
+		s := NewStore()
+		push := func(numbered bool) {
+			if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+				b.Table("docs", func(tb *dsl.TableBuilder) {
+					tb.Field("name", dsl.Str())
+					if numbered {
+						tb.Field("no", dsl.Int64()).AutoIncrementField("no")
+					}
+				})
+			})); err != nil {
+				t.Fatalf("push: %v", err)
+			}
+		}
+		push(false)
+		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "a")); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		push(true)
+		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "seed")); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		field := "no"
+		directives := []admin.Directive{admin.DirectiveSetDefault{
+			Table: "docs", Field: "no", Value: wire.String("40"),
+		}}
+		if rename {
+			field = "num"
+			directives = append(directives, admin.DirectiveRenameField{Table: "docs", From: "no", To: "num"})
+		}
+		if _, err := ApplyMigration(s, directives, dryRun); err != nil {
+			t.Fatalf("setDefault: %v", err)
+		}
+		id, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "b"))
+		if err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		for key, row := range s.docs {
+			if key.Table == "docs" && row.Doc["name"] == wire.String("b") {
+				return row.Doc[field]
+			}
+		}
+		t.Fatalf("no row for %s", id)
+		return nil
+	}
+	if got := nextNumber(false, false); got != wire.String("41") {
+		t.Fatalf("after setDefault: %v", got)
+	}
+	if got := nextNumber(true, false); got != wire.String("2") {
+		t.Fatalf("after dry run: %v", got)
+	}
+	if got := nextNumber(false, true); got != wire.String("41") {
+		t.Fatalf("after setDefault and renameField: %v", got)
+	}
+}
+
+func TestMigrateSetDefaultRefusesACounterValueWithNoSuccessor(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		s := NewStore()
+		push := func(numbered bool) {
+			if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+				b.Table("docs", func(tb *dsl.TableBuilder) {
+					tb.Field("name", dsl.Str())
+					if numbered {
+						tb.Field("no", dsl.Int64()).AutoIncrementField("no")
+					}
+				})
+			})); err != nil {
+				t.Fatalf("push: %v", err)
+			}
+		}
+		push(false)
+		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "a")); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		push(true)
+		_, err := ApplyMigration(s, []admin.Directive{admin.DirectiveSetDefault{
+			Table: "docs", Field: "no", Value: wire.String("9223372036854775807"),
+		}}, dryRun)
+		if err == nil || !strings.Contains(err.Error(), "setDefault on 'docs.no' leaves a value") {
+			t.Fatalf("dryRun=%v: %v", dryRun, err)
+		}
+		for key, row := range s.docs {
+			if _, written := row.Doc["no"]; key.Table == "docs" && written {
+				t.Fatalf("dryRun=%v: the refused value was kept", dryRun)
+			}
+		}
+	}
+}
+
+func TestRepushLeavesTrgmOffOnAWideSearchIndex(t *testing.T) {
+	s := NewStore()
+	schema := buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("docs", func(tb *dsl.TableBuilder) {
+			names := make([]string, 33)
+			for i := range names {
+				names[i] = fmt.Sprintf("f%d", i)
+				tb.Field(names[i], dsl.Str())
+			}
+			tb.SearchIndex("s", "", names...)
+		})
+	})
+	for range 2 {
+		if err := s.PushSchema(schema); err != nil {
+			t.Fatalf("push: %v", err)
+		}
+	}
+	if s.SchemaSnapshot().Tables["docs"].Indexes[0].Trgm {
+		t.Fatal("trgm was turned on for an index over 32 fields")
 	}
 }

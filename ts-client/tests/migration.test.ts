@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { Migration } from "../src/migration.js";
+import { defineSchema, defineTable, t } from "../src/schema.js";
 
 describe("Migration builder", () => {
   it("builds every directive with the exact wire shape (op tag, camelCase, cast casing)", () => {
@@ -96,5 +98,39 @@ describe("Migration builder", () => {
     first.directives.push({ op: "dropTable", name: "x" });
     const second = m.build();
     expect(second.directives).toHaveLength(1);
+  });
+});
+
+describe("InMemoryRtDbClient migrate — setDefault counter and trgm limit", () => {
+  const wide = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`f${i}`, t.string()]));
+
+  it("does not turn trgm on for a search index over 32 fields", () => {
+    const schema = defineSchema({
+      docs: defineTable(wide).searchIndex("s", Object.keys(wide) as [string, ...string[]]),
+    });
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(schema);
+    c.pushSchema(schema);
+    const stored = c.migrate({ directives: [], dryRun: true }).schema;
+    expect(stored.tables.docs?.indexes?.[0]?.trgm).toBeFalsy();
+  });
+});
+
+describe("InMemoryRtDbClient migrate — setDefault counter with no successor", () => {
+  it.each([true, false])("refuses it and keeps no row changed (dryRun %s)", async (dryRun) => {
+    const client = new InMemoryRtDbClient();
+    client.pushSchema(defineSchema({ docs: defineTable({ name: t.string() }) }));
+    await client.mutate({ steps: [{ op: "insert", table: "docs", doc: { name: "a" } }] });
+    client.pushSchema(
+      defineSchema({
+        docs: defineTable({ name: t.string(), no: t.int64() }).autoIncrementField("no"),
+      }),
+    );
+    const request = new Migration().setDefault("docs", "no", "9223372036854775807").build();
+    expect(() => client.migrate({ ...request, dryRun })).toThrow(
+      "setDefault on 'docs.no' leaves a value",
+    );
+    const docs = (await client.query({ json: { table: "docs" } })) as Record<string, unknown>[];
+    expect(docs[0]).not.toHaveProperty("no");
   });
 });

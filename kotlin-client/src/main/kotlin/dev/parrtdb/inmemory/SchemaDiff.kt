@@ -1,5 +1,8 @@
 package dev.parrtdb.inmemory
 
+import kotlinx.serialization.json.JsonObject
+import dev.parrtdb.wire.jsonStr
+import dev.parrtdb.wire.FilterExpr
 import dev.parrtdb.errors.badRequest
 import dev.parrtdb.errors.schemaViolation
 import kotlinx.serialization.json.JsonElement
@@ -60,7 +63,8 @@ fun grandfatherTrgm(old: SchemaDef?, next: SchemaDef): SchemaDef {
             newTable.copy(
                 indexes =
                     newTable.indexes.map { ni ->
-                        if (!ni.search || ni.trgm) {
+                        // A trigram index over more than 32 columns cannot be built.
+                        if (!ni.search || ni.trgm || ni.fields.size > 32) {
                             ni
                         } else if (oldTable.indexes.any { it.name == ni.name && it.search }) {
                             ni.copy(trgm = true)
@@ -71,6 +75,42 @@ fun grandfatherTrgm(old: SchemaDef?, next: SchemaDef): SchemaDef {
             )
         }
     return SchemaDef(tables)
+}
+
+private fun sampled(value: JsonElement): JsonElement =
+    if (value is JsonObject && value.size == 1 && ("\$user" in value || "\$email" in value)) jsonStr("sample") else value
+
+/** [expr] with every principal marker replaced by a sample string. */
+internal fun withSamplePrincipal(expr: FilterExpr): FilterExpr =
+    when (expr) {
+        is FilterExpr.And -> FilterExpr.And(expr.exprs.map { withSamplePrincipal(it) })
+        is FilterExpr.Or -> FilterExpr.Or(expr.exprs.map { withSamplePrincipal(it) })
+        is FilterExpr.Not -> FilterExpr.Not(withSamplePrincipal(expr.expr))
+        is FilterExpr.Eq -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.Neq -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.Gt -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.Gte -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.Lt -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.Lte -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.Contains -> expr.copy(value = sampled(expr.value))
+        is FilterExpr.In -> expr.copy(values = expr.values.map { sampled(it) })
+        is FilterExpr.Exists, is FilterExpr.OlderThan -> expr
+    }
+
+/**
+ * Refuses an `authorize` rule that does not fit its field types, which would fail every user's
+ * scan. A table whose rule and field types are unchanged is skipped, so a schema already holding
+ * such a rule can re-push.
+ */
+internal fun rejectUnfitAuthorize(old: SchemaDef?, next: SchemaDef) {
+    for ((name, table) in next.tables) {
+        val rule = table.authorize ?: continue
+        val previous = old?.tables?.get(name)
+        if (previous != null && previous.authorize == table.authorize && previous.fields == table.fields) continue
+        runCatching { validateFilterExpr(withSamplePrincipal(rule), table) }.onFailure {
+            throw badRequest("authorize on table '$name' does not fit its fields: ${it.message}")
+        }
+    }
 }
 
 private fun equalVectorSpec(a: VectorIndexSpec?, b: VectorIndexSpec?): Boolean =
@@ -123,6 +163,7 @@ fun Store.pushSchema(schema: JsonElement) {
         validateSchema(parsed)
         validateOnDelete(parsed)
         val adjusted = grandfatherTrgm(this.schema, parsed)
+        rejectUnfitAuthorize(this.schema, adjusted)
         this.schema?.let {
             detectDestructiveChanges(it, adjusted)
             rejectRevealingDeletedRows(it, adjusted)

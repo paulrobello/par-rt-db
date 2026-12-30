@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { RtDbError } from "../src/errors.js";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { evalValueExpr } from "../src/in_memory/validate.js";
+import { Migration } from "../src/migration.js";
+import { mutation } from "../src/mutation.js";
 import type { CaseWhenJson, FieldTypeJson, SchemaJson, ValueExprJson } from "../src/protocol.js";
 import { defineSchema, defineTable, t, ve } from "../src/schema.js";
 
@@ -1137,5 +1139,50 @@ describe("stampComputed — int64 decimal-string normalization (RT-164)", () => 
       }).toJSON(),
       /produces an int64/,
     );
+  });
+});
+
+describe("number text and int64 `in` lists (server parity)", () => {
+  it("writes a fraction below 0.00001 with an unpadded exponent", async () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(
+      defineSchema({
+        docs: defineTable({ n: t.number(), list: t.array(t.number()), s: t.string() }).computed(
+          "s",
+          {
+            op: "concat",
+            parts: [
+              { op: "field", field: "n" },
+              { op: "field", field: "list" },
+            ],
+          },
+        ),
+      }),
+    );
+    await c.mutate(
+      mutation()
+        .insert("docs", { n: 0.0000015, list: [-0.000001, 0.00001] })
+        .build(),
+    );
+    const [doc] = (await c.query({ json: { table: "docs" } })) as Array<Record<string, unknown>>;
+    expect(doc?.s).toBe("1.5e-6[-1e-6,0.00001]");
+  });
+
+  it("changeType toString writes the same text", async () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(defineSchema({ docs: defineTable({ n: t.number() }) }));
+    await c.mutate(mutation().insert("docs", { n: 0.0000015 }).build());
+    c.migrate(new Migration().changeType("docs", "n", { type: "string" }, "toString").build());
+    const [doc] = (await c.query({ json: { table: "docs" } })) as Array<Record<string, unknown>>;
+    expect(doc?.n).toBe("1.5e-6");
+  });
+
+  it("accepts an int64 `in` list mixing strings and numbers", async () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(defineSchema({ docs: defineTable({ n: t.int64() }) }));
+    await c.mutate(mutation().insert("docs", { n: "1" }).build());
+    const filter = { op: "in" as const, field: "n", values: [1, "0"] };
+    const docs = await c.query({ json: { table: "docs", filter } });
+    expect(docs).toHaveLength(1);
   });
 });

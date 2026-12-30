@@ -7,6 +7,8 @@ package inmemory
 
 import (
 	"encoding/json"
+	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -65,6 +67,7 @@ func ApplyMigration(s *Store, directives []admin.Directive, dryRun bool) (admin.
 	for name, def := range planned.Tables {
 		s.tables[name] = def
 	}
+	advanceMigratedCounters(s, directives)
 	notifySubs(s, touched)
 	return admin.MigrateResult{Applied: true, Schema: schemaJSON, Directives: reports}, nil
 }
@@ -345,6 +348,10 @@ func applyRenameField(s *Store, planned **SchemaDef, table, from, to string) (ad
 		delete(td.Defaults, from)
 		td.Defaults[to] = keyed
 	}
+	if text, had := td.FieldDescriptions[from]; had {
+		delete(td.FieldDescriptions, from)
+		td.FieldDescriptions[to] = text
+	}
 	affected := int64(0)
 	for key, row := range s.docs {
 		if key.Table != table {
@@ -602,7 +609,7 @@ func coerceValue(cast wire.Cast, value wire.JSONValue) wire.JSONValue {
 		case wire.CastToBoolean:
 			switch t := value.(type) {
 			case wire.String:
-				switch strings.ToLower(string(t)) {
+				switch string(t) {
 				case "true", "1":
 					return wire.Bool(true), nil
 				case "false", "0":
@@ -623,12 +630,15 @@ func coerceValue(cast wire.Cast, value wire.JSONValue) wire.JSONValue {
 	return out
 }
 
+// decimalText is the finite decimal texts the server's str::parse::<f64> reads:
+// ASCII digits, no blanks, hex or digit separators.
+var decimalText = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
 func strconvParseFloatStrict(s string) (float64, error) {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return 0, rtdberrors.New(rtdberrors.CodeInternal, "empty")
+	if !decimalText.MatchString(s) {
+		return 0, rtdberrors.New(rtdberrors.CodeInternal, "not numeric")
 	}
-	f, err := strconv.ParseFloat(trimmed, 64)
+	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || isInfOrNaN(f) {
 		return 0, rtdberrors.New(rtdberrors.CodeInternal, "not numeric")
 	}
@@ -678,6 +688,12 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 	// The new type goes in first so the constraint check reads it; a failed
 	// directive discards the planned schema.
 	td.Fields[t.Field] = *newTy
+	if err := checkPredicatesFit(td, t.Table, t.Field); err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
+	if err := checkAuthorizeFits(td, t.Table, t.Field); err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
 	var rows []rowKey
 	for key := range s.docs {
 		if key.Table == t.Table {
@@ -708,6 +724,42 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		row.Doc[t.Field] = next
 	}
 	return admin.DirectiveReport{Op: "changeType", AffectedRows: affected}, t.Table, nil
+}
+
+// checkPredicatesFit: the server rebuilds every partial index whose predicate
+// reads a retyped field, so each predicate's literals must fit the new type.
+func checkPredicatesFit(td *TableDef, table, field string) error {
+	var unfit []string
+	for _, ix := range td.Indexes {
+		if ix.Search || ix.Vector != nil || ix.WhereClause == nil {
+			continue
+		}
+		reads := false
+		walkFilterExprFieldNames(ix.WhereClause, func(name string) { reads = reads || name == field })
+		if reads && validateFilterExpr(ix.WhereClause, td) != nil {
+			unfit = append(unfit, ix.Name)
+		}
+	}
+	if len(unfit) > 0 {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"drop index '"+strings.Join(unfit, "', '")+"' before changing the type of field '"+table+"."+field+"'")
+	}
+	return nil
+}
+
+// checkAuthorizeFits: a user scan checks authorize against the field types, so
+// a literal that no longer fits would fail every scan.
+func checkAuthorizeFits(td *TableDef, table, field string) error {
+	if td.Authorize == nil {
+		return nil
+	}
+	reads := false
+	walkFilterExprFieldNames(td.Authorize, func(name string) { reads = reads || name == field })
+	if reads && validateFilterExpr(withSamplePrincipal(td.Authorize), td) != nil {
+		return rtdberrors.New(rtdberrors.CodeBadRequest, "cannot change the type of field '"+table+"."+field+
+			"': the authorize predicate would no longer fit it (amend authorize first)")
+	}
+	return nil
 }
 
 func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.DirectiveReport, string, error) {
@@ -756,6 +808,7 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 			"drop index '"+strings.Join(blocking, "', '")+"' before dropping field '"+table+"."+field+"'")
 	}
 	delete(td.Fields, field)
+	delete(td.FieldDescriptions, field)
 	if td.OwnerField != nil && *td.OwnerField == field {
 		td.OwnerField = nil
 	}
@@ -830,6 +883,11 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"setDefault target '"+table+"."+field+"' does not exist")
 	}
+	// A computed field holds what its expression gives, never a supplied value.
+	if _, computed := td.Computed[field]; computed {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+			"setDefault target '"+table+"."+field+"' is a computed field")
+	}
 	if !validateValue(td.Fields[field], value) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeSchemaViolation,
 			"setDefault value for '"+table+"."+field+"' does not match the field's declared type")
@@ -847,7 +905,53 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 			affected++
 		}
 	}
+	if err := checkCounterSuccessor(s, td, table, field); err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
 	return admin.DirectiveReport{Op: "setDefault", AffectedRows: affected}, table, nil
+}
+
+// checkCounterSuccessor refuses a row holding the highest int64 in the
+// autoIncrementField: no insert could be numbered after it.
+func checkCounterSuccessor(s *Store, td *TableDef, table, field string) error {
+	if td.AutoIncrementField == nil || *td.AutoIncrementField != field || highestStored(s, table, field) < math.MaxInt64 {
+		return nil
+	}
+	return rtdberrors.New(rtdberrors.CodeBadRequest,
+		"setDefault on '"+table+"."+field+"' leaves a value the autoIncrementField cannot count past")
+}
+
+// highestStored is the largest int64 the table's rows hold in field, or 0.
+func highestStored(s *Store, table, field string) int64 {
+	highest := int64(0)
+	for key, row := range s.docs {
+		if key.Table != table {
+			continue
+		}
+		if text, ok := row.Doc[field].(wire.String); ok {
+			if v, ok := parseI64(string(text)); ok {
+				highest = max(highest, v)
+			}
+		}
+	}
+	return highest
+}
+
+// advanceMigratedCounters moves every counter past the stored values after a
+// committed setDefault, so later inserts do not repeat them. It reads the final
+// schema, not the directive's names: a later rename changes those.
+func advanceMigratedCounters(s *Store, directives []admin.Directive) {
+	if !slices.ContainsFunc(directives, func(d admin.Directive) bool {
+		_, ok := d.(admin.DirectiveSetDefault)
+		return ok
+	}) {
+		return
+	}
+	for name, td := range s.tables {
+		if td.AutoIncrementField != nil {
+			s.autoIncrementCounters[name] = max(s.autoIncrementCounters[name], highestStored(s, name, *td.AutoIncrementField))
+		}
+	}
 }
 
 // schemaToWire renders the typed schema back to its wire JSON shape (the
