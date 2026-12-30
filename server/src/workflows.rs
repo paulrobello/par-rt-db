@@ -101,7 +101,6 @@ pub struct WorkflowRow {
     pub current_step: u32,
     pub attempts: u32,
     pub sleep_until: i64,
-    pub step_outcomes: Vec<StepOutcome>,
     /// awaitSignal side-table columns (`None` on rows never parked). Set on
     /// a claim = the wait timed out (delivery flips to `pending` first), so
     /// the advancer reads them to classify the wake.
@@ -491,7 +490,6 @@ type ClaimRow = (
     i32,
     i32,
     i64,
-    serde_json::Value,
     Option<String>,
     Option<i64>,
     Option<serde_json::Value>,
@@ -537,7 +535,7 @@ pub async fn claim_due_with_epoch(
                  ORDER BY sleep_until LIMIT $3
                  FOR UPDATE SKIP LOCKED
              )
-             RETURNING id, name, spec, current_step, attempts, sleep_until, step_outcomes,
+             RETURNING id, name, spec, current_step, attempts, sleep_until,
                        wait_name, waited_since, signal_payload, enqueuer, enqueuer_token"
     )))
     .bind(now)
@@ -555,7 +553,6 @@ pub async fn claim_due_with_epoch(
                 current_step,
                 attempts,
                 sleep_until,
-                outcomes,
                 wait_name,
                 waited_since,
                 signal_payload,
@@ -570,7 +567,6 @@ pub async fn claim_due_with_epoch(
                     current_step: current_step.max(0) as u32,
                     attempts: attempts.max(0) as u32,
                     sleep_until,
-                    step_outcomes: serde_json::from_value(outcomes).map_err(deser_err(db, &id))?,
                     wait_name,
                     waited_since,
                     signal_payload,
@@ -725,6 +721,20 @@ pub async fn schedule_retry(
 /// so every surface (HTTP body limit, WS frame, admin) gets the same bound.
 pub const MAX_SIGNAL_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// Nesting cap on a signal payload (arrays and objects). The outcome trail
+/// stores the payload deeper than it arrives, so a payload near the JSON
+/// decoder's recursion limit would leave the run unreadable.
+pub const MAX_SIGNAL_PAYLOAD_DEPTH: usize = 100;
+
+fn nests_deeper_than(value: &serde_json::Value, limit: usize) -> bool {
+    let inner = |v| limit == 0 || nests_deeper_than(v, limit - 1);
+    match value {
+        serde_json::Value::Array(items) => limit == 0 || items.iter().any(inner),
+        serde_json::Value::Object(map) => limit == 0 || map.values().any(inner),
+        _ => false,
+    }
+}
+
 /// Outcome of a delivery attempt — the classification the three surfaces
 /// map onto typed errors (spec §Delivery).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -822,6 +832,11 @@ pub async fn deliver_signal(
 ) -> Result<SignalDelivery, RtDbError> {
     validate_db_name(db)?;
     if let Some(p) = &payload {
+        if nests_deeper_than(p, MAX_SIGNAL_PAYLOAD_DEPTH) {
+            return Err(RtDbError::bad_request(format!(
+                "signal payload is nested deeper than {MAX_SIGNAL_PAYLOAD_DEPTH} levels"
+            )));
+        }
         let size = serde_json::to_vec(p)
             .map_err(|err| {
                 tracing::error!(error = %err, db, "failed to serialize signal payload");
