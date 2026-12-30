@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -36,6 +36,7 @@ use crate::http_api::workflow::{authorize_run_scope, list_workflows_scoped};
 use crate::protocol::{ClientMessage, ScheduleWhen, ServerMessage, WorkflowSpec, WorkflowStatus};
 use crate::rate_limit::{RateDecision, evaluate, evaluate_mutate};
 use crate::scheduler;
+use crate::serve::ByteMeter;
 use crate::subs::{ConnId, next_conn_id};
 use crate::workflows;
 use crate::ws_feed::{self, Feeds};
@@ -57,6 +58,9 @@ const MAX_PROTOCOL_FRAME_BYTES: usize = MAX_FRAME_BYTES * 2;
 const OVERSIZE_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const RATE_LIMIT_MAX: u32 = 200;
+/// Inbound bytes allowed before authentication succeeds: room for the one
+/// frame the handshake takes and the read-ahead behind it.
+const PRE_AUTH_BYTE_ALLOWANCE: usize = MAX_PROTOCOL_FRAME_BYTES * 2;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
 /// Outbound-queue high-water mark (frames): once a connection's unsent
@@ -485,9 +489,20 @@ pub fn ws_routes() -> Router<Arc<AppState>> {
     Router::new().route("/sync", get(ws_upgrade))
 }
 
+/// Arms the byte allowance of an authenticated stream. No client inside the
+/// frame-size and frame-rate limits can use it up.
+pub(crate) fn arm_stream_meter(meter: &ByteMeter) {
+    meter.arm_bucket(
+        RATE_LIMIT_MAX as usize * MAX_PROTOCOL_FRAME_BYTES,
+        RATE_LIMIT_WINDOW,
+    );
+}
+
 async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    // Absent when the router is not served by `serve::serve`.
+    meter: Option<Extension<ByteMeter>>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     // A plain GET (no upgrade headers) answers the JSON envelope like every
@@ -514,7 +529,10 @@ async fn ws_upgrade(
         .max_frame_size(MAX_PROTOCOL_FRAME_BYTES)
         // `headers` are forwarded so SEC-001 phase 2 can authenticate a
         // tokenless Auth message from the `rtdb_session` cookie.
-        .on_upgrade(move |socket| handle_socket(socket, state, headers))
+        .on_upgrade(move |socket| {
+            let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+            handle_socket(socket, state, headers, meter)
+        })
 }
 
 /// Tracks a sliding 10s message-count window per connection: more than 200
@@ -568,7 +586,13 @@ fn rate_limit_exceeded() -> RtDbError {
 /// `subs.remove_conn` runs once auth has registered the connection (see the
 /// `let ... else { return }` above the loop: before that point nothing has
 /// been registered yet).
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: HeaderMap) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    meter: ByteMeter,
+) {
+    meter.arm_total(PRE_AUTH_BYTE_ALLOWANCE);
     let conn_id = next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(MAX_OUT_QUEUE);
     let outbound = Arc::new(Outbound {
@@ -581,10 +605,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
 
     let mut rate_limiter = ConnRateLimiter::new();
     let Some((principal, db, protocol_version)) =
-        authenticate(&mut socket, &state, &headers, &mut rate_limiter).await
+        authenticate(&mut socket, &state, &headers, &mut rate_limiter, &meter).await
     else {
         return;
     };
+    arm_stream_meter(&meter);
     state.runtime.metrics.ws_connect();
 
     // RT-008: register the connection with the liveness registry so the
@@ -639,9 +664,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                  incoming = socket.recv(), if !closing => {
                      let msg = match incoming {
                          Some(Ok(msg)) => msg,
+                         Some(Err(_)) if meter.tripped() => {
+                             refuse_unread(&mut socket, true, rate_limit_exceeded()).await;
+                             break;
+                         }
                          // Larger than the protocol layer will hand over (RT-030).
                          Some(Err(err)) if is_oversize(&err) => {
-                             refuse_oversize(&mut socket, true).await;
+                             refuse_unread(&mut socket, true, frame_too_large()).await;
                              break;
                          }
                          // The payload was read whole, so the queue can still
@@ -787,6 +816,7 @@ async fn authenticate(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     rate_limiter: &mut ConnRateLimiter,
+    meter: &ByteMeter,
 ) -> Option<(Principal, String, Option<u32>)> {
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let text = loop {
@@ -810,8 +840,12 @@ async fn authenticate(
                     .await;
                     return None;
                 }
+                Ok(Some(Err(_))) if meter.tripped() => {
+                    refuse_unread(socket, false, rate_limit_exceeded()).await;
+                    return None;
+                }
                 Ok(Some(Err(err))) if is_oversize(&err) => {
-                    refuse_oversize(socket, false).await;
+                    refuse_unread(socket, false, frame_too_large()).await;
                     return None;
                 }
                 // The client may hold a valid token that arrived late, so this
@@ -1947,12 +1981,16 @@ async fn send_final(socket: &mut WebSocket, text: String, code: u16) {
     .await;
 }
 
-/// Refuses a frame the protocol layer rejected for size (RT-030). The frame
-/// never reached the handler, so nothing is queued to drain: the error frame
+fn frame_too_large() -> RtDbError {
+    RtDbError::bad_request("frame too large")
+}
+
+/// Refuses input the receive side gave up on: a frame the protocol layer
+/// rejected for size (RT-030), or a spent byte allowance. It never reached the
+/// handler, so nothing is queued to drain: the error frame
 /// and the close go straight to the socket, then the socket is held for
 /// `OVERSIZE_CLOSE_GRACE` before it is dropped.
-async fn refuse_oversize(socket: &mut WebSocket, authenticated: bool) {
-    let error = RtDbError::bad_request("frame too large");
+async fn refuse_unread(socket: &mut WebSocket, authenticated: bool, error: RtDbError) {
     if authenticated {
         let (frame, code) = session_failure(error);
         close_with(socket, frame, code).await;

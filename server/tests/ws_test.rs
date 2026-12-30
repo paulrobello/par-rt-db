@@ -8,8 +8,11 @@ use crate::common::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -642,6 +645,100 @@ async fn protocol_ping_flood_before_auth_is_rate_limited() -> anyhow::Result<()>
 
     let mut ws = ws_connect(addr).await;
     expect_ping_flood_refused(&mut ws, "authErr").await;
+    Ok(())
+}
+
+fn fragment(payload: &str, op: Data, fin: bool) -> Message {
+    Message::Frame(Frame::message(
+        payload.as_bytes().to_vec(),
+        OpCode::Data(op),
+        fin,
+    ))
+}
+
+/// Starts a message it never finishes, then sends empty continuation frames
+/// until the server answers. Each frame spells its zero length the long way
+/// (14 bytes), so a slow build parses the allowance away faster than it
+/// refills.
+async fn expect_fragment_flood_refused(mut ws: WsStream, error_type: &str) {
+    ws.send(fragment("{", Data::Text, false))
+        .await
+        .expect("send first fragment");
+    let MaybeTlsStream::Plain(tcp) = ws.get_mut() else {
+        panic!("plain stream expected");
+    };
+    let (mut read, mut write) = tcp.split();
+    let mut empty = vec![0x00, 0xff];
+    empty.extend_from_slice(&[0; 12]);
+    let batch = empty.repeat(4096);
+    let flood = async { while write.write_all(&batch).await.is_ok() {} };
+    let answer = async {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Ends with the close frame: opcode 8, a 2-byte payload, code 4400.
+        while !out.windows(4).any(|w| w == [0x88, 0x02, 0x11, 0x30]) {
+            let n = read.read(&mut buf).await.expect("read the refusal");
+            assert!(n > 0, "closed without a close frame");
+            out.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(300), async {
+        tokio::pin!(answer);
+        tokio::select! {
+            out = &mut answer => out,
+            () = flood => answer.await,
+        }
+    })
+    .await
+    .expect("the flood was never refused");
+    assert!(answer.contains(error_type), "{answer}");
+    assert!(answer.contains("rate limit exceeded"), "{answer}");
+}
+
+#[tokio::test]
+async fn fragment_flood_is_closed() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    expect_fragment_flood_refused(ws, "protocolErr").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragment_flood_before_auth_is_closed() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    expect_fragment_flood_refused(ws_connect(addr).await, "authErr").await;
+    Ok(())
+}
+
+// The byte allowance is out of reach of a client inside the documented limits.
+#[tokio::test]
+async fn full_size_messages_inside_the_frame_rate_pass() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    let frame = padded_frame(64 * 1024);
+    let (head, tail) = frame.split_at(1000);
+    for i in 0..199 {
+        if i % 10 == 0 {
+            ws.feed(fragment(head, Data::Text, false)).await?;
+            ws.send(fragment(tail, Data::Continue, true)).await?;
+        } else {
+            send_raw(&mut ws, frame.clone()).await;
+        }
+        assert_eq!(recv_json(&mut ws).await["type"], json!("pong"), "{i}");
+    }
     Ok(())
 }
 

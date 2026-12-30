@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::http_api::ApiPath;
 use crate::http_api::{ApiJson, ApiQuery};
+use crate::serve::ByteMeter;
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request, State};
@@ -283,6 +284,7 @@ pub(super) async fn admin_stream(
     } else {
         Some(token.to_string())
     };
+    let meter = req.extensions().get::<ByteMeter>().cloned();
     let mut ws = WebSocketUpgrade::from_request(req, &state)
         .await
         .map_err(|_| RtDbError::bad_request("expected websocket upgrade request"))?;
@@ -290,6 +292,9 @@ pub(super) async fn admin_stream(
         ws = ws.protocols([proto]);
     }
     Ok(ws.on_upgrade(move |socket| {
+        if let Some(meter) = &meter {
+            crate::ws::arm_stream_meter(meter);
+        }
         run_admin_stream(socket, state, params.db, params.table, revocable_token)
     }))
 }

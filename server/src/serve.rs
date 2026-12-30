@@ -6,7 +6,9 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::pin::pin;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
@@ -17,7 +19,9 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
@@ -31,8 +35,139 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// bound the total time of an upload.
 pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// A connection's inbound byte allowance, shared between its stream and the
+/// handler that upgraded it. It counts nothing until armed, so plain HTTP is
+/// never limited.
+///
+/// The WebSocket layer hands a handler complete messages only, so the frames of
+/// an unfinished fragmented message are bounded here, in bytes.
+#[derive(Debug, Clone, Default)]
+pub struct ByteMeter(Arc<Mutex<Meter>>);
+
+#[derive(Debug, Default)]
+enum Meter {
+    #[default]
+    Off,
+    On(Allowance),
+    Tripped,
+}
+
+#[derive(Debug)]
+struct Allowance {
+    left: f64,
+    capacity: f64,
+    per_second: f64,
+    since: Instant,
+}
+
+impl ByteMeter {
+    /// Allows `total` further bytes, with no refill.
+    pub(crate) fn arm_total(&self, total: usize) {
+        self.arm(total, 0.0);
+    }
+
+    /// Allows a burst of `capacity` bytes, refilled over `window`.
+    pub(crate) fn arm_bucket(&self, capacity: usize, window: Duration) {
+        self.arm(capacity, capacity as f64 / window.as_secs_f64());
+    }
+
+    /// Whether the allowance ran out. Reads fail from then on.
+    pub(crate) fn tripped(&self) -> bool {
+        matches!(*self.lock(), Meter::Tripped)
+    }
+
+    fn arm(&self, capacity: usize, per_second: f64) {
+        let mut meter = self.lock();
+        if !matches!(*meter, Meter::Tripped) {
+            *meter = Meter::On(Allowance {
+                left: capacity as f64,
+                capacity: capacity as f64,
+                per_second,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// Takes `bytes` from the allowance. `false` means it ran out.
+    fn charge(&self, bytes: usize) -> bool {
+        let mut meter = self.lock();
+        let Meter::On(allowance) = &mut *meter else {
+            return matches!(*meter, Meter::Off);
+        };
+        let now = Instant::now();
+        let refill = now.duration_since(allowance.since).as_secs_f64() * allowance.per_second;
+        allowance.since = now;
+        allowance.left = (allowance.left + refill).min(allowance.capacity) - bytes as f64;
+        if allowance.left < 0.0 {
+            *meter = Meter::Tripped;
+            return false;
+        }
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Meter> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A stream whose reads are charged to a [`ByteMeter`].
+struct Metered<T> {
+    io: T,
+    meter: ByteMeter,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.meter.tripped() {
+            return Poll::Ready(Err(io::Error::other("inbound byte allowance exceeded")));
+        }
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        if !self.meter.charge(buf.filled().len() - before) {
+            buf.set_filled(before);
+            return Poll::Ready(Err(io::Error::other("inbound byte allowance exceeded")));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// Serves `router` on `listener` over HTTP/1.1, passing each peer address as
-/// `ConnectInfo<SocketAddr>`.
+/// `ConnectInfo<SocketAddr>` and each connection's [`ByteMeter`] as an
+/// extension.
 ///
 /// When `shutdown` resolves, the loop stops accepting, asks every connection
 /// to finish its current request and returns once all of them have closed. An
@@ -62,10 +197,16 @@ where
             accepted = Listener::accept(&mut listener) => accepted,
             () = shutdown.as_mut() => break,
         };
+        let meter = ByteMeter::default();
+        let io = Metered {
+            io,
+            meter: meter.clone(),
+        };
         let service = router
             .clone()
             .map_request(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(ConnectInfo(peer));
+                request.extensions_mut().insert(meter.clone());
                 request
             });
         let connection = builder
