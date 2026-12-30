@@ -1067,7 +1067,7 @@ private func executeVectorSearchTerminal(
 /// The text checks `search` and `hybridSearch` share; `terminal` opens the
 /// message.
 private func validateQueryText(_ terminal: String, _ text: String) throws {
-    if text.trimmingCharacters(in: .whitespaces).isEmpty {
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         throw RtDbError(code: .badRequest, message: "\(terminal) query text must not be empty")
     }
     // SEC-007: mirrors server `MAX_SEARCH_QUERY_BYTES` (UTF-8 bytes).
