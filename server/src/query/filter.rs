@@ -8,7 +8,7 @@ use crate::auth::PrincipalCtx;
 use crate::ddl::pg_col;
 use crate::dsl::{EqBind, FilterExpr, eq_bind_for};
 use crate::error::RtDbError;
-use crate::schema::{FieldType, TableDef, validate_filter_expr_fields};
+use crate::schema::{FieldType, MAX_FILTER_BINDS, TableDef, validate_filter_expr_fields};
 
 /// Pushes `bind` onto `binds` and returns its 1-based SQL placeholder (`$N`),
 /// where `N = start_pos + binds.len()` evaluated BEFORE the push. Every
@@ -112,6 +112,11 @@ pub(crate) fn compile_filter(
         .map_err(|e| RtDbError::bad_request(e.message))?;
     let mut binds: Vec<EqBind> = Vec::new();
     let sql = compile_filter_node(filter, table, start_pos, &mut binds, false)?;
+    if binds.len() > MAX_FILTER_BINDS {
+        return Err(RtDbError::bad_request(format!(
+            "filter: at most {MAX_FILTER_BINDS} values in total"
+        )));
+    }
     Ok((sql, binds))
 }
 

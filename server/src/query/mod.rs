@@ -1004,4 +1004,25 @@ mod tests {
         };
         assert!(compile_filter(&ok, &table, 1, false).is_ok());
     }
+
+    #[test]
+    fn filter_values_are_capped_in_total() {
+        let table = one_indexed_field_table("n", FieldType::Number);
+        let list = |len: usize| FilterExpr::In {
+            field: "n".into(),
+            values: vec![json!(1); len],
+        };
+        let mut exprs = vec![list(1000); 60];
+        let at = FilterExpr::Or {
+            exprs: exprs.clone(),
+        };
+        assert_eq!(
+            compile_filter(&at, &table, 1, false).unwrap().1.len(),
+            60_000
+        );
+        exprs.push(list(1));
+        let err = compile_filter(&FilterExpr::Or { exprs }, &table, 1, false).unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::BadRequest);
+        assert_eq!(err.message, "filter: at most 60000 values in total");
+    }
 }
