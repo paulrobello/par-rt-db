@@ -474,4 +474,39 @@ describe("RtDbClient optimistic updates", () => {
     socket.deliver({ type: "queryUpdate", queryId: subId, result: [{ _id: "a", n: 1 }] });
     await expect(pending).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
   });
+
+  it("restores the server value at a mutateOk that no queryUpdate preceded", async () => {
+    const { client, socket } = harness({ optimistic: true });
+    const updates: unknown[] = [];
+    client.subscribe(rq({ table: "items" }), (v) => updates.push(v));
+    socket.deliver({ type: "queryUpdate", queryId: firstSubId(socket), result: [{ _id: "a" }] });
+
+    // An idempotent replay: the server writes nothing and pushes nothing.
+    const pending = client.mutate(txn([{ op: "insert", table: "items", doc: { n: 2 } }]), {
+      idempotencyKey: "key",
+    });
+    expect(updates.at(-1)).toHaveLength(2);
+    socket.deliver({ type: "mutateOk", mutId: mutateFrame(socket).mutId, results: [{ id: "a" }] });
+    await pending;
+    expect(updates).toHaveLength(3);
+    expect(updates[2]).toEqual([{ _id: "a" }]);
+  });
+
+  it("keeps a later overlay when an already reconciled mutation is acknowledged", async () => {
+    const { client, socket } = harness({ optimistic: true });
+    const updates: unknown[] = [];
+    client.subscribe(rq({ table: "items" }), (v) => updates.push(v));
+    const queryId = firstSubId(socket);
+    socket.deliver({ type: "queryUpdate", queryId, result: [{ _id: "a" }] });
+
+    const first = client.mutate(txn([{ op: "insert", table: "items", doc: { n: 1 } }]));
+    const firstId = mutateFrame(socket).mutId;
+    socket.deliver({ type: "queryUpdate", queryId, result: [{ _id: "a" }, { _id: "b" }] });
+    void client.mutate(txn([{ op: "insert", table: "items", doc: { n: 2 } }])).catch(() => {});
+    const seen = updates.length;
+    socket.deliver({ type: "mutateOk", mutId: firstId, results: [{ id: "b" }] });
+    await first;
+    expect(updates).toHaveLength(seen);
+    expect(updates.at(-1)).toHaveLength(3);
+  });
 });

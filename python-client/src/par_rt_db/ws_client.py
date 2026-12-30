@@ -904,6 +904,9 @@ class RtDbClient:
         # Reconcile: the authoritative result supersedes any in-flight overlay;
         # record it as the new projection base (raw — pre-model-validation).
         sub.optimistic_active = False
+        # No mutation may roll this subscription back past this value.
+        for qids in self._overlays.values():
+            qids.discard(sub.query_id)
         sub.retries = 0
         try:
             value = parse_result(sub.model, sub.terminal, msg.result)
@@ -993,7 +996,7 @@ class RtDbClient:
         Sends immediately when connected, otherwise queues and flushes on the
         next ``authOk``. With ``optimistic_updates=True`` each matching
         subscription is overlaid before dispatch and reconciled by the next
-        ``queryUpdate``.
+        ``queryUpdate``; a ``mutateOk`` that none preceded reverts it.
 
         Args:
             txn: The transaction to apply atomically.
@@ -1172,10 +1175,10 @@ class RtDbClient:
                 mp.future.set_exception(RtDbError(ErrorCode.INTERNAL, f"invalid step result: {e}"))
             else:
                 mp.future.set_result(results)
-        # No revert: the reconciling queryUpdate(s) arrive and supersede any
-        # overlay. Just drop the reverse-index entry — those overlays are no
-        # longer rollback-eligible.
-        self._overlays.pop(msg.mut_id, None)
+        # The server pushes before it replies, so an overlay that no
+        # queryUpdate cleared (a replayed key, a no-op write) will never be
+        # reconciled.
+        self._revert_overlays_for(msg.mut_id)
 
     def _on_mutate_err(self, msg: Any) -> None:
         mp = self._pending_mut.pop(msg.mut_id, None)
@@ -1557,8 +1560,8 @@ class RtDbClient:
     # subscription's cached value BEFORE the frame is dispatched (caller-side,
     # so subscribers in other tasks see it before the caller awaits). The next
     # authoritative ``queryUpdate`` reconciles (server-wins, overlay cleared);
-    # ``mutateErr`` / a reconnectable drop / ``close()`` roll the overlay back to
-    # ``server_last``. Off (the default) ⇒ byte-for-byte the pre-optimistic
+    # ``mutateOk`` without one, ``mutateErr``, a reconnectable drop and
+    # ``close()`` roll the overlay back to ``server_last``. Off (the default) ⇒ byte-for-byte the pre-optimistic
     # behavior: none of these hooks mutate ``_Sub`` in a way a caller can observe.
 
     def _apply_optimistic(self, mut_id: str, txn_dict: dict[str, Any]) -> None:
@@ -1599,8 +1602,8 @@ class RtDbClient:
 
     def _revert_overlays_for(self, mut_id: str) -> None:
         """Reverse-index revert: drop ``mut_id``'s entry from ``_overlays`` and
-        revert every subscription it had overlaid. Called from ``mutateErr`` and
-        the reject paths."""
+        revert every subscription it had overlaid. Called from ``mutateOk``,
+        ``mutateErr`` and the reject paths."""
         qids = self._overlays.pop(mut_id, None)
         if not qids:
             return

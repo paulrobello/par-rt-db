@@ -228,6 +228,50 @@ class WsClientTest {
     }
 
     @Test
+    fun `mutateOk restores the server value only for an unreconciled overlay`() = run10 {
+        FakeWsServer().use { srv ->
+            val c = connected(srv, WsOptions(heartbeatMs = 600_000, optimisticUpdates = true))
+            c.connectAuthed(srv)
+            val updates = Channel<kotlinx.serialization.json.JsonElement>(10)
+            val collector = launch { c.subscribe(Query("items")).collect { updates.send(it) } }
+            val qid = obj(srv.next())["queryId"]!!.jsonPrimitive.content
+            suspend fun push(vararg names: String) {
+                val docs = names.joinToString(",") { "{\"_id\":\"$it\",\"name\":\"$it\"}" }
+                srv.send("{\"type\":\"queryUpdate\",\"queryId\":\"$qid\",\"result\":[$docs]}")
+            }
+            suspend fun seen() = (updates.receive() as kotlinx.serialization.json.JsonArray).size
+            suspend fun insert(): Pair<kotlinx.coroutines.Deferred<List<dev.parrtdb.wire.StepResult>>, String> {
+                val pending = async { c.mutate(Transaction(listOf(Step.Insert("items", jsonObj("name" to jsonStr("n")))))) }
+                return pending to obj(srv.next())["mutId"]!!.jsonPrimitive.content
+            }
+            fun ok(mutId: String) = srv.send("""{"type":"mutateOk","mutId":"$mutId","results":[{"id":"a"}]}""")
+            push("a")
+            assertEquals(1, seen())
+
+            val (replay, replayId) = insert()
+            assertEquals(2, seen())
+            ok(replayId)
+            replay.await()
+            assertEquals(1, seen())
+
+            val (first, firstId) = insert()
+            assertEquals(2, seen())
+            push("a", "b")
+            assertEquals(2, seen())
+            val (second, secondId) = insert()
+            assertEquals(3, seen())
+            ok(firstId)
+            first.await()
+            push("a", "b", "c", "d")
+            assertEquals(4, seen())
+            ok(secondId)
+            second.await()
+            collector.cancel()
+            c.close()
+        }
+    }
+
+    @Test
     fun `subscribe error ends flow with exception`() = run10 {
         FakeWsServer().use { srv ->
             val c = connected(srv)

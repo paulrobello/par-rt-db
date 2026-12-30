@@ -484,9 +484,9 @@ class RtDbWsClient(
             }
             is ServerMessage.SubscribeErr -> subscribeError(msg.queryId, msg.error)
             is ServerMessage.MutateOk -> {
-                if (options.optimisticUpdates) synchronized(lock) {
-                    for (sub in subs.values) sub.overlays.remove(msg.mutId)
-                }
+                // The server pushes before it replies, so an overlay that no
+                // queryUpdate cleared will never be reconciled.
+                if (options.optimisticUpdates) rollbackOptimistic(msg.mutId)
                 reply(msg.mutId, msg)
             }
             is ServerMessage.MutateErr -> reply(msg.mutId, msg)

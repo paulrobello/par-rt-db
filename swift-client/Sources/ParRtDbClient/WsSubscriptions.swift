@@ -279,6 +279,10 @@ extension RtDbClient {
             entry.serverLast = result
             entry.latest = .value(result)
             subscriptionsByKey[key] = entry
+            // No mutation may roll this subscription back past this value.
+            for mutId in overlaysByMutId.keys {
+                overlaysByMutId[mutId]?.remove(queryId)
+            }
             for sink in entry.sinks {
                 sink.deliver(.value(result))
             }

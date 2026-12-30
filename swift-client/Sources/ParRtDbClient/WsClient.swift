@@ -38,8 +38,8 @@ public struct RtDbClientConfig: Sendable {
     /// When true, a `mutate` overlays `projectOptimisticUpdate`'s projected
     /// effect on each matching subscription immediately (before the server
     /// round-trip); the overlay is reconciled to the authoritative
-    /// `queryUpdate` and rolled back on `mutateErr`/reject/close. Off ⇒
-    /// byte-for-byte the pre-optimistic behavior (rust `Config::
+    /// `queryUpdate` and rolled back at `mutateOk` if none preceded it, and
+    /// on `mutateErr`/reject/close. Off ⇒ byte-for-byte the pre-optimistic behavior (rust `Config::
     /// optimistic_updates`).
     public var optimisticUpdates: Bool = false
     /// Opt in to ordered replay of offline and sent-but-unacknowledged
@@ -1185,10 +1185,10 @@ public actor RtDbClient {
                 call.continuation.yield(.success(results))
                 call.continuation.finish()
             }
-            // No revert (rust MutateOk arm): the reconciling `queryUpdate`(s)
-            // arrive and supersede any overlay. Just drop the reverse index —
-            // the overlays are no longer rollback-eligible.
-            overlaysByMutId.removeValue(forKey: mutId)
+            // The server pushes before it replies, so an overlay that no
+            // `queryUpdate` cleared (a replayed key, a no-op write) will never
+            // be reconciled (rust MutateOk arm).
+            revertOverlays(forMutId: mutId)
         case let .mutateErr(mutId, error):
             if let call = mutations.pending.removeValue(forKey: mutId) {
                 call.continuation.yield(.failure(error))

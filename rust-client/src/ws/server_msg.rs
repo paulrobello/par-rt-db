@@ -71,7 +71,11 @@ fn on_query_update(
 ) {
     match msg {
         ServerMessage::QueryUpdate { query_id, result } => {
-            let maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
+            // No mutation may roll this subscription back past this value.
+            for qids in maps.overlays.values_mut() {
+                qids.remove(&query_id);
+            }
             if let Some(sub) = maps
                 .by_id
                 .get(&query_id)
@@ -170,11 +174,11 @@ fn on_mutate_reply(
             if let Some(reply) = pending.remove(&mut_id) {
                 let _ = reply.send(Ok(results));
             }
-            // No revert: the reconciling `QueryUpdate`(s) arrive and supersede
-            // any overlay. Just drop the reverse index — the overlays are no
-            // longer rollback-eligible.
+            // The server pushes before it replies, so an overlay that no
+            // `QueryUpdate` cleared (a replayed key, a no-op write) will never
+            // be reconciled.
             let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
-            maps.overlays.remove(&mut_id);
+            revert_overlays_for(&mut maps, &mut_id);
         }
         ServerMessage::MutateErr { mut_id, error } => {
             if let Some(reply) = pending.remove(&mut_id) {
@@ -466,7 +470,8 @@ fn revert_overlay(maps: &SubMaps, query_id: &str) {
 }
 
 /// Reverse-index revert: drop `mut_id`'s entry from `overlays` and revert every
-/// subscription it had overlaid. Called from `MutateErr` and the reject paths.
+/// subscription it had overlaid. Called from `MutateOk`, `MutateErr` and the
+/// reject paths.
 fn revert_overlays_for(maps: &mut SubMaps, mut_id: &str) {
     if let Some(qids) = maps.overlays.remove(mut_id) {
         for qid in qids {

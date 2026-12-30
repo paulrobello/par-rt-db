@@ -244,7 +244,8 @@ Optimistic updates (off by default — `RtDbClientConfig.optimisticUpdates`):
 with the flag on, every `mutate` overlays its projected effect on each
 matching subscription immediately (synthetic `__optimistic__` ids for
 inserts), reconciles to the authoritative `queryUpdate`, and rolls back to
-the last server value on `mutateErr`, a disconnect-reject, or `close()`. The
+the last server value on a `mutateOk` that no `queryUpdate` preceded,
+`mutateErr`, a disconnect-reject, or `close()`. The
 projection is conservative — only unambiguous `collect`/`take`/`get`/filter-
 delete shapes overlay; everything else waits for server truth.
 
