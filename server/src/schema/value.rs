@@ -5,6 +5,9 @@
 //! and is re-exported from `schema::types`. Structural schema validation lives
 //! in `schema::validate`.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use regex::Regex;
 
@@ -345,7 +348,7 @@ pub fn validate_constraints_entry(
         )));
     }
     if let Some(pattern) = &fc.pattern
-        && let Err(err) = Regex::new(pattern)
+        && let Err(err) = compiled_pattern(pattern)
     {
         return Err(RtDbError::schema(format!(
             "constraints on field '{field_name}': invalid pattern: {err}"
@@ -428,7 +431,7 @@ pub fn check_constraints_for_field(
                 return Err(violate("maxLength"));
             }
             if let Some(pattern) = &fc.pattern {
-                let ok = Regex::new(pattern).is_ok_and(|re| re.is_match(s));
+                let ok = compiled_pattern(pattern).is_ok_and(|re| re.is_match(s));
                 if !ok {
                     return Err(violate("pattern"));
                 }
@@ -437,4 +440,72 @@ pub fn check_constraints_for_field(
         _ => {}
     }
     Ok(())
+}
+
+/// Distinct `pattern` texts whose compiled form is kept.
+const PATTERN_CACHE_CAP: usize = 256;
+
+static PATTERN_CACHE: LazyLock<Mutex<HashMap<String, Arc<Regex>>>> = LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+thread_local! {
+    static PATTERN_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The compiled form of a `pattern` constraint. Compiling takes milliseconds
+/// and every written value is checked inside the committer turn, so results are
+/// shared process-wide. Compiles outside the lock; a failed compile is not
+/// kept. Shared through `Arc` because a cloned `Regex` starts with an empty
+/// search cache.
+fn compiled_pattern(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
+    let cache = || PATTERN_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(re) = cache().get(pattern) {
+        return Ok(Arc::clone(re));
+    }
+    #[cfg(test)]
+    PATTERN_COMPILES.set(PATTERN_COMPILES.get() + 1);
+    let re = Arc::new(Regex::new(pattern)?);
+    let mut entries = cache();
+    if entries.len() >= PATTERN_CACHE_CAP
+        && let Some(evicted) = entries.keys().next().cloned()
+    {
+        entries.remove(&evicted);
+    }
+    entries.insert(pattern.to_string(), Arc::clone(&re));
+    Ok(re)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_is_compiled_once_across_checks() {
+        let table: TableDef = serde_json::from_value(serde_json::json!({
+            "fields": {"k": {"type": "string"}},
+            "constraints": {"k": {"pattern": "^cached-[0-9]+$"}}
+        }))
+        .expect("table");
+        let before = PATTERN_COMPILES.get();
+        for _ in 0..3 {
+            check_constraints_for_field(&table, "k", &serde_json::json!("cached-1"))
+                .expect("matches");
+        }
+        check_constraints_for_field(&table, "k", &serde_json::json!("other"))
+            .expect_err("unmatched");
+        assert_eq!(PATTERN_COMPILES.get() - before, 1);
+    }
+
+    #[test]
+    fn the_pattern_cache_stays_bounded_and_keeps_answering() {
+        for i in 0..PATTERN_CACHE_CAP + 20 {
+            let re = compiled_pattern(&format!("^bounded-{i}$")).expect("compiles");
+            assert!(re.is_match(&format!("bounded-{i}")));
+        }
+        let len = PATTERN_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(len <= PATTERN_CACHE_CAP, "{len} entries");
+    }
 }
