@@ -299,6 +299,31 @@ fn escape_like(s: &str) -> String {
     out
 }
 
+/// The text checks `search` and `hybridSearch` share; `terminal` opens the
+/// message.
+fn validate_query_text(terminal: &str, text: &str) -> Result<(), RtDbError> {
+    if text.trim().is_empty() {
+        return Err(RtDbError::bad_request(format!(
+            "{terminal} query text must not be empty"
+        )));
+    }
+    // SEC-007: bound the text handed to `websearch_to_tsquery`/`ILIKE` before
+    // any compilation work happens.
+    if text.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(RtDbError::bad_request(format!(
+            "{terminal} query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"
+        )));
+    }
+    // Postgres text cannot carry U+0000; reject before the text reaches a
+    // bind (adversarial round 1 RT-012).
+    if text.contains('\0') {
+        return Err(RtDbError::bad_request(format!(
+            "{terminal} query text must not contain NUL (U+0000)"
+        )));
+    }
+    Ok(())
+}
+
 /// Request-shape validation for a `search` terminal, run before any SQL is
 /// built. Returns the matching search index. Rejection order is part of the
 /// wire contract (first failing check wins): empty text, oversized text,
@@ -308,25 +333,7 @@ fn validate_search<'a>(
     table_def: &'a TableDef,
     search: &SearchQuery,
 ) -> Result<&'a IndexDef, RtDbError> {
-    if search.query.trim().is_empty() {
-        return Err(RtDbError::bad_request(
-            "search query text must not be empty",
-        ));
-    }
-    // SEC-007: bound the text handed to `websearch_to_tsquery`/`ILIKE` before
-    // any compilation work happens.
-    if search.query.len() > MAX_SEARCH_QUERY_BYTES {
-        return Err(RtDbError::bad_request(format!(
-            "search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"
-        )));
-    }
-    // Postgres text cannot carry U+0000; reject before the text reaches a
-    // bind (adversarial round 1 RT-012).
-    if search.query.contains('\0') {
-        return Err(RtDbError::bad_request(
-            "search query text must not contain NUL (U+0000)",
-        ));
-    }
+    validate_query_text("search", &search.query)?;
     let index_def = table_def
         .indexes
         .iter()
@@ -831,11 +838,7 @@ pub(crate) fn compile_hybrid_search(
     let owner_field = sctx.owner_field;
     let collaborators_field = sctx.collaborators_field;
     let ctx = sctx.ctx;
-    if hs.query.trim().is_empty() {
-        return Err(RtDbError::bad_request(
-            "hybrid search query text must not be empty",
-        ));
-    }
+    validate_query_text("hybridSearch", &hs.query)?;
 
     // Resolve the search index (named or first search index on the table).
     let search_index = match &hs.search_index {
