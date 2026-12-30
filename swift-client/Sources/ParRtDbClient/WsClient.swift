@@ -813,41 +813,49 @@ public actor RtDbClient {
         }
     }
 
-    /// Fail whatever waits on a reply that strict decoding refused (a newer
-    /// server's error code or field). Unknown types and ids are ignored.
-    private func onUndecodable(_ text: String) { // swiftlint:disable:this cyclomatic_complexity
+    /// The field naming the pending call, subscription or feed, by reply type.
+    private static let replyIdFields = [
+        "mutateOk": "mutId",
+        "mutateErr": "mutId",
+        "scheduleOk": "scheduleId",
+        "scheduleErr": "scheduleId",
+        "scheduleAck": "scheduleId",
+        "listSchedulesOk": "scheduleId",
+        "startWorkflowOk": "workflowId",
+        "startWorkflowErr": "workflowId",
+        "workflowAck": "workflowId",
+        "listWorkflowsOk": "workflowId",
+        "subscribeErr": "queryId",
+        "feedErr": "feedId"
+    ]
+
+    /// Fail whatever waits on a reply that could not be decoded (an unknown
+    /// error code, an extra field in the error object, or a field with an
+    /// unexpected shape). Unknown types and ids are ignored.
+    private func onUndecodable(_ text: String) {
         guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
               let frame = object as? [String: Any],
-              let type = frame["type"] as? String
+              let type = frame["type"] as? String,
+              let field = Self.replyIdFields[type],
+              let id = frame[field] as? String
         else { return }
         var message = "the reply could not be decoded; the call may have been applied"
         if let detail = frame["error"] as? [String: Any] {
             message = "\(detail["code"] as? String ?? ""): \(detail["message"] as? String ?? "")"
         }
         let error = RtDbError(code: .internal, message: message)
-        let id = { (field: String) in frame[field] as? String }
-        switch type {
-        case "mutateOk", "mutateErr":
-            if let mutId = id("mutId") {
-                onMutateReply(.mutateErr(mutId: mutId, error: error))
-            }
-        case "scheduleOk", "scheduleErr", "scheduleAck", "listSchedulesOk":
-            if let scheduleId = id("scheduleId") {
-                replySchedule(scheduleId, .failure(error))
-            }
-        case "startWorkflowOk", "startWorkflowErr", "workflowAck", "listWorkflowsOk":
-            if let workflowId = id("workflowId") {
-                replyWorkflow(workflowId, .failure(error))
-            }
-        case "subscribeErr":
+        switch field {
+        case "mutId":
+            onMutateReply(.mutateErr(mutId: id, error: error))
+        case "scheduleId":
+            replySchedule(id, .failure(error))
+        case "workflowId":
+            replyWorkflow(id, .failure(error))
+        case "queryId":
             // Routed as a `subscribeErr` this would be retried.
-            if let queryId = id("queryId") {
-                endSubscription(queryId: queryId, error: error)
-            }
-        case "feedErr":
-            if let feedId = id("feedId") {
-                onFeedErr(feedId: feedId, error: error)
-            }
+            endSubscription(queryId: id, error: error)
+        case "feedId":
+            onFeedErr(feedId: id, error: error)
         default:
             break
         }
