@@ -740,12 +740,23 @@ async fn apply_change_type(
     if field_indexed {
         let col = pg_col(field);
         let using_expr = backfill_expr(pg_type, field)?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE \"{schema_name}\".\"{t}\" \
-             ALTER COLUMN \"{col}\" TYPE {pg_type} USING ({using_expr})"
-        )))
-        .execute(&mut **tx)
-        .await?;
+        // Postgres refuses ALTER TYPE, even to the same type, on a column a
+        // generated `s_` column reads.
+        let same_type = old_table
+            .fields
+            .get(field)
+            .and_then(|ty| indexed_column_type(ty).ok())
+            .is_some_and(|(old_pg_type, _)| old_pg_type == pg_type);
+        if same_type {
+            recompute_columns_for_ids(tx, schema_name, &t, &col, &using_expr, &ids).await?;
+        } else {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE \"{schema_name}\".\"{t}\" \
+                 ALTER COLUMN \"{col}\" TYPE {pg_type} USING ({using_expr})"
+            )))
+            .execute(&mut **tx)
+            .await?;
+        }
         if nullable {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE \"{schema_name}\".\"{t}\" ALTER COLUMN \"{col}\" DROP NOT NULL"

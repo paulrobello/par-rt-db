@@ -2855,3 +2855,33 @@ async fn eval_expr_and_set_default_refresh_the_vector_column() {
     drop_db(&db).await;
 }
 
+#[tokio::test]
+async fn change_type_of_a_searched_field_keeps_it_searchable() {
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"a":{"fields":{"b":{"type":"string"}},
+            "indexes":[{"name":"ft","fields":["b"],"search":true}]}}}"#,
+    )
+    .await;
+    insert_doc(&db, "a", r#"{"b":"hello world"}"#).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"changeType","table":"a","field":"b",
+            "to":{"type":"optional","inner":{"type":"string"}},"cast":"toString"}]),
+    )
+    .await
+    .expect("changeType of a searched field");
+    let (found,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"db_{}\".\"t_a\" \
+         WHERE \"s_ft\" @@ plainto_tsquery('english', 'hello')",
+        db.name
+    )))
+    .fetch_one(&db.state.pool)
+    .await
+    .expect("search");
+    assert_eq!(found, 1);
+    try_insert(&db, "a", serde_json::json!({}))
+        .await
+        .expect("the column lost NOT NULL");
+    drop_db(&db).await;
+}
+
