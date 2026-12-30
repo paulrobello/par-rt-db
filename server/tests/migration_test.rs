@@ -2992,7 +2992,8 @@ async fn change_type_rebuilds_the_partial_indexes_reading_the_field() {
         (r#",{"name":"by_st","fields":["st"]}"#, false),
         ("", true),
     ] {
-        let mut db = setup_db_with_schema(&retyped_predicate_schema(extra_index, soft_delete)).await;
+        let mut db =
+            setup_db_with_schema(&retyped_predicate_schema(extra_index, soft_delete)).await;
         try_insert(&db, "a", serde_json::json!({"k":"1","st":"10"}))
             .await
             .expect("first insert");
