@@ -217,11 +217,39 @@ public func validateSchema(_ schema: SchemaDef) throws {
                     "olderThan filter is not allowed in a partial-index predicate"
                 )
             }
+            if let predicate = index.whereClause {
+                var unknown: String?
+                walkFilterExprFieldNames(predicate) { name in
+                    if unknown == nil, table.fields[name] == nil {
+                        unknown = name
+                    }
+                }
+                if let unknown {
+                    throw RtDbError(
+                        code: .badRequest, message: "filter references unknown field '\(unknown)'"
+                    )
+                }
+            }
             // A vector index's `fields[0]` is a Vector column, not
             // btree-indexable — the server validates vector specs in their
             // own branch and skips the per-field loop.
-            if index.vector != nil {
+            if let vector = index.vector {
+                if vector.dimensions > 2000 {
+                    throw RtDbError(
+                        code: .schemaViolation,
+                        message: "index '\(index.name)': a vector index supports at most 2000 dimensions"
+                    )
+                }
                 continue
+            }
+            // Server `validate_indexes`: Postgres takes 32 index columns, and
+            // a non-unique btree also carries `created_at`.
+            let limit = index.unique || index.search ? 32 : 31
+            if !index.search || index.trgm, index.fields.count > limit {
+                throw RtDbError(
+                    code: .schemaViolation,
+                    message: "index '\(index.name)': at most \(limit) fields"
+                )
             }
             for fieldName in index.fields {
                 guard let fieldType = table.fields[fieldName] else {

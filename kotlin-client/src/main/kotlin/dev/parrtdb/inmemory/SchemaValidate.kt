@@ -26,7 +26,20 @@ fun validateSchema(schema: SchemaDef) {
             index.whereClause?.let {
                 rejectRelativeTimeFilter(it, ErrorCode.BAD_REQUEST, "olderThan filter is not allowed in a partial-index predicate")
             }
+            index.whereClause?.let { pred ->
+                walkFilterExprFieldNames(pred) {
+                    if (it !in table.fields) throw badRequest("filter references unknown field '$it'")
+                }
+            }
+            index.vector?.let {
+                if (it.dimensions > 2000) throw schemaViolation("index '${index.name}': a vector index supports at most 2000 dimensions")
+            }
             if (index.vector != null) continue
+            // Server validate_indexes: Postgres takes 32 index columns, and a non-unique btree also carries created_at.
+            val limit = if (index.unique || index.search) 32 else 31
+            if ((!index.search || index.trgm) && index.fields.size > limit) {
+                throw schemaViolation("index '${index.name}': at most $limit fields")
+            }
             for (fieldName in index.fields) {
                 val fty =
                     table.fields[fieldName]

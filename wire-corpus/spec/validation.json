@@ -1461,6 +1461,1130 @@
           }
         }
       }
+    },
+    {
+      "expect": {
+        "accepts": true
+      },
+      "id": "vector-index-2000-dimensions",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "v": {
+                "dimensions": 2000,
+                "type": "vector"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "v"
+                ],
+                "name": "by_v",
+                "vector": {
+                  "dimensions": 2000
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "error": {
+          "code": "SCHEMA_VIOLATION"
+        }
+      },
+      "id": "vector-index-2001-dimensions",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "v": {
+                "dimensions": 2001,
+                "type": "vector"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "v"
+                ],
+                "name": "by_v",
+                "vector": {
+                  "dimensions": 2001
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "accepts": true
+      },
+      "id": "index-btree-31-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30"
+                ],
+                "name": "by_many"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "error": {
+          "code": "SCHEMA_VIOLATION"
+        }
+      },
+      "id": "index-btree-32-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f31": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30",
+                  "f31"
+                ],
+                "name": "by_many"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "accepts": true
+      },
+      "id": "index-unique-32-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f31": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30",
+                  "f31"
+                ],
+                "name": "by_many",
+                "unique": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "error": {
+          "code": "SCHEMA_VIOLATION"
+        }
+      },
+      "id": "index-unique-33-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f31": {
+                "type": "string"
+              },
+              "f32": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30",
+                  "f31",
+                  "f32"
+                ],
+                "name": "by_many",
+                "unique": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "accepts": true
+      },
+      "id": "index-trgm-32-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f31": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30",
+                  "f31"
+                ],
+                "name": "by_many",
+                "search": true,
+                "trgm": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "error": {
+          "code": "SCHEMA_VIOLATION"
+        }
+      },
+      "id": "index-trgm-33-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f31": {
+                "type": "string"
+              },
+              "f32": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30",
+                  "f31",
+                  "f32"
+                ],
+                "name": "by_many",
+                "search": true,
+                "trgm": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "accepts": true
+      },
+      "id": "index-search-33-fields",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "f0": {
+                "type": "string"
+              },
+              "f1": {
+                "type": "string"
+              },
+              "f10": {
+                "type": "string"
+              },
+              "f11": {
+                "type": "string"
+              },
+              "f12": {
+                "type": "string"
+              },
+              "f13": {
+                "type": "string"
+              },
+              "f14": {
+                "type": "string"
+              },
+              "f15": {
+                "type": "string"
+              },
+              "f16": {
+                "type": "string"
+              },
+              "f17": {
+                "type": "string"
+              },
+              "f18": {
+                "type": "string"
+              },
+              "f19": {
+                "type": "string"
+              },
+              "f2": {
+                "type": "string"
+              },
+              "f20": {
+                "type": "string"
+              },
+              "f21": {
+                "type": "string"
+              },
+              "f22": {
+                "type": "string"
+              },
+              "f23": {
+                "type": "string"
+              },
+              "f24": {
+                "type": "string"
+              },
+              "f25": {
+                "type": "string"
+              },
+              "f26": {
+                "type": "string"
+              },
+              "f27": {
+                "type": "string"
+              },
+              "f28": {
+                "type": "string"
+              },
+              "f29": {
+                "type": "string"
+              },
+              "f3": {
+                "type": "string"
+              },
+              "f30": {
+                "type": "string"
+              },
+              "f31": {
+                "type": "string"
+              },
+              "f32": {
+                "type": "string"
+              },
+              "f4": {
+                "type": "string"
+              },
+              "f5": {
+                "type": "string"
+              },
+              "f6": {
+                "type": "string"
+              },
+              "f7": {
+                "type": "string"
+              },
+              "f8": {
+                "type": "string"
+              },
+              "f9": {
+                "type": "string"
+              }
+            },
+            "indexes": [
+              {
+                "fields": [
+                  "f0",
+                  "f1",
+                  "f2",
+                  "f3",
+                  "f4",
+                  "f5",
+                  "f6",
+                  "f7",
+                  "f8",
+                  "f9",
+                  "f10",
+                  "f11",
+                  "f12",
+                  "f13",
+                  "f14",
+                  "f15",
+                  "f16",
+                  "f17",
+                  "f18",
+                  "f19",
+                  "f20",
+                  "f21",
+                  "f22",
+                  "f23",
+                  "f24",
+                  "f25",
+                  "f26",
+                  "f27",
+                  "f28",
+                  "f29",
+                  "f30",
+                  "f31",
+                  "f32"
+                ],
+                "name": "by_many",
+                "search": true
+              }
+            ]
+          }
+        }
+      }
     }
   ]
 }

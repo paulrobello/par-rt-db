@@ -292,6 +292,13 @@ export function validateSchema(schema: SchemaJson): void {
           "olderThan filter is not allowed in a partial-index predicate",
         );
       }
+      if (index.where !== undefined) {
+        walkFilterExprFields(index.where, (field) => {
+          if (!(field in table.fields)) {
+            throw new RtDbError("BAD_REQUEST", `filter references unknown field '${field}'`);
+          }
+        });
+      }
       if (index.fields.length === 0) {
         throw new RtDbError(
           "SCHEMA_VIOLATION",
@@ -302,7 +309,19 @@ export function validateSchema(schema: SchemaJson): void {
       // btree-indexable — the server validates vector specs in their own
       // branch and skips the per-field loop below.
       if (index.vector) {
+        if (index.vector.dimensions > 2000) {
+          throw new RtDbError(
+            "SCHEMA_VIOLATION",
+            `index '${index.name}': a vector index supports at most 2000 dimensions`,
+          );
+        }
         continue;
+      }
+      // Server `validate_indexes`: Postgres takes 32 index columns, and a
+      // non-unique btree also carries `created_at`.
+      const limit = index.search ? (index.trgm ? 32 : Infinity) : index.unique ? 32 : 31;
+      if (index.fields.length > limit) {
+        throw new RtDbError("SCHEMA_VIOLATION", `index '${index.name}': at most ${limit} fields`);
       }
       for (const fieldName of index.fields) {
         const fieldType = table.fields[fieldName];

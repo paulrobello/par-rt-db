@@ -1012,6 +1012,20 @@ impl InMemorySchemaValidateExt for SchemaDef {
                         "olderThan filter is not allowed in a partial-index predicate",
                     ));
                 }
+                if let Some(pred) = &index.r#where {
+                    let mut unknown: Option<String> = None;
+                    crate::value_expr::walk_filter_expr_fields(pred, &mut |f| {
+                        if unknown.is_none() && !table.fields.contains_key(f) {
+                            unknown = Some(f.to_string());
+                        }
+                    });
+                    if let Some(field) = unknown {
+                        return Err(RtDbError::new(
+                            ErrorCode::BadRequest,
+                            format!("filter references unknown field '{field}'"),
+                        ));
+                    }
+                }
                 if index.fields.is_empty() {
                     return Err(RtDbError::new(
                         ErrorCode::SchemaViolation,
@@ -1024,8 +1038,34 @@ impl InMemorySchemaValidateExt for SchemaDef {
                 // A vector index's `fields[0]` is a Vector column, which is not
                 // btree-indexable — the server validates vector specs in their
                 // own branch and skips the per-field loop below.
-                if index.vector.is_some() {
+                if let Some(vector) = &index.vector {
+                    if vector.dimensions > 2000 {
+                        return Err(RtDbError::new(
+                            ErrorCode::SchemaViolation,
+                            format!(
+                                "index '{}': a vector index supports at most 2000 dimensions",
+                                index.name
+                            ),
+                        ));
+                    }
                     continue;
+                }
+                // Server `validate_indexes`: Postgres takes 32 index columns,
+                // and a non-unique btree also carries `created_at`.
+                let limit = if index.search {
+                    index.trgm.then_some(32)
+                } else if index.unique {
+                    Some(32)
+                } else {
+                    Some(31)
+                };
+                if let Some(limit) = limit
+                    && index.fields.len() > limit
+                {
+                    return Err(RtDbError::new(
+                        ErrorCode::SchemaViolation,
+                        format!("index '{}': at most {limit} fields", index.name),
+                    ));
                 }
                 for field_name in &index.fields {
                     let field_type = table.fields.get(field_name).ok_or_else(|| {

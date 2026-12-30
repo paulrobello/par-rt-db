@@ -1,0 +1,30 @@
+{
+  "name": "error-push-vector-dimensions",
+  "$comment": "pgvector's HNSW index takes at most 2000 dimensions.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "v": {
+            "type": "vector",
+            "dimensions": 2001
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_v",
+            "fields": [
+              "v"
+            ],
+            "vector": {
+              "dimensions": 2001
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pushError": {
+    "code": "SCHEMA_VIOLATION"
+  }
+}
