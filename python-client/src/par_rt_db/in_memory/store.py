@@ -836,7 +836,8 @@ def validate_value(ty: Any, value: Any) -> bool:
         case _FId():
             return is_hex_id(value)
         case _FLiteral(value=lit):
-            return value == lit
+            # Python has True == 1; JSON does not.
+            return isinstance(value, bool) == isinstance(lit, bool) and value == lit
         case _FOptional(inner=inner):
             return value is None or validate_value(inner, value)
         case _FUnion(variants=variants):

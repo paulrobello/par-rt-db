@@ -4487,3 +4487,18 @@ def test_aggregate_int64_group_keys_are_decimal_strings() -> None:
         .build()
     )
     assert wire_v2 == [{"keys": ["2"], "values": {"n": 2}}, {"keys": ["10"], "values": {"n": 1}}]
+
+
+@pytest.mark.parametrize(
+    ("literal", "other"),
+    [(1, True), (0, False), (True, 1), (False, 0)],
+)
+def test_literal_does_not_accept_the_other_json_kind(literal: Any, other: Any) -> None:
+    lit = {"type": "literal", "value": literal}
+    union = {"type": "union", "variants": [lit, {"type": "literal", "value": "x"}]}
+    for field in (lit, union):
+        client = InMemoryRtDbClient()
+        client.push_schema(SchemaDef.model_validate({"tables": {"t": {"fields": {"v": field}}}}))
+        client.mutate(Mutation.builder().insert("t", {"v": literal}).build())
+        with pytest.raises(RtDbError):
+            client.mutate(Mutation.builder().insert("t", {"v": other}).build())
