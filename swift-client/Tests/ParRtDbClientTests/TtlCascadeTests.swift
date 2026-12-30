@@ -138,3 +138,21 @@ extension TtlCascadeTests {
         #expect(throws: RtDbError.self) { try client.pushSchema(schema(false)) }
     }
 }
+
+extension TtlCascadeTests {
+    @Test
+    func aHugeScheduleDelaySaturates() throws {
+        let client = InMemoryRtDbClient(options: InMemoryRtDbClientOptions(now: { 1000 }))
+        try client.pushSchema(SchemaBuilder().table("s") { $0.field("n", .number) }.build())
+        _ = try client.schedule(
+            Transaction(steps: [.insert(table: "s", doc: ["n": .int(1)])]),
+            when: .afterMs(ms: Int64.max)
+        )
+        _ = try client.tick(nowMs: 2000)
+        guard case let .array(rows) = try client.query(Query(table: "s")) else {
+            throw RtDbError(code: .internal, message: "expected rows")
+        }
+        #expect(rows.isEmpty)
+        #expect(client.listSchedules().map(\.dueAt) == [Int64.max])
+    }
+}
