@@ -44,6 +44,16 @@ else:
     _Core = object
 
 
+def _count_missed_intervals(job: _ScheduledJob, prev_due_at: int, every_ms: int, now: int) -> None:
+    """Adds the whole interval windows between ``prev_due_at`` and ``now`` to
+    the job's missed count. Exact for intervals, unlike cron, which this harness
+    approximates on a fixed ``CRON_STEP_MS`` and leaves at 0."""
+    missed = (now - prev_due_at - 1) // every_ms
+    if missed > 0:
+        job.missed_count += missed
+        job.last_missed_at = now
+
+
 class _ScheduleEngine(_Core):
     """_ScheduleEngine: methods extracted verbatim from ``_InMemoryStoreCore``."""
 
@@ -247,6 +257,7 @@ class _ScheduleEngine(_Core):
                         j.due_at = now + CRON_STEP_MS
                     elif kind == "interval" and j.every_ms is not None:
                         # Error path re-arms too (server reschedule_recurring_error).
+                        _count_missed_intervals(j, j.due_at, j.every_ms, now)
                         j.due_at = now + j.every_ms
             else:
                 j = self._find_job(job_id)
@@ -259,15 +270,7 @@ class _ScheduleEngine(_Core):
                         self._schedules = [s for s in self._schedules if s.id != job_id]
                         continue
                     if kind == "interval" and j.every_ms is not None:
-                        # The elapsed-window count is exact for interval jobs
-                        # (unlike cron, which this harness approximates on a
-                        # fixed CRON_STEP_MS rather than real cron math).
-                        delta = now - prev_due_at
-                        if delta > 0:
-                            missed = (delta - 1) // j.every_ms
-                            if missed > 0:
-                                j.missed_count += missed
-                                j.last_missed_at = now
+                        _count_missed_intervals(j, prev_due_at, j.every_ms, now)
                         j.due_at = now + j.every_ms
                     else:
                         j.due_at = now + CRON_STEP_MS

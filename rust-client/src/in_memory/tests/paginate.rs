@@ -507,7 +507,7 @@ async fn paginate_vector_search_pages_the_candidate_pool() {
     // harness models no vector distance, so the pool's order is the
     // `_creationTime` desc / `_id` desc tie-breaker order — the three newest
     // rows, newest first.
-    let mut c = new_client();
+    let mut c = vector_client();
     seed_items(&mut c, 5, &["todo"]).await;
     let (page_sizes, cursors, docs) = walk_pages(&c, |cursor| {
         TableQuery::new("items")
@@ -531,7 +531,7 @@ async fn paginate_hybrid_search_returns_an_empty_page() {
     // No in-memory ts_rank + distance fusion, so there is nothing to rank and
     // nothing to resume: an empty page with no cursor — as an ENVELOPE, not a
     // bare array (the wire `Paginated` shape every paginate terminal returns).
-    let mut c = new_client();
+    let mut c = vector_client();
     seed_items(&mut c, 3, &["todo"]).await;
     let page: Paginated<Value> = c
         .run(

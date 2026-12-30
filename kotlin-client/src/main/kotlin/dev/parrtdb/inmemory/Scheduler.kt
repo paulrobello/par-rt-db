@@ -30,7 +30,10 @@ fun Store.tick(now: Long): Int {
                     j.status = ScheduleStatusMem.Error
                     j.lastError = e.message
                     if (kind == ScheduleKindMem.Cron) j.dueAt = now + CRON_STEP_MS
-                    if (kind == ScheduleKindMem.Interval && everyMs != null) j.dueAt = now + everyMs
+                    if (kind == ScheduleKindMem.Interval && everyMs != null) {
+                        countMissedIntervals(j, j.dueAt, everyMs, now)
+                        j.dueAt = now + everyMs
+                    }
                 }
                 i++
                 continue
@@ -50,15 +53,7 @@ fun Store.tick(now: Long): Int {
                     }
                     ScheduleKindMem.Interval ->
                         if (everyMs != null) {
-                            // Windows missed during the fire's latency are skipped, not backfilled.
-                            val delta = now - prevDueAt
-                            if (delta > 0) {
-                                val missed = (delta - 1) / everyMs
-                                if (missed > 0) {
-                                    j.missedCount += missed
-                                    j.lastMissedAt = now
-                                }
-                            }
+                            countMissedIntervals(j, prevDueAt, everyMs, now)
                             j.dueAt = now + everyMs
                             j.status = ScheduleStatusMem.Pending
                         } else {
@@ -76,6 +71,15 @@ fun Store.tick(now: Long): Int {
     }
     for (f in fires) f.callback(f.value)
     return reaped
+}
+
+/** Adds the whole interval windows between [prevDueAt] and [now] to the job's missed count. */
+private fun countMissedIntervals(j: ScheduledJob, prevDueAt: Long, everyMs: Long, now: Long) {
+    val missed = (now - prevDueAt - 1) / everyMs
+    if (missed > 0) {
+        j.missedCount += missed
+        j.lastMissedAt = now
+    }
 }
 
 private fun Store.findJob(id: String): ScheduledJob? = scheduledJobs.firstOrNull { it.id == id }

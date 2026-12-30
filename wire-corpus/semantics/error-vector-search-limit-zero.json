@@ -1,0 +1,56 @@
+{
+  "name": "error-vector-search-limit-zero",
+  "$comment": "vectorSearch limit must be 1..=256.",
+  "schema": {
+    "tables": {
+      "d": {
+        "fields": {
+          "s": {
+            "type": "string"
+          },
+          "v": {
+            "type": "vector",
+            "dimensions": 2
+          }
+        },
+        "indexes": [
+          {
+            "name": "fts",
+            "fields": [
+              "s"
+            ],
+            "search": true
+          },
+          {
+            "name": "ve",
+            "fields": [
+              "v"
+            ],
+            "vector": {
+              "dimensions": 2
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "query": {
+      "table": "d",
+      "vectorSearch": {
+        "index": "ve",
+        "vector": [
+          1,
+          0
+        ],
+        "limit": 0
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

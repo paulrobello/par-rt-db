@@ -412,6 +412,67 @@ impl InMemoryRtDbClientOptions {
     }
 }
 
+/// `node` with every principal marker replaced by a sample string.
+fn with_sample_principal(node: Value) -> Value {
+    match node {
+        Value::Array(items) => items.into_iter().map(with_sample_principal).collect(),
+        Value::Object(map)
+            if map.len() == 1 && (map.contains_key("$user") || map.contains_key("$email")) =>
+        {
+            Value::String("sample".to_string())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, with_sample_principal(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Refuses an `authorize` rule that does not fit its field types, which would
+/// fail every user's scan. A table whose rule and field types are unchanged is
+/// skipped, so a schema already holding such a rule can re-push.
+fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Result<(), RtDbError> {
+    for (name, table) in &next.tables {
+        let Some(rule) = &table.authorize else {
+            continue;
+        };
+        let unchanged = previous
+            .and_then(|schema| schema.tables.get(name))
+            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
+        if unchanged {
+            continue;
+        }
+        let sampled = serde_json::to_value(rule)
+            .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
+            .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
+        validate::validate_filter(&sampled, table).map_err(|e| {
+            RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "authorize on table '{name}' does not fit its fields: {}",
+                    e.message
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Adds the whole interval windows between `prev_due_at` and `now` to the job's
+/// missed count. Exact for intervals; cron stays 0 in this harness.
+fn count_missed_intervals(job: &mut ScheduledJob, prev_due_at: i64, every_ms: i64, now: i64) {
+    let delta = now - prev_due_at;
+    if every_ms > 0 && delta > 0 {
+        let missed = (delta - 1) / every_ms;
+        if missed > 0 {
+            job.missed_count += missed;
+            job.last_missed_at = Some(now);
+        }
+    }
+}
+
 /// In-memory par-rt-db client for unit tests. See the
 /// [module docs](crate::in_memory) for the parity scope and deferred gaps.
 pub struct InMemoryRtDbClient {
@@ -554,6 +615,7 @@ impl InMemoryRtDbClient {
             detect_destructive_changes(prev, &schema)?;
             self.reject_revealing_deleted_rows(prev, &schema)?;
         }
+        reject_unfit_authorize(self.schema.as_ref(), &schema)?;
         self.schema = Some(schema.clone());
         for (name, def) in &schema.tables {
             self.tables.insert(name.clone(), def.clone());
@@ -2489,14 +2551,7 @@ impl InMemoryRtDbClient {
                                 Some(ms) => {
                                     j.due_at = now.saturating_add(ms);
                                     j.status = ScheduleStatus::Pending;
-                                    let delta = now - prev_due_at;
-                                    if ms > 0 && delta > 0 {
-                                        let missed = (delta - 1) / ms;
-                                        if missed > 0 {
-                                            j.missed_count += missed;
-                                            j.last_missed_at = Some(now);
-                                        }
-                                    }
+                                    count_missed_intervals(j, prev_due_at, ms, now);
                                 }
                                 None => {
                                     j.status = ScheduleStatus::Error;
@@ -2516,6 +2571,7 @@ impl InMemoryRtDbClient {
                         if kind == ScheduleKind::Interval
                             && let Some(ms) = every_ms
                         {
+                            count_missed_intervals(j, j.due_at, ms, now);
                             j.due_at = now.saturating_add(ms);
                         }
                     }

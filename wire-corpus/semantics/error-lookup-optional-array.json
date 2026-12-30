@@ -1,0 +1,50 @@
+{
+  "name": "error-lookup-optional-array",
+  "$comment": "A lookup accepts Id, Optional<Id> or Array<Id>; Optional<Array<Id>> is refused.",
+  "schema": {
+    "tables": {
+      "users": {
+        "fields": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "posts": {
+        "fields": {
+          "title": {
+            "type": "string"
+          },
+          "authorIds": {
+            "type": "optional",
+            "inner": {
+              "type": "array",
+              "element": {
+                "type": "id",
+                "table": "users"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "query": {
+      "table": "posts",
+      "lookups": [
+        {
+          "field": "authorIds",
+          "table": "users",
+          "as": "authors"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

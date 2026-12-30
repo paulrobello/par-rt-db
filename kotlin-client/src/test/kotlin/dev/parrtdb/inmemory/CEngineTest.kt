@@ -67,6 +67,18 @@ class CEngineTest {
     }
 
     @Test
+    fun failedIntervalFireCountsMissedWindows() {
+        val c = client()
+        val failing = Transaction(listOf(Step.Patch("items", "0".repeat(32), j("""{"n":2}"""))))
+        c.mutate(Transaction(listOf(Step.Schedule(ScheduleWhen.Interval(100), failing))))
+        c.tick(2_100)
+        val job = c.store.scheduledJobs.single()
+        assertEquals(ScheduleStatusMem.Error, job.status)
+        assertEquals(9L, job.missedCount)
+        assertEquals(2_100L, job.lastMissedAt)
+    }
+
+    @Test
     fun intervalJobRearmsAndCancelRemovesIt() {
         val c = client()
         val id = c.mutate(Transaction(listOf(Step.Schedule(ScheduleWhen.Interval(100), Transaction(listOf(ins("tick")))))))[0].scheduleId!!

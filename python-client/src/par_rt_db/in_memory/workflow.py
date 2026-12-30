@@ -34,6 +34,10 @@ from .store import (
     MAX_SIGNAL_PAYLOAD_BYTES as MAX_SIGNAL_PAYLOAD_BYTES,
 )
 from .store import (
+    MAX_SIGNAL_PAYLOAD_DEPTH,
+    _nests_deeper_than,
+)
+from .store import (
     _validate_workflow_spec as _validate_workflow_spec,
 )
 from .store import (
@@ -89,6 +93,11 @@ class _WorkflowEngine(_Core):
         naming both names when it waits on a different one. A payload over
         64 KiB serialized rejects ``BAD_REQUEST``."""
         if payload is not None:
+            if _nests_deeper_than(payload, MAX_SIGNAL_PAYLOAD_DEPTH):
+                raise RtDbError(
+                    ErrorCode.BAD_REQUEST,
+                    f"signal payload is nested deeper than {MAX_SIGNAL_PAYLOAD_DEPTH} levels",
+                )
             size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
             if size > MAX_SIGNAL_PAYLOAD_BYTES:
                 raise RtDbError(

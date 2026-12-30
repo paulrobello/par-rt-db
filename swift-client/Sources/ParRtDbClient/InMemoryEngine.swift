@@ -228,6 +228,7 @@ public final class InMemoryRtDbClient: MigrationStore {
         // search index that already existed before this push declared it,
         // before the (deliberately trgm-blind) destructive-change check.
         grandfatherTrgm(old: self.schema, next: &schema)
+        try rejectUnfitAuthorize(self.schema, schema)
         if let current = self.schema {
             try detectDestructiveChanges(current, schema)
             try rejectRevealingDeletedRows(current, schema)
@@ -292,10 +293,13 @@ public final class InMemoryRtDbClient: MigrationStore {
         var touched: Set<String> = []
         let tableSnap = snapshotTables()
         var reports: [DirectiveReport] = []
+        // Counter values a setDefault wrote; applied only when the migration commits.
+        var counterFloors: [String: Int64] = [:]
         do {
             for directive in request.directives {
                 let (report, table) = try applyMigrationDirective(&planned, directive, self)
                 reports.append(report)
+                noteCounterFloor(directive, planned, &counterFloors)
                 if let table {
                     touched.insert(table)
                 }
@@ -321,9 +325,30 @@ public final class InMemoryRtDbClient: MigrationStore {
             restoreTables(tableSnap)
             return MigrateResult(applied: false, schema: planned, directives: reports)
         }
+        advanceCounters(past: counterFloors)
         schema = planned
         notifySubs(touched)
         return MigrateResult(applied: true, schema: planned, directives: reports)
+    }
+
+    private func noteCounterFloor(
+        _ directive: Directive, _ planned: SchemaDef, _ floors: inout [String: Int64]
+    ) {
+        guard case let .setDefault(table, field, _) = directive,
+              planned.tables[table]?.autoIncrementField == field,
+              let store = tables[table] else { return }
+        for row in store.rows.values {
+            if case let .string(text)? = row.doc[field], let value = Int64(text), value > floors[table] ?? 0 {
+                floors[table] = value
+            }
+        }
+    }
+
+    private func advanceCounters(past floors: [String: Int64]) {
+        for (table, highest) in floors where highest < Int64.max {
+            guard let store = tables[table] else { continue }
+            store.autoIncrementNext = max(store.autoIncrementNext, highest + 1)
+        }
     }
 
     // MARK: Queries & transactions
@@ -348,6 +373,7 @@ public final class InMemoryRtDbClient: MigrationStore {
         _ txn: Transaction, idempotencyKey: String? = nil
     ) throws -> [StepResult] {
         let idempotencyKey = idempotencyKey.flatMap { $0.isEmpty ? nil : $0 }
+        try checkIdempotencyKeyLength(idempotencyKey)
         let fingerprint = try idempotencyKey.map { _ in try idempotencyFingerprint(txn) }
         if let idempotencyKey, let cached = idempotency[idempotencyKey] {
             guard cached.fingerprint == fingerprint else {
@@ -773,6 +799,7 @@ public final class InMemoryRtDbClient: MigrationStore {
     /// stays exclusively the no-signal state).
     public func signalWorkflow(_ id: String, name: String, payload: JSONValue? = nil) throws {
         if let payload {
+            try checkSignalPayloadDepth(payload)
             let encoded = try JSONEncoder().encode(payload)
             if encoded.count > InMemoryLimits.maxSignalPayloadBytes {
                 throw RtDbError(
@@ -969,6 +996,7 @@ public final class InMemoryRtDbClient: MigrationStore {
                 // Interval re-arms after a failure too — recurring kinds keep
                 // firing; only a one-shot records the error and stops.
                 if job.kind == .interval, let ms = job.everyMs {
+                    recordMissedIntervalWindows(on: job, prevDueAt: job.dueAt, now: now, everyMs: ms)
                     job.dueAt = now + ms
                 }
             }

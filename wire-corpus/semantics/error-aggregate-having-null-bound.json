@@ -1,0 +1,61 @@
+{
+  "name": "error-aggregate-having-null-bound",
+  "$comment": "A null having bound is an absent bound, so an entry of only nulls has none.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "status": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_status_order",
+            "fields": [
+              "status",
+              "order"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "status": "todo",
+      "order": 1
+    },
+    {
+      "status": "todo",
+      "order": 2
+    },
+    {
+      "status": "done",
+      "order": -3
+    }
+  ],
+  "op": {
+    "query": {
+      "table": "tasks",
+      "index": "by_status_order",
+      "aggregate": {
+        "op": "count",
+        "groupBy": true,
+        "having": {
+          "count": {
+            "gt": null
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

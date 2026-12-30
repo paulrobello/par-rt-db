@@ -37,10 +37,16 @@ public enum InMemoryLimits {
     /// `workflows::MAX_SIGNAL_PAYLOAD_BYTES`), enforced on delivery so every
     /// surface gets the same bound.
     static let maxSignalPayloadBytes = 64 * 1024
+    /// Nesting cap on a signal payload (server
+    /// `workflows::MAX_SIGNAL_PAYLOAD_DEPTH`).
+    static let maxSignalPayloadDepth = 100
     /// SEC-007: hard ceiling on `search.query`'s UTF-8 byte length (server
     /// `search::MAX_SEARCH_QUERY_BYTES`), enforced right after the
     /// not-empty check.
     public static let maxSearchQueryBytes = 4096
+    /// Longest accepted idempotency key, in UTF-8 bytes (server
+    /// `MAX_IDEMPOTENCY_KEY_BYTES`).
+    public static let maxIdempotencyKeyBytes = 256
 }
 
 /// SEC-104: total documents a txn could touch in the worst case (store.ts
@@ -165,4 +171,72 @@ final class CascadeContext {
     var touched: Set<String> = []
     /// Set when the row budget, not a restrict child, stopped the cascade.
     var overBudget = false
+}
+
+func checkIdempotencyKeyLength(_ key: String?) throws {
+    if let key, key.utf8.count > InMemoryLimits.maxIdempotencyKeyBytes {
+        throw RtDbError(
+            code: .badRequest,
+            message: "idempotencyKey exceeds the maximum of \(InMemoryLimits.maxIdempotencyKeyBytes) bytes"
+        )
+    }
+}
+
+private func nestsDeeper(_ value: JSONValue, than limit: Int) -> Bool {
+    let children: [JSONValue]
+    switch value {
+    case let .array(items): children = items
+    case let .object(map): children = Array(map.values)
+    default: return false
+    }
+    return limit == 0 || children.contains { nestsDeeper($0, than: limit - 1) }
+}
+
+func checkSignalPayloadDepth(_ payload: JSONValue) throws {
+    if nestsDeeper(payload, than: InMemoryLimits.maxSignalPayloadDepth) {
+        throw RtDbError(
+            code: .badRequest,
+            message: "signal payload is nested deeper than \(InMemoryLimits.maxSignalPayloadDepth) levels"
+        )
+    }
+}
+
+/// `node` with every principal marker replaced by a sample string.
+private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
+    switch node {
+    case let .array(items):
+        return .array(items.map(withSamplePrincipal))
+    case let .object(map):
+        if map.count == 1, map["$user"] != nil || map["$email"] != nil {
+            return .string("sample")
+        }
+        return .object(map.mapValues(withSamplePrincipal))
+    default:
+        return node
+    }
+}
+
+/// Refuses an `authorize` rule that does not fit its field types, which would
+/// fail every user's scan. A table whose rule and field types are unchanged is
+/// skipped, so a schema already holding such a rule can re-push.
+func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
+    for (name, table) in next.tables {
+        guard let rule = table.authorize else { continue }
+        let old = previous?.tables[name]
+        if old?.authorize == rule, old?.fields == table.fields {
+            continue
+        }
+        let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
+        let sampled = try JSONDecoder().decode(
+            FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
+        )
+        do {
+            try validateFilter(sampled, table)
+        } catch let error as RtDbError {
+            throw RtDbError(
+                code: .badRequest,
+                message: "authorize on table '\(name)' does not fit its fields: \(error.message)"
+            )
+        }
+    }
 }

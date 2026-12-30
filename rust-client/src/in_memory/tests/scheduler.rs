@@ -600,3 +600,23 @@ async fn failed_txn_rolls_back_cancel_schedule_step() {
         .expect("collect ok");
     assert_eq!(docs.len(), 1, "surviving job fired");
 }
+
+#[tokio::test]
+async fn failed_interval_fire_counts_missed_windows() {
+    let (mut c, _clock) = new_clock_client();
+    let failing = Mutation::new()
+        .patch("items", &"0".repeat(32), json!({"order": 1}))
+        .build();
+    c.schedule(
+        failing,
+        ScheduleWhen::Interval { every_ms: EVERY_MS },
+        false,
+    )
+    .expect("schedule ok");
+    let now = 1_700_000_000_000_i64 + EVERY_MS * 10;
+    c.tick(Some(now));
+    let info = &c.list_schedules()[0];
+    assert_eq!(info.status, ScheduleStatus::Error);
+    assert_eq!(info.missed_count, 8);
+    assert_eq!(info.last_missed_at, Some(now));
+}

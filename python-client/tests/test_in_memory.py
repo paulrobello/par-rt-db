@@ -49,24 +49,39 @@ def _id_of(res: StepResult) -> str:
     return str(res.model_dump()["id"])
 
 
-def _test_schema() -> Any:
+def _test_schema(*, vector: bool = False) -> Any:
     """The ``items`` schema mirrored from the Rust/TS harnesses."""
     return (
         Schema.builder()
         .table(
             "items",
             lambda tb: (
-                tb.field("name", t.string())
-                .field("status", t.string())
-                .field("order", t.number())
-                .field("note", t.optional(t.string()))
-                .index("by_name", ["name"])
-                .index("by_status", ["status"])
-                .index("by_status_and_order", ["status", "order"])
-                # Not in the Rust/TS `items` fixtures — the search-terminal
-                # tests need a real search surface (the shared prologue rejects
-                # btree names for both modes, as the server does).
-                .search_index("search_name", ["name"])
+                (
+                    tb.field("name", t.string())
+                    .field("status", t.string())
+                    .field("order", t.number())
+                    .field("note", t.optional(t.string()))
+                    .index("by_name", ["name"])
+                    .index("by_status", ["status"])
+                    .index("by_status_and_order", ["status", "order"])
+                    # Not in the Rust/TS `items` fixtures — the search-terminal
+                    # tests need a real search surface (the shared prologue rejects
+                    # btree names for both modes, as the server does).
+                    .search_index("search_name", ["name"])
+                )
+                if not vector
+                else (
+                    tb.field("name", t.string())
+                    .field("status", t.string())
+                    .field("order", t.number())
+                    .field("note", t.optional(t.string()))
+                    .field("embedding", t.optional(t.vector(2)))
+                    .index("by_name", ["name"])
+                    .index("by_status", ["status"])
+                    .index("by_status_and_order", ["status", "order"])
+                    .search_index("search_name", ["name"])
+                    .vector_index("vec", "embedding", 2)
+                )
             ),
         )
         .build()
@@ -1117,6 +1132,27 @@ def _new_search_client() -> InMemoryRtDbClient:
     return c
 
 
+def _notes_vector_schema() -> Any:
+    """The ``notes`` schema of ``_new_search_client`` plus a vector index."""
+    return (
+        Schema.builder()
+        .table(
+            "notes",
+            lambda tb: (
+                tb.field("title", t.string())
+                .field("body", t.string())
+                .field("status", t.string())
+                .field("embedding", t.optional(t.vector(2)))
+                .search_index("search_all", ["title", "body"])
+                .trgm()
+                .index("by_status", ["status"])
+                .vector_index("vec", "embedding", 2)
+            ),
+        )
+        .build()
+    )
+
+
 def _seed_trgm_rows(c: InMemoryRtDbClient) -> None:
     # Four notes; trgm scores for query "conv" (len 4) annotated per row —
     # score = 4 / len(matching field), max across the index's two fields:
@@ -1464,6 +1500,7 @@ def test_vector_search_filter_narrows_the_candidate_set() -> None:
     from par_rt_db.wire import FilterExpr
 
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)  # a/todo/2, b/todo/1, c/done/3
     flt = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "status", "value": "todo"})
     docs = c.run_query(
@@ -1495,6 +1532,7 @@ def test_vector_search_filter_rejects_unknown_field() -> None:
     from par_rt_db.wire import FilterExpr
 
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)
     flt = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "nope", "value": 1})
     with pytest.raises(RtDbError) as ei:
@@ -1670,6 +1708,7 @@ def test_vector_search_paginate_bounds_the_pool_by_limit() -> None:
     # candidate set ordered by the tie-breakers (created_at desc, id desc) and
     # cut to `limit` — `numItems` then slices that pool into pages.
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)  # a, b, c inserted in that order (created_at ascends)
 
     def q(cursor: str | None, n: int, limit: int = 5) -> Query:
@@ -1705,6 +1744,7 @@ def test_vector_search_paginate_applies_the_terminal_filter() -> None:
     from par_rt_db.wire import FilterExpr
 
     c = _new_client()
+    c.push_schema(_test_schema(vector=True))
     _seed_query_rows(c)  # a/todo, b/todo, c/done
     flt = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "status", "value": "todo"})
     page = c.run_query(
@@ -1722,6 +1762,7 @@ def test_hybrid_search_paginate_returns_an_empty_page() -> None:
     # paginated hybridSearch is an empty PAGE with no cursor to mint.
     c = _new_search_client()
     _seed_ranked_notes(c)
+    c.push_schema(_notes_vector_schema())
     page = c.run_query(
         TableQuery("notes").hybrid_search("task", [1.0, 0.0], limit=5).paginate(num_items=2).build()
     )
@@ -3002,6 +3043,18 @@ def test_tick_interval_re_arms_from_the_fire_time_and_fires_again() -> None:
     assert len(c.run_query(TableQuery("items").build())) == 2
 
 
+def test_tick_failed_interval_fire_counts_missed_windows() -> None:
+    c, clock = _new_clock_client()
+    failing = Mutation.builder().patch("items", "0" * 32, {"order": 1}).build()
+    c.schedule(failing, _when.validate_python({"type": "interval", "everyMs": 5_000}))
+    clock[0] += 50_000
+    c.tick()
+    info = c.list_schedules()[0]
+    assert info.status == "error"
+    assert info.missed_count == 8
+    assert info.last_missed_at == clock[0]
+
+
 def test_tick_interval_skips_missed_windows_on_a_big_clock_jump() -> None:
     every = 5_000
     c, clock = _new_clock_client()
@@ -3906,6 +3959,24 @@ def _wf_signal_error(c: Any, wid: str, name: str) -> RtDbError:
     return ei.value
 
 
+def _nested(depth: int) -> Any:
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_signal_payload_depth_is_capped_at_100_levels() -> None:
+    c, _clock = _new_clock_client()
+    wid = c.start_workflow(_wf("deep", [_wf_wait_step("approve")]))
+    c.tick()
+    with pytest.raises(RtDbError) as ei:
+        c.signal_workflow(wid, "approve", {"a": _nested(100)})
+    assert ei.value.code is ErrorCode.BAD_REQUEST
+    assert ei.value.message == "signal payload is nested deeper than 100 levels"
+    assert c.signal_workflow(wid, "approve", _nested(100)) is True
+
+
 def test_await_signal_parks_delivers_and_advances_with_payload() -> None:
     c, clock = _new_clock_client()
     wid = c.start_workflow(
@@ -4561,3 +4632,15 @@ def test_soft_delete_stays_while_deleted_rows_exist() -> None:
         RtDbError, match="cannot remove softDelete from table 't': it holds deleted rows"
     ):
         client.push_schema(plain)
+
+
+@pytest.mark.parametrize("value", ["x", {"$user": True}, {"$email": True}])
+def test_push_schema_refuses_an_authorize_rule_that_does_not_fit(value: Any) -> None:
+    from par_rt_db.wire import FilterExpr
+
+    rule = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "n", "value": value})
+    schema = Schema.builder().table("docs", lambda tb: tb.field("n", t.number()).authorize(rule))
+    with pytest.raises(RtDbError) as ei:
+        InMemoryRtDbClient().push_schema(schema.build())
+    assert ei.value.code is ErrorCode.BAD_REQUEST
+    assert ei.value.message.startswith("authorize on table 'docs' does not fit its fields: ")

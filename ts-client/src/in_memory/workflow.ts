@@ -192,6 +192,15 @@ const NEVER_DUE = Number.MAX_SAFE_INTEGER;
  * `workflows::MAX_SIGNAL_PAYLOAD_BYTES` (64 KiB). */
 export const MAX_SIGNAL_PAYLOAD_BYTES = 64 * 1024;
 
+/** Nesting cap on a signal payload (arrays and objects), mirrors server
+ * `workflows::MAX_SIGNAL_PAYLOAD_DEPTH`. */
+export const MAX_SIGNAL_PAYLOAD_DEPTH = 100;
+
+export function nestsDeeperThan(value: unknown, limit: number): boolean {
+  if (value === null || typeof value !== "object") return false;
+  return limit === 0 || Object.values(value).some((inner) => nestsDeeperThan(inner, limit - 1));
+}
+
 /** FM-29: a stored workflow run in the in-memory harness. Field names mirror
  * the server's `workflows` table columns; `sleepUntil` is always set (the
  * column is NOT NULL server-side — insert computes the initial gate, later

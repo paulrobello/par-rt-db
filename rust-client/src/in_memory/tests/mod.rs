@@ -83,6 +83,30 @@ fn new_client() -> InMemoryRtDbClient {
     client
 }
 
+/// `new_client` with a vector index added to `items`.
+fn vector_client() -> InMemoryRtDbClient {
+    let mut client = new_client();
+    let mut schema = test_schema();
+    let items = schema.tables.get_mut("items").expect("items table present");
+    items.fields.insert(
+        "embedding".into(),
+        FieldType::optional(FieldType::vector(3)),
+    );
+    items.indexes.push(crate::schema::IndexDef {
+        name: "by_embedding".into(),
+        fields: vec!["embedding".into()],
+        search: false,
+        vector: Some(crate::schema::VectorIndexSpec {
+            dimensions: 3,
+            filter_fields: Vec::new(),
+            metric: Default::default(),
+        }),
+        ..items.indexes[0].clone()
+    });
+    client.push_schema(&schema).expect("additive vector push");
+    client
+}
+
 // ---- query: get / collect ----------------------------------------
 
 /// Mirrors TS `seed` (`ts-client/tests/in_memory.test.ts:134-142`): insert

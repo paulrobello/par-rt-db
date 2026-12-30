@@ -136,7 +136,7 @@ impl InMemoryRtDbClient {
         // over-approximation the ts/python clients use; result order is
         // unspecified (no ranking) so callers compare as a set.
         if let Some(hybrid) = &q.hybrid_search {
-            return self.execute_hybrid_search_terminal(q, hybrid, eq, has_range);
+            return self.execute_hybrid_search_terminal(q, hybrid, table_def, eq, has_range);
         }
 
         // `search` terminal — cascade mirror of server `execute_query`.
@@ -326,6 +326,20 @@ impl InMemoryRtDbClient {
     ) -> Result<Value, RtDbError> {
         // Peer-rejection now runs once, up front, in `execute_query`'s call
         // to `check_query_combinations` — see the ENH-028 phase 2 note there.
+        let (name, dimensions) = require_vector_index(table_def, &vector.index)?;
+        require_dimensions(
+            "vectorSearch",
+            vector.vector.len(),
+            "index",
+            name,
+            dimensions,
+        )?;
+        if !(1..=VECTOR_SEARCH_MAX_LIMIT).contains(&vector.limit) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("vectorSearch limit must be 1..={VECTOR_SEARCH_MAX_LIMIT}"),
+            ));
+        }
         if let Some(filter) = &vector.filter {
             validate_filter(filter, table_def)?;
         }
@@ -371,12 +385,14 @@ impl InMemoryRtDbClient {
         &self,
         q: &Query,
         hybrid: &crate::wire::HybridSearchQuery,
+        table_def: &TableDef,
         _eq: &[Value],
         _has_range: bool,
     ) -> Result<Value, RtDbError> {
         // Peer-rejection now runs once, up front, in `execute_query`'s call
         // to `check_query_combinations` — see the ENH-028 phase 2 note there.
         validate_query_text("hybridSearch", &hybrid.query)?;
+        check_hybrid_vector(table_def, hybrid)?;
         if let Some(pag) = &q.paginate {
             // ENH-030. There is no in-memory ts_rank + distance fusion, so
             // there is no fused score to page by and no honest ordering to
@@ -698,6 +714,82 @@ impl InMemoryRtDbClient {
             .collect();
         Ok(Value::Array(out))
     }
+}
+
+const VECTOR_SEARCH_MAX_LIMIT: u32 = 256;
+
+/// The named vector index of `table_def`, with its dimension count.
+fn require_vector_index<'a>(
+    table_def: &'a TableDef,
+    name: &str,
+) -> Result<(&'a str, u32), RtDbError> {
+    table_def
+        .indexes
+        .iter()
+        .filter(|index| index.name == name)
+        .find_map(|index| {
+            let spec = index.vector.as_ref()?;
+            Some((index.name.as_str(), spec.dimensions))
+        })
+        .ok_or_else(|| {
+            RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("vector index '{name}' not found"),
+            )
+        })
+}
+
+/// The server's query-vector length check; `terminal` and `noun` are its wording.
+fn require_dimensions(
+    terminal: &str,
+    length: usize,
+    noun: &str,
+    name: &str,
+    dimensions: u32,
+) -> Result<(), RtDbError> {
+    if length == dimensions as usize {
+        return Ok(());
+    }
+    Err(RtDbError::new(
+        ErrorCode::BadRequest,
+        format!("{terminal} vector length {length} != {noun} '{name}' dimensions {dimensions}"),
+    ))
+}
+
+fn check_hybrid_vector(
+    table_def: &TableDef,
+    hybrid: &crate::wire::HybridSearchQuery,
+) -> Result<(), RtDbError> {
+    let (name, dimensions) = match &hybrid.vector_index {
+        Some(name) => require_vector_index(table_def, name)?,
+        None => table_def
+            .indexes
+            .iter()
+            .find_map(|index| {
+                let spec = index.vector.as_ref()?;
+                Some((index.name.as_str(), spec.dimensions))
+            })
+            .ok_or_else(|| {
+                RtDbError::new(
+                    ErrorCode::BadRequest,
+                    "hybrid search requires both a search index and a vector index on the table",
+                )
+            })?,
+    };
+    require_dimensions(
+        "hybridSearch",
+        hybrid.vector.len(),
+        "vector index",
+        name,
+        dimensions,
+    )?;
+    if hybrid.limit as usize > MAX_TAKE {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("hybridSearch limit exceeds maximum of {MAX_TAKE}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The text checks `search` and `hybridSearch` share; `terminal` opens the

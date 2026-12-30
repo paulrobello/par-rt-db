@@ -1,0 +1,62 @@
+{
+  "name": "idempotency-key-at-max-bytes",
+  "$comment": "A key of exactly 256 UTF-8 bytes is valid and replays.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "title": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_order",
+            "fields": [
+              "order"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "idempotencyKey": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+    "priorTxn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "tasks",
+          "doc": {
+            "title": "second",
+            "order": 1
+          }
+        }
+      ]
+    },
+    "txn": {
+      "steps": [
+        {
+          "op": "insert",
+          "table": "tasks",
+          "doc": {
+            "title": "second",
+            "order": 1
+          }
+        }
+      ]
+    }
+  },
+  "expect": "$prior",
+  "then": {
+    "query": {
+      "table": "tasks",
+      "count": true
+    },
+    "expect": 1
+  }
+}

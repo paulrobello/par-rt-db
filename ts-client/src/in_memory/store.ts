@@ -87,6 +87,8 @@ import {
   dueAtFor,
   MAX_EVERY_MS,
   MAX_SIGNAL_PAYLOAD_BYTES,
+  MAX_SIGNAL_PAYLOAD_DEPTH,
+  nestsDeeperThan,
   MAX_STEPS,
   type ScheduledJob,
   toScheduleInfo,
@@ -101,6 +103,8 @@ import {
 export { InMemoryAdminClient } from "./admin_view.js";
 export { PresenceRooms } from "./presence.js";
 export { MAX_EVERY_MS, MAX_STEPS } from "./workflow.js";
+
+const MAX_IDEMPOTENCY_KEY_BYTES = 256;
 
 /** Normalizes any {@link UploadInput} to `Uint8Array` for hashing/storage.
  *  The in-memory harness is not a real transport, so streaming inputs are
@@ -294,6 +298,59 @@ function diffCanonical(value: unknown, q: QueryJson): string {
   return canonical(q.fields === undefined ? value : stripVersionForDiff(value, q));
 }
 
+/** Adds the whole interval windows between `prevDueAt` and `now` to the job's
+ * missed count. */
+function countMissedIntervals(
+  job: { kind: string; everyMs?: number; missedCount: number; lastMissedAt?: number },
+  prevDueAt: number,
+  now: number,
+): void {
+  if (job.kind !== "interval" || job.everyMs === undefined || now <= prevDueAt) return;
+  const missed = Math.floor((now - prevDueAt - 1) / job.everyMs);
+  if (missed > 0) {
+    job.missedCount += missed;
+    job.lastMissedAt = now;
+  }
+}
+
+/** `node` with every principal marker replaced by a sample string. */
+function withSamplePrincipal(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withSamplePrincipal);
+  if (node === null || typeof node !== "object") return node;
+  const entries = Object.entries(node);
+  const [first] = entries;
+  if (entries.length === 1 && (first?.[0] === "$user" || first?.[0] === "$email")) {
+    return "sample";
+  }
+  return Object.fromEntries(entries.map(([k, v]) => [k, withSamplePrincipal(v)]));
+}
+
+/** Refuses an `authorize` rule that does not fit its field types, which would
+ * fail every user's scan. A table whose rule and field types are unchanged is
+ * skipped, so a schema already holding such a rule can re-push. */
+function rejectUnfitAuthorize(previous: SchemaJson | undefined, next: SchemaJson): void {
+  for (const [name, table] of Object.entries(next.tables)) {
+    const old = previous?.tables[name];
+    if (
+      !table.authorize ||
+      (old &&
+        canonical(old.authorize ?? null) === canonical(table.authorize) &&
+        canonical(old.fields) === canonical(table.fields))
+    ) {
+      continue;
+    }
+    try {
+      validateFilter(withSamplePrincipal(table.authorize) as FilterExpr, table);
+    } catch (e) {
+      if (!(e instanceof RtDbError)) throw e;
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `authorize on table '${name}' does not fit its fields: ${e.message}`,
+      );
+    }
+  }
+}
+
 /**
  * In-memory par-rt-db client for unit tests. No network, no Postgres; mirrors
  * server DSL/step-result/system-field semantics. See the file-level doc for the
@@ -384,6 +441,7 @@ export class InMemoryRtDbClient {
     // search index that already existed before this push declared it,
     // before the (deliberately trgm-blind) destructive-change check.
     grandfatherTrgm(this.schema ?? undefined, next);
+    rejectUnfitAuthorize(this.schema ?? undefined, next);
     if (this.schema) {
       detectDestructiveChanges(this.schema, next);
       this.rejectRevealingDeletedRows(this.schema, next);
@@ -441,6 +499,8 @@ export class InMemoryRtDbClient {
     const touched = new Set<string>();
     const tableSnap = this.snapshotTables();
     const reports: DirectiveReportJson[] = [];
+    // Counter values a setDefault wrote; applied only when the migration commits.
+    const counterFloors = new Map<string, bigint>();
     try {
       for (const d of req.directives) {
         const { report, table } = applyMigrationDirective(planned, d, {
@@ -449,6 +509,9 @@ export class InMemoryRtDbClient {
         });
         reports.push(report);
         if (table) touched.add(table);
+        if (d.op === "setDefault" && planned.tables[d.table]?.autoIncrementField === d.field) {
+          counterFloors.set(d.table, this.highestStored(d.table, d.field));
+        }
       }
       // ENH-028: directive folding must not be able to invalidate a computed
       // entry — e.g. `changeType` retyping a computed field so its
@@ -466,9 +529,24 @@ export class InMemoryRtDbClient {
       this.restoreTables(tableSnap);
       return { applied: false, schema: planned, directives: reports };
     }
+    for (const [table, highest] of counterFloors) {
+      if (highest > (this.autoCounters.get(table) ?? 0n)) this.autoCounters.set(table, highest);
+    }
     this.schema = planned;
     this.notifySubs(touched);
     return { applied: true, schema: planned, directives: reports };
+  }
+
+  /** The highest counter value stored in `field`, or 0. */
+  private highestStored(table: string, field: string): bigint {
+    let highest = 0n;
+    for (const row of this.rowsFor(table).values()) {
+      const value = row.doc[field];
+      if (typeof value === "string" && /^\d+$/.test(value) && BigInt(value) > highest) {
+        highest = BigInt(value);
+      }
+    }
+    return highest;
   }
 
   /** One-shot query — same shape as {@link RtDbHttpClient.query}. */
@@ -488,6 +566,15 @@ export class InMemoryRtDbClient {
     },
   ): Promise<StepResult[]> {
     const idempotencyKey = opts?.idempotencyKey ?? opts?.mutId;
+    if (
+      idempotencyKey &&
+      new TextEncoder().encode(idempotencyKey).length > MAX_IDEMPOTENCY_KEY_BYTES
+    ) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `idempotencyKey exceeds the maximum of ${MAX_IDEMPOTENCY_KEY_BYTES} bytes`,
+      );
+    }
     // JS has one number type, so `1` and `1.0` already share a canonical form.
     const fingerprint = idempotencyKey ? canonical(withRetryDefaults(txn)) : "";
     if (idempotencyKey) {
@@ -799,6 +886,12 @@ export class InMemoryRtDbClient {
    * a delivery (undefined stays exclusively the no-signal state). */
   async signalWorkflow(id: string, name: string, payload?: unknown): Promise<boolean> {
     if (payload !== undefined) {
+      if (nestsDeeperThan(payload, MAX_SIGNAL_PAYLOAD_DEPTH)) {
+        throw new RtDbError(
+          "BAD_REQUEST",
+          `signal payload is nested deeper than ${MAX_SIGNAL_PAYLOAD_DEPTH} levels`,
+        );
+      }
       const size = new TextEncoder().encode(JSON.stringify(payload)).length;
       if (size > MAX_SIGNAL_PAYLOAD_BYTES) {
         throw new RtDbError(
@@ -974,16 +1067,7 @@ export class InMemoryRtDbClient {
           // cron, which this harness approximates on a fixed CRON_STEP_MS).
           const stepMs =
             job.kind === "interval" && job.everyMs !== undefined ? job.everyMs : CRON_STEP_MS;
-          if (job.kind === "interval" && job.everyMs !== undefined) {
-            const delta = now - prevDueAt;
-            if (delta > 0) {
-              const missed = Math.floor((delta - 1) / job.everyMs);
-              if (missed > 0) {
-                job.missedCount += missed;
-                job.lastMissedAt = now;
-              }
-            }
-          }
+          countMissedIntervals(job, prevDueAt, now);
           job.dueAt = now + stepMs;
           job.status = "pending";
         }
@@ -993,6 +1077,7 @@ export class InMemoryRtDbClient {
         if (job.kind === "cron") {
           job.dueAt = now + CRON_STEP_MS;
         } else if (job.kind === "interval" && job.everyMs !== undefined) {
+          countMissedIntervals(job, job.dueAt, now);
           job.dueAt = now + job.everyMs;
         }
       }

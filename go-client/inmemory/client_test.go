@@ -5,6 +5,7 @@ package inmemory
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,6 +123,29 @@ func TestSchedulerIntervalReArms(t *testing.T) {
 	}
 	if bad == nil {
 		t.Fatal("failed fire not recorded")
+	}
+}
+
+func TestSchedulerFailedIntervalFireCountsMissedWindows(t *testing.T) {
+	var clock int64 = 1000
+	c := New(Options{Now: func() int64 { return clock }})
+	if err := c.PushSchema(testSchema()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Mutate(context.Background(), wire.Transaction{Steps: []wire.Step{wire.StepSchedule{
+		When: wire.WhenInterval{EveryMs: 100},
+		Txn: wire.Transaction{Steps: []wire.Step{wire.StepPatch{
+			Table: "items", ID: strings.Repeat("0", 32), Fields: docObj("order", 1),
+		}}},
+	}}}, "")
+	if err != nil {
+		t.Fatalf("schedule interval: %v", err)
+	}
+	clock = 2100
+	c.Tick(clock)
+	job := c.store.scheduledJobs[0]
+	if job.Status != ScheduleStatusError || job.MissedCount != 9 || job.LastMissedAt == nil {
+		t.Fatalf("status %v, missed %d", job.Status, job.MissedCount)
 	}
 }
 

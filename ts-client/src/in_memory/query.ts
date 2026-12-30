@@ -600,7 +600,7 @@ function executeUnprojected(
   }
 
   if (q.hybridSearch !== undefined) {
-    return executeHybridSearchTerminal(q, q.hybridSearch.query, eq, hasRange);
+    return executeHybridSearchTerminal(q, q.hybridSearch, tableDef, eq, hasRange);
   }
 
   if (q.search !== undefined) {
@@ -894,6 +894,30 @@ function executeGetTerminal(
   return row && row.deletedAt === undefined ? mergeDoc(row) : null;
 }
 
+const VECTOR_SEARCH_MAX_LIMIT = 256;
+
+function requireVectorIndex(tableDef: TableJson, name: string): IndexJson {
+  const found = tableDef.indexes?.find((i) => i.name === name && i.vector);
+  if (!found) throw new RtDbError("BAD_REQUEST", `vector index '${name}' not found`);
+  return found;
+}
+
+/** The server's query-vector length check; `terminal` and `noun` are its wording. */
+function requireDimensions(
+  terminal: string,
+  vector: number[],
+  index: IndexJson,
+  noun: string,
+): void {
+  const dimensions = index.vector?.dimensions;
+  if (vector.length !== dimensions) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `${terminal} vector length ${vector.length} != ${noun} '${index.name}' dimensions ${dimensions}`,
+    );
+  }
+}
+
 /** `vectorSearch` terminal: filter-narrowed candidates (in-memory does not
  *  rank by vector distance), optionally paged by `paginate` (ENH-030). */
 function executeVectorSearchTerminal(
@@ -922,9 +946,10 @@ function executeVectorSearchTerminal(
   }
   // biome-ignore lint/style/noNonNullAssertion: dispatcher only calls this under q.vectorSearch !== undefined
   const vs = q.vectorSearch!;
-  const vectorDef = tableDef.indexes?.find((i) => i.name === vs.index && i.vector);
-  if (!vectorDef) {
-    throw new RtDbError("BAD_REQUEST", `vector index '${vs.index}' not found`);
+  const vectorDef = requireVectorIndex(tableDef, vs.index);
+  requireDimensions("vectorSearch", vs.vector, vectorDef, "index");
+  if (vs.limit < 1 || vs.limit > VECTOR_SEARCH_MAX_LIMIT) {
+    throw new RtDbError("BAD_REQUEST", `vectorSearch limit must be 1..=${VECTOR_SEARCH_MAX_LIMIT}`);
   }
   // Validate the vector-search-level filter against declared fields once
   // (mirrors server `compile_filter` composed into the vector WHERE) via the
@@ -965,7 +990,7 @@ function executeVectorSearchTerminal(
       validateCursor: validateTiebreakCursorValues,
     });
   }
-  return pool.map((row) => row.doc);
+  return pool.map(mergeDoc);
 }
 
 /** The text checks `search` and `hybridSearch` share; `terminal` opens the
@@ -990,7 +1015,8 @@ function validateQueryText(terminal: string, text: string): void {
  *  vector distance fusion). */
 function executeHybridSearchTerminal(
   q: QueryJson,
-  text: string,
+  hs: NonNullable<QueryJson["hybridSearch"]>,
+  tableDef: TableJson,
   eq: unknown[],
   hasRange: boolean,
 ): unknown {
@@ -1011,7 +1037,21 @@ function executeHybridSearchTerminal(
   ) {
     throw new RtDbError("BAD_REQUEST", "hybridSearch cannot be combined with any other terminal");
   }
-  validateQueryText("hybridSearch", text);
+  validateQueryText("hybridSearch", hs.query);
+  const vectorIndex =
+    hs.vectorIndex !== undefined && hs.vectorIndex !== null
+      ? requireVectorIndex(tableDef, hs.vectorIndex)
+      : tableDef.indexes?.find((i) => i.vector);
+  if (!vectorIndex) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      "hybrid search requires both a search index and a vector index on the table",
+    );
+  }
+  requireDimensions("hybridSearch", hs.vector, vectorIndex, "vector index");
+  if (hs.limit > MAX_TAKE) {
+    throw new RtDbError("BAD_REQUEST", `hybridSearch limit exceeds maximum of ${MAX_TAKE}`);
+  }
   // No in-memory hybrid ranking; return an empty result rather than silently
   // misranking by falling through to the collect path.
   if (q.paginate !== undefined) {
@@ -1331,6 +1371,9 @@ function planAggregate(
   const needsField = ops.some(([, aggregateOp]) => aggregateOp !== "count");
   // `count` aggregates rows, not a field — it consumes no aggregate index
   const legacy = op !== undefined && aggregates === undefined && !Array.isArray(groupBy);
+  if (Array.isArray(groupBy) && groupBy.length === 0) {
+    throw new RtDbError("BAD_REQUEST", "aggregate groupBy list must not be empty");
+  }
   const groupFields =
     groupBy === true ? [indexDef?.fields[eqLen]] : Array.isArray(groupBy) ? groupBy : [];
   if (groupFields.some((field) => field === undefined)) {
@@ -1410,7 +1453,7 @@ function validateHaving(
     if (!found) {
       throw new RtDbError("BAD_REQUEST", `aggregate having references unknown aggregate '${name}'`);
     }
-    if (!HAVING_BOUNDS.some((bound) => cmp[bound] !== undefined)) {
+    if (!HAVING_BOUNDS.some((bound) => cmp[bound] != null)) {
       throw new RtDbError("BAD_REQUEST", `aggregate having '${name}' needs at least one bound`);
     }
     if (found[1] !== "count" && (aggregateField === null || !isNumeric(aggregateField))) {
@@ -1431,12 +1474,12 @@ function havingKeeps(
     const n = Number(cell);
     if (Number.isNaN(n)) return false;
     return (
-      (cmp.eq === undefined || n === cmp.eq) &&
-      (cmp.ne === undefined || n !== cmp.ne) &&
-      (cmp.gt === undefined || n > cmp.gt) &&
-      (cmp.gte === undefined || n >= cmp.gte) &&
-      (cmp.lt === undefined || n < cmp.lt) &&
-      (cmp.lte === undefined || n <= cmp.lte)
+      (cmp.eq == null || n === cmp.eq) &&
+      (cmp.ne == null || n !== cmp.ne) &&
+      (cmp.gt == null || n > cmp.gt) &&
+      (cmp.gte == null || n >= cmp.gte) &&
+      (cmp.lt == null || n < cmp.lt) &&
+      (cmp.lte == null || n <= cmp.lte)
     );
   });
 }

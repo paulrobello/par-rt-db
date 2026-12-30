@@ -90,7 +90,7 @@ func executeQuery(s *Store, q *wire.Query, table *TableDef) (wire.JSONValue, err
 		return executeVectorSearchTerminal(s, q, q.VectorSearch, table)
 	}
 	if q.HybridSearch != nil {
-		return executeHybridSearchTerminal(s, q, q.HybridSearch)
+		return executeHybridSearchTerminal(s, q, q.HybridSearch, table)
 	}
 	if q.Search != nil {
 		return executeSearchTerminal(s, q, q.Search, table)
@@ -587,10 +587,7 @@ func validateLookups(s *Store, q *wire.Query, table *TableDef) ([]string, error)
 				"lookup field '"+lk.Field+"' is not declared on table '"+q.Table+"'")
 		}
 		inner := &ty
-		if inner.Kind == "optional" {
-			inner = inner.Inner
-		}
-		if inner.Kind == "array" {
+		if inner.Kind == "optional" || inner.Kind == "array" {
 			inner = inner.Inner
 		}
 		if inner.Kind != "id" {
@@ -1171,11 +1168,7 @@ func numericValue(v wire.JSONValue, pg PgType) float64 {
 // Validation has already pinned the field to one of the three accepted
 // shapes.
 func isArrayLookup(ty *FieldType) bool {
-	inner := ty
-	if inner.Kind == "optional" {
-		inner = inner.Inner
-	}
-	return inner.Kind == "array"
+	return ty.Kind == "array"
 }
 
 // expandLookups is the execute-time expansion (mirror of server

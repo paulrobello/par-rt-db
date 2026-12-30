@@ -63,6 +63,7 @@ from ..schema import (
 )
 from ..wire import (
     AuthedUser,
+    FilterExpr,
     PresenceMember,
     ScheduleInfo,
     StepOutcome,
@@ -84,6 +85,7 @@ from .value_expr import (
 
 #: Maximum number of steps in a single transaction (mirrors the server cap).
 MAX_STEPS = 1024
+MAX_IDEMPOTENCY_KEY_BYTES = 256
 #: Maximum number of steps in one workflow spec (mirrors
 #: ``server/src/workflows.rs::MAX_WORKFLOW_STEPS``).
 MAX_WORKFLOW_STEPS = 64
@@ -123,6 +125,18 @@ MAX_EVERY_MS = 365 * 24 * 60 * 60 * 1000
 #: ``signal_workflow`` before any run lookup — the same first-check position
 #: the server's ``deliver_signal`` uses.
 MAX_SIGNAL_PAYLOAD_BYTES = 64 * 1024
+
+#: Nesting cap on a signal payload (mirrors
+#: ``server/src/workflows.rs::MAX_SIGNAL_PAYLOAD_DEPTH``).
+MAX_SIGNAL_PAYLOAD_DEPTH = 100
+
+
+def _nests_deeper_than(value: Any, limit: int) -> bool:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if not isinstance(value, (list, tuple)):
+        return False
+    return limit == 0 or any(_nests_deeper_than(inner, limit - 1) for inner in value)
 
 
 def _json_structurally_equal(left: Any, right: Any) -> bool:
@@ -617,6 +631,41 @@ class PresenceTestHandle:
 
     def __exit__(self, *exc: object) -> None:
         self._alive[0] = False
+
+
+def _with_sample_principal(node: Any) -> Any:
+    """``node`` with every principal marker replaced by a sample string."""
+    if isinstance(node, list):
+        return [_with_sample_principal(v) for v in node]
+    if isinstance(node, dict):
+        if len(node) == 1 and next(iter(node)) in ("$user", "$email"):
+            return "sample"
+        return {k: _with_sample_principal(v) for k, v in node.items()}
+    return node
+
+
+def _reject_unfit_authorize(previous: SchemaDef | None, schema: SchemaDef) -> None:
+    """Refuses an ``authorize`` rule that does not fit its field types, which
+    would fail every user's scan. A table whose rule and field types are
+    unchanged is skipped, so a schema already holding such a rule can re-push."""
+    # Imported here: ``validate`` imports this module.
+    from .validate import _validate_filter
+
+    adapter: TypeAdapter[FilterExpr] = TypeAdapter(FilterExpr)
+    for name, table in schema.tables.items():
+        old = previous.tables.get(name) if previous is not None else None
+        if table.authorize is None or (
+            old is not None and old.authorize == table.authorize and old.fields == table.fields
+        ):
+            continue
+        raw = adapter.dump_python(table.authorize, mode="json", by_alias=True)
+        try:
+            _validate_filter(adapter.validate_python(_with_sample_principal(raw)), table)
+        except RtDbError as err:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"authorize on table '{name}' does not fit its fields: {err.message}",
+            ) from err
 
 
 @dataclass
@@ -1732,6 +1781,7 @@ class _InMemoryStoreCore:
         # static-kind fit, authorize interplay) — `BAD_REQUEST` on the same
         # rules as the server's push path.
         _validate_computed(schema)
+        _reject_unfit_authorize(self._schema, schema)
         # FM-37: mirror `ddl::apply_sequence` — when a table's declaration is
         # newly added or changed, reposition its counter so the next stamp is
         # strictly past every stored value of the new field AND strictly past
@@ -1787,6 +1837,11 @@ class _InMemoryStoreCore:
         raises ``IDEMPOTENCY_MISMATCH``. On any step error the whole txn rolls
         back atomically and reactive subscriptions see nothing."""
         mut_id = mut_id or None  # the server treats "" as no key
+        if mut_id is not None and len(mut_id.encode("utf-8")) > MAX_IDEMPOTENCY_KEY_BYTES:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"idempotencyKey exceeds the maximum of {MAX_IDEMPOTENCY_KEY_BYTES} bytes",
+            )
         fingerprint = "" if mut_id is None else _idempotency_fingerprint(txn)
         if mut_id is not None:
             cached = self._idempotency.get(mut_id)

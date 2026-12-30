@@ -1373,6 +1373,17 @@ describe("InMemoryRtDbClient — schedules", () => {
     expect(info.dueAt).toBe(BASE + 6500); // re-armed from the fire time
   });
 
+  it("a failed interval fire counts its missed windows too", async () => {
+    const { c, setNow } = newClockClient();
+    setNow(BASE);
+    const failing = mutation().patch("items", "0".repeat(32), { order: 1 }).build();
+    const { id } = await c.schedule(failing, { type: "interval", everyMs: 1000 });
+    setNow(BASE + 5500);
+    c.tick();
+    const info = (await c.listSchedules()).find((s) => s.id === id) as ScheduleInfo;
+    expect(info).toMatchObject({ status: "error", missedCount: 4, lastMissedAt: BASE + 5500 });
+  });
+
   it("pause halts an interval job; resume shifts its dueAt from the resume point", async () => {
     const { c, setNow } = newClockClient();
     setNow(BASE);
@@ -1925,11 +1936,11 @@ describe("validateFilter: SEC-126 kind-mismatch rejection", () => {
     expect(() => validateFilter({ op: "in", field: "title", values: ["a", 5] }, table)).toThrow(
       /eq value must be a string/,
     );
-    // RT-002: an int64 decimal string is a legal kind, so mixed kinds are
-    // what the server's same-type rule rejects here.
-    expect(() => validateFilter({ op: "in", field: "bigJsonb", values: [1, "2"] }, table)).toThrow(
-      /in filter values must all be the same type/,
-    );
+    // RT-002: a number and an int64 decimal string are both legal int64 kinds,
+    // and the server accepts them mixed in one list.
+    expect(() =>
+      validateFilter({ op: "in", field: "bigJsonb", values: [1, "2"] }, table),
+    ).not.toThrow();
   });
 
   it("int64 kinds are consistent across indexed and non-indexed paths (RT-002)", () => {
@@ -4629,5 +4640,90 @@ describe("InMemoryRtDbClient — int64 ttl default", () => {
 
   it("caps a number field at the int64 maximum too", async () => {
     await expect(stamped("number")).resolves.toBe(2 ** 63);
+  });
+});
+
+describe("InMemoryRtDbClient — vectorSearch system fields", () => {
+  const vectorSchema = defineSchema({
+    docs: defineTable({ name: t.string(), v: t.vector(2) }).vectorIndex("ve", "v", 2),
+  });
+  const vectorSearch = { index: "ve", vector: [1, 0], limit: 5 };
+
+  function seeded(): InMemoryRtDbClient {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(vectorSchema);
+    c.mutate(
+      mutation()
+        .insert("docs", { name: "a", v: [1, 0] })
+        .build(),
+    );
+    return c;
+  }
+
+  const systemFields = {
+    _id: expect.any(String),
+    _creationTime: expect.any(Number),
+    _version: 1,
+  };
+
+  it("returns _id, _creationTime and _version on an unpaginated hit", async () => {
+    const hits = await seeded().query({ json: { table: "docs", vectorSearch } });
+    expect(hits).toEqual([{ name: "a", v: [1, 0], ...systemFields }]);
+  });
+
+  it("returns them on a paginated hit", async () => {
+    const page = (await seeded().query({
+      json: { table: "docs", vectorSearch, paginate: { numItems: 5 } },
+    })) as PaginatedResultJson;
+    expect(page.docs).toEqual([{ name: "a", v: [1, 0], ...systemFields }]);
+  });
+});
+
+describe("InMemoryRtDbClient — push checks authorize against field types", () => {
+  const withRule = (value: unknown) =>
+    ({
+      tables: {
+        docs: {
+          fields: { n: { type: "number" } },
+          indexes: [],
+          authorize: { op: "eq", field: "n", value },
+        },
+      },
+    }) as never;
+
+  it.each(["x", { $user: true }, { $email: true }])("refuses %j on a number field", (value) => {
+    expect(() => new InMemoryRtDbClient().pushSchema(withRule(value))).toThrow(
+      /authorize on table 'docs' does not fit its fields: .*'n'/,
+    );
+  });
+
+  it("accepts a rule that fits", () => {
+    expect(() => new InMemoryRtDbClient().pushSchema(withRule(1))).not.toThrow();
+  });
+});
+
+describe("InMemoryRtDbClient — setDefault on the auto-increment field", () => {
+  const before = defineSchema({ docs: defineTable({ name: t.string() }) });
+  const after = defineSchema({
+    docs: defineTable({ name: t.string(), no: t.int64() }).autoIncrementField("no"),
+  });
+
+  async function nextNumber(dryRun: boolean): Promise<unknown> {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(before);
+    await c.mutate(mutation().insert("docs", { name: "a" }).build());
+    c.pushSchema(after);
+    c.migrate({ ...new Migration().setDefault("docs", "no", "40").build(), dryRun });
+    await c.mutate(mutation().insert("docs", { name: "b" }).build());
+    const docs = (await c.query({ json: { table: "docs" } })) as Array<Record<string, unknown>>;
+    return docs.find((d) => d.name === "b")?.no;
+  }
+
+  it("advances the counter past the written value", async () => {
+    expect(await nextNumber(false)).toBe("41");
+  });
+
+  it("leaves the counter alone on a dry run", async () => {
+    expect(await nextNumber(true)).toBe("1");
   });
 });
