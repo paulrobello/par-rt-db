@@ -338,7 +338,14 @@ async fn rt670_sweep_does_not_keep_an_idle_database_from_being_reclaimed() {
         .await
         .expect("mutate");
 
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert_eq!(wake(&state, &[&db]).await, 0);
-    assert_eq!(state.realtime.committers.reclaim_idle_once().await, 1);
+    // Woken far more often than the idle threshold: a sweep that refreshed the
+    // clock would keep the database forever. The server's own reclaimer runs
+    // too, so this looks at the outcome and not at which pass caused it.
+    let reclaimed = wait_until(Duration::from_secs(60), || async {
+        assert_eq!(wake(&state, &[&db]).await, 0);
+        state.realtime.committers.reclaim_idle_once().await;
+        !state.realtime.committers.is_spawned(&db).await
+    })
+    .await;
+    assert!(reclaimed, "the wake sweep keeps an idle database alive");
 }
