@@ -409,6 +409,32 @@ pub async fn publish_write_set(pool: &PgPool, instance_id: &str, db: &str, write
     }
 }
 
+/// Ask every peer to re-run all its subscriptions on `db`, best-effort. For a
+/// commit that has no write set to publish, such as an import.
+pub async fn publish_invalidate_all(pool: &PgPool, instance_id: &str, db: &str) {
+    let payload = WriteSetNotifyPayload {
+        instance_id: instance_id.to_string(),
+        db: db.to_string(),
+        write_set: WriteSet::default(),
+        all: true,
+    };
+    let json = match serde_json::to_string(&payload) {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::warn!(db = %db, error = %e, "notify: invalidation failed to serialize; skipping");
+            return;
+        }
+    };
+    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(WRITE_SET_CHANNEL)
+        .bind(&json)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(db = %db, error = %e, "notify: invalidate-all pg_notify failed (best-effort)");
+    }
+}
+
 /// Publish that `db` was deleted (multi-instance only), best-effort: the
 /// scheduler's own "database removed" exit covers a lost notification.
 pub async fn publish_db_dropped(pool: &PgPool, instance_id: &str, db: &str) {

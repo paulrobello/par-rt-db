@@ -211,8 +211,23 @@ pub(super) async fn import_db(
     let mut lines = snapshot::jsonl_lines(body.into_data_stream());
     match snapshot::import_lines(&state.pool, &params.db, &mut lines, &quotas).await {
         Ok(applied) => {
-            state.schemas.put(&params.db, applied).await;
+            state.schemas.put(&params.db, applied.clone()).await;
             announce_schema(&state, &params.db).await;
+            // The import commits outside the committer, so nothing else
+            // re-runs the live queries already open on the empty target.
+            state
+                .realtime
+                .subs
+                .refan(&state.pool, &params.db, &applied)
+                .await;
+            if state.config.multi_instance.enabled {
+                crate::notify::publish_invalidate_all(
+                    &state.pool,
+                    &state.runtime.instance_id,
+                    &params.db,
+                )
+                .await;
+            }
             Ok(Json(OkResponse { ok: true }))
         }
         Err(err) => {
