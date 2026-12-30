@@ -1570,8 +1570,8 @@ async fn enh021_image_transform_works_on_chunked_blob() -> anyhow::Result<()> {
 }
 
 /// ENH-021 #8: existing 206 / Content-Range / 416 semantics are unchanged on
-/// a chunked-layout blob. This pins RFC 7233 compliance through the new
-/// chunk-aware `get_range` path: a mid-file Range on a chunked blob must
+/// a chunked-layout blob. This pins RFC 7233 compliance on the chunked
+/// serve path: a mid-file Range on a chunked blob must
 /// return 206 with the exact slice, and an out-of-bounds Range must return
 /// 416 with the correct `*/total` Content-Range. (The existing
 /// `range_request_returns_206_partial_content` and friends cover the legacy
