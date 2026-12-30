@@ -6362,3 +6362,28 @@ async fn partial_index_on_any_field_accepts_rows_of_another_kind() -> anyhow::Re
     assert_eq!(err.code, ErrorCode::Conflict);
     Ok(())
 }
+
+// r1-sql-schema-17
+#[tokio::test]
+async fn distinct_over_int64_orders_as_numbers() -> anyhow::Result<()> {
+    let (pool, db, schema) = adv_db(serde_json::json!({"tables":{"a":{
+        "fields":{"k":{"type":"optional","inner":{"type":"int64"}}},
+        "indexes":[{"name":"by_k","fields":["k"]}]}}}))
+    .await;
+    for k in ["10", "-1", "100", "2", "9", "2"] {
+        adv_insert(&pool, &db, &schema, serde_json::json!({"k":k})).await?;
+    }
+    adv_insert(&pool, &db, &schema, serde_json::json!({})).await?;
+    let res = adv_query(
+        &pool,
+        &db,
+        &schema,
+        serde_json::json!({"table":"a","index":"by_k","distinct":true}),
+    )
+    .await?;
+    assert_eq!(
+        serde_json::to_value(&res)?,
+        serde_json::json!(["-1", "2", "9", "10", "100", null])
+    );
+    Ok(())
+}

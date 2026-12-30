@@ -532,12 +532,13 @@ fn compile_distinct_terminal(
     // An int64 field projects through the same decimal-string wire
     // convention as aggregate sum/min/max (`OP(col)::text`): a raw jsonb
     // number loses precision past 2^53 in every JS/double client (RT-014).
+    // It is ordered and capped on the column itself, so it sorts as a number.
     let field_is_int64 = table_def
         .fields
         .get(field_name)
         .is_some_and(is_int64_index_field);
     let projection = if field_is_int64 {
-        format!("to_jsonb(\"{col}\"::text)")
+        format!("\"{col}\"")
     } else {
         format!("to_jsonb(\"{col}\")")
     };
@@ -548,6 +549,10 @@ fn compile_distinct_terminal(
         sql.push_str(&where_conditions.join(" AND "));
     }
     sql.push_str(&format!(" ORDER BY v LIMIT ${limit_placeholder}"));
+    if field_is_int64 {
+        // `s.v`, because a bare `v` here would name the text output column.
+        sql = format!("SELECT to_jsonb(s.v::text) AS v FROM ({sql}) s ORDER BY s.v");
+    }
     let mut all = Vec::with_capacity(binds.len() + range_binds.len() + filter_binds.len() + 1);
     all.extend(binds);
     all.extend(range_binds);
