@@ -989,3 +989,14 @@ struct ComputedFieldTests {
         #expect(valueText(.double(number)) == text)
     }
 }
+
+@Test func fieldTextIsThatOfTheStoredForm() throws {
+    let cases: [(JSONValue, String)] = [
+        (.double(1e16), "10000000000000000"), (.double(1.5e17), "150000000000000000"),
+        (.double(-1e17), "-100000000000000000"), (.double(1e20), "1e+20"), (.double(5.0), "5"),
+        (.double(-0.0), "0"), (.array([.double(1e17)]), "[100000000000000000]")
+    ]
+    for (stored, text) in cases {
+        #expect(try evalValueExpr(.field(field: "n"), ["n": stored], 0, [:]) == .string(text))
+    }
+}

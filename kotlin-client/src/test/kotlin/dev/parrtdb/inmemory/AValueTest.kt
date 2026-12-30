@@ -7,6 +7,7 @@ import dev.parrtdb.wire.ValueExpr
 import dev.parrtdb.wire.WireJson
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -219,6 +220,20 @@ class AValueTest {
         for ((input, want) in cases) {
             assertEquals(want, valueText(j(input)), input)
             assertEquals("[$want]", valueText(j("[$input]")), input)
+        }
+    }
+
+    @Test
+    fun fieldTextIsThatOfTheStoredForm() {
+        val cases =
+            mapOf(
+                "1e16" to "10000000000000000", "1.5e+17" to "150000000000000000", "-1e17" to "-100000000000000000",
+                "100000000000000000" to "100000000000000000", "1e20" to "1e+20", "5.0" to "5", "-0.0" to "0",
+                "[1e17]" to "[100000000000000000]",
+            )
+        for ((input, want) in cases) {
+            val got = evalValueExpr(ValueExpr.Field("n"), obj("""{"n":$input}"""), 0, emptyMap())
+            assertEquals(want, (got as JsonPrimitive).content, input)
         }
     }
 }

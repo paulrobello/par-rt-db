@@ -179,3 +179,20 @@ func TestFractionTextFollowsTheServer(t *testing.T) {
 		}
 	}
 }
+
+func TestFieldTextIsThatOfTheStoredForm(t *testing.T) {
+	for in, want := range map[string]string{
+		"1e16": "10000000000000000", "1.5e+17": "150000000000000000", "-1e17": "-100000000000000000",
+		"100000000000000000": "100000000000000000", "1e20": "1e+20", "5.0": "5", "-0.0": "0",
+		"[1e17]": "[100000000000000000]",
+	} {
+		value, err := wire.UnmarshalJSON([]byte(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := EvalValueExpr(wire.ValueField{Field: "n"}, wire.Object{"n": value}, 0, nil)
+		if err != nil || got != wire.String(want) {
+			t.Errorf("%s: got %v (%v), want %s", in, got, err, want)
+		}
+	}
+}

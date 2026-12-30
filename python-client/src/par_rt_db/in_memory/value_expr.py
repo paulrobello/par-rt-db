@@ -123,6 +123,24 @@ def _compact_json(v: Any) -> str:
     return json.dumps(v, separators=(",", ":"))
 
 
+def stored_form(v: Any) -> Any:
+    """A stored value as jsonb gives it back: ``-0.0`` reads as ``0.0``, and a
+    float of magnitude 1e16 or more whose decimal text fits i64 or u64 reads as
+    that integer. Arithmetic results are not stored values and keep their form."""
+    if isinstance(v, float):
+        if v == 0.0:
+            return 0.0
+        if 1e16 <= abs(v) < 2.0**64:
+            n = int(Decimal(repr(v)))
+            return n if -(2**63) <= n < 2**64 else v
+        return v
+    if isinstance(v, list):
+        return [stored_form(x) for x in v]
+    if isinstance(v, dict):
+        return {k: stored_form(x) for k, x in v.items()}
+    return v
+
+
 def to_numeric(v: Any) -> float | None:
     """JSON value → float for the arithmetic nodes. ``None`` means SQL NULL
     (JSON ``null`` — propagation, not an error). Numbers yield their float;
@@ -219,7 +237,7 @@ def eval_value_expr(
     needed. Returns a JSON value (``None`` for a null result)."""
     match ve:
         case _ValueField(field=name):
-            return to_text(doc.get(name))
+            return to_text(stored_form(doc.get(name)))
         case _ValueLiteral(value=v):
             return deepcopy(v)
         case _ValueConcat(parts=parts):

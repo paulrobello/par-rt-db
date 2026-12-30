@@ -193,30 +193,68 @@ func valueText(v wire.JSONValue) (string, bool) {
 		}
 		return "false", true
 	default:
-		text, ok := compactJSON(numberForms(v))
+		text, ok := compactJSON(numberForms(v, false))
 		return text, ok
 	}
 }
 
-// numberForms rewrites every number with a fraction inside arrays and objects
-// into the server's text; integral literals stay as they are spelled.
-func numberForms(v wire.JSONValue) wire.JSONValue {
+// fieldText is valueText of a stored value as jsonb gives it back: -0.0 reads
+// as 0, and a number of magnitude 1e16 or more that fits i64 or u64 reads as
+// that integer. Arithmetic results are not stored values and keep their form.
+func fieldText(v wire.JSONValue) (string, bool) {
 	switch t := v.(type) {
 	case wire.Number:
-		if f := jsonNumberF64(t); f != math.Trunc(f) {
+		if text, ok := largeIntegerText(t); ok {
+			return text, true
+		}
+	case wire.Array, wire.Object:
+		return compactJSON(numberForms(v, true))
+	}
+	return valueText(v)
+}
+
+func largeIntegerText(n wire.Number) (string, bool) {
+	f := jsonNumberF64(n)
+	if math.Abs(f) < 1e16 {
+		return "", false
+	}
+	text := string(n)
+	if strings.ContainsAny(text, ".eE") {
+		text = strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	if _, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return text, true
+	}
+	_, err := strconv.ParseUint(text, 10, 64)
+	return text, err == nil
+}
+
+// numberForms rewrites the numbers inside arrays and objects into the server's
+// text; other integral literals stay as they are spelled.
+func numberForms(v wire.JSONValue, stored bool) wire.JSONValue {
+	switch t := v.(type) {
+	case wire.Number:
+		f := jsonNumberF64(t)
+		if text, ok := largeIntegerText(t); stored && ok {
+			return wire.Number(text)
+		}
+		if stored && f == 0 {
+			return wire.Number(strings.TrimPrefix(string(t), "-"))
+		}
+		if f != math.Trunc(f) {
 			return wire.Number(jsNumberString(f))
 		}
 		return t
 	case wire.Array:
 		out := make(wire.Array, len(t))
 		for i, item := range t {
-			out[i] = numberForms(item)
+			out[i] = numberForms(item, stored)
 		}
 		return out
 	case wire.Object:
 		out := make(wire.Object, len(t))
 		for k, item := range t {
-			out[k] = numberForms(item)
+			out[k] = numberForms(item, stored)
 		}
 		return out
 	default:
@@ -346,7 +384,7 @@ func EvalValueExpr(ve wire.ValueExpr, doc wire.Object, nowMs int64, fields map[s
 	switch e := ve.(type) {
 	case wire.ValueField:
 		if v, ok := doc[e.Field]; ok {
-			if text, ok := valueText(v); ok {
+			if text, ok := fieldText(v); ok {
 				return wire.String(text), nil
 			}
 		}

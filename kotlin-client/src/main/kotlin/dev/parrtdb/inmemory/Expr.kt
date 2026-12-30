@@ -254,20 +254,42 @@ fun valueText(v: JsonElement?): String? =
         strOf(v) != null -> strOf(v)
         numOf(v) != null -> jsonNumberText(v)
         boolOf(v) != null -> if (boolOf(v) == true) "true" else "false"
-        else -> compactJson(numberForms(v))
+        else -> compactJson(numberForms(v, false))
     }
 
-/** Rewrites every number with a fraction inside arrays and objects into the server's text. */
-private fun numberForms(v: JsonElement): JsonElement =
+/**
+ * [valueText] of a stored value as jsonb gives it back: -0.0 reads as 0, and a number of magnitude
+ * 1e16 or more that fits i64 or u64 reads as that integer. Arithmetic results keep their form.
+ */
+internal fun fieldText(v: JsonElement?): String? =
     when {
-        v is JsonArray -> JsonArray(v.map { numberForms(it) })
-        v is JsonObject -> JsonObject(v.mapValues { numberForms(it.value) })
-        numOf(v) != null -> {
-            val f = jsonNumberF64(v)
-            if (f != Math.floor(f)) jsonNum(jsNumberString(f)) else v
-        }
+        v is JsonArray || v is JsonObject -> compactJson(numberForms(v, true))
+        else -> numOf(v)?.let { largeIntegerText(it) } ?: valueText(v)
+    }
+
+private fun largeIntegerText(n: JsonPrimitive): String? {
+    val f = jsonNumberF64(n)
+    if (f.isInfinite() || Math.abs(f) < 1e16) return null
+    val spelled = n.content
+    val text =
+        if (spelled.any { it in ".eE" }) BigDecimal(java.lang.Double.toString(f)).toBigInteger().toString() else spelled
+    return text.takeIf { parseI64(it) != null || it.toULongOrNull() != null }
+}
+
+/** Rewrites the numbers inside arrays and objects into the server's text. */
+private fun numberForms(v: JsonElement, stored: Boolean): JsonElement {
+    if (v is JsonArray) return JsonArray(v.map { numberForms(it, stored) })
+    if (v is JsonObject) return JsonObject(v.mapValues { numberForms(it.value, stored) })
+    val n = numOf(v) ?: return v
+    val f = jsonNumberF64(n)
+    val large = if (stored) largeIntegerText(n) else null
+    return when {
+        large != null -> jsonNum(large)
+        stored && f == 0.0 -> jsonNum(n.content.removePrefix("-"))
+        f != Math.floor(f) -> jsonNum(jsNumberString(f))
         else -> v
     }
+}
 
 private class NumRes(val value: Double?, val err: RtDbException?) {
     val nullProp: Boolean get() = value == null && err == null
@@ -352,7 +374,7 @@ fun evalValueExpr(ve: ValueExpr, doc: JsonObject, nowMs: Long, fields: Map<Strin
     }
 
     return when (ve) {
-        is ValueExpr.Field -> doc[ve.field]?.let { valueText(it) }?.let { jsonStr(it) } ?: JsonNull
+        is ValueExpr.Field -> doc[ve.field]?.let { fieldText(it) }?.let { jsonStr(it) } ?: JsonNull
         is ValueExpr.Literal -> ve.value
         is ValueExpr.Concat -> {
             val sb = StringBuilder()
