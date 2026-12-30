@@ -433,6 +433,14 @@ pub async fn publish_schema_changed(pool: &PgPool, instance_id: &str, db: &str) 
 /// enough not to spin during an outage.
 const LISTENER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Quiet time on a LISTEN connection before it is probed. A connection that
+/// goes silent without a close (dead peer, dropped NAT entry) never errors on
+/// its own, so only a round trip finds it.
+const LISTENER_IDLE_PROBE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long that round trip may take before the connection counts as lost.
+const LISTENER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What differs between the cross-replica LISTEN loops. [`run_pg_listener`]
 /// owns connecting, LISTENing, reconnecting, and the readiness/metric hooks
 /// (including the connected state behind `rtdb_listener_*` and `/healthz`,
@@ -505,12 +513,28 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
             mark_listener_ready(own_instance_id, channel);
         }
         loop {
-            match listener.try_recv().await {
-                Ok(Some(notification)) => handler.on_notification(notification).await,
-                Ok(None) => break,
-                Err(e) => {
+            match tokio::time::timeout(LISTENER_IDLE_PROBE, listener.try_recv()).await {
+                Ok(Ok(Some(notification))) => handler.on_notification(notification).await,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
                     tracing::warn!(error = %e, "{name} listener: recv failed");
                     break;
+                }
+                // Notifications arriving during the probe are buffered and
+                // returned by the next `try_recv`.
+                Err(_) => {
+                    let probe = sqlx::query("SELECT 1").execute(&mut listener);
+                    match tokio::time::timeout(LISTENER_PROBE_TIMEOUT, probe).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "{name} listener: probe failed");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("{name} listener: probe got no answer");
+                            break;
+                        }
+                    }
                 }
             }
         }
