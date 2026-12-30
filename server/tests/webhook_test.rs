@@ -1349,3 +1349,49 @@ async fn a_refused_delivery_fails_at_the_sixth_attempt() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+const PROXY_CHILD: &str = "RTDB_WEBHOOK_PROXY_TEST";
+
+/// Runs only in the process spawned by
+/// `a_delivery_ignores_the_proxy_environment`, which sets the proxy variables.
+#[tokio::test]
+async fn proxy_env_child() -> anyhow::Result<()> {
+    if std::env::var(PROXY_CHILD).is_err() {
+        return Ok(());
+    }
+    // An ordinary client goes through the proxy: the environment is live.
+    reqwest::get("http://rtdb.invalid/control").await?;
+    after_one_more_attempt("http://rtdb.invalid/hook", 0).await?;
+    Ok(())
+}
+
+// r2-storage-hooks-2-05: a proxy would resolve the target itself, past the
+// connect-time address check. A child process, because the variables are
+// process-global.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_ignores_the_proxy_environment() -> anyhow::Result<()> {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    let proxy = Router::new().fallback(move |uri: axum::http::Uri| async move {
+        log.lock().await.push(uri.to_string());
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(axum::serve(listener, proxy).into_future());
+
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    child
+        .args(["--exact", "webhook_test::proxy_env_child"])
+        .env(PROXY_CHILD, "1")
+        .env("http_proxy", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url);
+    for var in ["HTTP_PROXY", "NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+        child.env_remove(var);
+    }
+    let output = tokio::task::spawn_blocking(move || child.output()).await??;
+    assert!(output.status.success(), "{output:?}");
+
+    assert_eq!(*seen.lock().await, ["http://rtdb.invalid/control"]);
+    Ok(())
+}

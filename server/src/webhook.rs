@@ -1166,12 +1166,14 @@ pub async fn deliver_row_with_overlap_for_test(
 /// delivery's `last_error` (via the `Ok(resp) if resp.status().is_success()`
 /// arm) closes that path without a per-redirect denylist (SEC-001). The
 /// [`WebhookDnsResolver`] closes the SEC-114 residual: reqwest no longer does
-/// an independent unvetted resolution at connect time.
+/// an independent unvetted resolution at connect time. Proxy variables are
+/// ignored: a proxy resolves the target itself, past that resolver.
 fn build_delivery_client() -> Result<reqwest::Client, RtDbError> {
     reqwest::Client::builder()
         .timeout(DELIVERY_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(WebhookDnsResolver))
+        .no_proxy()
         .build()
         .map_err(|e| {
             tracing::error!(error = %e, "failed to build webhook HTTP client");
