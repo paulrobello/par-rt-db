@@ -270,6 +270,21 @@ fn spawn_listeners(
             deps.instance_id.clone(),
             deps.metrics.clone(),
         ));
+        // Not `spawn`: the task watches the token itself, so that a stop
+        // never cuts a beat short.
+        let heartbeat = quota::SubHeartbeat::new(
+            deps.quotas.sub_registry().clone(),
+            deps.subs.clone(),
+            deps.instance_id.clone(),
+        );
+        // At most 60 s: a longer TTL would let a live row pass the registry's
+        // stale window.
+        let interval = Duration::from_secs(config.quota_cache_ttl_secs.clamp(1, 60));
+        background.track_graceful(tokio::spawn(heartbeat.run(
+            pool.clone(),
+            interval,
+            background.token.clone(),
+        )));
         // ARC-201: cross-replica hot-config coherence. Same shape as the
         // schema listener — reads the rtdb_config row and swaps the local
         // ArcSwap only; performs NO write and NO committer interaction.

@@ -10,6 +10,9 @@
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
 
 use crate::db::now_ms;
 use crate::error::RtDbError;
@@ -266,11 +269,10 @@ impl UsageCache {
 }
 
 /// Window after which another instance's registry row stops counting toward
-/// the global subscription cap. The per-db quota warmer heartbeats every
-/// `quota_cache_ttl_secs` (default 60 s) for any db that still has a committer,
-/// and a db with live subscriptions is never idle-reclaimed, so a healthy
-/// replica refreshes well inside this window; a dead replica's row ages out
-/// of the sums instead of pinning its count forever.
+/// the global subscription cap. [`SubHeartbeat::run`] beats at least every
+/// 60 s on every replica, owner or not, so a healthy replica refreshes well
+/// inside this window. A dead replica's row ages
+/// out of the sums instead of pinning its count forever.
 const SUB_REGISTRY_STALE_MS: i64 = 180_000;
 
 /// Rows this much older than the stale window are garbage (a dead instance's
@@ -408,11 +410,9 @@ impl SubRegistry {
     }
 }
 
-/// The per-db heartbeat the quota warmer beats on every tick under
-/// multi-instance: rewrites this replica's registry row from the in-memory
-/// local count and runs the stale-row GC. Lives on the warmer because a db
-/// with live subscriptions is never idle-reclaimed — the loop is guaranteed
-/// alive exactly while the row needs refreshing.
+/// Rewrites this replica's registry rows from the in-memory local counts.
+/// Multi-instance only: one task per process ([`SubHeartbeat::run`]), because
+/// a replica holds subscriptions for databases it runs no pollers for.
 pub struct SubHeartbeat {
     registry: Arc<SubRegistry>,
     subs: Arc<crate::subs::SubscriptionManager>,
@@ -437,6 +437,11 @@ impl SubHeartbeat {
     /// row (which ages out of other replicas' sums via the stale window
     /// rather than pinning a wrong count).
     pub async fn beat(&self, pool: &PgPool, db: &str) {
+        self.publish_local(pool, db).await;
+        self.gc(pool).await;
+    }
+
+    async fn publish_local(&self, pool: &PgPool, db: &str) {
         let local = self.subs.count_for_db(db).await;
         if let Err(e) = self
             .registry
@@ -445,8 +450,40 @@ impl SubHeartbeat {
         {
             tracing::warn!(db = %db, error = %e, "sub_registry: heartbeat publish failed");
         }
+    }
+
+    async fn gc(&self, pool: &PgPool) {
         if let Err(e) = self.registry.gc(pool).await {
-            tracing::warn!(db = %db, error = %e, "sub_registry: heartbeat gc failed");
+            tracing::warn!(error = %e, "sub_registry: heartbeat gc failed");
+        }
+    }
+
+    /// Beats every `interval` for each database with a subscription shard,
+    /// empty shards included so that a count that fell to 0 is published.
+    pub(crate) async fn run(self, pool: PgPool, interval: Duration, token: CancellationToken) {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = token.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let dbs = match crate::db::list_databases(&pool).await {
+                Ok(dbs) => dbs,
+                Err(e) => {
+                    tracing::warn!(error = %e, "sub_registry: heartbeat could not list databases");
+                    continue;
+                }
+            };
+            for db in dbs {
+                if token.is_cancelled() {
+                    break;
+                }
+                if self.subs.has_db(&db).await {
+                    self.publish_local(&pool, &db).await;
+                }
+            }
+            self.gc(&pool).await;
         }
     }
 }
