@@ -1021,10 +1021,11 @@ pub struct ProviderIdentity<'a> {
 ///    after the upgrade links; every later login matches at step (1).
 /// 3. Otherwise a new row is inserted.
 ///
-/// A UNIQUE violation on the final write — the email already linked to a
-/// *different* account, or a concurrent login racing past the checks — is
-/// mapped to a deliberate conflict per `id.conflict_style` rather than leaked
-/// as a 500.
+/// A UNIQUE violation on a write is first taken to be a concurrent sign-in that
+/// got there between the reads and the write: the whole resolution runs once
+/// more in a new transaction, which finds or links the winner's row. A second
+/// violation is a real conflict (the email belongs to a *different* account)
+/// and is mapped per `id.conflict_style` rather than leaked as a 500.
 pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<String, RtDbError> {
     // Only `github_id` is a non-text column (bigint); the value still arrives
     // as `&str` (the plan's struct shape), so it is cast explicitly rather
@@ -1035,17 +1036,6 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
     } else {
         ""
     };
-    // RT-047: `users.login` doubles as the GitHub handle (`github_login`
-    // pairs it with `github_id`), so only GitHub may rewrite it on an account
-    // that has GitHub linked.
-    let login_set = |param: &str| {
-        if id.provider_id_column == PROVIDER_COL_GITHUB_ID {
-            format!("login = {param}")
-        } else {
-            format!("login = CASE WHEN github_id IS NULL THEN {param} ELSE login END")
-        }
-    };
-
     let email = validate_email(id.email)?;
     let email = email.as_str();
     let login = Some(sanitize_profile_text(id.login))
@@ -1057,6 +1047,49 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
         .map(sanitize_profile_text)
         .filter(|n| !n.is_empty());
     let display_name = display_name.as_deref();
+
+    let account = Account {
+        id: &id,
+        cast,
+        login,
+        email,
+        display_name,
+    };
+    let result = match resolve_once(pool, &account).await {
+        Err(err) if is_unique_violation(&err) => resolve_once(pool, &account).await,
+        result => result,
+    };
+    result.map_err(|e| map_conflict(e, id.conflict_style))
+}
+
+/// The sanitized values one `resolve_user` call writes.
+struct Account<'a> {
+    id: &'a ProviderIdentity<'a>,
+    cast: &'static str,
+    login: &'a str,
+    email: &'a str,
+    display_name: Option<&'a str>,
+}
+
+/// One pass of the three resolution steps in its own transaction.
+async fn resolve_once(pool: &PgPool, account: &Account<'_>) -> Result<String, sqlx::Error> {
+    let Account {
+        id,
+        cast,
+        login,
+        email,
+        display_name,
+    } = *account;
+    // RT-047: `users.login` doubles as the GitHub handle (`github_login`
+    // pairs it with `github_id`), so only GitHub may rewrite it on an account
+    // that has GitHub linked.
+    let login_set = |param: &str| {
+        if id.provider_id_column == PROVIDER_COL_GITHUB_ID {
+            format!("login = {param}")
+        } else {
+            format!("login = CASE WHEN github_id IS NULL THEN {param} ELSE login END")
+        }
+    };
 
     let mut tx = pool.begin().await?;
 
@@ -1082,8 +1115,7 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
             .bind(display_name)
             .bind(&row_id)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| map_conflict(e, id.conflict_style))?;
+            .await?;
         tx.commit().await?;
         return Ok(row_id);
     }
@@ -1127,10 +1159,16 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
         .bind(display_name)
         .bind(now)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| map_conflict(e, id.conflict_style))?;
+        .await?;
     tx.commit().await?;
     Ok(row_id)
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
+    )
 }
 
 /// Maps a Postgres unique-violation (`23505`) from a `resolve_user` write to
@@ -1138,11 +1176,7 @@ pub async fn resolve_user(pool: &PgPool, id: ProviderIdentity<'_>) -> Result<Str
 /// other database error passes through as the usual internal-error mapping
 /// (logged, never leaked).
 fn map_conflict(err: sqlx::Error, style: ConflictStyle) -> RtDbError {
-    let is_unique_violation = matches!(
-        &err,
-        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
-    );
-    if !is_unique_violation {
+    if !is_unique_violation(&err) {
         return RtDbError::from(err);
     }
     match style {
@@ -1404,6 +1438,55 @@ mod resolve_user_tests {
         let (_, row_email, _, row_sub, _) = user_row(&pool, &victim_id).await;
         assert_eq!(row_email, victim_email);
         assert_eq!(row_sub, None, "the victim row stays unlinked");
+    }
+
+    /// First sign-ins of one new identity that overlap all resolve to one user.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_first_sign_ins_resolve_to_one_user() {
+        let pool = users_pool().await;
+        for _ in 0..40 {
+            let sub = uniq("sub");
+            let email = format!("{}@resolve-user-test.example", uniq("overlap"));
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    let (pool, sub, email) = (pool.clone(), sub.clone(), email.clone());
+                    tokio::spawn(async move {
+                        resolve_user(&pool, apple_identity(&sub, "login", &email)).await
+                    })
+                })
+                .collect();
+            let mut ids = std::collections::BTreeSet::new();
+            for task in tasks {
+                ids.insert(task.await.expect("join").expect("no conflict"));
+            }
+            assert_eq!(ids.len(), 1, "one identity, one account");
+        }
+    }
+
+    /// Two providers with one verified email, at once: the loser of the insert
+    /// links to the winner's account.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_first_sign_ins_of_two_providers_link_one_account() {
+        let pool = users_pool().await;
+        for _ in 0..40 {
+            let email = format!("{}@resolve-user-test.example", uniq("two"));
+            let tasks: Vec<_> = [PROVIDER_COL_APPLE_SUB, PROVIDER_COL_GOOGLE_SUB]
+                .into_iter()
+                .map(|column| {
+                    let (pool, email, sub) = (pool.clone(), email.clone(), uniq("sub"));
+                    tokio::spawn(async move {
+                        let mut identity = apple_identity(&sub, "login", &email);
+                        identity.provider_id_column = column;
+                        resolve_user(&pool, identity).await
+                    })
+                })
+                .collect();
+            let mut ids = std::collections::BTreeSet::new();
+            for task in tasks {
+                ids.insert(task.await.expect("join").expect("no conflict"));
+            }
+            assert_eq!(ids.len(), 1, "one verified email, one account");
+        }
     }
 
     #[tokio::test]
