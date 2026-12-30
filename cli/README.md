@@ -378,7 +378,7 @@ Run N independent transactions against `--db` in one round trip (`/api/mutate-ba
 Usage: rtdb mutate-batch <TXNS>
 
 Arguments:
-  <TXNS>  JSON array of `{txn: <Transaction>, idempotencyKey?: string}` entries. Prefix with `@` to read from a file (`@batch.json`)
+  <TXNS>  JSON array of `{txn: <Transaction>, idempotencyKey?: string}` entries; any other name or type refuses the whole batch. Prefix with `@` to read from a file (`@batch.json`)
 
 Options:
   -h, --help  Print help
