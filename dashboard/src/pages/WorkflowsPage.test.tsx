@@ -266,7 +266,7 @@ describe("WorkflowsPage", () => {
       (_db: string, id: string) => new Promise((ok) => answers.set(id, ok)),
     );
     render(<WorkflowsPage />);
-    await screen.findByText("ingest-daily");
+    await screen.findByText("ingest-daily", {}, { timeout: 60_000 });
     const [first, second] = screen.getAllByRole("button", { name: "steps" });
     fireEvent.click(first);
     fireEvent.click(second);

@@ -286,9 +286,7 @@ describe("useLiveTable overlapping polls", () => {
   // Every query is held until the test answers it.
   async function mount() {
     const calls: { ok: (v: unknown) => void; fail: (e: unknown) => void }[] = [];
-    mocks.adminQuery.mockImplementation(
-      () => new Promise((ok, fail) => calls.push({ ok, fail })),
-    );
+    mocks.adminQuery.mockImplementation(() => new Promise((ok, fail) => calls.push({ ok, fail })));
     const view = renderHook(() => useLiveTable("db1", "items", "asc", 10));
     await act(async () => {
       void view.result.current.refresh();
@@ -329,9 +327,7 @@ describe("useLiveTable first op after an empty feed", () => {
     const { rerender } = renderHook(() => useLiveTable("db1", "items", "asc", 10));
     await act(async () => {});
     const mountCalls = mocks.adminQuery.mock.calls.length;
-    mocks.box.ops = [
-      { db: "db1", table: "items", kind: "insert", ts: 1, seq: 1, feedEpoch: "e1" },
-    ];
+    mocks.box.ops = [{ db: "db1", table: "items", kind: "insert", ts: 1, seq: 1, feedEpoch: "e1" }];
     await act(async () => rerender());
     await act(async () => rerender());
     expect(mocks.adminQuery.mock.calls.length).toBe(mountCalls + 1);

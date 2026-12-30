@@ -1,5 +1,5 @@
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
-import { createElement, type ReactNode, useLayoutEffect } from "react";
+import { type ReactNode, useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
 import type { QueryJson } from "../src/protocol.js";
@@ -70,12 +70,11 @@ function setup() {
 }
 
 function wrapperFor(client: RtDbClient) {
-  return ({ children }: { children?: ReactNode }) =>
-    createElement(
-      RtDbProvider,
-      { client, authBaseUrl: "http://h:8300", children: null },
-      children,
-    );
+  return ({ children }: { children?: ReactNode }) => (
+    <RtDbProvider client={client} authBaseUrl="http://h:8300">
+      {children}
+    </RtDbProvider>
+  );
 }
 
 function QueryItemsView({ query }: { query: RtQuery<Array<{ _id: string }>> }) {

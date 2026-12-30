@@ -172,9 +172,7 @@ export function usePresence(room: string): {
     // A throw out of an effect unmounts the React tree.
     let join: PresenceHandle;
     try {
-      join = client.presence(room, undefined, (next) =>
-        setHeld({ client, room, members: next }),
-      );
+      join = client.presence(room, undefined, (next) => setHeld({ client, room, members: next }));
     } catch (error) {
       console.error("usePresence could not join", error);
       return;

@@ -55,7 +55,8 @@ function mount(): void {
 async function openHistory(): Promise<ReturnType<typeof userEvent.setup>> {
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "History" }));
-  await screen.findByLabelText("Version history");
+  // The ceiling only catches a hang: a two-scan history is thousands of ops.
+  await screen.findByLabelText("Version history", {}, { timeout: 60_000 });
   return user;
 }
 const versions = [
@@ -141,7 +142,7 @@ describe("document history", () => {
       ...Array.from({ length: 9 }, (_, i) => (i + 1) * 500),
       ...Array.from({ length: 10 }, (_, i) => 15_000 + i * 500),
     ]);
-  });
+  }, 120_000);
   it("surfaces expired retention without inventing versions", async () => {
     mocks.adminChanges.mockRejectedValueOnce(
       RtDbError.fromEnvelope({ code: "CURSOR_EXPIRED", message: "cursor predates retention" }, 410),

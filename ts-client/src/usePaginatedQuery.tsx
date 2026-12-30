@@ -59,12 +59,7 @@ interface Page {
 const DEFAULT_PAGE_SIZE = 20;
 
 /** Records why a page's subscription ended. */
-function applyError(
-  prev: Page[],
-  index: number,
-  cursor: string | undefined,
-  error: Error,
-): Page[] {
+function applyError(prev: Page[], index: number, cursor: string | undefined, error: Error): Page[] {
   const page = prev[index];
   if (!page || page.cursor !== cursor) {
     return prev; // page dropped or moved since it subscribed — stale write
