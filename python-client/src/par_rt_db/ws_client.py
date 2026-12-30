@@ -897,7 +897,7 @@ class RtDbClient:
         sub = self._subs_by_id.get(msg.query_id)
         if sub is None:
             return
-        if msg.error.code in (ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL):
+        if msg.error.code in (ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL, ErrorCode.OVERLOADED):
             self._retry_subscribe(sub)
             return
         self._cancel_retry(sub)

@@ -26,7 +26,7 @@ async def make() -> tuple[Any, Clock, FakeConn, FakeConn]:
     return client, clock, first, second
 
 
-@pytest.mark.parametrize("code", ["RATE_LIMITED", "INTERNAL"])
+@pytest.mark.parametrize("code", ["RATE_LIMITED", "INTERNAL", "OVERLOADED"])
 async def test_transient_error_is_retried_with_backoff(code):
     client, clock, conn, _ = await make()
     try:

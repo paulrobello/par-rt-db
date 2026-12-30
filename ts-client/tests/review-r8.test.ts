@@ -259,7 +259,7 @@ const subErr = (queryId: string, code: string) => ({
 });
 
 describe("C4: subscribeErr", () => {
-  it.each(["RATE_LIMITED", "INTERNAL"])("retries %s with backoff", (code) => {
+  it.each(["RATE_LIMITED", "INTERNAL", "OVERLOADED"])("retries %s with backoff", (code) => {
     const { client, advance, up } = make();
     const s = up();
     const errors: unknown[] = [];

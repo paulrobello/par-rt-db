@@ -278,8 +278,8 @@ It accepts server frames up to 64 MiB, drops a socket whose send stalls for
 twice the heartbeat, and restarts the reconnect backoff only after a session has
 lasted 5 seconds.
 
-A `subscribeErr` with `RATE_LIMITED` or `INTERNAL` is retried with the reconnect
-backoff and does not reach the iterator. Any other code ends the subscription and
+A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried with
+the reconnect backoff and does not reach the iterator. Any other code ends the subscription and
 raises.
 
 `Presence.unsubscribe()` only stops listening. `Presence.leave()` also releases
