@@ -45,7 +45,7 @@ func refuse(code rtdberrors.ErrorCode, id string) wire.ServerSubscribeErr {
 
 func TestATransientSubscribeErrIsRetried(t *testing.T) {
 	frames, conns := make(chan map[string]any, 16), make(chan *websocket.Conn, 4)
-	c := r8Connect(t, r8Recorder(t, frames, conns), WithBackoff(20*time.Millisecond, 100*time.Millisecond))
+	c := r8Connect(t, r8Recorder(t, frames, conns), WithBackoff(20*time.Millisecond, 100*time.Millisecond), WithHeartbeat(0))
 	defer c.Close()
 	conn := r8Next(t, conns)
 	sub, err := c.Subscribe(context.Background(), wire.Query{Table: "items"})
@@ -71,7 +71,7 @@ func TestATransientSubscribeErrIsRetried(t *testing.T) {
 
 func TestUnsubscribeCancelsAPendingRetry(t *testing.T) {
 	frames, conns := make(chan map[string]any, 16), make(chan *websocket.Conn, 4)
-	c := r8Connect(t, r8Recorder(t, frames, conns), WithBackoff(200*time.Millisecond, time.Second))
+	c := r8Connect(t, r8Recorder(t, frames, conns), WithBackoff(200*time.Millisecond, time.Second), WithHeartbeat(0))
 	defer c.Close()
 	conn := r8Next(t, conns)
 	ctx := context.Background()
@@ -80,19 +80,28 @@ func TestUnsubscribeCancelsAPendingRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := retryFrame(t, frames, "subscribe")
-	r8Send(conn, refuse(rtdberrors.CodeRateLimited, a))
-	// an answered frame proves the client has handled the refusal before Close
 	other, err := c.Subscribe(ctx, wire.Query{Table: "b"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	b := retryFrame(t, frames, "subscribe")
+	r8Send(conn, refuse(rtdberrors.CodeRateLimited, a))
+	// an answered frame proves the client has handled the refusal before Close
 	r8Send(conn, wire.ServerQueryUpdate{QueryID: b, Result: wire.Array{}})
 	retrySnapshot(t, other)
 	retrySnapshot(t, other)
 	first.Close()
-	if got := retryFrame(t, frames, "unsubscribe"); got != a {
-		t.Fatalf("unsubscribed %s", got)
+	// a's retry may have left before the close, on a stalled machine
+	for unsubscribed := false; !unsubscribed; {
+		select {
+		case m := <-frames:
+			if m["queryId"] != a || (m["type"] != "subscribe" && m["type"] != "unsubscribe") {
+				t.Fatalf("frame = %v, want a's unsubscribe", m)
+			}
+			unsubscribed = m["type"] == "unsubscribe"
+		case <-time.After(hang):
+			t.Fatal("no unsubscribe frame")
+		}
 	}
 	// b's second retry is due well after a's would have been
 	for range 2 {

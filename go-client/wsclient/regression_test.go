@@ -304,7 +304,7 @@ func TestRvSubscribeRacesLastClose(t *testing.T) {
 
 func TestAReplyThatCannotBeDecodedFailsItsCall(t *testing.T) {
 	frames, conns := make(chan map[string]any, 16), make(chan *websocket.Conn, 4)
-	c := r8Connect(t, r8Recorder(t, frames, conns))
+	c := r8Connect(t, r8Recorder(t, frames, conns), WithHeartbeat(0))
 	defer c.Close()
 	conn := r8Next(t, conns)
 	// the ceiling only catches a hang

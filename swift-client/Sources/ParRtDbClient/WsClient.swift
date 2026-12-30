@@ -815,7 +815,7 @@ public actor RtDbClient {
 
     /// Fail whatever waits on a reply that strict decoding refused (a newer
     /// server's error code or field). Unknown types and ids are ignored.
-    private func onUndecodable(_ text: String) { // swiftlint:disable:this cyclomatic_complexity function_body_length
+    private func onUndecodable(_ text: String) { // swiftlint:disable:this cyclomatic_complexity
         guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
               let frame = object as? [String: Any],
               let type = frame["type"] as? String

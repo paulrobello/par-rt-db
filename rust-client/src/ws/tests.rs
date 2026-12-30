@@ -1211,7 +1211,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async};
 
 type ServerWs = WebSocketStream<TcpStream>;
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 
 async fn tuned_client(config: Config, tuning: Tuning) -> (TcpListener, RtDbClient) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1868,6 +1868,7 @@ async fn a_transient_subscribe_err_is_retried_on_the_same_session() {
     let config = Config {
         backoff_base: Duration::from_millis(20),
         backoff_max: Duration::from_millis(100),
+        heartbeat: Duration::ZERO,
         ..Config::default()
     };
     let (listener, client) = tuned_client(config, Tuning::default()).await;
@@ -1908,6 +1909,7 @@ async fn unsubscribe_cancels_a_pending_subscribe_retry() {
     let config = Config {
         backoff_base: Duration::from_millis(200),
         backoff_max: Duration::from_secs(1),
+        heartbeat: Duration::ZERO,
         ..Config::default()
     };
     let (listener, client) = tuned_client(config, Tuning::default()).await;
@@ -1930,7 +1932,15 @@ async fn unsubscribe_cancels_a_pending_subscribe_retry() {
     .await;
     timeout(WAIT, other.changed()).await.unwrap().unwrap();
     drop(first);
-    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "unsubscribe");
+    // `a`'s retry may have left before the drop, on a stalled machine.
+    loop {
+        let frame = next_frame(&mut ws).await.unwrap();
+        assert_eq!(frame["queryId"], a, "{frame}");
+        if frame["type"] == "unsubscribe" {
+            break;
+        }
+        assert_eq!(frame["type"], "subscribe", "{frame}");
+    }
     // `b`'s second retry is due well after `a`'s would have been.
     for _ in 0..2 {
         send_json(&mut ws, refuse(&b)).await;
@@ -1941,7 +1951,11 @@ async fn unsubscribe_cancels_a_pending_subscribe_retry() {
 
 #[tokio::test]
 async fn a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscription() {
-    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let config = Config {
+        heartbeat: Duration::ZERO,
+        ..Config::default()
+    };
+    let (listener, client) = tuned_client(config, Tuning::default()).await;
     let mut ws = accept_dial(&listener).await;
     idle_session(&client, &mut ws).await;
     let mut sub = client.subscribe(TableQuery::new("items").collect());

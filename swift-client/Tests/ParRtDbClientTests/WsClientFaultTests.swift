@@ -536,3 +536,36 @@ extension WsClientTests {
         }
     }
 }
+
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func anUndecodableReplyFailsItsPendingMutate() async throws {
+        let harness = try await connectedClient()
+        let txn = try MutationBuilder().insert("t", ["n": .int(1)]).build()
+        let cases = [
+            (
+                #"{"type":"mutateOk","mutId":"mut-1","results":[],"newField":1}"#,
+                "may have been applied"
+            ),
+            (
+                #"{"type":"mutateErr","mutId":"mut-2","error":{"code":"BRAND_NEW_CODE","message":"why"}}"#,
+                "BRAND_NEW_CODE: why"
+            )
+        ]
+        for (index, (reply, expected)) in cases.enumerated() {
+            let call = Task { try await harness.client.mutate(txn) }
+            try await waitUntil("mutate frame \(index + 1)") {
+                await frames(ofType: "mutate", in: harness.fake.sent).count == index + 1
+            }
+            await harness.fake.release(reply)
+            do {
+                _ = try await call.value
+                Issue.record("an undecodable reply should fail the mutate call")
+            } catch let error as RtDbError {
+                #expect(error.code == .internal)
+                #expect(error.message.contains(expected))
+            }
+        }
+        await harness.client.close()
+    }
+}

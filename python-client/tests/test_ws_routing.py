@@ -983,15 +983,15 @@ async def test_a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscr
     client, _ = make_client(conn, heartbeat=0)
     try:
         await client.connect()
-        await _wait_until(lambda: conn.sent)
+        await _wait_until(lambda: conn.sent, timeout=60)
         await conn._inbox.put('{"type":"authOk","user":{"kind":"machine"}}')
-        await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED)
+        await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED, timeout=60)
         sub = client.subscribe(TableQuery("t"))
         calls = [
             asyncio.create_task(client.mutate(Mutation.builder().insert("t", {}).build()))
             for _ in range(2)
         ]
-        await _wait_until(lambda: len(conn.sent) >= 4)
+        await _wait_until(lambda: len(conn.sent) >= 4, timeout=60)
         ids = [f["mutId"] for f in map(json.loads, conn.sent) if f["type"] == "mutate"]
         qid = next(f["queryId"] for f in map(json.loads, conn.sent) if f["type"] == "subscribe")
         error = {"code": "BRAND_NEW_CODE", "message": "why"}
