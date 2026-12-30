@@ -4,6 +4,7 @@
 
 mod apply;
 mod backfill;
+mod index;
 mod log;
 mod plan;
 

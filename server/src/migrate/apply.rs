@@ -24,6 +24,7 @@ use super::backfill::{
     ids_where, load_schema_in_tx, push_ops, recompute_all_indexed, recompute_columns_for_ids,
     restamp_computed_fields, rewrite_doc_key,
 };
+use super::index::{create_btree_index, drop_btree_index, indexes_reading};
 use super::log::MigrationLog;
 use super::plan::{
     cast_name, filter_expr_references_field, require_field_ident, require_index_ident,
@@ -227,12 +228,17 @@ async fn apply_rename_field(
     require_field_ident(from)?;
     require_field_ident(to)?;
     let t = pg_table(table);
+    let old_table = table_def(old, table)?;
+    // A predicate on an unindexed field reads `doc->>'{from}'`, which Postgres
+    // cannot follow across the key rewrite.
+    for ix in indexes_reading(old_table, &[from]) {
+        drop_btree_index(tx, schema_name, table, &ix.name).await?;
+    }
     // Rename the typed column only if the source field is indexed
     // (checked on the pre-migration table — the column still bears the
     // old name). RENAME COLUMN preserves the column's type and values,
     // and Postgres rewrites index column references to follow it, so
     // the index keeps working. Do NOT recompute the column as text.
-    let old_table = table_def(old, table)?;
     // A case-only rename keeps the column's physical name.
     if indexed_fields(old_table).contains(from) && pg_col(from) != pg_col(to) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -248,6 +254,10 @@ async fn apply_rename_field(
         .capture(tx, schema_name, table, old_table, &ids)
         .await?;
     let n = rewrite_doc_key(tx, schema_name, &t, from, to).await?;
+    let new_table = table_def(ctx.derived, table)?;
+    for ix in indexes_reading(new_table, &[to]) {
+        create_btree_index(tx, schema_name, table, new_table, ix).await?;
+    }
     sqlx::query(
         "UPDATE rtdb_auth.machine_tokens \
          SET insert_values = jsonb_set(insert_values, ARRAY[$2, 'field'], to_jsonb($4::text)) \
@@ -511,6 +521,12 @@ async fn apply_drop_index(
         )))
         .execute(&mut **tx)
         .await?;
+    }
+    // Postgres silently drops an index whose predicate read a dropped column;
+    // rebuild each survivor against `doc`.
+    for ix in indexes_reading(derived_table, &dropped) {
+        drop_btree_index(tx, schema_name, table, &ix.name).await?;
+        create_btree_index(tx, schema_name, table, derived_table, ix).await?;
     }
     fx.touched.insert(table.to_string());
     Ok(DirectiveReport {

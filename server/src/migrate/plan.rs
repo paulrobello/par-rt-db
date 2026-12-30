@@ -79,7 +79,8 @@ pub(super) fn validate_one(schema: &mut SchemaDef, d: &Directive) -> Result<(), 
 /// `fields` map key move and the `computed`/`defaults` map key moves are the
 /// *declaration* half and stay in `plan_rename_field` alongside it. Every
 /// other name-bearing surface on `TableDef` that can name a field goes here:
-/// index field lists, `ownerField`, `collaboratorsField`, `autoIncrementField`,
+/// index field lists, vector `filterFields` and partial-index predicates,
+/// `ownerField`, `collaboratorsField`, `autoIncrementField`,
 /// `updatedAtField`, `ttl.field`, the `authorize` predicate, and every
 /// `computed` expression's `Field` references (including `Case.whens`
 /// predicates). Enumerated directly from the `TableDef` struct in
@@ -87,10 +88,17 @@ pub(super) fn validate_one(schema: &mut SchemaDef, d: &Directive) -> Result<(), 
 /// here too.
 fn rename_field_refs(table: &mut TableDef, from: &str, to: &str) {
     for ix in table.indexes.iter_mut() {
-        for f in ix.fields.iter_mut() {
+        let filter_fields = ix
+            .vector
+            .iter_mut()
+            .flat_map(|v| v.filter_fields.iter_mut());
+        for f in ix.fields.iter_mut().chain(filter_fields) {
             if f == from {
                 *f = to.to_string();
             }
+        }
+        if let Some(pred) = ix.r#where.as_mut() {
+            rename_filter_fields(pred, from, to);
         }
     }
     if table.owner_field.as_deref() == Some(from) {
