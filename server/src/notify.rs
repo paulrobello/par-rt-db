@@ -135,10 +135,11 @@ pub const PRESENCE_CHANNEL: &str = "rtdb_presence";
 pub const WRITE_SET_CHANNEL: &str = "rtdb_write_sets";
 
 /// Postgres NOTIFY channel for cross-replica schema-cache invalidation
-/// (ARC-004). After a replica pushes/migrates/restores a schema, it publishes
-/// `{"i": instance_id, "db": db}` here so every OTHER replica invalidates its
-/// in-memory [`crate::db::SchemaCache`] entry; the next read reloads from
-/// Postgres. Server-internal payload — not part of the wire protocol.
+/// (ARC-004). After a replica pushes, migrates, restores, imports or clones a
+/// schema, it publishes `{"i": instance_id, "db": db}` here so every OTHER
+/// replica invalidates its in-memory [`crate::db::SchemaCache`] entry; the next
+/// read reloads from Postgres.
+/// /// Server-internal payload — not part of the wire protocol.
 pub const SCHEMA_CHANNEL: &str = "rtdb_schema";
 
 /// Postgres NOTIFY channel for cross-replica hot-config coherence (ARC-201).
@@ -408,8 +409,8 @@ pub async fn publish_write_set(pool: &PgPool, instance_id: &str, db: &str, write
 }
 
 /// Publish a schema-changed notification (ARC-004), best-effort. Called after a
-/// successful `schemas.put` on push, restore, and migrate arms (multi-instance
-/// only). Receivers self-dedupe by `instance_id` — the publisher already put
+/// successful `schemas.put` on push, restore, migrate, import and clone
+/// (multi-instance only). Receivers self-dedupe by `instance_id` — the publisher already put
 /// the fresh schema into its own cache.
 pub async fn publish_schema_changed(pool: &PgPool, instance_id: &str, db: &str) {
     let payload = serde_json::json!({ "i": instance_id, "db": db }).to_string();

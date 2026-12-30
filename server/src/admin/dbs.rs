@@ -207,12 +207,23 @@ pub(super) async fn import_db(
     match snapshot::import_lines(&state.pool, &params.db, &mut lines, &quotas).await {
         Ok(applied) => {
             state.schemas.put(&params.db, applied).await;
+            announce_schema(&state, &params.db).await;
             Ok(Json(OkResponse { ok: true }))
         }
         Err(err) => {
             state.schemas.invalidate(&params.db).await;
+            // A failed commit can have an unknown outcome.
+            announce_schema(&state, &params.db).await;
             Err(err)
         }
+    }
+}
+
+/// Tells peer replicas to reload `db`'s schema after a write that bypassed
+/// the committer.
+async fn announce_schema(state: &AppState, db: &str) {
+    if state.config.multi_instance.enabled {
+        crate::notify::publish_schema_changed(&state.pool, &state.runtime.instance_id, db).await;
     }
 }
 
@@ -261,10 +272,12 @@ pub(super) async fn clone_db(
     match snapshot::import_database(&state.pool, &params.to, &jsonl, &quotas).await {
         Ok(applied) => {
             state.schemas.put(&params.to, applied).await;
+            announce_schema(&state, &params.to).await;
             Ok(Json(OkResponse { ok: true }))
         }
         Err(err) => {
             state.schemas.invalidate(&params.to).await;
+            announce_schema(&state, &params.to).await;
             Err(err)
         }
     }

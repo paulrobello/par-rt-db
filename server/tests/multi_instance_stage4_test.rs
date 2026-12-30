@@ -997,3 +997,67 @@ async fn schema_push_invalidates_peer_cache() -> anyhow::Result<()> {
     assert_eq!(n, 2, "t2 and t3 exist in Postgres");
     Ok(())
 }
+
+fn numbers_schema() -> rtdb_server::schema::SchemaDef {
+    serde_json::from_value(serde_json::json!({
+        "tables": { "a": { "fields": { "n": { "type": "number" } } } }
+    }))
+    .expect("valid schema")
+}
+
+/// An import through a replica that does not own the database must reach the
+/// owner's schema cache, or the owner stores documents without the new typed
+/// columns and indexed reads miss them.
+#[tokio::test]
+async fn import_on_a_peer_reaches_the_owners_schema() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(numbers_schema()).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    let db = cluster.db.as_str().to_string();
+    a.schemas.get(&a.pool, &db).await?;
+
+    let body = concat!(
+        r#"{"kind":"schema","schema":{"tables":{"a":{"fields":{"n":{"type":"number"}},"indexes":[{"name":"by_n","fields":["n"]}]}}}}"#,
+        "\n",
+        r#"{"kind":"doc","table":"a","id":"d1","doc":{"n":5},"createdAt":1798600000000,"version":1}"#,
+        "\n",
+    );
+    let resp = crate::common::admin_post_raw(
+        cluster.replica(ReplicaId::B).addr,
+        &format!("/admin/import-db?db={db}"),
+        body.to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "import on B");
+
+    let seen = crate::common::wait_until(RETRY_DEADLINE, || async {
+        a.schemas
+            .get(&a.pool, &db)
+            .await
+            .is_ok_and(|s| !s.tables["a"].indexes.is_empty())
+    })
+    .await;
+    assert!(seen, "the owner kept the pre-import schema");
+
+    a.realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![Step::Insert {
+                    table: "a".to_string(),
+                    doc: serde_json::json!({ "n": 5 }).as_object().unwrap().clone(),
+                }],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let (indexed,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"db_{db}\".\"t_a\" WHERE \"f_n\" = 5"
+    )))
+    .fetch_one(&a.pool)
+    .await?;
+    assert_eq!(indexed, 2, "both documents carry the indexed column");
+    cluster.shutdown().await;
+    Ok(())
+}
