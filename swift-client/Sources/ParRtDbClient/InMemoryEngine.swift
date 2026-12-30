@@ -701,11 +701,16 @@ public final class InMemoryRtDbClient: MigrationStore {
 
     private func dueAtFor(_ when: ScheduleWhen, _ now: Int64) -> Int64 {
         switch when {
-        case let .afterMs(ms): now + ms
+        case let .afterMs(ms): saturatingAdd(now, ms)
         case let .runAt(ms): ms
         case .cron: now + InMemoryLimits.cronStepMs
-        case let .interval(ms): now + ms
+        case let .interval(ms): saturatingAdd(now, ms)
         }
+    }
+
+    private func saturatingAdd(_ now: Int64, _ ms: Int64) -> Int64 {
+        let (sum, overflow) = now.addingReportingOverflow(ms)
+        return overflow ? Int64.max : sum
     }
 
     private func toScheduleInfo(_ job: ScheduledJob) -> ScheduleInfo {
