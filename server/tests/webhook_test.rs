@@ -1261,3 +1261,91 @@ async fn webhook_rotate_secret_generates_new_value() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Delivers one event that already failed `attempts` times to `url` and returns
+/// the row's `(attempts, status)` afterwards.
+async fn after_one_more_attempt(url: &str, attempts: i32) -> anyhow::Result<(i32, String)> {
+    let pool = test_state_with_webhooks().await.pool.clone();
+    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    let hook = rtdb_server::webhook::create_webhook(&pool, &db, None, url, &[], true)
+        .await?
+        .id;
+    // Far-future next_attempt keeps other processes' drains off the row.
+    let row: i64 = sqlx::query_scalar(
+        "INSERT INTO rtdb.webhook_deliveries \
+         (webhook_id, payload, attempts, next_attempt, status) \
+         VALUES ($1, '{}'::jsonb, $2, $3, 'retrying') RETURNING id",
+    )
+    .bind(hook)
+    .bind(attempts)
+    .bind(i64::MAX)
+    .fetch_one(&pool)
+    .await?;
+    rtdb_server::webhook::deliver_row_for_test(&pool, true, row).await?;
+    let after =
+        sqlx::query_as("SELECT attempts, status FROM rtdb.webhook_deliveries WHERE id = $1")
+            .bind(row)
+            .fetch_one(&pool)
+            .await?;
+    rtdb_server::webhook::delete_webhook(&pool, hook, &db).await?;
+    Ok(after)
+}
+
+/// A receiver that answers `status` to everything.
+async fn answering(status: u16) -> anyhow::Result<String> {
+    let status = axum::http::StatusCode::from_u16(status)?;
+    let app = Router::new().route("/hook", axum::routing::post(move || async move { status }));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/hook", listener.local_addr()?);
+    tokio::spawn(axum::serve(listener, app).into_future());
+    Ok(url)
+}
+
+// r2-storage-hooks-2-04: an outage gets twenty attempts, a refusal six.
+#[tokio::test]
+async fn a_passing_failure_is_retried_past_six_attempts() -> anyhow::Result<()> {
+    let retrying = |n| (n, "retrying".to_string());
+    for status in [503, 500, 408, 429] {
+        let url = answering(status).await?;
+        assert_eq!(
+            after_one_more_attempt(&url, 5).await?,
+            retrying(6),
+            "{status}"
+        );
+    }
+    // Nothing listens on port 9: a request error.
+    let dead = "http://127.0.0.1:9/hook";
+    assert_eq!(after_one_more_attempt(dead, 5).await?, retrying(6));
+
+    let url = answering(503).await?;
+    assert_eq!(after_one_more_attempt(&url, 18).await?, retrying(19));
+    assert_eq!(
+        after_one_more_attempt(&url, 19).await?,
+        (20, "failed".to_string())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_delivery_fails_at_the_sixth_attempt() -> anyhow::Result<()> {
+    for status in [400, 404, 302] {
+        let url = answering(status).await?;
+        assert_eq!(
+            after_one_more_attempt(&url, 4).await?,
+            (5, "retrying".to_string()),
+            "{status}"
+        );
+        assert_eq!(
+            after_one_more_attempt(&url, 5).await?,
+            (6, "failed".to_string()),
+            "{status}"
+        );
+    }
+    // Refused after an outage already used up the six.
+    let url = answering(400).await?;
+    assert_eq!(
+        after_one_more_attempt(&url, 11).await?,
+        (12, "failed".to_string())
+    );
+    Ok(())
+}

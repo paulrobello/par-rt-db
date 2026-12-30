@@ -30,10 +30,17 @@ use crate::db::now_ms;
 use crate::error::RtDbError;
 use crate::txn::{DocOp, OpKind};
 
-/// Maximum delivery attempts before a row is marked `failed`. After this many
-/// failures the row stops being picked up by `drain_once` (it no longer matches
+/// Attempts before a row is marked `failed` when the receiver refuses it: any
+/// non-2xx answer outside [`MAX_ATTEMPTS_TRANSIENT`], or a payload that cannot
+/// be encoded. Kept low because later rows wait behind a retrying one (RT-133).
+/// A `failed` row is no longer picked up by `drain_once` (it no longer matches
 /// `status IN ('pending','retrying')`).
 const MAX_ATTEMPTS: i32 = 6;
+
+/// Attempts for a failure that can pass by itself: a request error, a 5xx, 408
+/// or 429. With [`backoff_ms`] the last one comes about 64 minutes after the
+/// first, so a restart or deploy of the receiver loses nothing.
+const MAX_ATTEMPTS_TRANSIENT: i32 = 20;
 
 /// Backoff ceiling: `2^attempts` seconds, capped at five minutes so a stuck
 /// endpoint does not park a row for the lifetime of the process.
@@ -864,8 +871,8 @@ async fn refresh_target(pool: &PgPool, row: &mut DueRow) -> bool {
 /// POSTs one delivery with an `X-Rtdb-Signature` header (SEC-115) and a stable
 /// `X-Rtdb-Delivery-Id` header (the outbox row id, constant across retries so a
 /// receiver can dedupe), then updates the row to `delivered` (2xx) or bumps
-/// `attempts`/`last_error` and sets either `retrying` (under [`MAX_ATTEMPTS`])
-/// or `failed` (at the ceiling). Best-effort: an update failure is logged so one
+/// `attempts`/`last_error` and sets either `retrying` (under the ceiling for
+/// that failure, [`MAX_ATTEMPTS`] or [`MAX_ATTEMPTS_TRANSIENT`]) or `failed`. Best-effort: an update failure is logged so one
 /// bad row cannot stall the outbox.
 ///
 /// Returns `false` when the row was left `retrying` — the caller (the
@@ -909,7 +916,7 @@ async fn deliver_one(
         Ok(b) => b,
         Err(err) => {
             let msg = truncate_error(&format!("encode payload: {err}"));
-            mark_retry(pool, id, attempts, msg).await;
+            mark_retry(pool, id, attempts, MAX_ATTEMPTS, msg).await;
             return false;
         }
     };
@@ -945,10 +952,20 @@ async fn deliver_one(
     let outcome = match req.send().await {
         Ok(resp) if resp.status().is_success() => true,
         Ok(resp) => {
+            let status = resp.status();
+            let ceiling = if status.is_server_error()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                MAX_ATTEMPTS_TRANSIENT
+            } else {
+                MAX_ATTEMPTS
+            };
             mark_retry(
                 pool,
                 id,
                 attempts,
+                ceiling,
                 truncate_error(&format!("HTTP {}", resp.status().as_u16())),
             )
             .await;
@@ -959,6 +976,7 @@ async fn deliver_one(
                 pool,
                 id,
                 attempts,
+                MAX_ATTEMPTS_TRANSIENT,
                 truncate_error(&format!("request error: {err}")),
             )
             .await;
@@ -1001,13 +1019,13 @@ async fn mark_failed(pool: &PgPool, id: i64, attempts: i32, last_error: String) 
 }
 
 /// Bumps `attempts`, computes backoff, and sets the row to `retrying` (under
-/// [`MAX_ATTEMPTS`]) or `failed` (at the ceiling). Best-effort: a DB error here
+/// `ceiling`) or `failed` (at or past it). Best-effort: a DB error here
 /// is logged and swallowed so a single bad update cannot stall the outbox loop.
 /// `raw_error` should already be truncated by the caller (the encode-failure
 /// path passes a truncated message; so does the send/HTTP-error path).
-async fn mark_retry(pool: &PgPool, id: i64, attempts: i32, last_error: String) {
+async fn mark_retry(pool: &PgPool, id: i64, attempts: i32, ceiling: i32, last_error: String) {
     let new_attempts = attempts + 1;
-    let status = if new_attempts >= MAX_ATTEMPTS {
+    let status = if new_attempts >= ceiling {
         "failed"
     } else {
         "retrying"
@@ -1858,14 +1876,13 @@ mod tests {
 
     #[test]
     fn backoff_has_expected_values_within_retry_window() {
-        // The retry window is attempts 1..=MAX_ATTEMPTS (6). Within it the
-        // formula is exactly 2^attempts seconds.
+        // The first attempts wait exactly 2^attempts seconds.
         assert_eq!(backoff_ms(1), 2_000);
         assert_eq!(backoff_ms(2), 4_000);
         assert_eq!(backoff_ms(3), 8_000);
         assert_eq!(backoff_ms(4), 16_000);
         assert_eq!(backoff_ms(5), 32_000);
-        assert_eq!(backoff_ms(6), 64_000); // final retry scheduled at 64s
+        assert_eq!(backoff_ms(6), 64_000);
     }
 
     #[test]
