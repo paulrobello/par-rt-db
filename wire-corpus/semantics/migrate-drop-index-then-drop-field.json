@@ -1,0 +1,91 @@
+{
+  "name": "migrate-drop-index-then-drop-field",
+  "$comment": "The dropField index check reads the schema the earlier directives left.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_b",
+            "fields": [
+              "b"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x",
+      "b": "y"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "dropIndex",
+          "table": "items",
+          "name": "by_b"
+        },
+        {
+          "op": "dropField",
+          "table": "items",
+          "field": "b"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "a": {
+              "type": "string"
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "dropIndex",
+        "affectedRows": 0
+      },
+      {
+        "op": "dropField",
+        "affectedRows": 1
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "a": "x"
+      }
+    ],
+    "unordered": true
+  }
+}

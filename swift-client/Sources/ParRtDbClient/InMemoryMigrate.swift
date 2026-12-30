@@ -217,11 +217,39 @@ public func validateSchema(_ schema: SchemaDef) throws {
                     "olderThan filter is not allowed in a partial-index predicate"
                 )
             }
+            if let predicate = index.whereClause {
+                var unknown: String?
+                walkFilterExprFieldNames(predicate) { name in
+                    if unknown == nil, table.fields[name] == nil {
+                        unknown = name
+                    }
+                }
+                if let unknown {
+                    throw RtDbError(
+                        code: .badRequest, message: "filter references unknown field '\(unknown)'"
+                    )
+                }
+            }
             // A vector index's `fields[0]` is a Vector column, not
             // btree-indexable — the server validates vector specs in their
             // own branch and skips the per-field loop.
-            if index.vector != nil {
+            if let vector = index.vector {
+                if vector.dimensions > 2000 {
+                    throw RtDbError(
+                        code: .schemaViolation,
+                        message: "index '\(index.name)': a vector index supports at most 2000 dimensions"
+                    )
+                }
                 continue
+            }
+            // Server `validate_indexes`: Postgres takes 32 index columns, and
+            // a non-unique btree also carries `created_at`.
+            let limit = index.unique || index.search ? 32 : 31
+            if !index.search || index.trgm, index.fields.count > limit {
+                throw RtDbError(
+                    code: .schemaViolation,
+                    message: "index '\(index.name)': at most \(limit) fields"
+                )
             }
             for fieldName in index.fields {
                 guard let fieldType = table.fields[fieldName] else {
@@ -1016,6 +1044,13 @@ private func renameFieldRefs(_ planned: inout SchemaDef, _ table: String, _ from
     if var indexes = planned.tables[table]?.indexes {
         for position in indexes.indices {
             indexes[position].fields = indexes[position].fields.map { $0 == from ? to : $0 }
+            if var vector = indexes[position].vector {
+                vector.filterFields = vector.filterFields.map { $0 == from ? to : $0 }
+                indexes[position].vector = vector
+            }
+            if let predicate = indexes[position].whereClause {
+                indexes[position].whereClause = renamedFilterExpr(predicate, from, to)
+            }
         }
         planned.tables[table]?.indexes = indexes
     }
@@ -1181,6 +1216,28 @@ private func renamedValueExpr(_ ve: ValueExpr, _ from: String, _ to: String) -> 
 
 // swiftlint:enable cyclomatic_complexity
 
+private func renamedIdRefs(_ ty: FieldType, _ from: String, _ to: String) -> FieldType {
+    func walk(_ inner: FieldType) -> FieldType {
+        renamedIdRefs(inner, from, to)
+    }
+    switch ty {
+    case let .id(table, onDelete):
+        return .id(table: table == from ? to : table, onDelete: onDelete)
+    case let .optional(inner):
+        return .optional(inner: walk(inner))
+    case let .array(element):
+        return .array(element: walk(element))
+    case let .record(value):
+        return .record(value: walk(value))
+    case let .union(variants):
+        return .union(variants: variants.map(walk))
+    case let .object(fields):
+        return .object(fields: fields.mapValues(walk))
+    default:
+        return ty
+    }
+}
+
 private func applyRenameTableDirective(
     _ planned: inout SchemaDef, _ from: String, _ to: String, _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
@@ -1193,17 +1250,13 @@ private func applyRenameTableDirective(
     guard let def = planned.tables.removeValue(forKey: from) else {
         throw RtDbError(code: .badRequest, message: "renamed table '\(from)' does not exist")
     }
-    // Id references to `from` in other tables follow the rename. The onDelete
-    // action is preserved — the rust engine's behavior; the TS port's
-    // fresh-id rewrite silently drops it.
-    for name in Array(planned.tables.keys) {
-        for (fieldName, fieldTy) in planned.tables[name]?.fields ?? [:] {
-            if case let .id(refTable, onDelete) = fieldTy, refTable == from {
-                planned.tables[name]?.fields[fieldName] = .id(table: to, onDelete: onDelete)
-            }
-        }
-    }
     planned.tables[to] = def
+    // Id references to `from` follow the rename (onDelete preserved), the
+    // renamed table's own included.
+    for name in Array(planned.tables.keys) {
+        planned.tables[name]?.fields = (planned.tables[name]?.fields ?? [:])
+            .mapValues { renamedIdRefs($0, from, to) }
+    }
     store.moveTableRows(from: from, to: to)
     return (DirectiveReport(op: "renameTable", affectedRows: 0), to)
 }
@@ -1219,31 +1272,56 @@ private func applyChangeTypeDirective(
             code: .badRequest, message: "changed field '\(table).\(field)' does not exist"
         )
     }
-    guard castValidFor(cast, oldTy) else {
+    var source = oldTy
+    if case let .optional(inner) = oldTy {
+        guard case .optional = to else {
+            throw RtDbError(
+                code: .badRequest,
+                message: "changeType for \(table).\(field) requires an optional target "
+                    + "for an optional source"
+            )
+        }
+        source = inner
+    }
+    guard castValidFor(cast, source) else {
         throw RtDbError(
             code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
         )
     }
+    func coerceToTarget(_ value: JSONValue) -> JSONValue? {
+        coerceValue(cast, value).flatMap { validateValue(to, $0) ? $0 : nil }
+    }
+    var fallback: JSONValue?
+    if let defaultValue, defaultValue != .null {
+        guard let coerced = coerceToTarget(defaultValue) else {
+            throw RtDbError(
+                code: .badRequest,
+                message: "changeType default for \(table).\(field) is not representable under "
+                    + "cast \(cast.rawValue)"
+            )
+        }
+        fallback = coerced
+    }
+    // The new type goes in first so the constraint check reads it; a failed
+    // directive discards `planned`.
+    planned.tables[table]?.fields[field] = to
     let rows = Array(store.rowsFor(table).values)
     var affected: Int64 = 0
     for row in rows {
-        guard let original = row.doc[field] else { continue }
+        guard let original = row.doc[field], original != .null else { continue }
         affected += 1
-        if let coerced = coerceValue(cast, original) {
-            row.doc[field] = coerced
-            continue
+        guard let next = coerceToTarget(original) ?? fallback else {
+            throw RtDbError(
+                code: .badRequest,
+                message: "changeType cannot coerce value in \(table).\(row.id) (\(original)) "
+                    + "and no default given"
+            )
         }
-        if let fallback = defaultValue {
-            row.doc[field] = coerceValue(cast, fallback) ?? fallback
-            continue
+        if let def = planned.tables[table] {
+            try checkConstraintsForField(def, field, next)
         }
-        throw RtDbError(
-            code: .badRequest,
-            message: "changeType cannot coerce value in \(table).\(row.id) (\(original)) "
-                + "and no default given"
-        )
+        row.doc[field] = next
     }
-    planned.tables[table]?.fields[field] = to
     return (DirectiveReport(op: "changeType", affectedRows: affected), table)
 }
 
@@ -1258,19 +1336,6 @@ private func applyDropFieldDirective(
         throw RtDbError(
             code: .badRequest, message: "dropped field '\(table).\(field)' does not exist"
         )
-    }
-    planned.tables[table]?.fields.removeValue(forKey: field)
-    if var indexes = planned.tables[table]?.indexes {
-        for position in indexes.indices {
-            indexes[position].fields.removeAll { $0 == field }
-        }
-        planned.tables[table]?.indexes = indexes
-    }
-    if planned.tables[table]?.ownerField == field {
-        planned.tables[table]?.ownerField = nil
-    }
-    if planned.tables[table]?.collaboratorsField == field {
-        planned.tables[table]?.collaboratorsField = nil
     }
     // ENH-028: a computed expression reading the dropped field would dangle —
     // every future write fails its stamp. Reject, naming the computed field,
@@ -1295,6 +1360,32 @@ private func applyDropFieldDirective(
             message: "cannot drop field '\(table).\(field)': it is referenced by computed "
                 + "field '\(table).\(computedField)'; drop the computed field first"
         )
+    }
+    // Server `migrate::apply_drop_field`: an index that names the field must
+    // be dropped first.
+    let blocking = (planned.tables[table]?.indexes ?? [])
+        .filter { index in
+            var reads = false
+            if let predicate = index.whereClause {
+                walkFilterExprFieldNames(predicate) { reads = reads || $0 == field }
+            }
+            return reads || index.fields.contains(field)
+                || index.vector?.filterFields.contains(field) == true
+        }
+        .map(\.name)
+    if !blocking.isEmpty {
+        throw RtDbError(
+            code: .badRequest,
+            message: "drop index '\(blocking.joined(separator: "', '"))' before dropping field "
+                + "'\(table).\(field)'"
+        )
+    }
+    planned.tables[table]?.fields.removeValue(forKey: field)
+    if planned.tables[table]?.ownerField == field {
+        planned.tables[table]?.ownerField = nil
+    }
+    if planned.tables[table]?.collaboratorsField == field {
+        planned.tables[table]?.collaboratorsField = nil
     }
     // An entry KEYED on the dropped field goes with it (the `defaults`
     // discipline): the applier removes the stored key from every doc, so
@@ -1343,11 +1434,19 @@ private func applySetDefaultDirective(
     _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
     try requireMigrateTable(planned, table)
-    guard planned.tables[table]?.fields[field] != nil else {
+    guard let def = planned.tables[table], let fieldType = def.fields[field] else {
         throw RtDbError(
             code: .badRequest, message: "setDefault target '\(table).\(field)' does not exist"
         )
     }
+    guard validateValue(fieldType, value) else {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "setDefault value for '\(table).\(field)' does not match the field's "
+                + "declared type"
+        )
+    }
+    try checkConstraintsForField(def, field, value)
     var affected: Int64 = 0
     for row in store.rowsFor(table).values {
         let missing = row.doc[field] == nil

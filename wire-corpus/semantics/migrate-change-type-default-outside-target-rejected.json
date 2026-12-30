@@ -1,0 +1,49 @@
+{
+  "name": "migrate-change-type-default-outside-target-rejected",
+  "$comment": "A default outside the target type is refused before any row, on an empty table too.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "s": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "s",
+          "to": {
+            "type": "union",
+            "variants": [
+              {
+                "type": "literal",
+                "value": "red"
+              },
+              {
+                "type": "literal",
+                "value": "blue"
+              }
+            ]
+          },
+          "cast": "toString",
+          "default": "green"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

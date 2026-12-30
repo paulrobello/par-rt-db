@@ -1,0 +1,98 @@
+{
+  "name": "migrate-change-type-optional-to-optional",
+  "$comment": "changeType between optional types casts the present values and leaves missing ones.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "n": {
+            "type": "optional",
+            "inner": {
+              "type": "number"
+            }
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x",
+      "n": 7
+    },
+    {
+      "a": "y"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "n",
+          "to": {
+            "type": "optional",
+            "inner": {
+              "type": "string"
+            }
+          },
+          "cast": "toString"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "a": {
+              "type": "string"
+            },
+            "n": {
+              "type": "optional",
+              "inner": {
+                "type": "string"
+              }
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "changeType",
+        "affectedRows": 1
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "a": "x",
+        "n": "7"
+      },
+      {
+        "a": "y"
+      }
+    ],
+    "unordered": true
+  }
+}

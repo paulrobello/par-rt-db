@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::RtDbError;
 
+use par_rt_db_core::fields::walk_filter_expr_fields;
+
 use super::computed::{StaticKind, infer_static_kind, validate_computed_case_whens};
 use super::filter::validate_filter_expr_fields;
 use super::types::{
@@ -20,6 +22,9 @@ use super::value::{
     check_constraints_for_field, indexed_column_type, is_string_array_field,
     validate_constraints_entry, validate_value,
 };
+
+const MAX_VECTOR_INDEX_DIMENSIONS: u32 = 2000;
+const MAX_INDEX_COLUMNS: usize = 32;
 
 pub(crate) fn is_valid_identifier(s: &str, max_len: usize) -> bool {
     if s.is_empty() || s.len() > max_len {
@@ -263,6 +268,19 @@ impl TableDefExt for TableDef {
                     )));
                 }
             }
+            if let Some(pred) = &index.r#where {
+                let mut unknown: Option<String> = None;
+                walk_filter_expr_fields(pred, &mut |field| {
+                    if unknown.is_none() && !self.fields.contains_key(field) {
+                        unknown = Some(field.to_string());
+                    }
+                });
+                if let Some(field) = unknown {
+                    return Err(RtDbError::bad_request(format!(
+                        "filter references unknown field '{field}'"
+                    )));
+                }
+            }
             // FM-30: `trgm` gates the trigram GIN built alongside a search
             // index's tsvector GIN; meaningless on a btree or vector index.
             if index.trgm && !index.search {
@@ -293,6 +311,13 @@ impl TableDefExt for TableDef {
                 if vec_spec.dimensions == 0 {
                     return Err(RtDbError::schema(format!(
                         "vector index '{}' must declare a positive dimensions count",
+                        index.name
+                    )));
+                }
+                // pgvector's HNSW index refuses a wider column.
+                if vec_spec.dimensions > MAX_VECTOR_INDEX_DIMENSIONS {
+                    return Err(RtDbError::schema(format!(
+                        "index '{}': a vector index supports at most {MAX_VECTOR_INDEX_DIMENSIONS} dimensions",
                         index.name
                     )));
                 }
@@ -333,6 +358,24 @@ impl TableDefExt for TableDef {
                     }
                 }
                 continue;
+            }
+            // Postgres takes 32 index columns, and a non-unique btree also
+            // carries `created_at`. A search index without `trgm` is one
+            // generated column, so it has no limit.
+            let limit = if index.search {
+                index.trgm.then_some(MAX_INDEX_COLUMNS)
+            } else if index.unique {
+                Some(MAX_INDEX_COLUMNS)
+            } else {
+                Some(MAX_INDEX_COLUMNS - 1)
+            };
+            if let Some(limit) = limit
+                && index.fields.len() > limit
+            {
+                return Err(RtDbError::schema(format!(
+                    "index '{}': at most {limit} fields",
+                    index.name
+                )));
             }
             let mut seen_fields = HashSet::new();
             for field_name in &index.fields {
@@ -824,5 +867,100 @@ impl SchemaDefExt for SchemaDef {
         self.tables
             .get(name)
             .ok_or_else(|| RtDbError::not_found(format!("table '{name}' not found")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::error::RtDbError;
+    use crate::schema::{SchemaDef, SchemaDefExt};
+
+    fn validate(fields: Value, index: Value) -> Result<(), RtDbError> {
+        let schema: SchemaDef = serde_json::from_value(
+            json!({"tables": {"t": {"fields": fields, "indexes": [index]}}}),
+        )
+        .expect("schema fragment parses");
+        schema.validate()
+    }
+
+    fn columns(n: usize) -> (Value, Vec<String>) {
+        let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+        let fields = names
+            .iter()
+            .map(|name| (name.clone(), json!({"type": "string"})))
+            .collect::<serde_json::Map<_, _>>();
+        (Value::Object(fields), names)
+    }
+
+    fn assert_field_limit(extra: Value, limit: usize) {
+        for (n, fits) in [(limit, true), (limit + 1, false)] {
+            let (fields, names) = columns(n);
+            let mut index = extra.clone();
+            index["name"] = json!("by_many");
+            index["fields"] = json!(names);
+            let outcome = validate(fields, index);
+            if fits {
+                assert!(outcome.is_ok(), "{n} fields: {outcome:?}");
+            } else {
+                let err = outcome.expect_err("over the limit");
+                assert_eq!(
+                    err.message,
+                    format!("index 'by_many': at most {limit} fields")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn btree_index_field_limit() {
+        assert_field_limit(json!({}), 31);
+    }
+
+    #[test]
+    fn unique_index_field_limit() {
+        assert_field_limit(json!({"unique": true}), 32);
+    }
+
+    #[test]
+    fn trgm_search_index_field_limit() {
+        assert_field_limit(json!({"search": true, "trgm": true}), 32);
+    }
+
+    #[test]
+    fn plain_search_index_has_no_field_limit() {
+        let (fields, names) = columns(40);
+        let index = json!({"name": "s", "fields": names, "search": true});
+        assert!(validate(fields, index).is_ok());
+    }
+
+    #[test]
+    fn vector_index_dimension_limit() {
+        let spec = |n: u32| {
+            validate(
+                json!({"v": {"type": "vector", "dimensions": n}}),
+                json!({"name": "by_v", "fields": ["v"], "vector": {"dimensions": n}}),
+            )
+        };
+        assert!(spec(2000).is_ok());
+        assert_eq!(
+            spec(2001).expect_err("over the limit").message,
+            "index 'by_v': a vector index supports at most 2000 dimensions"
+        );
+    }
+
+    #[test]
+    fn vector_field_without_an_index_is_unlimited() {
+        let fields = json!({"v": {"type": "vector", "dimensions": 4096}, "s": {"type": "string"}});
+        assert!(validate(fields, json!({"name": "by_s", "fields": ["s"]})).is_ok());
+    }
+
+    #[test]
+    fn index_where_must_name_declared_fields() {
+        let index = json!({"name": "u", "fields": ["s"], "unique": true,
+            "where": {"op": "not", "expr": {"op": "eq", "field": "ghost", "value": "x"}}});
+        let err = validate(json!({"s": {"type": "string"}}), index).expect_err("undeclared");
+        assert_eq!(err.code, crate::error::ErrorCode::BadRequest);
     }
 }

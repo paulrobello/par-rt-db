@@ -4,6 +4,7 @@ import dev.parrtdb.admin.Directive
 import dev.parrtdb.admin.DirectiveReport
 import dev.parrtdb.admin.MigrateResult
 import dev.parrtdb.errors.badRequest
+import dev.parrtdb.errors.schemaViolation
 import dev.parrtdb.wire.Cast
 import dev.parrtdb.wire.CaseWhen
 import dev.parrtdb.wire.FilterExpr
@@ -12,6 +13,7 @@ import dev.parrtdb.wire.jsonBool
 import dev.parrtdb.wire.jsonNum
 import dev.parrtdb.wire.jsonStr
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -165,7 +167,15 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
     val fty = td.fields[from] ?: throw badRequest("renamed field '$table.$from' does not exist")
     fun rn(x: String?): String? = if (x == from) to else x
     val fields = LinkedHashMap(td.fields).also { it.remove(from); it[to] = fty }
-    val indexes = td.indexes.map { idx -> idx.copy(fields = idx.fields.map { f -> if (f == from) to else f }) }
+    fun renamed(names: List<String>) = names.map { if (it == from) to else it }
+    val indexes =
+        td.indexes.map { idx ->
+            idx.copy(
+                fields = renamed(idx.fields),
+                vector = idx.vector?.let { it.copy(filterFields = renamed(it.filterFields)) },
+                whereClause = idx.whereClause?.let { renamedFilterExpr(it, from, to) },
+            )
+        }
     val computed = LinkedHashMap<String, ValueExpr>()
     // ENH-028: the computed map follows the rename; every expression reference is rewritten.
     for ((k, v) in td.computed) computed[if (k == from) to else k] = renamedValueExpr(v, from, to)
@@ -193,18 +203,24 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
     return Applied(planned.withTable(table, updated), DirectiveReport("renameField", affected), table)
 }
 
+private fun renameIdRefs(ty: FieldType, from: String, to: String): FieldType =
+    ty.copy(
+        table = if (ty.kind == "id" && ty.table == from) to else ty.table,
+        inner = ty.inner?.let { renameIdRefs(it, from, to) },
+        variants = ty.variants.map { renameIdRefs(it, from, to) },
+        fields = ty.fields.mapValues { renameIdRefs(it.value, from, to) },
+    )
+
 private fun applyRenameTable(s: Store, planned: SchemaDef, from: String, to: String): Applied {
     if (to in planned.tables || hasCaseTwin(planned.tables.keys, from, to)) throw badRequest("rename target table '$to' already exists")
     val def = planned.tables[from] ?: throw badRequest("renamed table '$from' does not exist")
+    // Id references to `from` follow the rename (onDelete preserved), the renamed table's own included.
+    fun renamedRefs(td: TableDef) = td.copy(fields = LinkedHashMap(td.fields.mapValues { renameIdRefs(it.value, from, to) }))
     val tables = LinkedHashMap<String, TableDef>()
     for ((name, td) in planned.tables) {
-        if (name == from) continue
-        // Id references to `from` follow the rename (onDelete preserved).
-        val fields = LinkedHashMap<String, FieldType>()
-        for ((fn, fty) in td.fields) fields[fn] = if (fty.kind == "id" && fty.table == from) fty.copy(table = to) else fty
-        tables[name] = td.copy(fields = fields)
+        if (name != from) tables[name] = renamedRefs(td)
     }
-    tables[to] = def
+    tables[to] = renamedRefs(def)
     val keys = s.docs.keys.filter { it.table == from }
     for (key in keys) {
         val row = s.docs.remove(key) ?: continue
@@ -266,25 +282,30 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
 private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeType): Applied {
     val td = requireMigrateTable(planned, t.table)
     val oldTy = td.fields[t.field] ?: throw badRequest("changed field '${t.table}.${t.field}' does not exist")
-    if (!castValidFor(t.cast, oldTy)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
     val newTy = parseFieldType(t.to)
+    if (oldTy.kind == "optional" && newTy.kind != "optional") {
+        throw badRequest("changeType for ${t.table}.${t.field} requires an optional target for an optional source")
+    }
+    val source = if (oldTy.kind == "optional") oldTy.inner ?: oldTy else oldTy
+    if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
+    fun coerceToTarget(v: JsonElement): JsonElement? = coerceValue(t.cast, v)?.takeIf { validateValue(newTy, it) }
+    val fallback =
+        t.default?.takeUnless { it is JsonNull }?.let {
+            coerceToTarget(it)
+                ?: throw badRequest("changeType default for ${t.table}.${t.field} is not representable under cast ${t.cast.wire}")
+        }
+    val updated = td.copy(fields = LinkedHashMap(td.fields).also { it[t.field] = newTy })
     var affected = 0L
     for (row in tableRows(s, t.table).sortedBy { it.id }) {
-        val original = row.doc[t.field] ?: continue
+        val original = row.doc[t.field]?.takeUnless { it is JsonNull } ?: continue
         affected++
-        val coerced = coerceValue(t.cast, original)
-        if (coerced != null) {
-            row.doc = row.doc.withField(t.field, coerced)
-            continue
-        }
-        if (t.default != null) {
-            row.doc = row.doc.withField(t.field, coerceValue(t.cast, t.default) ?: t.default)
-            continue
-        }
-        throw badRequest("changeType cannot coerce value in ${t.table}.${row.id} (${canonical(original)}) and no default given")
+        val next =
+            coerceToTarget(original) ?: fallback
+                ?: throw badRequest("changeType cannot coerce value in ${t.table}.${row.id} (${canonical(original)}) and no default given")
+        checkConstraintsForField(updated, t.field, next)
+        row.doc = row.doc.withField(t.field, next)
     }
-    val fields = LinkedHashMap(td.fields).also { it[t.field] = newTy }
-    return Applied(planned.withTable(t.table, td.copy(fields = fields)), DirectiveReport("changeType", affected), t.table)
+    return Applied(planned.withTable(t.table, updated), DirectiveReport("changeType", affected), t.table)
 }
 
 private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: String): Applied {
@@ -298,10 +319,19 @@ private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: S
             throw badRequest("cannot drop field '$table.$field': it is referenced by computed field '$table.$name'; drop the computed field first")
         }
     }
+    // Server migrate::apply_drop_field: an index that names the field must be dropped first.
+    val blocking =
+        td.indexes.filter { ix ->
+            var reads = false
+            ix.whereClause?.let { pred -> walkFilterExprFieldNames(pred) { reads = reads || it == field } }
+            reads || field in ix.fields || ix.vector?.filterFields?.contains(field) == true
+        }
+    if (blocking.isNotEmpty()) {
+        throw badRequest("drop index '${blocking.joinToString("', '") { it.name }}' before dropping field '$table.$field'")
+    }
     val updated =
         td.copy(
             fields = LinkedHashMap(td.fields).also { it.remove(field) },
-            indexes = td.indexes.map { idx -> idx.copy(fields = idx.fields.filter { it != field }) },
             ownerField = td.ownerField.takeIf { it != field },
             collaboratorsField = td.collaboratorsField.takeIf { it != field },
             computed = LinkedHashMap(td.computed).also { it.remove(field) },
@@ -332,7 +362,11 @@ private fun applyDropIndex(s: Store, planned: SchemaDef, table: String, name: St
 
 private fun applySetDefault(s: Store, planned: SchemaDef, table: String, field: String, value: JsonElement): Applied {
     val td = requireMigrateTable(planned, table)
-    if (field !in td.fields) throw badRequest("setDefault target '$table.$field' does not exist")
+    val fty = td.fields[field] ?: throw badRequest("setDefault target '$table.$field' does not exist")
+    if (!validateValue(fty, value)) {
+        throw schemaViolation("setDefault value for '$table.$field' does not match the field's declared type")
+    }
+    checkConstraintsForField(td, field, value)
     var affected = 0L
     for (row in tableRows(s, table)) {
         if (!row.doc.containsKey(field)) {

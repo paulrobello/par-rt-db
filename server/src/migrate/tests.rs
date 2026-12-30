@@ -508,9 +508,14 @@ fn plan_rename_field_fixes_index_owner_and_collab_refs() {
 // plan fixup: dropField prunes index.fields and clears ownerField /
 // collaboratorsField that named the dropped field.
 #[test]
-fn plan_drop_field_clears_index_owner_and_collab_refs() {
+fn plan_drop_field_clears_owner_and_collab_refs() {
     let old = schema_with_auth_and_index();
+    let index = old.tables["users"].indexes[0].name.clone();
     let d = vec![
+        Directive::DropIndex {
+            table: "users".into(),
+            name: index,
+        },
         Directive::DropField {
             table: "users".into(),
             field: "ownerId".into(),
@@ -522,10 +527,6 @@ fn plan_drop_field_clears_index_owner_and_collab_refs() {
     ];
     let got = plan_migration(&old, &d).unwrap();
     let t = &got.tables["users"];
-    assert!(
-        t.indexes[0].fields.is_empty(),
-        "index pruned of dropped field"
-    );
     assert!(t.owner_field.is_none(), "ownerField cleared");
     assert!(
         t.collaborators_field.is_none(),

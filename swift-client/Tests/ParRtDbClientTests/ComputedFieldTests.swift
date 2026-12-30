@@ -874,9 +874,8 @@ struct ComputedFieldTests {
 
     @Test func droppingTheComputedFieldRemovesItsEntry() throws {
         let client = fixedClient()
-        // No index on the computed field here — dropField empties an index's
-        // fields list, and re-pushing an index with no fields is its own
-        // schema-violation (this test pins the computed entry, not that rule).
+        // No index on the computed field here: dropField refuses an indexed
+        // field until a dropIndex has removed the index.
         let schema = try SchemaBuilder()
             .table("users") {
                 $0.field("first", .string)

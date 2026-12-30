@@ -79,10 +79,17 @@ impl InMemoryRtDbClient {
         })?;
         t.fields.insert(to.to_string(), ft);
         for ix in t.indexes.iter_mut() {
-            for f in ix.fields.iter_mut() {
+            let filters = ix
+                .vector
+                .iter_mut()
+                .flat_map(|v| v.filter_fields.iter_mut());
+            for f in ix.fields.iter_mut().chain(filters) {
                 if f == from {
                     *f = to.to_string();
                 }
+            }
+            if let Some(pred) = ix.r#where.as_mut() {
+                rename_filter_fields(pred, from, to);
             }
         }
         if t.owner_field.as_deref() == Some(from) {
@@ -175,21 +182,21 @@ impl InMemoryRtDbClient {
                 format!("rename target table '{to}' already exists"),
             ));
         }
-        let def = planned.tables.remove(from).ok_or_else(|| {
+        let mut def = planned.tables.remove(from).ok_or_else(|| {
             RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("renamed table '{from}' does not exist"),
             )
         })?;
-        // Id references to `from` in other tables follow the rename.
-        for other in planned.tables.values_mut() {
-            for ft in other.fields.values_mut() {
-                if let FieldType::Id { table, .. } = ft
-                    && table == from
-                {
-                    *table = to.to_string();
-                }
-            }
+        // Id references to `from` follow the rename, the renamed table's own
+        // included.
+        for ft in planned
+            .tables
+            .values_mut()
+            .chain(std::iter::once(&mut def))
+            .flat_map(|t| t.fields.values_mut())
+        {
+            rename_id_refs(ft, from, to);
         }
         planned.tables.insert(to.to_string(), def);
         // Rename the live doc keys `(from, id)` → `(to, id)`.
@@ -233,13 +240,38 @@ impl InMemoryRtDbClient {
                 format!("changed field '{table}.{field}' does not exist"),
             )
         })?;
-        if !cast_valid_for(*cast, old_ty) {
+        if matches!(old_ty, FieldType::Optional { .. }) && !matches!(to, FieldType::Optional { .. })
+        {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "changeType for {table}.{field} requires an optional target for an optional source"
+                ),
+            ));
+        }
+        if !cast_valid_for(*cast, super::validate::strip_optional(old_ty)) {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("cast {cast:?} is not valid for {table}.{field}"),
             ));
         }
-        // Drop the immutable borrow of `old_ty` before mutating `self.docs`.
+        let fallback = match default.filter(|d| !d.is_null()) {
+            None => None,
+            Some(d) => match coerce_value(*cast, d).filter(|v| validate_value(to, v)) {
+                Some(v) => Some(v),
+                None => {
+                    return Err(RtDbError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "changeType default for {table}.{field} is not representable under cast {cast:?}"
+                        ),
+                    ));
+                }
+            },
+        };
+        // The new type goes in first so the constraint check below reads it; a
+        // failed directive discards `planned`.
+        t.fields.insert(field.to_string(), to.clone());
         let field_owned = field.to_string();
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
@@ -249,16 +281,12 @@ impl InMemoryRtDbClient {
             let Some(obj) = row.doc.as_object_mut() else {
                 continue;
             };
-            let Some(val) = obj.get(&field_owned).cloned() else {
+            let Some(val) = obj.get(&field_owned).filter(|v| !v.is_null()).cloned() else {
                 continue;
             };
             affected += 1;
-            if let Some(coerced) = coerce_value(*cast, &val) {
-                obj.insert(field_owned.clone(), coerced);
-            } else if let Some(d) = default {
-                let dv = coerce_value(*cast, d).unwrap_or_else(|| d.clone());
-                obj.insert(field_owned.clone(), dv);
-            } else {
+            let coerced = coerce_value(*cast, &val).filter(|v| validate_value(to, v));
+            let Some(new_val) = coerced.or_else(|| fallback.clone()) else {
                 return Err(RtDbError::new(
                     ErrorCode::BadRequest,
                     format!(
@@ -266,11 +294,10 @@ impl InMemoryRtDbClient {
                         row.id
                     ),
                 ));
-            }
+            };
+            super::validate::check_constraints_for_field(t, field, &new_val)?;
+            obj.insert(field_owned.clone(), new_val);
         }
-        // Fold the new type into the planned schema (field is guaranteed
-        // present by the lookup above).
-        t.fields.insert(field_owned, to.clone());
         Ok((
             DirectiveReport {
                 op: "changeType".into(),
@@ -292,20 +319,11 @@ impl InMemoryRtDbClient {
     ) -> Result<(crate::wire::admin::DirectiveReport, Option<String>), RtDbError> {
         use crate::wire::admin::DirectiveReport;
         let t = migrate_table_mut(planned, table)?;
-        if t.fields.remove(field).is_none() {
+        if !t.fields.contains_key(field) {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("dropped field '{table}.{field}' does not exist"),
             ));
-        }
-        for ix in t.indexes.iter_mut() {
-            ix.fields.retain(|f| f != field);
-        }
-        if t.owner_field.as_deref() == Some(field) {
-            t.owner_field = None;
-        }
-        if t.collaborators_field.as_deref() == Some(field) {
-            t.collaborators_field = None;
         }
         // ENH-028: a computed expression reading the dropped field would
         // dangle — every future write fails its stamp. Reject, naming the
@@ -332,6 +350,43 @@ impl InMemoryRtDbClient {
                     "cannot drop field '{table}.{field}': it is referenced by computed field '{table}.{computed_field}'; drop the computed field first"
                 ),
             ));
+        }
+        // Server `migrate::apply_drop_field`: an index that names the field
+        // must be dropped first.
+        let blocking: Vec<&str> = t
+            .indexes
+            .iter()
+            .filter(|ix| {
+                ix.fields.iter().any(|f| f == field)
+                    || ix
+                        .vector
+                        .as_ref()
+                        .is_some_and(|v| v.filter_fields.iter().any(|f| f == field))
+                    || ix.r#where.as_ref().is_some_and(|pred| {
+                        let mut reads = false;
+                        crate::value_expr::walk_filter_expr_fields(pred, &mut |f| {
+                            reads |= f == field;
+                        });
+                        reads
+                    })
+            })
+            .map(|ix| ix.name.as_str())
+            .collect();
+        if !blocking.is_empty() {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "drop index '{}' before dropping field '{table}.{field}'",
+                    blocking.join("', '")
+                ),
+            ));
+        }
+        t.fields.remove(field);
+        if t.owner_field.as_deref() == Some(field) {
+            t.owner_field = None;
+        }
+        if t.collaborators_field.as_deref() == Some(field) {
+            t.collaborators_field = None;
         }
         // An entry KEYED on the dropped field goes with it: the applier
         // removes the stored key from every doc, so leaving the entry would
@@ -436,12 +491,21 @@ impl InMemoryRtDbClient {
     ) -> Result<(crate::wire::admin::DirectiveReport, Option<String>), RtDbError> {
         use crate::wire::admin::DirectiveReport;
         let t = migrate_table_mut(planned, table)?;
-        if !t.fields.contains_key(field) {
+        let Some(ty) = t.fields.get(field) else {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("setDefault target '{table}.{field}' does not exist"),
             ));
+        };
+        if !validate_value(ty, value) {
+            return Err(RtDbError::new(
+                ErrorCode::SchemaViolation,
+                format!(
+                    "setDefault value for '{table}.{field}' does not match the field's declared type"
+                ),
+            ));
         }
+        super::validate::check_constraints_for_field(t, field, value)?;
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
             if tname != table {
@@ -476,6 +540,28 @@ impl InMemoryRtDbClient {
             ErrorCode::BadRequest,
             format!("evalExpr unsupported in-memory (table '{table}')"),
         ))
+    }
+}
+
+/// Rewrite `Id.table` from `from` to `to` at any depth, keeping `on_delete`.
+#[cfg(feature = "admin")]
+fn rename_id_refs(ty: &mut FieldType, from: &str, to: &str) {
+    match ty {
+        FieldType::Id { table, .. } if table == from => *table = to.to_string(),
+        FieldType::Optional { inner } => rename_id_refs(inner, from, to),
+        FieldType::Array { element } => rename_id_refs(element, from, to),
+        FieldType::Record { value } => rename_id_refs(value, from, to),
+        FieldType::Union { variants } => {
+            variants
+                .iter_mut()
+                .for_each(|v| rename_id_refs(v, from, to));
+        }
+        FieldType::Object { fields } => {
+            fields
+                .values_mut()
+                .for_each(|f| rename_id_refs(f, from, to));
+        }
+        _ => {}
     }
 }
 
@@ -952,6 +1038,20 @@ impl InMemorySchemaValidateExt for SchemaDef {
                         "olderThan filter is not allowed in a partial-index predicate",
                     ));
                 }
+                if let Some(pred) = &index.r#where {
+                    let mut unknown: Option<String> = None;
+                    crate::value_expr::walk_filter_expr_fields(pred, &mut |f| {
+                        if unknown.is_none() && !table.fields.contains_key(f) {
+                            unknown = Some(f.to_string());
+                        }
+                    });
+                    if let Some(field) = unknown {
+                        return Err(RtDbError::new(
+                            ErrorCode::BadRequest,
+                            format!("filter references unknown field '{field}'"),
+                        ));
+                    }
+                }
                 if index.fields.is_empty() {
                     return Err(RtDbError::new(
                         ErrorCode::SchemaViolation,
@@ -964,8 +1064,34 @@ impl InMemorySchemaValidateExt for SchemaDef {
                 // A vector index's `fields[0]` is a Vector column, which is not
                 // btree-indexable — the server validates vector specs in their
                 // own branch and skips the per-field loop below.
-                if index.vector.is_some() {
+                if let Some(vector) = &index.vector {
+                    if vector.dimensions > 2000 {
+                        return Err(RtDbError::new(
+                            ErrorCode::SchemaViolation,
+                            format!(
+                                "index '{}': a vector index supports at most 2000 dimensions",
+                                index.name
+                            ),
+                        ));
+                    }
                     continue;
+                }
+                // Server `validate_indexes`: Postgres takes 32 index columns,
+                // and a non-unique btree also carries `created_at`.
+                let limit = if index.search {
+                    index.trgm.then_some(32)
+                } else if index.unique {
+                    Some(32)
+                } else {
+                    Some(31)
+                };
+                if let Some(limit) = limit
+                    && index.fields.len() > limit
+                {
+                    return Err(RtDbError::new(
+                        ErrorCode::SchemaViolation,
+                        format!("index '{}': at most {limit} fields", index.name),
+                    ));
                 }
                 for field_name in &index.fields {
                     let field_type = table.fields.get(field_name).ok_or_else(|| {

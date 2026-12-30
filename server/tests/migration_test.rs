@@ -280,13 +280,8 @@ async fn drop_field_rejects_when_indexed() {
         r#"{"directives":[{"op":"dropField","table":"users","field":"name"}]}"#,
     )
     .expect("parse request");
-    // plan_migration still succeeds (it prunes index refs); the applier rejects.
-    let derived = plan_migration(&db.schema, &request.directives).expect("plan");
-    let mut tx = db.state.pool.begin().await.expect("begin tx");
-    let err = apply_migration(&mut tx, &db.name, &request.directives, &derived, false)
-        .await
+    let err = plan_migration(&db.schema, &request.directives)
         .expect_err("indexed drop should be rejected");
-    tx.rollback().await.ok();
     assert_eq!(err.code, rtdb_server::error::ErrorCode::BadRequest);
     assert!(
         err.message.contains("by_name"),
@@ -299,6 +294,57 @@ async fn drop_field_rejects_when_indexed() {
         err.message
     );
     drop_db(&db).await;
+}
+
+// The committer plans, validates the derived schema, then applies. The refusal
+// has to come from the planner, or validation answers first without the index.
+#[tokio::test]
+async fn drop_field_through_the_committer_names_the_blocking_index() {
+    let cases = [
+        (
+            r#"{"tables":{"t":{"fields":{"k":{"type":"string"}},
+                "indexes":[{"name":"by_k","fields":["k"]}]}}}"#,
+            "k",
+            "by_k",
+        ),
+        (
+            r#"{"tables":{"t":{"fields":{"v":{"type":"vector","dimensions":3},"c":{"type":"string"}},
+                "indexes":[{"name":"by_v","fields":["v"],"vector":{"dimensions":3,"filterFields":["c"]}}]}}}"#,
+            "c",
+            "by_v",
+        ),
+        (
+            r#"{"tables":{"t":{"fields":{"k":{"type":"string"},"st":{"type":"string"}},
+                "indexes":[{"name":"u","fields":["k"],"unique":true,
+                    "where":{"op":"eq","field":"st","value":"on"}}]}}}"#,
+            "st",
+            "u",
+        ),
+    ];
+    for (schema, field, index) in cases {
+        let db = setup_db_with_schema(schema).await;
+        let request: MigrateRequest = serde_json::from_value(serde_json::json!({
+            "directives":[{"op":"dropField","table":"t","field":field}]
+        }))
+        .expect("parse request");
+        let err = db
+            .state
+            .realtime
+            .committers
+            .migrate(&db.name, request)
+            .await
+            .expect_err("dropField must be refused");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::BadRequest,
+            "{field}: {err:?}"
+        );
+        assert_eq!(
+            err.message,
+            format!("drop index '{index}' before dropping field 't.{field}'")
+        );
+        drop_db(&db).await;
+    }
 }
 
 // (e2) dropField on a vector index's `filterFields` entry is rejected with a
@@ -329,12 +375,8 @@ async fn drop_field_rejects_when_vector_filter_field() {
         r#"{"directives":[{"op":"dropField","table":"docs","field":"userId"}]}"#,
     )
     .expect("parse request");
-    let derived = plan_migration(&db.schema, &request.directives).expect("plan");
-    let mut tx = db.state.pool.begin().await.expect("begin tx");
-    let err = apply_migration(&mut tx, &db.name, &request.directives, &derived, false)
-        .await
+    let err = plan_migration(&db.schema, &request.directives)
         .expect_err("vector filterField drop should be rejected");
-    tx.rollback().await.ok();
     assert_eq!(err.code, rtdb_server::error::ErrorCode::BadRequest);
     assert!(
         err.message.contains("by_embedding"),

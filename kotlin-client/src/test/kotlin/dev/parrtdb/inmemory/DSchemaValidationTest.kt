@@ -1,8 +1,11 @@
 package dev.parrtdb.inmemory
 
+import dev.parrtdb.admin.Directive
 import dev.parrtdb.errors.ErrorCode
 import dev.parrtdb.errors.RtDbException
+import dev.parrtdb.wire.Cast
 import dev.parrtdb.wire.WireJson
+import kotlinx.serialization.json.JsonNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -239,6 +242,14 @@ class DSchemaValidationTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun changeTypeReadsAJsonNullDefaultAsAbsent() {
+        val store = Store()
+        store.pushSchema(WireJson.parse("""{"tables":{"items":{"fields":{"n":{"type":"number"}},"indexes":[]}}}"""))
+        val directive = Directive.ChangeType("items", "n", WireJson.parse("""{"type":"string"}"""), Cast.ToString, JsonNull)
+        assertTrue(applyMigration(store, listOf(directive), dryRun = false).applied)
     }
 
     // --- QA-006 requireNotNull guards (SchemaValidate.kt) ---

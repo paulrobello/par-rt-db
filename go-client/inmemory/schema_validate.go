@@ -310,8 +310,34 @@ func validateSchema(schema *SchemaDef) error {
 					return err
 				}
 			}
+			if index.WhereClause != nil {
+				unknown := ""
+				walkFilterExprFieldNames(index.WhereClause, func(name string) {
+					if _, ok := table.Fields[name]; !ok && unknown == "" {
+						unknown = name
+					}
+				})
+				if unknown != "" {
+					return rtdberrors.New(rtdberrors.CodeBadRequest,
+						"filter references unknown field '"+unknown+"'")
+				}
+			}
 			if index.Vector != nil {
+				if index.Vector.Dimensions > 2000 {
+					return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+						"index '"+index.Name+"': a vector index supports at most 2000 dimensions")
+				}
 				continue
+			}
+			// Server validate_indexes: Postgres takes 32 index columns, and a
+			// non-unique btree also carries created_at.
+			limit := 31
+			if index.Unique || index.Search {
+				limit = 32
+			}
+			if (!index.Search || index.Trgm) && len(index.Fields) > limit {
+				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+					"index '"+index.Name+"': at most "+formatI64(int64(limit))+" fields")
 			}
 			for _, fieldName := range index.Fields {
 				fty, declared := table.Fields[fieldName]
@@ -358,9 +384,9 @@ func validateSchema(schema *SchemaDef) error {
 // of server schema::validate's validate_constraints. Rules: each key names a
 // declared field; `min`/`max` sit only on number/int64 (integer bounds on
 // int64); `minLength`/`maxLength`/`pattern` only on string; bounds don't
-// cross; `pattern` must compile under Go's regexp (RE2 — the same
-// non-backtracking lineage as the server's regex crate, so the accepted
-// pattern language matches). Violations are SCHEMA_VIOLATION naming the
+// cross; `pattern` must compile under Go's regexp (RE2, the same
+// non-backtracking lineage as the server's Rust regex crate; Unicode classes
+// and inline flags can still differ between the two). Violations are SCHEMA_VIOLATION naming the
 // field, matching the server's typed push error. Also re-runs on a
 // migration's derived schema via validateSchema (the changeType
 // re-validation path).

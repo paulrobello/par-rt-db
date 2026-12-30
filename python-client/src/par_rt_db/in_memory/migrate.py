@@ -42,7 +42,7 @@ from ..schema import (
 )
 from ..value_expr import ValueExpr
 from ..wire import FilterExpr
-from .value_expr import _validate_computed, walk_value_expr_fields
+from .value_expr import _validate_computed, walk_filter_expr_fields, walk_value_expr_fields
 
 if TYPE_CHECKING:
     from .store import _InMemoryStoreCore as _Core
@@ -58,6 +58,22 @@ def _migrate_table_mut(schema: SchemaDef, table: str) -> TableDef:
     if t is None:
         raise RtDbError(ErrorCode.BAD_REQUEST, f"table '{table}' does not exist")
     return t
+
+
+def _rename_id_refs(ty: Any, from_: str, to: str) -> None:
+    """Rewrite every ``id`` reference to ``from_``, at any depth, to ``to``."""
+    match ty:
+        case _FId():
+            if ty.table == from_:
+                ty.table = to
+        case _FOptional(inner=inner) | _FArray(element=inner) | _FRecord(value=inner):
+            _rename_id_refs(inner, from_, to)
+        case _FUnion(variants=variants):
+            for v in variants:
+                _rename_id_refs(v, from_, to)
+        case _FObject(fields=fields):
+            for v in fields.values():
+                _rename_id_refs(v, from_, to)
 
 
 def _cast_valid_for(cast: Cast, old_ty: Any) -> bool:
@@ -656,6 +672,12 @@ class _MigrateEngine(_Core):
         t.fields[d.to] = ft
         for ix in t.indexes:
             ix.fields = [d.to if f == d.from_ else f for f in ix.fields]
+            if ix.vector is not None:
+                ix.vector.filter_fields = [
+                    d.to if f == d.from_ else f for f in ix.vector.filter_fields
+                ]
+            if ix.where is not None:
+                ix.where = _rename_filter_fields(ix.where, d.from_, d.to)
         if t.owner_field == d.from_:
             t.owner_field = d.to
         if t.collaborators_field == d.from_:
@@ -720,11 +742,11 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"renamed table '{d.from_}' does not exist",
             )
-        # Id references to `from_` in other tables follow the rename.
-        for other in planned.tables.values():
+        # Id references to `from_` follow the rename, the renamed table's own
+        # included.
+        for other in [*planned.tables.values(), def_]:
             for ft in other.fields.values():
-                if isinstance(ft, _FId) and ft.table == d.from_:
-                    ft.table = d.to
+                _rename_id_refs(ft, d.from_, d.to)
         planned.tables[d.to] = def_
         # Re-key the live doc store: (from_, id) → (to, id).
         keys_to_move = [k for k in self._docs if k[0] == d.from_]
@@ -747,11 +769,35 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"changed field '{d.table}.{d.field}' does not exist",
             )
-        if not _cast_valid_for(d.cast, old_ty):
+        if isinstance(old_ty, _FOptional) and not isinstance(d.to, _FOptional):
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"changeType for {d.table}.{d.field} requires an optional target "
+                "for an optional source",
+            )
+        source_ty = old_ty.inner if isinstance(old_ty, _FOptional) else old_ty
+        if not _cast_valid_for(d.cast, source_ty):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"cast {d.cast.value} is not valid for {d.table}.{d.field}",
             )
+        # Deferred import: store imports this module at load time.
+        from .store import _check_constraints_for_field, validate_value
+
+        def coerce_to_target(v: Any) -> Any:
+            out = _coerce_value(d.cast, v)
+            return out if out is not None and validate_value(d.to, out) else None
+
+        fallback = None if d.default is None else coerce_to_target(d.default)
+        if d.default is not None and fallback is None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"changeType default for {d.table}.{d.field} is not representable "
+                f"under cast {d.cast.value}",
+            )
+        # The new type goes in first so the constraint check reads it; a failed
+        # directive discards `planned`.
+        t.fields[d.field] = d.to
         affected = 0
         for (tname, row_id), row in self._docs.items():
             if tname != d.table:
@@ -760,19 +806,17 @@ class _MigrateEngine(_Core):
             if val is None:
                 continue
             affected += 1
-            coerced = _coerce_value(d.cast, val)
-            if coerced is not None:
-                row.doc[d.field] = coerced
-            elif d.default is not None:
-                dv = _coerce_value(d.cast, d.default)
-                row.doc[d.field] = dv if dv is not None else d.default
-            else:
+            new_val = coerce_to_target(val)
+            if new_val is None:
+                new_val = fallback
+            if new_val is None:
                 raise RtDbError(
                     ErrorCode.BAD_REQUEST,
                     f"changeType cannot coerce value in {d.table}.{row_id} ({val}) "
                     "and no default given",
                 )
-        t.fields[d.field] = d.to
+            _check_constraints_for_field(t, d.field, new_val)
+            row.doc[d.field] = new_val
         return DirectiveReport(op="changeType", affected_rows=affected)
 
     def _apply_drop_field_directive(
@@ -783,17 +827,11 @@ class _MigrateEngine(_Core):
         from ..http_client import DirectiveReport
 
         t = _migrate_table_mut(planned, d.table)
-        if t.fields.pop(d.field, None) is None:
+        if d.field not in t.fields:
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"dropped field '{d.table}.{d.field}' does not exist",
             )
-        for ix in t.indexes:
-            ix.fields = [f for f in ix.fields if f != d.field]
-        if t.owner_field == d.field:
-            t.owner_field = None
-        if t.collaborators_field == d.field:
-            t.collaborators_field = None
         # ENH-028: a computed expression reading the dropped field would
         # dangle — every future write fails its stamp. Reject, naming the
         # computed field, so the caller amends the computed map first (mirrors
@@ -811,6 +849,30 @@ class _MigrateEngine(_Core):
                 f"cannot drop field '{d.table}.{d.field}': it is referenced by computed"
                 f" field '{d.table}.{computed_offender}'; drop the computed field first",
             )
+        # Server ``migrate::apply_drop_field``: an index that names the field
+        # must be dropped first.
+        blocking = []
+        for ix in t.indexes:
+            where_fields: list[str] = []
+            if ix.where is not None:
+                walk_filter_expr_fields(ix.where, where_fields.append)
+            if (
+                d.field in ix.fields
+                or (ix.vector is not None and d.field in ix.vector.filter_fields)
+                or d.field in where_fields
+            ):
+                blocking.append(ix.name)
+        if blocking:
+            names = "', '".join(blocking)
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"drop index '{names}' before dropping field '{d.table}.{d.field}'",
+            )
+        del t.fields[d.field]
+        if t.owner_field == d.field:
+            t.owner_field = None
+        if t.collaborators_field == d.field:
+            t.collaborators_field = None
         # An entry KEYED on the dropped field goes with it: the applier below
         # removes the stored key from every doc, so leaving the entry would
         # fail `validate_computed`'s declared-field rule on the derived schema.
@@ -865,12 +927,22 @@ class _MigrateEngine(_Core):
     ) -> Any:
         from ..http_client import DirectiveReport
 
+        # Deferred import: store imports this module at load time.
+        from .store import _check_constraints_for_field, validate_value
+
         t = _migrate_table_mut(planned, d.table)
         if d.field not in t.fields:
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"setDefault target '{d.table}.{d.field}' does not exist",
             )
+        if not validate_value(t.fields[d.field], d.value):
+            raise RtDbError(
+                ErrorCode.SCHEMA_VIOLATION,
+                f"setDefault value for '{d.table}.{d.field}' does not match "
+                "the field's declared type",
+            )
+        _check_constraints_for_field(t, d.field, d.value)
         affected = 0
         for (tname, _), row in self._docs.items():
             if tname != d.table:

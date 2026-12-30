@@ -1,0 +1,56 @@
+{
+  "name": "migrate-set-default-wrong-type-rejected",
+  "$comment": "setDefault validates the value against the field type before any row is written.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "n": {
+            "type": "optional",
+            "inner": {
+              "type": "number"
+            }
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "setDefault",
+          "table": "items",
+          "field": "n",
+          "value": "seven"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "SCHEMA_VIOLATION"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "a": "x"
+      }
+    ],
+    "unordered": true
+  }
+}

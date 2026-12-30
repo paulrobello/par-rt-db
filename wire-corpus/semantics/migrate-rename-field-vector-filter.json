@@ -1,0 +1,91 @@
+{
+  "name": "migrate-rename-field-vector-filter",
+  "$comment": "renameField rewrites a vector index's filterFields.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "c": {
+            "type": "string"
+          },
+          "v": {
+            "type": "vector",
+            "dimensions": 3
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_v",
+            "fields": [
+              "v"
+            ],
+            "vector": {
+              "dimensions": 3,
+              "filterFields": [
+                "c"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "renameField",
+          "table": "items",
+          "from": "c",
+          "to": "cat"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "cat": {
+              "type": "string"
+            },
+            "v": {
+              "type": "vector",
+              "dimensions": 3
+            }
+          },
+          "indexes": [
+            {
+              "name": "by_v",
+              "fields": [
+                "v"
+              ],
+              "vector": {
+                "dimensions": 3,
+                "filterFields": [
+                  "cat"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "renameField",
+        "affectedRows": 0
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ]
+}

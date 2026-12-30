@@ -24,12 +24,14 @@ import type {
   TableJson,
   ValueExprJson,
 } from "../protocol.js";
+import { checkConstraintsForField, validateValue } from "./doc_stamp.js";
 import type { StoredRow } from "./store.js";
 import {
   clone,
   filterContainsOlderThan,
   indexColumnType,
   isInt64String,
+  walkFilterExprFields,
   walkValueExprFields,
 } from "./validate.js";
 
@@ -290,6 +292,13 @@ export function validateSchema(schema: SchemaJson): void {
           "olderThan filter is not allowed in a partial-index predicate",
         );
       }
+      if (index.where !== undefined) {
+        walkFilterExprFields(index.where, (field) => {
+          if (!(field in table.fields)) {
+            throw new RtDbError("BAD_REQUEST", `filter references unknown field '${field}'`);
+          }
+        });
+      }
       if (index.fields.length === 0) {
         throw new RtDbError(
           "SCHEMA_VIOLATION",
@@ -300,7 +309,19 @@ export function validateSchema(schema: SchemaJson): void {
       // btree-indexable — the server validates vector specs in their own
       // branch and skips the per-field loop below.
       if (index.vector) {
+        if (index.vector.dimensions > 2000) {
+          throw new RtDbError(
+            "SCHEMA_VIOLATION",
+            `index '${index.name}': a vector index supports at most 2000 dimensions`,
+          );
+        }
         continue;
+      }
+      // Server `validate_indexes`: Postgres takes 32 index columns, and a
+      // non-unique btree also carries `created_at`.
+      const limit = index.search ? (index.trgm ? 32 : Infinity) : index.unique ? 32 : 31;
+      if (index.fields.length > limit) {
+        throw new RtDbError("SCHEMA_VIOLATION", `index '${index.name}': at most ${limit} fields`);
       }
       for (const fieldName of index.fields) {
         const fieldType = table.fields[fieldName];
@@ -782,6 +803,10 @@ function applyRenameFieldDirective(
     for (let i = 0; i < ix.fields.length; i++) {
       if (ix.fields[i] === d.from) ix.fields[i] = d.to;
     }
+    if (ix.vector?.filterFields) {
+      ix.vector.filterFields = ix.vector.filterFields.map((f) => (f === d.from ? d.to : f));
+    }
+    if (ix.where !== undefined) renameFilterFields(ix.where, d.from, d.to);
   }
   if (t.ownerField === d.from) t.ownerField = d.to;
   if (t.collaboratorsField === d.from) t.collaboratorsField = d.to;
@@ -832,6 +857,30 @@ function applyRenameFieldDirective(
   return { report: { op: "renameField", affectedRows: affected }, table: d.table };
 }
 
+/** `ty` with every `id` reference to `from`, at any depth, renamed to `to`. */
+function renameIdRefs(ty: FieldTypeJson, from: string, to: string): FieldTypeJson {
+  const walk = (inner: FieldTypeJson) => renameIdRefs(inner, from, to);
+  switch (ty.type) {
+    case "id":
+      return ty.table === from ? { ...ty, table: to } : ty;
+    case "optional":
+      return { ...ty, inner: walk(ty.inner) };
+    case "array":
+      return { ...ty, element: walk(ty.element) };
+    case "record":
+      return { ...ty, value: walk(ty.value) };
+    case "union":
+      return { ...ty, variants: ty.variants.map(walk) };
+    case "object":
+      return {
+        ...ty,
+        fields: Object.fromEntries(Object.entries(ty.fields).map(([k, v]) => [k, walk(v)])),
+      };
+    default:
+      return ty;
+  }
+}
+
 function applyRenameTableDirective(
   planned: SchemaJson,
   d: RenameTableDirective,
@@ -845,12 +894,11 @@ function applyRenameTableDirective(
     throw new RtDbError("BAD_REQUEST", `renamed table '${d.from}' does not exist`);
   }
   delete planned.tables[d.from];
-  // Id references to `from` in other tables follow the rename.
-  for (const other of Object.values(planned.tables)) {
+  // Id references to `from` follow the rename, the renamed table's own
+  // included.
+  for (const other of [...Object.values(planned.tables), def]) {
     for (const [fname, ftype] of Object.entries(other.fields)) {
-      if (ftype.type === "id" && ftype.table === d.from) {
-        other.fields[fname] = { type: "id", table: d.to };
-      }
+      other.fields[fname] = renameIdRefs(ftype, d.from, d.to);
     }
   }
   planned.tables[d.to] = def;
@@ -873,30 +921,45 @@ function applyChangeTypeDirective(
   if (!oldTy) {
     throw new RtDbError("BAD_REQUEST", `changed field '${d.table}.${d.field}' does not exist`);
   }
-  if (!castValidFor(d.cast, oldTy)) {
+  if (oldTy.type === "optional" && d.to.type !== "optional") {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `changeType for ${d.table}.${d.field} requires an optional target for an optional source`,
+    );
+  }
+  if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
     throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
   }
+  const coerceToTarget = (v: unknown): unknown => {
+    const out = coerceValue(d.cast, v);
+    return out !== undefined && validateValue(d.to, out) ? out : undefined;
+  };
+  // A null default is no default, as the server decodes it.
+  const fallback = d.default == null ? undefined : coerceToTarget(d.default);
+  if (d.default != null && fallback === undefined) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `changeType default for ${d.table}.${d.field} is not representable under cast ${d.cast}`,
+    );
+  }
+  // The new type goes in first so the constraint check reads it; a failed
+  // directive discards `planned`.
+  t.fields[d.field] = d.to;
   const rows = [...store.rowsFor(d.table).values()];
   let affected = 0;
   for (const row of rows) {
-    if (!(d.field in row.doc)) continue;
+    if (!(d.field in row.doc) || row.doc[d.field] === null) continue;
     affected++;
-    const coerced = coerceValue(d.cast, row.doc[d.field]);
-    if (coerced !== undefined) {
-      row.doc[d.field] = coerced;
-      continue;
+    const next = coerceToTarget(row.doc[d.field]) ?? fallback;
+    if (next === undefined) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `changeType cannot coerce value in ${d.table}.${row.id} (${row.doc[d.field]}) and no default given`,
+      );
     }
-    if (d.default !== undefined) {
-      const dv = coerceValue(d.cast, d.default);
-      row.doc[d.field] = dv ?? d.default;
-      continue;
-    }
-    throw new RtDbError(
-      "BAD_REQUEST",
-      `changeType cannot coerce value in ${d.table}.${row.id} (${row.doc[d.field]}) and no default given`,
-    );
+    checkConstraintsForField(t, d.field, next);
+    row.doc[d.field] = next;
   }
-  t.fields[d.field] = d.to;
   return { report: { op: "changeType", affectedRows: affected }, table: d.table };
 }
 
@@ -923,10 +986,30 @@ function applyDropFieldDirective(
       }
     }
   }
-  delete t.fields[d.field];
-  for (const ix of t.indexes ?? []) {
-    ix.fields = ix.fields.filter((f) => f !== d.field);
+  // Server `migrate::apply_drop_field`: an index that names the field must be
+  // dropped first.
+  const predicateReads = (where: FilterExpr): boolean => {
+    let reads = false;
+    walkFilterExprFields(where, (f) => {
+      if (f === d.field) reads = true;
+    });
+    return reads;
+  };
+  const blocking = (t.indexes ?? [])
+    .filter(
+      (ix) =>
+        ix.fields.includes(d.field) ||
+        ix.vector?.filterFields?.includes(d.field) ||
+        (ix.where !== undefined && predicateReads(ix.where)),
+    )
+    .map((ix) => ix.name);
+  if (blocking.length > 0) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `drop index '${blocking.join("', '")}' before dropping field '${d.table}.${d.field}'`,
+    );
   }
+  delete t.fields[d.field];
   // ARC-133: `delete` rather than `= undefined` because TableJson's
   // ownerField/collaboratorsField are `?:`-optional (omitted on the wire
   // when unset, per protocol.ts); exactOptionalPropertyTypes forbids
@@ -989,9 +1072,17 @@ function applySetDefaultDirective(
   store: MigrationStore,
 ): { report: DirectiveReportJson; table?: string } {
   const t = migrateTable(planned, d.table);
-  if (!(d.field in t.fields)) {
+  const fieldType = t.fields[d.field];
+  if (!fieldType) {
     throw new RtDbError("BAD_REQUEST", `setDefault target '${d.table}.${d.field}' does not exist`);
   }
+  if (!validateValue(fieldType, d.value)) {
+    throw new RtDbError(
+      "SCHEMA_VIOLATION",
+      `setDefault value for '${d.table}.${d.field}' does not match the field's declared type`,
+    );
+  }
+  checkConstraintsForField(t, d.field, d.value);
   let affected = 0;
   for (const row of store.rowsFor(d.table).values()) {
     if (!(d.field in row.doc)) {

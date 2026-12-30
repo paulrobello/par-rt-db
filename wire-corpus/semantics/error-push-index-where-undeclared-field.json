@@ -1,0 +1,32 @@
+{
+  "name": "error-push-index-where-undeclared-field",
+  "$comment": "A partial index predicate must name declared fields.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "k": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "u",
+            "fields": [
+              "k"
+            ],
+            "unique": true,
+            "where": {
+              "op": "eq",
+              "field": "ghost",
+              "value": "on"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pushError": {
+    "code": "BAD_REQUEST"
+  }
+}

@@ -1,0 +1,164 @@
+{
+  "name": "migrate-rename-table-nested-id",
+  "$comment": "renameTable rewrites id references inside optional, array, union, object and record, the renamed table included.",
+  "schema": {
+    "tables": {
+      "p": {
+        "fields": {
+          "n": {
+            "type": "string"
+          },
+          "self": {
+            "type": "optional",
+            "inner": {
+              "type": "id",
+              "table": "p"
+            }
+          }
+        },
+        "indexes": []
+      },
+      "c": {
+        "fields": {
+          "o": {
+            "type": "optional",
+            "inner": {
+              "type": "id",
+              "table": "p"
+            }
+          },
+          "a": {
+            "type": "array",
+            "element": {
+              "type": "id",
+              "table": "p"
+            }
+          },
+          "u": {
+            "type": "union",
+            "variants": [
+              {
+                "type": "id",
+                "table": "p"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ob": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "id",
+                "table": "p"
+              }
+            }
+          },
+          "rec": {
+            "type": "record",
+            "value": {
+              "type": "id",
+              "table": "p"
+            }
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "renameTable",
+          "from": "p",
+          "to": "q"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "q": {
+          "fields": {
+            "n": {
+              "type": "string"
+            },
+            "self": {
+              "type": "optional",
+              "inner": {
+                "type": "id",
+                "table": "q"
+              }
+            }
+          },
+          "indexes": []
+        },
+        "c": {
+          "fields": {
+            "o": {
+              "type": "optional",
+              "inner": {
+                "type": "id",
+                "table": "q"
+              }
+            },
+            "a": {
+              "type": "array",
+              "element": {
+                "type": "id",
+                "table": "q"
+              }
+            },
+            "u": {
+              "type": "union",
+              "variants": [
+                {
+                  "type": "id",
+                  "table": "q"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ob": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "id",
+                  "table": "q"
+                }
+              }
+            },
+            "rec": {
+              "type": "record",
+              "value": {
+                "type": "id",
+                "table": "q"
+              }
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "renameTable",
+        "affectedRows": 0
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ]
+}

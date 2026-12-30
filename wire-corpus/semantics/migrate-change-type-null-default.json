@@ -1,0 +1,76 @@
+{
+  "name": "migrate-change-type-null-default",
+  "$comment": "A null default is no default: a row that coerces is migrated.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "n": {
+            "type": "number"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "n": 7
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "n",
+          "to": {
+            "type": "string"
+          },
+          "cast": "toString",
+          "default": null
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "n": {
+              "type": "string"
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "changeType",
+        "affectedRows": 1
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "n": "7"
+      }
+    ],
+    "unordered": true
+  }
+}

@@ -7,6 +7,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,6 +91,7 @@ func cloneTableDef(in *TableDef) *TableDef {
 	}
 	out.Indexes = append(out.Indexes, in.Indexes...)
 	for i := range out.Indexes {
+		out.Indexes[i].Fields = append([]string(nil), in.Indexes[i].Fields...)
 		if in.Indexes[i].Vector != nil {
 			v := *in.Indexes[i].Vector
 			v.FilterFields = append([]string(nil), in.Indexes[i].Vector.FilterFields...)
@@ -269,6 +271,16 @@ func renameFieldRefs(schema *SchemaDef, table, from, to string) {
 			if f == from {
 				td.Indexes[i].Fields[j] = to
 			}
+		}
+		if v := td.Indexes[i].Vector; v != nil {
+			for j, f := range v.FilterFields {
+				if f == from {
+					v.FilterFields[j] = to
+				}
+			}
+		}
+		if td.Indexes[i].WhereClause != nil {
+			td.Indexes[i].WhereClause = renamedFilterExpr(td.Indexes[i].WhereClause, from, to)
 		}
 	}
 	if td.OwnerField != nil && *td.OwnerField == from {
@@ -464,6 +476,33 @@ func renamedValueExpr(ve wire.ValueExpr, from, to string) wire.ValueExpr {
 	}
 }
 
+// renameIDRefs returns ty with every id reference to from, at any depth,
+// renamed to to.
+func renameIDRefs(ty FieldType, from, to string) FieldType {
+	if ty.Kind == "id" && ty.Table == from {
+		ty.Table = to
+	}
+	if ty.Inner != nil {
+		inner := renameIDRefs(*ty.Inner, from, to)
+		ty.Inner = &inner
+	}
+	if ty.Variants != nil {
+		variants := make([]FieldType, len(ty.Variants))
+		for i, v := range ty.Variants {
+			variants[i] = renameIDRefs(v, from, to)
+		}
+		ty.Variants = variants
+	}
+	if ty.Fields != nil {
+		fields := make(map[string]FieldType, len(ty.Fields))
+		for k, v := range ty.Fields {
+			fields[k] = renameIDRefs(v, from, to)
+		}
+		ty.Fields = fields
+	}
+	return ty
+}
+
 func applyRenameTable(s *Store, planned **SchemaDef, from, to string) (admin.DirectiveReport, string, error) {
 	if _, exists := (*planned).Tables[to]; exists || hasCaseTwin((*planned).Tables, from, to) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
@@ -475,21 +514,15 @@ func applyRenameTable(s *Store, planned **SchemaDef, from, to string) (admin.Dir
 			"renamed table '"+from+"' does not exist")
 	}
 	delete((*planned).Tables, from)
-	// Id references to `from` in other tables follow the rename (onDelete
-	// preserved — the rust engine's behavior).
-	var names []string
-	for name := range (*planned).Tables {
-		names = append(names, name)
+	// Id references to `from` follow the rename (onDelete preserved), the
+	// renamed table's own included.
+	tables := []*TableDef{def}
+	for _, td := range (*planned).Tables {
+		tables = append(tables, td)
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		td := (*planned).Tables[name]
+	for _, td := range tables {
 		for fieldName, fieldTy := range td.Fields {
-			if fieldTy.Kind == "id" && fieldTy.Table == from {
-				nt := fieldTy
-				nt.Table = to
-				td.Fields[fieldName] = nt
-			}
+			td.Fields[fieldName] = renameIDRefs(fieldTy, from, to)
 		}
 	}
 	(*planned).Tables[to] = def
@@ -616,10 +649,35 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"changed field '"+t.Table+"."+t.Field+"' does not exist")
 	}
-	if !castValidFor(t.Cast, oldTy) {
+	source := oldTy
+	if oldTy.Kind == "optional" {
+		if newTy.Kind != "optional" {
+			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+				"changeType for "+t.Table+"."+t.Field+" requires an optional target for an optional source")
+		}
+		source = *oldTy.Inner
+	}
+	if !castValidFor(t.Cast, source) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cast "+string(t.Cast)+" is not valid for "+t.Table+"."+t.Field)
 	}
+	coerceToTarget := func(v wire.JSONValue) wire.JSONValue {
+		if out := coerceValue(t.Cast, v); out != nil && validateValue(*newTy, out) {
+			return out
+		}
+		return nil
+	}
+	var fallback wire.JSONValue
+	// A null default is no default, as the server decodes it.
+	if _, null := t.Default.(wire.Null); t.Default != nil && !null {
+		if fallback = coerceToTarget(t.Default); fallback == nil {
+			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+				"changeType default for "+t.Table+"."+t.Field+" is not representable under cast "+string(t.Cast))
+		}
+	}
+	// The new type goes in first so the constraint check reads it; a failed
+	// directive discards the planned schema.
+	td.Fields[t.Field] = *newTy
 	var rows []rowKey
 	for key := range s.docs {
 		if key.Table == t.Table {
@@ -631,27 +689,24 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 	for _, key := range rows {
 		row := s.docs[key]
 		original, present := row.Doc[t.Field]
-		if !present {
+		if _, null := original.(wire.Null); !present || null {
 			continue
 		}
 		affected++
-		if coerced := coerceValue(t.Cast, original); coerced != nil {
-			row.Doc[t.Field] = coerced
-			continue
+		next := coerceToTarget(original)
+		if next == nil {
+			next = fallback
 		}
-		if t.Default != nil {
-			fallback := coerceValue(t.Cast, t.Default)
-			if fallback == nil {
-				fallback = t.Default
-			}
-			row.Doc[t.Field] = fallback
-			continue
+		if next == nil {
+			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+				"changeType cannot coerce value in "+t.Table+"."+row.ID+
+					" ("+canonical(original)+") and no default given")
 		}
-		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
-			"changeType cannot coerce value in "+t.Table+"."+row.ID+
-				" ("+canonical(original)+") and no default given")
+		if err := checkConstraintsForField(td, t.Field, next); err != nil {
+			return admin.DirectiveReport{}, "", err
+		}
+		row.Doc[t.Field] = next
 	}
-	td.Fields[t.Field] = *newTy
 	return admin.DirectiveReport{Op: "changeType", AffectedRows: affected}, t.Table, nil
 }
 
@@ -663,22 +718,6 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 	if _, ok := td.Fields[field]; !ok {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"dropped field '"+table+"."+field+"' does not exist")
-	}
-	delete(td.Fields, field)
-	for i := range td.Indexes {
-		kept := td.Indexes[i].Fields[:0]
-		for _, f := range td.Indexes[i].Fields {
-			if f != field {
-				kept = append(kept, f)
-			}
-		}
-		td.Indexes[i].Fields = kept
-	}
-	if td.OwnerField != nil && *td.OwnerField == field {
-		td.OwnerField = nil
-	}
-	if td.CollaboratorsField != nil && *td.CollaboratorsField == field {
-		td.CollaboratorsField = nil
 	}
 	// ENH-028: a computed expression reading the dropped field would dangle —
 	// reject, naming the computed field, so the caller amends the map first.
@@ -699,6 +738,29 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cannot drop field '"+table+"."+field+"': it is referenced by computed field '"+
 				table+"."+computedOffender+"'; drop the computed field first")
+	}
+	// Server migrate::apply_drop_field: an index that names the field must be
+	// dropped first.
+	var blocking []string
+	for _, ix := range td.Indexes {
+		reads := false
+		if ix.WhereClause != nil {
+			walkFilterExprFieldNames(ix.WhereClause, func(name string) { reads = reads || name == field })
+		}
+		if reads || slices.Contains(ix.Fields, field) || (ix.Vector != nil && slices.Contains(ix.Vector.FilterFields, field)) {
+			blocking = append(blocking, ix.Name)
+		}
+	}
+	if len(blocking) > 0 {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+			"drop index '"+strings.Join(blocking, "', '")+"' before dropping field '"+table+"."+field+"'")
+	}
+	delete(td.Fields, field)
+	if td.OwnerField != nil && *td.OwnerField == field {
+		td.OwnerField = nil
+	}
+	if td.CollaboratorsField != nil && *td.CollaboratorsField == field {
+		td.CollaboratorsField = nil
 	}
 	delete(td.Computed, field)
 	affected := int64(0)
@@ -767,6 +829,13 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 	if _, ok := td.Fields[field]; !ok {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"setDefault target '"+table+"."+field+"' does not exist")
+	}
+	if !validateValue(td.Fields[field], value) {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeSchemaViolation,
+			"setDefault value for '"+table+"."+field+"' does not match the field's declared type")
+	}
+	if err := checkConstraintsForField(td, field, value); err != nil {
+		return admin.DirectiveReport{}, "", err
 	}
 	affected := int64(0)
 	for key, row := range s.docs {

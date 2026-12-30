@@ -694,6 +694,51 @@
           }
         }
       }
+    },
+    {
+      "id": "vector-index-2000-dimensions",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"v": {"type": "vector", "dimensions": 2000}}, "indexes": [{"name": "by_v", "fields": ["v"], "vector": {"dimensions": 2000}}]}}}
+    },
+    {
+      "id": "vector-index-2001-dimensions",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"v": {"type": "vector", "dimensions": 2001}}, "indexes": [{"name": "by_v", "fields": ["v"], "vector": {"dimensions": 2001}}]}}}
+    },
+    {
+      "id": "index-btree-31-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30"]}]}}}
+    },
+    {
+      "id": "index-btree-32-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}, "f31": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31"]}]}}}
+    },
+    {
+      "id": "index-unique-32-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}, "f31": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31"], "unique": true}]}}}
+    },
+    {
+      "id": "index-unique-33-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}, "f31": {"type": "string"}, "f32": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "f32"], "unique": true}]}}}
+    },
+    {
+      "id": "index-trgm-32-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}, "f31": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31"], "search": true, "trgm": true}]}}}
+    },
+    {
+      "id": "index-trgm-33-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}, "f31": {"type": "string"}, "f32": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "f32"], "search": true, "trgm": true}]}}}
+    },
+    {
+      "id": "index-search-33-fields",
+      "rule": "index",
+      "schema": {"tables": {"items": {"fields": {"f0": {"type": "string"}, "f1": {"type": "string"}, "f2": {"type": "string"}, "f3": {"type": "string"}, "f4": {"type": "string"}, "f5": {"type": "string"}, "f6": {"type": "string"}, "f7": {"type": "string"}, "f8": {"type": "string"}, "f9": {"type": "string"}, "f10": {"type": "string"}, "f11": {"type": "string"}, "f12": {"type": "string"}, "f13": {"type": "string"}, "f14": {"type": "string"}, "f15": {"type": "string"}, "f16": {"type": "string"}, "f17": {"type": "string"}, "f18": {"type": "string"}, "f19": {"type": "string"}, "f20": {"type": "string"}, "f21": {"type": "string"}, "f22": {"type": "string"}, "f23": {"type": "string"}, "f24": {"type": "string"}, "f25": {"type": "string"}, "f26": {"type": "string"}, "f27": {"type": "string"}, "f28": {"type": "string"}, "f29": {"type": "string"}, "f30": {"type": "string"}, "f31": {"type": "string"}, "f32": {"type": "string"}}, "indexes": [{"name": "by_many", "fields": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "f32"], "search": true}]}}}
     }
   ]
 }
