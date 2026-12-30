@@ -231,14 +231,16 @@ impl RtDbError {
         Self::new(ErrorCode::UnsupportedProtocol, msg)
     }
 
-    /// The database's operator froze it read-only via
-    /// `PATCH /admin/db/{db}/readonly`; client-plane document writes are
-    /// rejected until it is unfrozen (HTTP 409). Wire code `READ_ONLY`.
+    /// The database refuses writes: it is frozen read-only
+    /// (`PATCH /admin/db/{db}/readonly`) or quiesced
+    /// (`DELETE /admin/db/{db}/quiesce` ends that). Both states share this
+    /// error, so the message names both (HTTP 409). Wire code `READ_ONLY`.
     pub fn read_only() -> Self {
         Self::new(
             ErrorCode::ReadOnly,
-            "database is frozen read-only; an operator can unfreeze it via \
-             PATCH /admin/db/{db}/readonly",
+            "database is frozen read-only or quiesced; an operator can unfreeze it via \
+             PATCH /admin/db/{db}/readonly, or end a quiesce via \
+             DELETE /admin/db/{db}/quiesce",
         )
     }
 
@@ -300,6 +302,22 @@ fn is_unavailable_sqlstate(code: &str) -> bool {
     code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
 }
 
+/// SQLSTATE `54000` raised because a caller's value does not fit an index: a
+/// btree entry or a tsvector. The routine is checked because `54000` also
+/// reports a NUL in SQL text, which stays a server error.
+fn is_index_size_limit(code: &str, routine: Option<&str>) -> bool {
+    code == "54000"
+        && matches!(
+            routine,
+            Some(
+                "index_form_tuple_context"
+                    | "_bt_check_third_page"
+                    | "make_tsvector"
+                    | "tsvector_concat"
+            )
+        )
+}
+
 /// SQLSTATE raised when a bound string contains U+0000, which Postgres cannot
 /// store: `22021` character_not_in_repertoire (a `text` bind) and `22P05`
 /// untranslatable_character (a `jsonb` `\u0000` escape). Only client input
@@ -342,6 +360,13 @@ impl From<sqlx::Error> for RtDbError {
             // not a server fault: no error-level log, nothing from the driver.
             tracing::debug!(error = %err, "NUL in a bound string");
             return Self::bad_request(NUL_MESSAGE);
+        }
+        if let Some(db) = err.as_database_error()
+            && let Some(pg) = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            && is_index_size_limit(pg.code(), pg.routine())
+        {
+            tracing::debug!(error = %err, "value too large for its index");
+            return Self::bad_request("an indexed value is too large");
         }
         if let Some(db) = err.as_database_error()
             && db.code().as_deref() == Some("23505")
@@ -519,6 +544,38 @@ mod tests {
             serde_json::to_value(&err).unwrap(),
             json!({"code": "PAYLOAD_TOO_LARGE", "message": "upload exceeds max file size of 1024 bytes"})
         );
+    }
+
+    // A quiesce fence and a freeze share this error, so its text must name the
+    // route that lifts each one.
+    #[test]
+    fn read_only_message_names_both_states_and_their_routes() {
+        let err = RtDbError::read_only();
+        assert_eq!(err.code, ErrorCode::ReadOnly);
+        for needle in [
+            "frozen read-only",
+            "PATCH /admin/db/{db}/readonly",
+            "quiesced",
+            "DELETE /admin/db/{db}/quiesce",
+        ] {
+            assert!(err.message.contains(needle), "{needle}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn only_index_size_routines_make_54000_a_client_error() {
+        for routine in [
+            "index_form_tuple_context",
+            "_bt_check_third_page",
+            "make_tsvector",
+            "tsvector_concat",
+        ] {
+            assert!(is_index_size_limit("54000", Some(routine)), "{routine}");
+            assert!(!is_index_size_limit("XX000", Some(routine)), "{routine}");
+        }
+        // A NUL in SQL text is also 54000 and stays a server error.
+        assert!(!is_index_size_limit("54000", Some("scanner_yyerror")));
+        assert!(!is_index_size_limit("54000", None));
     }
 
     #[test]

@@ -142,16 +142,22 @@ pub(crate) fn clear_oauth_csrf_cookie() -> HeaderValue {
 }
 
 /// SEC-121: cookie name binding the `/auth/state` poll to the browser that
-/// started the flow. Its value is the OAuth `state` token, set at `/begin`
-/// alongside `OAUTH_CSRF_COOKIE`. Unlike the CSRF cookie (cleared at
-/// `/callback` for one-shot hygiene), this one SURVIVES the callback so the
-/// post-callback poll — which is how the polling parent receives the token —
-/// still carries it. A leaked `state` value in a URL or log alone is not enough
-/// to poll: the cookie must also be present and match (same value, so an
-/// attacker still needs the cookie, not just the URL). `SameSite=None` so the
-/// cross-origin SDK poll (the SPA on a different origin than the server)
+/// started the flow. Its value is [`oauth_poll_value`] of the OAuth `state`,
+/// set only by `/begin`. Unlike the CSRF cookie (cleared at `/callback` for
+/// one-shot hygiene), this one SURVIVES the callback so the post-callback poll,
+/// which is how the polling parent receives the token, still carries it. A
+/// `state` value leaked through a URL or log is not enough to poll: the cookie
+/// value cannot be derived from it without the server key. `SameSite=None` so
+/// the cross-origin SDK poll (the SPA on a different origin than the server)
 /// attaches it via `credentials: "include"`.
 pub(crate) const OAUTH_STATE_COOKIE: &str = "rtdb-oauth-state";
+
+/// The poll cookie's value: hex `HMAC-SHA256(key, "oauth-poll-v1.{state}")`.
+/// Keyed so that knowing `state`, which travels in URLs, does not yield it.
+pub(crate) fn oauth_poll_value(key: &ring::hmac::Key, state: &str) -> String {
+    let tag = ring::hmac::sign(key, format!("oauth-poll-v1.{state}").as_bytes());
+    hex::encode(tag.as_ref())
+}
 
 /// Reads the `rtdb-oauth-state` cookie value from the `Cookie:` header, if present.
 pub(crate) fn oauth_state_cookie(headers: &HeaderMap) -> Option<&str> {

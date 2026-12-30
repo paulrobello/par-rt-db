@@ -74,8 +74,8 @@ enum StateResponse {
 /// Authorization, in order: (1) SEC-121 cookie — the `state` value appears in
 /// URLs, edge logs, and the server's TraceLayer, so a leaked URL alone is not
 /// enough to poll; the request must ALSO carry the `rtdb-oauth-state` cookie
-/// set at `/begin` (or `/auth/login`) with the same value, constant-time
-/// compared. (2) CLI bootstrap path — failing the cookie check, a request
+/// set by `/begin`, whose value is a keyed MAC of `state`,
+/// constant-time compared. (2) CLI bootstrap path — failing the cookie check, a request
 /// carrying the `x-rtdb-oauth-revoke-secret` header whose sha256 matches the
 /// begin-time verifier stored on the row is authorized the same way
 /// `POST /auth/state/revoke` is: `{state, revokeSecret}` together, the secret
@@ -89,8 +89,10 @@ pub(super) async fn auth_state(
     headers: HeaderMap,
     ApiQuery(params): ApiQuery<StateQuery>,
 ) -> Response {
+    let expected =
+        crate::auth::cookie::oauth_poll_value(&state.limits.signed_url_key, &params.state);
     let cookie_ok = crate::auth::cookie::oauth_state_cookie(&headers)
-        .is_some_and(|c| bool::from(c.as_bytes().ct_eq(params.state.as_bytes())));
+        .is_some_and(|c| bool::from(c.as_bytes().ct_eq(expected.as_bytes())));
     if !cookie_ok && !authorize_secret_poll(state.as_ref(), &headers, &params.state).await {
         return Json(StateResponse::Expired).into_response();
     }

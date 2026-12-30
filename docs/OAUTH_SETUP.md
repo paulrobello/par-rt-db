@@ -69,7 +69,8 @@ Machine tokens and the admin key are separate credentials.
   session cookie and no admin-CSRF nonce, and the one-shot poll is the only
   carrier. The poll
   is keyed on the `state` token plus a `SameSite=None` `rtdb-oauth-state` cookie
-  set at `/begin` (SEC-121 — a leaked state URL alone cannot poll), which is
+  set at `/begin`, whose value is a server-keyed HMAC of `state` (SEC-121 — a
+  leaked state URL alone cannot poll), which is
   what makes cross-origin SDK login work where the `SameSite=Lax` session
   cookie would not be sent.
 - Identity is **subject-keyed with cross-provider email linking**. Every
@@ -111,10 +112,10 @@ server-served bootstrap page that re-establishes the binding. The full flow:
 1. CLI: `GET /auth/{provider}/begin?origin=<allowed>&mode=bearer` →
    `{ authorizeUrl, loginUrl, state, revokeSecret }`.
 2. CLI: print `loginUrl` and have the human open it in a browser. Serving
-   `GET /auth/login?state=<state>` mints the `rtdb-oauth-csrf` +
-   `rtdb-oauth-state` cookies in THAT browser and 303-redirects it to the
+   `GET /auth/login?state=<state>` mints the `rtdb-oauth-csrf` cookie in THAT
+   browser (no poll cookie) and 303-redirects it to the
    provider authorize screen. The CLI never opens `authorizeUrl` directly —
-   without the cookies the callback fails the login-CSRF gate.
+   without that cookie the callback fails the login-CSRF gate.
 3. The human authorizes; the provider redirects to the callback, which passes
    the login-CSRF gate and settles the flow. The browser sees a
    "Sign-in complete" page and nothing else: bearer delivery sets no session
@@ -561,8 +562,9 @@ or integrate with par-rt-db:
   Completion is relayed by the **parent** polling `GET /auth/state?state=` —
   not by `window.opener.postMessage`. SEC-121: the `state` value transits URLs
   and logs, so the poll must also carry the `rtdb-oauth-state` cookie set at
-  `/begin` (constant-time-compared to the `state` param; a mismatch answers
-  `expired`). That cookie is `SameSite=None` — not the `SameSite=Lax` session
+  `/begin`. Its value is `HMAC-SHA256` of the `state` under a server key, so
+  knowing the `state` does not yield it (constant-time compared; a mismatch
+  answers `expired`). That cookie is `SameSite=None` — not the `SameSite=Lax` session
   cookie — so cross-origin SDK login works as long as the `/begin` and
   `/auth/state` fetches send `credentials: "include"`.
 - **Cookie-mode token omission (SEC-207).** A begin that carries
