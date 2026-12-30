@@ -670,16 +670,13 @@ async fn int64_aggregate_sum_past_u64_stays_exact() {
 // ---- RT-014: distinct int64 decimal-string convention + aggregate overflow
 //
 // Distinct over an int64 index projects through the decimal-string wire
-// convention (server `to_jsonb("col"::text)`) and orders the string forms
-// lexicographically; a number-field sum/avg whose double result overflows is
+// convention and orders as numbers; a number-field sum/avg whose double result overflows is
 // the server's Postgres 22003 mapping — BadRequest "value out of range".
 
-/// Mirrors corpus `distinct-int64-string-convention`: distinct over an int64
-/// index returns decimal strings, ordered lexicographically (the server's
-/// ORDER BY runs over the jsonb string projection). The 3/20 pair separates
-/// the lexicographic domain from int64-numeric ("20" < "3" as strings).
+/// Distinct over an int64 index returns decimal strings, ordered as numbers
+/// ("3" before "20"), past 2^53 included.
 #[tokio::test]
-async fn distinct_int64_returns_decimal_strings_ordered_lexicographically() {
+async fn distinct_int64_returns_decimal_strings_in_numeric_order() {
     let mut c = int64_client();
     seed_int64_events(
         &mut c,
@@ -703,7 +700,7 @@ async fn distinct_int64_returns_decimal_strings_ordered_lexicographically() {
         .expect("distinct ok");
     assert_eq!(
         v,
-        json!(["1", "20", "3", "9007199254740993", "9223372036854775807"])
+        json!(["1", "3", "20", "9007199254740993", "9223372036854775807"])
     );
 }
 

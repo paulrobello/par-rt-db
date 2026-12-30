@@ -696,6 +696,71 @@ fn cli_import_round_trip() {
     }
 }
 
+/// `--on-conflict skip` writes nothing to a row that already holds the key,
+/// and takes only the first of two lines that share one.
+#[test]
+#[ignore = "set RTDB_TEST_SERVER_URL + RTDB_TEST_ADMIN_KEY and run with --ignored"]
+fn cli_import_skip_leaves_existing_rows_untouched() {
+    let Some((url, admin_key)) = env() else {
+        return;
+    };
+    let (db, token) = provision(&url, &admin_key);
+    let dir = std::env::temp_dir();
+    let schema = dir.join(format!("rtdb-cli-skip-schema-{}.json", unique_suffix()));
+    std::fs::write(
+        &schema,
+        r#"{"tables":{"items":{"fields":{"name":{"type":"string"},"n":{"type":"number"}},"indexes":[{"name":"by_n","fields":["n"]}]},"t":{"fields":{"k":{"type":"int64"},"s":{"type":"string"},"u":{"type":"number"}},"indexes":[{"name":"by_k","fields":["k"],"unique":true}],"updatedAtField":"u"}}}"#,
+    )
+    .unwrap();
+    rtdb(&url)
+        .args(["--admin-key", &admin_key, "--db", &db, "push-schema"])
+        .arg(&schema)
+        .assert()
+        .success();
+
+    let file = dir.join(format!("rtdb-cli-skip-seed-{}.jsonl", unique_suffix()));
+    let import = |body: &str, skip: bool| {
+        std::fs::write(&file, body).unwrap();
+        let mut cmd = rtdb(&url);
+        cmd.args(["--db", &db, "--token", &token, "import", "t"])
+            .arg(&file);
+        if skip {
+            cmd.args(["--on-conflict", "skip", "--key", "k"]);
+        }
+        cmd.assert().success();
+    };
+    let rows = |k: &str| -> Vec<serde_json::Value> {
+        let query = format!(r#"{{"table":"t","index":"by_k","eq":["{k}"]}}"#);
+        let out = rtdb(&url)
+            .args(["--db", &db, "--token", &token, "query", &query])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    import("{\"k\":\"1\",\"s\":\"first\"}\n", false);
+    let before = rows("1");
+    let body = "{\"k\":\"1\",\"s\":\"second\"}\n{\"k\":\"2\",\"s\":\"new\"}\n{\"k\":\"2\",\"s\":\"dup\"}\n";
+    import(body, true);
+    let after = rows("1");
+    assert_eq!(after[0]["_version"], before[0]["_version"]);
+    assert_eq!(after[0]["u"], before[0]["u"]);
+    assert_eq!(after[0]["s"], "first");
+    let new = rows("2");
+    assert_eq!(new[0]["s"], "new");
+    assert_eq!(new[0]["_version"], 1);
+    // Every line already present: nothing is sent and the run still succeeds.
+    import(body, true);
+    assert_eq!(rows("1"), before);
+    assert_eq!(rows("2"), new);
+    for path in [&schema, &file] {
+        std::fs::remove_file(path).ok();
+    }
+}
+
 /// `rtdb backup create` + `backup list` round-trip: triggering a backup
 /// surfaces in the list (either immediately as `running=true` or shortly as a
 /// new on-disk dump). Read-only against live data — it creates and removes

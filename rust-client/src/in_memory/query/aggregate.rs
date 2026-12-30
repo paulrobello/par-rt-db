@@ -4,18 +4,11 @@
 use super::*;
 
 impl InMemoryRtDbClient {
-    /// `aggregate` terminal: <OP> over the index field after the eq prefix
-    /// (groupBy: group by that field, aggregate the next). Ports ts
-    /// `executeQuery` :1391-1462 and the server's aggregate arm. Null agg
-    /// values are skipped (SQL SUM/AVG/MIN/MAX ignore NULL); an empty scalar
-    /// set yields null, an empty group yields a null `value`. Group count is
-    /// capped by MAX_TAKE.
-    /// `aggregate` terminal: <OP> over the index field after the eq prefix
-    /// (groupBy: group by that field, aggregate the next). Ports ts
-    /// `executeQuery` :1391-1462 and the server's aggregate arm. Null agg
-    /// values are skipped (SQL SUM/AVG/MIN/MAX ignore NULL); an empty scalar
-    /// set yields null, an empty group yields a null `value`. Group count is
-    /// capped by MAX_TAKE.
+    /// `aggregate` terminal. The operations, group fields and aggregate field
+    /// are resolved once with the server's rules (`dsl.rs` `aliased_ops`,
+    /// `terminals.rs`), then evaluated in the legacy or wire-v2 result shape.
+    /// Null values are skipped (SQL SUM/AVG/MIN/MAX ignore NULL); `count`
+    /// counts rows.
     pub(super) fn execute_aggregate_terminal(
         &self,
         agg: &crate::wire::AggregateSpec,
@@ -24,134 +17,85 @@ impl InMemoryRtDbClient {
         typed_eq: &[Value],
         filtered: &[StoredRow],
     ) -> Result<Value, RtDbError> {
-        let idx = index_def.ok_or_else(|| {
-            RtDbError::new(
-                ErrorCode::BadRequest,
-                "aggregate requires an index field beyond the eq prefix",
-            )
-        })?;
+        let ops = aliased_ops(agg)?;
         let eq_len = typed_eq.len();
-
-        // Server parity: exactly one of `op` (legacy scalar) or `aggregates`
-        // (wire-v2 alias map) must be set — both is BadRequest.
-        if agg.op.is_some() && agg.aggregates.is_some() {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "aggregate op and aggregates are mutually exclusive",
-            ));
-        }
-
-        // Wire-v2 multi-operation and explicit composite groupBy support.
-        if agg.aggregates.is_some() || matches!(agg.group_by, crate::wire::GroupBy::Fields(_)) {
-            return self.aggregate_multi_op(agg, idx, eq_len, table_def, filtered);
-        }
-        self.aggregate_legacy(agg, idx, eq_len, table_def, filtered)
-    }
-
-    /// Wire-v2 arm: an `aggregates` alias map (or a legacy `op` combined with
-    /// an explicit composite `groupBy` field list). Optionally grouped;
-    /// grouped output is `{keys, values}` objects sorted by key, capped by
-    /// MAX_TAKE.
-    fn aggregate_multi_op(
-        &self,
-        agg: &crate::wire::AggregateSpec,
-        idx: &IndexDef,
-        eq_len: usize,
-        table_def: &TableDef,
-        filtered: &[StoredRow],
-    ) -> Result<Value, RtDbError> {
-        let ops: Vec<(String, AggregateOp)> = if let Some(map) = &agg.aggregates {
-            map.iter().map(|(alias, op)| (alias.clone(), *op)).collect()
-        } else {
-            let op = agg.op.ok_or_else(|| {
-                RtDbError::new(ErrorCode::BadRequest, "aggregate requires op or aggregates")
+        let group_fields = group_fields(agg, index_def, eq_len)?;
+        let needs_field = ops.iter().any(|(_, op)| !matches!(op, AggregateOp::Count));
+        let agg_field: Option<&str> = if needs_field {
+            let idx = index_def.ok_or_else(|| {
+                bad("aggregate requires an index field beyond the eq prefix".into())
             })?;
-            let alias = match op {
-                AggregateOp::Sum => "sum",
-                AggregateOp::Avg => "avg",
-                AggregateOp::Min => "min",
-                AggregateOp::Max => "max",
-                AggregateOp::Count => "count",
-            };
-            vec![(alias.to_string(), op)]
-        };
-        let group_fields: Vec<String> = match &agg.group_by {
-            crate::wire::GroupBy::Bool(false) => Vec::new(),
-            crate::wire::GroupBy::Bool(true) => {
-                idx.fields.get(eq_len).cloned().into_iter().collect()
-            }
-            crate::wire::GroupBy::Fields(fields) => fields.clone(),
-        };
-        if matches!(agg.group_by, crate::wire::GroupBy::Fields(_)) && group_fields.is_empty() {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "aggregate groupBy list must not be empty",
-            ));
-        }
-        for field in &group_fields {
-            let position = idx.fields.iter().position(|candidate| candidate == field);
-            if position.is_none_or(|position| position < eq_len) {
-                return Err(RtDbError::new(
-                    ErrorCode::BadRequest,
-                    format!(
-                        "aggregate groupBy field '{field}' is not available after the eq prefix"
-                    ),
-                ));
-            }
-        }
-        let agg_field = ops
-            .iter()
-            .any(|(_, op)| !matches!(op, AggregateOp::Count))
-            .then(|| {
+            let field = if agg.group_by == crate::wire::GroupBy::Bool(true) {
+                idx.fields.get(eq_len + 1).ok_or_else(|| {
+                    bad("aggregate groupBy requires two index fields beyond the eq prefix".into())
+                })?
+            } else {
                 idx.fields
                     .iter()
                     .skip(eq_len)
                     .find(|field| !group_fields.contains(field))
-                    .cloned()
-            })
-            .flatten();
-        if ops.iter().any(|(_, op)| !matches!(op, AggregateOp::Count)) && agg_field.is_none() {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "aggregate requires an index field outside the groupBy list",
-            ));
-        }
-        let agg_pg = agg_field
-            .as_deref()
-            .and_then(|field| table_def.fields.get(field))
-            .and_then(|ty| index_column_type(ty).ok())
-            .map(|it| it.pg)
-            .unwrap_or(PgType::Text);
+                    .ok_or_else(|| {
+                        bad("aggregate requires an index field beyond the eq prefix outside the groupBy list".into())
+                    })?
+            };
+            Some(field.as_str())
+        } else {
+            None
+        };
+        let pg_of = |field: &str| {
+            table_def
+                .fields
+                .get(field)
+                .and_then(|ty| index_column_type(ty).ok())
+                .map_or(PgType::Text, |it| it.pg)
+        };
+        let agg_pg = agg_field.map_or(PgType::Text, pg_of);
         let numeric_agg = matches!(agg_pg, PgType::Number | PgType::Int64);
-        let eval = |op: AggregateOp, values: &[Value]| -> Result<Value, RtDbError> {
+        if agg_field.is_some() && !numeric_agg {
+            for (alias, op) in &ops {
+                if matches!(op, AggregateOp::Sum | AggregateOp::Avg) {
+                    return Err(bad(format!(
+                        "aggregate op {alias} requires a numeric index field"
+                    )));
+                }
+            }
+        }
+        let eval = |op: AggregateOp, rows: &[&StoredRow]| -> Result<Value, RtDbError> {
             if matches!(op, AggregateOp::Count) {
-                Ok(Value::Number(serde_json::Number::from(values.len() as i64)))
-            } else if values.is_empty() {
+                return Ok(Value::from(rows.len()));
+            }
+            let values: Vec<Value> = rows
+                .iter()
+                .filter_map(|row| agg_field.and_then(|field| row.doc.get(field)))
+                .filter(|value| !value.is_null())
+                .cloned()
+                .collect();
+            if values.is_empty() {
                 Ok(Value::Null)
             } else {
-                apply_aggregate(op, values, agg_pg)
+                apply_aggregate(op, &values, agg_pg)
             }
         };
+        // A single `op` with a boolean `groupBy` keeps the legacy shapes: a
+        // bare scalar, or `{key, value}` rows.
+        let legacy = agg.op.is_some() && matches!(agg.group_by, crate::wire::GroupBy::Bool(_));
+
         if group_fields.is_empty() {
             finish_groups(agg, Vec::new(), true, false)?;
-            let values = agg_field
-                .as_deref()
-                .map(|field| {
-                    filtered
-                        .iter()
-                        .filter_map(|row| row.doc.get(field))
-                        .filter(|value| !value.is_null())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let rows: Vec<&StoredRow> = filtered.iter().collect();
+            if legacy {
+                return eval(ops[0].1, &rows);
+            }
             let mut object = Map::new();
             for (alias, op) in ops {
-                object.insert(alias, eval(op, &values)?);
+                object.insert(alias, eval(op, &rows)?);
             }
             return Ok(Value::Object(object));
         }
-        let mut groups: HashMap<String, (Vec<Value>, Vec<StoredRow>)> = HashMap::new();
+
+        // Rows missing a group field fall into its null group (the server's
+        // GROUP BY includes SQL NULL).
+        let mut groups: HashMap<String, (Vec<Value>, Vec<&StoredRow>)> = HashMap::new();
         for row in filtered {
             let keys = group_fields
                 .iter()
@@ -160,30 +104,19 @@ impl InMemoryRtDbClient {
             groups
                 .entry(
                     keys.iter()
-                        .map(Value::to_string)
+                        .map(value_key)
                         .collect::<Vec<_>>()
-                        .join("\\u{1f}"),
+                        .join("\u{1f}"),
                 )
                 .or_insert_with(|| (keys, Vec::new()))
                 .1
-                .push(row.clone());
+                .push(row);
         }
         // Per-key-column comparison domain (RT-105): an int64 group column's
         // keys are decimal STRINGS on the wire but order NUMERICALLY, the way
         // the server's `ORDER BY <raw col>` keeps numeric order before the
-        // `::text` key projection — and the way the ts engine's `groupRows`
-        // sorts per-field. Hardcoding text here sorted "10" before "2".
-        let key_pgs: Vec<PgType> = group_fields
-            .iter()
-            .map(|field| {
-                table_def
-                    .fields
-                    .get(field)
-                    .and_then(|ty| index_column_type(ty).ok())
-                    .map(|it| it.pg)
-                    .unwrap_or(PgType::Text)
-            })
-            .collect();
+        // `::text` key projection.
+        let key_pgs: Vec<PgType> = group_fields.iter().map(|field| pg_of(field)).collect();
         let mut output = groups.into_values().collect::<Vec<_>>();
         output.sort_by(|a, b| {
             a.0.iter()
@@ -196,247 +129,101 @@ impl InMemoryRtDbClient {
         let rows: Vec<Value> = output
             .into_iter()
             .map(|(keys, rows)| -> Result<Value, RtDbError> {
-                let mut values = std::collections::BTreeMap::new();
-                for (alias, op) in &ops {
-                    let items = if matches!(op, AggregateOp::Count) {
-                        Vec::new()
-                    } else {
-                        agg_field
-                            .as_deref()
-                            .map(|field| {
-                                rows.iter()
-                                    .filter_map(|row| row.doc.get(field))
-                                    .filter(|value| !value.is_null())
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let value = if matches!(op, AggregateOp::Count) {
-                        Value::Number(serde_json::Number::from(rows.len() as i64))
-                    } else {
-                        eval(*op, &items)?
-                    };
-                    values.insert(alias.clone(), value);
-                }
                 let mut object = Map::new();
-                object.insert("keys".to_string(), Value::Array(keys));
-                object.insert(
-                    "values".to_string(),
-                    serde_json::to_value(values).unwrap_or(Value::Null),
-                );
+                if legacy {
+                    let key = keys.into_iter().next().unwrap_or(Value::Null);
+                    object.insert("key".to_string(), key);
+                    object.insert("value".to_string(), eval(ops[0].1, &rows)?);
+                } else {
+                    let mut values = Map::new();
+                    for (alias, op) in &ops {
+                        values.insert(alias.clone(), eval(*op, &rows)?);
+                    }
+                    object.insert("keys".to_string(), Value::Array(keys));
+                    object.insert("values".to_string(), Value::Object(values));
+                }
                 Ok(Value::Object(object))
             })
             .collect::<Result<Vec<Value>, RtDbError>>()?;
-        finish_groups(agg, rows, numeric_agg, true)
+        // A legacy grouped count is numeric whatever the (absent) field is.
+        finish_groups(agg, rows, numeric_agg || (legacy && !needs_field), true)
     }
+}
 
-    /// Legacy scalar-op arm: one `op` over the index field after the eq
-    /// prefix, with the boolean `groupBy` toggle. `count` aggregates matching
-    /// rows and consumes no aggregate field (mirrors
-    /// `server/src/query.rs::AggregateOp::needs_field`): scalar count is the
-    /// number of matching rows (0 if none, never null), grouped count is each
-    /// group's size.
-    fn aggregate_legacy(
-        &self,
-        agg: &crate::wire::AggregateSpec,
-        idx: &IndexDef,
-        eq_len: usize,
-        table_def: &TableDef,
-        filtered: &[StoredRow],
-    ) -> Result<Value, RtDbError> {
-        let op = agg.op.ok_or_else(|| {
-            RtDbError::new(
-                ErrorCode::BadRequest,
-                "in-memory aggregate map execution is not yet supported",
-            )
-        })?;
-        let group_by = match &agg.group_by {
-            crate::wire::GroupBy::Bool(value) => *value,
-            crate::wire::GroupBy::Fields(_) => {
-                return Err(RtDbError::new(
-                    ErrorCode::BadRequest,
-                    "in-memory composite groupBy execution is not yet supported",
-                ));
+fn bad(msg: String) -> RtDbError {
+    RtDbError::new(ErrorCode::BadRequest, msg)
+}
+
+fn op_name(op: AggregateOp) -> &'static str {
+    match op {
+        AggregateOp::Sum => "sum",
+        AggregateOp::Avg => "avg",
+        AggregateOp::Min => "min",
+        AggregateOp::Max => "max",
+        AggregateOp::Count => "count",
+    }
+}
+
+/// The `(alias, op)` pairs to evaluate: exactly one of `op` or `aggregates`,
+/// with the server's limits on the map and its aliases.
+fn aliased_ops(agg: &crate::wire::AggregateSpec) -> Result<Vec<(String, AggregateOp)>, RtDbError> {
+    match (agg.op, &agg.aggregates) {
+        (Some(op), None) => Ok(vec![(op_name(op).to_string(), op)]),
+        (None, Some(map)) => {
+            if map.is_empty() {
+                return Err(bad("aggregates must not be empty".into()));
             }
-        };
-        if matches!(op, AggregateOp::Count) {
-            return self.legacy_count(agg, group_by, idx, eq_len, table_def, filtered);
-        }
-        let (group_field, agg_field) = if group_by {
-            if eq_len + 1 >= idx.fields.len() {
-                return Err(RtDbError::new(
-                    ErrorCode::BadRequest,
-                    "aggregate groupBy requires two index fields beyond the eq prefix",
-                ));
-            }
-            (
-                Some(idx.fields[eq_len].as_str()),
-                idx.fields[eq_len + 1].as_str(),
-            )
-        } else {
-            if eq_len >= idx.fields.len() {
-                return Err(RtDbError::new(
-                    ErrorCode::BadRequest,
-                    "aggregate requires an index field beyond the eq prefix",
-                ));
-            }
-            (None, idx.fields[eq_len].as_str())
-        };
-        let agg_field_pg = table_def
-            .fields
-            .get(agg_field)
-            .and_then(|ty| index_column_type(ty).ok())
-            .map(|it| it.pg)
-            .unwrap_or(PgType::Text);
-        let op_name = match op {
-            AggregateOp::Sum => "sum",
-            AggregateOp::Avg => "avg",
-            AggregateOp::Min => "min",
-            AggregateOp::Max => "max",
-            // Count returns early above; this arm is unreachable but keeps
-            // the match exhaustive as the enum grows.
-            AggregateOp::Count => "count",
-        };
-        if matches!(op, AggregateOp::Sum | AggregateOp::Avg)
-            && !matches!(agg_field_pg, PgType::Number | PgType::Int64)
-        {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!("aggregate op {op_name} requires a numeric index field"),
-            ));
-        }
-        if let Some(group_field) = group_field {
-            let group_field_pg = table_def
-                .fields
-                .get(group_field)
-                .and_then(|ty| index_column_type(ty).ok())
-                .map(|it| it.pg)
-                .unwrap_or(PgType::Text);
-            // Group rows by `group_field`, preserving first-seen order; sort
-            // by key ascending after, for parity with the server's
-            // `ORDER BY k`. Rows missing the group field form one null group
-            // (the server's GROUP BY includes the SQL NULL group; the sort
-            // places it last, matching Postgres NULLS LAST).
-            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
-            let mut group_index: HashMap<String, usize> = HashMap::new();
-            for row in filtered {
-                let k = row.doc.get(group_field).cloned().unwrap_or(Value::Null);
-                let key = k.to_string();
-                let i = match group_index.get(&key).copied() {
-                    Some(i) => i,
-                    None => {
-                        let i = groups.len();
-                        group_index.insert(key, i);
-                        groups.push((k.clone(), Vec::new()));
-                        i
-                    }
-                };
-                if let Some(v) = row.doc.get(agg_field)
-                    && !v.is_null()
-                {
-                    groups[i].1.push(v.clone());
+            for alias in map.keys() {
+                if alias.is_empty() || alias.len() > 64 {
+                    return Err(bad("aggregates alias must be 1-64 characters".into()));
+                }
+                if !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(bad("aggregates alias may contain only [A-Za-z0-9_]".into()));
                 }
             }
-            let mut out: Vec<Value> = groups
-                .into_iter()
-                .map(|(k, vs)| -> Result<Value, RtDbError> {
-                    let value = if vs.is_empty() {
-                        Value::Null
-                    } else {
-                        apply_aggregate(op, &vs, agg_field_pg)?
-                    };
-                    let mut obj = Map::new();
-                    obj.insert("key".to_string(), k);
-                    obj.insert("value".to_string(), value);
-                    Ok(Value::Object(obj))
-                })
-                .collect::<Result<Vec<Value>, RtDbError>>()?;
-            out.sort_by(|a, b| compare_index_values(&a["key"], &b["key"], group_field_pg));
-            let numeric = matches!(agg_field_pg, PgType::Number | PgType::Int64);
-            return finish_groups(agg, out, numeric, true);
+            Ok(map.iter().map(|(a, o)| (a.clone(), *o)).collect())
         }
-        finish_groups(agg, Vec::new(), true, false)?;
-        // Scalar aggregate.
-        let values: Vec<Value> = filtered
-            .iter()
-            .filter_map(|row| row.doc.get(agg_field))
-            .filter(|v| !v.is_null())
-            .cloned()
-            .collect();
-        if values.is_empty() {
-            return Ok(Value::Null);
-        }
-        apply_aggregate(op, &values, agg_field_pg)
+        (Some(_), Some(_)) => Err(bad(
+            "aggregate op and aggregates are mutually exclusive".into()
+        )),
+        (None, None) => Err(bad("aggregate requires op or aggregates".into())),
     }
+}
 
-    /// Legacy `count`: grouped count emits one `{key, value: <group size>}`
-    /// row per group (sorted ascending, NULL group last, capped by MAX_TAKE);
-    /// scalar count is the number of matching rows.
-    fn legacy_count(
-        &self,
-        agg: &crate::wire::AggregateSpec,
-        group_by: bool,
-        idx: &IndexDef,
-        eq_len: usize,
-        table_def: &TableDef,
-        filtered: &[StoredRow],
-    ) -> Result<Value, RtDbError> {
-        if !group_by {
-            finish_groups(agg, Vec::new(), true, false)?;
-            return Ok(Value::Number(serde_json::Number::from(
-                filtered.len() as i64
-            )));
+/// The group fields named by `groupBy`: none, the index field after the eq
+/// prefix, or an explicit list of distinct index fields at or beyond it.
+fn group_fields(
+    agg: &crate::wire::AggregateSpec,
+    index_def: Option<&IndexDef>,
+    eq_len: usize,
+) -> Result<Vec<String>, RtDbError> {
+    let no_field = || bad("aggregate groupBy requires an index field beyond the eq prefix".into());
+    match &agg.group_by {
+        crate::wire::GroupBy::Bool(false) => Ok(Vec::new()),
+        crate::wire::GroupBy::Bool(true) => {
+            let field = index_def.and_then(|idx| idx.fields.get(eq_len));
+            Ok(vec![field.ok_or_else(no_field)?.clone()])
         }
-        let group_field = idx.fields.get(eq_len).ok_or_else(|| {
-            RtDbError::new(
-                ErrorCode::BadRequest,
-                "aggregate groupBy requires an index field beyond the eq prefix",
-            )
-        })?;
-        let group_field_pg = table_def
-            .fields
-            .get(group_field.as_str())
-            .and_then(|ty| index_column_type(ty).ok())
-            .map(|it| it.pg)
-            .unwrap_or(PgType::Text);
-        let mut groups: Vec<(Value, u64)> = Vec::new();
-        let mut group_index: HashMap<String, usize> = HashMap::new();
-        for row in filtered {
-            // Rows missing the group field form one null group (the
-            // server's GROUP BY includes the SQL NULL group; the sort
-            // below places it last, matching Postgres NULLS LAST).
-            let k = row
-                .doc
-                .get(group_field.as_str())
-                .cloned()
-                .unwrap_or(Value::Null);
-            let key = k.to_string();
-            let i = match group_index.get(&key).copied() {
-                Some(i) => i,
-                None => {
-                    let i = groups.len();
-                    group_index.insert(key, i);
-                    groups.push((k.clone(), 0));
-                    i
+        crate::wire::GroupBy::Fields(list) => {
+            if list.is_empty() {
+                return Err(bad("aggregate groupBy list must not be empty".into()));
+            }
+            let idx = index_def.ok_or_else(no_field)?;
+            for (i, field) in list.iter().enumerate() {
+                let position = idx.fields.iter().position(|f| f == field);
+                if position.is_none_or(|p| p < eq_len) {
+                    return Err(bad(format!(
+                        "aggregate groupBy field '{field}' is not available after the eq prefix"
+                    )));
                 }
-            };
-            groups[i].1 += 1;
+                if list[..i].contains(field) {
+                    return Err(bad(format!(
+                        "aggregate groupBy field '{field}' is listed more than once"
+                    )));
+                }
+            }
+            Ok(list.clone())
         }
-        let mut out: Vec<Value> = groups
-            .into_iter()
-            .map(|(k, count)| {
-                let mut obj = Map::new();
-                obj.insert("key".to_string(), k);
-                obj.insert(
-                    "value".to_string(),
-                    Value::Number(serde_json::Number::from(count)),
-                );
-                Value::Object(obj)
-            })
-            .collect();
-        out.sort_by(|a, b| compare_index_values(&a["key"], &b["key"], group_field_pg));
-        finish_groups(agg, out, true, true)
     }
 }
 
@@ -452,7 +239,6 @@ fn finish_groups(
     numeric_agg: bool,
     grouped: bool,
 ) -> Result<Value, RtDbError> {
-    let bad = |msg: String| RtDbError::new(ErrorCode::BadRequest, msg);
     if let Some(having) = &agg.having {
         if !grouped {
             return Err(bad("aggregate having requires groupBy".into()));
@@ -460,13 +246,7 @@ fn finish_groups(
         if having.is_empty() {
             return Err(bad("aggregate having must not be empty".into()));
         }
-        let single = agg.op.map(|op| match op {
-            AggregateOp::Sum => "sum",
-            AggregateOp::Avg => "avg",
-            AggregateOp::Min => "min",
-            AggregateOp::Max => "max",
-            AggregateOp::Count => "count",
-        });
+        let single = agg.op.map(op_name);
         for (name, cmp) in having {
             let op = match (&agg.aggregates, single) {
                 (Some(map), _) => map.get(name).copied(),

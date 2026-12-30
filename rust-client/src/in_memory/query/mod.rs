@@ -239,7 +239,7 @@ impl InMemoryRtDbClient {
                 let mut ok = true;
                 for (i, tv) in plan.typed_eq.iter().enumerate() {
                     match row.doc.get(&idx.fields[i]) {
-                        Some(v) if !v.is_null() && v == tv => {}
+                        Some(v) if !v.is_null() && same_value(v, tv) => {}
                         _ => {
                             ok = false;
                             break;
@@ -376,6 +376,7 @@ impl InMemoryRtDbClient {
     ) -> Result<Value, RtDbError> {
         // Peer-rejection now runs once, up front, in `execute_query`'s call
         // to `check_query_combinations` — see the ENH-028 phase 2 note there.
+        validate_query_text("hybridSearch", &hybrid.query)?;
         if let Some(pag) = &q.paginate {
             // ENH-030. There is no in-memory ts_rank + distance fusion, so
             // there is no fused score to page by and no honest ordering to
@@ -436,28 +437,7 @@ impl InMemoryRtDbClient {
         // Shared prologue (empty query → search index → filter), run
         // before the mode branch so both modes reject identically — mirrors
         // server `compile_search` and the ts/python harnesses.
-        if search.query.trim().is_empty() {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "search query text must not be empty",
-            ));
-        }
-        // SEC-007: bound the raw search text before any compilation work
-        // happens. Mirrors `server/src/query/search.rs::MAX_SEARCH_QUERY_BYTES`.
-        if search.query.len() > MAX_SEARCH_QUERY_BYTES {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!("search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"),
-            ));
-        }
-        // Postgres text cannot carry U+0000; reject before the text reaches
-        // a bind (adversarial round 1 RT-012).
-        if search.query.contains('\0') {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                "search query text must not contain NUL (U+0000)",
-            ));
-        }
+        validate_query_text("search", &search.query)?;
         let search_not_found = || {
             RtDbError::new(
                 ErrorCode::BadRequest,
@@ -663,17 +643,9 @@ impl InMemoryRtDbClient {
             .and_then(|ty| index_column_type(ty).ok())
             .map(|it| it.pg)
             .unwrap_or(PgType::Text);
-        // RT-014: an int64 field projects through the decimal-string wire
-        // convention (server `to_jsonb("col"::text)`), so values past 2^53
-        // keep precision as strings, and the ordering runs over the jsonb
-        // string projection — lexicographic on the string forms, not
-        // int64-numeric.
+        // RT-014: an int64 field projects as decimal strings, ordered and
+        // capped as numbers.
         let field_is_int64 = field_pg == PgType::Int64;
-        let sort_pg = if field_is_int64 {
-            PgType::Text
-        } else {
-            field_pg
-        };
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut values: Vec<Value> = Vec::new();
         for row in filtered {
@@ -687,11 +659,11 @@ impl InMemoryRtDbClient {
                 v
             };
             // Canonical JSON key so equal scalars dedupe.
-            if seen.insert(v.to_string()) {
+            if seen.insert(value_key(&v)) {
                 values.push(v);
             }
         }
-        values.sort_by(|a, b| compare_index_values(a, b, sort_pg));
+        values.sort_by(|a, b| compare_index_values(a, b, field_pg));
         let out: Vec<Value> = values.into_iter().take(MAX_TAKE).collect();
         Ok(Value::Array(out))
     }
@@ -725,6 +697,48 @@ impl InMemoryRtDbClient {
             .map(|row| merge_doc(&row))
             .collect();
         Ok(Value::Array(out))
+    }
+}
+
+/// The text checks `search` and `hybridSearch` share; `terminal` opens the
+/// message. Mirrors `server/src/query/search.rs::validate_query_text`.
+fn validate_query_text(terminal: &str, text: &str) -> Result<(), RtDbError> {
+    let problem = if text.trim().is_empty() {
+        "must not be empty".to_string()
+    } else if text.len() > MAX_SEARCH_QUERY_BYTES {
+        // SEC-007: bound the raw text before any work happens on it.
+        format!("must be at most {MAX_SEARCH_QUERY_BYTES} bytes")
+    } else if text.contains('\0') {
+        // Postgres text cannot carry U+0000 (RT-012).
+        "must not contain NUL (U+0000)".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(RtDbError::new(
+        ErrorCode::BadRequest,
+        format!("{terminal} query text {problem}"),
+    ))
+}
+
+/// Dedup key of an index value. A number column is float8 on the server, so
+/// `1` and `1.0` are one value.
+fn value_key(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n
+            .as_f64()
+            .map_or_else(|| n.to_string(), |f| (f + 0.0).to_string()),
+        other => other.to_string(),
+    }
+}
+
+/// Index-value equality, comparing numbers by value like the server's float8
+/// column.
+pub(in crate::in_memory) fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => {
+            compare_index_values(a, b, PgType::Number) == std::cmp::Ordering::Equal
+        }
+        _ => a == b,
     }
 }
 
@@ -800,6 +814,16 @@ fn prepare_scan(
         }
         _ => None,
     };
+
+    // A vector index has no column to order or filter by.
+    if let Some(idx) = &index_def
+        && idx.vector.is_some()
+    {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("index {} is a vector index; use vectorSearch", idx.name),
+        ));
+    }
 
     // eq-arity check (server `eq_binds` length guard at :1033-1038).
     if let Some(idx) = &index_def

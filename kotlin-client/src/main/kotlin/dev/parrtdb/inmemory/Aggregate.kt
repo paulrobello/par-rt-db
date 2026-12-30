@@ -98,7 +98,11 @@ private fun planAggregate(agg: AggregateSpec, table: TableDef, plan: ScanPlan): 
         }
     if (groupFields.isNotEmpty()) {
         val idx = plan.indexDef ?: throw bad("aggregate groupBy requires an index field beyond the eq prefix")
-        for (f in groupFields) if (f !in idx.fields) throw bad("aggregate groupBy field is not a declared index field")
+        val seen = HashSet<String>()
+        for (f in groupFields) {
+            if (f !in idx.fields) throw bad("aggregate groupBy field is not a declared index field")
+            if (!seen.add(f)) throw bad("aggregate groupBy field '$f' is listed more than once")
+        }
     }
 
     var aggField = ""

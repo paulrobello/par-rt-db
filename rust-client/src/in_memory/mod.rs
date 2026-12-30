@@ -552,10 +552,40 @@ impl InMemoryRtDbClient {
         par_rt_db_core::engine::grandfather_trgm(self.schema.as_ref(), &mut schema);
         if let Some(prev) = &self.schema {
             detect_destructive_changes(prev, &schema)?;
+            self.reject_revealing_deleted_rows(prev, &schema)?;
         }
         self.schema = Some(schema.clone());
         for (name, def) in &schema.tables {
             self.tables.insert(name.clone(), def.clone());
+        }
+        Ok(())
+    }
+
+    /// Reads hide soft-deleted rows only while the schema declares
+    /// `softDelete`, so dropping it over such a row would show it again.
+    fn reject_revealing_deleted_rows(
+        &self,
+        old: &SchemaDef,
+        new: &SchemaDef,
+    ) -> Result<(), RtDbError> {
+        for (name, table) in &new.tables {
+            if table.soft_delete || !old.tables.get(name).is_some_and(|t| t.soft_delete) {
+                continue;
+            }
+            if self
+                .docs
+                .iter()
+                .any(|((t, _), row)| t == name && row.deleted_at.is_some())
+            {
+                return Err(RtDbError::new(
+                    ErrorCode::SchemaViolation,
+                    format!(
+                        "cannot remove softDelete from table '{name}': it holds deleted rows, \
+                         which would become visible again; undelete them, or let the ttl reaper \
+                         remove them"
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -1421,24 +1451,10 @@ impl InMemoryRtDbClient {
         table_def: &TableDef,
         doc: &Map<String, Value>,
     ) -> Result<String, RtDbError> {
-        // One `now` for both stamps (the server's insert path stamps ttl and
-        // updatedAt from the same instant), then defaults — a defaults entry
-        // on the updatedAt field loses to the stamp (server insert order).
         let now = (self.now)();
-        let stamped = stamp_ttl_default(table_def, doc, now);
-        let stamped = stamp_updated_at(table_def, &stamped, now);
-        let stamped = apply_defaults(table_def, &stamped);
-        // FM-37: the auto-increment stamp runs LAST (server insert order),
-        // so it overwrites any client value AND any defaults entry on the
-        // field.
-        let stamped = self.stamp_auto_increment(table_name, table_def, stamped);
-        // ENH-028: computed stamping is the LAST insert stamp — after the
-        // ttl / updatedAt / defaults / autoIncrement chain — so expressions
-        // see final inputs. The stamp's OUTPUT is what validate_doc checks
-        // (server do_insert order), which is why `normalize_computed_value`
-        // first rewrites integral results on Int64 fields to the
-        // decimal-string wire form (RT-164).
-        let stamped = stamp_computed(table_def, stamped, now)?;
+        let stamped = validate::stamp_insert(table_def, doc, now, |doc| {
+            self.stamp_auto_increment(table_name, table_def, doc)
+        })?;
         let doc_value = Value::Object(stamped);
         validate_doc(table_def, &doc_value)?;
         let stored = strip_unset_optionals(table_def, &doc_value);
@@ -1987,7 +2003,7 @@ impl InMemoryRtDbClient {
                     && row_key
                         .iter()
                         .zip(candidate_key.iter())
-                        .all(|(a, b)| *a == *b)
+                        .all(|(a, b)| same_value(a, b))
                 {
                     return Err(RtDbError::new(
                         ErrorCode::Conflict,
@@ -2046,7 +2062,7 @@ impl InMemoryRtDbClient {
                     .iter()
                     .zip(typed.iter())
                     .all(|(field, tv)| match row.doc.get(field) {
-                        Some(v) => !v.is_null() && v == tv,
+                        Some(v) => !v.is_null() && same_value(v, tv),
                         None => false,
                     });
             if all_match {
@@ -2392,7 +2408,7 @@ impl InMemoryRtDbClient {
         if job.kind == ScheduleKind::Interval
             && let Some(ms) = job.every_ms
         {
-            job.due_at = now + ms;
+            job.due_at = now.saturating_add(ms);
         }
         Ok(())
     }
@@ -2471,7 +2487,7 @@ impl InMemoryRtDbClient {
                             // by the fixed recurrence.
                             ScheduleKind::Interval => match every_ms {
                                 Some(ms) => {
-                                    j.due_at = now + ms;
+                                    j.due_at = now.saturating_add(ms);
                                     j.status = ScheduleStatus::Pending;
                                     let delta = now - prev_due_at;
                                     if ms > 0 && delta > 0 {
@@ -2500,7 +2516,7 @@ impl InMemoryRtDbClient {
                         if kind == ScheduleKind::Interval
                             && let Some(ms) = every_ms
                         {
-                            j.due_at = now + ms;
+                            j.due_at = now.saturating_add(ms);
                         }
                     }
                 }
@@ -2552,7 +2568,12 @@ impl InMemoryRtDbClient {
                 if t != table_name {
                     continue;
                 }
-                if let Some(at) = row.doc.get(&ttl.field).and_then(Value::as_f64)
+                // An int64 field holds a decimal string, validated on write.
+                let at = row.doc.get(&ttl.field).and_then(|v| match v {
+                    Value::String(s) => s.parse::<i64>().ok().map(|i| i as f64),
+                    other => other.as_f64(),
+                });
+                if let Some(at) = at
                     && at < now as f64
                 {
                     to_remove.push((at, table_name.clone(), id.clone()));
@@ -2621,10 +2642,10 @@ impl InMemoryRtDbClient {
     /// and `interval` is one `everyMs` from `now`.
     fn due_at_for(&self, when: &ScheduleWhen, now: i64) -> i64 {
         match when {
-            ScheduleWhen::AfterMs { ms } => now + ms,
+            ScheduleWhen::AfterMs { ms } => now.saturating_add(*ms),
             ScheduleWhen::RunAt { ms } => *ms,
             ScheduleWhen::Cron { .. } => now + CRON_STEP_MS,
-            ScheduleWhen::Interval { every_ms } => now + every_ms,
+            ScheduleWhen::Interval { every_ms } => now.saturating_add(*every_ms),
         }
     }
 
@@ -2766,10 +2787,8 @@ mod value_expr;
 
 // Cross-module helpers (private to this module's descendants).
 use migrate::{InMemorySchemaValidateExt, detect_destructive_changes};
-use query::{collect_index_key, diff_canonical, require_index};
-use validate::{
-    apply_defaults, matches_filter, parse_canonical_i64, stamp_ttl_default, stamp_updated_at,
-};
+use query::{collect_index_key, diff_canonical, require_index, same_value};
+use validate::{apply_defaults, matches_filter, parse_canonical_i64, stamp_updated_at};
 
 // Public API re-exports (preserves `par_rt_db_client::in_memory::*`).
 pub use presence::{PresenceHandle, PresenceRooms};
@@ -2780,7 +2799,7 @@ pub use query::{
 pub use validate::{
     apply_patch, canonical, clone_value, eval_filter_expr, eval_filter_expr_at, is_base64_string,
     is_hex_id, is_int64_string, is_plain_object, strip_unset_optionals, validate_by_query_filter,
-    validate_doc, validate_filter, validate_value,
+    validate_doc, validate_filter, validate_insert_doc, validate_value,
 };
 pub use value_expr::{eval_value_expr, stamp_computed};
 

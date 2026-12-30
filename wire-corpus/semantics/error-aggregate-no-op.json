@@ -1,0 +1,73 @@
+{
+  "name": "error-aggregate-no-op",
+  "$comment": "aggregate needs op or aggregates.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_status_and_order",
+            "fields": [
+              "status",
+              "order"
+            ]
+          },
+          {
+            "name": "by_order",
+            "fields": [
+              "order"
+            ]
+          },
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "name": "a",
+      "status": "todo",
+      "order": 1
+    },
+    {
+      "name": "b",
+      "status": "todo",
+      "order": 2
+    },
+    {
+      "name": "c",
+      "status": "done",
+      "order": 2
+    }
+  ],
+  "op": {
+    "query": {
+      "table": "tasks",
+      "index": "by_status_and_order",
+      "aggregate": {
+        "groupBy": true
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

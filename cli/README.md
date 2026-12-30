@@ -643,6 +643,11 @@ rtdb --url $URL --db mydb --token $TOKEN import items seed.jsonl \
   --on-conflict update --key slug
 ```
 
+`--dry-run` fills the fields the server fills at insert (the ttl default,
+`updatedAtField`, `defaults`, `autoIncrementField`, computed fields) before it
+checks a line. It does not know the owner of a scoped token, so it reports a
+required `ownerField` that the server would have stamped.
+
 Lines are sent as bounded insert (or upsert) transactions — 500 lines per
 transaction by default, `--batch` to change it (capped at 1000, since the
 server rejects transactions over 1024 steps). Progress goes to stderr; stdout
@@ -656,6 +661,12 @@ file, and import the remainder. `--on-conflict skip` leaves existing rows
 untouched instead of updating them; both conflict modes require `--key`, a
 single-field index on the table (unique recommended — a non-unique key aborts
 the batch when it matches several rows).
+
+`skip` reads each batch's keys first and sends no write for a key that one row
+already holds, so that row keeps its version and updated-at time. A line that
+repeats a key from earlier in its batch is left out too. One race remains: a row
+created between the read and the write is not overwritten, but the write stamps
+its version and updated-at field.
 
 ## Workflow runs (`rtdb workflows`)
 
