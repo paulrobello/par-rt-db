@@ -31,6 +31,7 @@ import {
   filterContainsOlderThan,
   indexColumnType,
   isInt64String,
+  numberText,
   validateFilter,
   walkFilterExprFields,
   walkValueExprFields,
@@ -610,7 +611,7 @@ function coerceValue(cast: Cast, v: unknown): unknown {
   switch (cast) {
     case "toString":
       if (typeof v === "string") return v;
-      if (typeof v === "number") return String(v);
+      if (typeof v === "number") return numberText(v);
       if (typeof v === "boolean") return v ? "true" : "false";
       return undefined;
     case "toNumber": {

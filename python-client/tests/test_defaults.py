@@ -18,6 +18,7 @@ from typing import Any
 from par_rt_db import Mutation
 from par_rt_db.in_memory import InMemoryRtDbClient, InMemoryRtDbClientOptions
 from par_rt_db.migration import MigrateRequest
+from par_rt_db.query import Query
 from par_rt_db.schema import Schema, TableDef, t
 
 _TABLE = "tasks"
@@ -253,3 +254,25 @@ def test_repush_leaves_trgm_off_on_a_search_index_over_32_fields() -> None:
     c.push_schema(schema)
     stored = c.migrate_schema([], dry_run=True).model_dump(by_alias=True)["schema"]
     assert not stored["tables"]["docs"]["indexes"][0].get("trgm")
+
+
+def test_change_type_to_string_writes_a_small_fraction_as_the_server_does() -> None:
+    schema = {"tables": {"docs": {"fields": {"n": {"type": "number"}}, "indexes": []}}}
+    c = _new_client(Schema.model_validate(schema))
+    c.mutate(Mutation.builder().insert("docs", {"n": 0.00001}).build())
+    request = MigrateRequest.model_validate(
+        {
+            "directives": [
+                {
+                    "op": "changeType",
+                    "table": "docs",
+                    "field": "n",
+                    "to": {"type": "string"},
+                    "cast": "toString",
+                }
+            ],
+            "dryRun": False,
+        }
+    )
+    c.migrate_schema(list(request.directives))
+    assert [doc["n"] for doc in c.run_query(Query.model_validate({"table": "docs"}))] == ["0.00001"]

@@ -43,7 +43,12 @@ from ..schema import (
 )
 from ..value_expr import ValueExpr
 from ..wire import FilterExpr
-from .value_expr import _validate_computed, walk_filter_expr_fields, walk_value_expr_fields
+from .value_expr import (
+    _validate_computed,
+    to_text,
+    walk_filter_expr_fields,
+    walk_value_expr_fields,
+)
 
 if TYPE_CHECKING:
     from .store import _InMemoryStoreCore as _Core
@@ -112,7 +117,7 @@ def _coerce_value(cast: Cast, v: Any) -> Any:
         if isinstance(v, bool):
             return "true" if v else "false"
         if isinstance(v, (int, float)):
-            return str(v)
+            return to_text(v)
         return None
     if cast == Cast.TO_NUMBER:
         if isinstance(v, bool):

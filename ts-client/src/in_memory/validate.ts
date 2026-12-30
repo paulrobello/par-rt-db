@@ -622,9 +622,24 @@ function compareValues(
 function toText(v: unknown): string | null {
   if (v === null || v === undefined) return null;
   if (typeof v === "string") return v;
-  if (typeof v === "number") return String(v);
+  if (typeof v === "number") return numberText(v);
   if (typeof v === "boolean") return v ? "true" : "false";
-  return JSON.stringify(v);
+  return compactJson(v);
+}
+
+/** The server's text for a number: a fraction below 0.00001 takes an unpadded
+ *  exponent, which `String` only does from 0.000001 down. */
+export function numberText(n: number): string {
+  return !Number.isInteger(n) && Math.abs(n) < 1e-5 ? n.toExponential() : String(n);
+}
+
+/** `JSON.stringify` with every number written by {@link numberText}. */
+function compactJson(v: unknown): string {
+  if (typeof v === "number" && Number.isFinite(v)) return numberText(v);
+  if (Array.isArray(v)) return `[${v.map(compactJson).join(",")}]`;
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  const entries = Object.entries(v).filter(([, item]) => item !== undefined);
+  return `{${entries.map(([k, item]) => `${JSON.stringify(k)}:${compactJson(item)}`).join(",")}}`;
 }
 
 /** Strict decimal grammar for {@link toNumeric}'s string parse — JS `Number()`
