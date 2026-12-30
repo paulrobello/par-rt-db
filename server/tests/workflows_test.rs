@@ -2287,3 +2287,136 @@ async fn await_signal_payload_cap_rejects_without_consuming() -> anyhow::Result<
 
     Ok(())
 }
+
+/// A step that hits an outage is not a failed attempt, so a run with one
+/// attempt still completes once Postgres is back.
+#[tokio::test]
+async fn a_transient_write_fault_spends_no_attempt() -> anyhow::Result<()> {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    let schema = rtdb_server::ddl::pg_schema(&db);
+    let exec = |sql: String| {
+        let pool = pool.clone();
+        async move { sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await }
+    };
+    exec(format!(
+        "CREATE TABLE \"{schema}\".tried (n int);
+         CREATE SEQUENCE \"{schema}\".tries;
+         CREATE FUNCTION \"{schema}\".down() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM nextval('\"{schema}\".tries');
+               RAISE EXCEPTION 'down' USING ERRCODE = '57P01'; END $$;
+         CREATE TRIGGER down BEFORE INSERT ON \"{schema}\".\"t_projects\"
+           FOR EACH ROW EXECUTE FUNCTION \"{schema}\".down()"
+    ))
+    .await?;
+    let mut spec = one_step_spec("w");
+    spec.steps[0].retry = Some(serde_json::from_value(
+        serde_json::json!({"maxAttempts": 1}),
+    )?);
+    workflows::ensure_table(&pool, &db).await?;
+    let id = workflows::insert(&pool, &db, &spec, None).await?;
+    state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction { steps: vec![] },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let status = async || workflows::status_of(&pool, &db, &id).await.ok().flatten();
+    // The status seen inside the wait: the run is due again 5 s later.
+    let seen = std::cell::Cell::new(None);
+    let tried = crate::common::wait_until(Duration::from_secs(120), || async {
+        let called: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT is_called FROM \"{schema}\".tries"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(false);
+        if called {
+            seen.set(status().await);
+        }
+        seen.get()
+            .is_some_and(|s| s != rtdb_server::protocol::WorkflowStatus::Running)
+    })
+    .await;
+    assert!(tried);
+    assert_eq!(
+        seen.get(),
+        Some(rtdb_server::protocol::WorkflowStatus::Pending)
+    );
+    exec(format!("DROP TRIGGER down ON \"{schema}\".\"t_projects\"")).await?;
+    let done = crate::common::wait_until(Duration::from_secs(120), || async {
+        status().await == Some(rtdb_server::protocol::WorkflowStatus::Success)
+    })
+    .await;
+    assert!(done, "{:?}", status().await);
+    Ok(())
+}
+
+/// A boundary write that fails after its step committed is retried with the
+/// next step's sleep, and the step is not run again.
+#[tokio::test]
+async fn a_retried_step_boundary_keeps_the_next_sleep() -> anyhow::Result<()> {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    let schema = rtdb_server::ddl::pg_schema(&db);
+    let mut spec = one_step_spec("w");
+    let mut second = spec.steps[0].clone();
+    second.sleep_before_ms = Some(3_600_000);
+    spec.steps.push(second);
+    workflows::ensure_table(&pool, &db).await?;
+    // The first boundary write fails; the sequence survives its rollback.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE \"{schema}\".boundary;
+         CREATE FUNCTION \"{schema}\".once() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF nextval('\"{schema}\".boundary') = 1 THEN
+                 RAISE EXCEPTION 'down' USING ERRCODE = '57P01'; END IF;
+               RETURN NEW; END $$;
+         CREATE TRIGGER once BEFORE UPDATE ON \"{schema}\".workflows
+           FOR EACH ROW WHEN (NEW.current_step = 1 AND OLD.current_step = 0)
+           EXECUTE FUNCTION \"{schema}\".once()"
+    )))
+    .execute(&pool)
+    .await?;
+    let started = now_ms();
+    let id = workflows::insert(&pool, &db, &spec, None).await?;
+    state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction { steps: vec![] },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let row = async || -> (i32, String, i64) {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT current_step, status, sleep_until FROM \"{schema}\".workflows WHERE id = $1"
+        )))
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("workflow row")
+    };
+    let released = crate::common::wait_until(Duration::from_secs(120), || async {
+        let (step, status, _) = row().await;
+        step == 1 && status == "pending"
+    })
+    .await;
+    assert!(released, "{:?}", row().await);
+    let (_, _, sleep_until) = row().await;
+    assert!(sleep_until >= started + 3_600_000, "{sleep_until}");
+    let written: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".\"t_projects\""
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(written, 1);
+    Ok(())
+}

@@ -1340,7 +1340,7 @@ pub async fn finalize_one_shot_done(pool: &PgPool, db: &str, id: &str) -> Result
     validate_db_name(db)?;
     let schema = pg_schema(db);
     sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{schema}\".scheduled_txns WHERE id = $1"
+        "DELETE FROM \"{schema}\".scheduled_txns WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .execute(pool)
@@ -1369,7 +1369,7 @@ pub async fn finalize_recurring_next(
             "UPDATE \"{schema}\".scheduled_txns
              SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL,
                  missed_count = missed_count + $3, last_missed_at = $4
-             WHERE id = $1"
+             WHERE id = $1 AND status = 'running'"
         )))
         .bind(id)
         .bind(next_due)
@@ -1381,7 +1381,7 @@ pub async fn finalize_recurring_next(
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE \"{schema}\".scheduled_txns
              SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL
-             WHERE id = $1"
+             WHERE id = $1 AND status = 'running'"
         )))
         .bind(id)
         .bind(next_due)
@@ -1395,7 +1395,8 @@ pub async fn mark_error(pool: &PgPool, db: &str, id: &str, msg: &str) -> Result<
     validate_db_name(db)?;
     let schema = pg_schema(db);
     if let Err(e) = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE \"{schema}\".scheduled_txns SET status = 'error', last_error = $2 WHERE id = $1"
+        "UPDATE \"{schema}\".scheduled_txns SET status = 'error', last_error = $2 \
+         WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(msg)
@@ -1408,23 +1409,25 @@ pub async fn mark_error(pool: &PgPool, db: &str, id: &str, msg: &str) -> Result<
     Ok(())
 }
 
-/// Returns a claimed job to `pending`, due at `due_at`, after its pre-fire
-/// check could not run.
+/// Returns a claimed job to `pending`, due at `due_at`, after a transient
+/// fault stopped its fire.
 pub(crate) async fn defer_claimed(
     pool: &PgPool,
     db: &str,
     id: &str,
     due_at: i64,
+    reason: &str,
 ) -> Result<(), RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".scheduled_txns \
-         SET status = 'pending', due_at = $2, last_error = 'pre-fire check failed; will retry' \
+         SET status = 'pending', due_at = $2, last_error = $3 \
          WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(due_at)
+    .bind(format!("will retry: {reason}"))
     .execute(pool)
     .await?;
     Ok(())
@@ -1461,7 +1464,7 @@ pub async fn reschedule_recurring_error(
     if let Err(e) = sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".scheduled_txns
          SET status = 'pending', due_at = $2, last_error = $3
-         WHERE id = $1"
+         WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(next_due)
