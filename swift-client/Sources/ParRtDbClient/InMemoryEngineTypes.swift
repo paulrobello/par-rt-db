@@ -200,3 +200,43 @@ func checkSignalPayloadDepth(_ payload: JSONValue) throws {
         )
     }
 }
+
+/// `node` with every principal marker replaced by a sample string.
+private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
+    switch node {
+    case let .array(items):
+        return .array(items.map(withSamplePrincipal))
+    case let .object(map):
+        if map.count == 1, map["$user"] != nil || map["$email"] != nil {
+            return .string("sample")
+        }
+        return .object(map.mapValues(withSamplePrincipal))
+    default:
+        return node
+    }
+}
+
+/// Refuses an `authorize` rule that does not fit its field types, which would
+/// fail every user's scan. A table whose rule and field types are unchanged is
+/// skipped, so a schema already holding such a rule can re-push.
+func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
+    for (name, table) in next.tables {
+        guard let rule = table.authorize else { continue }
+        let old = previous?.tables[name]
+        if old?.authorize == rule, old?.fields == table.fields {
+            continue
+        }
+        let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
+        let sampled = try JSONDecoder().decode(
+            FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
+        )
+        do {
+            try validateFilter(sampled, table)
+        } catch let error as RtDbError {
+            throw RtDbError(
+                code: .badRequest,
+                message: "authorize on table '\(name)' does not fit its fields: \(error.message)"
+            )
+        }
+    }
+}

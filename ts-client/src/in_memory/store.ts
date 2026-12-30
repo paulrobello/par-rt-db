@@ -313,6 +313,44 @@ function countMissedIntervals(
   }
 }
 
+/** `node` with every principal marker replaced by a sample string. */
+function withSamplePrincipal(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withSamplePrincipal);
+  if (node === null || typeof node !== "object") return node;
+  const entries = Object.entries(node);
+  const [first] = entries;
+  if (entries.length === 1 && (first?.[0] === "$user" || first?.[0] === "$email")) {
+    return "sample";
+  }
+  return Object.fromEntries(entries.map(([k, v]) => [k, withSamplePrincipal(v)]));
+}
+
+/** Refuses an `authorize` rule that does not fit its field types, which would
+ * fail every user's scan. A table whose rule and field types are unchanged is
+ * skipped, so a schema already holding such a rule can re-push. */
+function rejectUnfitAuthorize(previous: SchemaJson | undefined, next: SchemaJson): void {
+  for (const [name, table] of Object.entries(next.tables)) {
+    const old = previous?.tables[name];
+    if (
+      !table.authorize ||
+      (old &&
+        canonical(old.authorize ?? null) === canonical(table.authorize) &&
+        canonical(old.fields) === canonical(table.fields))
+    ) {
+      continue;
+    }
+    try {
+      validateFilter(withSamplePrincipal(table.authorize) as FilterExpr, table);
+    } catch (e) {
+      if (!(e instanceof RtDbError)) throw e;
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `authorize on table '${name}' does not fit its fields: ${e.message}`,
+      );
+    }
+  }
+}
+
 /**
  * In-memory par-rt-db client for unit tests. No network, no Postgres; mirrors
  * server DSL/step-result/system-field semantics. See the file-level doc for the
@@ -403,6 +441,7 @@ export class InMemoryRtDbClient {
     // search index that already existed before this push declared it,
     // before the (deliberately trgm-blind) destructive-change check.
     grandfatherTrgm(this.schema ?? undefined, next);
+    rejectUnfitAuthorize(this.schema ?? undefined, next);
     if (this.schema) {
       detectDestructiveChanges(this.schema, next);
       this.rejectRevealingDeletedRows(this.schema, next);

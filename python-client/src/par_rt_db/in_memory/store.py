@@ -63,6 +63,7 @@ from ..schema import (
 )
 from ..wire import (
     AuthedUser,
+    FilterExpr,
     PresenceMember,
     ScheduleInfo,
     StepOutcome,
@@ -630,6 +631,41 @@ class PresenceTestHandle:
 
     def __exit__(self, *exc: object) -> None:
         self._alive[0] = False
+
+
+def _with_sample_principal(node: Any) -> Any:
+    """``node`` with every principal marker replaced by a sample string."""
+    if isinstance(node, list):
+        return [_with_sample_principal(v) for v in node]
+    if isinstance(node, dict):
+        if len(node) == 1 and next(iter(node)) in ("$user", "$email"):
+            return "sample"
+        return {k: _with_sample_principal(v) for k, v in node.items()}
+    return node
+
+
+def _reject_unfit_authorize(previous: SchemaDef | None, schema: SchemaDef) -> None:
+    """Refuses an ``authorize`` rule that does not fit its field types, which
+    would fail every user's scan. A table whose rule and field types are
+    unchanged is skipped, so a schema already holding such a rule can re-push."""
+    # Imported here: ``validate`` imports this module.
+    from .validate import _validate_filter
+
+    adapter: TypeAdapter[FilterExpr] = TypeAdapter(FilterExpr)
+    for name, table in schema.tables.items():
+        old = previous.tables.get(name) if previous is not None else None
+        if table.authorize is None or (
+            old is not None and old.authorize == table.authorize and old.fields == table.fields
+        ):
+            continue
+        raw = adapter.dump_python(table.authorize, mode="json", by_alias=True)
+        try:
+            _validate_filter(adapter.validate_python(_with_sample_principal(raw)), table)
+        except RtDbError as err:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"authorize on table '{name}' does not fit its fields: {err.message}",
+            ) from err
 
 
 @dataclass
@@ -1745,6 +1781,7 @@ class _InMemoryStoreCore:
         # static-kind fit, authorize interplay) — `BAD_REQUEST` on the same
         # rules as the server's push path.
         _validate_computed(schema)
+        _reject_unfit_authorize(self._schema, schema)
         # FM-37: mirror `ddl::apply_sequence` — when a table's declaration is
         # newly added or changed, reposition its counter so the next stamp is
         # strictly past every stored value of the new field AND strictly past

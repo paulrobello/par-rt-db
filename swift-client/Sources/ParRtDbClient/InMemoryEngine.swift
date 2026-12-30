@@ -241,6 +241,7 @@ public final class InMemoryRtDbClient: MigrationStore {
                 tables[tableName] = RowStore()
             }
         }
+        try rejectUnfitAuthorize(self.schema, schema)
         repositionAutoIncrementCounters(from: self.schema, to: schema)
         self.schema = schema
     }

@@ -177,6 +177,18 @@ struct InMemoryTests {
         #expect(descendingDocs.map(\.objectValue?["title"]) == [.string("a"), .string("c"), .string("b")])
     }
 
+    // MARK: authorize against field types
+
+    @Test func pushRefusesAnAuthorizeRuleThatDoesNotFit() throws {
+        let schema = try SchemaBuilder()
+            .table("docs") {
+                $0.field("n", .number)
+                    .authorize(.eq(field: "n", value: .string("x")))
+            }
+            .build()
+        #expect(throws: RtDbError.self) { try deterministicClient().pushSchema(schema) }
+    }
+
     // MARK: failed interval fire
 
     @Test func failedIntervalFireCountsMissedWindows() throws {

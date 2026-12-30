@@ -4632,3 +4632,15 @@ def test_soft_delete_stays_while_deleted_rows_exist() -> None:
         RtDbError, match="cannot remove softDelete from table 't': it holds deleted rows"
     ):
         client.push_schema(plain)
+
+
+@pytest.mark.parametrize("value", ["x", {"$user": True}, {"$email": True}])
+def test_push_schema_refuses_an_authorize_rule_that_does_not_fit(value: Any) -> None:
+    from par_rt_db.wire import FilterExpr
+
+    rule = TypeAdapter(FilterExpr).validate_python({"op": "eq", "field": "n", "value": value})
+    schema = Schema.builder().table("docs", lambda tb: tb.field("n", t.number()).authorize(rule))
+    with pytest.raises(RtDbError) as ei:
+        InMemoryRtDbClient().push_schema(schema.build())
+    assert ei.value.code is ErrorCode.BAD_REQUEST
+    assert ei.value.message.startswith("authorize on table 'docs' does not fit its fields: ")

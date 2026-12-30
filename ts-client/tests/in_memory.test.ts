@@ -4674,3 +4674,26 @@ describe("InMemoryRtDbClient — vectorSearch system fields", () => {
     expect(page.docs).toEqual([{ name: "a", v: [1, 0], ...systemFields }]);
   });
 });
+
+describe("InMemoryRtDbClient — push checks authorize against field types", () => {
+  const withRule = (value: unknown) =>
+    ({
+      tables: {
+        docs: {
+          fields: { n: { type: "number" } },
+          indexes: [],
+          authorize: { op: "eq", field: "n", value },
+        },
+      },
+    }) as never;
+
+  it.each(["x", { $user: true }, { $email: true }])("refuses %j on a number field", (value) => {
+    expect(() => new InMemoryRtDbClient().pushSchema(withRule(value))).toThrow(
+      /authorize on table 'docs' does not fit its fields: .*'n'/,
+    );
+  });
+
+  it("accepts a rule that fits", () => {
+    expect(() => new InMemoryRtDbClient().pushSchema(withRule(1))).not.toThrow();
+  });
+});

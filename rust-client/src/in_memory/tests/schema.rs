@@ -415,3 +415,29 @@ fn push_schema_grandfathers_trgm_for_preexisting_search_index_on_repush() {
         "existing search index should be grandfathered to trgm:true"
     );
 }
+
+#[test]
+fn push_schema_refuses_an_authorize_rule_that_does_not_fit() {
+    let schema = |value: serde_json::Value| -> SchemaDef {
+        serde_json::from_value(json!({"tables": {"docs": {
+            "fields": {"n": {"type": "number"}},
+            "indexes": [],
+            "authorize": {"op": "eq", "field": "n", "value": value},
+        }}}))
+        .expect("schema parses")
+    };
+    for value in [json!("x"), json!({"$user": true}), json!({"$email": true})] {
+        let err = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default())
+            .push_schema(&schema(value))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(
+            err.message
+                .starts_with("authorize on table 'docs' does not fit its fields: "),
+            "got: {err}"
+        );
+    }
+    InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default())
+        .push_schema(&schema(json!(1)))
+        .expect("fitting rule");
+}
