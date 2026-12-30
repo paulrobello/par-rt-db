@@ -1480,8 +1480,9 @@ a shared instance.
   the connection doing the writing sees its uncommitted rows. The target is
   measured inside the open import transaction (`UsageCache::measure_in`) at
   every stamp boundary (1,000 rows / 8 MiB) and once more before commit; at
-  or over the cap the transaction rolls back, so an over-cap import is cut
-  off after one batch. A passing import seeds the usage cache with that final
+  or over the cap the transaction rolls back, so an over-cap replay is cut
+  off after one batch (the staging before it stops at four times the storage
+  cap). A passing import seeds the usage cache with that final
   reading, since no committer tap refreshes it.
 
 The counter mixes two bases on purpose. Blobs count logical bytes, the same

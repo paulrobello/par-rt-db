@@ -1862,7 +1862,9 @@ boundaries, not guard gaps:
 rows, and the choice between them is operational:
 
 - **TTL — the default answer.** Declare `ttl` on the table (a field + a
-  default duration). The server's per-db TTL reaper batch-deletes expired rows
+  default duration; on an `int64` field the default is stamped as a decimal
+  string, and a very large `defaultDurationMs` saturates at the int64 maximum).
+  The server's per-db TTL reaper batch-deletes expired rows
   every `RTDB_TTL_SWEEP_INTERVAL_SECS` (default 60s, batch
   `RTDB_TTL_BATCH` = 5000) inside the committer's serialized turn — no
   operator involvement, four-tap published with `source="ttl"`. Wait the TTL
