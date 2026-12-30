@@ -18,11 +18,20 @@ const mocks = vi.hoisted(() => {
   const box: {
     method: "oauth" | "adminkey";
     connection: "idle" | "connecting" | "connected" | "closed";
-    ops: { db: string; table: string; kind: string; ts: number }[];
+    ops: {
+      db: string;
+      table: string;
+      kind: string;
+      ts: number;
+      seq: number;
+      feedEpoch: string;
+    }[];
   } = { method: "oauth", connection: "closed", ops: [] };
   const rtDbClientInstance = {
     connect: connectSpy,
-    subscribe: vi.fn((_q: unknown, _cb: (v: unknown[]) => void) => unsubSpy),
+    subscribe: vi.fn(
+      (_q: unknown, _cb: (v: unknown[]) => void, _onError?: (e: unknown) => void) => unsubSpy,
+    ),
     close: closeSpy,
   };
   // Stable identity so the hook's polling effect (which depends on `admin`)
@@ -154,7 +163,7 @@ describe("useLiveTable stream-driven refresh (ARC-123)", () => {
 
     // Seed the high-water mark with a non-matching op (the first sighting marks
     // the watermark without refreshing).
-    mocks.box.ops = [{ db: "other", table: "x", kind: "insert", ts: 1 }];
+    mocks.box.ops = [{ db: "other", table: "x", kind: "insert", ts: 1, seq: 1, feedEpoch: "e1" }];
     await act(async () => {
       rerender();
     });
@@ -162,8 +171,8 @@ describe("useLiveTable stream-driven refresh (ARC-123)", () => {
 
     // A matching op arrives → one extra refresh.
     mocks.box.ops = [
-      { db: "db1", table: "items", kind: "insert", ts: 2 },
-      { db: "other", table: "x", kind: "insert", ts: 1 },
+      { db: "db1", table: "items", kind: "insert", ts: 2, seq: 2, feedEpoch: "e1" },
+      { db: "other", table: "x", kind: "insert", ts: 1, seq: 1, feedEpoch: "e1" },
     ];
     await act(async () => {
       rerender();
@@ -172,13 +181,94 @@ describe("useLiveTable stream-driven refresh (ARC-123)", () => {
 
     // A non-matching op arrives → no extra refresh.
     mocks.box.ops = [
-      { db: "other", table: "y", kind: "patch", ts: 3 },
-      { db: "db1", table: "items", kind: "insert", ts: 2 },
-      { db: "other", table: "x", kind: "insert", ts: 1 },
+      { db: "other", table: "y", kind: "patch", ts: 3, seq: 3, feedEpoch: "e1" },
+      { db: "db1", table: "items", kind: "insert", ts: 2, seq: 2, feedEpoch: "e1" },
+      { db: "other", table: "x", kind: "insert", ts: 1, seq: 1, feedEpoch: "e1" },
     ];
     await act(async () => {
       rerender();
     });
     expect(mocks.adminQuery.mock.calls.length).toBe(mountCalls + 1);
+  });
+});
+
+describe("useLiveTable op dedup by {feedEpoch, seq}", () => {
+  beforeEach(() => {
+    mocks.adminQuery.mockReset().mockResolvedValue([]);
+    mocks.box.method = "adminkey";
+    mocks.box.connection = "connected";
+    mocks.box.ops = [];
+  });
+
+  const op = (table: string, seq: number, feedEpoch = "e1", ts = 5) => ({
+    db: "db1",
+    table,
+    kind: "insert",
+    ts,
+    seq,
+    feedEpoch,
+  });
+
+  // Mounts, then returns a step that delivers one `ops` array (newest first)
+  // and reports how many re-queries it caused.
+  async function mount() {
+    const { rerender } = renderHook(() => useLiveTable("db1", "items", "asc", 10));
+    await act(async () => {});
+    return async (ops: typeof mocks.box.ops) => {
+      const before = mocks.adminQuery.mock.calls.length;
+      mocks.box.ops = ops;
+      await act(async () => {
+        rerender();
+      });
+      return mocks.adminQuery.mock.calls.length - before;
+    };
+  }
+
+  it("refreshes on the second op of a transaction, which shares its ts", async () => {
+    const step = await mount();
+    const seed = op("x", 1, "e1", 1);
+    await step([seed]);
+    const first = op("other", 2);
+    expect(await step([first, seed])).toBe(0);
+    expect(await step([op("items", 3), first, seed])).toBe(1);
+  });
+
+  it("causes no refresh for frames replayed after a reconnect", async () => {
+    const step = await mount();
+    await step([op("x", 1)]);
+    expect(await step([op("items", 2), op("x", 1)])).toBe(1);
+    expect(await step([op("x", 1), op("items", 2), op("x", 1)])).toBe(0);
+    expect(await step([op("items", 2), op("x", 1), op("items", 2)])).toBe(0);
+    // The mark stayed at the highest seq, and a newer op still counts.
+    expect(await step([op("items", 3), op("items", 2), op("x", 1)])).toBe(1);
+  });
+
+  it("refreshes after an epoch change although seq restarted", async () => {
+    const step = await mount();
+    await step([op("x", 9)]);
+    const restarted = op("items", 1, "e2");
+    expect(await step([restarted, op("items", 9)])).toBe(1);
+    expect(await step([op("x", 2, "e2"), restarted, op("items", 9)])).toBe(0);
+  });
+});
+
+describe("useLiveTable refused subscription (OAuth)", () => {
+  beforeEach(() => {
+    mocks.box.method = "oauth";
+    mocks.rtDbClientInstance.subscribe.mockClear();
+  });
+
+  it("shows the refusal and stops loading, and a later value clears it", () => {
+    const { result } = renderHook(() => useLiveTable("db1", "items", "asc", 10));
+    const [, onValue, onError] = mocks.rtDbClientInstance.subscribe.mock.calls[0];
+    act(() => {
+      onError?.(Object.assign(new Error("result too large"), { code: "PAYLOAD_TOO_LARGE" }));
+    });
+    expect(result.current.error).toContain("result too large");
+    expect(result.current.loading).toBe(false);
+    act(() => {
+      onValue([]);
+    });
+    expect(result.current.error).toBeNull();
   });
 });

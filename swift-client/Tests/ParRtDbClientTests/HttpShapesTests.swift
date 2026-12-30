@@ -47,6 +47,26 @@ private func loadHttpShapesObject(forKey key: String) throws -> [String: Any] {
 }
 
 struct HttpShapesTests {
+    @Test func metricsSnapshotReadsEveryCounter() throws {
+        let data = try loadHttpShapesData(forKey: "metricsSnapshot")
+        let snapshot = try JSONDecoder().decode(MetricsSnapshot.self, from: data)
+        let expected = try loadHttpShapesObject(forKey: "metricsSnapshot")
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
+        let actual = try #require(encoded as? [String: Any])
+        #expect(Set(actual.keys) == Set(expected.keys))
+        #expect(snapshot.ttlExpiredTotal == 46)
+        #expect(snapshot.presenceTtlExpiriesTotal == 55)
+    }
+
+    @Test func slowQueryEntryReadsTheStageTimings() throws {
+        let data = try loadHttpShapesData(forKey: "slowQueryEntry")
+        let entry = try JSONDecoder().decode(SlowQueryEntry.self, from: data)
+        #expect(entry.authStageUs == 11)
+        #expect(entry.rateLimitStageUs == 12)
+        #expect(entry.schemaStageUs == 13)
+        #expect(entry.params == ["done"])
+    }
+
     @Test func claimedScheduleCronDecodesEveryField() throws {
         let data = try loadHttpShapesData(forKey: "claimedScheduleCron")
         let job = try JSONDecoder().decode(ClaimedSchedule.self, from: data)

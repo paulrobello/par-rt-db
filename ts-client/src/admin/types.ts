@@ -286,6 +286,26 @@ export interface MetricsSnapshot {
    */
   subsSkipVerificationsTotal: number;
   subsMissedPushesTotal: number;
+  /** Expired documents deleted by the TTL reaper. Absent on older server builds. */
+  ttlExpiredTotal?: number;
+  /** Recurring-job windows that elapsed before a fire. Absent on older server builds. */
+  scheduledMissedTotal?: number;
+  /** Documents re-stamped by the anonymous-to-real user merge. Absent on older server builds. */
+  mergeDocsTotal?: number;
+  /** Image-transform cache hits. Absent on older server builds. */
+  imageTransformsHitTotal?: number;
+  /** Image-transform cache misses. Absent on older server builds. */
+  imageTransformsMissTotal?: number;
+  /** Image-transform failures. Absent on older server builds. */
+  imageTransformsErrorTotal?: number;
+  /** Bytes emitted by image transforms. Absent on older server builds. */
+  imageTransformBytesTotal?: number;
+  /** `presence/update` frames processed. Absent on older server builds. */
+  presenceUpdatesTotal?: number;
+  /** Presence broadcasts fanned out. Absent on older server builds. */
+  presenceBroadcastsTotal?: number;
+  /** Presence sessions whose state TTL expired. Absent on older server builds. */
+  presenceTtlExpiriesTotal?: number;
   /** Presence gauges and counters (ENH-015): distinct rooms, total sessions,
    *  `presence/update` frames processed, broadcasts fanned out, and sessions
    *  whose per-state TTL expired. Absent on older server builds. */
@@ -691,6 +711,12 @@ export interface SlowQueryEntry {
   terminal: string;
   sql: string;
   params?: string[];
+  /** Microseconds spent authenticating, when the server measured it. */
+  authStageUs?: number;
+  /** Microseconds spent in the rate limiter, when measured. */
+  rateLimitStageUs?: number;
+  /** Microseconds spent loading the schema, when measured. */
+  schemaStageUs?: number;
 }
 
 /** Response envelope for GET /admin/slow-queries. `thresholdMs` is 0 when slow

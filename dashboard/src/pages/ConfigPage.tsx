@@ -7,6 +7,15 @@ import { formatBytes } from "../lib/format";
 import type { ConfigResponse } from "../lib/types";
 import s from "./ConfigPage.module.css";
 
+// `Number("")` is 0, which the server reads as "unlimited" or "default", so
+// only plain decimal digits count as a number here.
+function parseWhole(text: string): number | null {
+  const digits = text.trim();
+  if (!/^\d+$/.test(digits)) return null;
+  const n = Number(digits);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 export function ConfigPage() {
   const { client } = useAdmin();
   const [cfg, setCfg] = useState<ConfigResponse | null>(null);
@@ -58,44 +67,44 @@ export function ConfigPage() {
     setSaving(true);
     setSaveError(null);
     setSavedAt(false);
-    const sessionTtlDays = Number(ttl);
-    const maxFileSize = Number(maxSize);
-    const idempotencyTtlMs = Number(dedupTtl);
-    const maxTablesPerDb = Number(maxTables);
-    const maxStorageBytesPerDb = Number(maxStorage);
-    const maxSubsPerDb = Number(maxSubs);
-    const changeLogMaxRows = Number(changeLogRows);
-    if (!Number.isFinite(sessionTtlDays) || sessionTtlDays < 0) {
+    const sessionTtlDays = parseWhole(ttl);
+    const maxFileSize = parseWhole(maxSize);
+    const idempotencyTtlMs = parseWhole(dedupTtl);
+    const maxTablesPerDb = parseWhole(maxTables);
+    const maxStorageBytesPerDb = parseWhole(maxStorage);
+    const maxSubsPerDb = parseWhole(maxSubs);
+    const changeLogMaxRows = parseWhole(changeLogRows);
+    if (sessionTtlDays === null) {
       setSaveError("session TTL must be a non-negative number of days");
       setSaving(false);
       return;
     }
-    if (!Number.isFinite(maxFileSize) || maxFileSize < 0) {
+    if (maxFileSize === null) {
       setSaveError("max file size must be a non-negative number of bytes");
       setSaving(false);
       return;
     }
-    if (!Number.isFinite(idempotencyTtlMs) || idempotencyTtlMs <= 0) {
+    if (idempotencyTtlMs === null || idempotencyTtlMs === 0) {
       setSaveError("idempotency TTL must be a positive number of milliseconds");
       setSaving(false);
       return;
     }
-    if (!Number.isFinite(maxTablesPerDb) || maxTablesPerDb < 0) {
+    if (maxTablesPerDb === null) {
       setSaveError("max tables per db must be a non-negative integer (0 = unlimited)");
       setSaving(false);
       return;
     }
-    if (!Number.isFinite(maxStorageBytesPerDb) || maxStorageBytesPerDb < 0) {
+    if (maxStorageBytesPerDb === null) {
       setSaveError("max storage per db must be a non-negative byte count (0 = unlimited)");
       setSaving(false);
       return;
     }
-    if (!Number.isFinite(maxSubsPerDb) || maxSubsPerDb < 0) {
+    if (maxSubsPerDb === null) {
       setSaveError("max subs per db must be a non-negative integer (0 = unlimited)");
       setSaving(false);
       return;
     }
-    if (!Number.isFinite(changeLogMaxRows) || changeLogMaxRows < 0) {
+    if (changeLogMaxRows === null) {
       setSaveError("change-log retention must be a non-negative row count (0 = server default)");
       setSaving(false);
       return;

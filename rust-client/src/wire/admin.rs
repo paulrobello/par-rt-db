@@ -539,6 +539,36 @@ pub struct MetricsSnapshot {
     #[serde(default)]
     /// Verifications that found a skip WRONG — alert on any increase.
     pub subs_missed_pushes_total: i64,
+    /// Expired documents deleted by the TTL reaper.
+    #[serde(default)]
+    pub ttl_expired_total: i64,
+    /// Recurring-job windows that elapsed before a fire.
+    #[serde(default)]
+    pub scheduled_missed_total: i64,
+    /// Documents re-stamped by the anonymous-to-real user merge.
+    #[serde(default)]
+    pub merge_docs_total: i64,
+    /// Image-transform cache hits.
+    #[serde(default)]
+    pub image_transforms_hit_total: i64,
+    /// Image-transform cache misses.
+    #[serde(default)]
+    pub image_transforms_miss_total: i64,
+    /// Image-transform failures.
+    #[serde(default)]
+    pub image_transforms_error_total: i64,
+    /// Bytes emitted by image transforms.
+    #[serde(default)]
+    pub image_transform_bytes_total: i64,
+    /// `presence/update` frames processed.
+    #[serde(default)]
+    pub presence_updates_total: i64,
+    /// Presence broadcasts fanned out.
+    #[serde(default)]
+    pub presence_broadcasts_total: i64,
+    /// Presence sessions whose state TTL expired.
+    #[serde(default)]
+    pub presence_ttl_expiries_total: i64,
     /// ENH-010 per-db breakdown of the subscription counters above
     /// (`perDbSubs` on the wire). `#[serde(default)]` so an older server
     /// that omits it still deserializes to an empty vec.
@@ -1619,6 +1649,15 @@ pub struct SlowQueryEntry {
     /// Bound parameters; `None` when the server redacts them (the default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<String>>,
+    /// Microseconds spent authenticating, when the server measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_stage_us: Option<u64>,
+    /// Microseconds spent in the rate limiter, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_stage_us: Option<u64>,
+    /// Microseconds spent loading the schema, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_stage_us: Option<u64>,
 }
 
 /// `GET /admin/slow-queries?db=<optional>&limit=<n>` response (ENH-019): the
@@ -1689,4 +1728,45 @@ pub struct PurgeResult {
     pub deleted: u64,
     /// `true` when rows still match and the confirm should be re-run.
     pub truncated: bool,
+}
+
+#[cfg(test)]
+mod admin_http_shape_tests {
+    use super::{MetricsSnapshot, SlowQueryEntry};
+
+    fn shape(name: &str) -> serde_json::Value {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("../../../wire-corpus/http-shapes.json"))
+                .expect("http-shapes.json is JSON");
+        all[name].clone()
+    }
+
+    #[test]
+    fn metrics_snapshot_reads_every_counter() {
+        let m: MetricsSnapshot =
+            serde_json::from_value(shape("metricsSnapshot")).expect("metricsSnapshot");
+        assert_eq!(
+            [
+                m.ttl_expired_total,
+                m.scheduled_missed_total,
+                m.merge_docs_total,
+                m.image_transforms_hit_total,
+                m.image_transforms_miss_total,
+                m.image_transforms_error_total,
+                m.image_transform_bytes_total,
+                m.presence_updates_total,
+                m.presence_broadcasts_total,
+                m.presence_ttl_expiries_total,
+            ],
+            [46, 47, 48, 49, 50, 51, 52, 53, 54, 55]
+        );
+    }
+
+    #[test]
+    fn slow_query_entry_round_trips() {
+        let fixture = shape("slowQueryEntry");
+        let entry: SlowQueryEntry =
+            serde_json::from_value(fixture.clone()).expect("slowQueryEntry");
+        assert_eq!(serde_json::to_value(entry).expect("serialize"), fixture);
+    }
 }

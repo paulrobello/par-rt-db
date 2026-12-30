@@ -20,15 +20,12 @@ mod snapshot;
 mod tests;
 
 pub use counters::{
-    DbSubCounterRow, ListenerSnapshot, NotifyListener, QuotaKind, SkipClass, SlowQueryRecord,
-    WorkflowStepOutcome,
+    DbQuotaCounterRow, DbSubCounterRow, DbWorkflowStatusRow, LatencyStats, ListenerSnapshot,
+    NotifyListener, QuotaKind, SkipClass, SlowQueryRecord, WorkflowStepOutcome,
 };
 pub use snapshot::{MetricsSnapshot, render_prometheus};
 
-use counters::{
-    DbQuotaCounterRow, DbSubCounters, DbWorkflowStatusRow, LatencySamples, ListenerSlot,
-    QuotaCounters, SlowQueryLog,
-};
+use counters::{DbSubCounters, LatencySamples, ListenerSlot, QuotaCounters, SlowQueryLog};
 
 /// Wall-clock unix milliseconds, for listener state-change stamps.
 pub(crate) fn unix_ms() -> i64 {

@@ -48,14 +48,11 @@ export function useLiveTable(
   const live = method === "oauth" && !includeDeleted;
   const [deletedIds, setDeletedIds] = useState<ReadonlySet<string>>(new Set());
   const refresh = useRef<() => Promise<void>>(async () => {});
-  // High-water mark over the `ops` array (newest-first), tracked by the server
-  // `ts` of the newest op seen. `ops[0].ts` is monotonic across frames, so a
-  // changed value means new frames arrived since the last scan. (Identity would
-  // be fragile here: every stream frame is a fresh `JSON.parse`, so object refs
-  // are not stable across renders — and a fresh ref for a prepended non-matching
-  // op would make the scan walk past the old watermark and re-fire on a stale
-  // matching op. `ts` is server-set and present on every OpEvent.)
-  const lastSeenTs = useRef<number | null>(null);
+  // High-water mark over the `ops` array (newest-first): the feed's own dedup
+  // key `{feedEpoch, seq}`. `ts` cannot serve, because every op of one
+  // transaction carries the same `ts`. The feed replays its ring after a
+  // reconnect, so a frame at or below the mark is one already handled.
+  const lastSeen = useRef<{ feedEpoch: string; seq: number } | null>(null);
 
   useEffect(() => {
     const query = { table, order, take };
@@ -67,11 +64,19 @@ export function useLiveTable(
         db,
       });
       rtdb.connect();
-      const unsub = rtdb.subscribe<Doc[]>({ json: query }, (value) => {
-        setDocs(value);
-        setLoading(false);
-        setError(null);
-      });
+      const unsub = rtdb.subscribe<Doc[]>(
+        { json: query },
+        (value) => {
+          setDocs(value);
+          setLoading(false);
+          setError(null);
+        },
+        // Only a refusal that ends the subscription arrives here.
+        (e) => {
+          setError(toErrorMessage(e));
+          setLoading(false);
+        },
+      );
       refresh.current = async () => {
         /* /sync pushes automatically; no manual refresh needed */
       };
@@ -126,33 +131,28 @@ export function useLiveTable(
   }, [admin, db, table, order, take, live, connection, includeDeleted]);
 
   // Stream-driven refresh for the non-live path: when a fresh op frame matches
-  // this table, re-poll. Scanned from the newest end back to the high-water `ts`
-  // so a burst of writes triggers exactly one refresh, not one per event.
+  // this table, re-poll. Scanned from the newest end back to the high-water
+  // mark so a burst of writes triggers exactly one refresh, not one per event.
   useEffect(() => {
     if (live) return;
     if (!ops || ops.length === 0) {
-      lastSeenTs.current = null;
+      lastSeen.current = null;
       return;
     }
-    const newest = ops[0].ts;
-    if (lastSeenTs.current === newest) return;
-    if (lastSeenTs.current === null) {
-      // First sighting (mount or stream just came up): mark the high-water
-      // mark without refreshing — the mount-time poll above already loaded
-      // fresh data, so replaying historical ops would only double-fetch.
-      lastSeenTs.current = newest;
-      return;
-    }
+    const { feedEpoch } = ops[0];
+    const mark = lastSeen.current;
+    const floor = mark?.feedEpoch === feedEpoch ? mark.seq : 0;
+    let seq = floor;
     let match = false;
     for (const op of ops) {
-      if (op.ts <= lastSeenTs.current) break;
-      if (op.db === db && op.table === table) {
-        match = true;
-        break;
-      }
+      if (op.feedEpoch !== feedEpoch || op.seq <= floor) break;
+      seq = Math.max(seq, op.seq);
+      if (op.db === db && op.table === table) match = true;
     }
-    lastSeenTs.current = newest;
-    if (match) void refresh.current();
+    lastSeen.current = { feedEpoch, seq };
+    // First sighting (mount or stream just came up) only sets the mark: the
+    // mount-time poll above already loaded fresh data.
+    if (match && mark) void refresh.current();
   }, [ops, db, table, live]);
 
   return { docs, loading, error, live, deletedIds, refresh: () => refresh.current() };

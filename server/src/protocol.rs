@@ -355,6 +355,117 @@ mod tests {
         );
     }
 
+    // The two admin answers the SDKs decode from here. Built from the real
+    // structs, so a new counter or stage timing fails this until the fixture
+    // (and through it every client) learns about it.
+    #[test]
+    fn admin_http_shapes_fixture_parity() {
+        use crate::metrics::{
+            DbQuotaCounterRow, DbSubCounterRow, DbWorkflowStatusRow, LatencyStats, MetricsSnapshot,
+            SlowQueryRecord,
+        };
+        let fx = http_shapes_fixture();
+        let latency = |p50| LatencyStats {
+            p50,
+            p95: p50 + 1,
+            p99: p50 + 2,
+        };
+
+        assert_eq!(
+            serde_json::to_value(MetricsSnapshot {
+                queries_total: 1,
+                mutations_total: 2,
+                uploads_total: 3,
+                ws_connections: 4,
+                active_subscriptions: 5,
+                pool_size: 6,
+                pool_idle: 7,
+                uptime_seconds: 8,
+                query_latency: latency(10),
+                mutate_latency: latency(20),
+                subscribe_latency: latency(30),
+                subs_reruns_total: 40,
+                subs_skips_point_total: 41,
+                subs_skips_indexed_total: 42,
+                subs_skips_ordered_total: 43,
+                subs_skip_verifications_total: 44,
+                subs_missed_pushes_total: 45,
+                ttl_expired_total: 46,
+                scheduled_missed_total: 47,
+                merge_docs_total: 48,
+                image_transforms_hit_total: 49,
+                image_transforms_miss_total: 50,
+                image_transforms_error_total: 51,
+                image_transform_bytes_total: 52,
+                presence_updates_total: 53,
+                presence_broadcasts_total: 54,
+                presence_ttl_expiries_total: 55,
+                presence_rooms: 56,
+                presence_sessions: 57,
+                presence_detail: vec![crate::presence::RoomInspect {
+                    room: "lobby".to_string(),
+                    member_count: 3,
+                    local_member_count: 2,
+                    state_bytes: 64,
+                    oldest_member_age_ms: 1500,
+                    merged_with_peers: true,
+                }],
+                per_db_subs: vec![DbSubCounterRow {
+                    db: "app1".to_string(),
+                    reruns: 1,
+                    skips_point: 2,
+                    skips_indexed: 3,
+                    skips_ordered: 4,
+                    missed: 0,
+                    skips: 9,
+                    rerun_ratio: 0.1,
+                }],
+                quota_rejections_tables_total: 60,
+                quota_rejections_storage_total: 61,
+                quota_rejections_subs_total: 62,
+                admin_auth_failures_total: 63,
+                per_db_quota: vec![DbQuotaCounterRow {
+                    db: "app1".to_string(),
+                    tables: 1,
+                    storage: 2,
+                    subs: 3,
+                }],
+                workflow_steps_success_total: 64,
+                workflow_steps_retry_total: 65,
+                workflow_steps_fail_total: 66,
+                per_db_workflows: vec![DbWorkflowStatusRow {
+                    db: "app1".to_string(),
+                    pending: 1,
+                    running: 2,
+                    waiting: 3,
+                    success: 4,
+                    failed: 5,
+                    cancelled: 6,
+                }],
+            })
+            .unwrap(),
+            fx["metricsSnapshot"],
+            "MetricsSnapshot wire shape drifted from wire-corpus/http-shapes.json"
+        );
+        assert_eq!(
+            serde_json::to_value(SlowQueryRecord {
+                started_at_ms: 1794470400000,
+                duration_ms: 900,
+                db: "app1".to_string(),
+                table: "items".to_string(),
+                terminal: "collect".to_string(),
+                sql: "SELECT 1".to_string(),
+                params: Some(vec!["done".to_string()]),
+                auth_stage_us: Some(11),
+                rate_limit_stage_us: Some(12),
+                schema_stage_us: Some(13),
+            })
+            .unwrap(),
+            fx["slowQueryEntry"],
+            "SlowQueryRecord wire shape drifted from wire-corpus/http-shapes.json"
+        );
+    }
+
     // Client tags/fields exactly match the wire vocabulary consumed by
     // Task 9's WS handler and the TS client.
     #[test]
