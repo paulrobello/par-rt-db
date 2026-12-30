@@ -1688,7 +1688,15 @@ impl SortCol<'_> {
                 Ok((format!("${pos}"), EqBind::Text(s.to_string())))
             }
             SortCol::Rank => {
-                let n = value.as_f64().ok_or_else(|| {
+                // JSON has no non-finite numbers, so a NaN or infinite
+                // distance travels as one of these three strings.
+                let non_finite = match value.as_str() {
+                    Some("NaN") => Some(f64::NAN),
+                    Some("Infinity") => Some(f64::INFINITY),
+                    Some("-Infinity") => Some(f64::NEG_INFINITY),
+                    _ => None,
+                };
+                let n = value.as_f64().or(non_finite).ok_or_else(|| {
                     RtDbError::bad_request("cursor value for the ranking key must be a number")
                 })?;
                 Ok((format!("${pos}::float8"), EqBind::Num(n)))

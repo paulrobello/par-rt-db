@@ -516,14 +516,16 @@ pub(super) async fn admin_explain(
         // Postgres cannot PREPARE an EXPLAIN and sqlx always prepares, so the
         // typed binds inline as literals via the unprepared raw_sql path.
         // Every literal renders from a typed EqBind the DSL decoder produced:
-        // Num/Bool/I64 render by Display (serde_json rejects NaN/Inf, so f64
-        // is always finite), Text uses the standard '' escaping — the single
+        // Num/Bool/I64 render by Display (a non-finite f64 is quoted), Text uses the standard '' escaping — the single
         // special character inside a string literal under
         // standard_conforming_strings. Placeholders replace highest-first so
         // $10 cannot clobber $1.
         for (i, bind) in cq.binds.iter().enumerate().rev() {
             let literal = match bind {
                 crate::txn::EqBind::Text(v) => format!("'{}'", v.replace('\'', "''")),
+                // A resumed ranked cursor can bind NaN or infinity, which SQL
+                // accepts only as a quoted literal.
+                crate::txn::EqBind::Num(v) if !v.is_finite() => format!("'{v}'"),
                 crate::txn::EqBind::Num(v) => v.to_string(),
                 crate::txn::EqBind::Bool(v) => v.to_string(),
                 crate::txn::EqBind::I64(v) => v.to_string(),

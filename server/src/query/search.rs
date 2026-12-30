@@ -1125,6 +1125,20 @@ pub(crate) async fn execute_hybrid_search(
     Ok(QueryResult::Docs(docs))
 }
 
+/// The cursor form of a ranking key. JSON has no NaN or infinity, which a
+/// zero cosine query vector or an overflowing distance produces.
+fn rank_cursor_value(rank: f64) -> serde_json::Value {
+    if rank.is_nan() {
+        "NaN".into()
+    } else if rank == f64::INFINITY {
+        "Infinity".into()
+    } else if rank == f64::NEG_INFINITY {
+        "-Infinity".into()
+    } else {
+        rank.into()
+    }
+}
+
 /// Execute tail shared by `search`/`vectorSearch`/`hybridSearch` when the
 /// query carries a `paginate` block (ENH-030). Every one of the three compiles
 /// to the same paginated row shape — the terminal's four document columns, the
@@ -1202,7 +1216,7 @@ pub(crate) async fn execute_ranked_paginated(
     let next_cursor =
         if has_next && let Some((last_id, _, last_created_at, _, _, last_rank)) = rows.last() {
             Some(encode_cursor(&[
-                serde_json::json!(last_rank),
+                rank_cursor_value(*last_rank),
                 serde_json::json!(*last_created_at),
                 serde_json::Value::String(last_id.clone()),
             ])?)
