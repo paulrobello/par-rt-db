@@ -1061,3 +1061,66 @@ async fn import_on_a_peer_reaches_the_owners_schema() -> anyhow::Result<()> {
     cluster.shutdown().await;
     Ok(())
 }
+
+/// delete-db through a peer must evict the owner's committer, or a database
+/// recreated under the same name never gets a scheduler again.
+#[tokio::test]
+async fn scheduled_job_fires_after_delete_on_a_peer_and_recreate() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(items_schema(false)).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    let a_addr = cluster.replica(ReplicaId::A).addr;
+    let db = cluster.db.as_str().to_string();
+    assert!(a.realtime.committers.is_owner(&db).await);
+
+    let resp = crate::common::admin_post(
+        cluster.replica(ReplicaId::B).addr,
+        "/admin/delete-db",
+        serde_json::json!({ "name": db, "confirm": db }),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "delete on B");
+    let evicted = crate::common::wait_until(RETRY_DEADLINE, || async {
+        !a.realtime.committers.is_owner(&db).await
+    })
+    .await;
+    assert!(evicted, "the owner kept the deleted database's committer");
+
+    let resp = crate::common::admin_post(
+        a_addr,
+        "/admin/create-db",
+        serde_json::json!({ "name": db }),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "recreate");
+    a.realtime
+        .committers
+        .push_schema(&db, items_schema(false))
+        .await?;
+    a.realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![Step::Schedule {
+                    when: rtdb_server::protocol::ScheduleWhen::AfterMs { ms: 1 },
+                    txn: Box::new(insert_item("fired")),
+                    external: None,
+                }],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let fired = crate::common::wait_until(RETRY_DEADLINE, || async {
+        sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM \"db_{db}\".\"t_items\""
+        )))
+        .fetch_one(&a.pool)
+        .await
+        .is_ok_and(|(n,)| n == 1)
+    })
+    .await;
+    assert!(fired, "the job never fired in the recreated database");
+    cluster.shutdown().await;
+    Ok(())
+}

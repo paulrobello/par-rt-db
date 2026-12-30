@@ -264,6 +264,9 @@ fn spawn_listeners(
         background.spawn(notify::run_schema_listener(
             pool.clone(),
             schemas.clone(),
+            deps.subs.clone(),
+            committers.clone(),
+            deps.quotas.clone(),
             deps.instance_id.clone(),
             deps.metrics.clone(),
         ));

@@ -138,7 +138,8 @@ pub const WRITE_SET_CHANNEL: &str = "rtdb_write_sets";
 /// (ARC-004). After a replica pushes, migrates, restores, imports or clones a
 /// schema, it publishes `{"i": instance_id, "db": db}` here so every OTHER
 /// replica invalidates its in-memory [`crate::db::SchemaCache`] entry; the next
-/// read reloads from Postgres.
+/// read reloads from Postgres. A delete-db adds `"dropped": true`, and every
+/// other replica then evicts all its in-memory state for that database.
 /// /// Server-internal payload — not part of the wire protocol.
 pub const SCHEMA_CHANNEL: &str = "rtdb_schema";
 
@@ -408,6 +409,20 @@ pub async fn publish_write_set(pool: &PgPool, instance_id: &str, db: &str, write
     }
 }
 
+/// Publish that `db` was deleted (multi-instance only), best-effort: the
+/// scheduler's own "database removed" exit covers a lost notification.
+pub async fn publish_db_dropped(pool: &PgPool, instance_id: &str, db: &str) {
+    let payload = serde_json::json!({ "i": instance_id, "db": db, "dropped": true }).to_string();
+    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(SCHEMA_CHANNEL)
+        .bind(&payload)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(db = %db, error = %e, "notify: db-dropped pg_notify failed (best-effort)");
+    }
+}
+
 /// Publish a schema-changed notification (ARC-004), best-effort. Called after a
 /// successful `schemas.put` on push, restore, migrate, import and clone
 /// (multi-instance only). Receivers self-dedupe by `instance_id` — the publisher already put
@@ -551,10 +566,15 @@ pub(crate) async fn run_pg_listener<H: ListenerHandler>(
 struct SchemaNotifyPayload {
     i: String,
     db: String,
+    #[serde(default)]
+    dropped: bool,
 }
 
 struct SchemaHandler {
     schemas: crate::db::SchemaCache,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    committers: crate::committer::Committers,
+    quotas: Arc<crate::quota::UsageCache>,
     own_instance_id: String,
 }
 
@@ -582,7 +602,15 @@ impl ListenerHandler for SchemaHandler {
         if payload.i == self.own_instance_id {
             return;
         }
-        self.schemas.invalidate(&payload.db).await;
+        if payload.dropped {
+            crate::ddl::evict_ensure_registry(&payload.db);
+            self.schemas.invalidate(&payload.db).await;
+            self.subs.drop_db(&payload.db).await;
+            self.committers.drop_db(&payload.db).await;
+            self.quotas.evict(&payload.db);
+        } else {
+            self.schemas.invalidate(&payload.db).await;
+        }
     }
 }
 
@@ -590,16 +618,24 @@ impl ListenerHandler for SchemaHandler {
 /// `AppState::new` only when `RTDB_MULTI_INSTANCE` is true. On a notification
 /// from ANOTHER instance it invalidates THIS replica's in-memory schema cache
 /// entry for that database; the next `schemas.get` reloads from Postgres. A
+/// `dropped` notification also evicts the subscriptions, committer and quota
+/// entry, the same eviction the deleting replica ran on itself. A
 /// reconnect drops the whole cache (see `SchemaHandler::on_connect`).
 /// Performs NO write and NO committer interaction.
 pub async fn run_schema_listener(
     pool: PgPool,
     schemas: crate::db::SchemaCache,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    committers: crate::committer::Committers,
+    quotas: Arc<crate::quota::UsageCache>,
     own_instance_id: String,
     metrics: Arc<Metrics>,
 ) {
     let handler = SchemaHandler {
         schemas,
+        subs,
+        committers,
+        quotas,
         own_instance_id: own_instance_id.clone(),
     };
     run_pg_listener(

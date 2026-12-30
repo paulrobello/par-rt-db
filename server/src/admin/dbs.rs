@@ -81,6 +81,11 @@ pub(super) async fn delete_db(
     state.schemas.invalidate(&body.name).await;
     state.realtime.subs.drop_db(&body.name).await;
     state.realtime.committers.drop_db(&body.name).await;
+    if state.config.multi_instance.enabled {
+        // The owner of this database may be another replica.
+        crate::notify::publish_db_dropped(&state.pool, &state.runtime.instance_id, &body.name)
+            .await;
+    }
     // ENH-011: drop the cached storage-usage entry so a future db that reuses
     // this name doesn't read a stale byte count from before the drop.
     state.limits.quotas.evict(&body.name);
