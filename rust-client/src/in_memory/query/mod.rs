@@ -663,17 +663,9 @@ impl InMemoryRtDbClient {
             .and_then(|ty| index_column_type(ty).ok())
             .map(|it| it.pg)
             .unwrap_or(PgType::Text);
-        // RT-014: an int64 field projects through the decimal-string wire
-        // convention (server `to_jsonb("col"::text)`), so values past 2^53
-        // keep precision as strings, and the ordering runs over the jsonb
-        // string projection — lexicographic on the string forms, not
-        // int64-numeric.
+        // RT-014: an int64 field projects as decimal strings, ordered and
+        // capped as numbers.
         let field_is_int64 = field_pg == PgType::Int64;
-        let sort_pg = if field_is_int64 {
-            PgType::Text
-        } else {
-            field_pg
-        };
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut values: Vec<Value> = Vec::new();
         for row in filtered {
@@ -691,7 +683,7 @@ impl InMemoryRtDbClient {
                 values.push(v);
             }
         }
-        values.sort_by(|a, b| compare_index_values(a, b, sort_pg));
+        values.sort_by(|a, b| compare_index_values(a, b, field_pg));
         let out: Vec<Value> = values.into_iter().take(MAX_TAKE).collect();
         Ok(Value::Array(out))
     }

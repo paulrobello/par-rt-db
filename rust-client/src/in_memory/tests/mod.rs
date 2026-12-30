@@ -32,6 +32,7 @@ mod relative_filter;
 mod scheduler;
 mod schema;
 mod search;
+mod server_parity;
 mod storage;
 mod subscribe;
 mod unique;
