@@ -164,6 +164,10 @@ export const MAX_FILTER_DEPTH = 32;
  * list is an unbounded query plan. */
 export const MAX_IN_VALUES = 1000;
 
+/** Cap on the values one filter holds in total, mirroring server
+ * `MAX_FILTER_BINDS`. */
+export const MAX_FILTER_BINDS = 60_000;
+
 /**
  * Structural validation of a `FilterExpr` against a table's declared fields,
  * mirroring server `query::compile_filter_node` / `field_lhs_and_bind`
@@ -186,6 +190,26 @@ export function validateFilter(
   allowRelativeTime = false,
 ): void {
   validateFilterAt(node, table, allowRelativeTime, 1);
+  if (countFilterValues(node) > MAX_FILTER_BINDS) {
+    throw new RtDbError("BAD_REQUEST", `filter: at most ${MAX_FILTER_BINDS} values in total`);
+  }
+}
+
+/** The values the server would bind for `node`. */
+function countFilterValues(node: FilterExpr): number {
+  switch (node.op) {
+    case "and":
+    case "or":
+      return node.exprs.reduce((n, e) => n + countFilterValues(e), 0);
+    case "not":
+      return countFilterValues(node.expr);
+    case "in":
+      return node.values.length;
+    case "exists":
+      return 0;
+    default:
+      return 1;
+  }
 }
 
 function validateFilterAt(

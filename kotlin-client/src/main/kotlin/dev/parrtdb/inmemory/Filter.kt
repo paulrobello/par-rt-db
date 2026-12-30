@@ -26,10 +26,29 @@ data class IndexedType(val pg: PgType, val nullable: Boolean)
  * Read-context structural validation of a FilterExpr against a table's declared fields.
  * `olderThan` is rejected here; only by-query step filters admit it ([validateByQueryFilter]).
  */
-fun validateFilterExpr(expr: FilterExpr, table: TableDef) = validateFilterExprAt(expr, table, false, 1)
+fun validateFilterExpr(expr: FilterExpr, table: TableDef) = validateWholeFilter(expr, table, false)
 
 /** The patchByQuery/deleteByQuery chokepoint, the one filter context that accepts `olderThan`. */
-fun validateByQueryFilter(expr: FilterExpr, table: TableDef) = validateFilterExprAt(expr, table, true, 1)
+fun validateByQueryFilter(expr: FilterExpr, table: TableDef) = validateWholeFilter(expr, table, true)
+
+/** Cap on the values one filter holds in total (server `MAX_FILTER_BINDS`). */
+private const val MAX_FILTER_BINDS = 60_000
+
+private fun validateWholeFilter(expr: FilterExpr, table: TableDef, allowRelativeTime: Boolean) {
+    validateFilterExprAt(expr, table, allowRelativeTime, 1)
+    if (countFilterValues(expr) > MAX_FILTER_BINDS) throw badRequest("filter: at most $MAX_FILTER_BINDS values in total")
+}
+
+/** The values the server would bind for [expr]. */
+private fun countFilterValues(expr: FilterExpr): Int =
+    when (expr) {
+        is FilterExpr.And -> expr.exprs.sumOf { countFilterValues(it) }
+        is FilterExpr.Or -> expr.exprs.sumOf { countFilterValues(it) }
+        is FilterExpr.Not -> countFilterValues(expr.expr)
+        is FilterExpr.In -> expr.values.size
+        is FilterExpr.Exists -> 0
+        else -> 1
+    }
 
 private fun leafOf(e: FilterExpr): Pair<String, JsonElement>? =
     when (e) {

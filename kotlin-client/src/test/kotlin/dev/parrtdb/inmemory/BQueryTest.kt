@@ -7,6 +7,7 @@ import dev.parrtdb.inmemory.BSupport.json
 import dev.parrtdb.inmemory.BSupport.put
 import dev.parrtdb.wire.AggregateOp
 import dev.parrtdb.wire.AggregateSpec
+import dev.parrtdb.wire.FilterExpr
 import dev.parrtdb.wire.GroupBy
 import dev.parrtdb.wire.LookupSpec
 import dev.parrtdb.wire.Order
@@ -258,5 +259,16 @@ class BQueryTest {
         val maxPrimitive = max as JsonPrimitive
         assertTrue(!maxPrimitive.isString)
         assertEquals(1e308, maxPrimitive.content.toDouble(), 0.0)
+    }
+
+    @Test
+    fun filterHoldsAtMost60000ValuesInTotal() {
+        val table = TableDef(fields = mapOf("n" to FieldType(kind = "number")))
+        val list = FilterExpr.In("n", List(1000) { JsonPrimitive(1) })
+        val atCap = FilterExpr.Or(List(60) { list })
+        validateFilterExpr(atCap, table)
+        val over = FilterExpr.Or(listOf(atCap, FilterExpr.Eq("n", JsonPrimitive(1))))
+        val error = assertFailsWith<RtDbException> { validateFilterExpr(over, table) }
+        assertTrue(error.message!!.contains("filter: at most 60000 values in total"))
     }
 }

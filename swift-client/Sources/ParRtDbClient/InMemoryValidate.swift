@@ -274,6 +274,29 @@ public func validateFilter(
     _ node: FilterExpr, _ table: TableDef, allowRelativeTime: Bool = false
 ) throws {
     try validateFilterAt(node, table, allowRelativeTime: allowRelativeTime, depth: 1)
+    if countFilterValues(node) > maxFilterBinds {
+        throw RtDbError(code: .badRequest, message: "filter: at most \(maxFilterBinds) values in total")
+    }
+}
+
+/// Cap on the values one filter holds in total. Mirrors server
+/// `MAX_FILTER_BINDS`.
+let maxFilterBinds = 60000
+
+/// The values the server would bind for `node`.
+private func countFilterValues(_ node: FilterExpr) -> Int {
+    switch node {
+    case let .and(exprs), let .or(exprs):
+        exprs.reduce(0) { $0 + countFilterValues($1) }
+    case let .not(expr):
+        countFilterValues(expr)
+    case let .inValues(_, values):
+        values.count
+    case .exists:
+        0
+    default:
+        1
+    }
 }
 
 /// SEC-007: hard ceiling on `and`/`or`/`not` nesting in a filter expression.

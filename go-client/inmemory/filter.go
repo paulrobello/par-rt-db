@@ -17,6 +17,10 @@ import (
 // filter::MAX_FILTER_DEPTH).
 const maxFilterDepth = 32
 
+// maxFilterBinds caps the values one filter holds in total (server
+// MAX_FILTER_BINDS).
+const maxFilterBinds = 60_000
+
 // maxInValues is the SEC-007 ceiling on an in list (server filter::MAX_IN_VALUES).
 const maxInValues = 1000
 
@@ -25,13 +29,50 @@ const maxInValues = 1000
 // execution-time-relative olderThan leaf; only by-query step filters admit
 // it). Call once before evaluating per row.
 func validateFilterExpr(expr wire.FilterExpr, table *TableDef) error {
-	return validateFilterExprAt(expr, table, false, 1)
+	return validateWholeFilter(expr, table, false)
 }
 
 // validateByQueryFilter is the patchByQuery/deleteByQuery chokepoint — the
 // one filter context that accepts olderThan.
 func validateByQueryFilter(expr wire.FilterExpr, table *TableDef) error {
-	return validateFilterExprAt(expr, table, true, 1)
+	return validateWholeFilter(expr, table, true)
+}
+
+func validateWholeFilter(expr wire.FilterExpr, table *TableDef, allowRelativeTime bool) error {
+	if err := validateFilterExprAt(expr, table, allowRelativeTime, 1); err != nil {
+		return err
+	}
+	if countFilterValues(expr) > maxFilterBinds {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"filter: at most "+strconv.Itoa(maxFilterBinds)+" values in total")
+	}
+	return nil
+}
+
+// countFilterValues is the values the server would bind for expr.
+func countFilterValues(expr wire.FilterExpr) int {
+	switch e := expr.(type) {
+	case wire.FilterAnd:
+		n := 0
+		for _, sub := range e.Exprs {
+			n += countFilterValues(sub)
+		}
+		return n
+	case wire.FilterOr:
+		n := 0
+		for _, sub := range e.Exprs {
+			n += countFilterValues(sub)
+		}
+		return n
+	case wire.FilterNot:
+		return countFilterValues(e.Expr)
+	case wire.FilterIn:
+		return len(e.Values)
+	case wire.FilterExists:
+		return 0
+	default:
+		return 1
+	}
 }
 
 func validateFilterExprAt(expr wire.FilterExpr, table *TableDef, allowRelativeTime bool, depth int) error {

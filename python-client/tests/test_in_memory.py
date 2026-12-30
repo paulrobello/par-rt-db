@@ -4502,3 +4502,13 @@ def test_literal_does_not_accept_the_other_json_kind(literal: Any, other: Any) -
         client.mutate(Mutation.builder().insert("t", {"v": literal}).build())
         with pytest.raises(RtDbError):
             client.mutate(Mutation.builder().insert("t", {"v": other}).build())
+
+
+def test_filter_holds_at_most_60000_values_in_total() -> None:
+    client = InMemoryRtDbClient()
+    client.push_schema(SchemaDef.model_validate({"tables": {"t": {"fields": {"n": {"type": "number"}}}}}))
+    at_cap = {"op": "or", "exprs": [{"op": "in", "field": "n", "values": [1] * 1000}] * 60}
+    client.run_query(Query.model_validate({"table": "t", "filter": at_cap}))
+    over = {"op": "or", "exprs": [at_cap, {"op": "eq", "field": "n", "value": 1}]}
+    with pytest.raises(RtDbError, match="filter: at most 60000 values in total"):
+        client.run_query(Query.model_validate({"table": "t", "filter": over}))

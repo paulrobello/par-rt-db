@@ -518,3 +518,24 @@ func TestAggregateInt64GroupKeysAreDecimalStrings(t *testing.T) {
 		t.Fatalf("wire-v2 int64 group key must be a decimal string: %v", arr[0])
 	}
 }
+
+func TestFilterHoldsAtMost60000ValuesInTotal(t *testing.T) {
+	table := &TableDef{Fields: map[string]FieldType{"n": {Kind: "number"}}}
+	values := make([]wire.JSONValue, 1000)
+	for i := range values {
+		values[i] = wire.Number("1")
+	}
+	exprs := make([]wire.FilterExpr, 60)
+	for i := range exprs {
+		exprs[i] = wire.FilterIn{Field: "n", Values: values}
+	}
+	atCap := wire.FilterOr{Exprs: exprs}
+	if err := validateFilterExpr(atCap, table); err != nil {
+		t.Fatalf("at the cap: %v", err)
+	}
+	over := wire.FilterOr{Exprs: []wire.FilterExpr{atCap, wire.FilterEq{Field: "n", Value: wire.Number("1")}}}
+	err := validateFilterExpr(over, table)
+	if err == nil || !strings.Contains(err.Error(), "filter: at most 60000 values in total") {
+		t.Fatalf("over the cap: %v", err)
+	}
+}

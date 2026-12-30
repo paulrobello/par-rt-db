@@ -4591,3 +4591,14 @@ describe("InMemoryRtDbClient — server-compatible index values", () => {
     await expect(after).resolves.toBe(1);
   });
 });
+
+describe("validateFilter: total value cap", () => {
+  it("accepts 60000 values and refuses one more", () => {
+    const table = { fields: { n: { type: "number" as const } }, indexes: [] };
+    const list = { op: "in" as const, field: "n", values: Array<number>(1000).fill(1) };
+    const atCap = { op: "or" as const, exprs: Array(60).fill(list) };
+    expect(() => validateFilter(atCap, table)).not.toThrow();
+    const over = { op: "or" as const, exprs: [atCap, { op: "eq" as const, field: "n", value: 1 }] };
+    expect(() => validateFilter(over, table)).toThrowError("filter: at most 60000 values in total");
+  });
+});

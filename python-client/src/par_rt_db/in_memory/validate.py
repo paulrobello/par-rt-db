@@ -36,6 +36,10 @@ from ..wire import (
 # the top-level expr and increments for each child of And/Or/Not.
 MAX_FILTER_DEPTH = 32
 
+# Cap on the values one filter holds in total. Mirrors server
+# ``MAX_FILTER_BINDS``.
+MAX_FILTER_BINDS = 60_000
+
 # SEC-007: hard ceiling on `in` list length. Mirrors server
 # `schema/filter.rs::MAX_IN_VALUES`.
 MAX_IN_VALUES = 1000
@@ -55,6 +59,25 @@ def _validate_filter(
     ``compile_scan_where``); every read-path caller keeps the default, which
     rejects it there."""
     _validate_filter_at(expr, table_def, allow_relative_time=allow_relative_time, depth=1)
+    if _count_filter_values(expr) > MAX_FILTER_BINDS:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST, f"filter: at most {MAX_FILTER_BINDS} values in total"
+        )
+
+
+def _count_filter_values(expr: FilterExpr) -> int:
+    """The values the server would bind for ``expr``."""
+    match expr:
+        case _FilterAnd(exprs=exprs) | _FilterOr(exprs=exprs):
+            return sum(_count_filter_values(e) for e in exprs)
+        case _FilterNot(expr=inner):
+            return _count_filter_values(inner)
+        case _FilterIn(values=values):
+            return len(values)
+        case _FilterExists():
+            return 0
+        case _:
+            return 1
 
 
 def _validate_filter_at(
