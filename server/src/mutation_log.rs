@@ -251,7 +251,7 @@ pub async fn store_on(
     validate_db_name(db)?;
     let schema = pg_schema(db);
     let now = now_ms();
-    let expires_at = now + ttl_ms;
+    let expires_at = now.saturating_add(ttl_ms);
     let value = serde_json::to_value(results).map_err(|err| {
         tracing::error!(error = %err, db, mut_id, "failed to serialize mutation result for caching");
         RtDbError::internal("failed to cache mutation result")
@@ -296,7 +296,7 @@ pub async fn store(
 ) -> Result<(), RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
-    let expires_at = now_ms() + ttl_ms;
+    let expires_at = now_ms().saturating_add(ttl_ms);
     let value = serde_json::to_value(results).map_err(|err| {
         tracing::error!(error = %err, db, mut_id, "failed to serialize mutation result for caching");
         RtDbError::internal("failed to cache mutation result")
