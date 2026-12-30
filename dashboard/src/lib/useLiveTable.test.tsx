@@ -29,7 +29,9 @@ const mocks = vi.hoisted(() => {
   } = { method: "oauth", connection: "closed", ops: [] };
   const rtDbClientInstance = {
     connect: connectSpy,
-    subscribe: vi.fn((_q: unknown, _cb: (v: unknown[]) => void) => unsubSpy),
+    subscribe: vi.fn(
+      (_q: unknown, _cb: (v: unknown[]) => void, _onError?: (e: unknown) => void) => unsubSpy,
+    ),
     close: closeSpy,
   };
   // Stable identity so the hook's polling effect (which depends on `admin`)
@@ -247,5 +249,26 @@ describe("useLiveTable op dedup by {feedEpoch, seq}", () => {
     const restarted = op("items", 1, "e2");
     expect(await step([restarted, op("items", 9)])).toBe(1);
     expect(await step([op("x", 2, "e2"), restarted, op("items", 9)])).toBe(0);
+  });
+});
+
+describe("useLiveTable refused subscription (OAuth)", () => {
+  beforeEach(() => {
+    mocks.box.method = "oauth";
+    mocks.rtDbClientInstance.subscribe.mockClear();
+  });
+
+  it("shows the refusal and stops loading, and a later value clears it", () => {
+    const { result } = renderHook(() => useLiveTable("db1", "items", "asc", 10));
+    const [, onValue, onError] = mocks.rtDbClientInstance.subscribe.mock.calls[0];
+    act(() => {
+      onError?.(Object.assign(new Error("result too large"), { code: "PAYLOAD_TOO_LARGE" }));
+    });
+    expect(result.current.error).toContain("result too large");
+    expect(result.current.loading).toBe(false);
+    act(() => {
+      onValue([]);
+    });
+    expect(result.current.error).toBeNull();
   });
 });

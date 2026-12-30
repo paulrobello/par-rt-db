@@ -64,11 +64,19 @@ export function useLiveTable(
         db,
       });
       rtdb.connect();
-      const unsub = rtdb.subscribe<Doc[]>({ json: query }, (value) => {
-        setDocs(value);
-        setLoading(false);
-        setError(null);
-      });
+      const unsub = rtdb.subscribe<Doc[]>(
+        { json: query },
+        (value) => {
+          setDocs(value);
+          setLoading(false);
+          setError(null);
+        },
+        // Only a refusal that ends the subscription arrives here.
+        (e) => {
+          setError(toErrorMessage(e));
+          setLoading(false);
+        },
+      );
       refresh.current = async () => {
         /* /sync pushes automatically; no manual refresh needed */
       };
