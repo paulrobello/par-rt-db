@@ -125,6 +125,18 @@ MAX_EVERY_MS = 365 * 24 * 60 * 60 * 1000
 #: the server's ``deliver_signal`` uses.
 MAX_SIGNAL_PAYLOAD_BYTES = 64 * 1024
 
+#: Nesting cap on a signal payload (mirrors
+#: ``server/src/workflows.rs::MAX_SIGNAL_PAYLOAD_DEPTH``).
+MAX_SIGNAL_PAYLOAD_DEPTH = 100
+
+
+def _nests_deeper_than(value: Any, limit: int) -> bool:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if not isinstance(value, (list, tuple)):
+        return False
+    return limit == 0 or any(_nests_deeper_than(inner, limit - 1) for inner in value)
+
 
 def _json_structurally_equal(left: Any, right: Any) -> bool:
     if isinstance(left, bool) or isinstance(right, bool):

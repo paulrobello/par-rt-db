@@ -939,3 +939,28 @@ describe("InMemoryRtDbClient awaitSignal steps", () => {
     expect(parked?.sleepUntil).toBe(BASE + 15_000);
   });
 });
+
+describe("InMemoryRtDbClient signal payload depth", () => {
+  const nested = (depth: number): unknown => (depth === 0 ? 1 : [nested(depth - 1)]);
+  const gated = { name: "deep", steps: [{ awaitSignal: { name: "approve" } }] };
+
+  async function parked() {
+    const { c } = newEngine();
+    const { id } = await c.startWorkflow(gated);
+    c.tick();
+    return { c, id };
+  }
+
+  it("accepts a payload nested 100 levels", async () => {
+    const { c, id } = await parked();
+    expect(await c.signalWorkflow(id, "approve", nested(100))).toBe(true);
+  });
+
+  it("refuses a payload nested 101 levels", async () => {
+    const { c, id } = await parked();
+    await expect(c.signalWorkflow(id, "approve", { a: nested(100) })).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: "signal payload is nested deeper than 100 levels",
+    });
+  });
+});

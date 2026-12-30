@@ -774,6 +774,7 @@ public final class InMemoryRtDbClient: MigrationStore {
     /// stays exclusively the no-signal state).
     public func signalWorkflow(_ id: String, name: String, payload: JSONValue? = nil) throws {
         if let payload {
+            try checkSignalPayloadDepth(payload)
             let encoded = try JSONEncoder().encode(payload)
             if encoded.count > InMemoryLimits.maxSignalPayloadBytes {
                 throw RtDbError(

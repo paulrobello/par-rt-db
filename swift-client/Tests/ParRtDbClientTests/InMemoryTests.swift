@@ -177,6 +177,16 @@ struct InMemoryTests {
         #expect(descendingDocs.map(\.objectValue?["title"]) == [.string("a"), .string("c"), .string("b")])
     }
 
+    // MARK: signal payload depth
+
+    @Test func signalPayloadDepthIsCappedAt100Levels() throws {
+        func nested(_ depth: Int) -> JSONValue {
+            (0..<depth).reduce(.int(1)) { inner, _ in .array([inner]) }
+        }
+        #expect(throws: Never.self) { try checkSignalPayloadDepth(nested(100)) }
+        #expect(throws: RtDbError.self) { try checkSignalPayloadDepth(nested(101)) }
+    }
+
     // MARK: vectorSearch system fields
 
     @Test func vectorSearchHitsCarrySystemFields() throws {

@@ -37,6 +37,9 @@ public enum InMemoryLimits {
     /// `workflows::MAX_SIGNAL_PAYLOAD_BYTES`), enforced on delivery so every
     /// surface gets the same bound.
     static let maxSignalPayloadBytes = 64 * 1024
+    /// Nesting cap on a signal payload (server
+    /// `workflows::MAX_SIGNAL_PAYLOAD_DEPTH`).
+    static let maxSignalPayloadDepth = 100
     /// SEC-007: hard ceiling on `search.query`'s UTF-8 byte length (server
     /// `search::MAX_SEARCH_QUERY_BYTES`), enforced right after the
     /// not-empty check.
@@ -175,6 +178,25 @@ func checkIdempotencyKeyLength(_ key: String?) throws {
         throw RtDbError(
             code: .badRequest,
             message: "idempotencyKey exceeds the maximum of \(InMemoryLimits.maxIdempotencyKeyBytes) bytes"
+        )
+    }
+}
+
+private func nestsDeeper(_ value: JSONValue, than limit: Int) -> Bool {
+    let children: [JSONValue]
+    switch value {
+    case let .array(items): children = items
+    case let .object(map): children = Array(map.values)
+    default: return false
+    }
+    return limit == 0 || children.contains { nestsDeeper($0, than: limit - 1) }
+}
+
+func checkSignalPayloadDepth(_ payload: JSONValue) throws {
+    if nestsDeeper(payload, than: InMemoryLimits.maxSignalPayloadDepth) {
+        throw RtDbError(
+            code: .badRequest,
+            message: "signal payload is nested deeper than \(InMemoryLimits.maxSignalPayloadDepth) levels"
         )
     }
 }

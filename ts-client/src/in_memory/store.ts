@@ -87,6 +87,8 @@ import {
   dueAtFor,
   MAX_EVERY_MS,
   MAX_SIGNAL_PAYLOAD_BYTES,
+  MAX_SIGNAL_PAYLOAD_DEPTH,
+  nestsDeeperThan,
   MAX_STEPS,
   type ScheduledJob,
   toScheduleInfo,
@@ -810,6 +812,12 @@ export class InMemoryRtDbClient {
    * a delivery (undefined stays exclusively the no-signal state). */
   async signalWorkflow(id: string, name: string, payload?: unknown): Promise<boolean> {
     if (payload !== undefined) {
+      if (nestsDeeperThan(payload, MAX_SIGNAL_PAYLOAD_DEPTH)) {
+        throw new RtDbError(
+          "BAD_REQUEST",
+          `signal payload is nested deeper than ${MAX_SIGNAL_PAYLOAD_DEPTH} levels`,
+        );
+      }
       const size = new TextEncoder().encode(JSON.stringify(payload)).length;
       if (size > MAX_SIGNAL_PAYLOAD_BYTES) {
         throw new RtDbError(

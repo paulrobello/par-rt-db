@@ -3947,6 +3947,24 @@ def _wf_signal_error(c: Any, wid: str, name: str) -> RtDbError:
     return ei.value
 
 
+def _nested(depth: int) -> Any:
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_signal_payload_depth_is_capped_at_100_levels() -> None:
+    c, _clock = _new_clock_client()
+    wid = c.start_workflow(_wf("deep", [_wf_wait_step("approve")]))
+    c.tick()
+    with pytest.raises(RtDbError) as ei:
+        c.signal_workflow(wid, "approve", {"a": _nested(100)})
+    assert ei.value.code is ErrorCode.BAD_REQUEST
+    assert ei.value.message == "signal payload is nested deeper than 100 levels"
+    assert c.signal_workflow(wid, "approve", _nested(100)) is True
+
+
 def test_await_signal_parks_delivers_and_advances_with_payload() -> None:
     c, clock = _new_clock_client()
     wid = c.start_workflow(
