@@ -529,11 +529,27 @@ function docToNumber(docVal: unknown): number | null {
   return null;
 }
 
+/** String order by code point, which is UTF-8 byte order: the server's `C`
+ *  collation. `<` orders by UTF-16 unit and puts U+20000 before U+FFEE. */
+export function compareStrings(a: string, b: string): number {
+  let i = 0;
+  while (i < a.length && i < b.length && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  if (i === a.length || i === b.length) return Math.sign(a.length - b.length);
+  // Equal prefix: a difference in a low surrogate has the same high surrogate on
+  // both sides, so codePointAt at `i` still orders correctly.
+  return Math.sign((a.codePointAt(i) as number) - (b.codePointAt(i) as number));
+}
+
 function compareValues(
   op: FilterLeafOp,
   lhs: string | number | boolean | bigint,
   rhs: string | number | boolean | bigint,
 ): boolean {
+  if (typeof lhs === "string" && typeof rhs === "string") {
+    const order = compareStrings(lhs, rhs);
+    lhs = order;
+    rhs = 0;
+  }
   switch (op) {
     case "eq":
       return lhs === rhs;

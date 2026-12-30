@@ -34,6 +34,7 @@ import { QUERY_COMBO_RULES, type QueryComboClause } from "./query-combinations.j
 import type { StoredRow } from "./store.js";
 import {
   coerceIndexValue,
+  compareStrings,
   evalFilterExpr,
   type FieldMap,
   indexColumnType,
@@ -191,8 +192,11 @@ function compareIndexValues(a: unknown, b: unknown, pg?: PgType): number {
     }
     return 0;
   }
-  const av = a as number | string;
-  const bv = b as number | string;
+  if (typeof a === "string" && typeof b === "string") {
+    return compareStrings(a, b);
+  }
+  const av = a as number;
+  const bv = b as number;
   if (av < bv) {
     return -1;
   }
