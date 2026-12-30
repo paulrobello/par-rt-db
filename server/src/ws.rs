@@ -554,6 +554,11 @@ impl ConnRateLimiter {
     }
 }
 
+/// The answer to a connection that passed [`ConnRateLimiter`]'s window.
+fn rate_limit_exceeded() -> RtDbError {
+    RtDbError::bad_request("rate limit exceeded")
+}
+
 /// Drives one WebSocket connection end to end: auth handshake, then a single
 /// `tokio::select!` loop serializing inbound frames, outbound channel
 /// messages, and liveness pings through one socket handle (no read/write
@@ -574,7 +579,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
         live_bytes: Arc::new(AtomicU64::new(0)),
     });
 
-    let Some((principal, db, protocol_version)) = authenticate(&mut socket, &state, &headers).await
+    let mut rate_limiter = ConnRateLimiter::new();
+    let Some((principal, db, protocol_version)) =
+        authenticate(&mut socket, &state, &headers, &mut rate_limiter).await
     else {
         return;
     };
@@ -615,8 +622,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
     }
 
     let feeds = ws_feed::new_registry();
-    let mut rate_limiter = ConnRateLimiter::new();
     let mut last_activity = Instant::now();
+    // Set while a liveness ping of ours is unanswered. Only that pong counts as
+    // activity among control frames, so unsolicited ones cannot keep a
+    // connection alive.
+    let mut awaiting_pong = false;
     let mut ping_timer = interval(PING_INTERVAL);
     ping_timer.tick().await; // interval's first tick fires immediately; skip it
     // Set once a terminal frame is queued: the loop then only drains the
@@ -646,10 +656,19 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                          }
                          _ => break,
                      };
-                     last_activity = Instant::now();
+                     match &msg {
+                         Message::Ping(_) => {}
+                         Message::Pong(_) if !std::mem::take(&mut awaiting_pong) => {}
+                         _ => last_activity = Instant::now(),
+                     }
                      match msg {
                          Message::Close(_) => break,
-                         Message::Ping(_) | Message::Pong(_) => {}
+                         Message::Ping(_) | Message::Pong(_) => {
+                             if rate_limiter.hit(Instant::now()) {
+                                 terminate(&outbound, rate_limit_exceeded());
+                                 closing = true;
+                             }
+                         }
                          Message::Binary(_) => {
                              terminate(
                                  &outbound,
@@ -722,7 +741,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
                              closing = true;
                          }
                          Ok(_) if socket.send(Message::Ping(Bytes::new())).await.is_err() => break,
-                         Ok(_) => {}
+                         Ok(_) => awaiting_pong = true,
                      }
                  }
                  // RT-038: graceful shutdown. The socket answers `1001 Going
@@ -751,7 +770,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, headers: Hea
 }
 
 /// Waits up to `AUTH_TIMEOUT` (in total, across any leading `Ping`/`Pong`
-/// frames — a client that opens with a keepalive isn't penalized) for the
+/// frames — a client that opens with a keepalive isn't penalized, though each
+/// one counts against `rate_limiter`) for the
 /// first data frame and requires it to be a valid `Auth` message; any other
 /// outcome (timeout, wrong message, bad frame) sends `AuthErr` and closes.
 /// Returns the resolved principal, the authorized database name, and the
@@ -766,6 +786,7 @@ async fn authenticate(
     socket: &mut WebSocket,
     state: &Arc<AppState>,
     headers: &HeaderMap,
+    rate_limiter: &mut ConnRateLimiter,
 ) -> Option<(Principal, String, Option<u32>)> {
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let text = loop {
@@ -774,7 +795,13 @@ async fn authenticate(
             res = tokio::time::timeout(remaining, socket.recv()) => match res {
                 Ok(Some(Ok(Message::Text(text)))) => break text,
                 Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
-                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                    if rate_limiter.hit(Instant::now()) {
+                        reject_handshake(socket, rate_limit_exceeded()).await;
+                        return None;
+                    }
+                    continue;
+                }
                 Ok(Some(Ok(Message::Binary(_)))) => {
                     reject_handshake(
                         socket,
@@ -964,7 +991,7 @@ async fn handle_text_frame(
     }
 
     if rate_limiter.hit(Instant::now()) {
-        terminate(fctx.out_tx, RtDbError::bad_request("rate limit exceeded"));
+        terminate(fctx.out_tx, rate_limit_exceeded());
         return true;
     }
 
