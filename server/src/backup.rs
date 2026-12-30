@@ -152,13 +152,14 @@ fn parse_pg_env(database_url: &str) -> Result<PgEnv, RtDbError> {
         let value = value.into_owned();
         match &*key {
             // sqlx prefers a socket directory over any host name, in either order.
-            "host" | "hostaddr" => {
+            "host" => {
                 let on_socket = pg.host.as_deref().is_some_and(|h| h.starts_with('/'));
                 if value.starts_with('/') || !on_socket {
-                    pg.hostaddr = (key == "hostaddr").then(|| value.clone());
                     pg.host = Some(value);
                 }
             }
+            // Where to connect; `host` still names the server for TLS.
+            "hostaddr" => pg.hostaddr = Some(value),
             "port" => {
                 pg.port = Some(
                     value
@@ -187,6 +188,10 @@ fn parse_pg_env(database_url: &str) -> Result<PgEnv, RtDbError> {
                 }
             }
         }
+    }
+    // sqlx ignores hostaddr on a socket; libpq would connect to it over TCP.
+    if pg.host.as_deref().is_some_and(|h| h.starts_with('/')) {
+        pg.hostaddr = None;
     }
     Ok(pg)
 }
@@ -822,7 +827,7 @@ mod tests {
         assert_eq!(
             aliased,
             env_of(&[
-                ("PGHOST", "10.0.0.1"),
+                ("PGHOST", "h"),
                 ("PGHOSTADDR", "10.0.0.1"),
                 ("PGDATABASE", "d"),
                 ("PGSSLMODE", "require"),
@@ -832,6 +837,40 @@ mod tests {
             ])
         );
         assert_eq!(child_env("postgres://[::1]/d")["PGHOST"], "::1");
+    }
+
+    // `host` names the server the certificate is verified against; `hostaddr`
+    // only says where to connect.
+    #[test]
+    fn parse_pg_env_keeps_hostaddr_beside_the_host() {
+        for url in [
+            "postgres://db.example/d?sslmode=verify-full&hostaddr=10.0.0.1",
+            "postgres:///d?host=db.example&hostaddr=10.0.0.1&sslmode=verify-full",
+            "postgres:///d?hostaddr=10.0.0.1&host=db.example&sslmode=verify-full",
+        ] {
+            assert_eq!(
+                child_env(url),
+                env_of(&[
+                    ("PGHOST", "db.example"),
+                    ("PGHOSTADDR", "10.0.0.1"),
+                    ("PGDATABASE", "d"),
+                    ("PGSSLMODE", "verify-full"),
+                ]),
+                "{url}"
+            );
+        }
+        // libpq would connect over TCP to hostaddr; sqlx stays on the socket.
+        for url in [
+            "postgres:///d?host=/var/run/pg&hostaddr=10.0.0.1",
+            "postgres:///d?hostaddr=10.0.0.1&host=/var/run/pg",
+            "postgres://%2Fvar%2Frun%2Fpg/d?hostaddr=10.0.0.1",
+        ] {
+            assert_eq!(
+                child_env(url),
+                env_of(&[("PGHOST", "/var/run/pg"), ("PGDATABASE", "d")]),
+                "{url}"
+            );
+        }
     }
 
     #[test]
