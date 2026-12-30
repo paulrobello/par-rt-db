@@ -9,6 +9,18 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// A read whose client went away closes its connection (`query::ReadConn`), but
+/// Postgres only looks while a statement runs when asked to. Not every platform
+/// can, so a refusal is logged and the connection is used as it is.
+async fn stop_statements_of_gone_clients(conn: &mut sqlx::PgConnection) {
+    let set = sqlx::query("SET client_connection_check_interval = '1s'")
+        .execute(conn)
+        .await;
+    if let Err(err) = set {
+        tracing::warn!(error = %err, "failed to set client_connection_check_interval");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Config is parsed BEFORE the tracing subscriber is installed so the
@@ -81,6 +93,12 @@ async fn main() {
         // is long enough to ride out a brief fan-out spike, short enough that
         // a saturated pool surfaces a diagnosable error to the client.
         .acquire_timeout(std::time::Duration::from_secs(10))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                stop_statements_of_gone_clients(conn).await;
+                Ok(())
+            })
+        })
         .connect(&config.database_url)
         .await
         .unwrap_or_else(|err| {

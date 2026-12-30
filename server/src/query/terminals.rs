@@ -5,6 +5,7 @@
 //! execute tails share one bind loop. Keep the compile path and the execute
 //! path rejecting the same shapes for the same reasons (see `compile_query`).
 
+use super::ReadConn;
 use sqlx::PgPool;
 
 use super::collect_filter_warnings;
@@ -492,7 +493,10 @@ pub(crate) async fn execute_count_terminal(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let count = query.fetch_one(pool).await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = query.fetch_one(&mut *conn).await;
+    conn.finish();
+    let count = fetched?;
     Ok(QueryResult::Count(count))
 }
 
@@ -593,7 +597,10 @@ pub(crate) async fn execute_distinct_terminal(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let rows = query.fetch_all(pool).await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = query.fetch_all(&mut *conn).await;
+    conn.finish();
+    let rows = fetched?;
     let values: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|(v,)| v.unwrap_or(serde_json::Value::Null))
@@ -1156,7 +1163,10 @@ pub(crate) async fn execute_aggregate_terminal(
                     EqBind::I64(v) => query.bind(v),
                 };
             }
-            let mut rows = query.fetch_all(pool).await?;
+            let mut conn = ReadConn::acquire(pool).await?;
+            let fetched = query.fetch_all(&mut *conn).await;
+            conn.finish();
+            let mut rows = fetched?;
             let truncated = rows.len() > MAX_TAKE as usize;
             rows.truncate(MAX_TAKE as usize);
             let groups: Vec<AggregateGroup> = rows
@@ -1186,7 +1196,10 @@ pub(crate) async fn execute_aggregate_terminal(
                     EqBind::I64(v) => query.bind(v),
                 };
             }
-            let (v,) = query.fetch_one(pool).await?;
+            let mut conn = ReadConn::acquire(pool).await?;
+            let fetched = query.fetch_one(&mut *conn).await;
+            conn.finish();
+            let (v,) = fetched?;
             Ok(QueryResult::Aggregate(v))
         }
         "aggregate_multi" => {
@@ -1199,7 +1212,10 @@ pub(crate) async fn execute_aggregate_terminal(
                     EqBind::I64(v) => query.bind(v),
                 };
             }
-            let (v,) = query.fetch_one(pool).await?;
+            let mut conn = ReadConn::acquire(pool).await?;
+            let fetched = query.fetch_one(&mut *conn).await;
+            conn.finish();
+            let (v,) = fetched?;
             Ok(QueryResult::AggregateMulti(v))
         }
         // Each row is one jsonb array `[k1, …, kn, {alias: value, …}]` (see
@@ -1216,7 +1232,10 @@ pub(crate) async fn execute_aggregate_terminal(
                     EqBind::I64(v) => query.bind(v),
                 };
             }
-            let mut rows = query.fetch_all(pool).await?;
+            let mut conn = ReadConn::acquire(pool).await?;
+            let fetched = query.fetch_all(&mut *conn).await;
+            conn.finish();
+            let mut rows = fetched?;
             let truncated = rows.len() > MAX_TAKE as usize;
             rows.truncate(MAX_TAKE as usize);
             let mut groups = Vec::with_capacity(rows.len());
@@ -1419,7 +1438,10 @@ pub(crate) async fn execute_paginate_terminal(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let mut rows = query.fetch_all(pool).await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = query.fetch_all(&mut *conn).await;
+    conn.finish();
+    let mut rows = fetched?;
 
     let has_next = rows.len() > num_items as usize;
     if has_next {
@@ -1584,7 +1606,10 @@ pub(crate) async fn execute_collect_terminal(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let mut rows = query.fetch_all(pool).await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = query.fetch_all(&mut *conn).await;
+    conn.finish();
+    let mut rows = fetched?;
 
     if terminal == "unique" {
         if rows.len() > 1 {

@@ -3,6 +3,8 @@
 //! borrow-only ctx structs those terminals (and `point_read`) thread through.
 //! ARC-203 mechanical split of the former `query.rs`.
 
+use super::ReadConn;
+use sqlx::Connection;
 use sqlx::PgPool;
 
 use super::MAX_TAKE;
@@ -542,7 +544,10 @@ pub(crate) async fn execute_search(
                 EqBind::I64(v) => query.bind(v),
             };
         }
-        let rows = query.fetch_all(pool).await?;
+        let mut conn = ReadConn::acquire(pool).await?;
+        let fetched = query.fetch_all(&mut *conn).await;
+        conn.finish();
+        let rows = fetched?;
         let docs = rows
             .into_iter()
             .map(|(id, doc, created_at, version, snippet_text)| {
@@ -563,7 +568,10 @@ pub(crate) async fn execute_search(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let rows = query.fetch_all(pool).await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = query.fetch_all(&mut *conn).await;
+    conn.finish();
+    let rows = fetched?;
     let docs = rows
         .into_iter()
         .map(|(id, doc, created_at, version)| merge_doc(id, doc, created_at, version))
@@ -821,10 +829,17 @@ pub(crate) async fn execute_vector_search(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let mut tx = pool.begin().await?;
-    set_hnsw_scan(&mut tx, limit).await?;
-    let rows = query.fetch_all(&mut *tx).await?;
-    tx.commit().await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = async {
+        let mut tx = conn.begin().await?;
+        set_hnsw_scan(&mut tx, limit).await?;
+        let rows = query.fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(rows)
+    }
+    .await;
+    conn.finish();
+    let rows = fetched?;
     let docs = rows
         .into_iter()
         .map(|(id, doc, created_at, version)| merge_doc(id, doc, created_at, version))
@@ -1117,7 +1132,10 @@ pub(crate) async fn execute_hybrid_search(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let rows = query.fetch_all(pool).await?;
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = query.fetch_all(&mut *conn).await;
+    conn.finish();
+    let rows = fetched?;
     let docs = rows
         .into_iter()
         .map(|(id, doc, created_at, version)| merge_doc(id, doc, created_at, version))
@@ -1163,51 +1181,60 @@ pub(crate) async fn execute_ranked_paginated(
     // present only for `search` with `snippet: true`, so the two row shapes are
     // fetched separately and normalized to one tuple.
     type RankedRow = (String, serde_json::Value, i64, i64, Option<String>, f64);
-    let mut tx = pool.begin().await?;
-    if let Some(limit) = ann_limit {
-        set_hnsw_scan(&mut tx, limit).await?;
-    }
-    let mut rows: Vec<RankedRow> = if snippet {
-        let mut query = sqlx::query_as::<_, (String, serde_json::Value, i64, i64, String, f64)>(
-            sqlx::AssertSqlSafe(sql),
-        );
-        for bind in binds {
-            query = match bind {
-                EqBind::Text(v) => query.bind(v),
-                EqBind::Num(v) => query.bind(v),
-                EqBind::Bool(v) => query.bind(v),
-                EqBind::I64(v) => query.bind(v),
-            };
+    let mut conn = ReadConn::acquire(pool).await?;
+    let fetched = async {
+        let mut tx = conn.begin().await?;
+        if let Some(limit) = ann_limit {
+            set_hnsw_scan(&mut tx, limit).await?;
         }
-        query
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|(id, doc, created_at, version, snip, rank)| {
-                (id, doc, created_at, version, Some(snip), rank)
-            })
-            .collect()
-    } else {
-        let mut query = sqlx::query_as::<_, (String, serde_json::Value, i64, i64, f64)>(
-            sqlx::AssertSqlSafe(sql),
-        );
-        for bind in binds {
-            query = match bind {
-                EqBind::Text(v) => query.bind(v),
-                EqBind::Num(v) => query.bind(v),
-                EqBind::Bool(v) => query.bind(v),
-                EqBind::I64(v) => query.bind(v),
-            };
-        }
-        query
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|(id, doc, created_at, version, rank)| (id, doc, created_at, version, None, rank))
-            .collect()
-    };
+        let rows: Vec<RankedRow> = if snippet {
+            let mut query = sqlx::query_as::<_, (String, serde_json::Value, i64, i64, String, f64)>(
+                sqlx::AssertSqlSafe(sql),
+            );
+            for bind in binds {
+                query = match bind {
+                    EqBind::Text(v) => query.bind(v),
+                    EqBind::Num(v) => query.bind(v),
+                    EqBind::Bool(v) => query.bind(v),
+                    EqBind::I64(v) => query.bind(v),
+                };
+            }
+            query
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|(id, doc, created_at, version, snip, rank)| {
+                    (id, doc, created_at, version, Some(snip), rank)
+                })
+                .collect()
+        } else {
+            let mut query = sqlx::query_as::<_, (String, serde_json::Value, i64, i64, f64)>(
+                sqlx::AssertSqlSafe(sql),
+            );
+            for bind in binds {
+                query = match bind {
+                    EqBind::Text(v) => query.bind(v),
+                    EqBind::Num(v) => query.bind(v),
+                    EqBind::Bool(v) => query.bind(v),
+                    EqBind::I64(v) => query.bind(v),
+                };
+            }
+            query
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|(id, doc, created_at, version, rank)| {
+                    (id, doc, created_at, version, None, rank)
+                })
+                .collect()
+        };
 
-    tx.commit().await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(rows)
+    }
+    .await;
+    conn.finish();
+    let mut rows = fetched?;
 
     let has_next = rows.len() > num_items as usize;
     if has_next {

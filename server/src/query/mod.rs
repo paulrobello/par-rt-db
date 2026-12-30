@@ -24,6 +24,9 @@ mod search;
 mod terminals;
 
 use sqlx::PgPool;
+use sqlx::pool::PoolConnection;
+use sqlx::{PgConnection, Postgres};
+use std::ops::{Deref, DerefMut};
 use tracing::Instrument;
 
 use crate::auth::PrincipalCtx;
@@ -441,6 +444,51 @@ pub async fn execute_query(
 // `execute_*` companion then binds the `CompiledQuery.binds` into sqlx in order
 // and fetches — the SQL string itself never varies between the compile and
 // execute paths because there is now only one SQL-builder per terminal.
+
+/// The pool connection of one read. A caller that goes away drops the request
+/// future mid-statement, and sqlx would hold the pool slot until Postgres
+/// finishes that statement; dropped before [`ReadConn::finish`], the connection
+/// is closed instead, which frees the slot at once.
+pub(crate) struct ReadConn {
+    conn: PoolConnection<Postgres>,
+    finished: bool,
+}
+
+impl ReadConn {
+    pub(crate) async fn acquire(pool: &PgPool) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            conn: pool.acquire().await?,
+            finished: false,
+        })
+    }
+
+    /// The read is over, with a result or an error: the connection is reusable.
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Deref for ReadConn {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        &self.conn
+    }
+}
+
+impl DerefMut for ReadConn {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        &mut self.conn
+    }
+}
+
+impl Drop for ReadConn {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.conn.close_on_drop();
+        }
+    }
+}
 
 /// Stable string form for change detection (jsonb key order is canonical in Postgres).
 pub fn canonical(result: &QueryResult) -> String {
