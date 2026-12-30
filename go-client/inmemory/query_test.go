@@ -389,16 +389,14 @@ func TestQueryInt64AggregateSumPast2p53AndU64(t *testing.T) {
 
 // ---- RT-014: distinct int64 decimal-string convention + aggregate overflow
 //
-// Distinct over an int64 index projects through the decimal-string wire
-// convention (server `to_jsonb("col"::text)`) and orders the string forms
-// lexicographically; a number-field sum/avg whose double result overflows is
+// Distinct over an int64 index returns decimal strings, ordered as numbers; a
+// number-field sum/avg whose double result overflows is
 // the server's Postgres 22003 mapping — BadRequest "value out of range".
 
 // TestQueryDistinctInt64DecimalStringConvention mirrors corpus
 // `distinct-int64-string-convention`: distinct over an int64 index returns
-// decimal strings, ordered lexicographically (the server's ORDER BY runs
-// over the jsonb string projection). The 3/20 pair separates the
-// lexicographic domain from int64-numeric ("20" < "3" as strings).
+// decimal strings, ordered as numbers. The 3/20 pair separates that from
+// string order.
 func TestQueryDistinctInt64DecimalStringConvention(t *testing.T) {
 	s := NewStore()
 	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
