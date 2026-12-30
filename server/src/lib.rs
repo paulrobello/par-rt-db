@@ -71,12 +71,15 @@ pub mod ws;
 pub mod ws_feed;
 pub mod ws_liveness;
 
+use std::convert::Infallible;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
@@ -89,7 +92,7 @@ use error::RtDbError;
 use subs::SubscriptionManager;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceBuilder;
+use tower::{ServiceBuilder, service_fn};
 use tower_http::compression::{
     CompressionLayer,
     predicate::{DefaultPredicate, Predicate, SizeAbove},
@@ -729,6 +732,31 @@ pub(crate) fn spa_dir(static_dir: Option<&str>) -> Option<&str> {
     static_dir.filter(|dir| Path::new(dir).is_dir())
 }
 
+/// `ServeDir`, with the SPA shell for a path the filesystem cannot name (a
+/// segment over `NAME_MAX`, or a whole path over `PATH_MAX`): `ServeDir` reports
+/// that as an I/O error, which would answer an empty 500.
+async fn serve_static(
+    mut files: ServeDir<ServeFile>,
+    mut shell: ServeFile,
+    req: Request,
+) -> Result<Response, Infallible> {
+    let mut retry = Request::new(Body::empty());
+    *retry.method_mut() = req.method().clone();
+    *retry.uri_mut() = req.uri().clone();
+    *retry.headers_mut() = req.headers().clone();
+    let served = match files.try_call(req).await {
+        Err(err) if err.kind() == ErrorKind::InvalidFilename => shell.try_call(retry).await,
+        served => served,
+    };
+    Ok(match served {
+        Ok(resp) => resp.map(Body::new),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to serve a static file");
+            RtDbError::internal("internal error").into_response()
+        }
+    })
+}
+
 /// States at boot which static mode the server came up in (RT-037): the
 /// console served from `RTDB_STATIC_DIR`, or API-only — either because the
 /// knob is unset/empty or because the configured directory is missing. The
@@ -789,12 +817,15 @@ pub fn build_router_with_body_timeout(state: Arc<AppState>, body_idle: Duration)
     // otherwise the server is API-only (today's behavior). `static_dir` is
     // cloned out so `state` can still move into `with_state` below.
     if let Some(dir) = spa_dir(state.config.static_dir.as_deref()) {
-        let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(format!("{dir}/index.html")));
+        let shell = ServeFile::new(format!("{dir}/index.html"));
+        let serve_dir = ServeDir::new(dir).fallback(shell.clone());
+        let static_files =
+            service_fn(move |req: Request| serve_static(serve_dir.clone(), shell.clone(), req));
         router = router.fallback_service(
             ServiceBuilder::new()
                 .layer(from_fn(spa_excludes_api_namespaces))
                 .layer(from_fn(set_static_cache_headers))
-                .service(serve_dir),
+                .service(static_files),
         );
     } else {
         // API-only: there is no SPA, so every unknown path gets the envelope.
