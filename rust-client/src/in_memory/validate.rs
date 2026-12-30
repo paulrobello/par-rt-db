@@ -533,6 +533,41 @@ pub(super) fn apply_defaults(table_def: &TableDef, doc: &Map<String, Value>) -> 
     out
 }
 
+/// The server's insert stamps in `do_insert` order: ttl default, updatedAt,
+/// defaults, auto-increment, computed. [`validate_insert_doc`] shares it with
+/// the engine's insert so the two cannot drift.
+pub(super) fn stamp_insert(
+    table_def: &TableDef,
+    doc: &Map<String, Value>,
+    now: i64,
+    auto_increment: impl FnOnce(Map<String, Value>) -> Map<String, Value>,
+) -> Result<Map<String, Value>, RtDbError> {
+    let stamped = stamp_ttl_default(table_def, doc, now);
+    let stamped = stamp_updated_at(table_def, &stamped, now);
+    let stamped = apply_defaults(table_def, &stamped);
+    // Auto-increment overwrites any client value and any defaults entry
+    // (FM-37). Computed runs last (ENH-028) so its expressions see final
+    // inputs.
+    stamp_computed(table_def, auto_increment(stamped), now)
+}
+
+/// [`validate_doc`] for a document about to be inserted: applies the fields the
+/// server fills at insert (with `1` standing in for the auto-increment value),
+/// then validates. The owner stamp of a scoped token is not applied, so a
+/// required `ownerField` missing from `doc` is still reported.
+pub fn validate_insert_doc(table: &TableDef, doc: &Value, now: i64) -> Result<(), RtDbError> {
+    let Some(map) = doc.as_object() else {
+        return validate_doc(table, doc);
+    };
+    let stamped = stamp_insert(table, map, now, |mut doc| {
+        if let Some(field) = &table.auto_increment_field {
+            doc.insert(field.clone(), Value::String("1".to_string()));
+        }
+        doc
+    })?;
+    validate_doc(table, &Value::Object(stamped))
+}
+
 /// Applies a patch's `fields` onto `doc` — a port of server `txn::apply_patch`
 /// and the TS `applyPatch` (`ts-client/src/in_memory.ts:243-265`). A `null`
 /// onto an `Optional` field whose inner type doesn't itself accept `null`

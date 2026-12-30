@@ -7,9 +7,10 @@
 //! prints the exact `--start-line` invocation that resumes from the failed
 //! batch's first line, skipping every already-committed line before it.
 //! `--dry-run` fetches the pushed schema (`GET /api/db/{db}/schema`) and
-//! validates every line with the rust client's corpus-verified
-//! `validate_doc` — the same check the server runs at insert time — without
-//! writing anything.
+//! validates every line with the rust client's `validate_insert_doc`, which
+//! fills the fields the server fills at insert before checking the document,
+//! without writing anything. The one field it cannot fill is the `ownerField`
+//! the server stamps for a scoped token.
 
 use std::path::Path;
 
@@ -234,9 +235,9 @@ fn resolve_table<'a>(schema: &'a SchemaDef, table: &str) -> Result<&'a TableDef>
     })
 }
 
-/// One line's validation against the pushed schema — the same doc-level check
-/// the server's insert path runs (unknown/`_`-reserved fields, required
-/// fields, declared types), plus the upsert modes' key presence.
+/// One line's validation against the pushed schema: the server's insert stamps
+/// and doc check (unknown/`_`-reserved fields, required fields, declared
+/// types), plus the upsert modes' key presence.
 fn validate_line(
     table_def: &TableDef,
     mode: Mode,
@@ -249,7 +250,10 @@ fn validate_line(
     {
         return Err(format!("--key '{key}' is missing (or null) on this line"));
     }
-    par_rt_db_client::in_memory::validate_doc(table_def, doc)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    par_rt_db_client::in_memory::validate_insert_doc(table_def, doc, now)
         .map_err(|e| format!("{}: {}", map_err_code(&e), e.message))
 }
 
@@ -458,5 +462,40 @@ mod tests {
         assert_eq!(0usize.clamp(1, MAX_BATCH), 1);
         assert_eq!(50_000usize.clamp(1, MAX_BATCH), MAX_BATCH);
         assert_eq!(DEFAULT_BATCH, 500);
+    }
+
+    #[test]
+    fn dry_run_accepts_rows_whose_missing_fields_the_server_fills() {
+        let string = serde_json::json!({"type": "string"});
+        let int64 = serde_json::json!({"type": "int64"});
+        let number = serde_json::json!({"type": "number"});
+        let cases = [
+            serde_json::json!({"fields": {"s": string, "e": number},
+                "indexes": [{"name": "by_e", "fields": ["e"]}],
+                "ttl": {"field": "e", "defaultDurationMs": 1000}}),
+            serde_json::json!({"fields": {"s": string, "u": number}, "indexes": [],
+                "updatedAtField": "u"}),
+            serde_json::json!({"fields": {"s": string, "st": string}, "indexes": [],
+                "defaults": {"st": "open"}}),
+            serde_json::json!({"fields": {"s": string, "q": int64}, "indexes": [],
+                "autoIncrementField": "q"}),
+            serde_json::json!({"fields": {"s": string, "c": string}, "indexes": [],
+                "computed": {"c": {"op": "field", "field": "s"}}}),
+        ];
+        for case in cases {
+            let def: TableDef = serde_json::from_value(case.clone()).unwrap();
+            let ok = validate_line(&def, Mode::Insert, None, &serde_json::json!({"s": "a"}));
+            assert_eq!(ok, Ok(()), "{case}");
+            for bad in [
+                serde_json::json!({}),
+                serde_json::json!({"s": 1}),
+                serde_json::json!({"s": "a", "nope": 1}),
+            ] {
+                assert!(
+                    validate_line(&def, Mode::Insert, None, &bad).is_err(),
+                    "{case} {bad}"
+                );
+            }
+        }
     }
 }

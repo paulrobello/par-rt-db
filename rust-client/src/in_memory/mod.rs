@@ -1421,24 +1421,10 @@ impl InMemoryRtDbClient {
         table_def: &TableDef,
         doc: &Map<String, Value>,
     ) -> Result<String, RtDbError> {
-        // One `now` for both stamps (the server's insert path stamps ttl and
-        // updatedAt from the same instant), then defaults — a defaults entry
-        // on the updatedAt field loses to the stamp (server insert order).
         let now = (self.now)();
-        let stamped = stamp_ttl_default(table_def, doc, now);
-        let stamped = stamp_updated_at(table_def, &stamped, now);
-        let stamped = apply_defaults(table_def, &stamped);
-        // FM-37: the auto-increment stamp runs LAST (server insert order),
-        // so it overwrites any client value AND any defaults entry on the
-        // field.
-        let stamped = self.stamp_auto_increment(table_name, table_def, stamped);
-        // ENH-028: computed stamping is the LAST insert stamp — after the
-        // ttl / updatedAt / defaults / autoIncrement chain — so expressions
-        // see final inputs. The stamp's OUTPUT is what validate_doc checks
-        // (server do_insert order), which is why `normalize_computed_value`
-        // first rewrites integral results on Int64 fields to the
-        // decimal-string wire form (RT-164).
-        let stamped = stamp_computed(table_def, stamped, now)?;
+        let stamped = validate::stamp_insert(table_def, doc, now, |doc| {
+            self.stamp_auto_increment(table_name, table_def, doc)
+        })?;
         let doc_value = Value::Object(stamped);
         validate_doc(table_def, &doc_value)?;
         let stored = strip_unset_optionals(table_def, &doc_value);
@@ -2768,7 +2754,7 @@ mod value_expr;
 use migrate::{InMemorySchemaValidateExt, detect_destructive_changes};
 use query::{collect_index_key, diff_canonical, require_index};
 use validate::{
-    apply_defaults, matches_filter, parse_canonical_i64, stamp_ttl_default, stamp_updated_at,
+    apply_defaults, matches_filter, parse_canonical_i64, stamp_updated_at,
 };
 
 // Public API re-exports (preserves `par_rt_db_client::in_memory::*`).
@@ -2780,7 +2766,7 @@ pub use query::{
 pub use validate::{
     apply_patch, canonical, clone_value, eval_filter_expr, eval_filter_expr_at, is_base64_string,
     is_hex_id, is_int64_string, is_plain_object, strip_unset_optionals, validate_by_query_filter,
-    validate_doc, validate_filter, validate_value,
+    validate_doc, validate_filter, validate_insert_doc, validate_value,
 };
 pub use value_expr::{eval_value_expr, stamp_computed};
 
