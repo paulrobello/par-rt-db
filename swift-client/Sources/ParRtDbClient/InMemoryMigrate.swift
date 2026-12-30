@@ -1123,12 +1123,12 @@ private func applyRenameFieldDirective(
     // QA-002: `defaults` is keyed by field name the same way `computed` is —
     // the entry moves to the new key. Missed here previously (the comment
     // above referenced this move, but the code never did it).
-    if let text = planned.tables[table]?.fieldDescriptions?.removeValue(forKey: from) {
-        planned.tables[table]?.fieldDescriptions?[to] = text
-    }
     if var defaults = planned.tables[table]?.defaults, let keyed = defaults.removeValue(forKey: from) {
         defaults[to] = keyed
         planned.tables[table]?.defaults = defaults
+    }
+    if let text = planned.tables[table]?.fieldDescriptions?.removeValue(forKey: from) {
+        planned.tables[table]?.fieldDescriptions?[to] = text
     }
     var affected: Int64 = 0
     for row in store.rowsFor(table).values {
