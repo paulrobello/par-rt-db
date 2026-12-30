@@ -1340,7 +1340,6 @@ private func applyChangeTypeDirective(
 
 // swiftlint:enable function_parameter_count function_body_length
 
-// swiftlint:disable:next cyclomatic_complexity function_body_length
 /// The server rebuilds every partial index whose predicate reads a retyped
 /// field, so each predicate's literals must fit the new type.
 private func checkPredicatesFit(_ def: TableDef, _ table: String, _ field: String) throws {
@@ -1394,6 +1393,7 @@ private func checkAuthorizeFits(_ def: TableDef, _ table: String, _ field: Strin
     }
 }
 
+// swiftlint:disable:next cyclomatic_complexity function_body_length
 private func applyDropFieldDirective(
     _ planned: inout SchemaDef, _ table: String, _ field: String, _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
@@ -1507,7 +1507,7 @@ private func applySetDefaultDirective(
         )
     }
     // A computed field holds what its expression gives, never a supplied value.
-    if def.computed?[field] != nil {
+    if def.computed[field] != nil {
         throw RtDbError(
             code: .badRequest, message: "setDefault target '\(table).\(field)' is a computed field"
         )

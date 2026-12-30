@@ -6,6 +6,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"regexp"
 
@@ -242,8 +243,13 @@ func rejectUnfitAuthorize(old, next *SchemaDef) error {
 			}
 		}
 		if err := validateFilterExpr(withSamplePrincipal(table.Authorize), table); err != nil {
+			message := err.Error()
+			var rtErr *rtdberrors.RtDbError
+			if errors.As(err, &rtErr) {
+				message = rtErr.Message
+			}
 			return rtdberrors.New(rtdberrors.CodeBadRequest,
-				"authorize on table '"+name+"' does not fit its fields: "+err.Error())
+				"authorize on table '"+name+"' does not fit its fields: "+message)
 		}
 	}
 	return nil
