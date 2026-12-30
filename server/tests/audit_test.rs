@@ -461,3 +461,42 @@ async fn retention_sweep_removes_only_rows_older_than_the_cutoff() -> anyhow::Re
         .await?;
     Ok(())
 }
+
+// r2-new-code-01: one transaction may write more rows than a single statement
+// can bind values for; its audit rows commit with it.
+#[tokio::test]
+async fn audit_records_a_transaction_of_ten_thousand_rows_in_op_order() -> anyhow::Result<()> {
+    let base = test_state_with_audit().await;
+    let mut config = base.config.clone();
+    config.max_affected_docs = 10_000;
+    let state = rtdb_server::AppState::new(base.pool.clone(), config, crate::common::test_hot());
+    let addr = spawn_app(state.clone()).await;
+    let name = fresh_db(&state).await;
+    let doc = json!({"name": "p", "status": "active", "tags": [], "updatedAt": 0});
+    let steps: Vec<_> = (0..10)
+        .map(|_| json!({"op": "insertMany", "table": "projects", "docs": vec![doc.clone(); 1000]}))
+        .collect();
+
+    let results = mutate(addr, &name, json!(steps)).await;
+    let written: Vec<String> = results
+        .as_array()
+        .expect("results")
+        .iter()
+        .flat_map(|r| r["ids"].as_array().expect("ids"))
+        .map(|id| id.as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(written.len(), 10_000);
+
+    let audited: Vec<(i64, String)> =
+        sqlx::query_as("SELECT ts_ms, doc_id FROM rtdb.audit_log WHERE db = $1 ORDER BY id")
+            .bind(name.as_str())
+            .fetch_all(&state.pool)
+            .await?;
+    assert!(audited.iter().all(|(ts, _)| *ts == audited[0].0));
+    assert!(
+        audited.iter().map(|(_, id)| id).eq(written.iter()),
+        "one row per op, in op order: {} rows",
+        audited.len()
+    );
+    Ok(())
+}

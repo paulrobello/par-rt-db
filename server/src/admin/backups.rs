@@ -168,12 +168,27 @@ pub(super) async fn restore_backup(
             "confirmation does not match backup filename",
         ));
     }
-    let target = crate::backup::restore_to_new_db(
-        &state.config.database_url,
-        &state.config.backup.dir,
-        &body.name,
-    )
-    .await?;
+    // Spawned because a client disconnect drops the handler future: pg_restore
+    // would run on, but the step that carries the live hot config would not.
+    // The task logs the outcome itself, as nobody may be left to read it.
+    let target = tokio::spawn(async move {
+        let result = crate::backup::restore_to_new_db(
+            &state.config.database_url,
+            &state.config.backup.dir,
+            &body.name,
+        )
+        .await;
+        match &result {
+            Ok(target) => tracing::info!(%target, name = %body.name, "restore completed"),
+            Err(error) => tracing::error!(%error, name = %body.name, "restore failed"),
+        }
+        result
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "restore task failed");
+        RtDbError::internal("restore failed; see server logs")
+    })??;
     Ok(Json(RestoreResponse {
         instructions: format!(
             "Restore complete into database '{target}'. To cut over: set RTDB_DATABASE_URL to connect to '{target}', then restart the server."

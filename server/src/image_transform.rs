@@ -282,6 +282,10 @@ pub fn apply(
         let (width, height) = decoder.dimensions();
         (width, height, decoded_bytes_per_pixel(decoder.color_type()))
     };
+    // No encoder accepts an empty image.
+    if width == 0 || height == 0 {
+        return Err(TransformError::NotImage);
+    }
     if u64::from(width) * u64::from(height) > cfg.max_pixels {
         return Err(TransformError::TooLarge);
     }
@@ -727,6 +731,40 @@ mod tests {
             apply(b"not an image", None, &p, &c),
             Err(TransformError::NotImage)
         ));
+    }
+
+    /// A GIF whose logical screen is zero on one side, around a 1x1 frame.
+    fn gif_with_screen(width: u8, height: u8) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[width, 0, height, 0, 0x80, 0, 0]);
+        gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        gif.extend_from_slice(&[2, 2, 0x44, 0x01, 0, 0x3b]);
+        gif
+    }
+
+    #[test]
+    fn apply_zero_width_or_height_returns_not_image() {
+        for (width, height) in [(0, 1), (1, 0)] {
+            let result = apply(
+                &gif_with_screen(width, height),
+                Some("image/gif"),
+                &shrink_to(8),
+                &cfg(),
+            );
+            assert!(
+                matches!(result, Err(TransformError::NotImage)),
+                "{width}x{height}: {result:?}"
+            );
+        }
+        // The same bytes with a real screen transform.
+        apply(
+            &gif_with_screen(1, 1),
+            Some("image/gif"),
+            &shrink_to(8),
+            &cfg(),
+        )
+        .expect("a valid GIF");
     }
 
     #[test]
