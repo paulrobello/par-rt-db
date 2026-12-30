@@ -29,6 +29,13 @@ pub(in crate::committer) async fn handle_scheduled(
     enqueuer_token: Option<String>,
     admission_epoch: i64,
 ) -> Result<(), RtDbError> {
+    let timing = Timing {
+        kind: &kind,
+        cron: cron.as_deref(),
+        tz: tz.as_deref(),
+        every_ms,
+        due_at,
+    };
     // IMP-050: a machine-enqueued job is re-checked against the token's live
     // row. A refusal is terminal and stops recurrence (mark_error never
     // reschedules). The job then fires with the token's id and restrictions,
@@ -42,7 +49,7 @@ pub(in crate::committer) async fn handle_scheduled(
                 return Ok(());
             }
             Err(Refire::Unavailable(err)) => {
-                defer(ctx, &id, &err).await;
+                defer(ctx, &id, &timing, &err).await;
                 return Ok(());
             }
         },
@@ -58,7 +65,7 @@ pub(in crate::committer) async fn handle_scheduled(
         Some(e) => match crate::auth::resolve_enqueuer(&ctx.pool, &ctx.db, e).await {
             Ok(p) => p,
             Err(err) if err.code != ErrorCode::Forbidden => {
-                defer(ctx, &id, &err).await;
+                defer(ctx, &id, &timing, &err).await;
                 return Ok(());
             }
             Err(err) => {
@@ -75,15 +82,9 @@ pub(in crate::committer) async fn handle_scheduled(
             return Err(err);
         }
         Err(err) => {
-            defer(ctx, &id, &err).await;
+            defer(ctx, &id, &timing, &err).await;
             return Ok(());
         }
-    };
-    let timing = Timing {
-        kind: &kind,
-        cron: cron.as_deref(),
-        tz: tz.as_deref(),
-        every_ms,
     };
     // ENH-011 / ARC-004: enforce per-db storage cap (best-effort stale-read,
     // kept current by the background warmer) before the scheduled write,
@@ -96,7 +97,7 @@ pub(in crate::committer) async fn handle_scheduled(
         && let Err(e) = ctx.quotas.enforce(&ctx.pool, &ctx.db, storage_cap).await
     {
         if e.code != ErrorCode::QuotaExceeded {
-            defer(ctx, &id, &e).await;
+            defer(ctx, &id, &timing, &e).await;
             return Ok(());
         }
         ctx.metrics
@@ -182,10 +183,10 @@ pub(in crate::committer) async fn handle_scheduled(
         }
         Err(err) if crate::txn::is_unknown_commit(&err) => {
             publish_unknown_commit(ctx, &schema).await;
-            defer(ctx, &id, &err).await;
+            defer(ctx, &id, &timing, &err).await;
         }
         Err(err) if fence_refused(ctx, &err, admission_epoch).await => release_job(ctx, &id).await,
-        Err(err) if err.code == ErrorCode::Overloaded => defer(ctx, &id, &err).await,
+        Err(err) if err.code == ErrorCode::Overloaded => defer(ctx, &id, &timing, &err).await,
         // Execution failed (precondition/step error). No retry (see spec).
         Err(err) => failed_fire(ctx, &id, &timing, err.message).await,
     }
@@ -198,6 +199,25 @@ struct Timing<'a> {
     cron: Option<&'a str>,
     tz: Option<&'a str>,
     every_ms: Option<i64>,
+    due_at: i64,
+}
+
+impl Timing<'_> {
+    /// Windows that passed between the claimed due time and `until_ms`.
+    fn missed(&self, ctx: &CommitterCtx, until_ms: i64) -> i64 {
+        let missed = scheduler::missed_windows(
+            self.kind,
+            self.cron,
+            self.every_ms,
+            self.tz,
+            self.due_at,
+            until_ms,
+        );
+        if missed > 0 {
+            ctx.metrics.record_scheduled_missed(missed as u64);
+        }
+        missed
+    }
 }
 
 /// Finalizes a fire that failed and is not retried: a recurring job goes to its
@@ -213,10 +233,12 @@ async fn failed_fire(ctx: &CommitterCtx, id: &str, timing: &Timing<'_>, msg: Str
     };
     match next {
         Some(next) => {
+            let missed = timing.missed(ctx, now);
             write_claim(ctx, id, move |pool, db, id| {
                 let msg = msg.clone();
                 async move {
-                    scheduler::reschedule_recurring_error(&pool, &db, &id, next, &msg).await
+                    scheduler::reschedule_recurring_error(&pool, &db, &id, next, &msg, missed)
+                        .await
                 }
             })
             .await;
@@ -250,13 +272,14 @@ const RECHECK_RETRY_MS: i64 = 5_000;
 
 /// Puts a claimed job back to `pending`: a transient fault must not strand it
 /// as `running` or stop a recurring job.
-async fn defer(ctx: &CommitterCtx, id: &str, err: &RtDbError) {
+async fn defer(ctx: &CommitterCtx, id: &str, timing: &Timing<'_>, err: &RtDbError) {
     tracing::warn!(db = %ctx.db, id, error = %err, "scheduled job deferred");
     let due_at = now_ms().saturating_add(RECHECK_RETRY_MS);
     let reason = err.message.clone();
+    let missed = timing.missed(ctx, due_at);
     write_claim(ctx, id, move |pool, db, id| {
         let reason = reason.clone();
-        async move { scheduler::defer_claimed(&pool, &db, &id, due_at, &reason).await }
+        async move { scheduler::defer_claimed(&pool, &db, &id, due_at, &reason, missed).await }
     })
     .await;
 }

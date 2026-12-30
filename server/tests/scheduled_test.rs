@@ -2188,3 +2188,73 @@ async fn an_insert_ruled_worker_reaches_its_job_past_refused_ones() {
     })
     .await;
 }
+
+/// r2-lifecycle-04: windows missed before a fire that fails, is deferred, or is
+/// finalized by an external worker are counted like those before a success.
+#[tokio::test]
+async fn failed_deferred_and_external_finalizes_count_missed_windows() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    push_simple_schema(&pool, &db).await;
+    let due = rtdb_server::db::now_ms() - 5 * HOUR - 60_000;
+
+    // External first, so no internal scheduler is involved.
+    let mut counts = Vec::new();
+    for outcome in [
+        scheduler::ExternalOutcome::Complete,
+        scheduler::ExternalOutcome::Retry { delay_ms: 1000 },
+    ] {
+        let id = scheduler::insert(
+            &pool,
+            &db,
+            "interval",
+            due,
+            &empty_txn(),
+            None,
+            Some(HOUR),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let now = rtdb_server::db::now_ms();
+        let claimed = scheduler::claim_external(&pool, &db, now, 1, 60_000, None)
+            .await
+            .unwrap();
+        assert_eq!(claimed[0].id, id);
+        scheduler::finalize_external(
+            &pool,
+            &db,
+            &id,
+            claimed[0].lease_generation,
+            outcome,
+            None,
+        )
+        .await
+        .unwrap();
+        counts.push(row_json(&pool, &db, "scheduled_txns", &id).await);
+    }
+    for row in counts {
+        assert_eq!(row["missed_count"], 5, "{row}");
+        assert!(!row["last_missed_at"].is_null(), "{row}");
+    }
+
+    let failing: Transaction = serde_json::from_value(serde_json::json!({ "steps": [
+        { "op": "expectVersion", "table": "items", "id": "nope", "version": 1 } ] }))
+    .unwrap();
+    let failed = add_job(&pool, &db, "interval", due, &failing).await;
+    break_inserts(&pool, &db).await;
+    let deferred = add_job(&pool, &db, "interval", due, &insert_n(1)).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    for id in [failed, deferred] {
+        let row = wait_row(&pool, &db, "scheduled_txns", &id, |r| {
+            r["status"] != "running" && !r["last_error"].is_null()
+        })
+        .await;
+        assert_eq!(row["missed_count"], 5, "{row}");
+        assert_eq!(row["fired_count"], 0, "{row}");
+    }
+}
