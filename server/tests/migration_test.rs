@@ -2885,3 +2885,29 @@ async fn change_type_of_a_searched_field_keeps_it_searchable() {
     drop_db(&db).await;
 }
 
+#[tokio::test]
+async fn rename_table_follows_id_references_inside_containers() {
+    let id = r#"{"type":"id","table":"p"}"#;
+    let mut db = setup_db_with_schema(&format!(
+        r#"{{"tables":{{"p":{{"fields":{{"n":{{"type":"string"}}}},"indexes":[]}},
+        "c":{{"fields":{{
+            "r":{{"type":"optional","inner":{{"type":"id","table":"p","onDelete":"setNull"}}}},
+            "rs":{{"type":"array","element":{id}}},
+            "u":{{"type":"union","variants":[{id},{{"type":"null"}}]}},
+            "o":{{"type":"object","fields":{{"x":{id}}}}},
+            "m":{{"type":"record","value":{id}}}
+        }},"indexes":[{{"name":"by_r","fields":["r"]}}]}}}}}}"#
+    ))
+    .await;
+    let result = commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"renameTable","from":"p","to":"q"}]),
+    )
+    .await
+    .expect("rename of a table with an optional onDelete reference");
+    let fields = serde_json::to_string(&result.schema.tables["c"].fields).expect("json");
+    assert!(!fields.contains(r#""table":"p""#), "{fields}");
+    assert!(fields.contains(r#""onDelete":"setNull""#), "{fields}");
+    drop_db(&db).await;
+}
+

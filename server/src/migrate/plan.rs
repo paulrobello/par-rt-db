@@ -183,24 +183,11 @@ fn plan_rename_table(schema: &mut SchemaDef, from: &str, to: &str) -> Result<(),
         .tables
         .remove(from)
         .ok_or_else(|| RtDbError::bad_request(format!("renamed table '{from}' does not exist")))?;
-    // Id references to `from` follow the rename. The renamed table was just
-    // removed from the map, so the loop over the remaining tables would skip
-    // its own self-referential `Id { table: from }` fields — rewrite those
-    // here first, lest the rename leave a dangling ref.
-    for ft in def.fields.values_mut() {
-        if let FieldType::Id { table, .. } = ft
-            && table == from
-        {
-            *table = to.to_string();
-        }
-    }
-    for t in schema.tables.values_mut() {
+    // Id references to `from` follow the rename, the renamed table's own
+    // (no longer in the map) included.
+    for t in schema.tables.values_mut().chain(std::iter::once(&mut def)) {
         for ft in t.fields.values_mut() {
-            if let FieldType::Id { table, .. } = ft
-                && table == from
-            {
-                *table = to.to_string();
-            }
+            par_rt_db_core::engine::rename_id_table(ft, from, to);
         }
     }
     schema.tables.insert(to.to_string(), def);

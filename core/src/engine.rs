@@ -26,7 +26,7 @@
 //! `.map_err(...)`.
 
 use crate::mutation::{Step, Transaction};
-use crate::schema::{SchemaDef, is_type_change_rejected};
+use crate::schema::{FieldType, SchemaDef, is_type_change_rejected};
 use crate::wire::{FilterExpr, ValueExpr};
 
 /// Validates this transaction's deadline guards and returns the earliest one.
@@ -93,7 +93,8 @@ fn canonicalize(value: &mut serde_json::Value) {
 /// action stripped ([`strip_on_delete`]) — adding or changing an `onDelete`
 /// action alters runtime delete behavior only (no stored row shape), so it is
 /// additive, while changing the referenced table is still a type change. The
-/// `softDelete` flag is deliberately NOT compared.
+/// `softDelete` flag is not compared here: adding it is additive, and the
+/// server refuses to remove it while soft-deleted rows exist.
 pub fn detect_destructive_changes(old: &SchemaDef, new: &SchemaDef) -> Result<(), String> {
     for (table_name, old_table) in &old.tables {
         let new_table = new
@@ -190,6 +191,41 @@ pub fn grandfather_trgm(old: Option<&SchemaDef>, new: &mut SchemaDef) {
                 }
             }
         }
+    }
+}
+
+/// Points every `Id` reference to table `from` inside `ty` at `to`, through
+/// every container type, keeping `onDelete`. Used by the `RenameTable`
+/// migration directive.
+pub fn rename_id_table(ty: &mut FieldType, from: &str, to: &str) {
+    match ty {
+        FieldType::Id { table, .. } => {
+            if table == from {
+                *table = to.to_string();
+            }
+        }
+        FieldType::Optional { inner } => rename_id_table(inner, from, to),
+        FieldType::Array { element } => rename_id_table(element, from, to),
+        FieldType::Record { value } => rename_id_table(value, from, to),
+        FieldType::Union { variants } => {
+            for variant in variants {
+                rename_id_table(variant, from, to);
+            }
+        }
+        FieldType::Object { fields } => {
+            for field in fields.values_mut() {
+                rename_id_table(field, from, to);
+            }
+        }
+        FieldType::String
+        | FieldType::Number
+        | FieldType::Boolean
+        | FieldType::Null
+        | FieldType::Literal { .. }
+        | FieldType::Int64
+        | FieldType::Bytes
+        | FieldType::Any
+        | FieldType::Vector { .. } => {}
     }
 }
 
