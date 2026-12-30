@@ -1407,6 +1407,12 @@ private func executeAggregateTerminal(
             )
         }
     }
+    var seenGroups = Set<String>()
+    for field in groupFields where !seenGroups.insert(field).inserted {
+        throw RtDbError(
+            code: .badRequest, message: "aggregate groupBy field '\(field)' is listed more than once"
+        )
+    }
 
     var aggField: String?
     if needsField {

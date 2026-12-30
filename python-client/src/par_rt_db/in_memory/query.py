@@ -1617,8 +1617,17 @@ class _QueryEngine(_Core):
         explicit_groups = isinstance(agg.group_by, list)
         multi_ops = agg.aggregates is not None
         if explicit_groups or multi_ops:
-            if index_def is None:
+            if agg.aggregates is not None:
+                operations: dict[str, Any] = dict(agg.aggregates)
+            else:
+                legacy_op = agg.op
+                assert legacy_op is not None  # guarded above: aggregates unset means op set
+                operations = {legacy_op: legacy_op}
+            needs_field = any(op != AggregateOp.COUNT for op in operations.values())
+            # An ungrouped map of counts counts rows, so it needs no index.
+            if index_def is None and (needs_field or explicit_groups or agg.group_by):
                 raise RtDbError(ErrorCode.BAD_REQUEST, "aggregate requires an index")
+            index_fields = index_def.fields if index_def is not None else []
             # `aggregates` composed with the legacy `groupBy: true` groups by
             # the same single field the scalar path does (server
             # `compile_aggregate_terminal`'s `GroupBy::Bool(true)` arm) — an
@@ -1626,15 +1635,15 @@ class _QueryEngine(_Core):
             if isinstance(agg.group_by, list):
                 group_fields = list(agg.group_by)
             elif agg.group_by:
-                if eq_len >= len(index_def.fields):
+                if eq_len >= len(index_fields):
                     raise RtDbError(
                         ErrorCode.BAD_REQUEST,
                         "aggregate groupBy requires an index field beyond the eq prefix",
                     )
-                group_fields = [index_def.fields[eq_len]]
+                group_fields = [index_fields[eq_len]]
             else:
                 group_fields = []
-            positions = index_def.fields[eq_len:]
+            positions = index_fields[eq_len:]
             if explicit_groups and (
                 len(set(group_fields)) != len(group_fields)
                 or any(f not in positions for f in group_fields)
@@ -1643,13 +1652,6 @@ class _QueryEngine(_Core):
                     ErrorCode.BAD_REQUEST,
                     "aggregate groupBy contains an unknown or duplicate field",
                 )
-            if agg.aggregates is not None:
-                operations: dict[str, Any] = dict(agg.aggregates)
-            else:
-                legacy_op = agg.op
-                assert legacy_op is not None  # guarded above: aggregates unset means op set
-                operations = {legacy_op: legacy_op}
-            needs_field = any(op != AggregateOp.COUNT for op in operations.values())
             agg_field = (
                 next((f for f in positions if f not in group_fields), None) if needs_field else None
             )

@@ -1355,6 +1355,13 @@ function planAggregate(
   ) {
     throw new RtDbError("BAD_REQUEST", "aggregate groupBy field is not a declared index field");
   }
+  const repeated = resolvedGroups.find((field, i) => resolvedGroups.indexOf(field) !== i);
+  if (repeated !== undefined) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `aggregate groupBy field '${repeated}' is listed more than once`,
+    );
+  }
   let aggregateField: string | null = null;
   if (needsField) {
     if (!indexDef)
