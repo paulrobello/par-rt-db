@@ -12,11 +12,14 @@
 //! without writing anything. The one field it cannot fill is the `ownerField`
 //! the server stamps for a scoped token.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
-use par_rt_db_client::Mutation;
+use par_rt_db_client::in_memory::validate_value;
 use par_rt_db_client::schema::{SchemaDef, TableDef};
+use par_rt_db_client::{FilterExpr, Mutation, Paginated, TableQuery};
 use serde_json::Value;
 
 use crate::args::Cli;
@@ -32,6 +35,9 @@ pub(crate) const DEFAULT_BATCH: usize = 500;
 /// rejected wholesale, so clamping here turns that into a local argument error.
 pub(crate) const MAX_BATCH: usize = 1000;
 
+/// Page size of the `skip` key lookup: the server's result cap.
+const LOOKUP_PAGE: u32 = 4096;
+
 /// What happens when an imported row already exists. `Insert` is the default;
 /// the two upsert modes key on `--key` (a single-field index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +46,9 @@ enum Mode {
     Insert,
     /// Upsert steps: on a `--key` match, merge the whole body into the row.
     Update,
-    /// Upsert steps: on a `--key` match, leave the existing row untouched
-    /// (an upsert whose patch body is empty).
+    /// Lines whose `--key` already matches a row are not sent. The rest are
+    /// upserts with an empty patch, so a row created after the lookup is not
+    /// overwritten.
     Skip,
 }
 
@@ -140,18 +147,50 @@ pub(crate) async fn run_import(cli: &Cli, args: ImportArgs<'_>) -> Result<()> {
     for (i, chunk) in lines.chunks(batch).enumerate() {
         let first = chunk[0].0;
         let last = chunk[chunk.len() - 1].0;
-        let txn = build_txn(table, mode, key_index.as_deref(), key, chunk)?;
-        client
-            .mutate(&txn, None)
-            .await
-            .map_err(|e| {
-                let resume = resume_command(table, file, on_conflict, key, batch, first);
-                anyhow!(
-                    "batch {}/{total_batches} (lines {first}-{last}) failed: {}\nBatches before this one remain committed; fix the file (or re-run with --dry-run to find the first bad line), then resume with:\n  {resume}",
-                    i + 1,
-                    map_err(e)
-                )
-            })?;
+        let failed = |e| {
+            let resume = resume_command(table, file, on_conflict, key, batch, first);
+            anyhow!(
+                "batch {}/{total_batches} (lines {first}-{last}) failed: {}\nBatches before this one remain committed; fix the file (or re-run with --dry-run to find the first bad line), then resume with:\n  {resume}",
+                i + 1,
+                map_err(e)
+            )
+        };
+        let mut send = Cow::Borrowed(chunk);
+        if let (Mode::Skip, Some(key), Some(schema)) = (mode, key, schema.as_ref()) {
+            let field = resolve_table(schema, table)?.fields.get(key);
+            // A value of the wrong type stays out of the lookup, so that the
+            // upsert reports it as it always has.
+            let values: Vec<Value> = chunk
+                .iter()
+                .filter_map(|(_, doc)| doc.get(key))
+                .filter(|v| !v.is_null() && field.is_some_and(|ty| validate_value(ty, v)))
+                .cloned()
+                .collect();
+            // Paginated because a non-unique key can match more rows than one
+            // collect returns, and a cut-off count of 1 would hide the clash.
+            let mut rows: Vec<Value> = Vec::new();
+            let mut cursor: Option<String> = None;
+            while !values.is_empty() {
+                let lookup = TableQuery::new(table)
+                    .filter(FilterExpr::In {
+                        field: key.to_string(),
+                        values: values.clone(),
+                    })
+                    .fields(&[key])
+                    .paginate(cursor.as_deref(), LOOKUP_PAGE);
+                let page: Paginated<Value> = client.run(lookup).await.map_err(failed)?;
+                rows.extend(page.docs);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            send = Cow::Owned(lines_to_skip_upsert(chunk, key, &rows));
+        }
+        if !send.is_empty() {
+            let txn = build_txn(table, mode, key_index.as_deref(), key, &send)?;
+            client.mutate(&txn, None).await.map_err(failed)?;
+        }
         eprintln!(
             "import: batch {}/{total_batches} committed ({}/{} rows)",
             i + 1,
@@ -161,6 +200,34 @@ pub(crate) async fn run_import(cli: &Cli, args: ImportArgs<'_>) -> Result<()> {
     }
     eprintln!("import: done — {total} rows into {db}.{table}");
     Ok(())
+}
+
+/// The lines of a `skip` batch that still need their upsert: not those whose
+/// key matches exactly one of `rows`, nor those repeating an earlier line's
+/// key. A key matching several rows is sent, so the server aborts the batch.
+fn lines_to_skip_upsert(chunk: &[Line], key: &str, rows: &[Value]) -> Vec<Line> {
+    // Numbers compare by value (1 and 1.0 are one key); int64 keys are
+    // decimal strings on both sides.
+    let repr = |v: &Value| match v.as_f64() {
+        Some(n) => (n + 0.0).to_string(),
+        None => v.to_string(),
+    };
+    let mut matches: HashMap<String, usize> = HashMap::new();
+    for value in rows.iter().filter_map(|row| row.get(key)) {
+        *matches.entry(repr(value)).or_default() += 1;
+    }
+    let mut seen = HashSet::new();
+    chunk
+        .iter()
+        .filter(|(_, doc)| match doc.get(key).filter(|v| !v.is_null()) {
+            Some(value) => {
+                let k = repr(value);
+                matches.get(&k) != Some(&1) && seen.insert(k)
+            }
+            None => true,
+        })
+        .cloned()
+        .collect()
 }
 
 /// The exact `rtdb import` invocation that resumes from a failed batch's
@@ -497,5 +564,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skip_leaves_out_matched_and_repeated_keys() {
+        let docs = [
+            serde_json::json!({"k": 1}),
+            serde_json::json!({"k": 2}),
+            serde_json::json!({"k": 3}),
+            serde_json::json!({"k": 3.0}),
+            serde_json::json!({}),
+        ];
+        let chunk: Vec<Line> = docs.into_iter().enumerate().collect();
+        let rows = [
+            serde_json::json!({"k": 1.0}),
+            serde_json::json!({"k": 2}),
+            serde_json::json!({"k": 2}),
+        ];
+        let sent: Vec<usize> = lines_to_skip_upsert(&chunk, "k", &rows)
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(sent, [1, 2, 4]);
     }
 }

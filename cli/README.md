@@ -662,6 +662,12 @@ untouched instead of updating them; both conflict modes require `--key`, a
 single-field index on the table (unique recommended — a non-unique key aborts
 the batch when it matches several rows).
 
+`skip` reads each batch's keys first and sends no write for a key that one row
+already holds, so that row keeps its version and updated-at time. A line that
+repeats a key from earlier in its batch is left out too. One race remains: a row
+created between the read and the write is not overwritten, but the write stamps
+its version and updated-at field.
+
 ## Workflow runs (`rtdb workflows`)
 
 Observe and drive durable declarative workflow runs (FM-29) in `--db`.
