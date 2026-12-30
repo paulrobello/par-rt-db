@@ -641,6 +641,35 @@ impl SubscriptionManager {
             .insert(conn, principal.clone());
     }
 
+    /// Moves every subscription of `conn` to another identity and re-runs
+    /// them under it (the session behind the connection was re-pointed by an
+    /// anonymous-to-real merge).
+    pub(crate) async fn rebind_principal(
+        &self,
+        pool: &PgPool,
+        db: &str,
+        conn: ConnId,
+        principal: &crate::auth::Principal,
+        ctx: PrincipalCtx,
+    ) {
+        self.bind_principal(conn, principal).await;
+        let Some(shard) = self.shard_get(db).await else {
+            return;
+        };
+        for (key, entry) in shard.lock().await.iter_mut() {
+            if key.0 != conn {
+                continue;
+            }
+            entry.principal_ctx = ctx.clone();
+            entry.live_principal = Some(principal.clone());
+            // The read set depends on the context; the pass rebuilds it.
+            entry.table_def = None;
+            self.set_dirty(db, key, true);
+        }
+        self.fan_out_inner(pool, db, None, Pass::Dirty).await;
+        self.schedule_retry(pool, db);
+    }
+
     pub async fn remove_conn(&self, db: &str, conn: ConnId) {
         self.conn_principals.lock().await.remove(&conn);
         let Some(shard) = self.shard_get(db).await else {

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    admin_post, fresh_db, mint_user_session, spawn_app, test_state, test_state_with_rate_limits,
+    admin_post, background_guard, fresh_db, mint_user_session, spawn_app, test_state,
+    test_state_with_presence, test_state_with_rate_limits, wrap_test_db,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -2772,5 +2773,118 @@ async fn patch_token_tables_updates_scope_in_place() -> anyhow::Result<()> {
 
     let resp = patch_token(addr, "does-not-exist", serde_json::json!([])).await;
     assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// The next text frame matching `pred`, skipping every other frame.
+async fn recv_until(ws: &mut WsStream, pred: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            match ws.next().await.expect("stream ended").expect("frame ok") {
+                Message::Text(text) => {
+                    let msg: Value = serde_json::from_str(&text).expect("json");
+                    if pred(&msg) {
+                        break msg;
+                    }
+                }
+                Message::Close(frame) => panic!("socket closed: {frame:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the expected frame never arrived")
+}
+
+/// Whether `msg` is a result of `q0` holding exactly `bodies`, all owned by `owner`.
+fn shows_notes(msg: &Value, owner: &str, bodies: &[&str]) -> bool {
+    let Some(rows) = msg["result"].as_array() else {
+        return false;
+    };
+    let mut got: Vec<&str> = rows.iter().filter_map(|r| r["body"].as_str()).collect();
+    got.sort_unstable();
+    got == bodies && rows.iter().all(|r| r["owner"] == json!(owner))
+}
+
+fn insert_note(mut_id: &str, body: &str) -> Value {
+    json!({"type": "mutate", "mutId": mut_id, "txn": {"steps": [
+        {"op": "insert", "table": "notes", "doc": {"body": body}}
+    ]}})
+}
+
+// r2-auth-01: an open socket follows its session through an anon-to-real merge.
+#[tokio::test]
+async fn open_sockets_are_promoted_by_an_anonymous_merge() -> anyhow::Result<()> {
+    let state = test_state_with_presence().await;
+    let _bg = background_guard(&state);
+    state
+        .background
+        .track(state.realtime.presence.run_flush_task());
+    let addr = spawn_app(state.clone()).await;
+
+    let db = wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, db.as_str()).await?;
+    let schema = serde_json::from_value(json!({"tables": {"notes": {
+        "fields": {"owner": {"type": "string"}, "body": {"type": "string"}},
+        "ownerField": "owner"
+    }}}))?;
+    rtdb_server::ddl::push_schema(&state.pool, db.as_str(), schema).await?;
+    sqlx::query("UPDATE rtdb_auth.databases SET anonymous_enabled = TRUE WHERE name = $1")
+        .bind(db.as_str())
+        .execute(&state.pool)
+        .await?;
+
+    let suffix = uuid::Uuid::now_v7().simple();
+    let anon = format!("u-promo-anon-{suffix}");
+    let real = format!("u-promo-real-{suffix}");
+    let anon_token = mint_user_session(&state.pool, &anon, &format!("{anon}@example.com")).await;
+    sqlx::query("UPDATE rtdb_auth.users SET anonymous = TRUE, email = NULL WHERE id = $1")
+        .bind(&anon)
+        .execute(&state.pool)
+        .await?;
+    let real_email = format!("{real}@example.com");
+    mint_user_session(&state.pool, &real, &real_email).await;
+    let add = admin_post(
+        addr,
+        "/admin/allowlist",
+        json!({"db": db.as_str(), "action": "add", "email": real_email}),
+    )
+    .await;
+    assert_eq!(add.status(), reqwest::StatusCode::OK);
+
+    let subscribe = json!({"type": "subscribe", "queryId": "q0", "query": {"table": "notes"}});
+    let mut active = ws_connect(addr).await;
+    send_json(
+        &mut active,
+        json!({"type": "auth", "token": anon_token, "db": db.as_str(), "protocolVersion": 3}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut active).await["type"], json!("authOk"));
+    send_json(&mut active, subscribe.clone()).await;
+    recv_until(&mut active, |m| m["queryId"] == json!("q0")).await;
+    send_json(&mut active, insert_note("m1", "d1")).await;
+    recv_until(&mut active, |m| shows_notes(m, &anon, &["d1"])).await;
+    send_json(&mut active, json!({"type": "presence", "room": "r"})).await;
+    recv_until(&mut active, |m| m["type"] == json!("presenceSnapshot")).await;
+
+    let mut idle = ws_connect(addr).await;
+    auth(&mut idle, &anon_token, db.as_str()).await;
+    send_json(&mut idle, subscribe).await;
+    recv_until(&mut idle, |m| shows_notes(m, &anon, &["d1"])).await;
+
+    rtdb_server::merge::merge_users(&state, &anon, &real).await?;
+
+    send_json(&mut active, insert_note("m2", "d2")).await;
+    // The reply, the held subscription and the presence member, in any order.
+    let (mut wrote, mut held, mut member) = (false, false, false);
+    while !(wrote && held && member) {
+        let msg = recv_until(&mut active, |_| true).await;
+        wrote |= msg["type"] == json!("mutateOk") && msg["mutId"] == json!("m2");
+        held |= shows_notes(&msg, &real, &["d1", "d2"]);
+        member |= msg["type"] == json!("presenceDelta")
+            && msg["stateChanged"][0]["user"]["userId"] == json!(real);
+    }
+
+    recv_until(&mut idle, |m| shows_notes(m, &real, &["d1", "d2"])).await;
     Ok(())
 }

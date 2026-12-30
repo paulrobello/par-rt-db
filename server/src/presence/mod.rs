@@ -269,6 +269,24 @@ impl PresenceManager {
         Ok(())
     }
 
+    /// Replaces the identity of `conn` in every room it is in, and
+    /// broadcasts the change.
+    pub(crate) async fn rebind_user(&self, db: &str, conn: ConnId, user: AuthedUser) {
+        let shard = self.shard(db).await;
+        let mut p = shard.lock().await;
+        let rooms = p.conn_rooms.get(&conn).cloned().unwrap_or_default();
+        for room in &rooms {
+            if let Some(session) = p.rooms.get_mut(room).and_then(|m| m.get_mut(&conn)) {
+                session.user = user.clone();
+            }
+        }
+        drop(p);
+        for room in rooms {
+            self.mark_dirty(db, &room).await;
+            self.gossip_publish(db, &room).await;
+        }
+    }
+
     /// Leave a room; no-op if not joined. Never errors.
     pub async fn leave(&self, db: &str, conn: ConnId, room: &str) {
         let shard = self.shard(db).await;

@@ -270,12 +270,11 @@ pub(super) struct MemberDiff {
 /// Compute the `PresenceDelta` buckets between two full member lists for the
 /// same room: members present in `after` but not `before` are `joined`,
 /// members present in `before` but not `after` are `left` (by
-/// `connection_id`), and members present in both whose `state` differs are
-/// `state_changed` (this also covers a TTL expiry — `expire_once` nulls
+/// `connection_id`), and members present in both whose `state` or user id
+/// differs are `state_changed` (this also covers a TTL expiry — `expire_once` nulls
 /// `state` without touching membership, so that transition lands here, never
-/// in `left`). `user` is not compared: a member's `user` never changes after
-/// join (there is no rename op), so a same-id member is fully identified by
-/// its state alone.
+/// in `left`). A member's user changes only when its connection follows a
+/// session re-pointed by an anonymous-to-real merge.
 pub(super) fn diff_members(before: &[PresenceMember], after: &[PresenceMember]) -> MemberDiff {
     let before_by_id: HashMap<&str, &PresenceMember> = before
         .iter()
@@ -288,7 +287,9 @@ pub(super) fn diff_members(before: &[PresenceMember], after: &[PresenceMember]) 
     for m in after {
         match before_by_id.get(m.connection_id.as_str()) {
             None => joined.push(m.clone()),
-            Some(prev) if prev.state != m.state => state_changed.push(m.clone()),
+            Some(prev) if prev.state != m.state || prev.user.user_id != m.user.user_id => {
+                state_changed.push(m.clone())
+            }
             Some(_) => {}
         }
     }

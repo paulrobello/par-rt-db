@@ -26,6 +26,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, interval};
 
 use crate::AppState;
+use crate::auth::session::lookup_session;
 use crate::auth::{
     Principal, PrincipalCtx, authed_user, authorize, is_admin, resolve_bearer, session_still_valid,
 };
@@ -577,6 +578,52 @@ fn rate_limit_exceeded() -> RtDbError {
     RtDbError::bad_request("rate limit exceeded")
 }
 
+/// The principal a session-backed connection must now run as, when its session
+/// row was re-pointed to another user since the principal was read (an
+/// anonymous-to-real merge). `None` keeps the current one: revocation, expiry
+/// and lookup failures are left to [`authorize_op`].
+async fn follow_session(pool: &sqlx::PgPool, principal: &Principal) -> Option<Principal> {
+    let Principal::User {
+        user_id,
+        session_hash: Some(hash),
+        ..
+    } = principal
+    else {
+        return None;
+    };
+    match lookup_session(pool, hash).await {
+        Ok(Some(fresh)) if matches!(&fresh, Principal::User { user_id: now, .. } if now != user_id) => {
+            Some(fresh)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "session re-read failed; keeping the connection's principal");
+            None
+        }
+    }
+}
+
+/// Moves what the connection registered under its old identity, live
+/// subscriptions and presence sessions, to `principal`.
+async fn rebind_connection(state: &AppState, db: &str, conn_id: ConnId, principal: &Principal) {
+    // A principal the database does not admit keeps its row-gated context; the
+    // fan-out re-authorization then ends its subscriptions.
+    let ctx = match authorize_op(&state.pool, principal, db).await {
+        Ok((ctx, _)) => ctx,
+        Err(_) => principal.row_ctx(),
+    };
+    state
+        .realtime
+        .subs
+        .rebind_principal(&state.pool, db, conn_id, principal, ctx)
+        .await;
+    state
+        .realtime
+        .presence
+        .rebind_user(db, conn_id, authed_user(principal))
+        .await;
+}
+
 /// Drives one WebSocket connection end to end: auth handshake, then a single
 /// `tokio::select!` loop serializing inbound frames, outbound channel
 /// messages, and liveness pings through one socket handle (no read/write
@@ -604,7 +651,7 @@ async fn handle_socket(
     });
 
     let mut rate_limiter = ConnRateLimiter::new();
-    let Some((principal, db, protocol_version)) =
+    let Some((mut principal, db, protocol_version)) =
         authenticate(&mut socket, &state, &headers, &mut rate_limiter, &meter).await
     else {
         return;
@@ -633,7 +680,9 @@ async fn handle_socket(
                 // frames already queued never reach the revoked client.
                 let kick = outbound.clone();
                 Box::pin(async move {
-                    match authorize_op(&pool, &principal, &db).await {
+                    let followed = follow_session(&pool, &principal).await;
+                    let current = followed.as_ref().unwrap_or(&principal);
+                    match authorize_op(&pool, current, &db).await {
                         Ok(_) => true,
                         Err(error) => {
                             tracing::debug!(conn = conn_id, error = %error, "liveness check failed; closing");
@@ -715,8 +764,14 @@ async fn handle_socket(
                                  out_tx: &outbound,
                                  feeds: &feeds,
                              };
-                             if handle_text_frame(&fctx, &mut rate_limiter, &text).await {
+                             let mut promoted = None;
+                             if handle_text_frame(&fctx, &mut rate_limiter, &text, &mut promoted)
+                                 .await
+                             {
                                  closing = true;
+                             }
+                             if let Some(fresh) = promoted {
+                                 principal = fresh;
                              }
                          }
                      }
@@ -764,6 +819,10 @@ async fn handle_socket(
         // close code — `remove_conn` below evicts the connection's
                      // subscriptions and presence sessions, so watchers stop
                      // seeing it and it stops seeing them.
+                     if let Some(fresh) = follow_session(&state.pool, &principal).await {
+                         rebind_connection(&state, &db, conn_id, &fresh).await;
+                         principal = fresh;
+                     }
                      match authorize_op(&state.pool, &principal, &db).await {
                          Err(error) => {
                              terminate(&outbound, error);
@@ -1018,6 +1077,7 @@ async fn handle_text_frame(
     fctx: &FrameCtx<'_>,
     rate_limiter: &mut ConnRateLimiter,
     text: &str,
+    promoted: &mut Option<Principal>,
 ) -> bool {
     if text.len() > MAX_FRAME_BYTES {
         terminate(fctx.out_tx, RtDbError::bad_request("frame too large"));
@@ -1052,6 +1112,26 @@ async fn handle_text_frame(
                 return true;
             }
         };
+
+    // Every other frame authorizes, so it must run as whoever the session
+    // belongs to now.
+    if !matches!(
+        client_msg,
+        ClientMessage::Auth { .. }
+            | ClientMessage::Ping
+            | ClientMessage::Unsubscribe { .. }
+            | ClientMessage::FeedAck { .. }
+            | ClientMessage::FeedUnsubscribe { .. }
+    ) {
+        *promoted = follow_session(&fctx.state.pool, fctx.principal).await;
+        if let Some(fresh) = promoted {
+            rebind_connection(fctx.state, fctx.db, fctx.conn_id, fresh).await;
+        }
+    }
+    let fctx = &FrameCtx {
+        principal: promoted.as_ref().unwrap_or(fctx.principal),
+        ..*fctx
+    };
 
     if let Some(capability) = &fctx.principal.row_ctx().host_capability
         && !matches!(
