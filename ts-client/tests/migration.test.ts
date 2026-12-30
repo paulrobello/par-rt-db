@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { InMemoryRtDbClient } from "../src/in_memory/index.js";
+import { defineSchema, defineTable, t } from "../src/schema.js";
 import { Migration } from "../src/migration.js";
 
 describe("Migration builder", () => {
@@ -96,5 +98,20 @@ describe("Migration builder", () => {
     first.directives.push({ op: "dropTable", name: "x" });
     const second = m.build();
     expect(second.directives).toHaveLength(1);
+  });
+});
+
+describe("InMemoryRtDbClient migrate — setDefault counter and trgm limit", () => {
+  const wide = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`f${i}`, t.string()]));
+
+  it("does not turn trgm on for a search index over 32 fields", () => {
+    const schema = defineSchema({
+      docs: defineTable(wide).searchIndex("s", Object.keys(wide)),
+    });
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(schema);
+    c.pushSchema(schema);
+    const stored = c.migrate({ directives: [], dryRun: true }).schema;
+    expect(stored.tables.docs?.indexes?.[0]?.trgm).toBeFalsy();
   });
 });

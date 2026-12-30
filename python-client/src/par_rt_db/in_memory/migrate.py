@@ -246,7 +246,9 @@ def _grandfather_trgm(old: SchemaDef | None, new: SchemaDef) -> None:
         if old_table is None:
             continue
         for new_index in new_table.indexes:
-            if new_index.search and not new_index.trgm:
+            # A trigram index over more than 32 columns cannot be built, so such
+            # an index never had one to keep.
+            if new_index.search and not new_index.trgm and len(new_index.fields) <= 32:
                 was_search = any(i.name == new_index.name and i.search for i in old_table.indexes)
                 if was_search:
                     new_index.trgm = True

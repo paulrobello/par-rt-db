@@ -163,7 +163,8 @@ func grandfatherTrgm(old: SchemaDef?, next: inout SchemaDef) {
     guard let old else { return }
     for (tableName, oldTable) in old.tables {
         guard var indexes = next.tables[tableName]?.indexes else { continue }
-        for idx in indexes.indices where indexes[idx].search && !indexes[idx].trgm {
+        // A trigram index over more than 32 columns cannot be built.
+        for idx in indexes.indices where indexes[idx].search && !indexes[idx].trgm && indexes[idx].fields.count <= 32 {
             let wasSearch = (oldTable.indexes ?? []).contains {
                 $0.name == indexes[idx].name && $0.search
             }

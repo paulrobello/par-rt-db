@@ -4,6 +4,7 @@
 package inmemory
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -240,5 +241,27 @@ func TestMigrateDryRunRenameLeavesTheInstalledSchema(t *testing.T) {
 	}
 	if got := s.SchemaSnapshot().Tables["items"].Indexes[0].Fields[0]; got != "a" {
 		t.Fatalf("dry run renamed the installed index field to %q", got)
+	}
+}
+
+func TestRepushLeavesTrgmOffOnAWideSearchIndex(t *testing.T) {
+	s := NewStore()
+	schema := buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("docs", func(tb *dsl.TableBuilder) {
+			names := make([]string, 33)
+			for i := range names {
+				names[i] = fmt.Sprintf("f%d", i)
+				tb.Field(names[i], dsl.Str())
+			}
+			tb.SearchIndex("s", "", names...)
+		})
+	})
+	for range 2 {
+		if err := s.PushSchema(schema); err != nil {
+			t.Fatalf("push: %v", err)
+		}
+	}
+	if s.SchemaSnapshot().Tables["docs"].Indexes[0].Trgm {
+		t.Fatal("trgm was turned on for an index over 32 fields")
 	}
 }

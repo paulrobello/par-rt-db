@@ -152,7 +152,9 @@ func grandfatherTrgm(old, next *SchemaDef) {
 		}
 		for i := range newTable.Indexes {
 			newIndex := &newTable.Indexes[i]
-			if !newIndex.Search || newIndex.Trgm {
+			// A trigram index over more than 32 columns cannot be built, so such
+			// an index never had one to keep.
+			if !newIndex.Search || newIndex.Trgm || len(newIndex.Fields) > 32 {
 				continue
 			}
 			for _, oldIndex := range oldTable.Indexes {

@@ -127,4 +127,17 @@ class ASchemaTest {
         assertEquals(setOf("a", "b"), s.tables.getValue("t").fields.keys)
         assertEquals(ErrorCode.BAD_REQUEST, code { s.pushSchema(WireJson.parse("""{"tables":{}}""")) })
     }
+
+    @Test
+    fun repushLeavesTrgmOffOnAWideSearchIndex() {
+        val names = (0..32).map { "f$it" }
+        val fields = names.joinToString(",") { """"$it":{"type":"string"}""" }
+        val indexed = names.joinToString(",") { """"$it"""" }
+        val schema =
+            WireJson.parse("""{"tables":{"docs":{"fields":{$fields},"indexes":[{"name":"s","fields":[$indexed],"search":true}]}}}""")
+        val c = InMemoryClient()
+        c.pushSchema(schema)
+        c.pushSchema(schema)
+        assertFalse(c.store.schema!!.tables.getValue("docs").indexes[0].trgm)
+    }
 }

@@ -200,3 +200,21 @@ def test_ttl_default_wins_over_defaults_entry_on_same_field() -> None:
     doc = c.get("sessions", str(res.model_dump()["id"]))
     assert doc is not None
     assert doc["expiresAt"] == 11_000
+
+
+def test_repush_leaves_trgm_off_on_a_search_index_over_32_fields() -> None:
+    names = [f"f{i}" for i in range(33)]
+    schema = Schema.model_validate(
+        {
+            "tables": {
+                "docs": {
+                    "fields": {n: {"type": "string"} for n in names},
+                    "indexes": [{"name": "s", "fields": names, "search": True}],
+                }
+            }
+        }
+    )
+    c = _new_client(schema)
+    c.push_schema(schema)
+    stored = c.migrate_schema([], dry_run=True).model_dump(by_alias=True)["schema"]
+    assert not stored["tables"]["docs"]["indexes"][0].get("trgm")

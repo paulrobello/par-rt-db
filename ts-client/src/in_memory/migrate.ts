@@ -197,7 +197,9 @@ export function grandfatherTrgm(old: SchemaJson | undefined, next: SchemaJson): 
       continue;
     }
     for (const newIndex of newTable.indexes ?? []) {
-      if (newIndex.search && !newIndex.trgm) {
+      // A trigram index over more than 32 columns cannot be built, so such an
+      // index never had one to keep.
+      if (newIndex.search && !newIndex.trgm && newIndex.fields.length <= 32) {
         const wasSearch = (oldTable.indexes ?? []).some(
           (oldIndex) => oldIndex.name === newIndex.name && oldIndex.search,
         );

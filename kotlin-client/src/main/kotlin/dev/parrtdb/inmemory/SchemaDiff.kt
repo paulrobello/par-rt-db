@@ -63,7 +63,8 @@ fun grandfatherTrgm(old: SchemaDef?, next: SchemaDef): SchemaDef {
             newTable.copy(
                 indexes =
                     newTable.indexes.map { ni ->
-                        if (!ni.search || ni.trgm) {
+                        // A trigram index over more than 32 columns cannot be built.
+                        if (!ni.search || ni.trgm || ni.fields.size > 32) {
                             ni
                         } else if (oldTable.indexes.any { it.name == ni.name && it.search }) {
                             ni.copy(trgm = true)
