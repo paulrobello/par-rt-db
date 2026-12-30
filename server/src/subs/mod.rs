@@ -50,7 +50,7 @@ use crate::txn::WriteSet;
 use decide::{Decision, decide};
 use liveness::{
     OWNER_CHANGED_MSG, all_token_keys, apply_principal_liveness, apply_session_liveness,
-    apply_token_scope, end_out_of_scope, end_out_of_scope_with, out_of_scope_keys,
+    apply_token_scope, end_out_of_scope, end_out_of_scope_with, end_with_error, out_of_scope_keys,
     principal_liveness, principal_may_push, session_liveness, session_may_push, token_may_push,
     token_scope,
 };
@@ -87,6 +87,9 @@ struct SubEntry {
     live: LiveShare,
     last: String,
     read_set: ReadSet,
+    /// The table def `read_set` was derived from; `None` once the table is
+    /// gone. A pass that sees a different def rebuilds the read set.
+    table_def: Option<TableDef>,
     /// The subscriber's per-row auth context, captured at subscribe time.
     /// `user_id = None` = bypass (machine tokens / scheduled jobs / admin);
     /// `Some` = re-run this subscription's query filtered to that user's rows,
@@ -108,9 +111,8 @@ type DbSubs = HashMap<(ConnId, String), SubEntry>;
 #[derive(Default)]
 struct DirtySubs {
     keys: HashSet<(ConnId, String)>,
-    /// Schema the retry passes run under. `Some` exactly while a retry task is
-    /// running for this database.
-    retry_schema: Option<Arc<SchemaDef>>,
+    /// Whether a retry task is running for this database.
+    retrying: bool,
 }
 
 /// What a fan-out pass re-runs.
@@ -165,7 +167,21 @@ pub struct SubscriptionManager {
     dirty: std::sync::Mutex<HashMap<String, DirtySubs>>,
     /// Handle the retry task holds, so it cannot keep the manager alive.
     this: Weak<SubscriptionManager>,
+    /// Invalidations seen per database. A subscribe reads it around its
+    /// query and registration: on a non-owner replica write sets arrive
+    /// outside the committer turn. Never held across an `.await`.
+    generations: std::sync::Mutex<HashMap<String, u64>>,
+    /// Reconnect sweeps, which invalidate every database.
+    sweeps: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    register_pause: std::sync::Mutex<Option<RegisterPause>>,
 }
+
+#[cfg(any(test, feature = "test-support"))]
+type RegisterPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// One finished re-run, reduced before the apply pass sees it. The pass
 /// keeps only what it applies — the canonical result, the refreshed
@@ -316,7 +332,65 @@ impl SubscriptionManager {
             metrics,
             verify_skip_every,
             skip_seq: AtomicU64::new(0),
+            generations: std::sync::Mutex::new(HashMap::new()),
+            sweeps: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            register_pause: std::sync::Mutex::new(None),
         })
+    }
+
+    /// The invalidation counters for `db`; a change between two reads means
+    /// a write set or sweep arrived in between.
+    pub fn invalidations(&self, db: &str) -> (u64, u64) {
+        let generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            generations.get(db).copied().unwrap_or(0),
+            self.sweeps.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Raised BEFORE the invalidation looks up shards or entries, so one that
+    /// misses a registering subscription is visible to its second read.
+    fn note_invalidation(&self, db: &str) {
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *generations.entry(db.to_string()).or_default() += 1;
+    }
+
+    /// Holds the next subscribe between its initial query and `register`:
+    /// the receiver fires when it gets there, the sender lets it continue.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_register(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .register_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn register_pause_point(&self) {
+        let pause = self
+            .register_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((reached, release)) = pause {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
     }
 
     /// Whether this skip should be shadow-verified. Deterministic every-Nth
@@ -355,9 +429,8 @@ impl SubscriptionManager {
         }
     }
 
-    /// Records `schema` for the retry passes and returns whether the caller
-    /// must start the retry task.
-    fn arm_retry(&self, db: &str, schema: &SchemaDef) -> bool {
+    /// Returns whether the caller must start the retry task.
+    fn arm_retry(&self, db: &str) -> bool {
         let mut map = self.dirty_map();
         let Some(state) = map.get_mut(db) else {
             return false;
@@ -365,26 +438,25 @@ impl SubscriptionManager {
         if state.keys.is_empty() {
             return false;
         }
-        state
-            .retry_schema
-            .replace(Arc::new(schema.clone()))
-            .is_none()
+        !std::mem::replace(&mut state.retrying, true)
     }
 
-    /// The schema for the next retry pass. `None` ends the retry task, and
+    /// Whether the retry task has another pass to run. `false` ends it, and
     /// drops the db's state under the same lock so a later mark starts anew.
-    fn next_retry(&self, db: &str) -> Option<Arc<SchemaDef>> {
+    fn next_retry(&self, db: &str) -> bool {
         let mut map = self.dirty_map();
-        let state = map.get(db)?;
+        let Some(state) = map.get(db) else {
+            return false;
+        };
         if state.keys.is_empty() {
             map.remove(db);
-            return None;
+            return false;
         }
-        state.retry_schema.clone()
+        true
     }
 
-    fn schedule_retry(&self, pool: &PgPool, db: &str, schema: &SchemaDef) {
-        if !self.arm_retry(db, schema) {
+    fn schedule_retry(&self, pool: &PgPool, db: &str) {
+        if !self.arm_retry(db) {
             return;
         }
         let (this, pool, db) = (self.this.clone(), pool.clone(), db.to_string());
@@ -396,17 +468,20 @@ impl SubscriptionManager {
                 let Some(manager) = this.upgrade() else {
                     return;
                 };
-                if pool.is_closed() {
+                if pool.is_closed() || !manager.next_retry(&db) {
                     return;
                 }
-                let Some(schema) = manager.next_retry(&db) else {
-                    return;
-                };
-                manager
-                    .fan_out_inner(&pool, &db, &schema, Pass::Dirty)
-                    .await;
+                manager.fan_out_inner(&pool, &db, None, Pass::Dirty).await;
             }
         });
+    }
+
+    /// Re-runs `(conn, query_id)` after an invalidation overlapped its
+    /// registration, so the initial result is followed by the correction.
+    pub(crate) async fn catch_up(&self, pool: &PgPool, db: &str, conn: ConnId, query_id: String) {
+        self.set_dirty(db, &(conn, query_id), true);
+        self.fan_out_inner(pool, db, None, Pass::Dirty).await;
+        self.schedule_retry(pool, db);
     }
 
     /// Get-or-insert the shard for `db` (used by `register`). The outer lock
@@ -429,7 +504,10 @@ impl SubscriptionManager {
     /// Whether this manager has a shard for `db`. Shards are retained after
     /// teardown, so a concurrent registration cannot race a notification into
     /// the fast path as an apparent non-subscriber.
+    /// Its only caller is the write-set listener, which returns early on
+    /// `false`, so it counts the invalidation first.
     pub(crate) async fn has_db(&self, db: &str) -> bool {
+        self.note_invalidation(db);
         self.shard_get(db).await.is_some()
     }
 
@@ -440,6 +518,7 @@ impl SubscriptionManager {
     /// under the outer lock, which is dropped before any inner shard lock is
     /// taken (a `fan_out` can hold a shard lock across re-run round-trips).
     pub(crate) async fn dbs_with_subs(&self) -> Vec<String> {
+        self.sweeps.fetch_add(1, Ordering::SeqCst);
         let shards: Vec<(String, Arc<Mutex<DbSubs>>)> = {
             let guard = self.subs.lock().await;
             guard
@@ -583,6 +662,10 @@ impl SubscriptionManager {
         let mut guard = self.subs.lock().await;
         guard.remove(db);
         self.dirty_map().remove(db);
+        self.generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(db);
     }
 
     /// Total active subscriptions across all databases (a dashboard gauge).
@@ -676,10 +759,9 @@ impl SubscriptionManager {
     /// the subscriber's per-row auth identity (see `SubEntry::owner`).
     /// `table_def` resolves the query's index/field types so an `Indexed` or
     /// `Ordered` ReadSet can be derived for fine-grained invalidation; a `get`
-    /// query ignores it. The def is borrowed only for derivation — the stored
-    /// `ReadSet` owns its binds, so the subscription survives a later schema
-    /// evolution (an `Indexed` referencing a since-changed field biases to
-    /// re-run via `Window::contains`'s "any doubt ⇒ outside" rule).
+    /// query ignores it. The def is kept with the subscription: the `ReadSet`
+    /// is only valid under it, so `fan_out` rebuilds the set and re-runs when
+    /// the schema it is given holds a different one.
     /// `initial` is the result just pushed, from which an `Ordered` read seeds
     /// its top-N boundary; every other shape ignores it.
     ///
@@ -733,6 +815,7 @@ impl SubscriptionManager {
                 live,
                 last,
                 read_set,
+                table_def: Some(table_def.clone()),
                 principal_ctx,
                 live_principal,
             },
@@ -741,9 +824,10 @@ impl SubscriptionManager {
     }
 
     /// Re-runs every subscription on `db` whose query table is in
-    /// `write_set`, pushing a `QueryUpdate` only when the canonical result
-    /// changed. A subscriber whose re-run errors (e.g. an evolved schema) is
-    /// logged and skipped, never fails the caller. Send errors (receiver
+    /// `write_set`, and every one reading a table `schema` no longer has,
+    /// pushing a `QueryUpdate` only when the canonical result changed. A
+    /// re-run that fails never fails the caller: a retryable error is retried
+    /// later, any other ends the subscription with `subscribeErr`. Send errors (receiver
     /// dropped) are ignored; connection teardown is expected to call
     /// `remove_conn` separately.
     ///
@@ -769,11 +853,12 @@ impl SubscriptionManager {
         // spans nest under this one. The body runs in an instrumented `async`
         // block because a sync `Span::enter` guard is `!Send` and would poison
         // this `Send` future across the `.await`s in `fan_out_inner`.
+        self.note_invalidation(db);
         let span = tracing::info_span!("subs.fan_out", db, tables = ?write_set.tables);
-        self.fan_out_inner(pool, db, schema, Pass::Write(write_set))
+        self.fan_out_inner(pool, db, Some(schema), Pass::Write(write_set))
             .instrument(span)
             .await;
-        self.schedule_retry(pool, db, schema);
+        self.schedule_retry(pool, db);
     }
 
     /// ARC-205: re-run EVERY subscription on `db`, ignoring read-set skip
@@ -785,14 +870,22 @@ impl SubscriptionManager {
     /// each re-run goes through the same `FAN_OUT_CONCURRENCY` gate as a
     /// write-driven fan-out.
     pub(crate) async fn refan(&self, pool: &PgPool, db: &str, schema: &SchemaDef) {
+        self.note_invalidation(db);
         let span = tracing::info_span!("subs.refan", db);
-        self.fan_out_inner(pool, db, schema, Pass::All)
+        self.fan_out_inner(pool, db, Some(schema), Pass::All)
             .instrument(span)
             .await;
-        self.schedule_retry(pool, db, schema);
+        self.schedule_retry(pool, db);
     }
 
-    async fn fan_out_inner(&self, pool: &PgPool, db: &str, schema: &SchemaDef, pass: Pass<'_>) {
+    /// `schema: None` runs the pass under the stored schema.
+    async fn fan_out_inner(
+        &self,
+        pool: &PgPool,
+        db: &str,
+        schema: Option<&SchemaDef>,
+        pass: Pass<'_>,
+    ) {
         // Clone the shard Arc out under the outer lock, then drop the outer
         // guard before the per-subscription re-runs. This is the heart of
         // ARC-001: the re-runs (each a Postgres round-trip) hold only this
@@ -805,12 +898,47 @@ impl SubscriptionManager {
         };
         let mut db_subs = shard.lock().await;
 
+        // A retry pass reads the stored schema, under the shard lock. A
+        // non-owner replica can handle a write set before its cache hears of
+        // the migration behind it, and retrying under that would never heal.
+        let given = schema;
+        let stored;
+        let schema = match given {
+            Some(schema) => schema,
+            None => match crate::db::load_schema(pool, db).await {
+                Ok(Some(schema)) => {
+                    stored = schema;
+                    &stored
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%error, db, "retry pass: schema load failed");
+                    return;
+                }
+            },
+        };
+
         // ENH-034: decide pass. Classify every matching subscription exactly as
         // before (`decide` is unchanged), but only collect what a concurrent
         // re-run needs — the mutable `entry` borrow doesn't need to span the
         // `.await`s below, so it doesn't have to.
         let dirty = self.dirty_keys(db);
         let mut pending = Vec::new();
+        let mut rebuilt = HashSet::new();
+        for (key, entry) in db_subs.iter_mut() {
+            let examined = match pass {
+                Pass::Write(write_set) => write_set.tables.contains(&entry.query.table),
+                Pass::All => true,
+                Pass::Dirty => dirty.contains(key),
+            };
+            let table_def = schema.tables.get(&entry.query.table);
+            if examined && entry.table_def.as_ref() != table_def {
+                entry.read_set =
+                    table_def.map_or(ReadSet::Table, |def| ReadSet::from_query(&entry.query, def));
+                entry.table_def = table_def.cloned();
+                rebuilt.insert(key.clone());
+            }
+        }
         for (key, entry) in db_subs.iter() {
             let is_dirty = dirty.contains(key);
             if matches!(pass, Pass::Dirty) && !is_dirty {
@@ -835,7 +963,14 @@ impl SubscriptionManager {
                 .lookups
                 .iter()
                 .any(|lk| write_set.tables.contains(&lk.table));
-            if !parent_touched && !lookup_touched {
+            // A renamed or dropped table may not be named in the write set.
+            let table_gone = !schema.tables.contains_key(&entry.query.table)
+                || entry
+                    .query
+                    .lookups
+                    .iter()
+                    .any(|lk| !schema.tables.contains_key(&lk.table));
+            if !parent_touched && !lookup_touched && !table_gone {
                 continue;
             }
             // When only a lookup table was written, the parent-table window
@@ -845,7 +980,7 @@ impl SubscriptionManager {
             // joined tables is deferred).
             // A dirty entry's read set may describe a result the subscriber
             // never received, so it cannot justify a skip.
-            let verifying = if lookup_touched || is_dirty {
+            let verifying = if lookup_touched || is_dirty || table_gone || rebuilt.contains(key) {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_subs_rerun(db);
                 }
@@ -911,6 +1046,23 @@ impl SubscriptionManager {
         let token_scopes = token_scope(pool, &db_subs).await;
         apply_token_scope(&mut db_subs, &token_scopes);
 
+        // A write set can reach a non-owner replica before its schema cache
+        // catches up, so a failure ends nothing while the stored schema
+        // differs: the retry pass decides under that one.
+        let outdated = match given {
+            Some(given)
+                if results
+                    .iter()
+                    .any(|(.., rerun)| matches!(rerun, Err(e) if !is_retryable(e))) =>
+            {
+                !matches!(
+                    crate::db::load_schema(pool, db).await,
+                    Ok(Some(stored)) if stored == *given
+                )
+            }
+            _ => false,
+        };
+
         // Apply pass: the same bookkeeping as the former sequential loop,
         // driven from the reduced re-runs instead of an in-place iteration.
         for (key, verifying, rerun) in results {
@@ -925,9 +1077,21 @@ impl SubscriptionManager {
                         error = %err,
                         db,
                         query_id,
-                        "subscription re-run failed; skipping"
+                        "subscription re-run failed"
                     );
-                    self.set_dirty(db, &key, is_retryable(&err));
+                    // A permanent failure ends the subscription, once the
+                    // push gates allow telling the subscriber.
+                    if is_retryable(&err)
+                        || outdated
+                        || !principal_may_push(entry, &principal_states)
+                        || !session_may_push(entry, &session_states)
+                        || !token_may_push(entry, &token_scopes)
+                    {
+                        self.set_dirty(db, &key, true);
+                    } else {
+                        self.set_dirty(db, &key, false);
+                        end_with_error(&mut db_subs, &key, err);
+                    }
                     continue;
                 }
             };
@@ -1004,19 +1168,18 @@ mod dirty_tests {
     #[test]
     fn a_dirty_mark_arms_one_retry_until_cleared() {
         let manager = SubscriptionManager::new();
-        let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables": {}})).unwrap();
         let key = (1, "q".to_string());
 
-        assert!(!manager.arm_retry("db", &schema));
+        assert!(!manager.arm_retry("db"));
         manager.set_dirty("db", &key, true);
-        assert!(manager.arm_retry("db", &schema));
-        assert!(!manager.arm_retry("db", &schema), "one retry task per db");
-        assert!(manager.next_retry("db").is_some());
+        assert!(manager.arm_retry("db"));
+        assert!(!manager.arm_retry("db"), "one retry task per db");
+        assert!(manager.next_retry("db"));
 
         manager.set_dirty("db", &key, false);
-        assert!(manager.next_retry("db").is_none());
+        assert!(!manager.next_retry("db"));
         manager.set_dirty("db", &key, true);
-        assert!(manager.arm_retry("db", &schema), "a later mark starts anew");
+        assert!(manager.arm_retry("db"), "a later mark starts anew");
     }
 
     #[tokio::test]
@@ -1041,6 +1204,7 @@ mod dirty_tests {
                 live: tx.live_share(0),
                 last: "[]".into(),
                 read_set: ReadSet::Table,
+                table_def: None,
                 principal_ctx: PrincipalCtx::bypass(),
                 live_principal: None,
             },
@@ -1051,7 +1215,60 @@ mod dirty_tests {
         manager.fan_out(&pool, "db", &schema, &write_set).await;
 
         assert!(manager.dirty_keys("db").contains(&key));
-        assert!(manager.dirty_map()["db"].retry_schema.is_some());
+        assert!(manager.dirty_map()["db"].retrying);
+    }
+
+    /// A pass holding a schema older than a subscription (a non-owner replica's
+    /// listener racing a push) must not end it for reading an "unknown" table.
+    #[tokio::test]
+    async fn a_pass_under_an_outdated_schema_does_not_end_the_subscription() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".to_string());
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        crate::db::bootstrap(&pool).await.unwrap();
+        let db = format!("t{}", uuid::Uuid::now_v7().simple());
+        crate::db::create_database(&pool, &db).await.unwrap();
+        let current: SchemaDef = serde_json::from_value(serde_json::json!({"tables": {"items": {
+            "fields": { "name": { "type": "string" } }
+        }}}))
+        .unwrap();
+        crate::ddl::push_schema(&pool, &db, current.clone())
+            .await
+            .unwrap();
+        let outdated: SchemaDef =
+            serde_json::from_value(serde_json::json!({"tables": {}})).unwrap();
+
+        let manager = SubscriptionManager::new();
+        let (tx, mut rx) = crate::ws::Outbound::channel(8);
+        manager.shard_insert(&db).await.lock().await.insert(
+            (1, "q".to_string()),
+            SubEntry {
+                table_def: current.tables.get("items").cloned(),
+                read_set: ReadSet::Table,
+                query: serde_json::from_value(serde_json::json!({"table": "items"})).unwrap(),
+                tx: tx.clone(),
+                slot: Arc::new(crate::ws::OutboundSlot::default()),
+                live: tx.live_share(0),
+                last: "before".into(),
+                principal_ctx: PrincipalCtx::bypass(),
+                live_principal: None,
+            },
+        );
+        let mut write_set = WriteSet::default();
+        write_set.tables.insert("items".to_string());
+
+        manager.fan_out(&pool, &db, &outdated, &write_set).await;
+        let frame = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await;
+
+        crate::db::drop_database(&pool, &db).await.unwrap();
+        let message = frame.ok().flatten().and_then(|f| f.into_msg().ok());
+        assert!(
+            matches!(
+                message,
+                Some(crate::protocol::ServerMessage::QueryUpdate { .. })
+            ),
+            "got {message:?}"
+        );
     }
 
     #[test]

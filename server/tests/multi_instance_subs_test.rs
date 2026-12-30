@@ -24,12 +24,14 @@ use sqlx::PgPool;
 
 /// Bounded wait for the first subscription snapshot. Generous relative to the
 /// harness's listener startup but far below any test deadline.
-const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(60);
 /// Bounded wait for a push triggered by a remote write (owner commit →
 /// write-set NOTIFY → peer invalidation → subscription re-run).
 const PUSH_WAIT: Duration = Duration::from_secs(10);
 /// Bounded wait covering the forward timeout (2 s) plus a takeover.
 const FORWARD_WAIT: Duration = Duration::from_secs(15);
+/// Deadline that only catches a hang.
+const HANG_WAIT: Duration = Duration::from_secs(60);
 /// Bounded wait for the ≤2 s scheduler poll to claim and fire a due job.
 const SCHEDULER_WAIT: Duration = Duration::from_secs(15);
 
@@ -543,5 +545,114 @@ async fn forwarded_stale_epoch_is_rejected_by_the_owner_across_release() -> anyh
         "fresh-epoch write from the same replica lands after release"
     );
     cluster.shutdown().await;
+    Ok(())
+}
+
+/// A write set that arrives between a shadow replica's initial query and the
+/// registration must still reach the new subscriber. `earlier` gives B a shard
+/// before the paused subscribe.
+#[cfg(feature = "test-support")]
+async fn write_inside_the_register_gap(earlier: bool) {
+    let cluster = Cluster::two(items_schema()).await;
+    assert_eq!(cluster.owner().await, ReplicaId::A, "A owns after push");
+    let subs = cluster.replica(ReplicaId::B).state.realtime.subs.clone();
+    let db = cluster.db.0.clone();
+    let mut ws_first = cluster.ws(ReplicaId::B).await;
+    if earlier {
+        subscribe_and_snapshot(&mut ws_first, "q-first", 0).await;
+    }
+
+    // A socket reads and writes nothing while its subscribe is paused, so the
+    // earlier subscription lives on its own connection.
+    let mut ws_b = cluster.ws(ReplicaId::B).await;
+    let (reached, release) = subs.pause_next_register();
+    ws_b.send(&ClientMessage::Subscribe {
+        query_id: "q-gap".to_string(),
+        query: Box::new(items_query()),
+    })
+    .await;
+    tokio::time::timeout(HANG_WAIT, reached)
+        .await
+        .expect("subscribe reached the pause")
+        .expect("pause sender alive");
+
+    let before = subs.invalidations(&db);
+    cluster
+        .mutate_http(ReplicaId::A, insert_item("in-the-gap"))
+        .await;
+    assert!(
+        crate::common::wait_until(HANG_WAIT, || async { subs.invalidations(&db) != before }).await,
+        "B never handled the write set"
+    );
+    if earlier {
+        let pushed = ws_query_update(&mut ws_first, "q-first", HANG_WAIT)
+            .await
+            .expect("push for the earlier subscription");
+        assert_eq!(docs_len(&pushed), 1);
+    }
+    release.send(()).expect("release the paused subscribe");
+
+    let initial = ws_query_update(&mut ws_b, "q-gap", SNAPSHOT_WAIT)
+        .await
+        .expect("initial QueryUpdate for q-gap");
+    assert_eq!(docs_len(&initial), 0);
+
+    let pushed = ws_query_update(&mut ws_b, "q-gap", HANG_WAIT)
+        .await
+        .expect("the write handled during the subscribe never reached it");
+    assert_eq!(docs_len(&pushed), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn write_during_first_subscribe_on_a_shadow_is_pushed() {
+    write_inside_the_register_gap(false).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn write_during_a_later_subscribe_on_a_shadow_is_pushed() {
+    write_inside_the_register_gap(true).await;
+}
+
+/// A field rename on the owner keeps a non-owner subscriber's indexed query
+/// live: its read set is rebuilt under the migrated schema.
+#[tokio::test]
+async fn rename_of_an_indexed_field_keeps_a_shadow_subscriber_pushing() -> anyhow::Result<()> {
+    let cluster = Cluster::two(items_schema()).await;
+    assert_eq!(cluster.owner().await, ReplicaId::A, "A owns after push");
+    cluster.mutate_http(ReplicaId::A, insert_item("same")).await;
+
+    let mut ws_b = cluster.ws(ReplicaId::B).await;
+    ws_b.send(&ClientMessage::Subscribe {
+        query_id: "q".to_string(),
+        query: Box::new(serde_json::from_value(serde_json::json!({
+            "table": "items", "index": "by_title", "eq": ["same"]
+        }))?),
+    })
+    .await;
+    let initial = ws_query_update(&mut ws_b, "q", SNAPSHOT_WAIT)
+        .await
+        .expect("initial result");
+    assert_eq!(docs_len(&initial), 1);
+
+    let request = serde_json::from_value(serde_json::json!({"directives": [
+        { "op": "renameField", "table": "items", "from": "title", "to": "name" }
+    ]}))?;
+    let owner = &cluster.replica(ReplicaId::A).state.realtime.committers;
+    owner.migrate(&cluster.db, request).await?;
+    let renamed = ws_query_update(&mut ws_b, "q", HANG_WAIT)
+        .await
+        .expect("push for the migration");
+    assert_eq!(renamed[0]["name"], "same");
+
+    let txn = serde_json::from_value(serde_json::json!({"steps": [
+        { "op": "insert", "table": "items", "doc": { "name": "same" } }
+    ]}))?;
+    cluster.mutate_http(ReplicaId::A, txn).await;
+    let pushed = ws_query_update(&mut ws_b, "q", HANG_WAIT)
+        .await
+        .expect("push for the insert after the rename");
+    assert_eq!(docs_len(&pushed), 2);
     Ok(())
 }

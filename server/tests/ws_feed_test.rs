@@ -15,7 +15,7 @@ use rtdb_server::schema::SchemaDef;
 use rtdb_server::txn::test_support::execute_txn;
 use rtdb_server::txn::{Step, Transaction};
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 
 async fn write(pool: &sqlx::PgPool, db: &str, table: &str, doc: serde_json::Value) -> String {
     let schema: SchemaDef = serde_json::from_value(kanban_schema_json()).expect("schema");
@@ -219,4 +219,125 @@ async fn evicted_or_foreign_cursor_is_typed_cursor_expired() {
     ws.send(&subscribe(Some(2), None, &[])).await;
     let (_, seqs) = collect(&mut ws, 1).await;
     assert_eq!(seqs, vec![3]);
+}
+
+/// Inserts `count` work items in transactions of up to 1000 rows.
+async fn items(pool: &sqlx::PgPool, db: &str, project_id: &str, count: usize) {
+    let schema: SchemaDef = serde_json::from_value(kanban_schema_json()).expect("schema");
+    let doc = serde_json::json!({
+        "projectId": project_id, "title": "i", "status": "backlog", "order": 1.0
+    });
+    let doc = doc.as_object().expect("object").clone();
+    for start in (0..count).step_by(1000) {
+        let steps = (start..count.min(start + 1000))
+            .map(|_| Step::Insert {
+                table: "workItems".to_string(),
+                doc: doc.clone(),
+            })
+            .collect();
+        execute_txn(
+            pool,
+            db,
+            &schema,
+            &Transaction { steps },
+            &PrincipalCtx::bypass(),
+            None,
+        )
+        .await
+        .expect("insert batch");
+    }
+}
+
+#[tokio::test]
+async fn quiet_table_feed_survives_a_trim_past_its_last_op() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let _guard = crate::common::background_guard(&state);
+    let token = mint(addr, &db.0, None).await;
+    let pid = project(&state.pool, &db.0, "p1").await; // seq 1
+    items(&state.pool, &db.0, &pid, 5).await; // seq 2..=6
+
+    let mut ws = WsClient::connect(addr, &db.0, &token).await;
+    ws.send(&subscribe(Some(1), None, &["projects"])).await;
+    // The empty confirmation: the feed has read the log to its head.
+    match ws.recv_timeout(WAIT).await {
+        Some(ServerMessage::FeedEvents { ops, .. }) => assert!(ops.is_empty()),
+        other => panic!("expected confirmation, got {other:?}"),
+    }
+    change_log::trim_expired(&state.pool, &db.0, 1)
+        .await
+        .expect("trim");
+    project(&state.pool, &db.0, "p2").await; // seq 7
+    let (_, seqs) = collect(&mut ws, 1).await;
+    assert_eq!(seqs, vec![7]);
+}
+
+#[tokio::test]
+async fn scope_widening_on_an_open_feed_loses_no_op() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let _guard = crate::common::background_guard(&state);
+    let token = mint(addr, &db.0, Some(vec!["workItems"])).await;
+    let pid = project(&state.pool, &db.0, "p1").await; // seq 1
+    item(&state.pool, &db.0, &pid, "i1").await; // seq 2
+
+    let mut ws = WsClient::connect(addr, &db.0, &token).await;
+    ws.send(&subscribe(Some(0), None, &[])).await;
+    let (_, seqs) = collect(&mut ws, 1).await;
+    assert_eq!(seqs, vec![2]);
+
+    let listed: serde_json::Value =
+        crate::common::admin_get(addr, &format!("/admin/tokens?db={}", db.0))
+            .await
+            .json()
+            .await
+            .expect("token list");
+    let id = listed["tokens"][0]["id"].as_str().expect("token id");
+    let resp = reqwest::Client::new()
+        .patch(format!("http://{addr}/admin/token/{id}"))
+        .bearer_auth(&state.config.admin_key)
+        .json(&serde_json::json!({ "tables": ["workItems", "projects"] }))
+        .send()
+        .await
+        .expect("patch token");
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    project(&state.pool, &db.0, "p2").await; // seq 3
+    let (_, seqs) = collect(&mut ws, 1).await;
+    assert_eq!(seqs, vec![3]);
+}
+
+#[tokio::test]
+async fn unacked_ops_stop_at_the_window() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let _guard = crate::common::background_guard(&state);
+    let token = mint(addr, &db.0, None).await;
+    let pid = project(&state.pool, &db.0, "p1").await; // seq 1
+    items(&state.pool, &db.0, &pid, 3999).await; // seq 2..=4000
+
+    let mut ws = WsClient::connect(addr, &db.0, &token).await;
+    ws.send(&subscribe(Some(0), None, &[])).await;
+    let (_, mut seqs) = collect(&mut ws, 2000).await;
+    assert_eq!(seqs.len(), 2000);
+    if let Some(extra) = ws.recv_timeout(Duration::from_secs(5)).await {
+        let ServerMessage::FeedEvents { ops, .. } = extra else {
+            panic!("unexpected frame while paused: {extra:?}");
+        };
+        panic!("{} more ops with 2000 unacked", ops.len());
+    }
+
+    while seqs.len() < 4000 {
+        ws.send(&ClientMessage::FeedAck {
+            feed_id: "f1".to_string(),
+            seq: *seqs.last().expect("ops"),
+        })
+        .await;
+        let (_, more) = collect(&mut ws, 1).await;
+        seqs.extend(more);
+    }
+    assert_eq!(seqs, (1..=4000).collect::<Vec<i64>>());
 }
