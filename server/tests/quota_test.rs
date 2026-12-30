@@ -772,3 +772,84 @@ async fn a_keyed_retry_replays_over_the_storage_cap() -> anyhow::Result<()> {
     assert_eq!(work_item_rows(&state.pool, db.as_str()).await?, 1);
     Ok(())
 }
+
+/// r2-lifecycle-2-01: a job that fires over the storage cap fails like any
+/// other fire (a recurring job keeps its schedule, a one-shot ends in error),
+/// and a delete-only job or workflow step runs, as `/api/mutate` would.
+#[tokio::test]
+async fn over_cap_fires_keep_recurrence_and_admit_delete_only_work() -> anyhow::Result<()> {
+    use rtdb_server::protocol::{ScheduleStatus, WorkflowSpec, WorkflowStatus};
+    use rtdb_server::{scheduler, workflows};
+
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: 1,
+        ..test_hot()
+    }));
+    let grow = insert_work_item("backlog", 1.0);
+    let shrink: Transaction = serde_json::from_value(serde_json::json!({ "steps": [ {
+        "op": "deleteByQuery", "table": "projects",
+        "filter": { "op": "eq", "field": "name", "value": "none" }, "limit": 1 } ] }))?;
+    let add = async |kind: &str, txn: &Transaction| {
+        let cron = (kind == "cron").then_some("* * * * *");
+        let every = (kind == "interval").then_some(3_600_000);
+        scheduler::insert(
+            &pool, &db, kind, 1, txn, cron, every, None, false, None, None,
+        )
+        .await
+    };
+    let cron = add("cron", &grow).await?;
+    let interval = add("interval", &grow).await?;
+    let once = add("oneshot", &grow).await?;
+    let delete = add("interval", &shrink).await?;
+    workflows::ensure_table(&pool, &db).await?;
+    let spec: WorkflowSpec = serde_json::from_value(serde_json::json!({
+        "name": "free", "steps": [ { "txn": shrink, "retry": { "maxAttempts": 1 } } ]
+    }))?;
+    let run = workflows::insert(&pool, &db, &spec, None).await?;
+    // Starts the committer and with it the per-db scheduler.
+    state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            Transaction { steps: vec![] },
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+
+    // The list that satisfied the wait: the cron job may be `running` again in
+    // a later read.
+    let seen = std::cell::RefCell::new(Vec::new());
+    let settled = crate::common::wait_until(std::time::Duration::from_secs(120), || async {
+        let jobs = scheduler::list(&pool, &db).await.unwrap_or_default();
+        let ran = jobs.len() == 4
+            && jobs.iter().all(|j| {
+                j.status != ScheduleStatus::Running && (j.last_error.is_some() || j.fired_count > 0)
+            });
+        *seen.borrow_mut() = jobs;
+        let done = workflows::get(&pool, &db, &run).await.ok().flatten();
+        ran && done.is_some_and(|w| {
+            matches!(
+                w.info.status,
+                WorkflowStatus::Success | WorkflowStatus::Failed
+            )
+        })
+    })
+    .await;
+    let jobs = seen.into_inner();
+    assert!(settled, "{jobs:?}");
+    let job = |id: &str| jobs.iter().find(|j| j.id == id).expect("job");
+    for id in [&cron, &interval] {
+        assert_eq!(job(id).status, ScheduleStatus::Pending, "{:?}", job(id));
+        assert!(job(id).due_at > 1 && job(id).last_error.is_some());
+    }
+    assert_eq!(job(&once).status, ScheduleStatus::Error);
+    assert_eq!(job(&delete).fired_count, 1, "{:?}", job(&delete));
+    let done = workflows::get(&pool, &db, &run).await?.expect("run");
+    assert_eq!(done.info.status, WorkflowStatus::Success);
+    Ok(())
+}

@@ -194,6 +194,23 @@ type RecurringRow = (String, Option<String>, Option<String>, Option<i64>);
 /// past-due one-shots can't pin the committer channel indefinitely.
 pub const CLAIM_BATCH: i64 = 64;
 
+/// [`missed_windows_cron`] or [`missed_windows_interval`] by job kind; 0 for a
+/// one-shot.
+pub(crate) fn missed_windows(
+    kind: &str,
+    cron: Option<&str>,
+    every_ms: Option<i64>,
+    tz: Option<&str>,
+    prev_due_at: i64,
+    until_ms: i64,
+) -> i64 {
+    match (kind, cron, every_ms) {
+        ("cron", Some(expr), _) => missed_windows_cron(expr, prev_due_at, until_ms, tz),
+        ("interval", _, Some(every_ms)) => missed_windows_interval(prev_due_at, until_ms, every_ms),
+        _ => 0,
+    }
+}
+
 /// A row claimed for execution by `claim_due`. The scheduler hands the full
 /// payload to the committer so the committer never has to re-read the row to
 /// execute or finalize it.
@@ -268,7 +285,8 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
             lease_deadline_ms bigint,
             missed_count bigint NOT NULL DEFAULT 0,
             last_missed_at bigint,
-            enqueuer_token text
+            enqueuer_token text,
+            timeouts integer NOT NULL DEFAULT 0
         )"
         ),
     )
@@ -362,6 +380,16 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         format!(
             "ALTER TABLE \"{schema}\".scheduled_txns
          ADD COLUMN IF NOT EXISTS enqueuer_token text"
+        ),
+    )
+    .await?;
+    // Expiries of the write bound in a row; see `has_timed_out`.
+    ensure_module_table(
+        pool,
+        db,
+        format!(
+            "ALTER TABLE \"{schema}\".scheduled_txns
+         ADD COLUMN IF NOT EXISTS timeouts integer NOT NULL DEFAULT 0"
         ),
     )
     .await?;
@@ -1238,6 +1266,9 @@ pub enum ExternalOutcome {
 /// — anything else (never claimed, already finalized, re-claimed after lease
 /// expiry by another worker, or an ordinary internal job) is a `409 CONFLICT`,
 /// never a silent no-op. `missing_row` names the 404 case (unknown id).
+///
+/// Returns the number of missed windows it counted on the row: 0 for a one-shot
+/// and for [`ExternalOutcome::Fail`].
 #[allow(clippy::too_many_lines)]
 pub async fn finalize_external(
     pool: &PgPool,
@@ -1246,9 +1277,10 @@ pub async fn finalize_external(
     lease_generation: i64,
     outcome: ExternalOutcome,
     error_text: Option<&str>,
-) -> Result<bool, RtDbError> {
+) -> Result<i64, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
+    let mut missed = 0;
 
     // Shared guard: locate the row and verify the fence in ONE statement so
     // the check and the write are atomic. `rows_affected == 0` means either
@@ -1257,17 +1289,11 @@ pub async fn finalize_external(
         ExternalOutcome::Complete => {
             // Recurring jobs need their next due instant first (cron recompute
             // / interval shift), exactly like the internal finalize path.
-            let row: Option<RecurringRow> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT kind, cron, tz, every_ms FROM \"{schema}\".scheduled_txns
-                 WHERE id = $1 AND external
-                   AND status = 'running' AND claim_generation = $2"
-            )))
-            .bind(id)
-            .bind(lease_generation)
-            .fetch_optional(pool)
-            .await?;
-            match row {
-                Some((ref kind, cron, tz, every_ms)) if kind != "oneshot" => {
+            match recurring_row(pool, &schema, id, lease_generation).await? {
+                Some((ref kind, cron, tz, every_ms, due_at)) if kind != "oneshot" => {
+                    let now = now_ms();
+                    missed =
+                        missed_windows(kind, cron.as_deref(), every_ms, tz.as_deref(), due_at, now);
                     let next = match (kind.as_str(), cron.as_deref(), tz.as_deref(), every_ms) {
                         ("cron", Some(expr), tz, _) => next_fire(expr, now_ms(), tz)?,
                         ("interval", _, _, Some(every_ms)) => now_ms() + every_ms,
@@ -1281,13 +1307,16 @@ pub async fn finalize_external(
                         "UPDATE \"{schema}\".scheduled_txns
                          SET status = 'pending', due_at = $3,
                              fired_count = fired_count + 1, last_error = NULL,
-                             lease_deadline_ms = NULL
+                             lease_deadline_ms = NULL, missed_count = missed_count + $4,
+                             last_missed_at = CASE WHEN $4 > 0 THEN $5 ELSE last_missed_at END
                          WHERE id = $1 AND external
                            AND status = 'running' AND claim_generation = $2"
                     )))
                     .bind(id)
                     .bind(lease_generation)
                     .bind(next)
+                    .bind(missed)
+                    .bind(now)
                     .execute(pool)
                     .await?;
                     res.rows_affected() > 0
@@ -1310,17 +1339,34 @@ pub async fn finalize_external(
             }
         }
         ExternalOutcome::Retry { delay_ms } => {
+            let now = now_ms();
+            let next = now + delay_ms;
+            if let Some((kind, cron, tz, every_ms, due_at)) =
+                recurring_row(pool, &schema, id, lease_generation).await?
+            {
+                missed = missed_windows(
+                    &kind,
+                    cron.as_deref(),
+                    every_ms,
+                    tz.as_deref(),
+                    due_at,
+                    next,
+                );
+            }
             let res = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE \"{schema}\".scheduled_txns
                  SET status = 'pending', due_at = $3, last_error = $4,
-                     lease_deadline_ms = NULL
+                     lease_deadline_ms = NULL, missed_count = missed_count + $5,
+                     last_missed_at = CASE WHEN $5 > 0 THEN $6 ELSE last_missed_at END
                  WHERE id = $1 AND external
                    AND status = 'running' AND claim_generation = $2"
             )))
             .bind(id)
             .bind(lease_generation)
-            .bind(now_ms() + delay_ms)
+            .bind(next)
             .bind(error_text)
+            .bind(missed)
+            .bind(now)
             .execute(pool)
             .await?;
             res.rows_affected() > 0
@@ -1357,7 +1403,28 @@ pub async fn finalize_external(
             "lease stale — job was re-claimed, finalized, or is not an externally-claimed running job",
         ));
     }
-    Ok(true)
+    Ok(missed)
+}
+
+/// `RecurringRow` plus the claimed due time.
+type ClaimedTiming = (String, Option<String>, Option<String>, Option<i64>, i64);
+
+/// The timing columns of the job `lease_generation` still holds.
+async fn recurring_row(
+    pool: &PgPool,
+    schema: &str,
+    id: &str,
+    lease_generation: i64,
+) -> Result<Option<ClaimedTiming>, RtDbError> {
+    Ok(sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT kind, cron, tz, every_ms, due_at FROM \"{schema}\".scheduled_txns
+         WHERE id = $1 AND external
+           AND status = 'running' AND claim_generation = $2"
+    )))
+    .bind(id)
+    .bind(lease_generation)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Finalizes a recurring (cron/interval) job after a successful fire: back to
@@ -1379,7 +1446,7 @@ pub async fn finalize_recurring_next(
     if missed > 0 {
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE \"{schema}\".scheduled_txns
-             SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL,
+             SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL, timeouts = 0,
                  missed_count = missed_count + $3, last_missed_at = $4
              WHERE id = $1 AND status = 'running'"
         )))
@@ -1392,7 +1459,8 @@ pub async fn finalize_recurring_next(
     } else {
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE \"{schema}\".scheduled_txns
-             SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL
+             SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL,
+                 timeouts = 0
              WHERE id = $1 AND status = 'running'"
         )))
         .bind(id)
@@ -1407,7 +1475,7 @@ pub async fn mark_error(pool: &PgPool, db: &str, id: &str, msg: &str) -> Result<
     validate_db_name(db)?;
     let schema = pg_schema(db);
     if let Err(e) = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE \"{schema}\".scheduled_txns SET status = 'error', last_error = $2 \
+        "UPDATE \"{schema}\".scheduled_txns SET status = 'error', last_error = $2, timeouts = 0 \
          WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
@@ -1429,20 +1497,39 @@ pub(crate) async fn defer_claimed(
     id: &str,
     due_at: i64,
     reason: &str,
+    missed: i64,
+    timed_out: bool,
 ) -> Result<(), RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".scheduled_txns \
-         SET status = 'pending', due_at = $2, last_error = $3 \
+         SET status = 'pending', due_at = $2, last_error = $3, timeouts = timeouts + $6, missed_count = missed_count + $4, \
+             last_missed_at = CASE WHEN $4 > 0 THEN $5 ELSE last_missed_at END \
          WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(due_at)
     .bind(format!("will retry: {reason}"))
+    .bind(missed)
+    .bind(now_ms())
+    .bind(i32::from(timed_out))
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether the job's last fire that ran to an end outlasted the write bound.
+pub(crate) async fn has_timed_out(pool: &PgPool, db: &str, id: &str) -> Result<bool, RtDbError> {
+    validate_db_name(db)?;
+    let schema = pg_schema(db);
+    let timeouts: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT timeouts FROM \"{schema}\".scheduled_txns WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(timeouts.is_some_and(|n| n > 0))
 }
 
 /// Returns a claimed job to `pending` with its due time and history untouched,
@@ -1470,17 +1557,22 @@ pub async fn reschedule_recurring_error(
     id: &str,
     next_due: i64,
     msg: &str,
+    missed: i64,
 ) -> Result<(), RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
     if let Err(e) = sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".scheduled_txns
-         SET status = 'pending', due_at = $2, last_error = $3
+         SET status = 'pending', due_at = $2, last_error = $3, timeouts = 0,
+             missed_count = missed_count + $4,
+             last_missed_at = CASE WHEN $4 > 0 THEN $5 ELSE last_missed_at END
          WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(next_due)
     .bind(msg)
+    .bind(missed)
+    .bind(now_ms())
     .execute(pool)
     .await
     {

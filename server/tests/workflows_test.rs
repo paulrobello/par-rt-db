@@ -118,6 +118,75 @@ async fn stale_and_equal_fence_epochs_cannot_claim_workflow() {
     assert_eq!(claimed.len(), 1);
 }
 
+fn nested(depth: usize) -> serde_json::Value {
+    (0..depth).fold(serde_json::json!(1), |v, _| serde_json::json!([v]))
+}
+
+/// r2-lifecycle-07: a stored outcome trail the server cannot decode must not
+/// stop the claim of its row, or of any other row in the batch.
+#[tokio::test]
+async fn claim_passes_a_row_with_an_undecodable_outcome_trail() {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    workflows::ensure_table(&pool, &db).await.unwrap();
+    let bad = workflows::insert(&pool, &db, &one_step_spec("bad"), None)
+        .await
+        .unwrap();
+    workflows::insert(&pool, &db, &one_step_spec("good"), None)
+        .await
+        .unwrap();
+    let trail = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{db}\".workflows SET step_outcomes = $2::jsonb WHERE id = $1"
+    )))
+    .bind(&bad)
+    .bind(&trail)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let claimed = workflows::claim_due(&pool, &db, now_ms(), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+}
+
+/// r2-lifecycle-07: a payload is stored two levels deeper in the outcome
+/// trail, so nesting is capped well below what a read can decode.
+#[tokio::test]
+async fn signal_payload_nesting_is_capped_at_100() {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    workflows::ensure_table(&pool, &db).await.unwrap();
+    let spec: WorkflowSpec = serde_json::from_value(serde_json::json!({
+        "name": "gate", "steps": [ { "awaitSignal": { "name": "go" } } ]
+    }))
+    .unwrap();
+    let id = workflows::insert(&pool, &db, &spec, None).await.unwrap();
+    workflows::claim_due(&pool, &db, now_ms(), 10)
+        .await
+        .unwrap();
+    workflows::park_waiting(&pool, &db, &id, 0, "go", i64::MAX)
+        .await
+        .unwrap();
+
+    let objects = (0..101).fold(serde_json::json!(1), |v, _| serde_json::json!({ "a": v }));
+    for deep in [nested(101), objects] {
+        let err = workflows::deliver_signal(&pool, &db, &id, "go", Some(deep))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+    assert_eq!(
+        workflows::deliver_signal(&pool, &db, &id, "go", Some(nested(100)))
+            .await
+            .unwrap(),
+        workflows::SignalDelivery::Delivered
+    );
+}
+
 /// Task 2: the awaitSignal side-table lifecycle — park (visibility columns +
 /// gate), deliver (latest-wins slot write + wake flip), consume (atomic step
 /// boundary), and the typed delivery classification. No committer needed.

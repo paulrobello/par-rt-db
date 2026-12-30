@@ -2,6 +2,7 @@
 
 use crate::committer::*;
 
+use super::mutate::txn_only_shrinks;
 use super::recheck::{Refire, fence_refused, release_run, token_principal, write_claim};
 use super::workflow::failed_outcome;
 use crate::error::ErrorCode;
@@ -16,7 +17,7 @@ enum Flow {
 
 /// The per-advance state a txn step needs that is not part of the row: the
 /// resolved schema, the fire-time principal, the admission epoch, and the
-/// pending storage-quota rejection (consumed by the first txn attempt).
+/// pending storage-quota rejection (consumed by the first growing txn attempt).
 struct TxnRun<'a> {
     schema: &'a crate::schema::SchemaDef,
     fire_ctx: PrincipalCtx,
@@ -87,8 +88,7 @@ pub(in crate::committer) async fn handle_workflow_advance(
         }
     };
     // ENH-011/ARC-004 storage cap — checked once at entry, like the other
-    // arms. Unlike `handle_scheduled`'s terminal `mark_error`, a quota
-    // rejection counts as a retryable step failure: raising the cap
+    // arms. A quota rejection counts as a retryable step failure: raising the cap
     // mid-retry lets the run recover.
     let storage_cap = ctx.hot.load().max_storage_bytes_per_db;
     let mut quota_err: Option<RtDbError> = None;
@@ -391,7 +391,9 @@ async fn advance_txn_step(
         fail(ctx, row, outcome, "workflow step missing txn".to_string()).await;
         return Flow::Return;
     };
-    let exec = match run.quota_err.take() {
+    // A step that can only free storage runs over the cap (RT-026); the
+    // rejection stays for the run's next growing step.
+    let exec = match run.quota_err.take_if(|_| !txn_only_shrinks(txn)) {
         Some(e) => Err(e),
         None => {
             crate::txn::execute_txn_with_side(
@@ -456,8 +458,9 @@ async fn advance_txn_step(
             release_run(ctx, &row.id).await;
             Flow::Return
         }
-        // Capacity and outage faults say nothing about the step.
-        Err(err) if err.code == ErrorCode::Overloaded => {
+        // Capacity and outage faults say nothing about the step. Outlasting the
+        // write bound does, so it spends an attempt like any step failure.
+        Err(err) if err.code == ErrorCode::Overloaded && !crate::txn::is_txn_timeout(&err) => {
             defer(ctx, row, &err).await;
             Flow::Return
         }

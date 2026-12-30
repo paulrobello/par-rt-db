@@ -199,7 +199,7 @@ pub(in crate::committer) async fn handle_mutate(
 /// growth, so a step kind added later is gated until it is classified here.
 /// Schedule and workflow steps are gated on purpose: a job enqueued on an
 /// over-cap db would fail at fire time, away from the caller that submitted it.
-fn txn_only_shrinks(txn: &Transaction) -> bool {
+pub(super) fn txn_only_shrinks(txn: &Transaction) -> bool {
     txn.steps.iter().all(|step| {
         matches!(
             step,

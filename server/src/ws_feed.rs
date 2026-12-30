@@ -26,6 +26,7 @@ use crate::AppState;
 use crate::auth::{Principal, authorize, authorize_table};
 use crate::change_log::{self, ChangeRow};
 use crate::error::{ErrorCode, RtDbError};
+use crate::op_feed::OpEvent;
 use crate::protocol::ServerMessage;
 
 /// Most ops per `feedEvents` frame.
@@ -293,15 +294,35 @@ async fn stream(
         if !page_blocked && !nothing_allowed && page_tables == effective {
             cursor = cursor.max(head_now.seq);
         }
+        wait_for_wake(&mut wake, db, POLL).await;
+    }
+}
+
+/// Waits until this feed should read the log again: an event of its database, a
+/// lagged receiver, or the end of `poll`. Other databases' events are skipped
+/// without restarting the timer, so the backstop poll keeps its period. The
+/// receiver is drained before returning, so one page read answers a burst
+/// (events are published after commit, so that read sees their ops).
+async fn wait_for_wake(wake: &mut broadcast::Receiver<OpEvent>, db: &str, poll: Duration) {
+    let sleep = tokio::time::sleep(poll);
+    tokio::pin!(sleep);
+    loop {
         tokio::select! {
-            r = wake.recv() => {
-                if matches!(r, Err(broadcast::error::RecvError::Closed)) {
-                    tokio::time::sleep(POLL).await;
+            r = wake.recv() => match r {
+                Ok(event) if event.db != db => {}
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                Err(broadcast::error::RecvError::Closed) => {
+                    sleep.await;
+                    break;
                 }
-            }
-            _ = tokio::time::sleep(POLL) => {}
+            },
+            _ = &mut sleep => break,
         }
     }
+    while !matches!(
+        wake.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+    ) {}
 }
 
 /// Cuts `ops` to the leading run that fits one frame, always keeping the
@@ -347,5 +368,49 @@ fn effective_tables(ctx: &crate::auth::PrincipalCtx, requested: &[String]) -> Ve
             .cloned()
             .collect(),
         _ => requested.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::op_feed::OpFeed;
+    use crate::txn::{DocOp, OpKind};
+
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    async fn publish(feed: &OpFeed, db: &str, count: usize) {
+        for i in 0..count {
+            let op = DocOp {
+                table: "t".to_string(),
+                id: i.to_string(),
+                kind: OpKind::Delete,
+            };
+            feed.publish(db, None, std::slice::from_ref(&op)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_this_databases_events_wake_a_feed_and_a_burst_wakes_once() {
+        let feed = OpFeed::new(64, 64);
+        let mut wake = feed.subscribe();
+        {
+            let waiting = wait_for_wake(&mut wake, "mine", NEVER);
+            tokio::pin!(waiting);
+            publish(&feed, "other", 3).await;
+            assert!(futures::poll!(&mut waiting).is_pending());
+            publish(&feed, "mine", 3).await;
+            assert!(futures::poll!(&mut waiting).is_ready());
+        }
+        assert!(wake.try_recv().is_err(), "the burst is drained");
+    }
+
+    #[tokio::test]
+    async fn a_lagged_receiver_wakes_and_is_drained() {
+        let feed = OpFeed::new(4, 64);
+        let mut wake = feed.subscribe();
+        publish(&feed, "other", 20).await;
+        wait_for_wake(&mut wake, "mine", NEVER).await;
+        assert!(wake.try_recv().is_err());
     }
 }

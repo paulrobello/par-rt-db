@@ -201,7 +201,11 @@ pub(crate) async fn run_finalize_op(
         crate::txn::authorize_txn_tables(&ctx, &txn)?;
         crate::txn::authorize_deferred_inserts(&ctx, &state.pool, &state.schemas, db, &txn).await?;
     }
-    scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
+    let missed =
+        scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
+    if missed > 0 {
+        state.runtime.metrics.record_scheduled_missed(missed as u64);
+    }
     Ok(Json(ManageResponse { ok: true }))
 }
 

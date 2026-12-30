@@ -2188,3 +2188,187 @@ async fn an_insert_ruled_worker_reaches_its_job_past_refused_ones() {
     })
     .await;
 }
+
+/// r2-lifecycle-04: windows missed before a fire that fails, is deferred, or is
+/// finalized by an external worker are counted like those before a success.
+#[tokio::test]
+async fn failed_deferred_and_external_finalizes_count_missed_windows() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    push_simple_schema(&pool, &db).await;
+    let due = rtdb_server::db::now_ms() - 5 * HOUR - 60_000;
+
+    // External first, so no internal scheduler is involved.
+    let mut counts = Vec::new();
+    for outcome in [
+        scheduler::ExternalOutcome::Complete,
+        scheduler::ExternalOutcome::Retry { delay_ms: 1000 },
+    ] {
+        let id = scheduler::insert(
+            &pool,
+            &db,
+            "interval",
+            due,
+            &empty_txn(),
+            None,
+            Some(HOUR),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let now = rtdb_server::db::now_ms();
+        let claimed = scheduler::claim_external(&pool, &db, now, 1, 60_000, None)
+            .await
+            .unwrap();
+        assert_eq!(claimed[0].id, id);
+        scheduler::finalize_external(&pool, &db, &id, claimed[0].lease_generation, outcome, None)
+            .await
+            .unwrap();
+        counts.push(row_json(&pool, &db, "scheduled_txns", &id).await);
+    }
+    for row in counts {
+        assert_eq!(row["missed_count"], 5, "{row}");
+        assert!(!row["last_missed_at"].is_null(), "{row}");
+    }
+
+    let failing: Transaction = serde_json::from_value(serde_json::json!({ "steps": [
+        { "op": "expectVersion", "table": "items", "id": "nope", "version": 1 } ] }))
+    .unwrap();
+    let failed = add_job(&pool, &db, "interval", due, &failing).await;
+    break_inserts(&pool, &db).await;
+    let deferred = add_job(&pool, &db, "interval", due, &insert_n(1)).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    for id in [failed, deferred] {
+        let row = wait_row(&pool, &db, "scheduled_txns", &id, |r| {
+            r["status"] != "running" && !r["last_error"].is_null()
+        })
+        .await;
+        assert_eq!(row["missed_count"], 5, "{row}");
+        assert_eq!(row["fired_count"], 0, "{row}");
+    }
+}
+
+/// A database whose inserts of `n = 1` take 8 s, with its committer running.
+/// The caller applies [`shorten_write_bound`] once the writes that must commit
+/// are done.
+async fn slow_insert_db(state: &rtdb_server::AppState) -> crate::common::TestDb {
+    let pool = &state.pool;
+    let db = unique_db(pool).await;
+    push_simple_schema(pool, &db).await;
+    let s = ddl::pg_schema(&db);
+    run_sql(
+        pool,
+        format!(
+            "CREATE FUNCTION \"{s}\".slow() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(8); RETURN NEW; END $$;
+             CREATE TRIGGER slow BEFORE INSERT ON \"{s}\".\"t_items\"
+               FOR EACH ROW WHEN (NEW.doc->>'n' = '1') EXECUTE FUNCTION \"{s}\".slow()"
+        ),
+    )
+    .await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    db
+}
+
+/// Cuts every later write of `db` off before a slow insert can finish.
+fn shorten_write_bound(db: &str) {
+    rtdb_server::txn::test_support::set_txn_timeout(db, Duration::from_secs(3));
+}
+
+/// r2-new-code-03: a one-shot that outlasts the write bound gets one retry and
+/// then stops; a committed fire clears the count.
+#[tokio::test]
+async fn a_one_shot_past_the_write_bound_is_retried_once() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = slow_insert_db(&state).await;
+    let s = ddl::pg_schema(&db);
+
+    // A job that had one expiry commits. Not due until its count is in place.
+    let good = add_job(&pool, &db, "interval", i64::MAX / 2, &insert_n(2)).await;
+    run_sql(
+        &pool,
+        format!("UPDATE \"{s}\".scheduled_txns SET timeouts = 1, due_at = 1"),
+    )
+    .await;
+    let row = wait_row(&pool, &db, "scheduled_txns", &good, |r| {
+        r["fired_count"] == 1
+    })
+    .await;
+    assert_eq!(row["timeouts"], 0, "{row}");
+
+    // Counts the expiries recorded on a one-shot, each of which is a retry.
+    run_sql(
+        &pool,
+        format!(
+            "CREATE SEQUENCE \"{s}\".retries;
+             CREATE FUNCTION \"{s}\".retried() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM nextval('\"{s}\".retries'); RETURN NEW; END $$;
+             CREATE TRIGGER retried AFTER UPDATE ON \"{s}\".scheduled_txns
+               FOR EACH ROW WHEN (NEW.kind = 'oneshot' AND NEW.timeouts > OLD.timeouts)
+               EXECUTE FUNCTION \"{s}\".retried()"
+        ),
+    )
+    .await;
+    shorten_write_bound(&db);
+    let slow = add_job(&pool, &db, "oneshot", 1, &insert_n(1)).await;
+    let row = wait_row(&pool, &db, "scheduled_txns", &slow, |r| {
+        r["status"] == "error"
+    })
+    .await;
+    assert!(
+        row["last_error"].as_str().unwrap().contains("bound"),
+        "{row}"
+    );
+    let retries: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM \"{s}\".retries"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(items(&pool, &db, 1).await, 0);
+}
+
+#[tokio::test]
+async fn an_interval_job_past_the_write_bound_goes_to_its_next_window() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = slow_insert_db(&state).await;
+    shorten_write_bound(&db);
+    let id = add_job(&pool, &db, "interval", 1, &insert_n(1)).await;
+    let row = wait_row(&pool, &db, "scheduled_txns", &id, |r| {
+        r["due_at"].as_i64() > Some(rtdb_server::db::now_ms() + HOUR / 2)
+    })
+    .await;
+    assert_eq!(row["status"], "pending", "{row}");
+    assert_eq!(row["timeouts"], 0, "{row}");
+    assert_eq!(row["fired_count"], 0, "{row}");
+    assert!(
+        row["last_error"].as_str().unwrap().contains("bound"),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_step_past_the_write_bound_spends_its_attempts() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = slow_insert_db(&state).await;
+    rtdb_server::workflows::ensure_table(&pool, &db)
+        .await
+        .unwrap();
+    let spec = serde_json::from_value(serde_json::json!({ "name": "slow", "steps": [ {
+        "txn": insert_n(1), "retry": { "maxAttempts": 2, "initialRetryMs": 10 } } ] }))
+    .unwrap();
+    shorten_write_bound(&db);
+    let id = rtdb_server::workflows::insert(&pool, &db, &spec, None)
+        .await
+        .unwrap();
+    let row = wait_row(&pool, &db, "workflows", &id, |r| r["status"] == "failed").await;
+    assert_eq!(row["step_outcomes"][0]["attempts"], 2, "{row}");
+}
