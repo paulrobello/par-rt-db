@@ -278,7 +278,16 @@ pub(crate) fn compile_query_window<'a>(
     include_deleted: bool,
 ) -> Result<QueryWindow<'a>, RtDbError> {
     let index_def: Option<&IndexDef> = match &q.index {
-        Some(name) => Some(table_def.index(name)?),
+        Some(name) => {
+            let index = table_def.index(name)?;
+            // A vector index has no `f_` column to order or filter by.
+            if index.vector.is_some() {
+                return Err(RtDbError::bad_request(format!(
+                    "index {name} is a vector index; use vectorSearch"
+                )));
+            }
+            Some(index)
+        }
         None => {
             if !q.eq.is_empty() {
                 return Err(RtDbError::bad_request("eq requires an index"));

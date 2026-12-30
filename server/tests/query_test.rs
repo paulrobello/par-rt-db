@@ -6387,3 +6387,32 @@ async fn distinct_over_int64_orders_as_numbers() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// r1-sql-schema-23
+#[tokio::test]
+async fn query_naming_a_vector_index_is_a_bad_request() {
+    let (pool, db, schema) = adv_db(serde_json::json!({"tables":{"a":{
+        "fields":{"e":{"type":"vector","dimensions":2}},
+        "indexes":[{"name":"v","fields":["e"],"vector":{"dimensions":2}}]}}}))
+    .await;
+    for extra in [
+        serde_json::json!({}),
+        serde_json::json!({"count":true}),
+        serde_json::json!({"distinct":true}),
+        serde_json::json!({"eq":["x"]}),
+        serde_json::json!({"paginate":{"numItems":1}}),
+    ] {
+        let mut q = serde_json::json!({"table":"a","index":"v"});
+        for (key, value) in extra.as_object().expect("object") {
+            q[key] = value.clone();
+        }
+        let err = adv_query(&pool, &db, &schema, q.clone())
+            .await
+            .expect_err("vector index in index");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{q}: {}", err.message);
+        assert_eq!(
+            err.message, "index v is a vector index; use vectorSearch",
+            "{q}"
+        );
+    }
+}
