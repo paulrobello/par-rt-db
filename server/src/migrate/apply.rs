@@ -366,6 +366,10 @@ async fn apply_drop_field(
                     .vector
                     .as_ref()
                     .is_some_and(|v| v.filter_fields.iter().any(|f| f == field))
+                || ix
+                    .r#where
+                    .as_ref()
+                    .is_some_and(|pred| filter_expr_references_field(pred, field))
         })
         .map(|ix| ix.name.as_str())
         .collect();

@@ -2669,3 +2669,21 @@ async fn drop_index_of_a_vector_index_drops_its_filter_columns() {
     drop_db(&db).await;
 }
 
+#[tokio::test]
+async fn drop_field_rejects_a_field_a_partial_index_predicate_reads() {
+    let mut db = setup_db_with_schema(&partial_unique_schema("", false)).await;
+    let err = commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"dropField","table":"a","field":"st"}]),
+    )
+    .await
+    .expect_err("dropField must be refused");
+    assert_eq!(
+        err.code,
+        rtdb_server::error::ErrorCode::BadRequest,
+        "{err:?}"
+    );
+    assert!(err.message.contains("index 'u'"), "{}", err.message);
+    drop_db(&db).await;
+}
+
