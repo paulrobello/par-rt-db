@@ -96,7 +96,10 @@ data class DbWorkflowStatusCounts(
     }
 }
 
-/** GET /admin/metrics. Counter groups absent on older servers decode as zero/empty. */
+/**
+ * GET /admin/metrics. Counter groups absent on older servers decode as zero/empty, and counters
+ * added by newer ones are ignored.
+ */
 data class MetricsSnapshot(
     val queriesTotal: Long,
     val mutationsTotal: Long,
@@ -128,12 +131,22 @@ data class MetricsSnapshot(
     val workflowStepsRetryTotal: Long,
     val workflowStepsFailTotal: Long,
     val perDbWorkflows: List<DbWorkflowStatusCounts>,
+    val ttlExpiredTotal: Long = 0,
+    val scheduledMissedTotal: Long = 0,
+    val mergeDocsTotal: Long = 0,
+    val imageTransformsHitTotal: Long = 0,
+    val imageTransformsMissTotal: Long = 0,
+    val imageTransformsErrorTotal: Long = 0,
+    val imageTransformBytesTotal: Long = 0,
+    val presenceUpdatesTotal: Long = 0,
+    val presenceBroadcastsTotal: Long = 0,
+    val presenceTtlExpiriesTotal: Long = 0,
 ) {
     companion object {
         private val ZERO = LatencyStats(0, 0, 0)
 
         fun fromJson(e: JsonElement) =
-            decode(e, "metrics") {
+            StrictObj.of(e, "metrics").let {
                 MetricsSnapshot(
                     it.l("queriesTotal"), it.l("mutationsTotal"), it.l("uploadsTotal"), it.l("wsConnections"), it.l("activeSubscriptions"),
                     it.l("poolSize"), it.l("poolIdle"), it.l("uptimeSeconds"),
@@ -149,6 +162,16 @@ data class MetricsSnapshot(
                     it.list("perDbQuota") { x -> DbQuotaCounters.fromJson(x) },
                     it.l("workflowStepsSuccessTotal"), it.l("workflowStepsRetryTotal"), it.l("workflowStepsFailTotal"),
                     it.list("perDbWorkflows") { x -> DbWorkflowStatusCounts.fromJson(x) },
+                    it.l("ttlExpiredTotal"),
+                    it.l("scheduledMissedTotal"),
+                    it.l("mergeDocsTotal"),
+                    it.l("imageTransformsHitTotal"),
+                    it.l("imageTransformsMissTotal"),
+                    it.l("imageTransformsErrorTotal"),
+                    it.l("imageTransformBytesTotal"),
+                    it.l("presenceUpdatesTotal"),
+                    it.l("presenceBroadcastsTotal"),
+                    it.l("presenceTtlExpiriesTotal"),
                 )
             }
     }

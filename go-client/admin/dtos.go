@@ -267,6 +267,10 @@ type SlowQueryEntry struct {
 	Terminal    string   `json:"terminal"`
 	SQL         string   `json:"sql"`
 	Params      []string `json:"params"`
+	// The stage timings are nil when the server did not measure them.
+	AuthStageUs      *int64 `json:"authStageUs,omitempty"`
+	RateLimitStageUs *int64 `json:"rateLimitStageUs,omitempty"`
+	SchemaStageUs    *int64 `json:"schemaStageUs,omitempty"`
 }
 
 // SlowQueriesResponse is GET /admin/slow-queries.

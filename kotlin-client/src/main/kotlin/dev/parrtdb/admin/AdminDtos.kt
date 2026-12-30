@@ -227,10 +227,19 @@ data class SlowQueryEntry(
     val terminal: String,
     val sql: String,
     val params: List<String>,
+    val authStageUs: Long? = null,
+    val rateLimitStageUs: Long? = null,
+    val schemaStageUs: Long? = null,
 ) {
     companion object {
+        /** Ignores unknown fields: the server adds to this answer. */
         fun fromJson(e: JsonElement) =
-            decode(e, "slowQuery") { SlowQueryEntry(it.l("startedAtMs"), it.l("durationMs"), it.s("db"), it.s("table"), it.s("terminal"), it.s("sql"), it.strs("params")) }
+            StrictObj.of(e, "slowQuery").let {
+                SlowQueryEntry(
+                    it.l("startedAtMs"), it.l("durationMs"), it.s("db"), it.s("table"), it.s("terminal"), it.s("sql"), it.strs("params"),
+                    it.optLong("authStageUs"), it.optLong("rateLimitStageUs"), it.optLong("schemaStageUs"),
+                )
+            }
     }
 }
 

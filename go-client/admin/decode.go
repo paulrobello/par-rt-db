@@ -442,11 +442,12 @@ func (e *ExplainResult) UnmarshalJSON(bts []byte) error {
 	return nil
 }
 
-// UnmarshalJSON rejects unknown fields.
+// UnmarshalJSON ignores unknown fields: the server adds to this answer. The
+// method must stay, or an enclosing strict decoder would apply its own check.
 func (q *SlowQueryEntry) UnmarshalJSON(bts []byte) error {
 	type alias SlowQueryEntry
-	v, err := wire.StrictUnmarshal[alias](bts)
-	if err != nil {
+	var v alias
+	if err := json.Unmarshal(bts, &v); err != nil {
 		return err
 	}
 	*q = SlowQueryEntry(v)
@@ -530,11 +531,12 @@ func (g *EnrollmentGrant) UnmarshalJSON(bts []byte) error {
 	return nil
 }
 
-// UnmarshalJSON rejects unknown fields.
+// UnmarshalJSON ignores unknown fields: the server adds to this answer. The
+// method must stay, or an enclosing strict decoder would apply its own check.
 func (m *MetricsSnapshot) UnmarshalJSON(bts []byte) error {
 	type alias MetricsSnapshot
-	v, err := wire.StrictUnmarshal[alias](bts)
-	if err != nil {
+	var v alias
+	if err := json.Unmarshal(bts, &v); err != nil {
 		return err
 	}
 	*m = MetricsSnapshot(v)

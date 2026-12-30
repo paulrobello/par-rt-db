@@ -35,6 +35,16 @@ type MetricsSnapshot struct {
 	SubsSkipVerificationsTotal  int64                    `json:"subsSkipVerificationsTotal"`
 	SubsMissedPushesTotal       int64                    `json:"subsMissedPushesTotal"`
 	PerDBSubs                   []DbSubCounters          `json:"perDbSubs"`
+	TTLExpiredTotal             int64                    `json:"ttlExpiredTotal"`
+	ScheduledMissedTotal        int64                    `json:"scheduledMissedTotal"`
+	MergeDocsTotal              int64                    `json:"mergeDocsTotal"`
+	ImageTransformsHitTotal     int64                    `json:"imageTransformsHitTotal"`
+	ImageTransformsMissTotal    int64                    `json:"imageTransformsMissTotal"`
+	ImageTransformsErrorTotal   int64                    `json:"imageTransformsErrorTotal"`
+	ImageTransformBytesTotal    int64                    `json:"imageTransformBytesTotal"`
+	PresenceUpdatesTotal        int64                    `json:"presenceUpdatesTotal"`
+	PresenceBroadcastsTotal     int64                    `json:"presenceBroadcastsTotal"`
+	PresenceTTLExpiriesTotal    int64                    `json:"presenceTtlExpiriesTotal"`
 	PresenceDetail              []PresenceRoomInspect    `json:"presenceDetail"`
 	PresenceRooms               int64                    `json:"presenceRooms"`
 	PresenceSessions            int64                    `json:"presenceSessions"`
