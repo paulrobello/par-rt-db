@@ -231,14 +231,16 @@ impl RtDbError {
         Self::new(ErrorCode::UnsupportedProtocol, msg)
     }
 
-    /// The database's operator froze it read-only via
-    /// `PATCH /admin/db/{db}/readonly`; client-plane document writes are
-    /// rejected until it is unfrozen (HTTP 409). Wire code `READ_ONLY`.
+    /// The database refuses writes: it is frozen read-only
+    /// (`PATCH /admin/db/{db}/readonly`) or quiesced
+    /// (`DELETE /admin/db/{db}/quiesce` ends that). Both states share this
+    /// error, so the message names both (HTTP 409). Wire code `READ_ONLY`.
     pub fn read_only() -> Self {
         Self::new(
             ErrorCode::ReadOnly,
-            "database is frozen read-only; an operator can unfreeze it via \
-             PATCH /admin/db/{db}/readonly",
+            "database is frozen read-only or quiesced; an operator can unfreeze it via \
+             PATCH /admin/db/{db}/readonly, or end a quiesce via \
+             DELETE /admin/db/{db}/quiesce",
         )
     }
 
@@ -542,6 +544,22 @@ mod tests {
             serde_json::to_value(&err).unwrap(),
             json!({"code": "PAYLOAD_TOO_LARGE", "message": "upload exceeds max file size of 1024 bytes"})
         );
+    }
+
+    // A quiesce fence and a freeze share this error, so its text must name the
+    // route that lifts each one.
+    #[test]
+    fn read_only_message_names_both_states_and_their_routes() {
+        let err = RtDbError::read_only();
+        assert_eq!(err.code, ErrorCode::ReadOnly);
+        for needle in [
+            "frozen read-only",
+            "PATCH /admin/db/{db}/readonly",
+            "quiesced",
+            "DELETE /admin/db/{db}/quiesce",
+        ] {
+            assert!(err.message.contains(needle), "{needle}: {}", err.message);
+        }
     }
 
     #[test]
