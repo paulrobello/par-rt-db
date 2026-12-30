@@ -222,14 +222,10 @@ fn decode_error(error: image::ImageError) -> TransformError {
     }
 }
 
-/// Decode → resize → re-encode. Pure + sync (run under `spawn_blocking`).
-pub fn apply(
-    bytes: &[u8],
-    content_type: Option<&str>,
-    params: &TransformParams,
-    cfg: &TransformConfig,
-) -> Result<(Vec<u8>, &'static str), TransformError> {
-    let src_format = image::guess_format(bytes).ok().or_else(|| {
+/// The format `apply` decodes a blob as: magic bytes first, then the stored
+/// content type. `None` ⇒ not a supported image. A prefix of the blob is enough.
+fn source_format(bytes: &[u8], content_type: Option<&str>) -> Option<ImageFormat> {
+    let format = image::guess_format(bytes).ok().or_else(|| {
         content_type.and_then(|ct| match ct.split(';').next().unwrap_or("").trim() {
             "image/png" => Some(ImageFormat::Png),
             "image/jpeg" => Some(ImageFormat::Jpeg),
@@ -239,21 +235,30 @@ pub fn apply(
             _ => None,
         })
     });
-    let src_format = match src_format {
-        Some(f)
-            if matches!(
-                f,
-                ImageFormat::Png
-                    | ImageFormat::Jpeg
-                    | ImageFormat::Gif
-                    | ImageFormat::Bmp
-                    | ImageFormat::WebP
-            ) =>
-        {
-            f
-        }
-        _ => return Err(TransformError::NotImage),
-    };
+    format.filter(|f| {
+        matches!(
+            f,
+            ImageFormat::Png
+                | ImageFormat::Jpeg
+                | ImageFormat::Gif
+                | ImageFormat::Bmp
+                | ImageFormat::WebP
+        )
+    })
+}
+
+/// Leading bytes read to tell whether a blob is an image; every magic number
+/// `source_format` can match fits.
+const SNIFF_BYTES: u64 = 64;
+
+/// Decode → resize → re-encode. Pure + sync (run under `spawn_blocking`).
+pub fn apply(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    params: &TransformParams,
+    cfg: &TransformConfig,
+) -> Result<(Vec<u8>, &'static str), TransformError> {
+    let src_format = source_format(bytes, content_type).ok_or(TransformError::NotImage)?;
 
     // `max_image_width` and `max_image_height` are absolute guards; `max_alloc`
     // is a secondary bound on the decode buffer, sized from the header's color
@@ -419,7 +424,8 @@ fn internal_transform_error(db: &str, id: &str, detail: &str) -> RtDbError {
 /// Outcome of a transform-or-passthrough request.
 pub enum Resolved {
     Transformed(CachedImage),
-    Raw { bytes: Bytes, content_type: String },
+    /// Not a decodable image: the caller serves the original as a plain fetch.
+    Raw,
 }
 
 /// Bounded-concurrency transform cache. Limits the number of in-flight
@@ -482,6 +488,14 @@ impl TransformCache {
             self.metrics.record_image_transform_hit();
             return Ok(Resolved::Transformed(hit));
         }
+        // A non-image is served by streaming, so learn that from its first
+        // bytes rather than reading the whole blob.
+        let (head, ct) = crate::storage::get_range(pool, db, id, 0, SNIFF_BYTES - 1)
+            .await?
+            .ok_or_else(|| RtDbError::not_found("unknown file"))?;
+        if source_format(&head, ct.as_deref()).is_none() {
+            return Ok(Resolved::Raw);
+        }
         // Bound concurrent decodes; 429 (Retry-After) if the queue stalls.
         let permit = match tokio::time::timeout(Duration::from_secs(5), self.sem.acquire()).await {
             Ok(Ok(p)) => p,
@@ -497,23 +511,18 @@ impl TransformCache {
             .await?
             .ok_or_else(|| RtDbError::not_found("unknown file"))?;
         let cfg = self.cfg.clone();
-        // `bytes` and `ct` are reused in the `NotImage` branch below, so clone
-        // the references the closure needs before moving them.
-        let bytes_for_closure = bytes.clone();
-        let ct_for_closure = ct.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            apply(&bytes_for_closure, ct_for_closure.as_deref(), &params, &cfg)
-        })
-        .await
-        .map_err(|e| {
-            // SEC-002 (same class): a `JoinError` from a panicked blocking task
-            // carries the panic payload in its `Display`, which can name a path
-            // or the input that tripped it. Route it through the same choke
-            // point as `TransformError::Internal` so the unauthenticated serve
-            // path returns only the fixed message.
-            self.metrics.record_image_transform_error();
-            internal_transform_error(db, id, &format!("transform join: {e}"))
-        })?;
+        let result =
+            tokio::task::spawn_blocking(move || apply(&bytes, ct.as_deref(), &params, &cfg))
+                .await
+                .map_err(|e| {
+                    // SEC-002 (same class): a `JoinError` from a panicked blocking task
+                    // carries the panic payload in its `Display`, which can name a path
+                    // or the input that tripped it. Route it through the same choke
+                    // point as `TransformError::Internal` so the unauthenticated serve
+                    // path returns only the fixed message.
+                    self.metrics.record_image_transform_error();
+                    internal_transform_error(db, id, &format!("transform join: {e}"))
+                })?;
         drop(permit);
         match result {
             Ok((tbytes, tct)) => {
@@ -526,10 +535,7 @@ impl TransformCache {
                 self.metrics.record_image_transform_miss(n);
                 Ok(Resolved::Transformed(cached))
             }
-            Err(TransformError::NotImage) => Ok(Resolved::Raw {
-                bytes,
-                content_type: ct.unwrap_or_else(|| "application/octet-stream".to_string()),
-            }),
+            Err(TransformError::NotImage) => Ok(Resolved::Raw),
             Err(TransformError::TooLarge) => {
                 self.metrics.record_image_transform_error();
                 Err(RtDbError::bad_request(
