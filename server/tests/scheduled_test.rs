@@ -2123,3 +2123,68 @@ async fn a_scheduler_that_loses_its_committer_releases_the_unsent_claims() {
     // Only the job already in the channel went down with it.
     assert_eq!(running, 1);
 }
+
+async fn starved_claim(worker: PrincipalCtx) {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    scheduler::ensure_table(&pool, &db).await.unwrap();
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables":{
+        "items":{"fields":{"kind":{"type":"string"}}},
+        "other":{"fields":{"kind":{"type":"string"}}}}}))
+    .unwrap();
+    let txn = |table: &str, kind: &str| -> Transaction {
+        serde_json::from_value(serde_json::json!(
+            {"steps": [{"op": "insert", "table": table, "doc": {"kind": kind}}]}
+        ))
+        .unwrap()
+    };
+    let add = async |due: i64, txn: Transaction| {
+        scheduler::insert(
+            &pool, &db, "oneshot", due, &txn, None, None, None, true, None, None,
+        )
+        .await
+        .unwrap()
+    };
+    let refused = txn("other", "no");
+    for due in 0..300 {
+        add(due, refused.clone()).await;
+    }
+    let wanted = add(1000, txn("items", "ok")).await;
+    let claimed = scheduler::claim_external(
+        &pool,
+        &db,
+        db::now_ms(),
+        1,
+        60_000,
+        Some((&worker, Some(&schema))),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<_> = claimed.into_iter().map(|job| job.id).collect();
+    assert_eq!(ids, vec![wanted]);
+}
+
+#[tokio::test]
+async fn a_table_scoped_worker_reaches_its_job_past_refused_ones() {
+    starved_claim(PrincipalCtx {
+        tables: Some(vec!["items".to_string()]),
+        ..PrincipalCtx::bypass()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_insert_ruled_worker_reaches_its_job_past_refused_ones() {
+    starved_claim(PrincipalCtx {
+        insert_values: Some(
+            serde_json::from_value(serde_json::json!(
+                {"items": {"field": "kind", "values": ["ok"]},
+                 "other": {"field": "kind", "values": ["yes"]}}
+            ))
+            .unwrap(),
+        ),
+        ..PrincipalCtx::bypass()
+    })
+    .await;
+}

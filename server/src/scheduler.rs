@@ -1034,6 +1034,9 @@ pub const LEASE_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 /// an external worker gets when it doesn't pass an explicit `delayMs`.
 pub const RETRY_DEFAULT_MS: i64 = 60_000;
 
+/// Candidates a restricted worker's claim reads per round trip.
+const CLAIM_SCAN_PAGE: i64 = 256;
+
 /// Atomically claims up to `limit` due external jobs for an application
 /// worker: `pending` rows past `due_at`, or `running` rows whose lease has
 /// expired, in `due_at` order. `FOR UPDATE SKIP LOCKED` makes concurrent
@@ -1055,63 +1058,86 @@ pub async fn claim_external(
 ) -> Result<Vec<ClaimedExternalJob>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
-    // RT-018: a table-scoped worker must never see (or lease) jobs whose txn
-    // targets tables outside its allowlist, so candidates are scope-filtered
-    // BEFORE the lease UPDATE — a filtered job stays pending for a worker
-    // scoped for it instead of losing its head-of-line turn to a lease that
-    // would sit until expiry. The scan is bounded (8x the batch, max 256) so
-    // a deep backlog of out-of-scope jobs cannot make the query unbounded;
-    // workers simply poll again.
-    let scan_limit = (limit.saturating_mul(8)).clamp(16, 256);
-    // Only a restricted worker has candidates to filter. `schema` is needed
-    // for insert rules, and a ruled worker without one claims nothing.
+    // RT-018: a table-scoped or insert-ruled worker must never lease a job it
+    // is refused, so its candidates are filtered BEFORE the lease UPDATE and a
+    // refused job stays pending for another worker. `schema` is needed for
+    // insert rules, and a ruled worker without one claims nothing.
     let restricted = worker.filter(|(ctx, _)| {
         ctx.tables.as_ref().is_some_and(|t| !t.is_empty()) || ctx.insert_values.is_some()
     });
+    let due = "external AND ((status = 'pending' AND due_at <= $1) \
+               OR (status = 'running' AND lease_deadline_ms < $1))";
     let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
-    let candidates: Vec<(String, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT id, txn FROM \"{schema}\".scheduled_txns \
-         WHERE external \
-           AND (
-               (status = 'pending' AND due_at <= $1)
-               OR (status = 'running' AND lease_deadline_ms < $1)
-           )
-         ORDER BY due_at
-         LIMIT $2
-         FOR UPDATE SKIP LOCKED"
-    )))
-    .bind(now)
-    .bind(scan_limit)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut lease_ids: Vec<String> = Vec::new();
-    for (id, txn_json) in candidates {
-        if let Some((ctx, table_schema)) = restricted {
-            let parsed: Transaction = match serde_json::from_value(txn_json) {
-                Ok(txn) => txn,
-                Err(err) => {
-                    tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
-                    return Err(RtDbError::internal("failed to read scheduled txn"));
+    let lease_ids: Vec<String> = match restricted {
+        None => {
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM \"{schema}\".scheduled_txns WHERE {due} \
+                 ORDER BY due_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
+            )))
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?
+        }
+        // Every candidate is visited, or refused rows would hide permitted
+        // ones behind them for good. Pages are read without row locks, so a
+        // long scan does not hide refused rows from the workers that may run
+        // them; the page size bounds memory.
+        Some((ctx, table_schema)) => {
+            let mut lease_ids: Vec<String> = Vec::new();
+            let mut after: Option<(i64, String)> = None;
+            loop {
+                let (after_due, after_id) = after.take().unzip();
+                let page: Vec<(String, i64, serde_json::Value)> =
+                    sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT id, due_at, txn FROM \"{schema}\".scheduled_txns WHERE {due} \
+                           AND ($3::bigint IS NULL OR (due_at, id) > ($3, $4::text)) \
+                         ORDER BY due_at, id LIMIT $2"
+                    )))
+                    .bind(now)
+                    .bind(CLAIM_SCAN_PAGE)
+                    .bind(after_due)
+                    .bind(after_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                let full = page.len() as i64 == CLAIM_SCAN_PAGE;
+                after = page.last().map(|(id, due_at, _)| (*due_at, id.clone()));
+                let mut permitted = Vec::new();
+                for (id, _, txn_json) in page {
+                    let parsed: Transaction = serde_json::from_value(txn_json).map_err(|err| {
+                        tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
+                        RtDbError::internal("failed to read scheduled txn")
+                    })?;
+                    // The insert rules `finalize` applies: never lease a job
+                    // this worker could not finalize.
+                    let refused = crate::txn::authorize_txn_tables(ctx, &parsed).is_err()
+                        || (ctx.insert_values.is_some()
+                            && table_schema.is_none_or(|schema| {
+                                crate::txn::authorize_txn_inserts(ctx, schema, &parsed).is_err()
+                            }));
+                    if !refused {
+                        permitted.push(id);
+                    }
                 }
-            };
-            if crate::txn::authorize_txn_tables(ctx, &parsed).is_err() {
-                continue;
-            }
-            // The insert rules `finalize` applies: never lease a job this
-            // worker could not finalize.
-            if ctx.insert_values.is_some()
-                && table_schema.is_none_or(|schema| {
-                    crate::txn::authorize_txn_inserts(ctx, schema, &parsed).is_err()
-                })
-            {
-                continue;
+                if !permitted.is_empty() {
+                    let locked: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT id FROM \"{schema}\".scheduled_txns \
+                         WHERE {due} AND id = ANY($2) \
+                         ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED"
+                    )))
+                    .bind(now)
+                    .bind(&permitted)
+                    .bind(limit - lease_ids.len() as i64)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    lease_ids.extend(locked);
+                }
+                if !full || lease_ids.len() as i64 >= limit {
+                    break lease_ids;
+                }
             }
         }
-        lease_ids.push(id);
-        if lease_ids.len() as i64 >= limit {
-            break;
-        }
-    }
+    };
     // Column order matches the RETURNING list below.
     type ClaimRow = (
         String,
