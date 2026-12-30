@@ -349,7 +349,9 @@ def _compare_leaf(
     # A field with no fixed scalar kind compares by JSON kind, as the server's
     # jsonb comparison does.
     if op in ("eq", "neq") and not _has_scalar_kind(fields.get(field)):
-        same = isinstance(doc_val, bool) == isinstance(filter_value, bool) and doc_val == filter_value
+        same = (
+            isinstance(doc_val, bool) == isinstance(filter_value, bool) and doc_val == filter_value
+        )
         return same == (op == "eq")
     if _is_int64_field(fields.get(field)) and (
         isinstance(filter_value, str)

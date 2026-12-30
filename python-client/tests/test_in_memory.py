@@ -4505,9 +4505,59 @@ def test_literal_does_not_accept_the_other_json_kind(literal: Any, other: Any) -
 
 def test_filter_holds_at_most_60000_values_in_total() -> None:
     client = InMemoryRtDbClient()
-    client.push_schema(SchemaDef.model_validate({"tables": {"t": {"fields": {"n": {"type": "number"}}}}}))
+    client.push_schema(
+        SchemaDef.model_validate({"tables": {"t": {"fields": {"n": {"type": "number"}}}}})
+    )
     at_cap = {"op": "or", "exprs": [{"op": "in", "field": "n", "values": [1] * 1000}] * 60}
     client.run_query(Query.model_validate({"table": "t", "filter": at_cap}))
     over = {"op": "or", "exprs": [at_cap, {"op": "eq", "field": "n", "value": 1}]}
     with pytest.raises(RtDbError, match="filter: at most 60000 values in total"):
         client.run_query(Query.model_validate({"table": "t", "filter": over}))
+
+
+def _push_one(table: dict[str, Any]) -> InMemoryRtDbClient:
+    client = InMemoryRtDbClient()
+    client.push_schema(SchemaDef.model_validate({"tables": {"t": table}}))
+    return client
+
+
+@pytest.mark.parametrize(
+    ("unique", "count", "ok"), [(False, 31, True), (False, 32, False), (True, 32, True)]
+)
+def test_btree_index_column_limit(unique: bool, count: int, ok: bool) -> None:
+    fields = {f"f{i}": {"type": "number"} for i in range(count)}
+    table = {"fields": fields, "indexes": [{"name": "i", "fields": list(fields), "unique": unique}]}
+    if ok:
+        _push_one(table)
+        return
+    with pytest.raises(RtDbError, match="index 'i': at most 31 fields"):
+        _push_one(table)
+
+
+def test_vector_index_dimension_limit() -> None:
+    def table(n: int) -> dict[str, Any]:
+        index = {"name": "v", "fields": ["v"], "vector": {"dimensions": n}}
+        return {"fields": {"v": {"type": "vector", "dimensions": n}}, "indexes": [index]}
+
+    _push_one(table(2000))
+    with pytest.raises(RtDbError, match="at most 2000 dimensions"):
+        _push_one(table(2001))
+
+
+def test_index_where_must_name_a_declared_field() -> None:
+    where = {"op": "eq", "field": "nope", "value": 1}
+    index = {"name": "i", "fields": ["n"], "where": where}
+    with pytest.raises(RtDbError, match="unknown field 'nope'"):
+        _push_one({"fields": {"n": {"type": "number"}}, "indexes": [index]})
+
+
+def test_soft_delete_stays_while_deleted_rows_exist() -> None:
+    fields = {"n": {"type": "number"}}
+    plain = SchemaDef.model_validate({"tables": {"t": {"fields": fields}}})
+    client = _push_one({"fields": fields, "softDelete": True})
+    client.push_schema(plain)
+    client = _push_one({"fields": fields, "softDelete": True})
+    [res] = client.mutate(Mutation.builder().insert("t", {"n": 1}).build())
+    client.mutate(Mutation.builder().delete("t", res.id).build())  # type: ignore[union-attr]
+    with pytest.raises(RtDbError, match="cannot remove softDelete"):
+        client.push_schema(plain)

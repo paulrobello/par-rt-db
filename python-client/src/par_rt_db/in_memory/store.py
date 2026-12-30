@@ -75,7 +75,12 @@ from .migrate import (
     _grandfather_trgm,
     _validate_on_delete,
 )
-from .value_expr import _reject_relative_time, _stamp_computed, _validate_computed
+from .value_expr import (
+    _reject_relative_time,
+    _stamp_computed,
+    _validate_computed,
+    walk_filter_expr_fields,
+)
 
 #: Maximum number of steps in a single transaction (mirrors the server cap).
 MAX_STEPS = 1024
@@ -1235,6 +1240,10 @@ def _validate_constraints(schema: SchemaDef) -> None:
                     raise violate(f"invalid pattern: '{fc.pattern}'") from None
 
 
+MAX_VECTOR_INDEX_DIMENSIONS = 2000
+MAX_INDEX_COLUMNS = 32
+
+
 def _validate_schema(schema: SchemaDef) -> None:
     """Push-time schema validation — the TTL, ``updatedAtField``, and
     index-field rules of server ``schema.rs::validate`` (``validate_indexes`` +
@@ -1272,6 +1281,35 @@ def _validate_schema(schema: SchemaDef) -> None:
                     "olderThan filter is not allowed in a partial-index predicate",
                     code=ErrorCode.BAD_REQUEST,
                 )
+            if index.where is not None:
+                # Server ``validate_indexes``: a predicate names declared fields.
+                unknown: list[str] = []
+                walk_filter_expr_fields(
+                    index.where,
+                    lambda f, t=table, out=unknown: None if f in t.fields else out.append(f),
+                )
+                if unknown:
+                    raise RtDbError(
+                        ErrorCode.BAD_REQUEST,
+                        f"filter references unknown field '{unknown[0]}'",
+                    )
+            # pgvector's HNSW index refuses a wider column.
+            if index.vector is not None and index.vector.dimensions > MAX_VECTOR_INDEX_DIMENSIONS:
+                raise RtDbError(
+                    ErrorCode.SCHEMA_VIOLATION,
+                    f"index '{index.name}': a vector index supports at most "
+                    f"{MAX_VECTOR_INDEX_DIMENSIONS} dimensions",
+                )
+            # Postgres takes 32 index columns and a non-unique btree also
+            # carries ``created_at``; a search index without ``trgm`` is one
+            # generated column.
+            if index.vector is None and (index.trgm or not index.search):
+                limit = MAX_INDEX_COLUMNS - (0 if index.search or index.unique else 1)
+                if len(index.fields) > limit:
+                    raise RtDbError(
+                        ErrorCode.SCHEMA_VIOLATION,
+                        f"index '{index.name}': at most {limit} fields",
+                    )
             # A vector index's ``fields[0]`` is a Vector column, which is not
             # btree-indexable — the server validates vector specs in their own
             # branch and skips the per-field loop below.
@@ -1670,6 +1708,21 @@ class _InMemoryStoreCore:
         _grandfather_trgm(self._schema, schema)
         if self._schema is not None:
             _detect_destructive_changes(self._schema, schema)
+            # Reads hide soft-deleted rows only while the schema declares
+            # softDelete, so dropping it would bring them back.
+            for name, old_def in self._schema.tables.items():
+                new_def = schema.tables.get(name)
+                if (
+                    old_def.soft_delete
+                    and new_def is not None
+                    and not new_def.soft_delete
+                    and any(t == name and not _is_live(row) for (t, _), row in self._docs.items())
+                ):
+                    raise RtDbError(
+                        ErrorCode.SCHEMA_VIOLATION,
+                        f"table '{name}': cannot remove softDelete while it holds "
+                        "soft-deleted rows; undelete them or let the ttl reaper remove them",
+                    )
         # FM-33: the server validates `onDelete` placement/shape in
         # `SchemaDef::validate` on every push; mirror both passes here.
         _validate_on_delete(schema)
