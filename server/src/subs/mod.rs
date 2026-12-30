@@ -167,7 +167,21 @@ pub struct SubscriptionManager {
     dirty: std::sync::Mutex<HashMap<String, DirtySubs>>,
     /// Handle the retry task holds, so it cannot keep the manager alive.
     this: Weak<SubscriptionManager>,
+    /// Invalidations seen per database. A subscribe reads it around its
+    /// query and registration: on a non-owner replica write sets arrive
+    /// outside the committer turn. Never held across an `.await`.
+    generations: std::sync::Mutex<HashMap<String, u64>>,
+    /// Reconnect sweeps, which invalidate every database.
+    sweeps: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    register_pause: std::sync::Mutex<Option<RegisterPause>>,
 }
+
+#[cfg(any(test, feature = "test-support"))]
+type RegisterPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// One finished re-run, reduced before the apply pass sees it. The pass
 /// keeps only what it applies — the canonical result, the refreshed
@@ -318,7 +332,65 @@ impl SubscriptionManager {
             metrics,
             verify_skip_every,
             skip_seq: AtomicU64::new(0),
+            generations: std::sync::Mutex::new(HashMap::new()),
+            sweeps: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            register_pause: std::sync::Mutex::new(None),
         })
+    }
+
+    /// The invalidation counters for `db`; a change between two reads means
+    /// a write set or sweep arrived in between.
+    pub fn invalidations(&self, db: &str) -> (u64, u64) {
+        let generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            generations.get(db).copied().unwrap_or(0),
+            self.sweeps.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Raised BEFORE the invalidation looks up shards or entries, so one that
+    /// misses a registering subscription is visible to its second read.
+    fn note_invalidation(&self, db: &str) {
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *generations.entry(db.to_string()).or_default() += 1;
+    }
+
+    /// Holds the next subscribe between its initial query and `register`:
+    /// the receiver fires when it gets there, the sender lets it continue.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_register(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .register_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn register_pause_point(&self) {
+        let pause = self
+            .register_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((reached, release)) = pause {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
     }
 
     /// Whether this skip should be shadow-verified. Deterministic every-Nth
@@ -404,6 +476,14 @@ impl SubscriptionManager {
         });
     }
 
+    /// Re-runs `(conn, query_id)` after an invalidation overlapped its
+    /// registration, so the initial result is followed by the correction.
+    pub(crate) async fn catch_up(&self, pool: &PgPool, db: &str, conn: ConnId, query_id: String) {
+        self.set_dirty(db, &(conn, query_id), true);
+        self.fan_out_inner(pool, db, None, Pass::Dirty).await;
+        self.schedule_retry(pool, db);
+    }
+
     /// Get-or-insert the shard for `db` (used by `register`). The outer lock
     /// is held only across the entry API; the returned `Arc` clones out.
     async fn shard_insert(&self, db: &str) -> Arc<Mutex<DbSubs>> {
@@ -424,7 +504,10 @@ impl SubscriptionManager {
     /// Whether this manager has a shard for `db`. Shards are retained after
     /// teardown, so a concurrent registration cannot race a notification into
     /// the fast path as an apparent non-subscriber.
+    /// Its only caller is the write-set listener, which returns early on
+    /// `false`, so it counts the invalidation first.
     pub(crate) async fn has_db(&self, db: &str) -> bool {
+        self.note_invalidation(db);
         self.shard_get(db).await.is_some()
     }
 
@@ -435,6 +518,7 @@ impl SubscriptionManager {
     /// under the outer lock, which is dropped before any inner shard lock is
     /// taken (a `fan_out` can hold a shard lock across re-run round-trips).
     pub(crate) async fn dbs_with_subs(&self) -> Vec<String> {
+        self.sweeps.fetch_add(1, Ordering::SeqCst);
         let shards: Vec<(String, Arc<Mutex<DbSubs>>)> = {
             let guard = self.subs.lock().await;
             guard
@@ -578,6 +662,10 @@ impl SubscriptionManager {
         let mut guard = self.subs.lock().await;
         guard.remove(db);
         self.dirty_map().remove(db);
+        self.generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(db);
     }
 
     /// Total active subscriptions across all databases (a dashboard gauge).
@@ -764,6 +852,7 @@ impl SubscriptionManager {
         // spans nest under this one. The body runs in an instrumented `async`
         // block because a sync `Span::enter` guard is `!Send` and would poison
         // this `Send` future across the `.await`s in `fan_out_inner`.
+        self.note_invalidation(db);
         let span = tracing::info_span!("subs.fan_out", db, tables = ?write_set.tables);
         self.fan_out_inner(pool, db, Some(schema), Pass::Write(write_set))
             .instrument(span)
@@ -780,6 +869,7 @@ impl SubscriptionManager {
     /// each re-run goes through the same `FAN_OUT_CONCURRENCY` gate as a
     /// write-driven fan-out.
     pub(crate) async fn refan(&self, pool: &PgPool, db: &str, schema: &SchemaDef) {
+        self.note_invalidation(db);
         let span = tracing::info_span!("subs.refan", db);
         self.fan_out_inner(pool, db, Some(schema), Pass::All)
             .instrument(span)

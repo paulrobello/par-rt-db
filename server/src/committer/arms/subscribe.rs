@@ -76,6 +76,9 @@ pub(in crate::committer) async fn handle_subscribe(
         }
     }
 
+    // On a non-owner replica a write set can arrive between the query below
+    // and `register`; the counters tell.
+    let seen = ctx.subs.invalidations(&ctx.db);
     let schema = ctx.schemas.get(&ctx.pool, &ctx.db).await?;
     let result = execute_query(&ctx.pool, &ctx.db, &schema, &query, &principal_ctx, false).await?;
     let last = diff_canonical(&result, &query);
@@ -128,11 +131,14 @@ pub(in crate::committer) async fn handle_subscribe(
     // error path.
     let table_def = schema.table(&query.table)?;
 
+    #[cfg(any(test, feature = "test-support"))]
+    ctx.subs.register_pause_point().await;
+
     ctx.subs
         .register(
             &ctx.db,
             conn,
-            query_id,
+            query_id.clone(),
             query,
             tx,
             last,
@@ -142,6 +148,11 @@ pub(in crate::committer) async fn handle_subscribe(
             live,
         )
         .await?;
+    if ctx.subs.invalidations(&ctx.db) != seen {
+        ctx.subs
+            .catch_up(&ctx.read_pool, &ctx.db, conn, query_id)
+            .await;
+    }
     // RT-125: re-assert this replica's row from the live count once the
     // subscription is actually registered, so the +1 this subscribe added is
     // visible to other replicas' checks immediately (not just at the next
