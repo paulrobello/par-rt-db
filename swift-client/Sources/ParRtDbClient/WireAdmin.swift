@@ -818,6 +818,7 @@ public struct MetricsSnapshot: Equatable, Codable, Sendable {
         case presenceUpdatesTotal, presenceBroadcastsTotal, presenceTtlExpiriesTotal
     }
 
+    // swiftlint:disable:next function_body_length
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         queriesTotal = try container.decode(Int64.self, forKey: .queriesTotal)
