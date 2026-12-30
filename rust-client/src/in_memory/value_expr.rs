@@ -77,7 +77,11 @@ fn eval_node(ve: &ValueExpr, cx: &EvalCtx) -> Result<Value, RtDbError> {
 /// `Field` — text extraction from the doc (`doc->>'field'` semantics): an
 /// absent or JSON-null field is SQL NULL, everything else its text form.
 fn eval_field(field: &str, doc: &Map<String, Value>) -> Value {
-    match doc.get(field).and_then(to_text) {
+    let stored = doc.get(field).cloned().map(|mut value| {
+        par_rt_db_core::engine::to_stored_form(&mut value);
+        value
+    });
+    match stored.as_ref().and_then(to_text) {
         Some(text) => Value::String(text),
         None => Value::Null,
     }

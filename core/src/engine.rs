@@ -181,7 +181,9 @@ pub fn grandfather_trgm(old: Option<&SchemaDef>, new: &mut SchemaDef) {
             continue;
         };
         for new_index in new_table.indexes.iter_mut() {
-            if new_index.search && !new_index.trgm {
+            // A trigram GIN takes at most 32 columns, so a wider index cannot
+            // predate the flag.
+            if new_index.search && !new_index.trgm && new_index.fields.len() <= 32 {
                 let was_search = old_table
                     .indexes
                     .iter()
@@ -191,6 +193,53 @@ pub fn grandfather_trgm(old: Option<&SchemaDef>, new: &mut SchemaDef) {
                 }
             }
         }
+    }
+}
+
+/// The number jsonb gives back for `n`: `-0.0` comes back as `0.0`, and a float
+/// of magnitude 1e16 or more whose decimal text fits `i64`/`u64` comes back as
+/// that integer. Every other number, `5.0` included, is unchanged.
+pub fn stored_number(n: &serde_json::Number) -> serde_json::Number {
+    let Some(f) = n.as_f64().filter(|_| n.is_f64()) else {
+        return n.clone();
+    };
+    if f == 0.0 {
+        return serde_json::Number::from_f64(0.0).unwrap_or_else(|| n.clone());
+    }
+    if f.abs() >= 1e16 {
+        let text = f.to_string();
+        if let Ok(i) = text.parse::<i64>() {
+            return i.into();
+        }
+        if let Ok(u) = text.parse::<u64>() {
+            return u.into();
+        }
+    }
+    n.clone()
+}
+
+/// Applies [`stored_number`] to every number in `value`.
+pub fn to_stored_form(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(n) => *n = stored_number(n),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(to_stored_form),
+        serde_json::Value::Object(map) => map.values_mut().for_each(to_stored_form),
+        _ => {}
+    }
+}
+
+/// Orders two JSON numbers as jsonb does where JSON can tell them apart: two
+/// integers exactly, anything else as `f64`.
+pub fn cmp_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Option<std::cmp::Ordering> {
+    let integer = |n: &serde_json::Number| {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+    };
+    let (a, b) = (stored_number(a), stored_number(b));
+    match (integer(&a), integer(&b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
 

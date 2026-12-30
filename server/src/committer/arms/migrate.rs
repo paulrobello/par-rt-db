@@ -68,6 +68,7 @@ pub(in crate::committer) async fn handle_migrate(
     // gated identically — it takes the same DDL locks before its rollback.
     let _ddl_permit = ctx.schema_gate.begin_ddl().await?;
     let mut tx = ctx.pool.begin().await?;
+    ctx.schema_gate.fence_ddl(&mut tx).await?;
     // Before the DDL timeout: the fence leaves `lock_timeout` at its default.
     if !request.dry_run {
         crate::txn::lock_quiesce_fenced(&mut tx, &ctx.db, generation, true).await?;

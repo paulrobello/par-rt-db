@@ -299,6 +299,25 @@ fn predicate_reads(pred: &crate::query::FilterExpr, field: &str) -> bool {
     renamed != *pred
 }
 
+/// Adds every partial index of `table` whose predicate reads `field`.
+fn drop_indexes_reading(
+    drop: &mut Vec<(String, String)>,
+    table_name: &str,
+    table: &TableDef,
+    field: &str,
+) {
+    for index in &table.indexes {
+        let entry = (table_name.to_string(), index.name.clone());
+        let reads = index
+            .r#where
+            .as_ref()
+            .is_some_and(|pred| predicate_reads(pred, field));
+        if reads && !drop.contains(&entry) {
+            drop.push(entry);
+        }
+    }
+}
+
 /// Shared tail for the per-module `ensure_table` functions (QA-007): one
 /// validate + one `AssertSqlSafe` execute per bare-DDL statement, so the
 /// SQL-invariant checklist has a single enforcement point instead of six.
@@ -608,8 +627,57 @@ async fn validate_search_languages(pool: &PgPool, schema: &SchemaDef) -> Result<
 /// no-op re-push.
 pub(crate) struct PushOutcome {
     pub schema: SchemaDef,
-    pub backfilled: std::collections::BTreeSet<String>,
+    /// Tables whose live queries must re-run: rows backfilled, or the
+    /// declaration (and with it possibly a row rule) changed.
+    pub rerun: std::collections::BTreeSet<String>,
     pub ddl_executed: bool,
+}
+
+/// Refuses an `authorize` rule that does not compile against its field types,
+/// which would fail every user's scan. A table whose rule and field types are
+/// unchanged is skipped, so a database already holding such a rule can re-push.
+fn reject_unfit_authorize(
+    db: &str,
+    previous: Option<&SchemaDef>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    let sample = crate::auth::PrincipalCtx {
+        user_id: Some("sample".to_string()),
+        email: Some("sample@example.com".to_string()),
+        ..Default::default()
+    };
+    for (name, table) in &schema.tables {
+        let unchanged = previous
+            .and_then(|s| s.tables.get(name))
+            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
+        if table.authorize.is_none() || unchanged {
+            continue;
+        }
+        let scan = crate::query::Query {
+            table: name.clone(),
+            ..Default::default()
+        };
+        if let Err(e) = crate::query::compile_query(db, schema, &scan, &sample, false) {
+            return Err(RtDbError::bad_request(format!(
+                "authorize on table '{name}' does not fit its fields: {}",
+                e.message
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `schema` with every number in the form jsonb gives back.
+pub(crate) fn as_stored(schema: &SchemaDef) -> Result<SchemaDef, RtDbError> {
+    let round_trip = || {
+        let mut value = serde_json::to_value(schema)?;
+        par_rt_db_core::engine::to_stored_form(&mut value);
+        serde_json::from_value(value)
+    };
+    round_trip().map_err(|e: serde_json::Error| {
+        tracing::error!(error = %e, "failed to normalize schema");
+        RtDbError::internal("failed to read schema")
+    })
 }
 
 /// Shared pre-flight for both push entry points: validation, previous-schema
@@ -629,15 +697,17 @@ enum PreparedPush {
     Apply {
         schema: SchemaDef,
         previous: Option<SchemaDef>,
-        backfilled: std::collections::BTreeSet<String>,
+        rerun: std::collections::BTreeSet<String>,
     },
 }
 
 async fn prepare_push(
     pool: &PgPool,
     db: &str,
-    mut schema: SchemaDef,
+    schema: SchemaDef,
 ) -> Result<PreparedPush, RtDbError> {
+    // The stored schema is read back from jsonb, so compare in that form.
+    let mut schema = as_stored(&schema)?;
     schema.validate()?;
     validate_db_name(db)?;
     validate_search_languages(pool, &schema).await?;
@@ -657,6 +727,7 @@ async fn prepare_push(
     if let Some(old_schema) = &previous {
         detect_destructive_changes(old_schema, &schema)?;
     }
+    reject_unfit_authorize(db, previous.as_ref(), &schema)?;
     let repaired = match &previous {
         Some(old) => number_in_int64_ttl_tables(pool, &pg_schema(db), old, &schema).await?,
         None => Vec::new(),
@@ -674,39 +745,43 @@ async fn prepare_push(
         );
         return Ok(PreparedPush::NoOp(schema));
     }
-    let mut backfilled = backfill_affected_tables(previous.as_ref(), &schema);
-    backfilled.extend(repaired);
+    let mut rerun = backfill_affected_tables(previous.as_ref(), &schema);
+    rerun.extend(repaired);
+    rerun.extend(changed_tables(previous.as_ref(), &schema));
     Ok(PreparedPush::Apply {
         schema,
         previous,
-        backfilled,
+        rerun,
     })
 }
 
 /// The DDL transaction shared by both push entry points — advisory extension
 /// lock, additive apply, `meta` upsert — in one committed transaction.
-/// `lock_timeout` pins a transaction-scoped cap on lock waits on the gated
-/// path (see `schema_gate::DDL_LOCK_TIMEOUT`); `None` preserves the ungated
-/// behavior unchanged. `quiesce_generation` fences the transaction against
+/// A `gate` pins a transaction-scoped cap on lock waits
+/// (`schema_gate::DDL_LOCK_TIMEOUT`) and fences the transaction against other
+/// replicas' backups; `None` preserves the ungated behavior unchanged. `quiesce_generation` fences the transaction against
 /// quiesce; `None` leaves it unfenced.
 async fn execute_push(
     pool: &PgPool,
     db: &str,
     schema: SchemaDef,
     previous: Option<SchemaDef>,
-    backfilled: std::collections::BTreeSet<String>,
-    lock_timeout: Option<std::time::Duration>,
+    rerun: std::collections::BTreeSet<String>,
+    gate: Option<&crate::schema_gate::SchemaGate>,
     quiesce_generation: Option<i64>,
 ) -> Result<(SchemaDef, std::collections::BTreeSet<String>), RtDbError> {
     let mut tx = pool.begin().await?;
     // Const-derived literal, never client input. The `s` suffix is
     // required: a bare number is milliseconds in Postgres time GUCs.
-    let set_lock_timeout =
-        lock_timeout.map(|t| format!("SET LOCAL lock_timeout = '{}s'", t.as_secs()));
+    let set_lock_timeout = gate.map(|_| crate::schema_gate::set_local_lock_timeout_sql());
     if let Some(sql) = &set_lock_timeout {
         sqlx::query(AssertSqlSafe(sql.as_str()))
             .execute(&mut *tx)
             .await?;
+    }
+
+    if let Some(gate) = gate {
+        gate.fence_ddl(&mut tx).await?;
     }
 
     // Lock order: EXTENSION_LOCK_KEY, then the quiesce key. Database create
@@ -740,7 +815,7 @@ async fn execute_push(
     apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
 
     tx.commit().await?;
-    Ok((schema, backfilled))
+    Ok((schema, rerun))
 }
 
 /// A field that becomes required on an existing table (newly added, or
@@ -954,6 +1029,9 @@ impl ImportPush {
             Some(gate) => Some(gate.begin_ddl().await?),
             None => None,
         };
+        if let Some(gate) = gate {
+            gate.fence_ddl(tx).await?;
+        }
         sqlx::query(AssertSqlSafe(
             crate::schema_gate::set_local_lock_timeout_sql(),
         ))
@@ -992,6 +1070,9 @@ pub(crate) async fn prepare_import_push(
         drop(gate.begin_ddl().await?);
     }
     let mut tx = pool.begin().await?;
+    if let Some(gate) = gate {
+        gate.fence_ddl(&mut tx).await?;
+    }
     ensure_extensions(&mut tx).await?;
     tx.commit().await?;
     Ok(ImportPush {
@@ -1007,10 +1088,9 @@ pub(crate) async fn prepare_import_push(
 /// upsert, all inside a single transaction. A push whose tables map already
 /// matches the committed schema applies nothing and returns immediately (see
 /// `PreparedPush`). Returns the applied schema plus
-/// the set of tables whose EXISTING documents the apply rewrites (the
-/// backfills below) — callers use it to re-run subscriptions, which a
-/// backfill otherwise leaves serving stale values until the table's next
-/// write.
+/// the set of tables whose live queries must re-run (backfilled rows or a
+/// changed declaration) — a subscription otherwise keeps serving stale values,
+/// or the old row rule, until the table's next write.
 pub async fn push_schema(
     pool: &PgPool,
     db: &str,
@@ -1021,8 +1101,8 @@ pub async fn push_schema(
         PreparedPush::Apply {
             schema,
             previous,
-            backfilled,
-        } => execute_push(pool, db, schema, previous, backfilled, None, None).await,
+            rerun,
+        } => execute_push(pool, db, schema, previous, rerun, None, None).await,
     }
 }
 
@@ -1047,31 +1127,31 @@ pub(crate) async fn push_schema_gated(
     match prepare_push(pool, db, schema).await? {
         PreparedPush::NoOp(schema) => Ok(PushOutcome {
             schema,
-            backfilled: std::collections::BTreeSet::new(),
+            rerun: std::collections::BTreeSet::new(),
             ddl_executed: false,
         }),
         PreparedPush::Apply {
             schema,
             previous,
-            backfilled,
+            rerun,
         } => {
             if quiesced {
                 return Err(RtDbError::read_only());
             }
             let _ddl_permit = gate.begin_ddl().await?;
-            let (schema, backfilled) = execute_push(
+            let (schema, rerun) = execute_push(
                 pool,
                 db,
                 schema,
                 previous,
-                backfilled,
-                Some(crate::schema_gate::DDL_LOCK_TIMEOUT),
+                rerun,
+                Some(gate),
                 Some(generation),
             )
             .await?;
             Ok(PushOutcome {
                 schema,
-                backfilled,
+                rerun,
                 ddl_executed: true,
             })
         }
@@ -1122,6 +1202,19 @@ pub(crate) fn backfill_affected_tables(
         }
     }
     out
+}
+
+/// Tables present in both schemas whose declaration differs. A changed
+/// `ownerField`, `collaboratorsField` or `authorize` rewrites no row, yet
+/// changes what every open query on the table may see.
+fn changed_tables<'a>(
+    previous: Option<&'a SchemaDef>,
+    schema: &'a SchemaDef,
+) -> impl Iterator<Item = String> + 'a {
+    schema.tables.iter().filter_map(move |(name, table)| {
+        let old = previous?.tables.get(name)?;
+        (old != table).then(|| name.clone())
+    })
 }
 
 /// Column DDL for a brand-new table: fixed columns (`id`, `doc`, `created_at`,
@@ -1604,12 +1697,12 @@ async fn backfill_ttl_default(
     pg_schema_name: &str,
     table_name: &str,
     new: &TableDef,
-) -> Result<(), RtDbError> {
+) -> Result<Vec<String>, RtDbError> {
     let Some(ttl) = &new.ttl else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let Some(d) = ttl.default_duration_ms else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let table_ident = pg_table(table_name);
     let col = pg_col(&ttl.field);
@@ -1622,16 +1715,16 @@ async fn backfill_ttl_default(
     } else {
         ""
     };
-    sqlx::query(AssertSqlSafe(format!(
+    let filled = sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
          SET \"{col}\" = {expiry}, \
              doc = doc || jsonb_build_object('{field}', ({expiry}){cast}) \
-         WHERE \"{col}\" IS NULL"
+         WHERE \"{col}\" IS NULL RETURNING id"
     )))
     .bind(d)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(())
+    Ok(filled)
 }
 
 /// Reads hide soft-deleted rows only while the schema declares `softDelete`,
@@ -1668,11 +1761,10 @@ async fn reject_revealing_deleted_rows(
 /// NEW tables/columns/indexes (in `schema` but not `previous`) are created.
 /// Runs inside the caller's transaction. No `meta` upsert — the caller owns
 /// that. Orchestrates the per-table create/alter, computed backfill, sequence,
-/// index, and TTL-backfill steps in the order the table must see them: columns
-/// before computed backfill (a computed expr may read a just-added column),
-/// computed backfill before indexes (a new index builds over final values),
-/// indexes before the TTL backfill (order-independent, kept last to match the
-/// pre-decomposition behavior).
+/// TTL-backfill, and index steps in the order the table must see them: columns
+/// first, then the TTL backfill, then the computed backfill (a computed expr
+/// may read a just-added column or the ttl field, as on an insert), and both
+/// backfills before indexes (a new index builds over final values).
 async fn apply_schema_additive(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
@@ -1698,6 +1790,19 @@ async fn apply_schema_additive(
             }
         }
 
+        let filled = backfill_ttl_default(tx, pg_schema_name, table_name, new_table).await?;
+        if let Some(ttl) = &new_table.ttl {
+            // Unchanged computed entries over the ttl field are stale too.
+            crate::migrate::restamp_computed_reading(
+                tx,
+                pg_schema_name,
+                table_name,
+                schema,
+                &ttl.field,
+                &filled,
+            )
+            .await?;
+        }
         backfill_computed(tx, pg_schema_name, table_name, schema, old_table, new_table).await?;
 
         // Auto-increment sequence: created (and repositioned past any stored
@@ -1708,8 +1813,6 @@ async fn apply_schema_additive(
         apply_sequence(tx, pg_schema_name, table_name, old_table, new_table).await?;
 
         create_indexes(tx, pg_schema_name, table_name, old_table, new_table).await?;
-
-        backfill_ttl_default(tx, pg_schema_name, table_name, new_table).await?;
     }
     Ok(())
 }
@@ -2028,19 +2131,23 @@ pub async fn reconcile_schema_destructive(
     // Dropping a column takes every partial index reading it along; dropping
     // those here makes the additive pass build them again.
     for (table_name, field) in &diff.drop_columns {
-        let Some(table) = current.tables.get(table_name) else {
+        if let Some(table) = current.tables.get(table_name) {
+            drop_indexes_reading(&mut diff.drop_indexes, table_name, table, field);
+        }
+    }
+
+    // A partial index over an unindexed field has no column to drop, yet its
+    // SQL casts to the field's declared type.
+    for (table_name, table) in &current.tables {
+        let Some(wanted) = target.tables.get(table_name) else {
             continue;
         };
-        for index in &table.indexes {
-            let entry = (table_name.clone(), index.name.clone());
-            if index
-                .r#where
-                .as_ref()
-                .is_some_and(|pred| predicate_reads(pred, field))
-                && !diff.drop_indexes.contains(&entry)
-            {
-                diff.drop_indexes.push(entry);
-            }
+        let retyped = table
+            .fields
+            .iter()
+            .filter(|(field, ty)| wanted.fields.get(*field).is_some_and(|w| w != *ty));
+        for (field, _) in retyped {
+            drop_indexes_reading(&mut diff.drop_indexes, table_name, table, field);
         }
     }
 

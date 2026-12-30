@@ -96,7 +96,11 @@ pub(super) fn build_dependencies(
     // `/admin/backup` trigger, so it must be built once here — before both
     // consumers — and cloned into `Runtime` (for the backup paths) and
     // `CommitterConfig` (for the DDL arms).
-    let schema_gate = Arc::new(schema_gate::SchemaGate::new());
+    let schema_gate = Arc::new(if config.multi_instance.enabled {
+        schema_gate::SchemaGate::for_replicas(pool)
+    } else {
+        schema_gate::SchemaGate::new()
+    });
     Dependencies {
         metrics,
         subs,

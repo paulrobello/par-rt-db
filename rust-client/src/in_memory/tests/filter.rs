@@ -1066,3 +1066,48 @@ fn validate_filter_rejects_nul_in_string_value() {
     assert_eq!(err.code, ErrorCode::BadRequest);
     assert!(err.message.contains("NUL"), "got: {}", err.message);
 }
+
+/// `any` fields compare large integers exactly, as jsonb does.
+#[test]
+fn eq_on_an_untyped_field_compares_large_integers_exactly() {
+    let fields: std::collections::BTreeMap<String, FieldType> =
+        [("a".to_string(), FieldType::Any)].into();
+    let is = |stored: Value, wanted: Value| {
+        eval_filter_expr(
+            &FilterExpr::Eq {
+                field: "a".into(),
+                value: wanted,
+            },
+            &json!({ "a": stored }),
+            &fields,
+        )
+    };
+    assert!(!is(
+        json!(9_007_199_254_740_992_i64),
+        json!(9_007_199_254_740_993_i64)
+    ));
+    assert!(is(json!(100_000_000_000_000_000_i64), json!(1e17)));
+    assert!(is(json!(5), json!(5.0)));
+}
+
+/// The server converts each `in` value to the declared int64 before comparing,
+/// so decimal strings and integers mix.
+#[test]
+fn in_over_int64_accepts_strings_and_integers_together() {
+    for (field, ty) in int64_typed_fields() {
+        let table = Schema::builder()
+            .table("unit", Table::new().field(&field, ty.clone()))
+            .build()
+            .tables["unit"]
+            .clone();
+        let filter = FilterExpr::In {
+            field: field.clone(),
+            values: vec![json!("1"), json!(0)],
+        };
+        assert_eq!(
+            validate_filter(&filter, &table).is_ok(),
+            field != "name",
+            "{field}"
+        );
+    }
+}

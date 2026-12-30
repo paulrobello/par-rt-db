@@ -656,3 +656,64 @@ async fn rename_of_an_indexed_field_keeps_a_shadow_subscriber_pushing() -> anyho
     assert_eq!(docs_len(&pushed), 2);
     Ok(())
 }
+
+/// A rule pushed on the owner re-runs a live query held by the other replica,
+/// under the new schema rather than the one that replica had cached.
+#[tokio::test]
+async fn owner_pushed_owner_field_change_reruns_b_subscription() -> anyhow::Result<()> {
+    let schema = |owner: &str| -> SchemaDef {
+        serde_json::from_value(serde_json::json!({ "tables": { "t": {
+            "ownerField": owner,
+            "fields": { "a": { "type": "string" }, "b": { "type": "string" } }
+        }}}))
+        .expect("schema")
+    };
+    let mut cluster = Cluster::two(schema("a")).await;
+    let steps = ["u1", "u2"]
+        .map(|b| rtdb_server::txn::Step::Insert {
+            table: "t".to_string(),
+            doc: serde_json::json!({ "a": "u1", "b": b })
+                .as_object()
+                .expect("doc")
+                .clone(),
+        })
+        .to_vec();
+    cluster
+        .mutate_http(ReplicaId::A, rtdb_server::txn::Transaction { steps })
+        .await;
+
+    let addr = cluster.replica(ReplicaId::B).addr;
+    let minted: serde_json::Value = crate::common::admin_post(
+        addr,
+        "/admin/mint-token",
+        serde_json::json!({ "db": cluster.db.as_str(), "name": "u1", "owner": "u1" }),
+    )
+    .await
+    .json()
+    .await?;
+    let token = minted["token"].as_str().expect("token");
+    let mut ws_b = WsClient::connect(addr, &cluster.db, token).await;
+    ws_b.send(&ClientMessage::Subscribe {
+        query_id: "q".to_string(),
+        query: Box::new(serde_json::from_value(serde_json::json!({ "table": "t" }))?),
+    })
+    .await;
+    let snapshot = ws_query_update(&mut ws_b, "q", SNAPSHOT_WAIT)
+        .await
+        .expect("initial result");
+    assert_eq!(docs_len(&snapshot), 2);
+
+    cluster
+        .replica(ReplicaId::A)
+        .state
+        .realtime
+        .committers
+        .push_schema(&cluster.db, schema("b"))
+        .await?;
+    let pushed = ws_query_update(&mut ws_b, "q", HANG_WAIT)
+        .await
+        .expect("B re-ran the live query for the pushed rule");
+    assert_eq!(docs_len(&pushed), 1, "B applies the new ownerField");
+    cluster.shutdown().await;
+    Ok(())
+}

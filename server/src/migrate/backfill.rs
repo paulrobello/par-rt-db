@@ -174,6 +174,26 @@ pub(crate) async fn backfill_computed(
     Ok(())
 }
 
+/// Re-derives the computed entries reading `field` for exactly `ids`, and the
+/// scalar columns over them. Push and restore call it for the rows their TTL
+/// backfill filled, before any new vector column exists.
+pub(crate) async fn restamp_computed_reading(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    table_logical: &str,
+    derived: &SchemaDef,
+    field: &str,
+    ids: &[String],
+) -> Result<(), RtDbError> {
+    let fields = computed_fields_referencing(table_def(derived, table_logical)?, field);
+    if ids.is_empty() || fields.is_empty() {
+        return Ok(());
+    }
+    let t = pg_table(table_logical);
+    restamp_computed_fields(tx, pg_schema_name, &t, table_logical, derived, &fields, ids).await?;
+    recompute_scalar_columns(tx, pg_schema_name, &t, table_logical, derived, ids).await
+}
+
 /// Reads the stored schema from the db's `meta` row inside `tx`. Before Task 6's
 /// committer arm updates `meta`, this is the authoritative pre-migration schema.
 pub(super) async fn load_schema_in_tx(

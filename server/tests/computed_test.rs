@@ -1322,3 +1322,95 @@ async fn backfill_stores_the_same_value_as_a_write() -> anyhow::Result<()> {
     assert_eq!(backfilled["big"], "42");
     Ok(())
 }
+
+/// `t` whose computed `c` reads the ttl field, with or without the computed
+/// entry and the ttl default.
+fn ttl_computed_schema(computed: bool, default_ms: Option<i64>) -> SchemaDef {
+    let mut ttl = serde_json::json!({ "field": "exp" });
+    if let Some(ms) = default_ms {
+        ttl["defaultDurationMs"] = ms.into();
+    }
+    let mut table = serde_json::json!({
+        "fields": {
+            "k": { "type": "string" },
+            "exp": { "type": "number" },
+            "c": { "type": "optional", "inner": { "type": "string" } }
+        },
+        "indexes": [{ "name": "e", "fields": ["exp"] }, { "name": "c", "fields": ["c"] }],
+        "ttl": ttl
+    });
+    if computed {
+        table["computed"] = serde_json::json!({ "c": { "op": "concat", "parts": [
+            { "op": "literal", "value": "x" }, { "op": "field", "field": "exp" }
+        ]}});
+    }
+    serde_json::from_value(serde_json::json!({ "tables": { "t": table } })).expect("schema")
+}
+
+/// Pushes `before`, seeds a row without `exp`, pushes `after`: `c` covers the
+/// backfilled `exp`, in the doc and in the indexed column, and a re-push
+/// rewrites nothing.
+async fn ttl_default_backfill_restamps_computed(
+    before: SchemaDef,
+    after: SchemaDef,
+) -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    push_schema(&state.pool, &db, before.clone()).await?;
+    // A row from before required fields were enforced: raw, since no insert
+    // can omit a declared ttl field.
+    if before.tables["t"].fields.contains_key("exp") {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE \"db_{}\".t_t ALTER COLUMN f_exp DROP NOT NULL",
+            &*db
+        )))
+        .execute(&state.pool)
+        .await?;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"db_{}\".t_t (id, doc, created_at) VALUES ('a', '{{\"k\":\"a\"}}', 1)",
+        &*db
+    )))
+    .execute(&state.pool)
+    .await?;
+    push_schema(&state.pool, &db, after.clone()).await?;
+
+    let row = format!(
+        "SELECT doc->>'exp', doc->>'c', f_c, version FROM \"db_{}\".t_t",
+        &*db
+    );
+    let (exp, c, column, version): (String, String, String, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(row.clone()))
+            .fetch_one(&state.pool)
+            .await?;
+    assert_eq!(c, format!("x{exp}"));
+    assert_eq!(column, c, "the indexed column follows the doc");
+    assert_eq!(version, 1);
+
+    push_schema(&state.pool, &db, after).await?;
+    let again: (String, String, String, i64) = sqlx::query_as(sqlx::AssertSqlSafe(row))
+        .fetch_one(&state.pool)
+        .await?;
+    assert_eq!(again, (exp, c, column, version));
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_push_adding_ttl_default_and_computed_stamps_over_the_default() -> anyhow::Result<()> {
+    let before = serde_json::from_value(serde_json::json!({ "tables": { "t": {
+        "fields": { "k": { "type": "string" } }
+    }}}))?;
+    ttl_default_backfill_restamps_computed(before, ttl_computed_schema(true, Some(1_000_000_000)))
+        .await
+}
+
+#[tokio::test]
+async fn new_ttl_default_restamps_an_unchanged_computed_field() -> anyhow::Result<()> {
+    ttl_default_backfill_restamps_computed(
+        ttl_computed_schema(true, None),
+        ttl_computed_schema(true, Some(1_000_000_000)),
+    )
+    .await
+}

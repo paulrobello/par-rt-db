@@ -12,7 +12,7 @@ mod plan;
 mod tests;
 
 pub use apply::{MigrationEffects, apply_migration};
-pub(crate) use backfill::backfill_computed;
+pub(crate) use backfill::{backfill_computed, restamp_computed_reading};
 pub use plan::plan_migration;
 
 use crate::schema::FieldType;

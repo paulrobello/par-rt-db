@@ -121,7 +121,7 @@ pub(super) async fn push_schema(
     // Routed through the committer (not a direct `ddl::push_schema`): a push
     // can backfill document values (ttl defaultDurationMs, computed fields),
     // and those writes belong in the single-writer turn — which also re-runs
-    // the backfilled tables' subscriptions (`handle_push_schema`).
+    // the subscriptions of backfilled and changed tables (`handle_push_schema`).
     state
         .realtime
         .committers

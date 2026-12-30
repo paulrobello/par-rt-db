@@ -26,16 +26,26 @@
 //!    [`DDL_LOCK_TIMEOUT`] via `SET LOCAL`, so even the passes that do run
 //!    cannot hold a permit + connection indefinitely behind a stuck lock.
 //!
-//! The gate is per-process (`AppState::runtime`). Under `RTDB_MULTI_INSTANCE`
-//! only the lease owner executes DDL, so the owning replica's gate is the one
-//! that counts; a backup enabled on a different replica than the owner is not
-//! serialized by this gate (documented in `deploy/README.md`) — the concurrency
-//! cap still bounds the blast radius there.
+//! The permits and the flag are per-process (`AppState::runtime`). Under
+//! `RTDB_MULTI_INSTANCE` the dump and the DDL may run on different replicas, so
+//! the gate also uses two advisory keys of the Postgres database:
+//!
+//! - **backup window** (`BACKUP_LOCK_KEY`): a dump holds it SHARED, on a
+//!   connection of its own, until it ends. Dumps do not exclude each other.
+//! - **DDL window** (`DDL_LOCK_KEY`): every gated DDL transaction try-locks it
+//!   SHARED, then answers 409 if the backup key is held
+//!   ([`SchemaGate::fence_ddl`]). A starting dump takes it exclusively and
+//!   releases it at once, which waits out the DDL open on every replica.
+//!
+//! A lost connection releases the locks, so nothing needs cleanup at boot.
+//! Single-instance mode takes neither key and opens no connection.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::{Connection, PgPool};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::RtDbError;
@@ -62,6 +72,20 @@ const BACKUP_DRAIN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// an error and retries instead of the server holding the connection.
 pub const DDL_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Advisory key a running dump holds SHARED (multi-instance only).
+const BACKUP_LOCK_KEY: i64 = 727_003;
+
+/// Advisory key every gated DDL transaction holds SHARED (multi-instance only).
+const DDL_LOCK_KEY: i64 = 727_004;
+
+const BACKUP_IN_FLIGHT: &str =
+    "schema change deferred: a backup is in flight; retry after it completes";
+
+fn deferred_for_backup() -> RtDbError {
+    tracing::warn!("{BACKUP_IN_FLIGHT}");
+    RtDbError::conflict(BACKUP_IN_FLIGHT)
+}
+
 /// `SET LOCAL lock_timeout` statement for a gated DDL transaction. The value
 /// is the compile-time constant above — never client input. The explicit `s`
 /// suffix matters: a bare number is milliseconds in Postgres time GUCs.
@@ -72,6 +96,9 @@ pub fn set_local_lock_timeout_sql() -> String {
 pub struct SchemaGate {
     permits: Arc<Semaphore>,
     backup_in_flight: AtomicBool,
+    /// How to reach the database shared with the other replicas; `None` in
+    /// single-instance mode.
+    replicas: Option<Arc<PgConnectOptions>>,
 }
 
 impl Default for SchemaGate {
@@ -85,7 +112,49 @@ impl SchemaGate {
         Self {
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCHEMA_DDL)),
             backup_in_flight: AtomicBool::new(false),
+            replicas: None,
         }
+    }
+
+    /// The multi-instance gate: dumps and DDL also exclude each other across
+    /// the replicas sharing `pool`'s database.
+    pub fn for_replicas(pool: &PgPool) -> Self {
+        Self {
+            replicas: Some(pool.connect_options()),
+            ..Self::new()
+        }
+    }
+
+    /// Admits one DDL transaction against the dumps of every replica; call it
+    /// first in the transaction. A no-op in single-instance mode. Neither step
+    /// waits, so it takes part in no lock cycle.
+    pub async fn fence_ddl(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), RtDbError> {
+        if self.replicas.is_none() {
+            return Ok(());
+        }
+        let admitted: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+            .bind(DDL_LOCK_KEY)
+            .fetch_one(&mut **tx)
+            .await?;
+        if !admitted {
+            return Err(deferred_for_backup());
+        }
+        // A bigint key shows in pg_locks as classid (high half) and objid.
+        let dumping: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+             WHERE d.datname = current_database() AND l.locktype = 'advisory' AND l.granted \
+             AND l.classid = 0 AND l.objid::bigint = $1 AND l.objsubid = 1)",
+        )
+        .bind(BACKUP_LOCK_KEY)
+        .fetch_one(&mut **tx)
+        .await?;
+        if dumping {
+            return Err(deferred_for_backup());
+        }
+        Ok(())
     }
 
     /// Schema-DDL passes currently holding a slot (0..=MAX). Test and
@@ -109,12 +178,7 @@ impl SchemaGate {
     /// pass to one of 2 connections — see `BACKUP_DRAIN_WAIT`.)
     pub async fn begin_ddl(&self) -> Result<tokio::sync::SemaphorePermit<'_>, RtDbError> {
         if self.backup_in_flight.load(Ordering::Acquire) {
-            tracing::warn!(
-                "schema change deferred: a backup is in flight; retry after it completes"
-            );
-            return Err(RtDbError::conflict(
-                "schema change deferred: a backup is in flight; retry after it completes",
-            ));
+            return Err(deferred_for_backup());
         }
         let permit = tokio::time::timeout(DDL_PERMIT_WAIT, self.permits.acquire())
             .await
@@ -144,29 +208,59 @@ impl SchemaGate {
             Arc::clone(&self.permits).acquire_many_owned(MAX_CONCURRENT_SCHEMA_DDL as u32),
         )
         .await;
-        match drained {
-            Ok(Ok(permits)) => BackupHold {
-                gate: Arc::clone(self),
-                _permits: Some(permits),
-            },
+        let permits = match drained {
+            Ok(Ok(permits)) => Some(permits),
             // The semaphore is never closed; map defensively anyway.
-            Ok(Err(_)) => BackupHold {
-                gate: Arc::clone(self),
-                _permits: None,
-            },
+            Ok(Err(_)) => None,
             Err(_) => {
                 tracing::error!(
                     "backup drain timed out after {}s with DDL still in flight; \
                      proceeding — DDL concurrency stays capped, so pool damage is bounded",
                     BACKUP_DRAIN_WAIT.as_secs()
                 );
-                BackupHold {
-                    gate: Arc::clone(self),
-                    _permits: None,
-                }
+                None
             }
+        };
+        BackupHold {
+            gate: Arc::clone(self),
+            _permits: permits,
+            _window: self.open_replica_window().await,
         }
     }
+
+    /// Takes the backup key for the length of a dump, then waits out the DDL
+    /// open on any replica. A failure is logged and the dump runs anyway.
+    async fn open_replica_window(&self) -> Option<PgConnection> {
+        let options = self.replicas.as_ref()?;
+        let mut conn = match PgConnection::connect_with(options).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::error!(error = %e, "backup window: no connection; other replicas may run DDL");
+                return None;
+            }
+        };
+        if let Err(e) = lock_replica_window(&mut conn).await {
+            tracing::error!(error = %e, "backup window: cross-replica drain failed; proceeding");
+        }
+        Some(conn)
+    }
+}
+
+async fn lock_replica_window(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    // Const-derived literal; the server ends the wait, so the connection stays
+    // usable and keeps the backup key.
+    let set_timeout = format!("SET lock_timeout = '{}s'", BACKUP_DRAIN_WAIT.as_secs());
+    sqlx::query(sqlx::AssertSqlSafe(set_timeout))
+        .execute(&mut *conn)
+        .await?;
+    for (sql, key) in [
+        ("SELECT pg_advisory_lock_shared($1)", BACKUP_LOCK_KEY),
+        ("SELECT pg_advisory_lock($1)", DDL_LOCK_KEY),
+        ("SELECT pg_advisory_unlock($1)", DDL_LOCK_KEY),
+    ] {
+        sqlx::query(sql).bind(key).execute(&mut *conn).await?;
+    }
+    Ok(())
 }
 
 /// RAII hold on the backup gate: clearing the flag and releasing the drained
@@ -177,6 +271,8 @@ impl SchemaGate {
 pub struct BackupHold {
     gate: Arc<SchemaGate>,
     _permits: Option<OwnedSemaphorePermit>,
+    /// Closing it releases the backup key.
+    _window: Option<PgConnection>,
 }
 
 impl Drop for BackupHold {

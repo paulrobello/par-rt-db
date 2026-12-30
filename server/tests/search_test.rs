@@ -1926,3 +1926,38 @@ async fn hybrid_search_caps_its_query_text_like_search() {
         );
     }
 }
+
+/// An existing search index too wide for a trigram GIN (over 32 columns) is not
+/// grandfathered into one, so later pushes keep working.
+#[tokio::test]
+async fn wide_plain_search_index_survives_later_pushes() {
+    let schema = |extra: bool| -> SchemaDef {
+        let names: Vec<String> = (0..33).map(|i| format!("f{i}")).collect();
+        let mut fields: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|n| (n.clone(), serde_json::json!({ "type": "string" })))
+            .collect();
+        if extra {
+            fields.insert(
+                "more".into(),
+                serde_json::json!({ "type": "optional", "inner": { "type": "string" } }),
+            );
+        }
+        serde_json::from_value(serde_json::json!({ "tables": { "wide": {
+            "fields": fields,
+            "indexes": [{ "name": "s", "fields": names, "search": true }]
+        }}}))
+        .expect("schema")
+    };
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = crate::common::wrap_test_db(name);
+    for (label, extra) in [("first", false), ("again", false), ("new field", true)] {
+        ddl::push_schema(&state.pool, &db, schema(extra))
+            .await
+            .unwrap_or_else(|e| panic!("{label} push: {}", e.message));
+    }
+}
