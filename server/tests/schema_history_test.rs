@@ -480,3 +480,52 @@ async fn restore_dropping_vector_index_drops_its_column() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// Restoring a version without `softDelete` would surface every deleted row.
+#[tokio::test]
+async fn restore_that_removes_soft_delete_is_refused_over_deleted_rows() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = bare_db(&state).await;
+    let fields = json!({ "name": { "type": "string" } });
+    push(
+        addr,
+        &db,
+        json!({ "tables": { "items": { "fields": fields } } }),
+    )
+    .await;
+    let v1 = history(addr, &db).await.as_array().unwrap()[0]["version"]
+        .as_i64()
+        .unwrap();
+    push(
+        addr,
+        &db,
+        json!({ "tables": { "items": { "fields": fields, "softDelete": true } } }),
+    )
+    .await;
+    let results = mutate(
+        addr,
+        &db,
+        json!([{ "op": "insert", "table": "items", "doc": { "name": "gone" } }]),
+    )
+    .await;
+    mutate(
+        addr,
+        &db,
+        json!([{ "op": "delete", "table": "items", "id": results[0]["id"] }]),
+    )
+    .await;
+
+    let resp = admin_post(
+        addr,
+        &format!("/admin/db/{db}/schema/restore"),
+        json!({ "version": v1, "confirm": db.to_string() }),
+    )
+    .await;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "SCHEMA_VIOLATION", "{status} {body}");
+    let rows = query(addr, &db, "items").await;
+    assert_eq!(rows, json!([]), "the deleted row stays hidden");
+    Ok(())
+}

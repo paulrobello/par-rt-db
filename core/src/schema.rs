@@ -496,6 +496,9 @@ pub struct TableDef {
     /// read terminal and write lookup) instead of removing the row; unique
     /// indexes gain `AND "deleted_at" IS NULL` so soft-deleted rows never
     /// conflict; `Step::Undelete` restores. The TTL reaper still hard-deletes.
+    /// Declaring it on an existing table is additive; dropping it is refused
+    /// with `SCHEMA_VIOLATION` while the table holds a deleted row, which the
+    /// reads would show again.
     /// Omitted on the wire when false, so existing schemas deserialize
     /// unchanged.
     #[serde(default, rename = "softDelete", skip_serializing_if = "is_false")]

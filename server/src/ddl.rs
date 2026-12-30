@@ -1465,6 +1465,35 @@ async fn backfill_ttl_default(
     Ok(())
 }
 
+/// Reads hide soft-deleted rows only while the schema declares `softDelete`,
+/// so dropping the declaration over a stamped row would bring it back. Runs for
+/// push, import and restore alike.
+async fn reject_revealing_deleted_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    table_name: &str,
+    old: &TableDef,
+    new: &TableDef,
+) -> Result<(), RtDbError> {
+    if !old.soft_delete || new.soft_delete {
+        return Ok(());
+    }
+    let table_ident = pg_table(table_name);
+    let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+         WHERE \"deleted_at\" IS NOT NULL)"
+    )))
+    .fetch_one(&mut **tx)
+    .await?;
+    if held {
+        return Err(RtDbError::schema(format!(
+            "cannot remove softDelete from table '{table_name}': it holds deleted rows, which \
+             would become visible again; undelete them, or let the ttl reaper remove them"
+        )));
+    }
+    Ok(())
+}
+
 /// Additive table + index DDL shared by `push_schema` and the destructive
 /// reconcile. `previous` is the currently-applied schema (`None` = fresh); only
 /// NEW tables/columns/indexes (in `schema` but not `previous`) are created.
@@ -1491,7 +1520,9 @@ async fn apply_schema_additive(
                     sqlx::query(AssertSqlSafe(stmt)).execute(&mut **tx).await?;
                 }
             }
-            Some(_) => {
+            Some(old) => {
+                reject_revealing_deleted_rows(tx, pg_schema_name, table_name, old, new_table)
+                    .await?;
                 add_missing_columns(tx, pg_schema_name, table_name, old_table, new_table).await?;
                 ensure_soft_delete_column(tx, pg_schema_name, table_name, old_table, new_table)
                     .await?;

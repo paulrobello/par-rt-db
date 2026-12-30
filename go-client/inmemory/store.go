@@ -233,10 +233,27 @@ func (s *Store) PushSchema(schema wire.JSONValue) error {
 		if err := detectDestructiveChanges(s.schema, parsed); err != nil {
 			return err
 		}
+		if err := s.rejectRevealingDeletedRows(parsed); err != nil {
+			return err
+		}
 	}
 	s.schema = parsed
 	for name, def := range parsed.Tables {
 		s.tables[name] = def
+	}
+	return nil
+}
+
+// rejectRevealingDeletedRows refuses to drop softDelete from a table that
+// holds deleted rows: reads hide them only while the schema declares it.
+func (s *Store) rejectRevealingDeletedRows(next *SchemaDef) error {
+	for key, row := range s.docs {
+		old, known := s.schema.Tables[key.Table]
+		table, kept := next.Tables[key.Table]
+		if row.DeletedAt != nil && known && kept && old.SoftDelete && !table.SoftDelete {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation, fmt.Sprintf(
+				"cannot remove softDelete from table '%s': it holds deleted rows, which would become visible again; undelete them, or let the ttl reaper remove them", key.Table))
+		}
 	}
 	return nil
 }
