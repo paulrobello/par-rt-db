@@ -468,10 +468,16 @@ pub(crate) async fn restore_to_new_db(
     }
     let pg = parse_pg_env(database_url)?;
 
+    // After a cutover the server runs on a `rtdb_restored_<stamp>` database, so
+    // the target derived from the dump name can be the live one.
+    if pg.database.as_deref() == Some(target.as_str()) {
+        return Err(RtDbError::conflict(format!(
+            "restore target '{target}' is the database this server runs on; nothing was changed"
+        )));
+    }
+
     // Pre-drop an existing target so retrying the same dump is idempotent
-    // (drop-and-recreate) instead of dead-ending on a 409. The target is always
-    // `rtdb_restored_<stamp>` derived from the dump name — never the live DB —
-    // so this stays inside the restore-safety invariant. Best-effort: if the
+    // (drop-and-recreate) instead of dead-ending on a 409. Best-effort: if the
     // drop fails (e.g. an operator still holds a connection to the target),
     // `createdb` below surfaces the conflict with the manual recovery step.
     let _ = drop_restore_target(&pg, &target).await;
@@ -494,7 +500,7 @@ pub(crate) async fn restore_to_new_db(
         tracing::error!(stderr = %stderr, target = %target, "createdb failed");
         if stderr.contains("already exists") {
             return Err(RtDbError::conflict(
-                "restore target database already exists and could not be dropped automatically; close active connections to it or drop it manually (dropdb), then retry",
+                "restore target database already exists and could not be dropped automatically; close active connections to it or drop it manually (dropdb), then retry. First make sure that no server runs on that database: this process cannot see another server's URL",
             ));
         }
         return Err(RtDbError::internal("createdb failed; see server logs"));
@@ -1507,6 +1513,63 @@ mod tests {
             names,
             ["rtdb-before-upgrade.dump", "rtdb-20260728T030000Z.dump"]
         );
+    }
+
+    /// r2-lifecycle-2-02: after a cutover the server runs on a
+    /// `rtdb_restored_*` database, and restoring its dump must leave it alone.
+    #[tokio::test]
+    async fn restore_onto_the_database_in_use_changes_nothing() {
+        let Some((base_url, pg)) = pg_tool_env().await else {
+            return;
+        };
+        // A stamp no other test can produce: the target name is cluster-wide.
+        let random = i64::from(uuid::Uuid::now_v7().as_u128() as u32);
+        let name = format!("rtdb-{}.dump", format_timestamp_utc(random * 100));
+        let live = restore_target_name(&name);
+        createdb(&pg, &live).await;
+        let mut dbs = TestDatabases::new(&base_url);
+        dbs.track(&live);
+        let live_url = url_with_db(&base_url, &live);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&live_url)
+            .await
+            .expect("connect live db");
+        sqlx::query("CREATE TABLE kept AS SELECT 1 AS n")
+            .execute(&pool)
+            .await
+            .expect("seed rows");
+        // No session is left on it, so only the refusal can save it.
+        pool.close().await;
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(&name), b"not a dump")
+            .await
+            .unwrap();
+
+        let err = restore_to_new_db(&live_url, dir.path().to_str().unwrap(), &name)
+            .await
+            .expect_err("restore onto the live database must be refused");
+
+        assert_eq!(err.code, crate::error::ErrorCode::Conflict);
+        assert!(err.message.contains(&live), "got: {}", err.message);
+        assert!(
+            err.message.contains("nothing was changed"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("dropdb"), "{}", err.message);
+        assert!(!err.message.contains("drop it manually"), "{}", err.message);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&live_url)
+            .await
+            .expect("the database still exists");
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM kept")
+            .fetch_one(&pool)
+            .await
+            .expect("its rows are intact");
+        assert_eq!(rows, 1);
+        pool.close().await;
     }
 
     /// Helper for the test: swap the dbname in a postgres:// URL.
