@@ -1561,8 +1561,9 @@ class RtDbClient:
     # so subscribers in other tasks see it before the caller awaits). The next
     # authoritative ``queryUpdate`` reconciles (server-wins, overlay cleared);
     # ``mutateOk`` without one, ``mutateErr``, a reconnectable drop and
-    # ``close()`` roll the overlay back to ``server_last``. Off (the default) ⇒ byte-for-byte the pre-optimistic
-    # behavior: none of these hooks mutate ``_Sub`` in a way a caller can observe.
+    # ``close()`` roll the overlay back to ``server_last``. Off (the default) ⇒
+    # byte-for-byte the pre-optimistic behavior: none of these hooks mutate
+    # ``_Sub`` in a way a caller can observe.
 
     def _apply_optimistic(self, mut_id: str, txn_dict: dict[str, Any]) -> None:
         """For each live subscription whose projection base is known, project

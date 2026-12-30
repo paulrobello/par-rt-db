@@ -275,6 +275,8 @@ describe("wire-corpus/http-shapes.json workflow replies", () => {
 
   it("cancelWorkflow reads `cancelled`, signalWorkflow reads `delivered`", async () => {
     await expect(client(shapes.cancelWorkflowResponse).cancelWorkflow("w1")).resolves.toBe(true);
-    await expect(client(shapes.signalWorkflowResponse).signalWorkflow("w1", "go")).resolves.toBe(true);
+    await expect(client(shapes.signalWorkflowResponse).signalWorkflow("w1", "go")).resolves.toBe(
+      true,
+    );
   });
 });

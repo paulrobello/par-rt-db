@@ -86,10 +86,12 @@ async fn workflow_replies_decode() {
         ("cancel", "cancelWorkflowResponse"),
         ("signal", "signalWorkflowResponse"),
     ] {
-        wiremock::Mock::given(wiremock::matchers::path(format!("/api/workflows/w1/{verb}")))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shapes[key].clone()))
-            .mount(&server)
-            .await;
+        wiremock::Mock::given(wiremock::matchers::path(format!(
+            "/api/workflows/w1/{verb}"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shapes[key].clone()))
+        .mount(&server)
+        .await;
     }
     let client = par_rt_db_client::http::RtDbHttpClient::new(&server.uri(), "app", "t");
     assert!(client.cancel_workflow("w1").await.unwrap());
