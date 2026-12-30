@@ -815,6 +815,16 @@ fn prepare_scan(
         _ => None,
     };
 
+    // A vector index has no column to order or filter by.
+    if let Some(idx) = &index_def
+        && idx.vector.is_some()
+    {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("index {} is a vector index; use vectorSearch", idx.name),
+        ));
+    }
+
     // eq-arity check (server `eq_binds` length guard at :1033-1038).
     if let Some(idx) = &index_def
         && eq.len() > idx.fields.len()

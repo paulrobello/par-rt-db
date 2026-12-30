@@ -1,5 +1,6 @@
 //! Adversarial round 1: rules the server enforces that this engine mirrors.
 use super::*;
+use crate::schema::DistanceMetric;
 use crate::schema::TableBuilder;
 
 fn client(table: TableBuilder) -> InMemoryRtDbClient {
@@ -16,6 +17,22 @@ async fn insert(c: &mut InMemoryRtDbClient, doc: Value) {
         .expect("insert");
 }
 
+fn docs_table() -> TableBuilder {
+    Table::new()
+        .field("v", FieldType::vector(3))
+        .field("s", FieldType::String)
+        .vector_index("by_v", "v", 3, &[], DistanceMetric::Cosine)
+        .search_index("by_s", &["s"], None)
+}
+
+fn refused(c: &InMemoryRtDbClient, q: &Query, message: &str) {
+    let err = c.run_query(q).expect_err(message);
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (ErrorCode::BadRequest, message)
+    );
+}
+
 #[tokio::test]
 async fn distinct_over_int64_orders_as_numbers() {
     let mut c = client(
@@ -29,4 +46,17 @@ async fn distinct_over_int64_orders_as_numbers() {
     let q = TableQuery::new("t").with_index("by_i", &[]).distinct();
     let got = c.run_query(&q).expect("distinct");
     assert_eq!(got, json!(["-1", "2", "9", "10", "100"]));
+}
+
+#[test]
+fn a_vector_index_is_not_a_btree_index() {
+    let c = client(docs_table());
+    let message = "index by_v is a vector index; use vectorSearch";
+    let mut q = TableQuery::new("t").with_index("by_v", &[]).collect();
+    refused(&c, &q, message);
+    q.count = true;
+    refused(&c, &q, message);
+    q.count = false;
+    q.eq = vec![json!("x")];
+    refused(&c, &q, message);
 }
