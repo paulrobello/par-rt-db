@@ -272,3 +272,47 @@ describe("useLiveTable refused subscription (OAuth)", () => {
     expect(result.current.error).toBeNull();
   });
 });
+
+describe("useLiveTable overlapping polls", () => {
+  beforeEach(() => {
+    mocks.adminQuery.mockReset();
+    mocks.box.method = "adminkey";
+    mocks.box.connection = "connected";
+    mocks.box.ops = [];
+  });
+
+  const doc = (_id: string) => ({ _id, _creationTime: 1, _version: 1 });
+
+  // Every query is held until the test answers it.
+  async function mount() {
+    const calls: { ok: (v: unknown) => void; fail: (e: unknown) => void }[] = [];
+    mocks.adminQuery.mockImplementation(
+      () => new Promise((ok, fail) => calls.push({ ok, fail })),
+    );
+    const view = renderHook(() => useLiveTable("db1", "items", "asc", 10));
+    await act(async () => {
+      void view.result.current.refresh();
+      void view.result.current.refresh();
+    });
+    return { ...view, calls, ids: () => view.result.current.docs.map((d) => d._id) };
+  }
+
+  it("drops a late older answer and shows an older one that arrives first", async () => {
+    const { calls, ids, result } = await mount();
+    await act(async () => calls[1].ok([doc("b")]));
+    expect(ids()).toEqual(["b"]);
+    expect(result.current.loading).toBe(false);
+    await act(async () => calls[0].ok([doc("a")]));
+    expect(ids()).toEqual(["b"]);
+    await act(async () => calls[2].ok([doc("c")]));
+    expect(ids()).toEqual(["c"]);
+  });
+
+  it("drops a late older error", async () => {
+    const { calls, ids, result } = await mount();
+    await act(async () => calls[2].ok([doc("c")]));
+    await act(async () => calls[1].fail(new Error("old failure")));
+    expect(result.current.error).toBeNull();
+    expect(ids()).toEqual(["c"]);
+  });
+});

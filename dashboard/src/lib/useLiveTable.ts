@@ -87,7 +87,14 @@ export function useLiveTable(
     }
 
     let cancelled = false;
+    // Polls overlap and answer in any order: apply one only if it is newer than
+    // the last applied. Requiring the newest would show nothing on a server
+    // slower than the fallback interval.
+    let issued = 0;
+    let applied = 0;
     const poll = async () => {
+      const n = ++issued;
+      const supersedes = () => !cancelled && n > applied;
       try {
         const r = (await admin.adminQuery(db, query, { includeDeleted })) as Doc[];
         // The server does not stamp deleted rows in the result. The live-only
@@ -99,15 +106,19 @@ export function useLiveTable(
           const liveIds = new Set(liveRows.map((d) => d._id));
           for (const d of r) if (!liveIds.has(d._id)) deleted.add(d._id);
         }
-        if (!cancelled) {
+        if (supersedes()) {
+          applied = n;
           setDocs(r);
           setDeletedIds(deleted);
           setError(null);
+          setLoading(false);
         }
       } catch (e) {
-        if (!cancelled) setError(toErrorMessage(e));
-      } finally {
-        if (!cancelled) setLoading(false);
+        if (supersedes()) {
+          applied = n;
+          setError(toErrorMessage(e));
+          setLoading(false);
+        }
       }
     };
     refresh.current = poll;
