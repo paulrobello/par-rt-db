@@ -1,0 +1,56 @@
+{
+  "name": "error-aggregate-groupby-empty",
+  "$comment": "An empty groupBy list is refused, not read as ungrouped.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": {
+          "status": {
+            "type": "string"
+          },
+          "order": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_status_order",
+            "fields": [
+              "status",
+              "order"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "status": "todo",
+      "order": 1
+    },
+    {
+      "status": "todo",
+      "order": 2
+    },
+    {
+      "status": "done",
+      "order": -3
+    }
+  ],
+  "op": {
+    "query": {
+      "table": "tasks",
+      "index": "by_status_order",
+      "aggregate": {
+        "op": "count",
+        "groupBy": []
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

@@ -1374,6 +1374,9 @@ function planAggregate(
   const needsField = ops.some(([, aggregateOp]) => aggregateOp !== "count");
   // `count` aggregates rows, not a field — it consumes no aggregate index
   const legacy = op !== undefined && aggregates === undefined && !Array.isArray(groupBy);
+  if (Array.isArray(groupBy) && groupBy.length === 0) {
+    throw new RtDbError("BAD_REQUEST", "aggregate groupBy list must not be empty");
+  }
   const groupFields =
     groupBy === true ? [indexDef?.fields[eqLen]] : Array.isArray(groupBy) ? groupBy : [];
   if (groupFields.some((field) => field === undefined)) {
@@ -1453,7 +1456,7 @@ function validateHaving(
     if (!found) {
       throw new RtDbError("BAD_REQUEST", `aggregate having references unknown aggregate '${name}'`);
     }
-    if (!HAVING_BOUNDS.some((bound) => cmp[bound] !== undefined)) {
+    if (!HAVING_BOUNDS.some((bound) => cmp[bound] != null)) {
       throw new RtDbError("BAD_REQUEST", `aggregate having '${name}' needs at least one bound`);
     }
     if (found[1] !== "count" && (aggregateField === null || !isNumeric(aggregateField))) {
@@ -1474,12 +1477,12 @@ function havingKeeps(
     const n = Number(cell);
     if (Number.isNaN(n)) return false;
     return (
-      (cmp.eq === undefined || n === cmp.eq) &&
-      (cmp.ne === undefined || n !== cmp.ne) &&
-      (cmp.gt === undefined || n > cmp.gt) &&
-      (cmp.gte === undefined || n >= cmp.gte) &&
-      (cmp.lt === undefined || n < cmp.lt) &&
-      (cmp.lte === undefined || n <= cmp.lte)
+      (cmp.eq == null || n === cmp.eq) &&
+      (cmp.ne == null || n !== cmp.ne) &&
+      (cmp.gt == null || n > cmp.gt) &&
+      (cmp.gte == null || n >= cmp.gte) &&
+      (cmp.lt == null || n < cmp.lt) &&
+      (cmp.lte == null || n <= cmp.lte)
     );
   });
 }
