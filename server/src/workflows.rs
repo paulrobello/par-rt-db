@@ -642,7 +642,7 @@ pub async fn record_step_success(
         "UPDATE \"{schema}\".workflows
          SET current_step = $2, attempts = 0,
              step_outcomes = step_outcomes || $3::jsonb, updated_at = $4
-         WHERE id = $1 AND status = 'running'"
+         WHERE id = $1 AND status = 'running' AND current_step < $2"
     )))
     .bind(id)
     .bind(current_step as i32)
@@ -792,7 +792,7 @@ pub async fn record_signal_success(
                 step_outcomes = step_outcomes || $3::jsonb,
                 wait_name = NULL, waited_since = NULL, signal_payload = NULL,
                 updated_at = $4
-         WHERE id = $1 AND status = 'running'"
+         WHERE id = $1 AND status = 'running' AND current_step < $2"
     )))
     .bind(id)
     .bind(next_step as i32)

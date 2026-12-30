@@ -142,9 +142,7 @@ async fn claim_due_and_finalize() {
         .unwrap();
     assert_eq!(claimed.len(), 2);
 
-    scheduler::finalize_one_shot_done(&pool, &db, &one)
-        .await
-        .unwrap();
+    scheduler::cancel(&pool, &db, &one).await.unwrap();
     let next = scheduler::next_fire("*/5 * * * *", rtdb_server::db::now_ms(), None).unwrap();
     scheduler::finalize_recurring_next(&pool, &db, &cron, next, 0)
         .await
@@ -316,6 +314,9 @@ async fn next_due_and_mark_error() {
     assert_eq!(scheduler::next_due(&pool, &db).await.unwrap(), Some(10));
 
     // Marking an error removes the row from the pending pool, bumping next_due.
+    // Only a claimed row takes the mark.
+    let claimed = scheduler::claim_due(&pool, &db, 10, 1).await.unwrap();
+    assert_eq!(claimed.len(), 1);
     scheduler::mark_error(&pool, &db, &b, "boom").await.unwrap();
     let info = scheduler::list(&pool, &db)
         .await
@@ -1823,4 +1824,367 @@ async fn reset_running_preserves_external_leases() {
     .await
     .expect_err("generation-1 token must be stale after the re-claim");
     assert_eq!(err.code, ErrorCode::Conflict);
+}
+
+// ---------------------------------------------------------------------------
+// Claimed work: transient faults, cancel, lost lease, scoped external claims.
+
+use rtdb_server::committer::CommitterRequest;
+
+const WAIT: Duration = Duration::from_secs(120);
+const HOUR: i64 = 3_600_000;
+
+fn insert_n(n: i64) -> Transaction {
+    serde_json::from_value(serde_json::json!(
+        {"steps": [{"op": "insert", "table": "items", "doc": {"n": n}}]}
+    ))
+    .unwrap()
+}
+
+async fn run_sql(pool: &PgPool, sql: String) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn row_json(pool: &PgPool, db: &str, table: &str, id: &str) -> serde_json::Value {
+    let row: Option<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT to_jsonb(t) FROM \"{}\".{table} t WHERE id = $1",
+        ddl::pg_schema(db)
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    row.unwrap_or_default()
+}
+
+async fn wait_row(
+    pool: &PgPool,
+    db: &str,
+    table: &str,
+    id: &str,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    // The row that satisfied `done`: a later read may find it claimed again.
+    let seen = std::cell::RefCell::new(serde_json::Value::Null);
+    let ok = crate::common::wait_until(WAIT, || async {
+        let row = row_json(pool, db, table, id).await;
+        let ok = done(&row);
+        *seen.borrow_mut() = row;
+        ok
+    })
+    .await;
+    let row = seen.into_inner();
+    assert!(ok, "{table}: {row}");
+    row
+}
+
+async fn items(pool: &PgPool, db: &str, n: i64) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{}\".\"t_items\" WHERE (doc->>'n')::float8 = $1",
+        ddl::pg_schema(db)
+    )))
+    .bind(n as f64)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Every item insert fails as it does while Postgres is shutting down.
+async fn break_inserts(pool: &PgPool, db: &str) {
+    let s = ddl::pg_schema(db);
+    run_sql(
+        pool,
+        format!(
+            "CREATE FUNCTION \"{s}\".down() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'down' USING ERRCODE = '57P01'; END $$;
+             CREATE TRIGGER down BEFORE INSERT ON \"{s}\".\"t_items\"
+               FOR EACH ROW EXECUTE FUNCTION \"{s}\".down()"
+        ),
+    )
+    .await;
+}
+
+async fn mend_inserts(pool: &PgPool, db: &str) {
+    let s = ddl::pg_schema(db);
+    run_sql(pool, format!("DROP TRIGGER down ON \"{s}\".\"t_items\"")).await;
+}
+
+fn run_request(job: scheduler::ClaimedJob, admission_epoch: i64) -> CommitterRequest {
+    CommitterRequest::RunScheduled {
+        id: job.id,
+        kind: job.kind,
+        txn: Box::new(job.txn),
+        cron: job.cron,
+        every_ms: job.every_ms,
+        tz: job.tz,
+        due_at: job.due_at,
+        enqueuer: job.enqueuer,
+        enqueuer_token: job.enqueuer_token,
+        admission_epoch,
+    }
+}
+
+async fn add_job(pool: &PgPool, db: &str, kind: &str, due: i64, txn: &Transaction) -> String {
+    let every = (kind == "interval").then_some(HOUR);
+    scheduler::insert(
+        pool, db, kind, due, txn, None, every, None, false, None, None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_one_shot_survives_a_transient_write_fault() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    push_simple_schema(&pool, &db).await;
+    break_inserts(&pool, &db).await;
+    let id = add_job(&pool, &db, "oneshot", 1, &insert_n(1)).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    let row = wait_row(&pool, &db, "scheduled_txns", &id, |r| {
+        r["status"] != "running" && !r["last_error"].is_null()
+    })
+    .await;
+    assert_eq!(row["status"], "pending", "{row}");
+    mend_inserts(&pool, &db).await;
+    wait_row(&pool, &db, "scheduled_txns", &id, |r| r.is_null()).await;
+    assert_eq!(items(&pool, &db, 1).await, 1);
+}
+
+#[tokio::test]
+async fn a_claim_release_outlasts_a_long_outage() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    push_simple_schema(&pool, &db).await;
+    break_inserts(&pool, &db).await;
+    let s = ddl::pg_schema(&db);
+    run_sql(
+        &pool,
+        format!(
+            "CREATE SEQUENCE \"{s}\".stuck_tries;
+             CREATE FUNCTION \"{s}\".stuck() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM nextval('\"{s}\".stuck_tries');
+                   RAISE EXCEPTION 'down' USING ERRCODE = '57P01'; END $$;
+             CREATE TRIGGER stuck BEFORE UPDATE OR DELETE ON \"{s}\".scheduled_txns
+               FOR EACH ROW WHEN (OLD.status = 'running') EXECUTE FUNCTION \"{s}\".stuck()"
+        ),
+    )
+    .await;
+    // The one-shot's own delete runs in the write, so fail it at the insert.
+    let id = add_job(&pool, &db, "interval", 1, &insert_n(1)).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    wait_row(&pool, &db, "scheduled_txns", &id, |r| {
+        r["status"] == "running"
+    })
+    .await;
+    // One attempt at once and one after each of the five back-off delays make
+    // six; the seventh shows the release did not give up.
+    let tries = format!("SELECT last_value FROM \"{s}\".stuck_tries");
+    let outlasted = crate::common::wait_until(Duration::from_secs(300), || async {
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(tries.as_str()))
+            .fetch_one(&pool)
+            .await
+            .is_ok_and(|n| n >= 7)
+    })
+    .await;
+    assert!(outlasted);
+    run_sql(
+        &pool,
+        format!("DROP TRIGGER stuck ON \"{s}\".scheduled_txns"),
+    )
+    .await;
+    mend_inserts(&pool, &db).await;
+    wait_row(&pool, &db, "scheduled_txns", &id, |r| r["fired_count"] == 1).await;
+    assert_eq!(items(&pool, &db, 1).await, 1);
+}
+
+#[tokio::test]
+async fn a_job_cancelled_while_queued_does_not_run() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    push_simple_schema(&pool, &db).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    // Far in the future, so only the claim below takes them.
+    let due = db::now_ms() + HOUR;
+    let once = add_job(&pool, &db, "oneshot", due, &insert_n(1)).await;
+    let every = add_job(&pool, &db, "interval", due, &insert_n(2)).await;
+    let epoch = db::admission_epoch(&pool).await.unwrap();
+    let claimed = scheduler::claim_due(&pool, &db, i64::MAX, 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+    for id in [&once, &every] {
+        assert!(scheduler::cancel(&pool, &db, id).await.unwrap());
+    }
+    for job in claimed {
+        state
+            .realtime
+            .committers
+            .submit(&db, run_request(job, epoch))
+            .await
+            .unwrap();
+    }
+    // Queued behind both fires, so its reply means both were handled.
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, insert_n(9), PrincipalCtx::bypass())
+        .await
+        .unwrap();
+    assert_eq!(items(&pool, &db, 9).await, 1);
+    assert_eq!(items(&pool, &db, 1).await, 0);
+    assert_eq!(items(&pool, &db, 2).await, 0);
+}
+
+#[tokio::test]
+async fn a_committer_without_the_lease_releases_claimed_work() {
+    use crate::common::cluster::{Cluster, ReplicaId};
+
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables":{
+        "items":{"fields":{"n":{"type":"number"}}}}}))
+    .unwrap();
+    let cluster = Cluster::two(schema).await;
+    let a = cluster.replica(ReplicaId::A).state.clone();
+    let b = cluster.replica(ReplicaId::B).state.clone();
+    let pool = b.pool.clone();
+    let db = cluster.db.as_str().to_string();
+    a.realtime
+        .committers
+        .mutate(&db, None, insert_n(0), PrincipalCtx::bypass())
+        .await
+        .unwrap();
+
+    let job = add_job(&pool, &db, "oneshot", db::now_ms() + HOUR, &insert_n(1)).await;
+    let spec = serde_json::from_value(serde_json::json!({"name": "w", "steps": [
+        {"sleepBeforeMs": HOUR, "txn": {"steps": [{"op": "insert", "table": "items",
+         "doc": {"n": 2}}]}}]}))
+    .unwrap();
+    let run = rtdb_server::workflows::insert(&pool, &db, &spec, None)
+        .await
+        .unwrap();
+    let epoch = db::admission_epoch(&pool).await.unwrap();
+    let claimed = scheduler::claim_due(&pool, &db, i64::MAX, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let row = rtdb_server::workflows::claim_due(&pool, &db, i64::MAX, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    b.realtime
+        .committers
+        .submit(&db, run_request(claimed, epoch))
+        .await
+        .unwrap();
+    b.realtime
+        .committers
+        .submit(
+            &db,
+            CommitterRequest::RunWorkflowAdvance {
+                row: Box::new(row),
+                admission_epoch: epoch,
+            },
+        )
+        .await
+        .unwrap();
+    wait_row(&pool, &db, "scheduled_txns", &job, |r| {
+        r["status"] == "pending"
+    })
+    .await;
+    wait_row(&pool, &db, "workflows", &run, |r| r["status"] == "pending").await;
+}
+
+#[tokio::test]
+async fn a_scheduler_that_loses_its_committer_releases_the_unsent_claims() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    for n in 0..3 {
+        add_job(&pool, &db, "oneshot", 1, &insert_n(n)).await;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(scheduler::run_scheduler(pool.clone(), db.to_string(), tx));
+    let claimed = crate::common::wait_until(WAIT, || async { rx.len() == 1 }).await;
+    assert!(claimed);
+    drop(rx);
+    tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    let running = scheduler::list(&pool, &db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.status == ScheduleStatus::Running)
+        .count();
+    // Only the job already in the channel went down with it.
+    assert_eq!(running, 1);
+}
+
+async fn starved_claim(worker: PrincipalCtx) {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    scheduler::ensure_table(&pool, &db).await.unwrap();
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables":{
+        "items":{"fields":{"kind":{"type":"string"}}},
+        "other":{"fields":{"kind":{"type":"string"}}}}}))
+    .unwrap();
+    let txn = |table: &str, kind: &str| -> Transaction {
+        serde_json::from_value(serde_json::json!(
+            {"steps": [{"op": "insert", "table": table, "doc": {"kind": kind}}]}
+        ))
+        .unwrap()
+    };
+    let add = async |due: i64, txn: Transaction| {
+        scheduler::insert(
+            &pool, &db, "oneshot", due, &txn, None, None, None, true, None, None,
+        )
+        .await
+        .unwrap()
+    };
+    let refused = txn("other", "no");
+    for due in 0..300 {
+        add(due, refused.clone()).await;
+    }
+    let wanted = add(1000, txn("items", "ok")).await;
+    let claimed = scheduler::claim_external(
+        &pool,
+        &db,
+        db::now_ms(),
+        1,
+        60_000,
+        Some((&worker, Some(&schema))),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<_> = claimed.into_iter().map(|job| job.id).collect();
+    assert_eq!(ids, vec![wanted]);
+}
+
+#[tokio::test]
+async fn a_table_scoped_worker_reaches_its_job_past_refused_ones() {
+    starved_claim(PrincipalCtx {
+        tables: Some(vec!["items".to_string()]),
+        ..PrincipalCtx::bypass()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_insert_ruled_worker_reaches_its_job_past_refused_ones() {
+    starved_claim(PrincipalCtx {
+        insert_values: Some(
+            serde_json::from_value(serde_json::json!(
+                {"items": {"field": "kind", "values": ["ok"]},
+                 "other": {"field": "kind", "values": ["yes"]}}
+            ))
+            .unwrap(),
+        ),
+        ..PrincipalCtx::bypass()
+    })
+    .await;
 }

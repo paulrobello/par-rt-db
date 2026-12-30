@@ -6,6 +6,7 @@ package inmemory
 import (
 	"maps"
 	"slices"
+	"strconv"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
@@ -112,7 +113,8 @@ func (s *Store) removeJob(id string) {
 	s.scheduledJobs = out
 }
 
-// reapTTL removes docs whose TTL field is a number strictly less than now,
+// reapTTL removes docs whose TTL field, a number or an int64 decimal string,
+// is strictly less than now,
 // for every table declaring a ttl. A table with onDelete children reaps
 // through the cascade with forceHard (TTL expiry is a real delete even on a
 // softDelete table); a per-row failure skips that row (at-least-once).
@@ -134,8 +136,14 @@ func (s *Store) reapTTL(now int64) int {
 			if key.Table != tableName {
 				continue
 			}
-			if n, ok := row.Doc[ttlField].(wire.Number); ok {
-				if jsonNumberF64(n) < float64(now) {
+			switch v := row.Doc[ttlField].(type) {
+			case wire.Number:
+				if jsonNumberF64(v) < float64(now) {
+					toRemove = append(toRemove, key)
+				}
+			// An int64 field holds a decimal string.
+			case wire.String:
+				if n, err := strconv.ParseInt(string(v), 10, 64); err == nil && n < now {
 					toRemove = append(toRemove, key)
 				}
 			}

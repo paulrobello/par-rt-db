@@ -742,3 +742,33 @@ async fn concurrent_under_cap_uploads_trip_the_shared_counter() -> anyhow::Resul
     );
     Ok(())
 }
+
+/// The retry of a write that committed replays it even when the database has
+/// since gone over its storage cap.
+#[tokio::test]
+async fn a_keyed_retry_replays_over_the_storage_cap() -> anyhow::Result<()> {
+    let state = crate::common::test_state().await;
+    let db = crate::common::fresh_db(&state).await;
+    let committers = &state.realtime.committers;
+    let send = |key: &str, order: f64| {
+        committers.mutate(
+            &db,
+            Some(key.to_string()),
+            insert_work_item("backlog", order),
+            PrincipalCtx::bypass(),
+        )
+    };
+    let first = send("k1", 1.0).await?;
+    state.runtime.hot.store(Arc::new(HotConfig {
+        max_storage_bytes_per_db: 1,
+        ..crate::common::test_hot()
+    }));
+
+    assert_eq!(send("k1", 1.0).await?.results, first.results);
+    let err = send("k1", 2.0).await.expect_err("same key, new payload");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::IdempotencyMismatch);
+    let err = send("k2", 3.0).await.expect_err("new key over the cap");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::QuotaExceeded);
+    assert_eq!(work_item_rows(&state.pool, db.as_str()).await?, 1);
+    Ok(())
+}

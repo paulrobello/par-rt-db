@@ -132,6 +132,9 @@ pub(crate) async fn check_quiesce_admission(
     Ok(Some(generation))
 }
 
+/// Longest a write transaction may sit between statements.
+const IDLE_IN_TXN_TIMEOUT_MS: u64 = 30_000;
+
 /// How long a write outside the committer's mutate path waits for the
 /// per-database quiesce key before answering `CONFLICT`.
 const FENCE_LOCK_TIMEOUT: &str = "10s";
@@ -216,10 +219,16 @@ pub(crate) async fn run_mutate_preamble(
     admission_generation: Option<i64>,
     payload_hash: Option<&str>,
 ) -> Result<TxnAdmission, RtDbError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(quiesce_key(db))
-        .execute(&mut *tx)
-        .await?;
+    // The idle timeout ends a backend whose server stopped talking to it, which
+    // otherwise keeps the quiesce key and blocks every later write.
+    sqlx::query(
+        "SELECT set_config('idle_in_transaction_session_timeout', $2, true), \
+         pg_advisory_xact_lock($1)",
+    )
+    .bind(quiesce_key(db))
+    .bind(IDLE_IN_TXN_TIMEOUT_MS.to_string())
+    .execute(&mut *tx)
+    .await?;
     if let Some(epoch) = preamble.admission_epoch {
         crate::db::ensure_admission_epoch(tx, db, epoch).await?;
     }

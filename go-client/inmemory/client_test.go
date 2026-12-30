@@ -185,7 +185,10 @@ func TestTTLReaperRemovesExpired(t *testing.T) {
 	}
 	live, _ := doInsert(c.store, "sessions", c.store.SchemaSnapshot().Tables["sessions"], docObj("user", "a", "expires", 5000))
 	dead, _ := doInsert(c.store, "sessions", c.store.SchemaSnapshot().Tables["sessions"], docObj("user", "b", "expires", 1500))
-	if reaped := c.Tick(2000); reaped != 1 {
+	// An int64 ttl field is stored as a decimal string.
+	text, _ := doInsert(c.store, "sessions", c.store.SchemaSnapshot().Tables["sessions"], docObj("user", "c", "expires", 1500))
+	c.store.docs[rowKey{Table: "sessions", ID: text}].Doc["expires"] = wire.String("1500")
+	if reaped := c.Tick(2000); reaped != 2 {
 		t.Fatalf("reaped: %d", reaped)
 	}
 	if c.store.Get("sessions", live) == nil {

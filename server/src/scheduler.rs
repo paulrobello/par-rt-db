@@ -12,6 +12,8 @@ use crate::dsl::StepTableExt;
 use crate::error::RtDbError;
 use crate::protocol::{ScheduleKind, ScheduleStatus, ScheduleWhen};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Parses a cron expression with a superset of the grammar croner 2.x accepted
 /// by default: exactly 5 fields (croner 4's default would also accept 6-field
@@ -158,7 +160,7 @@ pub(crate) fn resolve_when(when: ScheduleWhen, now: i64) -> Result<ResolvedWhen,
             if ms < 0 {
                 return Err(RtDbError::bad_request("afterMs must be non-negative"));
             }
-            Ok(("oneshot", now + ms, None, None, None))
+            Ok(("oneshot", now.saturating_add(ms), None, None, None))
         }
         ScheduleWhen::RunAt { ms } => Ok(("oneshot", ms, None, None, None)),
         ScheduleWhen::Cron { expr, tz } => {
@@ -1032,6 +1034,9 @@ pub const LEASE_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 /// an external worker gets when it doesn't pass an explicit `delayMs`.
 pub const RETRY_DEFAULT_MS: i64 = 60_000;
 
+/// Candidates a restricted worker's claim reads per round trip.
+const CLAIM_SCAN_PAGE: i64 = 256;
+
 /// Atomically claims up to `limit` due external jobs for an application
 /// worker: `pending` rows past `due_at`, or `running` rows whose lease has
 /// expired, in `due_at` order. `FOR UPDATE SKIP LOCKED` makes concurrent
@@ -1053,63 +1058,86 @@ pub async fn claim_external(
 ) -> Result<Vec<ClaimedExternalJob>, RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
-    // RT-018: a table-scoped worker must never see (or lease) jobs whose txn
-    // targets tables outside its allowlist, so candidates are scope-filtered
-    // BEFORE the lease UPDATE — a filtered job stays pending for a worker
-    // scoped for it instead of losing its head-of-line turn to a lease that
-    // would sit until expiry. The scan is bounded (8x the batch, max 256) so
-    // a deep backlog of out-of-scope jobs cannot make the query unbounded;
-    // workers simply poll again.
-    let scan_limit = (limit.saturating_mul(8)).clamp(16, 256);
-    // Only a restricted worker has candidates to filter. `schema` is needed
-    // for insert rules, and a ruled worker without one claims nothing.
+    // RT-018: a table-scoped or insert-ruled worker must never lease a job it
+    // is refused, so its candidates are filtered BEFORE the lease UPDATE and a
+    // refused job stays pending for another worker. `schema` is needed for
+    // insert rules, and a ruled worker without one claims nothing.
     let restricted = worker.filter(|(ctx, _)| {
         ctx.tables.as_ref().is_some_and(|t| !t.is_empty()) || ctx.insert_values.is_some()
     });
+    let due = "external AND ((status = 'pending' AND due_at <= $1) \
+               OR (status = 'running' AND lease_deadline_ms < $1))";
     let mut tx = crate::txn::begin_quiesce_fenced(pool, db).await?;
-    let candidates: Vec<(String, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT id, txn FROM \"{schema}\".scheduled_txns \
-         WHERE external \
-           AND (
-               (status = 'pending' AND due_at <= $1)
-               OR (status = 'running' AND lease_deadline_ms < $1)
-           )
-         ORDER BY due_at
-         LIMIT $2
-         FOR UPDATE SKIP LOCKED"
-    )))
-    .bind(now)
-    .bind(scan_limit)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut lease_ids: Vec<String> = Vec::new();
-    for (id, txn_json) in candidates {
-        if let Some((ctx, table_schema)) = restricted {
-            let parsed: Transaction = match serde_json::from_value(txn_json) {
-                Ok(txn) => txn,
-                Err(err) => {
-                    tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
-                    return Err(RtDbError::internal("failed to read scheduled txn"));
+    let lease_ids: Vec<String> = match restricted {
+        None => {
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM \"{schema}\".scheduled_txns WHERE {due} \
+                 ORDER BY due_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
+            )))
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?
+        }
+        // Every candidate is visited, or refused rows would hide permitted
+        // ones behind them for good. Pages are read without row locks, so a
+        // long scan does not hide refused rows from the workers that may run
+        // them; the page size bounds memory.
+        Some((ctx, table_schema)) => {
+            let mut lease_ids: Vec<String> = Vec::new();
+            let mut after: Option<(i64, String)> = None;
+            loop {
+                let (after_due, after_id) = after.take().unzip();
+                let page: Vec<(String, i64, serde_json::Value)> =
+                    sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT id, due_at, txn FROM \"{schema}\".scheduled_txns WHERE {due} \
+                           AND ($3::bigint IS NULL OR (due_at, id) > ($3, $4::text)) \
+                         ORDER BY due_at, id LIMIT $2"
+                    )))
+                    .bind(now)
+                    .bind(CLAIM_SCAN_PAGE)
+                    .bind(after_due)
+                    .bind(after_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                let full = page.len() as i64 == CLAIM_SCAN_PAGE;
+                after = page.last().map(|(id, due_at, _)| (*due_at, id.clone()));
+                let mut permitted = Vec::new();
+                for (id, _, txn_json) in page {
+                    let parsed: Transaction = serde_json::from_value(txn_json).map_err(|err| {
+                        tracing::error!(error = %err, db, %id, "failed to deserialize scheduled txn");
+                        RtDbError::internal("failed to read scheduled txn")
+                    })?;
+                    // The insert rules `finalize` applies: never lease a job
+                    // this worker could not finalize.
+                    let refused = crate::txn::authorize_txn_tables(ctx, &parsed).is_err()
+                        || (ctx.insert_values.is_some()
+                            && table_schema.is_none_or(|schema| {
+                                crate::txn::authorize_txn_inserts(ctx, schema, &parsed).is_err()
+                            }));
+                    if !refused {
+                        permitted.push(id);
+                    }
                 }
-            };
-            if crate::txn::authorize_txn_tables(ctx, &parsed).is_err() {
-                continue;
-            }
-            // The insert rules `finalize` applies: never lease a job this
-            // worker could not finalize.
-            if ctx.insert_values.is_some()
-                && table_schema.is_none_or(|schema| {
-                    crate::txn::authorize_txn_inserts(ctx, schema, &parsed).is_err()
-                })
-            {
-                continue;
+                if !permitted.is_empty() {
+                    let locked: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT id FROM \"{schema}\".scheduled_txns \
+                         WHERE {due} AND id = ANY($2) \
+                         ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED"
+                    )))
+                    .bind(now)
+                    .bind(&permitted)
+                    .bind(limit - lease_ids.len() as i64)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    lease_ids.extend(locked);
+                }
+                if !full || lease_ids.len() as i64 >= limit {
+                    break lease_ids;
+                }
             }
         }
-        lease_ids.push(id);
-        if lease_ids.len() as i64 >= limit {
-            break;
-        }
-    }
+    };
     // Column order matches the RETURNING list below.
     type ClaimRow = (
         String,
@@ -1332,20 +1360,6 @@ pub async fn finalize_external(
     Ok(true)
 }
 
-/// Finalizes an internal one-shot job after a successful fire: the row is
-/// gone (its effects are durable in the document tables).
-pub async fn finalize_one_shot_done(pool: &PgPool, db: &str, id: &str) -> Result<(), RtDbError> {
-    validate_db_name(db)?;
-    let schema = pg_schema(db);
-    sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{schema}\".scheduled_txns WHERE id = $1"
-    )))
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Finalizes a recurring (cron/interval) job after a successful fire: back to
 /// `pending` at `next_due`, bump `fired_count`, clear `last_error`. `missed`
 /// is the count of windows that elapsed before this fire (0 for the common
@@ -1367,7 +1381,7 @@ pub async fn finalize_recurring_next(
             "UPDATE \"{schema}\".scheduled_txns
              SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL,
                  missed_count = missed_count + $3, last_missed_at = $4
-             WHERE id = $1"
+             WHERE id = $1 AND status = 'running'"
         )))
         .bind(id)
         .bind(next_due)
@@ -1379,7 +1393,7 @@ pub async fn finalize_recurring_next(
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE \"{schema}\".scheduled_txns
              SET status = 'pending', due_at = $2, fired_count = fired_count + 1, last_error = NULL
-             WHERE id = $1"
+             WHERE id = $1 AND status = 'running'"
         )))
         .bind(id)
         .bind(next_due)
@@ -1393,7 +1407,8 @@ pub async fn mark_error(pool: &PgPool, db: &str, id: &str, msg: &str) -> Result<
     validate_db_name(db)?;
     let schema = pg_schema(db);
     if let Err(e) = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE \"{schema}\".scheduled_txns SET status = 'error', last_error = $2 WHERE id = $1"
+        "UPDATE \"{schema}\".scheduled_txns SET status = 'error', last_error = $2 \
+         WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(msg)
@@ -1406,23 +1421,25 @@ pub async fn mark_error(pool: &PgPool, db: &str, id: &str, msg: &str) -> Result<
     Ok(())
 }
 
-/// Returns a claimed job to `pending`, due at `due_at`, after its pre-fire
-/// check could not run.
+/// Returns a claimed job to `pending`, due at `due_at`, after a transient
+/// fault stopped its fire.
 pub(crate) async fn defer_claimed(
     pool: &PgPool,
     db: &str,
     id: &str,
     due_at: i64,
+    reason: &str,
 ) -> Result<(), RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".scheduled_txns \
-         SET status = 'pending', due_at = $2, last_error = 'pre-fire check failed; will retry' \
+         SET status = 'pending', due_at = $2, last_error = $3 \
          WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(due_at)
+    .bind(format!("will retry: {reason}"))
     .execute(pool)
     .await?;
     Ok(())
@@ -1459,7 +1476,7 @@ pub async fn reschedule_recurring_error(
     if let Err(e) = sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".scheduled_txns
          SET status = 'pending', due_at = $2, last_error = $3
-         WHERE id = $1"
+         WHERE id = $1 AND status = 'running'"
     )))
     .bind(id)
     .bind(next_due)
@@ -1471,6 +1488,89 @@ pub async fn reschedule_recurring_error(
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Delays before the first later attempts; the last one repeats.
+const WRITE_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
+
+/// Runs `write`, the bookkeeping that takes a claimed row out of `running`. The
+/// fault that stopped the fire may stop this write too, and a row left
+/// `running` is not claimed again before a restart, so a failure is retried off
+/// the caller's turn until it succeeds, the database is gone, or this replica
+/// loses the lease it held when the retry began. `write` must be guarded on
+/// `status = 'running'`.
+pub(crate) async fn write_claim<F, Fut>(
+    pool: PgPool,
+    db: String,
+    id: String,
+    lease_lost: Option<Arc<AtomicBool>>,
+    write: F,
+) where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), RtDbError>> + Send,
+{
+    let Err(err) = write().await else {
+        return;
+    };
+    tracing::warn!(db, id, error = %err, "writing a claimed row failed; retrying");
+    let lost = move || {
+        lease_lost
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
+    let lost_at_start = lost();
+    tokio::spawn(async move {
+        let mut step = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(WRITE_BACKOFF_SECS[step])).await;
+            step = (step + 1).min(WRITE_BACKOFF_SECS.len() - 1);
+            if !lost_at_start && lost() {
+                tracing::warn!(db, id, "lease lost; the new owner recovers the claimed row");
+                return;
+            }
+            if write().await.is_ok()
+                || matches!(crate::db::database_exists(&pool, &db).await, Ok(false))
+            {
+                return;
+            }
+        }
+    });
+}
+
+/// Gives back a claim the committer never accepted.
+async fn release_unsent(pool: &PgPool, db: &str, req: CommitterRequest) {
+    match req {
+        CommitterRequest::RunScheduled { id, .. } => release_job(pool, db, id).await,
+        CommitterRequest::RunWorkflowAdvance { row, .. } => release_run(pool, db, row.id).await,
+        _ => {}
+    }
+}
+
+/// [`release_claimed`] with [`write_claim`]'s retry.
+async fn release_job(pool: &PgPool, db: &str, id: String) {
+    let (p, d, job) = (pool.clone(), db.to_string(), id.clone());
+    write_claim(pool.clone(), db.to_string(), id, None, move || {
+        let (p, d, job) = (p.clone(), d.clone(), job.clone());
+        async move { release_claimed(&p, &d, &job).await }
+    })
+    .await;
+}
+
+/// `workflows::release_claimed` with [`write_claim`]'s retry.
+async fn release_run(pool: &PgPool, db: &str, id: String) {
+    let (p, d, run) = (pool.clone(), db.to_string(), id.clone());
+    write_claim(pool.clone(), db.to_string(), id, None, move || {
+        let (p, d, run) = (p.clone(), d.clone(), run.clone());
+        async move { crate::workflows::release_claimed(&p, &d, &run).await }
+    })
+    .await;
+}
+
+/// The scheduler found its database gone. A replica that did not take the
+/// delete still holds the committer, which would otherwise keep the name.
+async fn retire_committer(db: &str, committer_tx: &Sender<CommitterRequest>) {
+    tracing::info!(db = %db, "scheduler: database removed, exiting");
+    let _ = committer_tx.send(CommitterRequest::Shutdown).await;
 }
 
 use tokio::sync::mpsc::Sender;
@@ -1630,7 +1730,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
         // while the other still participates in the wake/claim decisions.
         if sched_next.is_err() || wf_next.is_err() {
             if matches!(crate::db::database_exists(&pool, &db).await, Ok(false)) {
-                tracing::info!(db = %db, "scheduler: database removed, exiting");
+                retire_committer(&db, &committer_tx).await;
                 return;
             }
             for (table, res) in [("scheduled_txns", &sched_next), ("workflows", &wf_next)] {
@@ -1699,7 +1799,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                         #[cfg(any(test, feature = "test-support"))]
                         trace_scheduler(&db, format!("claim_error {err:?}"));
                         if matches!(crate::db::database_exists(&pool, &db).await, Ok(false)) {
-                            tracing::info!(db = %db, "scheduler: database removed, exiting");
+                            retire_committer(&db, &committer_tx).await;
                             return;
                         }
                         log_claim_error(&db, "scheduled_txns", &err);
@@ -1707,7 +1807,8 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                         Vec::new()
                     }
                 };
-            for job in claimed {
+            let mut jobs = claimed.into_iter();
+            while let Some(job) = jobs.next() {
                 let req = CommitterRequest::RunScheduled {
                     id: job.id,
                     kind: job.kind,
@@ -1720,9 +1821,13 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     enqueuer_token: job.enqueuer_token,
                     admission_epoch,
                 };
-                if committer_tx.send(req).await.is_err() {
+                if let Err(unsent) = committer_tx.send(req).await {
                     // Committer task is gone; this scheduler is now useless.
                     tracing::warn!(db = %db, "scheduler: committer channel closed, exiting");
+                    release_unsent(&pool, &db, unsent.0).await;
+                    for job in jobs {
+                        release_job(&pool, &db, job.id).await;
+                    }
                     return;
                 }
             }
@@ -1748,7 +1853,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                 Ok(rows) => rows,
                 Err(err) => {
                     if matches!(crate::db::database_exists(&pool, &db).await, Ok(false)) {
-                        tracing::info!(db = %db, "scheduler: database removed, exiting");
+                        retire_committer(&db, &committer_tx).await;
                         return;
                     }
                     #[cfg(any(test, feature = "test-support"))]
@@ -1758,13 +1863,18 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     Vec::new()
                 }
             };
-            for row in claimed_wf {
+            let mut rows = claimed_wf.into_iter();
+            while let Some(row) = rows.next() {
                 let req = CommitterRequest::RunWorkflowAdvance {
                     row: Box::new(row),
                     admission_epoch,
                 };
-                if committer_tx.send(req).await.is_err() {
+                if let Err(unsent) = committer_tx.send(req).await {
                     tracing::warn!(db = %db, "scheduler: committer channel closed, exiting");
+                    release_unsent(&pool, &db, unsent.0).await;
+                    for row in rows {
+                        release_run(&pool, &db, row.id).await;
+                    }
                     return;
                 }
             }
@@ -1900,6 +2010,13 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn resolve_when_after_ms_saturates_instead_of_wrapping_into_the_past() {
+        let when = ScheduleWhen::AfterMs { ms: i64::MAX };
+        let (_, due, ..) = resolve_when(when, ANCHOR_MS).unwrap();
+        assert_eq!(due, i64::MAX);
     }
 
     #[test]

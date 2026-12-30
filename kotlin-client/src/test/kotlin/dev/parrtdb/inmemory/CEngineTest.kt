@@ -60,6 +60,13 @@ class CEngineTest {
     }
 
     @Test
+    fun afterMsAtTheLongLimitSaturates() {
+        val c = client()
+        c.mutate(Transaction(listOf(Step.Schedule(ScheduleWhen.AfterMs(Long.MAX_VALUE), Transaction(emptyList())))))
+        assertEquals(Long.MAX_VALUE, c.store.scheduledJobs.single().dueAt)
+    }
+
+    @Test
     fun intervalJobRearmsAndCancelRemovesIt() {
         val c = client()
         val id = c.mutate(Transaction(listOf(Step.Schedule(ScheduleWhen.Interval(100), Transaction(listOf(ins("tick")))))))[0].scheduleId!!

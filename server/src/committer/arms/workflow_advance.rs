@@ -2,8 +2,9 @@
 
 use crate::committer::*;
 
-use super::recheck::{Refire, fence_refused, release_claim, token_principal};
+use super::recheck::{Refire, fence_refused, release_run, token_principal, write_claim};
 use super::workflow::failed_outcome;
+use crate::error::ErrorCode;
 
 /// What the advance loop does after a step handler returns.
 enum Flow {
@@ -39,7 +40,9 @@ fn next_gate(now: i64, delay_ms: u64) -> i64 {
 /// so a no-sleep chain completes in one turn, bounded by the spec's step
 /// count (≤ `workflows::MAX_WORKFLOW_STEPS` at submit). At-least-once per
 /// step: a crash after `execute_txn` commits but before the bookkeeping
-/// write re-executes that step on resume (`workflows::reset_running`).
+/// write re-executes that step on resume (`workflows::reset_running`). A
+/// transient fault releases the run without spending an attempt, and a failed
+/// bookkeeping write is retried without re-running the step.
 pub(in crate::committer) async fn handle_workflow_advance(
     ctx: &CommitterCtx,
     mut row: crate::workflows::WorkflowRow,
@@ -59,34 +62,28 @@ pub(in crate::committer) async fn handle_workflow_advance(
         None => PrincipalCtx::bypass(),
         Some(e) => match crate::auth::resolve_enqueuer(&ctx.pool, &ctx.db, e).await {
             Ok(p) => p,
-            Err(err) if err.code != crate::error::ErrorCode::Forbidden => {
+            Err(err) if err.code != ErrorCode::Forbidden => {
                 defer(ctx, &row, &err).await;
                 return Ok(());
             }
             Err(err) => {
                 let outcome = failed_outcome(&row, &err.message);
                 let msg = format!("enqueuer no longer authorized: {}", err.message);
-                crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &outcome, &msg).await?;
+                fail(ctx, &row, outcome, msg).await;
                 return Ok(());
             }
         },
     };
     let schema = match ctx.schemas.get(&ctx.pool, &ctx.db).await {
         Ok(schema) => schema,
-        Err(err) => {
+        Err(err) if err.code == ErrorCode::NotFound => {
             let outcome = failed_outcome(&row, "schema load failed");
-            // mark_failed logs internally on its own write failure; this
-            // discard is intentional — `err` (the schema-load failure) is
-            // already returned below and is the one that matters to the caller.
-            let _ = crate::workflows::mark_failed(
-                &ctx.pool,
-                &ctx.db,
-                &row.id,
-                &outcome,
-                "schema load failed",
-            )
-            .await;
+            fail(ctx, &row, outcome, "schema load failed".to_string()).await;
             return Err(err);
+        }
+        Err(err) => {
+            defer(ctx, &row, &err).await;
+            return Ok(());
         }
     };
     // ENH-011/ARC-004 storage cap — checked once at entry, like the other
@@ -98,6 +95,10 @@ pub(in crate::committer) async fn handle_workflow_advance(
     if storage_cap > 0
         && let Err(e) = ctx.quotas.enforce(&ctx.pool, &ctx.db, storage_cap).await
     {
+        if e.code != ErrorCode::QuotaExceeded {
+            defer(ctx, &row, &e).await;
+            return Ok(());
+        }
         quota_err = Some(e);
     }
     let mut run = TxnRun {
@@ -123,7 +124,7 @@ pub(in crate::committer) async fn handle_workflow_advance(
             // range). Mark failed rather than panic the committer task.
             let outcome = failed_outcome(&row, "step index out of range");
             let msg = "workflow current_step out of range";
-            crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &outcome, msg).await?;
+            fail(ctx, &row, outcome, msg.to_string()).await;
             return Ok(());
         };
         // A machine-started run is re-checked against the token's live row
@@ -137,8 +138,7 @@ pub(in crate::committer) async fn handle_workflow_advance(
                 Ok(token_ctx) => run.fire_ctx = token_ctx,
                 Err(Refire::Refused(reason)) => {
                     let outcome = failed_outcome(&row, &reason);
-                    crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &outcome, &reason)
-                        .await?;
+                    fail(ctx, &row, outcome, reason).await;
                     return Ok(());
                 }
                 Err(Refire::Unavailable(err)) => {
@@ -151,8 +151,8 @@ pub(in crate::committer) async fn handle_workflow_advance(
         // Owned, so the handlers can mutate `row` while using it.
         let await_signal = step.await_signal.clone();
         let flow = match await_signal {
-            Some(sig) => advance_signal_step(ctx, &mut row, &sig, retry).await?,
-            None => advance_txn_step(ctx, &mut row, retry, &mut run).await?,
+            Some(sig) => advance_signal_step(ctx, &mut row, &sig, retry).await,
+            None => advance_txn_step(ctx, &mut row, retry, &mut run).await,
         };
         if let Flow::Return = flow {
             return Ok(());
@@ -166,14 +166,95 @@ const RECHECK_RETRY_MS: u64 = 5_000;
 /// Releases a claimed run to `pending`: a transient fault must not fail it or
 /// strand it as `running`.
 async fn defer(ctx: &CommitterCtx, row: &crate::workflows::WorkflowRow, err: &RtDbError) {
-    tracing::warn!(db = %ctx.db, id = %row.id, error = %err, "workflow pre-step check failed");
-    let gate = next_gate(now_ms(), RECHECK_RETRY_MS);
-    let (pool, db, run) = (ctx.pool.clone(), ctx.db.clone(), row.id.clone());
-    release_claim(ctx.db.clone(), row.id.clone(), move || {
-        let (pool, db, run) = (pool.clone(), db.clone(), run.clone());
-        async move { crate::workflows::set_pending(&pool, &db, &run, gate).await }
+    tracing::warn!(db = %ctx.db, id = %row.id, error = %err, "workflow step deferred");
+    pend(ctx, &row.id, next_gate(now_ms(), RECHECK_RETRY_MS)).await;
+}
+
+/// Releases the run to `pending`, due at `gate`.
+async fn pend(ctx: &CommitterCtx, id: &str, gate: i64) {
+    write_claim(ctx, id, move |pool, db, id| async move {
+        crate::workflows::set_pending(&pool, &db, &id, gate).await
     })
     .await;
+}
+
+/// Fails the run with `outcome` as its last step record.
+async fn fail(
+    ctx: &CommitterCtx,
+    row: &crate::workflows::WorkflowRow,
+    outcome: crate::protocol::StepOutcome,
+    error: String,
+) {
+    write_claim(ctx, &row.id, move |pool, db, id| {
+        let (outcome, error) = (outcome.clone(), error.clone());
+        async move { crate::workflows::mark_failed(&pool, &db, &id, &outcome, &error).await }
+    })
+    .await;
+}
+
+/// Records the run's success.
+async fn succeed(ctx: &CommitterCtx, id: &str, record: crate::protocol::StepOutcome) {
+    write_claim(ctx, id, move |pool, db, id| {
+        let record = record.clone();
+        async move { crate::workflows::finalize_success(&pool, &db, &id, &record).await }
+    })
+    .await;
+}
+
+/// Parks the run at an `awaitSignal` step.
+async fn park(ctx: &CommitterCtx, id: &str, attempts: u32, name: &str, gate: i64) {
+    let name = name.to_string();
+    write_claim(ctx, id, move |pool, db, id| {
+        let name = name.clone();
+        async move { crate::workflows::park_waiting(&pool, &db, &id, attempts, &name, gate).await }
+    })
+    .await;
+}
+
+/// Writes the boundary after a successful step while the run stays `running`
+/// (the scheduler only claims `pending` rows). `true` when written, so the
+/// advance may go on in this turn. Otherwise the boundary and the release are
+/// retried together, and the step that committed is not run again.
+async fn step_done(
+    ctx: &CommitterCtx,
+    row: &mut crate::workflows::WorkflowRow,
+    record: crate::protocol::StepOutcome,
+    signalled: bool,
+) -> bool {
+    let next = row.current_step + 1;
+    let write = async |pool: &PgPool, db: &str, id: &str, record: &crate::protocol::StepOutcome| {
+        if signalled {
+            crate::workflows::record_signal_success(pool, db, id, next, record).await
+        } else {
+            crate::workflows::record_step_success(pool, db, id, next, record).await
+        }
+    };
+    if let Err(err) = write(&ctx.read_pool, &ctx.db, &row.id, &record).await {
+        tracing::warn!(db = %ctx.db, id = %row.id, error = %err, "workflow boundary write failed");
+        // The release keeps the next step's sleep.
+        let sleep_ms = row
+            .spec
+            .steps
+            .get(next as usize)
+            .and_then(|step| step.sleep_before_ms);
+        let gate = next_gate(now_ms(), sleep_ms.unwrap_or(0));
+        write_claim(ctx, &row.id, move |pool, db, id| {
+            let record = record.clone();
+            async move {
+                if signalled {
+                    crate::workflows::record_signal_success(&pool, &db, &id, next, &record).await?;
+                } else {
+                    crate::workflows::record_step_success(&pool, &db, &id, next, &record).await?;
+                }
+                crate::workflows::set_pending(&pool, &db, &id, gate).await
+            }
+        })
+        .await;
+        return false;
+    }
+    row.current_step = next;
+    row.attempts = 0;
+    true
 }
 
 /// The outcome record for the current step succeeding, carrying the delivered
@@ -216,14 +297,14 @@ async fn release_or_continue(
     ctx: &CommitterCtx,
     row: &crate::workflows::WorkflowRow,
     now: i64,
-) -> Result<Flow, RtDbError> {
+) -> Flow {
     let next = &row.spec.steps[row.current_step as usize];
     let gate = next_gate(now, next.sleep_before_ms.unwrap_or(0));
     if gate > now_ms() {
-        crate::workflows::set_pending(&ctx.pool, &ctx.db, &row.id, gate).await?;
-        return Ok(Flow::Return);
+        pend(ctx, &row.id, gate).await;
+        return Flow::Return;
     }
-    Ok(Flow::Continue)
+    Flow::Continue
 }
 
 /// One awaitSignal step: side-table only — no document writes, no taps
@@ -235,7 +316,7 @@ async fn advance_signal_step(
     row: &mut crate::workflows::WorkflowRow,
     sig: &crate::protocol::AwaitSignalSpec,
     retry: crate::protocol::StepRetry,
-) -> Result<Flow, RtDbError> {
+) -> Flow {
     let now = now_ms();
     if let Some(payload) = row.signal_payload.take() {
         ctx.metrics
@@ -243,19 +324,12 @@ async fn advance_signal_step(
         let finished = row.current_step as usize + 1 >= row.spec.steps.len();
         let record = success_record(row, now, Some(payload));
         if finished {
-            crate::workflows::finalize_success(&ctx.pool, &ctx.db, &row.id, &record).await?;
-            return Ok(Flow::Return);
+            succeed(ctx, &row.id, record).await;
+            return Flow::Return;
         }
-        crate::workflows::record_signal_success(
-            &ctx.pool,
-            &ctx.db,
-            &row.id,
-            row.current_step + 1,
-            &record,
-        )
-        .await?;
-        row.current_step += 1;
-        row.attempts = 0;
+        if !step_done(ctx, row, record, true).await {
+            return Flow::Return;
+        }
         row.waited_since = None;
         row.wait_name = None;
         return release_or_continue(ctx, row, now).await;
@@ -267,40 +341,24 @@ async fn advance_signal_step(
     };
     if row.waited_since.is_none() {
         // First arrival (or crash-recovered boundary): park.
-        crate::workflows::park_waiting(
-            &ctx.pool,
-            &ctx.db,
-            &row.id,
-            row.attempts,
-            &sig.name,
-            timeout_gate,
-        )
-        .await?;
-        return Ok(Flow::Return);
+        park(ctx, &row.id, row.attempts, &sig.name, timeout_gate).await;
+        return Flow::Return;
     }
     // The row parked and its gate expired: a timed-out attempt. A
     // retry waits the FULL timeoutMs again — never backoff.
     row.attempts += 1;
     if row.attempts < retry.max_attempts {
-        crate::workflows::park_waiting(
-            &ctx.pool,
-            &ctx.db,
-            &row.id,
-            row.attempts,
-            &sig.name,
-            timeout_gate,
-        )
-        .await?;
+        park(ctx, &row.id, row.attempts, &sig.name, timeout_gate).await;
         ctx.metrics
             .record_workflow_step(crate::metrics::WorkflowStepOutcome::Retry);
-        return Ok(Flow::Return);
+        return Flow::Return;
     }
     let error = format!("awaitSignal '{}' timed out", sig.name);
     let record = failure_record(row, now, error.clone());
-    crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &record, &error).await?;
+    fail(ctx, row, record, error).await;
     ctx.metrics
         .record_workflow_step(crate::metrics::WorkflowStepOutcome::Fail);
-    Ok(Flow::Return)
+    Flow::Return
 }
 
 /// One txn step: execute it, publish the taps, and either advance, retry with
@@ -311,7 +369,7 @@ async fn advance_txn_step(
     row: &mut crate::workflows::WorkflowRow,
     retry: crate::protocol::StepRetry,
     run: &mut TxnRun<'_>,
-) -> Result<Flow, RtDbError> {
+) -> Flow {
     // ENH-047: the audit and webhook side-writes run INSIDE the write's
     // transaction (the outbox guarantee), so this arm's tap skips them.
     let side = crate::txn::TxnSideWrites {
@@ -330,15 +388,8 @@ async fn advance_txn_step(
         .and_then(|step| step.txn.as_ref())
     else {
         let outcome = failed_outcome(row, "step has neither txn nor awaitSignal");
-        crate::workflows::mark_failed(
-            &ctx.pool,
-            &ctx.db,
-            &row.id,
-            &outcome,
-            "workflow step missing txn",
-        )
-        .await?;
-        return Ok(Flow::Return);
+        fail(ctx, row, outcome, "workflow step missing txn".to_string()).await;
+        return Flow::Return;
     };
     let exec = match run.quota_err.take() {
         Some(e) => Err(e),
@@ -386,56 +437,49 @@ async fn advance_txn_step(
             let finished = row.current_step as usize + 1 >= row.spec.steps.len();
             let record = success_record(row, now, None);
             if finished {
-                crate::workflows::finalize_success(&ctx.pool, &ctx.db, &row.id, &record).await?;
-                return Ok(Flow::Return);
+                succeed(ctx, &row.id, record).await;
+                return Flow::Return;
             }
-            // Write the boundary while staying `running` (the scheduler
-            // only claims `pending` rows), then compute the next gate:
-            // due now → keep looping; future → release to `pending`.
-            crate::workflows::record_step_success(
-                &ctx.pool,
-                &ctx.db,
-                &row.id,
-                row.current_step + 1,
-                &record,
-            )
-            .await?;
-            row.current_step += 1;
-            row.attempts = 0;
+            // Then compute the next gate: due now → keep looping; future →
+            // release to `pending`.
+            if !step_done(ctx, row, record, false).await {
+                return Flow::Return;
+            }
             release_or_continue(ctx, row, now).await
         }
+        Err(err) if crate::txn::is_unknown_commit(&err) => {
+            publish_unknown_commit(ctx, run.schema).await;
+            defer(ctx, row, &err).await;
+            Flow::Return
+        }
         Err(err) if fence_refused(ctx, &err, run.admission_epoch).await => {
-            let (pool, db, id) = (ctx.pool.clone(), ctx.db.clone(), row.id.clone());
-            release_claim(ctx.db.clone(), row.id.clone(), move || {
-                let (pool, db, id) = (pool.clone(), db.clone(), id.clone());
-                async move { crate::workflows::release_claimed(&pool, &db, &id).await }
-            })
-            .await;
-            Ok(Flow::Return)
+            release_run(ctx, &row.id).await;
+            Flow::Return
+        }
+        // Capacity and outage faults say nothing about the step.
+        Err(err) if err.code == ErrorCode::Overloaded => {
+            defer(ctx, row, &err).await;
+            Flow::Return
         }
         Err(err) => {
             let now = now_ms();
             row.attempts += 1;
             if row.attempts < retry.max_attempts {
                 let backoff = crate::workflows::backoff_ms(&retry, row.attempts);
-                crate::workflows::schedule_retry(
-                    &ctx.pool,
-                    &ctx.db,
-                    &row.id,
-                    row.attempts,
-                    next_gate(now, backoff),
-                )
-                .await?;
+                let (attempts, gate) = (row.attempts, next_gate(now, backoff));
+                write_claim(ctx, &row.id, move |pool, db, id| async move {
+                    crate::workflows::schedule_retry(&pool, &db, &id, attempts, gate).await
+                })
+                .await;
                 ctx.metrics
                     .record_workflow_step(crate::metrics::WorkflowStepOutcome::Retry);
-                return Ok(Flow::Return);
+                return Flow::Return;
             }
             let record = failure_record(row, now, err.message.clone());
-            crate::workflows::mark_failed(&ctx.pool, &ctx.db, &row.id, &record, &err.message)
-                .await?;
+            fail(ctx, row, record, err.message).await;
             ctx.metrics
                 .record_workflow_step(crate::metrics::WorkflowStepOutcome::Fail);
-            Ok(Flow::Return)
+            Flow::Return
         }
     }
 }

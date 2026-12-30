@@ -18,7 +18,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use tracing::Instrument;
 
 use crate::auth::PrincipalCtx;
@@ -370,6 +370,30 @@ pub fn is_idempotency_replay(err: &RtDbError) -> bool {
     err.code == ErrorCode::Internal && err.message == IDEMPOTENCY_REPLAY_MSG
 }
 
+const CLAIM_GONE_MSG: &str = "scheduled job is no longer claimed";
+
+/// The write was rolled back because its job was cancelled. Internal signal,
+/// like [`IDEMPOTENCY_REPLAY_MSG`].
+pub(crate) fn is_claim_gone(err: &RtDbError) -> bool {
+    err.code == ErrorCode::Internal && err.message == CLAIM_GONE_MSG
+}
+
+const UNKNOWN_COMMIT_MSG: &str = "the database connection failed during commit, so the outcome \
+     is unknown; retry with the same idempotencyKey";
+
+fn unknown_commit() -> RtDbError {
+    RtDbError::new(ErrorCode::Overloaded, UNKNOWN_COMMIT_MSG)
+}
+
+/// The commit may or may not have happened.
+pub(crate) fn is_unknown_commit(err: &RtDbError) -> bool {
+    err.code == ErrorCode::Overloaded && err.message == UNKNOWN_COMMIT_MSG
+}
+
+/// Bound on one write transaction, above [`STATEMENT_TIMEOUT_MS`]. A silent
+/// connection answers neither a statement nor the server's timeouts.
+const TXN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
 /// IMP-004: the request fingerprint stored alongside an idempotency key — the
 /// hash of [`par_rt_db_core::engine::idempotency_fingerprint`], so the same
 /// logical payload hashes identically on every replica and every replay.
@@ -446,6 +470,18 @@ pub struct MutatePreamble<'a> {
     /// Admission epoch captured at transport ingress. `None` is used by
     /// internal producers, which capture their own epoch at execution.
     pub admission_epoch: Option<i64>,
+    /// The scheduled job this write fires. It runs only while the job is still
+    /// claimed, checked inside the transaction.
+    pub claim: Option<JobClaim<'a>>,
+}
+
+/// A claimed `scheduled_txns` row.
+#[derive(Debug, Clone, Copy)]
+pub struct JobClaim<'a> {
+    pub id: &'a str,
+    /// A one-shot is deleted by the write, so a cancel arriving behind it
+    /// finds nothing to cancel.
+    pub one_shot: bool,
 }
 
 impl Default for MutatePreamble<'_> {
@@ -455,6 +491,7 @@ impl Default for MutatePreamble<'_> {
             check_freeze: false,
             check_quiesce: true,
             admission_epoch: None,
+            claim: None,
         }
     }
 }
@@ -511,79 +548,134 @@ pub(crate) async fn execute_txn_with_side(
         let admission_generation =
             admission::check_quiesce_admission(pool, db, preamble.check_quiesce).await?;
 
-        let mut tx = pool.begin().await?;
-        // IMP-004: compute the fingerprint once when a key is present — it
-        // rides both the preamble's cache read (mismatch verdict) and the
-        // tail's dedup-row insert.
-        let payload_hash = if idem.is_some() {
-            Some(idempotency_payload_hash(txn)?)
-        } else {
-            None
+        // Held here, not by the transaction, so that a connection which stops
+        // answering can be closed: returning it to the pool would ping it
+        // for ever.
+        let mut conn = pool.acquire().await?;
+        let mut committing = false;
+        let turn = async {
+            let mut tx = conn.begin().await?;
+            // IMP-004: compute the fingerprint once when a key is present — it
+            // rides both the preamble's cache read (mismatch verdict) and the
+            // tail's dedup-row insert.
+            let payload_hash = if idem.is_some() {
+                Some(idempotency_payload_hash(txn)?)
+            } else {
+                None
+            };
+            match admission::run_mutate_preamble(
+                &mut tx,
+                db,
+                pg_schema_name.as_str(),
+                preamble,
+                admission_generation,
+                payload_hash.as_deref(),
+            )
+            .await?
+            {
+                // Idempotent replay: a previous execution already committed under
+                // this key — roll back and return the stored results verbatim.
+                TxnAdmission::Replay(results) => {
+                    tx.rollback().await?;
+                    return Ok(TxnOutcome {
+                        results,
+                        write_set: WriteSet::default(),
+                    });
+                }
+                // IMP-004: the key is live under a DIFFERENT payload — replaying
+                // would answer the wrong mutation. Rolled back, nothing commits;
+                // a 409 that names the key.
+                TxnAdmission::Mismatch => {
+                    tx.rollback().await?;
+                    return Err(idempotency_mismatch_error(None));
+                }
+                // Fenced off (read-only freeze / quiesce / generation change):
+                // rolled back, nothing commits.
+                TxnAdmission::ReadOnly => {
+                    tx.rollback().await?;
+                    return Err(RtDbError::read_only());
+                }
+                TxnAdmission::Admitted => {}
+            }
+            if let Some(claim) = preamble.claim
+                && !take_claim(&mut tx, &pg_schema_name, claim).await?
+            {
+                tx.rollback().await?;
+                return Err(RtDbError::internal(CLAIM_GONE_MSG));
+            }
+            authorize_txn_inserts(ctx, schema, txn)?;
+
+            let mut sctx = StepCtx {
+                tx: &mut tx,
+                db,
+                pg_schema_name: pg_schema_name.as_str(),
+                schema,
+                ctx,
+                owner,
+                write_set: &mut write_set,
+                results: &mut results,
+            };
+            if deadline.is_some_and(|value| now_ms() >= value) {
+                return Err(RtDbError::precondition("transaction deadline expired"));
+            }
+            steps::run_steps(&mut sctx, &txn.steps).await?;
+
+            let idem_with_hash =
+                idem.map(|(key, ttl)| (key, ttl, payload_hash.as_deref().unwrap_or_default()));
+            write_txn_tail(&mut sctx, idem_with_hash, side).await?;
+
+            // All asynchronous document, dedup and outbox work is still rollbackable here.
+            if deadline.is_some_and(|value| now_ms() >= value) {
+                return Err(RtDbError::precondition("transaction deadline expired"));
+            }
+            committing = true;
+            tx.commit().await.map_err(|err| {
+                let err = RtDbError::from(err);
+                if err.code == ErrorCode::Overloaded {
+                    unknown_commit()
+                } else {
+                    err
+                }
+            })?;
+            Ok(TxnOutcome { results, write_set })
         };
-        match admission::run_mutate_preamble(
-            &mut tx,
-            db,
-            pg_schema_name.as_str(),
-            preamble,
-            admission_generation,
-            payload_hash.as_deref(),
-        )
-        .await?
-        {
-            // Idempotent replay: a previous execution already committed under
-            // this key — roll back and return the stored results verbatim.
-            TxnAdmission::Replay(results) => {
-                tx.rollback().await?;
-                return Ok(TxnOutcome {
-                    results,
-                    write_set: WriteSet::default(),
-                });
-            }
-            // IMP-004: the key is live under a DIFFERENT payload — replaying
-            // would answer the wrong mutation. Rolled back, nothing commits;
-            // a 409 that names the key.
-            TxnAdmission::Mismatch => {
-                tx.rollback().await?;
-                return Err(idempotency_mismatch_error(None));
-            }
-            // Fenced off (read-only freeze / quiesce / generation change):
-            // rolled back, nothing commits.
-            TxnAdmission::ReadOnly => {
-                tx.rollback().await?;
-                return Err(RtDbError::read_only());
-            }
-            TxnAdmission::Admitted => {}
-        }
-        authorize_txn_inserts(ctx, schema, txn)?;
-
-        let mut sctx = StepCtx {
-            tx: &mut tx,
-            db,
-            pg_schema_name: pg_schema_name.as_str(),
-            schema,
-            ctx,
-            owner,
-            write_set: &mut write_set,
-            results: &mut results,
-        };
-        if deadline.is_some_and(|value| now_ms() >= value) {
-            return Err(RtDbError::precondition("transaction deadline expired"));
-        }
-        steps::run_steps(&mut sctx, &txn.steps).await?;
-
-        let idem_with_hash =
-            idem.map(|(key, ttl)| (key, ttl, payload_hash.as_deref().unwrap_or_default()));
-        write_txn_tail(&mut sctx, idem_with_hash, side).await?;
-
-        // All asynchronous document, dedup and outbox work is still rollbackable here.
-        if deadline.is_some_and(|value| now_ms() >= value) {
-            return Err(RtDbError::precondition("transaction deadline expired"));
-        }
-        tx.commit().await?;
-        Ok(TxnOutcome { results, write_set })
+        let done = tokio::time::timeout(TXN_TIMEOUT, turn).await;
+        done.unwrap_or_else(|_| {
+            tracing::error!(
+                db,
+                committing,
+                "write transaction timed out; closing its connection"
+            );
+            conn.close_on_drop();
+            Err(if committing {
+                unknown_commit()
+            } else {
+                RtDbError::overloaded()
+            })
+        })
     }
     .instrument(span)
     .await
+}
+
+/// Whether the job is still claimed. Runs under the exclusive quiesce key, so a
+/// cancel, which takes it shared, lands wholly before or after the write.
+async fn take_claim(
+    conn: &mut sqlx::PgConnection,
+    pg_schema_name: &str,
+    claim: JobClaim<'_>,
+) -> Result<bool, RtDbError> {
+    let claimed = "WHERE id = $1 AND status = 'running'";
+    let sql = if claim.one_shot {
+        format!("DELETE FROM \"{pg_schema_name}\".scheduled_txns {claimed} RETURNING id")
+    } else {
+        format!("SELECT id FROM \"{pg_schema_name}\".scheduled_txns {claimed}")
+    };
+    let row: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(claim.id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.is_some())
 }
 
 /// The non-document rows that share the documents' transaction, written

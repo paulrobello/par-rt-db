@@ -1988,3 +1988,221 @@ async fn ops_on_schema_less_registered_db_are_not_found() -> anyhow::Result<()> 
     assert_eq!(err.code, ErrorCode::NotFound);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// A broken or silent Postgres connection under a write, through a TCP relay.
+
+mod relay {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Default)]
+    pub struct Faults {
+        /// Connections accepted before the last bump carry nothing any more.
+        pub silent_before: AtomicU64,
+        /// The COMMIT after the next `t_projects` insert reaches Postgres and its
+        /// connection is then cut.
+        pub cut_commit: AtomicBool,
+        accepted: AtomicU64,
+    }
+
+    impl Faults {
+        pub fn silence_open_connections(&self) {
+            self.silent_before
+                .store(self.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    /// A relay to the server of `url`, and the URL that goes through it.
+    pub async fn start(url: &str) -> (String, Arc<Faults>) {
+        let (head, tail) = url.rsplit_once('@').expect("user@host in the URL");
+        let (host, path) = tail.split_once('/').expect("database in the URL");
+        let upstream = host.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let faults = Arc::new(Faults::default());
+        let shared = faults.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = TcpStream::connect(&upstream).await.unwrap();
+                let number = shared.accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(carry(client, server, number, shared.clone()));
+            }
+        });
+        (format!("{head}@127.0.0.1:{port}/{path}"), faults)
+    }
+
+    async fn carry(mut client: TcpStream, mut server: TcpStream, number: u64, faults: Arc<Faults>) {
+        let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+        // Background tasks commit too, so only this write's COMMIT is cut.
+        let mut inserted = false;
+        loop {
+            let silent = || number < faults.silent_before.load(Ordering::SeqCst);
+            tokio::select! {
+                read = client.read(&mut up) => {
+                    let Ok(n @ 1..) = read else { return };
+                    if silent() {
+                        continue;
+                    }
+                    let has = |text: &[u8]| up[..n].windows(text.len()).any(|w| w == text);
+                    inserted |= has(b"INSERT INTO") && has(b"t_projects");
+                    let commit = inserted && has(b"COMMIT\0");
+                    if server.write_all(&up[..n]).await.is_err() {
+                        return;
+                    }
+                    if commit && faults.cut_commit.swap(false, Ordering::SeqCst) {
+                        // Postgres has answered, so the write is durable.
+                        let _ = server.read(&mut down).await;
+                        return;
+                    }
+                }
+                read = server.read(&mut down) => {
+                    let Ok(n @ 1..) = read else { return };
+                    if silent() {
+                        continue;
+                    }
+                    if client.write_all(&down[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn relayed_state() -> (Arc<AppState>, Arc<relay::Faults>) {
+    let mut config = crate::common::test_config();
+    let (url, faults) = relay::start(&config.database_url).await;
+    config.database_url = url;
+    let pool = crate::common::connect_and_bootstrap_pooled(&config.database_url, 8)
+        .await
+        .expect("connect through the relay");
+    (
+        AppState::new(pool, config, crate::common::test_hot()),
+        faults,
+    )
+}
+
+#[tokio::test]
+async fn a_write_on_a_silent_connection_ends_and_frees_the_database() -> anyhow::Result<()> {
+    let direct = test_state().await;
+    let db = fresh_db(&direct).await;
+    let schema = rtdb_server::ddl::pg_schema(&db);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION \"{schema}\".slow() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF NEW.doc->>'name' = 'slow' THEN
+                   PERFORM pg_advisory_xact_lock(hashtext('{schema}'), 0);
+               END IF;
+               RETURN NEW; END $$;
+         CREATE TRIGGER slow BEFORE INSERT ON \"{schema}\".\"t_projects\"
+           FOR EACH ROW EXECUTE FUNCTION \"{schema}\".slow()"
+    )))
+    .execute(&direct.pool)
+    .await?;
+    // Holds the slow write inside its transaction until the relay is silent.
+    let mut gate = <sqlx::PgConnection as sqlx::Connection>::connect(
+        &crate::common::test_config().database_url,
+    )
+    .await?;
+    sqlx::query("SELECT pg_advisory_lock(hashtext($1), 0)")
+        .bind(&schema)
+        .execute(&mut gate)
+        .await?;
+    let (state, faults) = relayed_state().await;
+    let write = |name: &str| {
+        let mut project = valid_project_doc();
+        project.insert("name".into(), name.into());
+        let txn = Transaction {
+            steps: vec![Step::Insert {
+                table: "projects".into(),
+                doc: project,
+            }],
+        };
+        let committers = state.realtime.committers.clone();
+        let db = db.to_string();
+        async move {
+            committers
+                .mutate(&db, None, txn, PrincipalCtx::bypass())
+                .await
+        }
+    };
+    let stuck = tokio::spawn(write("slow"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+         AND classid = hashtext($1)::oid AND objid = 0 AND objsubid = 2)",
+    )
+    .bind(&schema)
+    .fetch_one(&mut gate)
+    .await?
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the write never reached the trigger"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    faults.silence_open_connections();
+    sqlx::Connection::close(gate).await?;
+    // The write itself may take 75 s by design.
+    let limit = std::time::Duration::from_secs(300);
+    let err = tokio::time::timeout(limit, stuck)
+        .await??
+        .expect_err("the silent write cannot have succeeded");
+    assert_eq!(err.code, ErrorCode::Overloaded, "{err}");
+    tokio::time::timeout(limit, write("after")).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_commit_with_an_unknown_outcome_still_reaches_subscribers() -> anyhow::Result<()> {
+    use rtdb_server::ws::FrameRecvExt;
+
+    let direct = test_state().await;
+    let db = fresh_db(&direct).await;
+    let (state, faults) = relayed_state().await;
+    let committers = &state.realtime.committers;
+    let query: Query = serde_json::from_value(serde_json::json!({"table": "projects"}))?;
+    let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+    committers
+        .subscribe(
+            &db,
+            rtdb_server::subs::next_conn_id(),
+            "q".to_string(),
+            query,
+            tx,
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let first = format!("{:?}", rx.try_recv_msg());
+    assert!(!first.contains("Alpha"), "{first}");
+
+    faults
+        .cut_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = committers
+        .mutate(
+            &db,
+            None,
+            Transaction {
+                steps: vec![Step::Insert {
+                    table: "projects".into(),
+                    doc: valid_project_doc(),
+                }],
+            },
+            PrincipalCtx::bypass(),
+        )
+        .await
+        .expect_err("the commit reply was cut");
+    assert_eq!(err.code, ErrorCode::Overloaded, "{err}");
+    assert!(err.message.contains("unknown"), "{err}");
+    let pushed = crate::common::wait_until(std::time::Duration::from_secs(60), || {
+        let seen = format!("{:?}", rx.try_recv_msg()).contains("Alpha");
+        async move { seen }
+    })
+    .await;
+    assert!(pushed, "the subscriber never saw the committed row");
+    Ok(())
+}

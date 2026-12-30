@@ -173,3 +173,20 @@ async fn side_table_request_guards_retry_failed_cold_ddl() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+/// The committer of a deleted database must retire with its scheduler: on a
+/// replica that did not take the delete, nothing else removes it.
+#[tokio::test]
+async fn scheduler_of_a_deleted_database_retires_its_committer() -> anyhow::Result<()> {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&pool, &db).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<CommitterRequest>(8);
+    let handle = tokio::spawn(scheduler::run_scheduler(pool.clone(), db.clone(), tx));
+    assert!(scheduler::wait_scheduler_ready(&db, Duration::from_secs(60)).await);
+    db::drop_database(&pool, &db).await?;
+    tokio::time::timeout(Duration::from_secs(60), handle).await??;
+    assert!(matches!(rx.try_recv(), Ok(CommitterRequest::Shutdown)));
+    Ok(())
+}

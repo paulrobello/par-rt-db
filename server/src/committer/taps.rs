@@ -184,3 +184,56 @@ pub(in crate::committer) async fn publish_taps_skip_side_writes(
         });
     }
 }
+
+/// How long [`publish_unknown_commit`] waits for the broken connection's
+/// backend to finish.
+const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The tap for a commit whose outcome is unknown: the write may be durable and
+/// its write set cannot be trusted, so every subscription on the database runs
+/// again, here and on peers. The op feed misses the event; the change log,
+/// audit and webhook rows committed with the documents.
+pub(in crate::committer) async fn publish_unknown_commit(
+    ctx: &CommitterCtx,
+    schema: &crate::schema::SchemaDef,
+) {
+    // The old backend holds the quiesce key until its transaction ends, so
+    // taking the key once orders the re-run after it. Best-effort: a failed
+    // re-run is retried by the dirty-subscription pass.
+    let settled = async {
+        let mut tx = ctx.read_pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(crate::db::quiesce_key(&ctx.db))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    };
+    match tokio::time::timeout(SETTLE_TIMEOUT, settled).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(db = %ctx.db, error = %err, "unknown commit: not settled"),
+        Err(_) => tracing::warn!(db = %ctx.db, "unknown commit: still unsettled"),
+    }
+    ctx.subs.refan(&ctx.read_pool, &ctx.db, schema).await;
+    if !ctx.multi_instance {
+        return;
+    }
+    let payload = crate::notify::WriteSetNotifyPayload {
+        instance_id: ctx.instance_id.clone(),
+        db: ctx.db.clone(),
+        write_set: WriteSet::default(),
+        all: true,
+    };
+    let sent = match serde_json::to_string(&payload) {
+        Ok(json) => sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(crate::notify::WRITE_SET_CHANNEL)
+            .bind(json)
+            .execute(&ctx.read_pool)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    if let Err(err) = sent {
+        tracing::warn!(db = %ctx.db, error = %err, "unknown commit: peer invalidation failed");
+    }
+}

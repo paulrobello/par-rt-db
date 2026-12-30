@@ -69,6 +69,25 @@ pub(in crate::committer) async fn handle_mutate(
         && !txn_only_shrinks(&txn)
         && let Err(e) = ctx.quotas.enforce(&ctx.pool, &ctx.db, storage_cap).await
     {
+        // A retry of a write that committed still replays. Looked up only
+        // here, so an admitted write keeps its single round trip.
+        if let Some(key) = idempotency_key.as_deref() {
+            let payload_hash = crate::txn::idempotency_payload_hash(&txn)?;
+            match mutation_log::check(&ctx.pool, &ctx.db, key, &payload_hash).await? {
+                mutation_log::IdemLookup::Hit(results) => {
+                    return Ok(TxnOutcome {
+                        results,
+                        write_set: WriteSet::default(),
+                    });
+                }
+                mutation_log::IdemLookup::Mismatch => {
+                    return Err(crate::txn::idempotency_mismatch_error(
+                        caller_key.as_deref(),
+                    ));
+                }
+                mutation_log::IdemLookup::Absent => {}
+            }
+        }
         ctx.metrics
             .record_quota_rejection(&ctx.db, crate::metrics::QuotaKind::Storage);
         return Err(e);
@@ -87,6 +106,7 @@ pub(in crate::committer) async fn handle_mutate(
         check_freeze: true,
         check_quiesce: true,
         admission_epoch,
+        claim: None,
     };
     // ENH-047: the audit and webhook side-writes run INSIDE execute_txn's
     // transaction (the outbox guarantee), so this arm's tap skips them.
@@ -145,7 +165,12 @@ pub(in crate::committer) async fn handle_mutate(
                 caller_key.as_deref(),
             ));
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            if crate::txn::is_unknown_commit(&err) {
+                publish_unknown_commit(ctx, &schema).await;
+            }
+            return Err(err);
+        }
     };
     // Four-tap publication (fan_out → op-feed → [audit+webhook already done
     // in-transaction] → quota-refresh).
