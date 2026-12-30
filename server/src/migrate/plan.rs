@@ -250,31 +250,10 @@ fn plan_drop_field(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(
             "cannot drop field '{table}.{field}': still referenced by the authorize predicate (amend authorize first)"
         )));
     }
-    if t.fields.remove(field).is_none() {
+    if !t.fields.contains_key(field) {
         return Err(RtDbError::bad_request(format!(
             "dropped field '{table}.{field}' does not exist"
         )));
-    }
-    for ix in t.indexes.iter_mut() {
-        ix.fields.retain(|f| f != field);
-    }
-    if t.owner_field.as_deref() == Some(field) {
-        t.owner_field = None;
-    }
-    if t.collaborators_field.as_deref() == Some(field) {
-        t.collaborators_field = None;
-    }
-    if t.auto_increment_field.as_deref() == Some(field) {
-        t.auto_increment_field = None;
-    }
-    if t.updated_at_field.as_deref() == Some(field) {
-        t.updated_at_field = None;
-    }
-    // Cleared the way `ownerField`/`collaboratorsField`/`autoIncrementField`
-    // are above — the dropped field is gone, so the `ttl` declaration naming
-    // it can no longer resolve.
-    if t.ttl.as_ref().is_some_and(|ttl| ttl.field == field) {
-        t.ttl = None;
     }
     // ENH-028: a computed expression reading the dropped field would dangle —
     // every future write fails its stamp. Reject, naming the computed field,
@@ -297,6 +276,50 @@ fn plan_drop_field(schema: &mut SchemaDef, table: &str, field: &str) -> Result<(
         return Err(RtDbError::bad_request(format!(
             "cannot drop field '{table}.{field}': it is referenced by computed field '{table}.{computed_field}'; drop the computed field first"
         )));
+    }
+    // An index that names the field must be dropped first. The refusal is made
+    // here because the committer validates the derived schema before the
+    // applier runs, and validation would not name the drop as the cause.
+    let blocking: Vec<&str> = t
+        .indexes
+        .iter()
+        .filter(|ix| {
+            ix.fields.iter().any(|f| f == field)
+                || ix
+                    .vector
+                    .as_ref()
+                    .is_some_and(|v| v.filter_fields.iter().any(|f| f == field))
+                || ix
+                    .r#where
+                    .as_ref()
+                    .is_some_and(|pred| filter_expr_references_field(pred, field))
+        })
+        .map(|ix| ix.name.as_str())
+        .collect();
+    if !blocking.is_empty() {
+        return Err(RtDbError::bad_request(format!(
+            "drop index '{}' before dropping field '{table}.{field}'",
+            blocking.join("', '")
+        )));
+    }
+    t.fields.remove(field);
+    if t.owner_field.as_deref() == Some(field) {
+        t.owner_field = None;
+    }
+    if t.collaborators_field.as_deref() == Some(field) {
+        t.collaborators_field = None;
+    }
+    if t.auto_increment_field.as_deref() == Some(field) {
+        t.auto_increment_field = None;
+    }
+    if t.updated_at_field.as_deref() == Some(field) {
+        t.updated_at_field = None;
+    }
+    // Cleared the way `ownerField`/`collaboratorsField`/`autoIncrementField`
+    // are above — the dropped field is gone, so the `ttl` declaration naming
+    // it can no longer resolve.
+    if t.ttl.as_ref().is_some_and(|ttl| ttl.field == field) {
+        t.ttl = None;
     }
     // An entry KEYED on the dropped field goes with it (the `defaults`
     // discipline): the applier removes the stored key from every doc, so
