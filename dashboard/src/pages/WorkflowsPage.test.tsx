@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkflowInfo, WorkflowInfoFull } from "../lib/types";
@@ -257,5 +257,26 @@ describe("WorkflowsPage", () => {
     await waitFor(() => {
       expect(adminClientMock.adminListWorkflows.mock.calls.length).toBeGreaterThan(listsBefore);
     });
+  });
+
+  it("ignores a detail answer for a run that is no longer expanded", async () => {
+    adminClientMock.adminListWorkflows.mockResolvedValue([runningRun, failedRun]);
+    const answers = new Map<string, (v: WorkflowInfoFull) => void>();
+    adminClientMock.adminGetWorkflow.mockImplementation(
+      (_db: string, id: string) => new Promise((ok) => answers.set(id, ok)),
+    );
+    render(<WorkflowsPage />);
+    await screen.findByText("ingest-daily");
+    const [first, second] = screen.getAllByRole("button", { name: "steps" });
+    fireEvent.click(first);
+    fireEvent.click(second);
+    const detail = (base: WorkflowInfo, error: string): WorkflowInfoFull => ({
+      ...base,
+      stepOutcomes: [{ stepIndex: 0, status: "failed", attempts: 1, at: now, error }],
+    });
+    await act(async () => answers.get(failedRun.id)?.(detail(failedRun, "current-run")));
+    await act(async () => answers.get(runningRun.id)?.(detail(runningRun, "stale-run")));
+    expect(screen.getByText("current-run")).toBeInTheDocument();
+    expect(screen.queryByText("stale-run")).not.toBeInTheDocument();
   });
 });

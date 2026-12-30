@@ -76,16 +76,32 @@ export function useAsync<T>(
   const onChangeRef = useRef(options?.onChange);
   onChangeRef.current = options?.onChange;
 
+  // Loads overlap and answer in any order. An answer applies if its deps are
+  // still current and it is newer than the last applied one; requiring the
+  // newest call would show nothing on a server slower than a page's timer.
+  const generation = useRef(0);
+  const issued = useRef(0);
+  const applied = useRef(0);
+
   const refresh = useCallback(async () => {
     if (!enabledRef.current) return;
+    const born = generation.current;
+    const call = ++issued.current;
+    const supersedes = () => born === generation.current && call > applied.current;
     setLoading(true);
     setError(null);
     try {
-      setData(await fetcherRef.current());
+      const next = await fetcherRef.current();
+      if (!supersedes()) return;
+      applied.current = call;
+      setData(next);
+      setError(null);
+      setLoading(false);
     } catch (e) {
+      if (!supersedes()) return;
+      applied.current = call;
       setError(toErrorMessage(e));
       setData(initialRef.current);
-    } finally {
       setLoading(false);
     }
   }, []);
@@ -97,9 +113,12 @@ export function useAsync<T>(
       setData(initialRef.current);
       setLoading(false);
       setError(null);
-      return;
+    } else {
+      void refresh();
     }
-    void refresh();
+    return () => {
+      generation.current++;
+    };
     // `deps` (plus `enabled`) is the caller-controlled trigger list (see hook
     // docstring); `refresh` is stable (empty-dep useCallback) so listing it
     // does not change when this effect re-runs.
