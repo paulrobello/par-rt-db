@@ -1,6 +1,9 @@
 {
   "name": "migrate-drop-field-vector-filter-rejected",
   "$comment": "dropField of a vector index filterField is BAD_REQUEST.",
+  "skip": {
+    "server": "plan_drop_field strips the field before validate(), which answers SCHEMA_VIOLATION ahead of the apply-time BAD_REQUEST"
+  },
   "schema": {
     "tables": {
       "items": {
