@@ -1505,7 +1505,7 @@ private func checkCounterSuccessor(
 ) throws {
     guard def.autoIncrementField == field else { return }
     let full = store.rowsFor(table).values.contains { row in
-        guard case let .string(text) = row.doc[field] else { return false }
+        guard case let .string(text)? = row.doc[field] else { return false }
         return Int64(text) == Int64.max
     }
     if full {
