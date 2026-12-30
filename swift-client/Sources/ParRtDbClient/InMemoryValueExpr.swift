@@ -73,7 +73,7 @@ private func fieldText(_ value: JSONValue) -> String? {
     }
 }
 
-private func largeIntegerText(_ double: Double) -> String? {
+func largeIntegerText(_ double: Double) -> String? {
     guard abs(double) >= 1e16, let text = Decimal(string: String(double))?.description else {
         return nil
     }

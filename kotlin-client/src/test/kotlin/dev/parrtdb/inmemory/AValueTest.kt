@@ -236,4 +236,24 @@ class AValueTest {
             assertEquals(want, (got as JsonPrimitive).content, input)
         }
     }
+
+    @Test
+    fun untypedNumbersCompareAsStored() {
+        val fields = mapOf("f" to ty("""{"type":"any"}"""))
+        val cases =
+            listOf(
+                Triple("9007199254740992", "9007199254740993", false),
+                Triple("9007199254740993", "9007199254740993", true),
+                Triple("9007199254740992.0", "9007199254740993", true),
+                Triple("1e17", "100000000000000000", true),
+                Triple("1e17", "100000000000000001", false),
+                Triple("5", "5.0", true),
+            )
+        for ((stored, value, same) in cases) {
+            val doc = obj("""{"f":$stored}""")
+            assertEquals(same, matchesFilter(FilterExpr.Eq("f", j(value)), doc, fields), "$stored eq $value")
+            assertEquals(!same, matchesFilter(FilterExpr.Neq("f", j(value)), doc, fields), "$stored neq $value")
+            assertEquals(same, matchesFilter(FilterExpr.In("f", listOf(j(value))), doc, fields), "$stored in $value")
+        }
+    }
 }

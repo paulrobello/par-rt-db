@@ -279,3 +279,27 @@ func TestInt64InListMayMixStringsAndNumbers(t *testing.T) {
 		t.Fatal("a mixed list on an any field was accepted")
 	}
 }
+
+func TestUntypedNumbersCompareAsStored(t *testing.T) {
+	fields := map[string]FieldType{"f": {Kind: "any"}}
+	for _, c := range []struct {
+		stored, value string
+		same          bool
+	}{
+		{"9007199254740992", "9007199254740993", false},
+		{"9007199254740993", "9007199254740993", true},
+		{"9007199254740992.0", "9007199254740993", true},
+		{"1e17", "100000000000000000", true},
+		{"1e17", "100000000000000001", false},
+		{"5", "5.0", true},
+	} {
+		doc := wire.Object{"f": wire.Number(c.stored)}
+		value := wire.Number(c.value)
+		eq := matchesFilter(wire.FilterEq{Field: "f", Value: value}, doc, fields)
+		neq := matchesFilter(wire.FilterNeq{Field: "f", Value: value}, doc, fields)
+		in := matchesFilter(wire.FilterIn{Field: "f", Values: []wire.JSONValue{value}}, doc, fields)
+		if eq != c.same || neq == c.same || in != c.same {
+			t.Errorf("%s vs %s: eq=%v neq=%v in=%v", c.stored, c.value, eq, neq, in)
+		}
+	}
+}

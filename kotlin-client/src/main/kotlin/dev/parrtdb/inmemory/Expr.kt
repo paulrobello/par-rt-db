@@ -267,6 +267,10 @@ internal fun fieldText(v: JsonElement?): String? =
         else -> numOf(v)?.let { largeIntegerText(it) } ?: valueText(v)
     }
 
+/** The decimal text of a number that is an integer as stored: spelled as one, or a large one jsonb turns into one. */
+internal fun storedIntegerText(n: JsonPrimitive): String? =
+    parseI64(n.content)?.toString() ?: n.content.toULongOrNull()?.toString() ?: largeIntegerText(n)
+
 private fun largeIntegerText(n: JsonPrimitive): String? {
     val f = jsonNumberF64(n)
     if (f.isInfinite() || Math.abs(f) < 1e16) return null

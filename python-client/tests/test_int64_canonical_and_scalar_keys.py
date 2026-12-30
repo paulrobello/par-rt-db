@@ -205,3 +205,32 @@ def test_int64_in_list_may_mix_strings_and_numbers(field: str) -> None:
     with pytest.raises(RtDbError) as ei:
         c.run_query(Query.model_validate(query))
     assert ei.value.code == ErrorCode.BAD_REQUEST
+
+
+@pytest.mark.parametrize(
+    ("stored", "value", "same"),
+    [
+        (9007199254740992, 9007199254740993, False),
+        (9007199254740993, 9007199254740993, True),
+        (9007199254740992.0, 9007199254740993, True),
+        (1e17, 100000000000000000, True),
+        (1e17, 100000000000000001, False),
+        (5, 5.0, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "ty", [{"type": "any"}, {"type": "union", "variants": [{"type": "number"}]}]
+)
+def test_untyped_numbers_compare_as_stored(
+    ty: dict[str, Any], stored: float, value: float, same: bool
+) -> None:
+    c = _client()
+    c.push_schema(_schema_with(ty))
+    c.mutate(Mutation.builder().insert("things", {"name": "x", "f": stored}).build())
+    for leaf, hit in (
+        ({"op": "eq", "value": value}, same),
+        ({"op": "neq", "value": value}, not same),
+        ({"op": "in", "values": [value]}, same),
+    ):
+        query = {"table": "things", "filter": {"field": "f", **leaf}}
+        assert len(c.run_query(Query.model_validate(query))) == int(hit), leaf

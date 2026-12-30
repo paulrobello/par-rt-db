@@ -201,3 +201,33 @@ struct Int64CanonicalAndScalarKeysTests {
         try validateFilter(.inValues(field: "name", values: mixed), table)
     }
 }
+
+private struct UntypedCase {
+    let stored: JSONValue
+    let value: JSONValue
+    let same: Bool
+
+    init(_ stored: JSONValue, _ value: JSONValue, _ same: Bool) {
+        self.stored = stored
+        self.value = value
+        self.same = same
+    }
+}
+
+@Test func untypedNumbersCompareAsStored() {
+    let cases = [
+        UntypedCase(.int(9_007_199_254_740_992), .int(9_007_199_254_740_993), false),
+        UntypedCase(.int(9_007_199_254_740_993), .int(9_007_199_254_740_993), true),
+        UntypedCase(.double(9_007_199_254_740_992), .int(9_007_199_254_740_993), true),
+        UntypedCase(.double(1e17), .int(100_000_000_000_000_000), true),
+        UntypedCase(.double(1e17), .int(100_000_000_000_000_001), false),
+        UntypedCase(.int(5), .double(5.0), true)
+    ]
+    let fields: FieldMap = ["f": .any]
+    for item in cases {
+        let doc = ["f": item.stored]
+        #expect(evalFilterExpr(.eq(field: "f", value: item.value), doc, fields) == item.same)
+        #expect(evalFilterExpr(.neq(field: "f", value: item.value), doc, fields) != item.same)
+        #expect(evalFilterExpr(.inValues(field: "f", values: [item.value]), doc, fields) == item.same)
+    }
+}

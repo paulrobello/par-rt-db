@@ -352,10 +352,7 @@ def _compare_leaf(
     # A field with no fixed scalar kind compares by JSON kind, as the server's
     # jsonb comparison does.
     if op in ("eq", "neq") and not _has_scalar_kind(fields.get(field)):
-        same = (
-            isinstance(doc_val, bool) == isinstance(filter_value, bool) and doc_val == filter_value
-        )
-        return same == (op == "eq")
+        return _untyped_eq(doc_val, filter_value) == (op == "eq")
     if _is_int64_field(fields.get(field)) and (
         isinstance(filter_value, str)
         or (isinstance(filter_value, int) and not isinstance(filter_value, bool))
@@ -389,6 +386,22 @@ def _compare_leaf(
             return False
         return _compare_values(op, lhs, float(filter_value))
     return False
+
+
+def _untyped_eq(lhs: Any, rhs: Any) -> bool:
+    """Equality on a field with no fixed scalar kind. Two numbers that are both
+    integers in stored form compare exactly, any other pair of numbers as doubles."""
+    if isinstance(lhs, bool) or isinstance(rhs, bool):
+        return lhs is rhs
+    if isinstance(lhs, float | int) and isinstance(rhs, float | int):
+        # Deferred import: value_expr imports this module at load time.
+        from .value_expr import stored_form
+
+        a, b = stored_form(lhs), stored_form(rhs)
+        if isinstance(a, int) and isinstance(b, int):
+            return a == b
+        return float(a) == float(b)
+    return lhs == rhs
 
 
 def _has_scalar_kind(ty: Any) -> bool:

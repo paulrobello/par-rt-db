@@ -655,7 +655,7 @@ private func compareLeaf(
     // A field with no fixed scalar kind compares by JSON kind, as the server's
     // jsonb comparison does.
     if op == .eq || op == .neq, !hasScalarKind(fields[field]) {
-        return jsonEq(docVal, filterValue) == (op == .eq)
+        return untypedEq(docVal, filterValue) == (op == .eq)
     }
     if isInt64Field(fields[field]) {
         // RT-002: the server binds int64 filter comparisons (decimal string
@@ -677,6 +677,23 @@ private func compareLeaf(
         return compareValues(op, docBool, filterBool)
     }
     return false
+}
+
+/// Equality on a field with no fixed scalar kind: two numbers that are both
+/// integers in stored form compare exactly, any other pair as `jsonEq`.
+private func untypedEq(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
+    if let left = storedIntegerText(lhs), let right = storedIntegerText(rhs) {
+        return left == right
+    }
+    return jsonEq(lhs, rhs)
+}
+
+private func storedIntegerText(_ value: JSONValue) -> String? {
+    switch value {
+    case let .int(int): String(int)
+    case let .double(double): largeIntegerText(double)
+    default: nil
+    }
 }
 
 private func hasScalarKind(_ ty: FieldType?) -> Bool {
