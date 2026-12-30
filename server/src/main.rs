@@ -3,9 +3,9 @@
 //! plane, storage, SPA fallback), and serves HTTP with graceful shutdown on
 //! SIGTERM (the OTel exporter, if enabled, flushes on the way down).
 
+use rtdb_server::serve::HEADER_READ_TIMEOUT;
 use rtdb_server::{AppState, auth, build_router, config::Config, db};
 use sqlx::postgres::PgPoolOptions;
-use std::future::IntoFuture;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -327,15 +327,15 @@ async fn main() {
         );
     }
 
-    // `into_make_service_with_connect_info` makes the peer `SocketAddr`
-    // available to handlers via the `ConnectInfo<SocketAddr>` extractor — used
-    // by the per-IP rate limit on the unauthenticated public storage serve
-    // route (SEC-004). When deploying behind a trusted proxy (the Cloudflare
-    // tunnel in production) the IP is read from `X-Forwarded-For` first, with
-    // ConnectInfo as the fallback for direct connections.
-    // The shutdown signal has two consumers — axum's graceful drain and the
+    // The serve loop passes the peer `SocketAddr` to handlers as
+    // `ConnectInfo<SocketAddr>` — used by the per-IP rate limit on the
+    // unauthenticated public storage serve route (SEC-004). When deploying
+    // behind a trusted proxy (the Cloudflare tunnel in production) the IP is
+    // read from `X-Forwarded-For` first, with ConnectInfo as the fallback for
+    // direct connections.
+    // The shutdown signal has two consumers — the serve loop's drain and the
     // deadline that bounds it (`RTDB_SHUTDOWN_DRAIN_MS`) — but
-    // `with_graceful_shutdown` takes its future by value, so a token carries
+    // each takes its future by value, so a token carries
     // the single `shutdown_signal()` await to both.
     let serve_token = CancellationToken::new();
     tokio::spawn({
@@ -348,7 +348,7 @@ async fn main() {
                 () = lost_single_instance.cancelled() => {}
             }
             // RT-038: tell every open `/sync` socket to close politely while
-            // the axum drain starts — the drain cannot complete until the
+            // the HTTP drain starts — the drain cannot complete until the
             // WS handlers return, and `BackgroundTasks::shutdown` (which
             // cancels `background.token`) runs only after the drain.
             shutdown_state.ws_shutdown.cancel();
@@ -356,15 +356,10 @@ async fn main() {
         }
     });
 
-    let serve = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown({
+    let serve = rtdb_server::serve::serve(listener, router, HEADER_READ_TIMEOUT, {
         let token = serve_token.clone();
         async move { token.cancelled().await }
-    })
-    .into_future();
+    });
 
     rtdb_server::shutdown::serve_with_drain_bound(
         serve,
@@ -377,7 +372,7 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // ARC-009: the axum server itself has already stopped accepting new
+    // ARC-009: the serve loop has already stopped accepting new
     // connections and has either drained in-flight requests or hit the
     // `RTDB_SHUTDOWN_DRAIN_MS` bound — now stop the fire-and-forget
     // background tasks that outlive it. `AppState`'s own tasks (idle

@@ -49,6 +49,7 @@ pub mod schema;
 pub mod schema_diff;
 pub mod schema_gate;
 pub mod schema_history;
+pub mod serve;
 pub mod shutdown;
 pub mod signed_url;
 pub mod single_instance;
@@ -95,6 +96,7 @@ use tower_http::compression::{
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 /// ARC-009: handle to every fire-and-forget task `AppState::new` spawns (the
@@ -750,6 +752,12 @@ pub fn log_spa_mode(static_dir: Option<&str>) {
 /// Assembles the complete axum [`Router`] — health/ops, client HTTP+WS, admin,
 /// storage, and the SPA static fallback — onto `state`.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with_body_timeout(state, serve::BODY_IDLE_TIMEOUT)
+}
+
+/// [`build_router`] with a chosen request-body idle bound
+/// ([`serve::BODY_IDLE_TIMEOUT`] in production).
+pub fn build_router_with_body_timeout(state: Arc<AppState>, body_idle: Duration) -> Router {
     let cors = cors_layer(state.runtime.hot.clone());
 
     let mut router = Router::new()
@@ -812,6 +820,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 )
             }),
         )
+        // Bounds the gap between request-body frames, not the whole upload.
+        // Streamed uploads hit their shorter `UPLOAD_IDLE_TIMEOUT` first.
+        .layer(RequestBodyTimeoutLayer::new(body_idle))
         .layer(cors)
         .with_state(state)
 }

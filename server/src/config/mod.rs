@@ -260,7 +260,7 @@ pub struct Config {
     /// the configured proxy ranges.
     pub trusted_proxy_cidrs: Vec<(std::net::IpAddr, u8)>,
     /// RTDB_SHUTDOWN_DRAIN_MS (default 30000). Upper bound, in
-    /// milliseconds, on axum's graceful drain after SIGINT/SIGTERM. The drain
+    /// milliseconds, on the HTTP server's graceful drain after SIGINT/SIGTERM. The drain
     /// waits for every connection task to finish; upgraded WebSockets detach
     /// from the drain (their tasks exit during it), so only plain HTTP
     /// connections keep the wait alive — but a client that keeps a plain

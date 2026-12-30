@@ -1,7 +1,7 @@
 //! `RTDB_SHUTDOWN_DRAIN_MS`: the graceful-shutdown drain is bounded.
 //!
 //! These run the real composed `serve_with_drain_bound` against a real
-//! listener and a real `axum::serve(...).with_graceful_shutdown(...)`. No
+//! listener and the real `rtdb_server::serve::serve` loop. No
 //! Postgres: the drain is a transport concern, so the routers here are one
 //! route each rather than the full app.
 //!
@@ -11,15 +11,14 @@
 //! WebSocket is NOT one of those: `axum::extract::ws`'s `on_upgrade` hands the
 //! socket to a detached `tokio::spawn`, so the connection future resolves at
 //! the handshake and the drain never waits for it (axum 0.8.9,
-//! `src/extract/ws.rs`). The third test pins that, so a future axum that
-//! starts tracking upgraded connections fails here instead of silently
+//! `src/extract/ws.rs`). The third test pins that, so a future axum or hyper
+//! that tracks upgraded connections fails here instead of silently
 //! reintroducing an unbounded wait.
 //!
 //! What they cannot cover: `main.rs` is a binary, so its own call site is not
 //! reachable from an integration test. These pin the helper and the wiring
 //! shape `main` uses, not `main` itself.
 
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -29,6 +28,7 @@ use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
+use rtdb_server::serve::HEADER_READ_TIMEOUT;
 use rtdb_server::shutdown::serve_with_drain_bound;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -72,12 +72,10 @@ async fn spawn_bounded(
     let addr = listener.local_addr().expect("read local addr");
     let token = CancellationToken::new();
 
-    let serve = axum::serve(listener, app)
-        .with_graceful_shutdown({
-            let token = token.clone();
-            async move { token.cancelled().await }
-        })
-        .into_future();
+    let serve = rtdb_server::serve::serve(listener, app, HEADER_READ_TIMEOUT, {
+        let token = token.clone();
+        async move { token.cancelled().await }
+    });
 
     let server = tokio::spawn(serve_with_drain_bound(
         serve,
@@ -190,4 +188,41 @@ async fn silent_websocket_does_not_block_the_drain() {
         "still here",
         "the upgraded socket did not survive the drain"
     );
+}
+
+#[tokio::test]
+async fn shutdown_closes_an_idle_keep_alive_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (addr, token, server) = spawn_bounded(
+        Router::new().route("/", get(|| async { "ok" })),
+        Duration::ZERO,
+    )
+    .await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    socket
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .expect("request");
+    let mut response = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !response.ends_with(b"ok") {
+        let n = socket.read(&mut buf).await.expect("response");
+        assert!(n > 0, "closed before the response");
+        response.extend_from_slice(&buf[..n]);
+    }
+
+    token.cancel();
+
+    // The deadlines only catch a hang: the drain is unbounded here.
+    tokio::time::timeout(Duration::from_secs(60), server)
+        .await
+        .expect("an idle connection held the drain open")
+        .expect("serve task panicked")
+        .expect("drain reported a server error");
+    let n = tokio::time::timeout(Duration::from_secs(60), socket.read(&mut buf))
+        .await
+        .expect("connection not closed")
+        .expect("read");
+    assert_eq!(n, 0);
 }

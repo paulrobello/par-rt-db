@@ -1,9 +1,9 @@
 //! Bounded graceful-shutdown drain (`RTDB_SHUTDOWN_DRAIN_MS`).
 //!
-//! `axum::serve(...).with_graceful_shutdown(...)` stops accepting on the
-//! shutdown signal and then waits for every spawned connection task to finish.
-//! An upgraded WebSocket whose peer never speaks never finishes, so that wait
-//! has no upper bound of its own — before this module the only thing that ever
+//! [`crate::serve::serve`] stops accepting on the shutdown signal and then
+//! waits for every connection task to finish. A response body still streaming
+//! to a client that stopped reading never finishes, so that wait has no upper
+//! bound of its own — before this module the only thing that ever
 //! ended it was Docker's SIGTERM→SIGKILL window. `serve_with_drain_bound` races
 //! the drain against a deadline that starts when the signal fires: the deadline
 //! wins and `main` proceeds to its already-bounded post-serve cleanup, which
@@ -27,12 +27,12 @@ where
     }
 }
 
-/// Runs `serve` (an `axum::serve(...)` future already wired to its own
+/// Runs `serve` (a [`crate::serve::serve`] future already wired to its own
 /// graceful-shutdown signal) under a drain deadline.
 ///
 /// `signal` must resolve on the same shutdown signal the serve future was
 /// given — the deadline is measured from it, not from process start. Since
-/// axum takes its signal future by value, callers fan one signal out to both
+/// the serve loop takes its signal future by value, callers fan one signal out to both
 /// (`main` uses a `CancellationToken`).
 ///
 /// Returns the serve future's own result when the drain completes in time, and
