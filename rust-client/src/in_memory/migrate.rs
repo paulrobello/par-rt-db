@@ -247,7 +247,23 @@ impl InMemoryRtDbClient {
                 format!("cast {cast:?} is not valid for {table}.{field}"),
             ));
         }
-        // Drop the immutable borrow of `old_ty` before mutating `self.docs`.
+        let fallback = match default {
+            None => None,
+            Some(d) => match coerce_value(*cast, d).filter(|v| validate_value(to, v)) {
+                Some(v) => Some(v),
+                None => {
+                    return Err(RtDbError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "changeType default for {table}.{field} is not representable under cast {cast:?}"
+                        ),
+                    ));
+                }
+            },
+        };
+        // The new type goes in first so the constraint check below reads it; a
+        // failed directive discards `planned`.
+        t.fields.insert(field.to_string(), to.clone());
         let field_owned = field.to_string();
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
@@ -261,12 +277,8 @@ impl InMemoryRtDbClient {
                 continue;
             };
             affected += 1;
-            if let Some(coerced) = coerce_value(*cast, &val) {
-                obj.insert(field_owned.clone(), coerced);
-            } else if let Some(d) = default {
-                let dv = coerce_value(*cast, d).unwrap_or_else(|| d.clone());
-                obj.insert(field_owned.clone(), dv);
-            } else {
+            let coerced = coerce_value(*cast, &val).filter(|v| validate_value(to, v));
+            let Some(new_val) = coerced.or_else(|| fallback.clone()) else {
                 return Err(RtDbError::new(
                     ErrorCode::BadRequest,
                     format!(
@@ -274,11 +286,10 @@ impl InMemoryRtDbClient {
                         row.id
                     ),
                 ));
-            }
+            };
+            super::validate::check_constraints_for_field(t, field, &new_val)?;
+            obj.insert(field_owned.clone(), new_val);
         }
-        // Fold the new type into the planned schema (field is guaranteed
-        // present by the lookup above).
-        t.fields.insert(field_owned, to.clone());
         Ok((
             DirectiveReport {
                 op: "changeType".into(),

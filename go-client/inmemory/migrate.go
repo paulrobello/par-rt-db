@@ -629,6 +629,22 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cast "+string(t.Cast)+" is not valid for "+t.Table+"."+t.Field)
 	}
+	coerceToTarget := func(v wire.JSONValue) wire.JSONValue {
+		if out := coerceValue(t.Cast, v); out != nil && validateValue(*newTy, out) {
+			return out
+		}
+		return nil
+	}
+	var fallback wire.JSONValue
+	if t.Default != nil {
+		if fallback = coerceToTarget(t.Default); fallback == nil {
+			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+				"changeType default for "+t.Table+"."+t.Field+" is not representable under cast "+string(t.Cast))
+		}
+	}
+	// The new type goes in first so the constraint check reads it; a failed
+	// directive discards the planned schema.
+	td.Fields[t.Field] = *newTy
 	var rows []rowKey
 	for key := range s.docs {
 		if key.Table == t.Table {
@@ -644,23 +660,20 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 			continue
 		}
 		affected++
-		if coerced := coerceValue(t.Cast, original); coerced != nil {
-			row.Doc[t.Field] = coerced
-			continue
+		next := coerceToTarget(original)
+		if next == nil {
+			next = fallback
 		}
-		if t.Default != nil {
-			fallback := coerceValue(t.Cast, t.Default)
-			if fallback == nil {
-				fallback = t.Default
-			}
-			row.Doc[t.Field] = fallback
-			continue
+		if next == nil {
+			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+				"changeType cannot coerce value in "+t.Table+"."+row.ID+
+					" ("+canonical(original)+") and no default given")
 		}
-		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
-			"changeType cannot coerce value in "+t.Table+"."+row.ID+
-				" ("+canonical(original)+") and no default given")
+		if err := checkConstraintsForField(td, t.Field, next); err != nil {
+			return admin.DirectiveReport{}, "", err
+		}
+		row.Doc[t.Field] = next
 	}
-	td.Fields[t.Field] = *newTy
 	return admin.DirectiveReport{Op: "changeType", AffectedRows: affected}, t.Table, nil
 }
 

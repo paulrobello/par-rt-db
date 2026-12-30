@@ -759,6 +759,23 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"cast {d.cast.value} is not valid for {d.table}.{d.field}",
             )
+        # Deferred import: store imports this module at load time.
+        from .store import _check_constraints_for_field, validate_value
+
+        def coerce_to_target(v: Any) -> Any:
+            out = _coerce_value(d.cast, v)
+            return out if out is not None and validate_value(d.to, out) else None
+
+        fallback = None if d.default is None else coerce_to_target(d.default)
+        if d.default is not None and fallback is None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"changeType default for {d.table}.{d.field} is not representable "
+                f"under cast {d.cast.value}",
+            )
+        # The new type goes in first so the constraint check reads it; a failed
+        # directive discards `planned`.
+        t.fields[d.field] = d.to
         affected = 0
         for (tname, row_id), row in self._docs.items():
             if tname != d.table:
@@ -767,19 +784,17 @@ class _MigrateEngine(_Core):
             if val is None:
                 continue
             affected += 1
-            coerced = _coerce_value(d.cast, val)
-            if coerced is not None:
-                row.doc[d.field] = coerced
-            elif d.default is not None:
-                dv = _coerce_value(d.cast, d.default)
-                row.doc[d.field] = dv if dv is not None else d.default
-            else:
+            new_val = coerce_to_target(val)
+            if new_val is None:
+                new_val = fallback
+            if new_val is None:
                 raise RtDbError(
                     ErrorCode.BAD_REQUEST,
                     f"changeType cannot coerce value in {d.table}.{row_id} ({val}) "
                     "and no default given",
                 )
-        t.fields[d.field] = d.to
+            _check_constraints_for_field(t, d.field, new_val)
+            row.doc[d.field] = new_val
         return DirectiveReport(op="changeType", affected_rows=affected)
 
     def _apply_drop_field_directive(

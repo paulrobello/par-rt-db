@@ -274,23 +274,24 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
     }
     val source = if (oldTy.kind == "optional") oldTy.inner ?: oldTy else oldTy
     if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
+    fun coerceToTarget(v: JsonElement): JsonElement? = coerceValue(t.cast, v)?.takeIf { validateValue(newTy, it) }
+    val fallback =
+        t.default?.let {
+            coerceToTarget(it)
+                ?: throw badRequest("changeType default for ${t.table}.${t.field} is not representable under cast ${t.cast.wire}")
+        }
+    val updated = td.copy(fields = LinkedHashMap(td.fields).also { it[t.field] = newTy })
     var affected = 0L
     for (row in tableRows(s, t.table).sortedBy { it.id }) {
         val original = row.doc[t.field]?.takeUnless { it is JsonNull } ?: continue
         affected++
-        val coerced = coerceValue(t.cast, original)
-        if (coerced != null) {
-            row.doc = row.doc.withField(t.field, coerced)
-            continue
-        }
-        if (t.default != null) {
-            row.doc = row.doc.withField(t.field, coerceValue(t.cast, t.default) ?: t.default)
-            continue
-        }
-        throw badRequest("changeType cannot coerce value in ${t.table}.${row.id} (${canonical(original)}) and no default given")
+        val next =
+            coerceToTarget(original) ?: fallback
+                ?: throw badRequest("changeType cannot coerce value in ${t.table}.${row.id} (${canonical(original)}) and no default given")
+        checkConstraintsForField(updated, t.field, next)
+        row.doc = row.doc.withField(t.field, next)
     }
-    val fields = LinkedHashMap(td.fields).also { it[t.field] = newTy }
-    return Applied(planned.withTable(t.table, td.copy(fields = fields)), DirectiveReport("changeType", affected), t.table)
+    return Applied(planned.withTable(t.table, updated), DirectiveReport("changeType", affected), t.table)
 }
 
 private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: String): Applied {

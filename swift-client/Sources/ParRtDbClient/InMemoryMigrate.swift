@@ -1235,26 +1235,40 @@ private func applyChangeTypeDirective(
             code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
         )
     }
+    func coerceToTarget(_ value: JSONValue) -> JSONValue? {
+        coerceValue(cast, value).flatMap { validateValue(to, $0) ? $0 : nil }
+    }
+    var fallback: JSONValue?
+    if let defaultValue {
+        guard let coerced = coerceToTarget(defaultValue) else {
+            throw RtDbError(
+                code: .badRequest,
+                message: "changeType default for \(table).\(field) is not representable under "
+                    + "cast \(cast.rawValue)"
+            )
+        }
+        fallback = coerced
+    }
+    // The new type goes in first so the constraint check reads it; a failed
+    // directive discards `planned`.
+    planned.tables[table]?.fields[field] = to
     let rows = Array(store.rowsFor(table).values)
     var affected: Int64 = 0
     for row in rows {
         guard let original = row.doc[field], original != .null else { continue }
         affected += 1
-        if let coerced = coerceValue(cast, original) {
-            row.doc[field] = coerced
-            continue
+        guard let next = coerceToTarget(original) ?? fallback else {
+            throw RtDbError(
+                code: .badRequest,
+                message: "changeType cannot coerce value in \(table).\(row.id) (\(original)) "
+                    + "and no default given"
+            )
         }
-        if let fallback = defaultValue {
-            row.doc[field] = coerceValue(cast, fallback) ?? fallback
-            continue
+        if let def = planned.tables[table] {
+            try checkConstraintsForField(def, field, next)
         }
-        throw RtDbError(
-            code: .badRequest,
-            message: "changeType cannot coerce value in \(table).\(row.id) (\(original)) "
-                + "and no default given"
-        )
+        row.doc[field] = next
     }
-    planned.tables[table]?.fields[field] = to
     return (DirectiveReport(op: "changeType", affectedRows: affected), table)
 }
 

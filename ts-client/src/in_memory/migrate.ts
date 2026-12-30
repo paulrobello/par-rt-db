@@ -883,27 +883,35 @@ function applyChangeTypeDirective(
   if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
     throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
   }
+  const coerceToTarget = (v: unknown): unknown => {
+    const out = coerceValue(d.cast, v);
+    return out !== undefined && validateValue(d.to, out) ? out : undefined;
+  };
+  const fallback = d.default === undefined ? undefined : coerceToTarget(d.default);
+  if (d.default !== undefined && fallback === undefined) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `changeType default for ${d.table}.${d.field} is not representable under cast ${d.cast}`,
+    );
+  }
+  // The new type goes in first so the constraint check reads it; a failed
+  // directive discards `planned`.
+  t.fields[d.field] = d.to;
   const rows = [...store.rowsFor(d.table).values()];
   let affected = 0;
   for (const row of rows) {
     if (!(d.field in row.doc) || row.doc[d.field] === null) continue;
     affected++;
-    const coerced = coerceValue(d.cast, row.doc[d.field]);
-    if (coerced !== undefined) {
-      row.doc[d.field] = coerced;
-      continue;
+    const next = coerceToTarget(row.doc[d.field]) ?? fallback;
+    if (next === undefined) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `changeType cannot coerce value in ${d.table}.${row.id} (${row.doc[d.field]}) and no default given`,
+      );
     }
-    if (d.default !== undefined) {
-      const dv = coerceValue(d.cast, d.default);
-      row.doc[d.field] = dv ?? d.default;
-      continue;
-    }
-    throw new RtDbError(
-      "BAD_REQUEST",
-      `changeType cannot coerce value in ${d.table}.${row.id} (${row.doc[d.field]}) and no default given`,
-    );
+    checkConstraintsForField(t, d.field, next);
+    row.doc[d.field] = next;
   }
-  t.fields[d.field] = d.to;
   return { report: { op: "changeType", affectedRows: affected }, table: d.table };
 }
 

@@ -1,0 +1,96 @@
+{
+  "name": "migrate-change-type-value-outside-target-default",
+  "$comment": "The default replaces a coerced value the target type does not admit.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "s": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "s": "purple"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "s",
+          "to": {
+            "type": "union",
+            "variants": [
+              {
+                "type": "literal",
+                "value": "red"
+              },
+              {
+                "type": "literal",
+                "value": "blue"
+              }
+            ]
+          },
+          "cast": "toString",
+          "default": "red"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "s": {
+              "type": "union",
+              "variants": [
+                {
+                  "type": "literal",
+                  "value": "red"
+                },
+                {
+                  "type": "literal",
+                  "value": "blue"
+                }
+              ]
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "changeType",
+        "affectedRows": 1
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "s": "red"
+      }
+    ],
+    "unordered": true
+  }
+}

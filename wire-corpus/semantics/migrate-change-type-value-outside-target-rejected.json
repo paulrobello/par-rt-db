@@ -1,0 +1,63 @@
+{
+  "name": "migrate-change-type-value-outside-target-rejected",
+  "$comment": "A coerced value the target type does not admit is un-coercible: BAD_REQUEST, nothing written.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "s": {
+            "type": "string"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "s": "purple"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "s",
+          "to": {
+            "type": "union",
+            "variants": [
+              {
+                "type": "literal",
+                "value": "red"
+              },
+              {
+                "type": "literal",
+                "value": "blue"
+              }
+            ]
+          },
+          "cast": "toString"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "s": "purple"
+      }
+    ],
+    "unordered": true
+  }
+}
