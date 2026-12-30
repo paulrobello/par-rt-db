@@ -536,12 +536,16 @@ async fn carry_live_hot_config(database_url: &str, target: &str) -> Result<(), R
     Ok(())
 }
 
-/// Deletes all but the newest `retention` `rtdb-*.dump` files in `dir`. Files
+/// Deletes all but the newest `retention` `rtdb-*.dump` files in `dir`
+/// (`retention` 0 keeps every file). Files
 /// are sorted by name descending (ISO-8601 stamps make lexicographic order
 /// chronological); everything past the first `retention` is removed. Per-file
 /// deletion errors are logged and skipped — a single unreadable file does not
 /// abort the sweep.
 async fn prune_old(dir: &str, retention: u32) -> Result<(), RtDbError> {
+    if retention == 0 {
+        return Ok(());
+    }
     let mut names: Vec<String> = Vec::new();
     let mut reader = match tokio::fs::read_dir(dir).await {
         Ok(r) => r,
@@ -841,6 +845,24 @@ mod tests {
                 "rtdb-20260724T030000Z.dump".to_string(),
             ]
         );
+    }
+
+    // 0 means "keep every dump", as it does for the audit-log and webhook
+    // retention settings.
+    #[tokio::test]
+    async fn prune_old_with_retention_zero_keeps_every_dump() {
+        let dir = std::env::temp_dir().join(format!("rtdb-keep-{}", uuid::Uuid::now_v7().simple()));
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+        for name in ["rtdb-20260101T000000Z.dump", "rtdb-20260102T000000Z.dump"] {
+            tokio::fs::write(dir.join(name), b"d").await.expect("write");
+        }
+        let dir_path = dir.to_string_lossy().into_owned();
+
+        prune_old(&dir_path, 0).await.expect("prune ok");
+
+        let left = list_backups(&dir_path).await.expect("list").len();
+        tokio::fs::remove_dir_all(&dir).await.expect("cleanup");
+        assert_eq!(left, 2);
     }
 
     #[tokio::test]

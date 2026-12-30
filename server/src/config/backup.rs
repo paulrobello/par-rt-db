@@ -2,7 +2,7 @@
 //! (ARC-012). Off by default — when `enabled` is true, a background task
 //! runs `pg_dump` on `cron` (5-field UTC cron, same format
 //! `scheduler::next_fire` already handles) into `dir`, keeping the newest
-//! `retention` dumps.
+//! `retention` dumps (`retention` 0 keeps every dump).
 
 use super::{env_bool, env_parsed};
 
@@ -11,7 +11,7 @@ pub struct BackupConfig {
     pub enabled: bool,  // RTDB_BACKUP_ENABLED, default false
     pub cron: String,   // RTDB_BACKUP_CRON, default "0 3 * * *"
     pub dir: String,    // RTDB_BACKUP_DIR, default "./backups"
-    pub retention: u32, // RTDB_BACKUP_RETENTION, default 7
+    pub retention: u32, // RTDB_BACKUP_RETENTION, default 7; 0 keeps all
 }
 
 impl Default for BackupConfig {
