@@ -165,20 +165,22 @@ impl ChannelRegistry {
             .collect()
     }
 
-    /// Marks `db`'s entry draining and returns the sender to enqueue
-    /// `Shutdown` on, but only if the entry is still live and STILL idle: the
-    /// re-check under the lock lets a request that arrived between the
-    /// snapshot and now refresh the clock and survive. The entry is never
-    /// removed here — `channel_for` must not hand out a dying sender, so a
-    /// request arriving during the drain waits for the supervisor to clear
-    /// the entry on the task's exit before spawning a fresh task (ARC-102
-    /// step 4).
+    /// Enqueues `Shutdown` and marks `db`'s entry draining, but only if the
+    /// entry is still live and STILL idle: the re-check under the lock lets a
+    /// request that arrived between the snapshot and now refresh the clock and
+    /// survive. The send happens under the same lock and the mark follows only
+    /// a delivered `Shutdown`: with a full queue the entry stays live, since no
+    /// task would ever exit to clear a draining one. Returns whether the entry
+    /// is now draining. It is never removed here — `channel_for` must not hand
+    /// out a dying sender, so a request arriving during the drain waits for the
+    /// supervisor to clear the entry on the task's exit before spawning a
+    /// fresh task (ARC-102 step 4).
     pub(super) async fn begin_idle_drain(
         &self,
         db: &str,
         now: std::time::Instant,
         threshold: std::time::Duration,
-    ) -> Option<mpsc::Sender<CommitterRequest>> {
+    ) -> bool {
         let mut guard = self.entries.lock().await;
         match guard.get_mut(db) {
             Some(entry)
@@ -187,9 +189,10 @@ impl ChannelRegistry {
                         .checked_duration_since(entry.last_activity)
                         .is_some_and(|age| age >= threshold) =>
             {
-                Some(entry.begin_drain())
+                entry.draining = entry.sender.try_send(CommitterRequest::Shutdown).is_ok();
+                entry.draining
             }
-            _ => None,
+            _ => false,
         }
     }
 
@@ -584,13 +587,6 @@ impl Committers {
             self.hot.clone(),
             std::time::Duration::from_secs(self.quota_cache_ttl_secs),
             tx.clone(),
-            self.multi_instance.then(|| {
-                crate::quota::SubHeartbeat::new(
-                    self.quotas.sub_registry().clone(),
-                    self.subs.clone(),
-                    self.instance_id.clone(),
-                )
-            }),
         ));
     }
 }

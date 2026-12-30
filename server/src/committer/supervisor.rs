@@ -9,7 +9,7 @@ use super::*;
 /// one implementation. Returns the number of dbs retired this pass.
 ///
 /// Soundness: a db meeting all three gates (stale activity, no live
-/// subscriptions, no pending scheduled jobs) has no outstanding client demand
+/// subscriptions, no pending or running job or run) has no outstanding client demand
 /// and no due background work, so retiring its tasks loses nothing — the next
 /// request respawns them via `channel_for`. The eviction re-checks
 /// `last_activity` under the lock so a request that arrived between snapshot and
@@ -53,16 +53,32 @@ pub(in crate::committer) async fn reclaim_idle_pass(
             Ok(None) => {}
             _ => continue,
         }
-        // Mark the entry draining + enqueue Shutdown, but do NOT remove it
+        // A `running` job or run is work in progress that neither `next_due`
+        // reports.
+        if !matches!(has_running_work(pool, &db).await, Ok(false)) {
+            continue;
+        }
+        // Enqueue Shutdown + mark the entry draining, but do NOT remove it
         // (`ChannelRegistry::begin_idle_drain` documents why).
-        let retire = channels.begin_idle_drain(&db, now, threshold).await;
-        if let Some(sender) = retire {
-            let _ = sender.try_send(CommitterRequest::Shutdown);
+        if channels.begin_idle_drain(&db, now, threshold).await {
             tracing::info!(db = %db, "committer: idle database reclaimed (ARC-102)");
             reclaimed += 1;
         }
     }
     reclaimed
+}
+
+/// True when `db` has a `running` internal job or workflow run.
+async fn has_running_work(pool: &PgPool, db: &str) -> Result<bool, RtDbError> {
+    crate::db::validate_db_name(db)?;
+    let schema = crate::ddl::pg_schema(db);
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM \"{schema}\".scheduled_txns
+             WHERE status = 'running' AND NOT external)
+          OR EXISTS(SELECT 1 FROM \"{schema}\".workflows WHERE status = 'running')"
+    )))
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Per-db storage-quota cache warmer (ARC-004). Periodically re-measures the
@@ -87,7 +103,6 @@ pub(in crate::committer) async fn run_quota_warmer(
     hot: Arc<ArcSwap<HotConfig>>,
     warm_interval: std::time::Duration,
     committer_tx: mpsc::Sender<CommitterRequest>,
-    subs_beat: Option<crate::quota::SubHeartbeat>,
 ) {
     let mut tick = tokio::time::interval(warm_interval);
     loop {
@@ -97,15 +112,6 @@ pub(in crate::committer) async fn run_quota_warmer(
                 return;
             }
             _ = tick.tick() => {
-                // RT-125: under multi-instance the warmer is the guaranteed
-                // heartbeat carrier — a db with live subscriptions is never
-                // idle-reclaimed, so this loop runs exactly while this
-                // replica's registry row needs refreshing. Runs before the
-                // storage-cap skip so heartbeat-only dbs pay the beat even
-                // with no storage cap set.
-                if let Some(beat) = &subs_beat {
-                    beat.beat(&pool, &db).await;
-                }
                 // No cap configured (default) → nothing to warm; keep looping
                 // so a runtime cap enable is picked up on the next tick.
                 if hot.load().max_storage_bytes_per_db == 0 {

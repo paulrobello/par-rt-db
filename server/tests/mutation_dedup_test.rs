@@ -489,3 +489,36 @@ async fn legacy_row_without_fingerprint_still_replays() -> anyhow::Result<()> {
     assert_eq!(outcome.results, results, "legacy row replays");
     Ok(())
 }
+
+/// A TTL near `i64::MAX` is a valid "keep forever": the expiry must saturate
+/// instead of wrapping into the past.
+#[tokio::test]
+async fn a_huge_ttl_keeps_the_entry() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let results = vec![serde_json::json!({"id": "forever"})];
+
+    mutation_log::store(&state.pool, &db, "mut-pool", HASH, &results, i64::MAX).await?;
+    let mut conn = state.pool.acquire().await?;
+    mutation_log::store_on(&mut conn, &db, "mut-conn", HASH, &results, i64::MAX).await?;
+    // The test pool is small: hand the connection back before reading.
+    drop(conn);
+
+    for key in ["mut-pool", "mut-conn"] {
+        let cached = mutation_log::check(&state.pool, &db, key, HASH).await?;
+        assert_eq!(
+            cached,
+            mutation_log::IdemLookup::Hit(results.clone()),
+            "{key}"
+        );
+    }
+    Ok(())
+}
+
+/// A retention above `i64::MAX` must not wrap negative and empty the log.
+#[tokio::test]
+async fn a_huge_change_log_retention_keeps_the_log() {
+    assert_eq!(mutation_log::retention_rows(usize::MAX), i64::MAX);
+    assert_eq!(mutation_log::retention_rows(100_000), 100_000);
+    assert_eq!(mutation_log::retention_rows(0), 0);
+}

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+use crate::common::cluster::{Cluster, ReplicaId, ReplicaOpts};
 use crate::common::{admin_post, spawn_app, test_state, wait_until, wrap_test_db};
 
 async fn fresh(state: &Arc<AppState>) -> (crate::common::TestDb, String) {
@@ -388,4 +389,54 @@ async fn bulk_delete_over_cap_fails() {
     let result: BulkStartResult = reply_rx.await.expect("reply").expect("start ok");
     assert!(result.matched_over_cap, "5 rows must exceed a cap of 2");
     assert_eq!(result.ids.len(), 3);
+}
+
+/// A replica that does not own the database forwards the freeze and every
+/// chunk to the owner, and the op it registered polls to completion on it.
+#[tokio::test]
+async fn bulk_delete_on_a_non_owner_is_forwarded_and_completes() {
+    // A forward that times out under load would turn into a refused takeover.
+    let patient = |label: &str| ReplicaOpts {
+        label: label.to_string(),
+        forward_timeout_ms: 60_000,
+        ..ReplicaOpts::default()
+    };
+    let cluster = Cluster::two_with(schema(), patient("bulk-a"), patient("bulk-b")).await;
+    let owner = cluster.owner().await;
+    let other = match owner {
+        ReplicaId::A => ReplicaId::B,
+        ReplicaId::B => ReplicaId::A,
+    };
+    let db_name = cluster.db.to_string();
+    let owner_addr = cluster.replica(owner).addr;
+    let addr = cluster.replica(other).addr;
+    seed_rows(owner_addr, &db_name, 250).await;
+    let token = mint_token(owner_addr, &db_name).await;
+
+    let resp = api_post(
+        addr,
+        "/api/bulk/delete",
+        &token,
+        json!({"db": db_name, "table": "items",
+               "filter": {"op": "eq", "field": "kind", "value": "bulk"}}),
+    )
+    .await;
+    let status = resp.status();
+    let body: Value = resp.json().await.expect("bulk body");
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["matched"], 250);
+    let path = format!("/api/bulk/{}?db={db_name}", body["opId"].as_str().unwrap());
+
+    let done = wait_until(Duration::from_secs(60), || async {
+        let status: Value = api_get(addr, &path, &token)
+            .await
+            .json()
+            .await
+            .expect("status body");
+        assert_ne!(status["state"], "failed", "{status}");
+        status["state"] == "complete" && status["deleted"] == 250
+    })
+    .await;
+    assert!(done, "the op never completed on the replica that took it");
+    assert_eq!(count_rows(owner_addr, &db_name).await, 0);
 }

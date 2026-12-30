@@ -32,6 +32,51 @@ struct SideTables {
     workflows: bool,
 }
 
+/// True when a `ttl` table holds a row the reaper would delete now. A `ttl`
+/// declaration alone is not work: idle reclaim would retire the database and
+/// every pass would spawn it again. Runs on the probe's connection, so a probe
+/// never needs a second one; a missing `meta` table reads as "no schema".
+async fn has_expired_rows(conn: &mut sqlx::PgConnection, schema: &str) -> Result<bool, RtDbError> {
+    let stored: Option<sqlx::types::Json<crate::schema::SchemaDef>> =
+        match sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM \"{schema}\".meta WHERE key = 'schema'"
+        )))
+        .fetch_optional(&mut *conn)
+        .await
+        {
+            Ok(row) => row,
+            // The backing schema was dropped outside `delete-db`.
+            Err(sqlx::Error::Database(err))
+                if matches!(err.code().as_deref(), Some("3F000" | "42P01")) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
+        };
+    let Some(sqlx::types::Json(def)) = stored else {
+        return Ok(false);
+    };
+    let now = crate::db::now_ms();
+    for (table, table_def) in &def.tables {
+        let Some(ttl) = &table_def.ttl else {
+            continue;
+        };
+        let table = crate::ddl::pg_table(table);
+        let column = crate::ddl::pg_col(&ttl.field);
+        let expired: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{schema}\".\"{table}\"
+             WHERE \"{column}\" IS NOT NULL AND \"{column}\" < $1)"
+        )))
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
+        if expired {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Committers {
     /// One sweep over `names`: spawns every database that has background work
     /// and nobody running it. Returns how many it spawned. A database that
@@ -165,6 +210,13 @@ impl Committers {
     async fn needs_waking(&self, db: &str, side: SideTables) -> Result<bool, RtDbError> {
         crate::db::validate_db_name(db)?;
         let schema = crate::ddl::pg_schema(db);
+        // One transaction with its own statement timeout, below `PROBE_TIMEOUT`:
+        // a probe the caller drops would otherwise wait on a table lock inside
+        // Postgres and keep its pool connection.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '4s'")
+            .execute(&mut *tx)
+            .await?;
         let mut work = false;
         if side.scheduled {
             let internal = if side.scheduled_external {
@@ -176,7 +228,7 @@ impl Committers {
                 "SELECT EXISTS(SELECT 1 FROM \"{schema}\".scheduled_txns
                  WHERE status IN ('pending', 'running'){internal})"
             )))
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         }
         if !work && side.workflows {
@@ -184,44 +236,17 @@ impl Committers {
                 "SELECT EXISTS(SELECT 1 FROM \"{schema}\".workflows
                  WHERE status IN ('pending', 'waiting', 'running'))"
             )))
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         }
         if !work {
-            work = self.has_expired_rows(&schema, db).await?;
+            work = has_expired_rows(&mut tx, &schema).await?;
         }
+        tx.rollback().await?;
         if work && self.multi_instance {
             return Ok(!lease_is_held(&self.pool, db_ownership_key(db)).await?);
         }
         Ok(work)
-    }
-
-    /// True when a `ttl` table holds a row the reaper would delete now. A
-    /// `ttl` declaration alone is not work: idle reclaim would retire the
-    /// database and every pass would spawn it again.
-    async fn has_expired_rows(&self, schema: &str, db: &str) -> Result<bool, RtDbError> {
-        let Some(def) = crate::db::load_schema(&self.pool, db).await? else {
-            return Ok(false);
-        };
-        let now = crate::db::now_ms();
-        for (table, table_def) in &def.tables {
-            let Some(ttl) = &table_def.ttl else {
-                continue;
-            };
-            let table = crate::ddl::pg_table(table);
-            let column = crate::ddl::pg_col(&ttl.field);
-            let expired: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM \"{schema}\".\"{table}\"
-                 WHERE \"{column}\" IS NOT NULL AND \"{column}\" < $1)"
-            )))
-            .bind(now)
-            .fetch_one(&self.pool)
-            .await?;
-            if expired {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// The server's sweep loop: one pass at once, then every `interval`.

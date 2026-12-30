@@ -221,7 +221,7 @@ pub struct Config {
     /// background sweep retires a database's five per-db tasks (committer +
     /// scheduler + mutation-log cleanup + TTL reaper + quota warmer) once it has
     /// had no client activity for this long AND has no live subscriptions AND no
-    /// pending scheduled jobs (ARC-102 step 4). Steps 1–3 already gate each
+    /// pending or running job or workflow run (ARC-102 step 4). Steps 1–3 already gate each
     /// poller's per-tick work, so an idle db's steady-state cost is near zero;
     /// reclamation additionally releases the task slots and channel entries. The
     /// next request respawns the tasks on demand. 0 preserves today's behavior
@@ -701,7 +701,8 @@ impl Config {
 
         // ARC-102 step 4: idle-database reclamation threshold. 0 = disabled
         // (default); a non-zero value retires a db's per-db tasks once it has
-        // been client-idle this long with no live subs and no pending jobs.
+        // been client-idle this long with no live subs and no pending or running
+        // job or workflow run.
         let db_idle_reclaim_secs = env_parsed("RTDB_DB_IDLE_RECLAIM_SECS", 0u64)?;
         let wake_sweep_interval_secs = env_parsed("RTDB_WAKE_SWEEP_INTERVAL_SECS", 60u64)?;
 

@@ -75,6 +75,32 @@ pub(in crate::committer) fn forward_write_of(
             confirm: confirm.clone(),
             admission_epoch: *admission_epoch,
         }),
+        CommitterRequest::RunBulkDeleteStart {
+            table,
+            filter,
+            principal_ctx,
+            id_cap,
+            admission_epoch,
+            ..
+        } => Some(crate::forward::ForwardWrite::BulkDeleteStart {
+            table: table.clone(),
+            filter: filter.clone(),
+            principal: Box::new(principal_ctx.clone()),
+            id_cap: *id_cap,
+            admission_epoch: *admission_epoch,
+        }),
+        CommitterRequest::RunBulkDeleteChunk {
+            table,
+            ids,
+            principal,
+            admission_epoch,
+            ..
+        } => Some(crate::forward::ForwardWrite::BulkDeleteChunk {
+            table: table.clone(),
+            ids: ids.clone(),
+            principal: principal.clone(),
+            admission_epoch: *admission_epoch,
+        }),
         _ => None,
     }
 }
@@ -103,6 +129,12 @@ pub(in crate::committer) fn fail_forwarded_reply(req: CommitterRequest, err: RtD
             let _ = reply.send(Err(err));
         }
         CommitterRequest::RunRestoreSchema { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        CommitterRequest::RunBulkDeleteStart { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        CommitterRequest::RunBulkDeleteChunk { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         _ => {}

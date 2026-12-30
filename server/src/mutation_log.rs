@@ -179,7 +179,7 @@ pub async fn run_cleanup(
                 // The change-feed trim rides this loop (same lifecycle, same
                 // idle-backoff economics); the max-rows value is read live so
                 // a `PATCH /admin/config` takes effect on the next sweep.
-                let max_rows = hot.load().change_log_max_rows as i64;
+                let max_rows = retention_rows(hot.load().change_log_max_rows);
                 let trimmed = match crate::change_log::trim_expired(&pool, &db, max_rows).await {
                     Ok(n) => n,
                     Err(err) => {
@@ -221,6 +221,12 @@ pub async fn run_cleanup(
     }
 }
 
+/// The change-log row cap as the trim's `bigint`, saturating: a wrapped
+/// negative cap would delete the whole log.
+pub fn retention_rows(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
+}
+
 /// How often `run_cleanup` sweeps expired dedup rows for one database.
 const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -251,7 +257,7 @@ pub async fn store_on(
     validate_db_name(db)?;
     let schema = pg_schema(db);
     let now = now_ms();
-    let expires_at = now + ttl_ms;
+    let expires_at = now.saturating_add(ttl_ms);
     let value = serde_json::to_value(results).map_err(|err| {
         tracing::error!(error = %err, db, mut_id, "failed to serialize mutation result for caching");
         RtDbError::internal("failed to cache mutation result")
@@ -296,7 +302,7 @@ pub async fn store(
 ) -> Result<(), RtDbError> {
     validate_db_name(db)?;
     let schema = pg_schema(db);
-    let expires_at = now_ms() + ttl_ms;
+    let expires_at = now_ms().saturating_add(ttl_ms);
     let value = serde_json::to_value(results).map_err(|err| {
         tracing::error!(error = %err, db, mut_id, "failed to serialize mutation result for caching");
         RtDbError::internal("failed to cache mutation result")

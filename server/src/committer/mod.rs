@@ -181,9 +181,9 @@ pub enum CommitterRequest {
     /// capped at `id_cap + 1` rows so over-cap is detectable); each
     /// `RunBulkDeleteChunk` deletes exactly the ids it carries inside one
     /// serialized turn and publishes through the four tap sites with
-    /// `source = "bulk"`. The arms are deliberately NOT forwardable (see
-    /// `arms::bulk`'s module docs): the op lives in the submitting replica's
-    /// registry, so a shadow's submit falls to the local CONFLICT backstop.
+    /// `source = "bulk"`. Both arms are forwarded from a non-owner to the lease
+    /// owner, while the op and its driver stay in the registry of the replica
+    /// that took the request (see `arms::bulk`'s module docs).
     RunBulkDeleteStart {
         table: String,
         filter: Option<crate::query::FilterExpr>,
@@ -270,8 +270,8 @@ pub struct Committers {
     /// 0 = idle reclamation off (default, preserves today's behavior — a db's
     /// tasks live for the process once spawned). When non-zero, a background
     /// sweep retires per-db committers whose last client activity is older than
-    /// this and which hold no live subscriptions and no pending scheduled jobs
-    /// (ARC-102 step 4). See `reclaim_idle_once` / `spawn_idle_reclaimer`.
+    /// this and which hold no live subscriptions and no pending or running job
+    /// or workflow run (ARC-102 step 4). See `reclaim_idle_once` / `spawn_idle_reclaimer`.
     idle_threshold: std::time::Duration,
     /// This process's replica id, used to tag cross-instance NOTIFY payloads so
     /// a receiving instance can skip its own notifications (ENH-022 Stage 2).
@@ -760,6 +760,12 @@ impl Committers {
             CommitterRequest::RunPurge { reply, .. } => {
                 decode_or_internal::<PurgeResult>(value, reply)
             }
+            CommitterRequest::RunBulkDeleteStart { reply, .. } => {
+                decode_or_internal::<BulkStartResult>(value, reply)
+            }
+            CommitterRequest::RunBulkDeleteChunk { reply, .. } => {
+                decode_or_internal::<u64>(value, reply)
+            }
             CommitterRequest::RunRestoreSchema { reply, .. } => {
                 // ARC-004: same as migrate — invalidate for a lazy reload.
                 self.schemas.invalidate(db).await;
@@ -984,6 +990,35 @@ impl Committers {
     /// respawn on demand, so a `false` here is not itself an error.
     pub async fn is_spawned(&self, db: &str) -> bool {
         self.channels.is_spawned(db).await
+    }
+
+    /// Queues mutations on `db`'s committer until its inbox is full, without
+    /// waiting for room. The returned receivers keep the replies open.
+    #[cfg(feature = "test-support")]
+    pub async fn fill_queue(
+        &self,
+        db: &str,
+        txn: Transaction,
+    ) -> Vec<oneshot::Receiver<Result<TxnOutcome, RtDbError>>> {
+        let mut replies = Vec::new();
+        let Ok((sender, _)) = self.channel_for(db, false).await else {
+            return replies;
+        };
+        loop {
+            let (reply, reply_rx) = oneshot::channel();
+            let request = CommitterRequest::Mutate {
+                idempotency_key: None,
+                txn: txn.clone(),
+                principal_ctx: PrincipalCtx::bypass(),
+                admission_epoch: None,
+                enqueued_at: std::time::Instant::now(),
+                reply,
+            };
+            if sender.try_send(request).is_err() {
+                return replies;
+            }
+            replies.push(reply_rx);
+        }
     }
 
     /// One idle-reclamation sweep pass (ARC-102 step 4). A no-op when
