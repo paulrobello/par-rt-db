@@ -2408,7 +2408,7 @@ impl InMemoryRtDbClient {
         if job.kind == ScheduleKind::Interval
             && let Some(ms) = job.every_ms
         {
-            job.due_at = now + ms;
+            job.due_at = now.saturating_add(ms);
         }
         Ok(())
     }
@@ -2487,7 +2487,7 @@ impl InMemoryRtDbClient {
                             // by the fixed recurrence.
                             ScheduleKind::Interval => match every_ms {
                                 Some(ms) => {
-                                    j.due_at = now + ms;
+                                    j.due_at = now.saturating_add(ms);
                                     j.status = ScheduleStatus::Pending;
                                     let delta = now - prev_due_at;
                                     if ms > 0 && delta > 0 {
@@ -2516,7 +2516,7 @@ impl InMemoryRtDbClient {
                         if kind == ScheduleKind::Interval
                             && let Some(ms) = every_ms
                         {
-                            j.due_at = now + ms;
+                            j.due_at = now.saturating_add(ms);
                         }
                     }
                 }
@@ -2642,10 +2642,10 @@ impl InMemoryRtDbClient {
     /// and `interval` is one `everyMs` from `now`.
     fn due_at_for(&self, when: &ScheduleWhen, now: i64) -> i64 {
         match when {
-            ScheduleWhen::AfterMs { ms } => now + ms,
+            ScheduleWhen::AfterMs { ms } => now.saturating_add(*ms),
             ScheduleWhen::RunAt { ms } => *ms,
             ScheduleWhen::Cron { .. } => now + CRON_STEP_MS,
-            ScheduleWhen::Interval { every_ms } => now + every_ms,
+            ScheduleWhen::Interval { every_ms } => now.saturating_add(*every_ms),
         }
     }
 

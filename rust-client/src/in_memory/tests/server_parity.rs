@@ -3,6 +3,7 @@ use super::*;
 use crate::query::HybridSearchOpts;
 use crate::schema::DistanceMetric;
 use crate::schema::TableBuilder;
+use crate::wire::ScheduleWhen;
 
 fn client(table: TableBuilder) -> InMemoryRtDbClient {
     let mut c =
@@ -199,4 +200,13 @@ async fn soft_delete_cannot_be_dropped_over_deleted_rows() {
         "cannot remove softDelete from table 't': it holds deleted rows, which would become \
          visible again; undelete them, or let the ttl reaper remove them"
     );
+}
+
+#[test]
+fn a_huge_after_ms_saturates() {
+    let mut c = client(Table::new().field("s", FieldType::String));
+    let txn = Mutation::new().insert("t", json!({ "s": "a" })).build();
+    c.schedule(txn, ScheduleWhen::AfterMs { ms: i64::MAX }, false)
+        .expect("schedule");
+    assert_eq!(c.list_schedules()[0].due_at, i64::MAX);
 }
