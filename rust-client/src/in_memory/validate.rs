@@ -703,6 +703,10 @@ pub const MAX_FILTER_DEPTH: usize = 32;
 /// `server/src/schema/filter.rs::MAX_IN_VALUES`.
 pub const MAX_IN_VALUES: usize = 1000;
 
+/// Cap on the values one filter binds in total. Mirrors
+/// `server/src/schema/filter.rs::MAX_FILTER_BINDS`.
+pub const MAX_FILTER_BINDS: usize = 60_000;
+
 /// The by-query step-filter chokepoint (`patchByQuery`/`deleteByQuery`) — the
 /// ONE filter context that accepts the execution-time-relative `olderThan`
 /// leaf, mirroring server `compile_scan_where`'s
@@ -721,7 +725,27 @@ fn validate_filter_expr_fields(
     table: &TableDef,
     allow_relative_time: bool,
 ) -> Result<(), RtDbError> {
-    validate_filter_expr_fields_at(expr, table, allow_relative_time, 1)
+    validate_filter_expr_fields_at(expr, table, allow_relative_time, 1)?;
+    if count_filter_values(expr) > MAX_FILTER_BINDS {
+        return Err(RtDbError::new(
+            ErrorCode::BadRequest,
+            format!("filter: at most {MAX_FILTER_BINDS} values in total"),
+        ));
+    }
+    Ok(())
+}
+
+/// The values the server would bind for `expr`.
+fn count_filter_values(expr: &FilterExpr) -> usize {
+    match expr {
+        FilterExpr::And { exprs } | FilterExpr::Or { exprs } => {
+            exprs.iter().map(count_filter_values).sum()
+        }
+        FilterExpr::Not { expr } => count_filter_values(expr),
+        FilterExpr::In { values, .. } => values.len(),
+        FilterExpr::Exists { .. } => 0,
+        _ => 1,
+    }
 }
 
 /// Depth-tracking walk behind [`validate_filter_expr_fields`]. `depth` starts

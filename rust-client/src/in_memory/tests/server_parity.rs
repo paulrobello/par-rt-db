@@ -126,3 +126,26 @@ async fn any_and_union_fields_compare_by_json_kind() {
         3
     );
 }
+
+#[test]
+fn a_filter_binds_at_most_60000_values() {
+    let c = client(Table::new().field("s", FieldType::String));
+    let filter = |extra: usize| {
+        let list = |n: usize| FilterExpr::In {
+            field: "s".to_string(),
+            values: vec![json!("a"); n],
+        };
+        let mut exprs = vec![list(1000); 59];
+        exprs.push(list(999));
+        exprs.push(FilterExpr::Eq {
+            field: "s".to_string(),
+            value: json!("a"),
+        });
+        exprs.extend(vec![list(1); extra]);
+        TableQuery::new("t")
+            .filter(FilterExpr::Or { exprs })
+            .collect()
+    };
+    c.run_query(&filter(0)).expect("at the cap");
+    refused(&c, &filter(1), "filter: at most 60000 values in total");
+}
