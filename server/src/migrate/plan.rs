@@ -79,7 +79,8 @@ pub(super) fn validate_one(schema: &mut SchemaDef, d: &Directive) -> Result<(), 
 /// `fields` map key move and the `computed`/`defaults` map key moves are the
 /// *declaration* half and stay in `plan_rename_field` alongside it. Every
 /// other name-bearing surface on `TableDef` that can name a field goes here:
-/// index field lists, `ownerField`, `collaboratorsField`, `autoIncrementField`,
+/// index field lists, vector `filterFields` and partial-index predicates,
+/// `ownerField`, `collaboratorsField`, `autoIncrementField`,
 /// `updatedAtField`, `ttl.field`, the `authorize` predicate, and every
 /// `computed` expression's `Field` references (including `Case.whens`
 /// predicates). Enumerated directly from the `TableDef` struct in
@@ -87,10 +88,17 @@ pub(super) fn validate_one(schema: &mut SchemaDef, d: &Directive) -> Result<(), 
 /// here too.
 fn rename_field_refs(table: &mut TableDef, from: &str, to: &str) {
     for ix in table.indexes.iter_mut() {
-        for f in ix.fields.iter_mut() {
+        let filter_fields = ix
+            .vector
+            .iter_mut()
+            .flat_map(|v| v.filter_fields.iter_mut());
+        for f in ix.fields.iter_mut().chain(filter_fields) {
             if f == from {
                 *f = to.to_string();
             }
+        }
+        if let Some(pred) = ix.r#where.as_mut() {
+            rename_filter_fields(pred, from, to);
         }
     }
     if table.owner_field.as_deref() == Some(from) {
@@ -175,24 +183,11 @@ fn plan_rename_table(schema: &mut SchemaDef, from: &str, to: &str) -> Result<(),
         .tables
         .remove(from)
         .ok_or_else(|| RtDbError::bad_request(format!("renamed table '{from}' does not exist")))?;
-    // Id references to `from` follow the rename. The renamed table was just
-    // removed from the map, so the loop over the remaining tables would skip
-    // its own self-referential `Id { table: from }` fields — rewrite those
-    // here first, lest the rename leave a dangling ref.
-    for ft in def.fields.values_mut() {
-        if let FieldType::Id { table, .. } = ft
-            && table == from
-        {
-            *table = to.to_string();
-        }
-    }
-    for t in schema.tables.values_mut() {
+    // Id references to `from` follow the rename, the renamed table's own
+    // (no longer in the map) included.
+    for t in schema.tables.values_mut().chain(std::iter::once(&mut def)) {
         for ft in t.fields.values_mut() {
-            if let FieldType::Id { table, .. } = ft
-                && table == from
-            {
-                *table = to.to_string();
-            }
+            par_rt_db_core::engine::rename_id_table(ft, from, to);
         }
     }
     schema.tables.insert(to.to_string(), def);

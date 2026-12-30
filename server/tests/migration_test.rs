@@ -2518,3 +2518,418 @@ async fn computed_int64_cast_field_stamps_and_backfills_decimal_strings() {
     );
     drop_db(&db).await;
 }
+
+// ---- Adversarial round 1: migrate lane -------------------------------------
+
+/// Migrates through the committer, which persists the derived schema, and
+/// advances `db.schema` to it.
+async fn commit_migration(
+    db: &mut Db,
+    directives: serde_json::Value,
+) -> Result<MigrateResult, rtdb_server::error::RtDbError> {
+    let request: MigrateRequest =
+        serde_json::from_value(serde_json::json!({ "directives": directives }))
+            .expect("parse migrate request");
+    let result = db
+        .state
+        .realtime
+        .committers
+        .migrate(&db.name, request)
+        .await?;
+    db.schema = result.schema.clone();
+    Ok(result)
+}
+
+async fn try_insert(
+    db: &Db,
+    table: &str,
+    doc: serde_json::Value,
+) -> Result<(), rtdb_server::error::RtDbError> {
+    let txn = Transaction {
+        steps: vec![Step::Insert {
+            table: table.into(),
+            doc: doc.as_object().expect("doc is an object").clone(),
+        }],
+    };
+    execute_txn(
+        &db.state.pool,
+        &db.name,
+        &db.schema,
+        &txn,
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn assert_duplicate_refused(db: &Db, table: &str, doc: serde_json::Value) {
+    let err = try_insert(db, table, doc)
+        .await
+        .expect_err("the partial unique index must still refuse a duplicate key");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::Conflict, "{err:?}");
+}
+
+fn partial_unique_schema(extra_index: &str, soft_delete: bool) -> String {
+    format!(
+        r#"{{"tables":{{"a":{{"fields":{{"k":{{"type":"string"}},"st":{{"type":"string"}}}},
+        "indexes":[{{"name":"u","fields":["k"],"unique":true,
+        "where":{{"op":"eq","field":"st","value":"on"}}}}{extra_index}],
+        "softDelete":{soft_delete}}}}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn rename_field_keeps_a_partial_unique_index_enforced() {
+    for (extra_index, soft_delete) in [
+        ("", false),
+        (r#",{"name":"by_st","fields":["st"]}"#, false),
+        ("", true),
+    ] {
+        let mut db = setup_db_with_schema(&partial_unique_schema(extra_index, soft_delete)).await;
+        try_insert(&db, "a", serde_json::json!({"k":"1","st":"on"}))
+            .await
+            .expect("first insert");
+        commit_migration(
+            &mut db,
+            serde_json::json!([{"op":"renameField","table":"a","from":"st","to":"state"}]),
+        )
+        .await
+        .expect("renameField");
+        assert_duplicate_refused(&db, "a", serde_json::json!({"k":"1","state":"on"})).await;
+        try_insert(&db, "a", serde_json::json!({"k":"1","state":"off"}))
+            .await
+            .expect("a row outside the predicate is not constrained");
+        drop_db(&db).await;
+    }
+}
+
+#[tokio::test]
+async fn drop_index_keeps_a_partial_unique_index_that_read_its_column() {
+    let mut db = setup_db_with_schema(&partial_unique_schema(
+        r#",{"name":"by_st","fields":["st"]}"#,
+        false,
+    ))
+    .await;
+    try_insert(&db, "a", serde_json::json!({"k":"1","st":"on"}))
+        .await
+        .expect("first insert");
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"dropIndex","table":"a","name":"by_st"}]),
+    )
+    .await
+    .expect("dropIndex");
+    assert!(!column_exists(&db, "a", "f_st").await);
+    assert_duplicate_refused(&db, "a", serde_json::json!({"k":"1","st":"on"})).await;
+    drop_db(&db).await;
+}
+
+const VECTOR_FILTER_SCHEMA: &str = r#"{"tables":{"a":{"fields":{
+    "c":{"type":"string"},"e":{"type":"vector","dimensions":2}},
+    "indexes":[{"name":"v","fields":["e"],"vector":{"dimensions":2,"filterFields":["c"]}}]}}}"#;
+
+#[tokio::test]
+async fn rename_field_follows_a_vector_filter_field() {
+    let mut db = setup_db_with_schema(VECTOR_FILTER_SCHEMA).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"renameField","table":"a","from":"c","to":"kind"}]),
+    )
+    .await
+    .expect("renameField of a vector filterField");
+    let vector = db.schema.tables["a"].indexes[0]
+        .vector
+        .as_ref()
+        .expect("vector");
+    assert_eq!(vector.filter_fields, vec!["kind".to_string()]);
+    assert!(column_exists(&db, "a", "f_kind").await);
+    try_insert(&db, "a", serde_json::json!({"kind":"1","e":[1,2]}))
+        .await
+        .expect("insert after the rename");
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn drop_index_of_a_vector_index_drops_its_filter_columns() {
+    let mut db = setup_db_with_schema(VECTOR_FILTER_SCHEMA).await;
+    try_insert(&db, "a", serde_json::json!({"c":"1","e":[1,2]}))
+        .await
+        .expect("insert before");
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"dropIndex","table":"a","name":"v"}]),
+    )
+    .await
+    .expect("dropIndex");
+    assert!(!column_exists(&db, "a", "f_c").await);
+    try_insert(&db, "a", serde_json::json!({"c":"2","e":[1,2]}))
+        .await
+        .expect("insert after dropIndex");
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn drop_field_rejects_a_field_a_partial_index_predicate_reads() {
+    let mut db = setup_db_with_schema(&partial_unique_schema("", false)).await;
+    let err = commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"dropField","table":"a","field":"st"}]),
+    )
+    .await
+    .expect_err("dropField must be refused");
+    assert_eq!(
+        err.code,
+        rtdb_server::error::ErrorCode::BadRequest,
+        "{err:?}"
+    );
+    assert!(err.message.contains("index 'u'"), "{}", err.message);
+    drop_db(&db).await;
+}
+
+/// A document holding a key its schema does not declare, which is what a
+/// schema restore leaves behind.
+async fn set_raw_doc(db: &Db, table: &str, id: &str, doc: serde_json::Value) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{}\".\"t_{table}\" SET doc = $1 WHERE id = $2",
+        db.name
+    )))
+    .bind(doc)
+    .bind(id)
+    .execute(&db.state.pool)
+    .await
+    .expect("set raw doc");
+}
+
+#[tokio::test]
+async fn rename_field_refuses_a_target_name_that_documents_still_hold() {
+    let schema = r#"{"tables":{"t":{"fields":{"g":{"type":"optional","inner":{"type":"number"}}},
+        "indexes":[{"name":"by_g","fields":["g"]}]}}}"#;
+    for leftover in [serde_json::json!({"x":7}), serde_json::json!({"g":1,"x":7})] {
+        let db = setup_db_with_schema(schema).await;
+        let id = insert_doc(&db, "t", r#"{"g":1}"#).await;
+        set_raw_doc(&db, "t", &id, leftover.clone()).await;
+        for dry_run in [true, false] {
+            let request: MigrateRequest = serde_json::from_value(serde_json::json!({
+                "directives":[{"op":"renameField","table":"t","from":"g","to":"x"}],
+                "dryRun": dry_run
+            }))
+            .expect("parse");
+            let err = db
+                .state
+                .realtime
+                .committers
+                .migrate(&db.name, request)
+                .await
+                .expect_err("the rename must be refused");
+            assert_eq!(
+                err.code,
+                rtdb_server::error::ErrorCode::BadRequest,
+                "{err:?}"
+            );
+            assert!(
+                err.message.contains("'t.x'") && err.message.contains(&id),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(get_doc(&db, "t", &id).await, leftover);
+        drop_db(&db).await;
+    }
+
+    // dropField earlier in the batch clears the leftover first.
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"t":{"fields":{"g":{"type":"optional","inner":{"type":"number"}},
+            "x":{"type":"optional","inner":{"type":"number"}}},"indexes":[]}}}"#,
+    )
+    .await;
+    let held = insert_doc(&db, "t", r#"{"x":7}"#).await;
+    let source = insert_doc(&db, "t", r#"{"g":3}"#).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([
+            {"op":"dropField","table":"t","field":"x"},
+            {"op":"renameField","table":"t","from":"g","to":"x"}
+        ]),
+    )
+    .await
+    .expect("dropField then renameField");
+    assert_eq!(get_doc(&db, "t", &held).await, serde_json::json!({}));
+    assert_eq!(get_doc(&db, "t", &source).await, serde_json::json!({"x":3}));
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn change_type_refuses_values_outside_the_target_type() {
+    let schema = r#"{"tables":{"a":{"fields":{"s":{"type":"string"}},"indexes":[]}}}"#;
+    let colours = serde_json::json!({"type":"union","variants":[
+        {"type":"literal","value":"red"},{"type":"literal","value":"blue"}]});
+    for (target, default) in [
+        (colours.clone(), serde_json::Value::Null),
+        (
+            serde_json::json!({"type":"number"}),
+            serde_json::Value::Null,
+        ),
+        (colours.clone(), serde_json::json!("green")),
+    ] {
+        let mut db = setup_db_with_schema(schema).await;
+        let id = insert_doc(&db, "a", r#"{"s":"purple"}"#).await;
+        let err = commit_migration(
+            &mut db,
+            serde_json::json!([{"op":"changeType","table":"a","field":"s",
+                "to":target,"cast":"toString","default":default}]),
+        )
+        .await
+        .expect_err("a value outside the target type must be refused");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::BadRequest,
+            "{err:?}"
+        );
+        assert_eq!(get_doc(&db, "a", &id).await["s"], "purple");
+        drop_db(&db).await;
+    }
+
+    // A value outside the target takes a default that is inside it.
+    let mut db = setup_db_with_schema(schema).await;
+    let id = insert_doc(&db, "a", r#"{"s":"purple"}"#).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"changeType","table":"a","field":"s",
+            "to":colours,"cast":"toString","default":"red"}]),
+    )
+    .await
+    .expect("the default applies");
+    assert_eq!(get_doc(&db, "a", &id).await["s"], "red");
+    drop_db(&db).await;
+}
+
+/// Names (`n`) of the two nearest rows to the origin, nearest first.
+async fn nearest_names(db: &Db) -> Vec<String> {
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT doc->>'n' FROM \"db_{}\".\"t_a\" WHERE \"v_v\" IS NOT NULL \
+         ORDER BY \"v_v\" <-> '[0,0]'::vector",
+        db.name
+    )))
+    .fetch_all(&db.state.pool)
+    .await
+    .expect("vector order");
+    rows.into_iter().map(|r| r.0).collect()
+}
+
+#[tokio::test]
+async fn eval_expr_and_set_default_refresh_the_vector_column() {
+    let schema = r#"{"tables":{"a":{"fields":{"n":{"type":"string"},
+        "e":{"type":"vector","dimensions":2}},
+        "indexes":[{"name":"v","fields":["e"],"vector":{"dimensions":2,"metric":"l2"}}]}}}"#;
+    let mut db = setup_db_with_schema(schema).await;
+    insert_doc(&db, "a", r#"{"n":"x","e":[0,0]}"#).await;
+    insert_doc(&db, "a", r#"{"n":"y","e":[5,5]}"#).await;
+    // A vector-indexed field cannot be optional, so a row without one is made
+    // behind the schema's back.
+    let bare = insert_doc(&db, "a", r#"{"n":"z","e":[9,9]}"#).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{}\".\"t_a\" SET doc = doc - 'e', \"v_v\" = NULL WHERE id = $1",
+        db.name
+    )))
+    .bind(&bare)
+    .execute(&db.state.pool)
+    .await
+    .expect("strip the vector");
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"evalExpr","table":"a","set":"e",
+            "expr":{"op":"literal","value":[100,100]},
+            "where":{"op":"eq","field":"n","value":"x"}}]),
+    )
+    .await
+    .expect("evalExpr");
+    assert_eq!(nearest_names(&db).await, ["y", "x"]);
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"setDefault","table":"a","field":"e","value":[1,1]}]),
+    )
+    .await
+    .expect("setDefault");
+    assert_eq!(nearest_names(&db).await, ["z", "y", "x"]);
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn change_type_of_a_searched_field_keeps_it_searchable() {
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"a":{"fields":{"b":{"type":"string"}},
+            "indexes":[{"name":"ft","fields":["b"],"search":true}]}}}"#,
+    )
+    .await;
+    insert_doc(&db, "a", r#"{"b":"hello world"}"#).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"changeType","table":"a","field":"b",
+            "to":{"type":"optional","inner":{"type":"string"}},"cast":"toString"}]),
+    )
+    .await
+    .expect("changeType of a searched field");
+    let (found,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"db_{}\".\"t_a\" \
+         WHERE \"s_ft\" @@ plainto_tsquery('english', 'hello')",
+        db.name
+    )))
+    .fetch_one(&db.state.pool)
+    .await
+    .expect("search");
+    assert_eq!(found, 1);
+    try_insert(&db, "a", serde_json::json!({}))
+        .await
+        .expect("the column lost NOT NULL");
+    drop_db(&db).await;
+}
+
+#[tokio::test]
+async fn rename_table_follows_id_references_inside_containers() {
+    let id = r#"{"type":"id","table":"p"}"#;
+    let mut db = setup_db_with_schema(&format!(
+        r#"{{"tables":{{"p":{{"fields":{{"n":{{"type":"string"}}}},"indexes":[]}},
+        "c":{{"fields":{{
+            "r":{{"type":"optional","inner":{{"type":"id","table":"p","onDelete":"setNull"}}}},
+            "rs":{{"type":"array","element":{id}}},
+            "u":{{"type":"union","variants":[{id},{{"type":"null"}}]}},
+            "o":{{"type":"object","fields":{{"x":{id}}}}},
+            "m":{{"type":"record","value":{id}}}
+        }},"indexes":[{{"name":"by_r","fields":["r"]}}]}}}}}}"#
+    ))
+    .await;
+    let result = commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"renameTable","from":"p","to":"q"}]),
+    )
+    .await
+    .expect("rename of a table with an optional onDelete reference");
+    let fields = serde_json::to_string(&result.schema.tables["c"].fields).expect("json");
+    assert!(!fields.contains(r#""table":"p""#), "{fields}");
+    assert!(fields.contains(r#""onDelete":"setNull""#), "{fields}");
+    drop_db(&db).await;
+}
+
+// `t_x_pkey` is both a table name and the primary key index Postgres names for
+// table `x`.
+#[tokio::test]
+async fn rename_table_onto_another_tables_primary_key_index_name() {
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"x":{"fields":{"n":{"type":"string"}},"indexes":[]},
+            "other":{"fields":{"n":{"type":"string"}},"indexes":[]}}}"#,
+    )
+    .await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"renameTable","from":"other","to":"x_pkey"}]),
+    )
+    .await
+    .expect("renameTable onto x_pkey");
+    for table in ["x", "x_pkey"] {
+        try_insert(&db, table, serde_json::json!({"n":"1"}))
+            .await
+            .expect("insert");
+    }
+    drop_db(&db).await;
+}

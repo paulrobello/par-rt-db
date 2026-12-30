@@ -932,3 +932,24 @@ fn coerce_value_emits_target_forms() {
     assert!(coerce_value(Cast::ToNumber, &json!([1])).is_none());
     assert!(coerce_value(Cast::ToInt64, &json!(null)).is_none());
 }
+
+#[test]
+fn rename_table_rewrites_id_references_in_every_container_type() {
+    let id = serde_json::json!({"type":"id","table":"p","onDelete":"cascade"});
+    for ty in [
+        serde_json::json!({"type":"optional","inner":id}),
+        serde_json::json!({"type":"array","element":id}),
+        serde_json::json!({"type":"union","variants":[id, {"type":"null"}]}),
+        serde_json::json!({"type":"object","fields":{"x":id}}),
+        serde_json::json!({"type":"record","value":id}),
+    ] {
+        let mut actual: crate::schema::FieldType =
+            serde_json::from_value(ty.clone()).expect("field type");
+        par_rt_db_core::engine::rename_id_table(&mut actual, "p", "q");
+        let expected = ty.to_string().replace(r#""table":"p""#, r#""table":"q""#);
+        assert_eq!(
+            serde_json::to_value(&actual).expect("json"),
+            serde_json::from_str::<serde_json::Value>(&expected).expect("json"),
+        );
+    }
+}

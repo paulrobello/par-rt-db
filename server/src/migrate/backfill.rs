@@ -2,28 +2,26 @@
 //! machinery the DB appliers lean on — computed-field re-stamping, typed
 //! column recomputation, doc-key rewrites, id scans, and value coercion.
 
-use crate::ddl::{backfill_expr, indexed_fields, pg_col, pg_table};
+use crate::ddl::{backfill_expr, indexed_fields, pg_col, pg_table, pg_vector_col};
 use crate::error::RtDbError;
 use crate::schema::{SchemaDef, TableDef, indexed_column_type};
 use crate::txn::{DocOp, OpKind};
 
-use crate::value_expr::{Cast, compile_value_expr};
+use crate::txn::stamp_computed;
+use crate::util::now_ms;
+use crate::value_expr::Cast;
 
 use super::MigrateBind;
 use super::apply::table_def;
 use super::plan::require_field_ident;
 
+/// Documents read and rewritten per round trip by the computed re-stamp.
+const RESTAMP_CHUNK: usize = 500;
+
 /// A data exception (class 22) from deriving values out of stored documents:
 /// the schema change asks for something those documents cannot give.
 fn is_data_exception(code: &str) -> bool {
     code.starts_with("22")
-}
-
-/// [`is_data_exception`], or an expression whose operand types Postgres refuses
-/// (no such operator, mismatched or uncoercible types). Other class 42 codes,
-/// such as a missing column or permission, are server faults.
-fn is_expression_rejection(code: &str) -> bool {
-    is_data_exception(code) || matches!(code, "42804" | "42846" | "42883")
 }
 
 /// Maps a failure `rejected` recognises to the caller's 400.
@@ -75,12 +73,10 @@ pub(super) fn computed_fields_referencing(table: &TableDef, field: &str) -> Vec<
 /// inside the caller's tx (ENH-028). Used by `evalExpr` (whose doc rewrite
 /// changes computed inputs — the stored stamp would be stale until each row's
 /// next write), by `setDefault`/`changeType` (same staleness, scoped to the
-/// dependent entries), and by the push/restore backfill. Each entry runs as
-/// one UPDATE over the ids with the SQL compiler's expression; a SQL-NULL
-/// result REMOVES the key (the write path's `stamp_computed` convention — an
-/// unset optional is an absent key), which a bare `jsonb_set` cannot express:
-/// with a SQL-NULL value it nulls the whole `doc` and trips the column's NOT
-/// NULL.
+/// dependent entries), and by the push/restore backfill. The values come from
+/// `stamp_computed`, as on a write: SQL formats numbers and documents
+/// differently, so equality on a computed index would miss backfilled rows.
+/// Only the computed keys are written; the rest of each document is untouched.
 pub(super) async fn restamp_computed_fields(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema_name: &str,
@@ -93,59 +89,57 @@ pub(super) async fn restamp_computed_fields(
     if ids.is_empty() || fields.is_empty() {
         return Ok(());
     }
-    let derived_table = table_def(derived, table_logical)?;
-    for field in fields {
-        let ve = derived_table.computed.get(field).ok_or_else(|| {
-            // The callers build `fields` from this same map (evalExpr: its
-            // keys; backfill: the old-vs-new diff), so this is unreachable
-            // unless they drift apart.
-            RtDbError::internal(format!(
-                "computed field '{table_logical}.{field}' missing from derived schema"
-            ))
-        })?;
-        // SEC-124 backstop: `field` is interpolated into the jsonb_set path
-        // literal and the `doc - '{field}'` key, like every other site.
-        require_field_ident(field)?;
-        // `id = ANY($1)` binds first; the expression's placeholders start at 2.
-        let mut binds: Vec<MigrateBind> = Vec::new();
-        let expr_sql = compile_value_expr(ve, derived_table, 2, &mut binds)?;
-        // An Int64-declared computed field stores the canonical decimal
-        // STRING (the wire form `validate_doc` requires), so the SQL re-stamp
-        // casts the result to text before `to_jsonb` — a no-op when the
-        // expression already yields text, canonicalizing when it yields a
-        // bigint (RT-164). Both CASE arms must use the same form or the
-        // null check and the stored value would disagree.
-        let stamped =
-            if crate::schema::strip_optional(derived_table.fields.get(field).ok_or_else(|| {
-                RtDbError::internal(format!(
-                    "computed field '{table_logical}.{field}' missing from derived schema"
+    let mut stamping = table_def(derived, table_logical)?.clone();
+    stamping.computed.retain(|name, _| fields.contains(name));
+    // The callers build `fields` from this same map, so this is unreachable
+    // unless they drift apart.
+    if let Some(field) = fields.iter().find(|f| !stamping.computed.contains_key(*f)) {
+        return Err(RtDbError::internal(format!(
+            "computed field '{table_logical}.{field}' missing from derived schema"
+        )));
+    }
+    let now = now_ms();
+    for chunk in ids.chunks(RESTAMP_CHUNK) {
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, doc FROM \"{schema_name}\".\"{table_pg}\" WHERE id = ANY($1)"
+        )))
+        .bind(chunk)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut patches = Vec::with_capacity(rows.len());
+        for (id, doc) in rows {
+            let serde_json::Value::Object(doc) = doc else {
+                return Err(RtDbError::internal("stored document is not an object"));
+            };
+            let mut stamped = stamp_computed(&stamping, doc, now).map_err(|e| {
+                RtDbError::bad_request(format!(
+                    "stored documents of '{table_logical}' cannot produce {}",
+                    e.message
                 ))
-            })?) == &crate::schema::FieldType::Int64
-            {
-                format!("to_jsonb((({expr_sql}))::text)")
-            } else {
-                format!("to_jsonb(({expr_sql}))")
-            };
-        let sql = format!(
-            "UPDATE \"{schema_name}\".\"{table_pg}\" \
-             SET doc = CASE WHEN {stamped} IS NULL \
-                 THEN doc - '{field}' \
-                 ELSE jsonb_set(doc, '{{\"{field}\"}}', {stamped}, true) END \
-             WHERE id = ANY($1)"
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ids);
-        for b in &binds {
-            q = match b {
-                MigrateBind::Text(s) => q.bind(s.as_str()),
-                MigrateBind::Num(f) => q.bind(*f),
-                MigrateBind::Bool(b) => q.bind(*b),
-                MigrateBind::I64(i) => q.bind(*i),
-                MigrateBind::Json(v) => q.bind(sqlx::types::Json(v)),
-            };
+            })?;
+            let mut set = serde_json::Map::new();
+            let mut unset = Vec::new();
+            for field in fields {
+                match stamped.remove(field) {
+                    Some(value) => {
+                        set.insert(field.clone(), value);
+                    }
+                    None => unset.push(field.clone()),
+                }
+            }
+            patches.push(serde_json::json!({"id": id, "set": set, "unset": unset}));
         }
-        q.execute(&mut **tx).await.map_err(|e| {
-            let what = format!("computed field '{field}'");
-            stored_values_rejected(e, is_expression_rejection, table_logical, &what)
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE \"{schema_name}\".\"{table_pg}\" AS t \
+             SET doc = (t.doc - ARRAY(SELECT jsonb_array_elements_text(p.unset))) || p.\"set\" \
+             FROM jsonb_to_recordset($1) AS p(id text, \"set\" jsonb, unset jsonb) \
+             WHERE t.id = p.id"
+        )))
+        .bind(sqlx::types::Json(patches))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            stored_values_rejected(e, is_data_exception, table_logical, "its computed fields")
         })?;
     }
     Ok(())
@@ -174,7 +168,9 @@ pub(crate) async fn backfill_computed(
         return Ok(());
     }
     restamp_computed_fields(tx, pg_schema_name, &t, table_logical, derived, fields, &ids).await?;
-    recompute_all_indexed(tx, pg_schema_name, &t, table_logical, derived, &ids).await?;
+    // Not the vector columns: a push adds those after this backfill, and no
+    // computed field holds a vector.
+    recompute_scalar_columns(tx, pg_schema_name, &t, table_logical, derived, &ids).await?;
     Ok(())
 }
 
@@ -260,7 +256,7 @@ pub(super) async fn recompute_columns_for_ids(
 /// table has no indexed fields or `ids` is empty. Field types come from the
 /// `derived` (post-migration) schema — the authoritative source for each
 /// column's current type.
-pub(super) async fn recompute_all_indexed(
+async fn recompute_scalar_columns(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema_name: &str,
     table_pg: &str,
@@ -300,6 +296,48 @@ pub(super) async fn recompute_all_indexed(
     .await
     .map_err(|e| {
         stored_values_rejected(e, is_data_exception, table_logical, "its indexed columns")
+    })?;
+    Ok(())
+}
+
+/// [`recompute_scalar_columns`] plus every vector index's `v_` column, for a
+/// directive that may have rewritten a vector field.
+pub(super) async fn recompute_all_indexed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table_pg: &str,
+    table_logical: &str,
+    derived: &SchemaDef,
+    ids: &[String],
+) -> Result<(), RtDbError> {
+    recompute_scalar_columns(tx, schema_name, table_pg, table_logical, derived, ids).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut sets = Vec::new();
+    for index in &table_def(derived, table_logical)?.indexes {
+        if index.vector.is_none() {
+            continue;
+        }
+        let Some(field) = index.fields.first() else {
+            continue;
+        };
+        require_field_ident(field)?;
+        let col = pg_vector_col(&index.name);
+        sets.push(format!("\"{col}\" = (doc->>'{field}')::vector"));
+    }
+    if sets.is_empty() {
+        return Ok(());
+    }
+    let sets_clause = sets.join(", ");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema_name}\".\"{table_pg}\" SET {sets_clause} WHERE id = ANY($1)"
+    )))
+    .bind(ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| {
+        stored_values_rejected(e, is_data_exception, table_logical, "its vector columns")
     })?;
     Ok(())
 }

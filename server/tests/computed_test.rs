@@ -1277,3 +1277,48 @@ async fn change_type_of_input_restamps_dependent_computed_values() -> anyhow::Re
     assert_eq!(doc["label"], "v=0.0");
     Ok(())
 }
+
+// The backfill of a computed field stores what a write of the same document
+// stores, so equality on it finds both rows.
+#[tokio::test]
+async fn backfill_stores_the_same_value_as_a_write() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let schema_json = |computed: serde_json::Value| {
+        serde_json::json!({"tables":{"a":{
+            "fields":{
+                "x":{"type":"number"},"y":{"type":"number"},"o":{"type":"any"},
+                "sum":{"type":"optional","inner":{"type":"number"}},
+                "text":{"type":"optional","inner":{"type":"string"}},
+                "obj":{"type":"optional","inner":{"type":"string"}},
+                "big":{"type":"optional","inner":{"type":"int64"}},
+                "gone":{"type":"optional","inner":{"type":"string"}}},
+            "indexes":[{"name":"by_sum","fields":["sum"]}],
+            "computed":computed}}})
+    };
+    let (db, before) = computed_db_with(&state, schema_json(serde_json::json!({}))).await;
+    let doc = serde_json::json!({"x":0.1,"y":0.2,"o":{"b":1,"a":[1,2]},"gone":"stale"});
+    let old = insert_doc(&pool, &db, &before, "a", doc.clone()).await?;
+
+    let computed = serde_json::json!({
+        "sum":{"op":"add","left":{"op":"field","field":"x"},"right":{"op":"field","field":"y"}},
+        "text":{"op":"concat","parts":[{"op":"literal","value":1e21}]},
+        "obj":{"op":"concat","parts":[{"op":"field","field":"o"}]},
+        "big":{"op":"cast","value":{"op":"literal","value":42},"to":"toInt64"},
+        "gone":{"op":"field","field":"missing_value"}
+    });
+    let mut pushed = schema_json(computed);
+    pushed["tables"]["a"]["fields"]["missing_value"] =
+        serde_json::json!({"type":"optional","inner":{"type":"string"}});
+    let after: SchemaDef = serde_json::from_value(pushed)?;
+    push_schema(&pool, &db, after.clone())
+        .await
+        .expect("push computed");
+    let new = insert_doc(&pool, &db, &after, "a", doc).await?;
+
+    let backfilled = fetch_doc(&pool, &db, "a", &old).await?;
+    assert_eq!(backfilled, fetch_doc(&pool, &db, "a", &new).await?);
+    assert!(backfilled.get("gone").is_none(), "{backfilled}");
+    assert_eq!(backfilled["big"], "42");
+    Ok(())
+}

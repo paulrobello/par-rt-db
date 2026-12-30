@@ -15,6 +15,7 @@ use crate::ddl::{
 use crate::error::RtDbError;
 use crate::schema::{
     FieldType, SchemaDef, TableDef, TableDefExt, check_constraints_for_field, indexed_column_type,
+    validate_value,
 };
 use crate::txn::{DocOp, OpKind};
 use std::collections::BTreeSet;
@@ -24,6 +25,7 @@ use super::backfill::{
     ids_where, load_schema_in_tx, push_ops, recompute_all_indexed, recompute_columns_for_ids,
     restamp_computed_fields, rewrite_doc_key,
 };
+use super::index::{create_btree_index, drop_btree_index, indexes_reading};
 use super::log::MigrationLog;
 use super::plan::{
     cast_name, filter_expr_references_field, require_field_ident, require_index_ident,
@@ -227,12 +229,31 @@ async fn apply_rename_field(
     require_field_ident(from)?;
     require_field_ident(to)?;
     let t = pg_table(table);
+    let old_table = table_def(old, table)?;
+    // A document may still hold `to` as an undeclared key (a schema restore
+    // keeps data). The rename would leave it beside a NULL column, or
+    // overwrite it.
+    let held: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM \"{schema_name}\".\"{t}\" WHERE doc ? '{to}' LIMIT 1"
+    )))
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((id,)) = held {
+        return Err(RtDbError::bad_request(format!(
+            "cannot rename onto '{table}.{to}': document '{id}' still holds a '{to}' key; \
+             declare '{to}' with its old type, drop it with dropField, then rename"
+        )));
+    }
+    // A predicate on an unindexed field reads `doc->>'{from}'`, which Postgres
+    // cannot follow across the key rewrite.
+    for ix in indexes_reading(old_table, &[from]) {
+        drop_btree_index(tx, schema_name, table, &ix.name).await?;
+    }
     // Rename the typed column only if the source field is indexed
     // (checked on the pre-migration table — the column still bears the
     // old name). RENAME COLUMN preserves the column's type and values,
     // and Postgres rewrites index column references to follow it, so
     // the index keeps working. Do NOT recompute the column as text.
-    let old_table = table_def(old, table)?;
     // A case-only rename keeps the column's physical name.
     if indexed_fields(old_table).contains(from) && pg_col(from) != pg_col(to) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -248,6 +269,10 @@ async fn apply_rename_field(
         .capture(tx, schema_name, table, old_table, &ids)
         .await?;
     let n = rewrite_doc_key(tx, schema_name, &t, from, to).await?;
+    let new_table = table_def(ctx.derived, table)?;
+    for ix in indexes_reading(new_table, &[to]) {
+        create_btree_index(tx, schema_name, table, new_table, ix).await?;
+    }
     sqlx::query(
         "UPDATE rtdb_auth.machine_tokens \
          SET insert_values = jsonb_set(insert_values, ARRAY[$2, 'field'], to_jsonb($4::text)) \
@@ -286,6 +311,7 @@ async fn apply_rename_table(
     // table is recorded as touched so subscriptions re-run. A case-only
     // rename keeps every physical name.
     if pg_table(from) != pg_table(to) {
+        free_relation_name(tx, schema_name, &pg_table(to)).await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{schema_name}\".\"{}\" RENAME TO \"{}\"",
             pg_table(from),
@@ -330,6 +356,33 @@ async fn apply_rename_table(
     })
 }
 
+/// Tables and indexes share one namespace, and Postgres names a table's primary
+/// key index `t_<table>_pkey`, itself a legal table name. Nothing refers to the
+/// key by name, so an index holding `name` moves to `pk_<its oid>`.
+async fn free_relation_name(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    name: &str,
+) -> Result<(), RtDbError> {
+    let holder: Option<(String,)> = sqlx::query_as(
+        "SELECT c.oid::text FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace \
+         WHERE ns.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'",
+    )
+    .bind(schema_name)
+    .bind(name)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((oid,)) = holder {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER INDEX \"{schema_name}\".\"{name}\" RENAME TO \"pk_{oid}\""
+        )))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn apply_drop_field(
     ctx: &mut MigrateCtx<'_, '_>,
     table: &str,
@@ -356,6 +409,10 @@ async fn apply_drop_field(
                     .vector
                     .as_ref()
                     .is_some_and(|v| v.filter_fields.iter().any(|f| f == field))
+                || ix
+                    .r#where
+                    .as_ref()
+                    .is_some_and(|pred| filter_expr_references_field(pred, field))
         })
         .map(|ix| ix.name.as_str())
         .collect();
@@ -494,25 +551,29 @@ async fn apply_drop_index(
         .execute(&mut **tx)
         .await?;
     }
-    // Drop backing `f_` columns the dropped index owned and NO remaining
-    // index still uses. Without this, an orphan column makes a later
-    // push_schema's ADD COLUMN fail with "column already exists".
-    let still_indexed: BTreeSet<String> = derived
-        .tables
-        .get(table)
-        .map(indexed_fields)
-        .unwrap_or_default();
-    let dropped_fields: Vec<String> = dropped_index.map(|i| i.fields.clone()).unwrap_or_default();
-    for field_name in dropped_fields {
-        if still_indexed.contains(&field_name) {
-            continue;
-        }
-        let col = pg_col(&field_name);
+    // Drop the `f_` columns no surviving index owns, a vector index's
+    // `filterFields` included. An orphan column blocks a later push's ADD
+    // COLUMN, and a NOT NULL one blocks every insert.
+    let derived_table = table_def(derived, table)?;
+    let still_indexed = indexed_fields(derived_table);
+    let owned = indexed_fields(table_def(old, table)?);
+    let dropped: Vec<&str> = owned
+        .difference(&still_indexed)
+        .map(String::as_str)
+        .collect();
+    for field_name in &dropped {
+        let col = pg_col(field_name);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{schema_name}\".\"{t_ident}\" DROP COLUMN IF EXISTS \"{col}\""
         )))
         .execute(&mut **tx)
         .await?;
+    }
+    // Postgres silently drops an index whose predicate read a dropped column;
+    // rebuild each survivor against `doc`.
+    for ix in indexes_reading(derived_table, &dropped) {
+        drop_btree_index(tx, schema_name, table, &ix.name).await?;
+        create_btree_index(tx, schema_name, table, derived_table, ix).await?;
     }
     fx.touched.insert(table.to_string());
     Ok(DirectiveReport {
@@ -575,8 +636,14 @@ async fn apply_set_default(
     // then refresh their typed columns (`recompute_all_indexed` — the
     // dependent computed fields may be indexed even when `field` is not).
     let dependents = computed_fields_referencing(derived_table, field);
+    let backs_vector = derived_table
+        .indexes
+        .iter()
+        .any(|ix| ix.vector.is_some() && ix.fields.iter().any(|f| f == field));
     if !dependents.is_empty() {
         restamp_computed_fields(tx, schema_name, &t, table, derived, &dependents, &ids).await?;
+    }
+    if backs_vector || !dependents.is_empty() {
         recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
     }
     let n = ids.len() as i64;
@@ -616,12 +683,22 @@ async fn apply_change_type(
     // just wrote; an unrepresentable default would otherwise break the
     // `ALTER ... USING` cast on the defaulted rows with a Postgres error
     // instead of a clean BadRequest naming the misconfiguration.
+    // A cast can succeed and still miss the target (a literal union, or
+    // `toString` into a number field).
+    let fit = |v: &serde_json::Value| coerce_value(*cast, v).filter(|c| validate_value(to, c));
     if let Some(d) = default
         && coerce_value(*cast, d).is_none()
     {
         return Err(RtDbError::bad_request(format!(
             "changeType default for {table}.{field} is not representable under cast {}",
             cast_name(*cast)
+        )));
+    }
+    if let Some(d) = default
+        && fit(d).is_none()
+    {
+        return Err(RtDbError::bad_request(format!(
+            "changeType default for {table}.{field} does not match the target type"
         )));
     }
     // The typed `f_` column exists iff the source field was indexed on
@@ -649,8 +726,7 @@ async fn apply_change_type(
         .fetch_optional(&mut **tx)
         .await?;
         let Some((Some(val),)) = row else { continue };
-        let coerced = coerce_value(*cast, &val);
-        let new_val = match (coerced, default) {
+        let new_val = match (fit(&val), default) {
             (Some(v), _) => v,
             // Up-front validation guarantees `coerce_value(*cast, d)` is
             // `Some`, so store the coerced form — otherwise the doc would
@@ -692,12 +768,23 @@ async fn apply_change_type(
     if field_indexed {
         let col = pg_col(field);
         let using_expr = backfill_expr(pg_type, field)?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE \"{schema_name}\".\"{t}\" \
-             ALTER COLUMN \"{col}\" TYPE {pg_type} USING ({using_expr})"
-        )))
-        .execute(&mut **tx)
-        .await?;
+        // Postgres refuses ALTER TYPE, even to the same type, on a column a
+        // generated `s_` column reads.
+        let same_type = old_table
+            .fields
+            .get(field)
+            .and_then(|ty| indexed_column_type(ty).ok())
+            .is_some_and(|(old_pg_type, _)| old_pg_type == pg_type);
+        if same_type {
+            recompute_columns_for_ids(tx, schema_name, &t, &col, &using_expr, &ids).await?;
+        } else {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE \"{schema_name}\".\"{t}\" \
+                 ALTER COLUMN \"{col}\" TYPE {pg_type} USING ({using_expr})"
+            )))
+            .execute(&mut **tx)
+            .await?;
+        }
         if nullable {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE \"{schema_name}\".\"{t}\" ALTER COLUMN \"{col}\" DROP NOT NULL"
@@ -815,7 +902,7 @@ async fn apply_eval_expr(
                 .map_err(|e| typed_expr_rejected(e, table, set))?;
                 for (id, doc) in rows {
                     let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
-                    if !crate::schema::validate_value(ty, v) {
+                    if !validate_value(ty, v) {
                         return Err(RtDbError::schema(format!(
                             "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
                         )));
