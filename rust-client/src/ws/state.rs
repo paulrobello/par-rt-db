@@ -15,7 +15,7 @@ use crate::wire::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -171,6 +171,8 @@ pub(super) struct SubState {
     /// Optimistic-overlay bookkeeping; interior-mutable so the apply/reconcile/
     /// rollback hooks can mutate it through the `Arc<SubState>`.
     pub(super) optimistic: Mutex<OptimisticState>,
+    /// Transient `subscribeErr`s in a row; a `queryUpdate` resets it.
+    pub(super) retries: AtomicU32,
 }
 
 /// Shared (caller ↔ driver) subscription tables, guarded by one mutex. `by_key`
@@ -341,6 +343,8 @@ pub(super) struct QueuedWorkflow {
 /// `unsent` survives.
 #[derive(Default)]
 pub(super) struct PendingQueues {
+    /// Refused subscribes waiting out their backoff on the current session.
+    pub(super) retries: Vec<(tokio::time::Instant, String)>,
     pub(super) mutate: HashMap<String, MutReply>,
     pub(super) schedule: HashMap<String, SchedReply>,
     pub(super) workflow: HashMap<String, WfReply>,

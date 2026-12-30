@@ -24,6 +24,7 @@ import dev.parrtdb.wire.WorkflowStatus
 import java.io.IOException
 import java.net.http.HttpClient
 import java.util.UUID
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
@@ -73,6 +74,8 @@ data class WsOptions(
     /** Enables conservative local overlays for already-delivered subscriptions. */
     val optimisticUpdates: Boolean = false,
 )
+
+private val TRANSIENT_SUBSCRIBE_ERRORS = setOf(ErrorCode.RATE_LIMITED, ErrorCode.INTERNAL, ErrorCode.OVERLOADED)
 
 internal fun newCorrelationId(): String = UUID.randomUUID().toString().replace("-", "")
 
@@ -156,6 +159,9 @@ class RtDbWsClient(
         var optimisticLast: JsonElement? = null
         val overlays = linkedMapOf<String, Transaction>()
         var sentOn: WsSession? = null
+        /** A refused subscribe waiting out its backoff, and the refusals in a row. */
+        var retry: Job? = null
+        var retries = 0
     }
 
     private class Room(val name: String, var state: JsonElement?) {
@@ -317,6 +323,8 @@ class RtDbWsClient(
                     conn = null
                     pacer?.end()
                     pacer = null
+                    // The replay on the next session resubscribes everything.
+                    subs.values.forEach { it.retry?.cancel() }
                     pending.values.toList().also { pending.clear() }
                 }
             waiting.forEach { it.completeExceptionally(WsClosedException(1006, "connection lost")) }
@@ -436,13 +444,14 @@ class RtDbWsClient(
         when (msg) {
             is ServerMessage.QueryUpdate -> synchronized(lock) {
                 subs[msg.queryId]?.let { sub ->
+                    sub.retries = 0
                     sub.serverLast = msg.result
                     sub.optimisticLast = null
                     sub.overlays.clear()
                     sub.updates.trySend(msg.result)
                 }
             }
-            is ServerMessage.SubscribeErr -> synchronized(lock) { subs[msg.queryId] }?.updates?.close(msg.error.toException())
+            is ServerMessage.SubscribeErr -> subscribeError(msg.queryId, msg.error.toException())
             is ServerMessage.MutateOk -> {
                 if (options.optimisticUpdates) synchronized(lock) {
                     for (sub in subs.values) sub.overlays.remove(msg.mutId)
@@ -468,6 +477,37 @@ class RtDbWsClient(
             is ServerMessage.AuthErr,
             is ServerMessage.ProtocolErr,
             ServerMessage.Pong -> Unit
+        }
+    }
+
+    /**
+     * A transient refusal keeps the registration and re-sends the subscribe on the same session after
+     * the reconnect backoff (a subscribe is a read, so repeating it is safe). Any other code ends the
+     * flow.
+     */
+    private fun subscribeError(id: String, e: RtDbException) {
+        synchronized(lock) {
+            val sub = subs[id] ?: return
+            if (e.code !in TRANSIENT_SUBSCRIBE_ERRORS) {
+                sub.updates.close(e)
+                return
+            }
+            val c = conn ?: return
+            var wait = options.backoffBaseMs
+            repeat(sub.retries) { wait = (wait * 2).coerceAtMost(options.backoffMaxMs) }
+            sub.retries++
+            sub.retry?.cancel()
+            sub.retry =
+                scope.launch {
+                    delay(wait / 2 + Random.nextLong(wait / 2 + 1))
+                    runCatching {
+                        transmit { s ->
+                            if (s !== c) return@transmit null
+                            sub.sentOn = null
+                            subscribeFrame(sub, s)
+                        }
+                    }.onFailure { logger.log(System.Logger.Level.DEBUG, "subscribe retry failed", it) }
+                }
         }
     }
 
@@ -639,7 +679,8 @@ class RtDbWsClient(
 
     /**
      * Subscribes on collect and emits each `queryUpdate` result; the subscription is unsubscribed when
-     * collection is cancelled. A `subscribeErr` ends the flow with an [RtDbException]. Updates are
+     * collection is cancelled. A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is
+     * retried with the reconnect backoff; any other code ends the flow with an [RtDbException]. Updates are
      * buffered (64, oldest dropped) so a slow collector never blocks the read loop. Live
      * subscriptions are replayed after a reconnect.
      */
@@ -658,7 +699,7 @@ class RtDbWsClient(
                 try { transmit { subscribeFrame(sub, it) } } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in sub.updates) emit(v)
             } finally {
-                synchronized(lock) { subs.remove(id) }
+                synchronized(lock) { subs.remove(id)?.retry?.cancel() }
                 withContext(NonCancellable) { sendLater("unsubscribe") { ClientMessage.Unsubscribe(id) } }
             }
         }

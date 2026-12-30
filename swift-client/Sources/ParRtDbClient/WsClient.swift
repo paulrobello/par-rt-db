@@ -159,7 +159,7 @@ public actor RtDbClient {
     private let getToken: @Sendable () async -> String?
     private let config: RtDbClientConfig
     private let transportFactory: @Sendable (URL) -> any WebSocketTransport
-    private let scheduler: WScheduler
+    let scheduler: WScheduler
     private let random: @Sendable () -> Double
 
     // Lifecycle state — only touched on the actor.
@@ -1225,6 +1225,8 @@ public actor RtDbClient {
             call.fail(error)
         }
         mutations.pending.removeAll()
+        // The next session's replay resubscribes everything.
+        cancelSubscribeRetries()
         schedules.rejectPending(error: error)
         workflows.rejectPending(error: error)
     }
@@ -1335,7 +1337,7 @@ public actor RtDbClient {
     /// `min(max, base * 2^min(attempt, 20)) * (0.5 + random * 0.5)`. The
     /// product saturates (rust `saturating_mul`) so an absurd config caps at
     /// the ceiling instead of trapping.
-    private func backoffDelay(attempt: Int) -> UInt64 {
+    func backoffDelay(attempt: Int) -> UInt64 {
         let exponent = UInt64(1) << UInt64(min(attempt, 20))
         let (product, overflow) = config.backoffBaseMs.multipliedReportingOverflow(by: exponent)
         guard !overflow else {

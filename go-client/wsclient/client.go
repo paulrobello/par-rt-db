@@ -438,6 +438,7 @@ func (c *Client) manager(ctx context.Context) {
 		// clear before failing: a call registered after failReplies must not
 		// find the dead connection and wait on it
 		c.clearConn()
+		c.stopRetries()
 		c.failReplies()
 		c.onError2(err)
 		if c.isClosed() || ctx.Err() != nil {
@@ -621,6 +622,11 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 	case wire.ServerSubscribeErr:
 		c.subsMu.Lock()
 		s := c.subs[m.QueryID]
+		if s != nil && transientSubscribeError(m.Error.Code) {
+			c.subsMu.Unlock()
+			s.retryLater(c.currentSession())
+			return
+		}
 		// the next Subscribe of this query must reach the server, not join a
 		// failed one; s stays in subs so its handles close with the client
 		if s != nil && c.byKey[s.key] == s {
@@ -635,6 +641,16 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 	default:
 		// mutate/schedule/presence replies surface via their own surfaces.
 	}
+}
+
+// transientSubscribeError reports whether a refused subscribe is worth sending
+// again; a subscribe is a read, so repeating it is safe.
+func transientSubscribeError(code string) bool {
+	switch rtdberrors.ErrorCode(code) {
+	case rtdberrors.CodeRateLimited, rtdberrors.CodeInternal, rtdberrors.CodeOverloaded:
+		return true
+	}
+	return false
 }
 
 func (c *Client) current() transport {

@@ -157,6 +157,10 @@ on a redial is retried, and so is a redial whose handshake (token fetch, dial
 and auth reply together) exceeds `authTimeoutMs`; the timeout is reported
 through `onError`.
 
+A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried on the
+same connection with the reconnect backoff and emits nothing. Any other code ends
+the flow with an `RtDbException`.
+
 Flows may be collected before `connect()` returns; the first session sends them.
 The backoff starts over only after a session has lasted 5 s.
 

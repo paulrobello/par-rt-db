@@ -241,6 +241,11 @@ state unless given one; earlier handles share it and receive its snapshots.
 Dropping a handle releases nothing, so `leave_presence` still leaves the room
 once, for every handle. `Config::heartbeat` of zero disables the heartbeat.
 
+A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried on
+the same connection with the reconnect backoff: the subscription stays
+registered and its snapshot does not change. Any other code arrives as
+`Snapshot::Error` and ends the subscription.
+
 ## Scheduling
 
 `RtDbHttpClient` and the reactive `RtDbClient` (`ws` feature) both expose

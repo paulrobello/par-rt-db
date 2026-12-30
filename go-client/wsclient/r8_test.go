@@ -237,7 +237,7 @@ func TestSubscribeAfterAnErrorReachesTheServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := r8Next(t, frames)["queryId"].(string)
-	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: string(rtdberrors.CodeRateLimited), Message: "slow down"}})
+	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: string(rtdberrors.CodeForbidden), Message: "no"}})
 	r8Snapshot(t, first, SnapshotError)
 
 	second, err := c.Subscribe(ctx, q)
@@ -272,7 +272,7 @@ func TestFailedSubscriptionClosesWithTheClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := r8Next(t, frames)["queryId"].(string)
-	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: "INTERNAL", Message: "x"}})
+	r8Send(conn, wire.ServerSubscribeErr{QueryID: id, Error: wire.ErrorEnvelope{Code: "BAD_REQUEST", Message: "x"}})
 	r8Snapshot(t, sub, SnapshotError)
 	_ = c.Close()
 	for range sub.Updates() {
