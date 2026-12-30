@@ -181,7 +181,9 @@ pub fn grandfather_trgm(old: Option<&SchemaDef>, new: &mut SchemaDef) {
             continue;
         };
         for new_index in new_table.indexes.iter_mut() {
-            if new_index.search && !new_index.trgm {
+            // A trigram GIN takes at most 32 columns, so a wider index cannot
+            // predate the flag.
+            if new_index.search && !new_index.trgm && new_index.fields.len() <= 32 {
                 let was_search = old_table
                     .indexes
                     .iter()
