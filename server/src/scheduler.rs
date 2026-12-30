@@ -1566,6 +1566,13 @@ async fn release_run(pool: &PgPool, db: &str, id: String) {
     .await;
 }
 
+/// The scheduler found its database gone. A replica that did not take the
+/// delete still holds the committer, which would otherwise keep the name.
+async fn retire_committer(db: &str, committer_tx: &Sender<CommitterRequest>) {
+    tracing::info!(db = %db, "scheduler: database removed, exiting");
+    let _ = committer_tx.send(CommitterRequest::Shutdown).await;
+}
+
 use tokio::sync::mpsc::Sender;
 use tokio::time::Duration;
 
@@ -1723,7 +1730,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
         // while the other still participates in the wake/claim decisions.
         if sched_next.is_err() || wf_next.is_err() {
             if matches!(crate::db::database_exists(&pool, &db).await, Ok(false)) {
-                tracing::info!(db = %db, "scheduler: database removed, exiting");
+                retire_committer(&db, &committer_tx).await;
                 return;
             }
             for (table, res) in [("scheduled_txns", &sched_next), ("workflows", &wf_next)] {
@@ -1792,7 +1799,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                         #[cfg(any(test, feature = "test-support"))]
                         trace_scheduler(&db, format!("claim_error {err:?}"));
                         if matches!(crate::db::database_exists(&pool, &db).await, Ok(false)) {
-                            tracing::info!(db = %db, "scheduler: database removed, exiting");
+                            retire_committer(&db, &committer_tx).await;
                             return;
                         }
                         log_claim_error(&db, "scheduled_txns", &err);
@@ -1846,7 +1853,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                 Ok(rows) => rows,
                 Err(err) => {
                     if matches!(crate::db::database_exists(&pool, &db).await, Ok(false)) {
-                        tracing::info!(db = %db, "scheduler: database removed, exiting");
+                        retire_committer(&db, &committer_tx).await;
                         return;
                     }
                     #[cfg(any(test, feature = "test-support"))]
