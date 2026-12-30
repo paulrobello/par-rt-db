@@ -899,6 +899,7 @@ async fn apply_push_ddl(
         sync_index_names(tx, &pg_schema_name, previous, schema).await?;
         drop_stale_not_null(tx, &pg_schema_name, previous).await?;
         repair_int64_ttl_values(tx, &pg_schema_name, previous, schema).await?;
+        reject_unfit_new_fields(tx, &pg_schema_name, previous, schema).await?;
     }
     apply_schema_additive(tx, &pg_schema_name, previous, schema).await?;
     reject_unbackfilled_required_fields(tx, &pg_schema_name, previous, schema).await?;
@@ -1500,6 +1501,50 @@ async fn repair_int64_ttl_values(
     Ok(())
 }
 
+/// A field declared on an existing table can already hold values: a restore
+/// that removed it kept them in `doc`. They must fit the declared type.
+async fn reject_unfit_new_fields(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    previous: &SchemaDef,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_name, table) in &schema.tables {
+        let Some(old) = previous.tables.get(table_name) else {
+            continue;
+        };
+        let added: Vec<&str> = table
+            .fields
+            .keys()
+            .filter(|field| !old.fields.contains_key(*field))
+            .map(String::as_str)
+            .collect();
+        if added.is_empty() {
+            continue;
+        }
+        let table_ident = pg_table(table_name);
+        let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+             WHERE doc ?| $1)"
+        )))
+        .bind(&added)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !held {
+            continue;
+        }
+        let indexed = indexed_fields(table);
+        for (field, ty) in &table.fields {
+            // An unindexed computed value is re-stamped before anything reads it.
+            let restamped = table.computed.contains_key(field) && !indexed.contains(field);
+            if added.contains(&field.as_str()) && !restamped {
+                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty, Unfit::Push).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Backfills the TTL field on existing rows when a `default_duration_ms` is
 /// declared: stamps `f_<field> = created_at + default` for rows that lack the
 /// field. Runs for both new and existing tables (no NULL rows ⇒ no-op) and
@@ -1830,7 +1875,8 @@ async fn plan_column_rebuild(
                 .get(field)
                 .is_some_and(|expr| old.computed.get(field) != Some(expr));
             if rebuilt || (old.fields.get(field) != Some(ty) && !restamped) {
-                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty).await?;
+                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty, Unfit::Restore)
+                    .await?;
             }
         }
         if wrong.is_empty() {
@@ -1856,12 +1902,20 @@ async fn plan_column_rebuild(
     Ok(())
 }
 
+/// The operation a stored value blocks.
+#[derive(Clone, Copy)]
+enum Unfit {
+    Push,
+    Restore,
+}
+
 async fn reject_unfit_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
     table_name: &str,
     field: &str,
     ty: &FieldType,
+    operation: Unfit,
 ) -> Result<(), RtDbError> {
     let physical = pg_table(table_name);
     let mut after = String::new();
@@ -1876,10 +1930,17 @@ async fn reject_unfit_rows(
         .fetch_all(&mut **tx)
         .await?;
         if let Some((id, _)) = rows.iter().find(|(_, v)| !validate_value(ty, v)) {
-            return Err(RtDbError::bad_request(format!(
-                "cannot restore: '{table_name}.{field}' of document {id} does not fit the \
-                 restored type; rewrite those values with a migrate, or restore another version"
-            )));
+            return Err(RtDbError::bad_request(match operation {
+                Unfit::Restore => format!(
+                    "cannot restore: '{table_name}.{field}' of document {id} does not fit the \
+                     restored type; rewrite those values with a migrate, or restore another version"
+                ),
+                Unfit::Push => format!(
+                    "cannot add field '{table_name}.{field}': document {id} still holds a value \
+                     that does not fit the declared type; declare the field with its old type \
+                     first, then use a migrate changeType or dropField"
+                ),
+            }));
         }
         let Some((last, _)) = rows.into_iter().next_back() else {
             return Ok(());

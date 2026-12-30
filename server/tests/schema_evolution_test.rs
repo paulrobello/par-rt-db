@@ -497,6 +497,71 @@ fn json_schema(value: serde_json::Value) -> SchemaDef {
     serde_json::from_value(value).expect("schema")
 }
 
+/// `t` with field `n` indexed, plus `extra` fields and `indexes`.
+fn t_schema(x: Option<&str>, x_indexed: bool) -> SchemaDef {
+    let mut fields = serde_json::json!({ "n": { "type": "number" } });
+    if let Some(ty) = x {
+        fields["x"] = serde_json::json!({ "type": "optional", "inner": { "type": ty } });
+    }
+    let mut indexes = vec![serde_json::json!({ "name": "by_n", "fields": ["n"] })];
+    if x_indexed {
+        indexes.push(serde_json::json!({ "name": "by_x", "fields": ["x"] }));
+    }
+    json_schema(serde_json::json!({ "tables": { "t": { "fields": fields, "indexes": indexes } } }))
+}
+
+/// A table whose one document holds `x = "abc"` although `x` is not declared,
+/// the state a schema restore leaves behind.
+async fn db_with_leftover_value(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+) -> crate::common::TestDb {
+    let db = fresh_empty_db(state).await;
+    push_schema(&state.pool, &db, t_schema(None, false))
+        .await
+        .expect("push");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"db_{}\".t_t (id, doc, created_at, f_n) \
+         VALUES ('leftover', '{{\"n\":1,\"x\":\"abc\"}}', 1, 1)",
+        &*db
+    )))
+    .execute(&state.pool)
+    .await
+    .expect("seed leftover");
+    db
+}
+
+#[tokio::test]
+async fn push_redeclaring_a_field_over_an_unfit_leftover_value_is_refused() {
+    let state = test_state().await;
+    let db = db_with_leftover_value(&state).await;
+    for indexed in [true, false] {
+        let err = push_schema(&state.pool, &db, t_schema(Some("number"), indexed))
+            .await
+            .expect_err("a stored string cannot become a number field");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+        assert!(
+            err.message.contains("'t.x'")
+                && err.message.contains("leftover")
+                && err.message.contains("changeType"),
+            "{}",
+            err.message
+        );
+    }
+    let stored = rtdb_server::db::load_schema(&state.pool, &db)
+        .await
+        .expect("load")
+        .expect("schema");
+    assert_eq!(
+        stored,
+        t_schema(None, false),
+        "a refused push changes nothing"
+    );
+
+    push_schema(&state.pool, &db, t_schema(Some("string"), true))
+        .await
+        .expect("a fitting leftover value is accepted");
+}
+
 fn tables_schema(names: &[&str]) -> SchemaDef {
     let mut tables = serde_json::Map::new();
     for name in names {
