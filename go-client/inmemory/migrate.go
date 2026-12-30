@@ -7,6 +7,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"slices"
 	"sort"
@@ -904,34 +905,52 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 			affected++
 		}
 	}
+	if err := checkCounterSuccessor(s, td, table, field); err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
 	return admin.DirectiveReport{Op: "setDefault", AffectedRows: affected}, table, nil
 }
 
-// advanceMigratedCounters moves a table's counter past the values a committed
-// setDefault wrote into its autoIncrementField, so later inserts do not repeat
-// them.
+// checkCounterSuccessor refuses a row holding the highest int64 in the
+// autoIncrementField: no insert could be numbered after it.
+func checkCounterSuccessor(s *Store, td *TableDef, table, field string) error {
+	if td.AutoIncrementField == nil || *td.AutoIncrementField != field || highestStored(s, table, field) < math.MaxInt64 {
+		return nil
+	}
+	return rtdberrors.New(rtdberrors.CodeBadRequest,
+		"setDefault on '"+table+"."+field+"' leaves a value the autoIncrementField cannot count past")
+}
+
+// highestStored is the largest int64 the table's rows hold in field, or 0.
+func highestStored(s *Store, table, field string) int64 {
+	highest := int64(0)
+	for key, row := range s.docs {
+		if key.Table != table {
+			continue
+		}
+		if text, ok := row.Doc[field].(wire.String); ok {
+			if v, ok := parseI64(string(text)); ok {
+				highest = max(highest, v)
+			}
+		}
+	}
+	return highest
+}
+
+// advanceMigratedCounters moves every counter past the stored values after a
+// committed setDefault, so later inserts do not repeat them. It reads the final
+// schema, not the directive's names: a later rename changes those.
 func advanceMigratedCounters(s *Store, directives []admin.Directive) {
-	for _, d := range directives {
-		set, ok := d.(admin.DirectiveSetDefault)
-		if !ok {
-			continue
+	if !slices.ContainsFunc(directives, func(d admin.Directive) bool {
+		_, ok := d.(admin.DirectiveSetDefault)
+		return ok
+	}) {
+		return
+	}
+	for name, td := range s.tables {
+		if td.AutoIncrementField != nil {
+			s.autoIncrementCounters[name] = max(s.autoIncrementCounters[name], highestStored(s, name, *td.AutoIncrementField))
 		}
-		td := s.tables[set.Table]
-		if td == nil || td.AutoIncrementField == nil || *td.AutoIncrementField != set.Field {
-			continue
-		}
-		highest := s.autoIncrementCounters[set.Table]
-		for key, row := range s.docs {
-			if key.Table != set.Table {
-				continue
-			}
-			if text, ok := row.Doc[set.Field].(wire.String); ok {
-				if v, ok := parseI64(string(text)); ok {
-					highest = max(highest, v)
-				}
-			}
-		}
-		s.autoIncrementCounters[set.Table] = highest
 	}
 }
 

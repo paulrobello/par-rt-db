@@ -245,7 +245,7 @@ func TestMigrateDryRunRenameLeavesTheInstalledSchema(t *testing.T) {
 }
 
 func TestMigrateSetDefaultAdvancesTheAutoIncrementCounter(t *testing.T) {
-	nextNumber := func(dryRun bool) wire.JSONValue {
+	nextNumber := func(dryRun, rename bool) wire.JSONValue {
 		s := NewStore()
 		push := func(numbered bool) {
 			if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
@@ -267,9 +267,15 @@ func TestMigrateSetDefaultAdvancesTheAutoIncrementCounter(t *testing.T) {
 		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "seed")); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
-		if _, err := ApplyMigration(s, []admin.Directive{admin.DirectiveSetDefault{
+		field := "no"
+		directives := []admin.Directive{admin.DirectiveSetDefault{
 			Table: "docs", Field: "no", Value: wire.String("40"),
-		}}, dryRun); err != nil {
+		}}
+		if rename {
+			field = "num"
+			directives = append(directives, admin.DirectiveRenameField{Table: "docs", From: "no", To: "num"})
+		}
+		if _, err := ApplyMigration(s, directives, dryRun); err != nil {
 			t.Fatalf("setDefault: %v", err)
 		}
 		id, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "b"))
@@ -278,17 +284,54 @@ func TestMigrateSetDefaultAdvancesTheAutoIncrementCounter(t *testing.T) {
 		}
 		for key, row := range s.docs {
 			if key.Table == "docs" && row.Doc["name"] == wire.String("b") {
-				return row.Doc["no"]
+				return row.Doc[field]
 			}
 		}
 		t.Fatalf("no row for %s", id)
 		return nil
 	}
-	if got := nextNumber(false); got != wire.String("41") {
+	if got := nextNumber(false, false); got != wire.String("41") {
 		t.Fatalf("after setDefault: %v", got)
 	}
-	if got := nextNumber(true); got != wire.String("2") {
+	if got := nextNumber(true, false); got != wire.String("2") {
 		t.Fatalf("after dry run: %v", got)
+	}
+	if got := nextNumber(false, true); got != wire.String("41") {
+		t.Fatalf("after setDefault and renameField: %v", got)
+	}
+}
+
+func TestMigrateSetDefaultRefusesACounterValueWithNoSuccessor(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		s := NewStore()
+		push := func(numbered bool) {
+			if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+				b.Table("docs", func(tb *dsl.TableBuilder) {
+					tb.Field("name", dsl.Str())
+					if numbered {
+						tb.Field("no", dsl.Int64()).AutoIncrementField("no")
+					}
+				})
+			})); err != nil {
+				t.Fatalf("push: %v", err)
+			}
+		}
+		push(false)
+		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "a")); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		push(true)
+		_, err := ApplyMigration(s, []admin.Directive{admin.DirectiveSetDefault{
+			Table: "docs", Field: "no", Value: wire.String("9223372036854775807"),
+		}}, dryRun)
+		if err == nil || !strings.Contains(err.Error(), "setDefault on 'docs.no' leaves a value") {
+			t.Fatalf("dryRun=%v: %v", dryRun, err)
+		}
+		for key, row := range s.docs {
+			if _, written := row.Doc["no"]; key.Table == "docs" && written {
+				t.Fatalf("dryRun=%v: the refused value was kept", dryRun)
+			}
+		}
 	}
 }
 

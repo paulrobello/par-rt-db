@@ -115,3 +115,22 @@ describe("InMemoryRtDbClient migrate — setDefault counter and trgm limit", () 
     expect(stored.tables.docs?.indexes?.[0]?.trgm).toBeFalsy();
   });
 });
+
+describe("InMemoryRtDbClient migrate — setDefault counter with no successor", () => {
+  it.each([true, false])("refuses it and keeps no row changed (dryRun %s)", async (dryRun) => {
+    const client = new InMemoryRtDbClient();
+    client.pushSchema(defineSchema({ docs: defineTable({ name: t.string() }) }));
+    await client.mutate({ steps: [{ op: "insert", table: "docs", doc: { name: "a" } }] });
+    client.pushSchema(
+      defineSchema({
+        docs: defineTable({ name: t.string(), no: t.int64() }).autoIncrementField("no"),
+      }),
+    );
+    const request = new Migration().setDefault("docs", "no", "9223372036854775807").build();
+    expect(() => client.migrate({ ...request, dryRun })).toThrow(
+      "setDefault on 'docs.no' leaves a value",
+    );
+    const docs = (await client.query({ json: { table: "docs" } })) as Record<string, unknown>[];
+    expect(docs[0]).not.toHaveProperty("no");
+  });
+});

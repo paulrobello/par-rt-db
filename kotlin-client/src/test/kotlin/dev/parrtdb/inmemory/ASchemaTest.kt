@@ -142,7 +142,7 @@ class ASchemaTest {
             return """{"tables":{"docs":{"fields":{"name":{"type":"string"}$no},"indexes":[]$auto}}}"""
         }
 
-        fun nextNumber(dryRun: Boolean): String {
+        fun nextNumber(dryRun: Boolean, rename: Boolean = false): String {
             val c = InMemoryClient()
             fun insert(name: String) =
                 c.mutate(Transaction(listOf(Step.Insert("docs", WireJson.parse("""{"name":"$name"}""")))))
@@ -150,15 +150,40 @@ class ASchemaTest {
             insert("a")
             c.pushSchema(WireJson.parse(schema(true)))
             insert("seed")
-            c.applyMigration(listOf(Directive.SetDefault("docs", "no", WireJson.parse("\"40\""))), dryRun)
+            val set = Directive.SetDefault("docs", "no", WireJson.parse("\"40\""))
+            val renamed = listOfNotNull(Directive.RenameField("docs", "no", "num").takeIf { rename })
+            c.applyMigration(listOf(set) + renamed, dryRun)
             insert("b")
             val docs = c.query(Query(table = "docs")) as JsonArray
             val inserted = docs.map { it as JsonObject }.single { it["name"].toString() == "\"b\"" }
-            return inserted["no"].toString()
+            return inserted[if (rename) "num" else "no"].toString()
         }
 
         assertEquals("\"41\"", nextNumber(false))
         assertEquals("\"2\"", nextNumber(true))
+        assertEquals("\"41\"", nextNumber(false, rename = true))
+    }
+
+    @Test
+    fun setDefaultRefusesACounterValueWithNoSuccessor() {
+        val before = """{"tables":{"docs":{"fields":{"name":{"type":"string"}},"indexes":[]}}}"""
+        val after =
+            """{"tables":{"docs":{"fields":{"name":{"type":"string"},"no":{"type":"int64"}},""" +
+                """"indexes":[],"autoIncrementField":"no"}}}"""
+        val max = WireJson.parse("\"9223372036854775807\"")
+        for (dryRun in listOf(true, false)) {
+            val c = InMemoryClient()
+            c.pushSchema(WireJson.parse(before))
+            c.mutate(Transaction(listOf(Step.Insert("docs", WireJson.parse("""{"name":"a"}""")))))
+            c.pushSchema(WireJson.parse(after))
+            val error =
+                assertFailsWith<RtDbException> {
+                    c.applyMigration(listOf(Directive.SetDefault("docs", "no", max)), dryRun)
+                }
+            assertTrue(error.message.contains("setDefault on 'docs.no' leaves a value"), error.message)
+            val docs = c.query(Query(table = "docs")) as JsonArray
+            assertFalse("no" in (docs.single() as JsonObject))
+        }
     }
 
     @Test

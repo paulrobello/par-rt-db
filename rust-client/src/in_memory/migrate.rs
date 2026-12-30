@@ -531,6 +531,16 @@ impl InMemoryRtDbClient {
                 affected += 1;
             }
         }
+        if t.auto_increment_field.as_deref() == Some(field)
+            && self.highest_stored(table, field) == i64::MAX
+        {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "setDefault on '{table}.{field}' leaves a value the autoIncrementField cannot count past"
+                ),
+            ));
+        }
         Ok((
             DirectiveReport {
                 op: "setDefault".into(),
@@ -541,35 +551,41 @@ impl InMemoryRtDbClient {
         ))
     }
 
-    /// Moves a table's counter past the values a committed `setDefault` wrote
-    /// into its `autoIncrementField`, so later inserts do not repeat them.
+    /// The largest int64 the table's rows hold in `field`, or 0.
+    fn highest_stored(&self, table: &str, field: &str) -> i64 {
+        self.docs
+            .iter()
+            .filter(|(key, _)| key.0 == table)
+            .filter_map(|(_, row)| row.doc.get(field)?.as_str()?.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Moves every counter past the stored values after a committed
+    /// `setDefault`, so later inserts do not repeat them. It reads the final
+    /// schema, not the directive's names: a later rename changes those.
     pub(super) fn advance_migrated_counters(
         &mut self,
         directives: &[crate::wire::admin::Directive],
     ) {
-        for d in directives {
-            let crate::wire::admin::Directive::SetDefault { table, field, .. } = d else {
-                continue;
-            };
-            let auto = self
-                .tables
-                .get(table)
-                .and_then(|def| def.auto_increment_field.as_ref());
-            if auto != Some(field) {
-                continue;
-            }
-            let highest = self
-                .docs
-                .iter()
-                .filter(|(key, _)| &key.0 == table)
-                .filter_map(|(_, row)| row.doc.get(field)?.as_str()?.parse::<i64>().ok())
-                .max()
-                .unwrap_or(0);
-            let counter = self
-                .auto_increment_counters
-                .entry(table.clone())
-                .or_insert(0);
-            *counter = (*counter).max(highest);
+        use crate::wire::admin::Directive;
+        if !directives
+            .iter()
+            .any(|d| matches!(d, Directive::SetDefault { .. }))
+        {
+            return;
+        }
+        let highest: Vec<(String, i64)> = self
+            .tables
+            .iter()
+            .filter_map(|(name, def)| {
+                let field = def.auto_increment_field.as_deref()?;
+                Some((name.clone(), self.highest_stored(name, field)))
+            })
+            .collect();
+        for (name, value) in highest {
+            let counter = self.auto_increment_counters.entry(name).or_insert(0);
+            *counter = (*counter).max(value);
         }
     }
 

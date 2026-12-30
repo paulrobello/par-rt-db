@@ -67,15 +67,19 @@ fun applyMigration(s: Store, directives: List<Directive>, dryRun: Boolean): Migr
 
 /** Moves a table's counter past the values a committed `setDefault` wrote into its `autoIncrementField`. */
 private fun advanceMigratedCounters(s: Store, directives: List<Directive>) {
-    for (d in directives.filterIsInstance<Directive.SetDefault>()) {
-        if (s.tables[d.table]?.autoIncrementField != d.field) continue
-        val highest =
-            tableRows(s, d.table)
-                .mapNotNull { row -> (row.doc[d.field] as? JsonPrimitive)?.takeIf { it.isString }?.let { parseI64(it.content) } }
-                .maxOrNull() ?: 0L
-        s.autoIncrementCounters[d.table] = maxOf(s.autoIncrementCounters[d.table] ?: 0L, highest)
+    // The final schema is read, not the directive's names: a later rename changes those.
+    if (directives.none { it is Directive.SetDefault }) return
+    for ((name, def) in s.tables) {
+        val field = def.autoIncrementField ?: continue
+        s.autoIncrementCounters[name] = maxOf(s.autoIncrementCounters[name] ?: 0L, highestStored(s, name, field))
     }
 }
+
+/** The largest int64 the table's rows hold in [field], or 0. */
+private fun highestStored(s: Store, table: String, field: String): Long =
+    tableRows(s, table)
+        .mapNotNull { row -> (row.doc[field] as? JsonPrimitive)?.takeIf { it.isString }?.let { parseI64(it.content) } }
+        .maxOrNull() ?: 0L
 
 private data class Applied(val schema: SchemaDef, val report: DirectiveReport, val table: String)
 
@@ -422,6 +426,9 @@ private fun applySetDefault(s: Store, planned: SchemaDef, table: String, field: 
             row.doc = row.doc.withField(field, value)
             affected++
         }
+    }
+    if (td.autoIncrementField == field && highestStored(s, table, field) == Long.MAX_VALUE) {
+        throw badRequest("setDefault on '$table.$field' leaves a value the autoIncrementField cannot count past")
     }
     return Applied(planned, DirectiveReport("setDefault", affected), table)
 }

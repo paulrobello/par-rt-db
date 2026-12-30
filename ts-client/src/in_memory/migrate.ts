@@ -1147,6 +1147,19 @@ function applyDropIndexDirective(
   return { report: { op: "dropIndex", affectedRows: 0 }, table: d.table };
 }
 
+/** No insert could be numbered after a row holding the highest int64. */
+function checkCounterSuccessor(store: MigrationStore, table: string, field: string): void {
+  for (const row of store.rowsFor(table).values()) {
+    const value = row.doc[field];
+    if (typeof value === "string" && BigInt(value) === 9223372036854775807n) {
+      throw new RtDbError(
+        "BAD_REQUEST",
+        `setDefault on '${table}.${field}' leaves a value the autoIncrementField cannot count past`,
+      );
+    }
+  }
+}
+
 function applySetDefaultDirective(
   planned: SchemaJson,
   d: SetDefaultDirective,
@@ -1178,6 +1191,7 @@ function applySetDefaultDirective(
       affected++;
     }
   }
+  if (t.autoIncrementField === d.field) checkCounterSuccessor(store, d.table, d.field);
   return { report: { op: "setDefault", affectedRows: affected }, table: d.table };
 }
 

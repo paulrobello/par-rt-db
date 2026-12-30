@@ -681,23 +681,27 @@ class _MigrateEngine(_Core):
         self._notify_subs(touched)
         return MigrateResult(applied=True, schema=planned, directives=reports)
 
-    def _advance_migrated_counters(self, directives: list[Directive]) -> None:
-        """Moves a table's counter past the values a committed ``setDefault``
-        wrote into its ``autoIncrementField``, so later inserts do not repeat
-        them."""
-        for d in directives:
-            if not isinstance(d, _SetDefault):
-                continue
-            table = self._tables.get(d.table)
-            if table is None or table.auto_increment_field != d.field:
-                continue
-            values = [
-                int(row.doc[d.field])
+    def _highest_stored(self, table: str, field: str) -> int:
+        """The largest int64 the table's rows hold in ``field``, or 0."""
+        return max(
+            (
+                int(row.doc[field])
                 for (name, _), row in self._docs.items()
-                if name == d.table and isinstance(row.doc.get(d.field), str)
-            ]
-            highest = max(values, default=0)
-            self._auto_counters[d.table] = max(self._auto_counters.get(d.table, 0), highest)
+                if name == table and isinstance(row.doc.get(field), str)
+            ),
+            default=0,
+        )
+
+    def _advance_migrated_counters(self, directives: list[Directive]) -> None:
+        """Moves every counter past the stored values after a committed
+        ``setDefault``, so later inserts do not repeat them. It reads the final
+        schema, not the directive's names: a later rename changes those."""
+        if not any(isinstance(d, _SetDefault) for d in directives):
+            return
+        for name, table in self._tables.items():
+            if table.auto_increment_field is not None:
+                highest = self._highest_stored(name, table.auto_increment_field)
+                self._auto_counters[name] = max(self._auto_counters.get(name, 0), highest)
 
     def _apply_migration_directive(
         self,
@@ -1052,4 +1056,12 @@ class _MigrateEngine(_Core):
             if d.field not in row.doc:
                 row.doc[d.field] = d.value
                 affected += 1
+        if t.auto_increment_field == d.field and self._highest_stored(d.table, d.field) >= (
+            2**63 - 1
+        ):
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"setDefault on '{d.table}.{d.field}' leaves a value "
+                "the autoIncrementField cannot count past",
+            )
         return DirectiveReport(op="setDefault", affected_rows=affected)

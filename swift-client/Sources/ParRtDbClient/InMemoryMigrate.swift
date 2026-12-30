@@ -1499,6 +1499,23 @@ private func applyDropIndexDirective(
     return (DirectiveReport(op: "dropIndex", affectedRows: 0), table)
 }
 
+/// No insert could be numbered after a row holding the highest int64.
+private func checkCounterSuccessor(
+    _ def: TableDef, _ store: MigrationStore, _ table: String, _ field: String
+) throws {
+    guard def.autoIncrementField == field else { return }
+    let full = store.rowsFor(table).values.contains { row in
+        guard case let .string(text) = row.doc[field] else { return false }
+        return Int64(text) == Int64.max
+    }
+    if full {
+        throw RtDbError(
+            code: .badRequest,
+            message: "setDefault on '\(table).\(field)' leaves a value the autoIncrementField cannot count past"
+        )
+    }
+}
+
 private func applySetDefaultDirective(
     _ planned: inout SchemaDef, _ table: String, _ field: String, _ value: JSONValue,
     _ store: MigrationStore
@@ -1531,5 +1548,6 @@ private func applySetDefaultDirective(
             affected += 1
         }
     }
+    try checkCounterSuccessor(def, store, table, field)
     return (DirectiveReport(op: "setDefault", affectedRows: affected), table)
 }
