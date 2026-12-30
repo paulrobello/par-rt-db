@@ -1047,3 +1047,11 @@ mod migrate_interplay {
         assert_eq!(err.code, ErrorCode::BadRequest);
     }
 }
+
+#[test]
+fn field_text_of_a_large_float_is_that_of_its_stored_form() {
+    for (number, text) in [(1e17, "100000000000000000"), (-0.0, "0.0"), (5.0, "5.0")] {
+        let d = doc(&[("n", json!(number))]);
+        assert_eq!(eval(&ValueExpr::field("n"), &d).unwrap(), json!(text));
+    }
+}

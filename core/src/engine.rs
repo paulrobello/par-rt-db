@@ -194,6 +194,38 @@ pub fn grandfather_trgm(old: Option<&SchemaDef>, new: &mut SchemaDef) {
     }
 }
 
+/// The number jsonb gives back for `n`: `-0.0` comes back as `0.0`, and a float
+/// of magnitude 1e16 or more whose decimal text fits `i64`/`u64` comes back as
+/// that integer. Every other number, `5.0` included, is unchanged.
+pub fn stored_number(n: &serde_json::Number) -> serde_json::Number {
+    let Some(f) = n.as_f64().filter(|_| n.is_f64()) else {
+        return n.clone();
+    };
+    if f == 0.0 {
+        return serde_json::Number::from_f64(0.0).unwrap_or_else(|| n.clone());
+    }
+    if f.abs() >= 1e16 {
+        let text = f.to_string();
+        if let Ok(i) = text.parse::<i64>() {
+            return i.into();
+        }
+        if let Ok(u) = text.parse::<u64>() {
+            return u.into();
+        }
+    }
+    n.clone()
+}
+
+/// Applies [`stored_number`] to every number in `value`.
+pub fn to_stored_form(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(n) => *n = stored_number(n),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(to_stored_form),
+        serde_json::Value::Object(map) => map.values_mut().for_each(to_stored_form),
+        _ => {}
+    }
+}
+
 /// Points every `Id` reference to table `from` inside `ty` at `to`, through
 /// every container type, keeping `onDelete`. Used by the `RenameTable`
 /// migration directive.

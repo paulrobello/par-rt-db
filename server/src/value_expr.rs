@@ -217,9 +217,14 @@ fn eval_node(ve: &ValueExpr, cx: &EvalCtx) -> Result<serde_json::Value, RtDbErro
 }
 
 /// `Field` — text extraction from the doc (`doc->>'field'` semantics): an
-/// absent or JSON-null field is SQL NULL, everything else its text form.
+/// absent or JSON-null field is SQL NULL, everything else its text form. A
+/// number reads as jsonb returns it, so it has one text before and after storage.
 fn eval_field(field: &str, doc: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
-    match doc.get(field).and_then(to_text) {
+    let stored = doc.get(field).cloned().map(|mut value| {
+        par_rt_db_core::engine::to_stored_form(&mut value);
+        value
+    });
+    match stored.as_ref().and_then(to_text) {
         Some(text) => serde_json::Value::String(text),
         None => serde_json::Value::Null,
     }
@@ -1009,5 +1014,27 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(seen, want);
+    }
+
+    /// A number's text is that of the form jsonb gives back, so the first write
+    /// and every later one compute the same value.
+    #[test]
+    fn field_text_of_a_number_is_that_of_its_stored_form() {
+        for (number, text) in [
+            (1e16, "10000000000000000"),
+            (1.5e17, "150000000000000000"),
+            (-1e17, "-100000000000000000"),
+            (1e20, "1e+20"),
+            (5.0, "5.0"),
+            (-0.0, "0.0"),
+        ] {
+            let d = doc(&[
+                ("n", serde_json::json!(number)),
+                ("a", serde_json::json!([number])),
+            ]);
+            assert_eq!(eval(&field("n"), &d).unwrap(), serde_json::json!(text));
+            let in_array = eval(&field("a"), &d).unwrap();
+            assert_eq!(in_array, serde_json::json!(format!("[{text}]")));
+        }
     }
 }
