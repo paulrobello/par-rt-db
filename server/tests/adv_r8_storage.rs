@@ -230,6 +230,49 @@ async fn rt614_chunks_left_by_a_crashed_upload_are_swept() -> anyhow::Result<()>
     Ok(())
 }
 
+// The chunks of a dead upload count against the storage cap until they are
+// swept, so the age limit is minutes; an upload is judged by its newest chunk.
+#[tokio::test]
+async fn abandoned_chunks_are_swept_by_the_newest_chunk_of_their_upload() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let schema = pg_schema(db.as_str());
+    storage::ensure_table(&state.pool, db.as_str()).await?;
+    let now = db::now_ms();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\".storage_chunks (blob_id, seq, bytes, staged_at) \
+         VALUES ('dead', 0, '\\x00', $1), ('dead', 1, '\\x00', $1), \
+                ('dead', 2, '\\x00', $1), ('dead', 3, '\\x00', $1), \
+                ('slow', 0, '\\x00', $1), ('slow', 1, '\\x00', $2)"
+    )))
+    .bind(now - 20 * 60 * 1000)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+
+    let body = vec![7_u8; 3 * MIB];
+    storage::put_stream(
+        &state.pool,
+        db.as_str(),
+        None,
+        None,
+        (4 * MIB) as u64,
+        (5 * MIB) as u64,
+        |_| async { Ok::<_, rtdb_server::error::RtDbError>(()) },
+        futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(body))]),
+    )
+    .await?;
+
+    let left: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT blob_id, count(*) FROM \"{schema}\".storage_chunks \
+         WHERE blob_id IN ('dead', 'slow') GROUP BY blob_id"
+    )))
+    .fetch_all(&state.pool)
+    .await?;
+    assert_eq!(left, [("slow".to_string(), 2)]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn rt615_unread_downloads_hold_no_database_connection() -> anyhow::Result<()> {
     let setup = test_state().await;
