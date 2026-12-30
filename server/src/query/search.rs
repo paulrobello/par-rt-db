@@ -788,9 +788,27 @@ pub(crate) fn compile_vector_search(
     })
 }
 
+/// Makes an HNSW scan in this transaction deliver up to `limit` rows. The
+/// default `hnsw.ef_search` of 40 ends a scan after about 40 candidates, and
+/// without iterative scanning a selective filter leaves fewer still.
+pub(crate) async fn set_hnsw_scan(
+    conn: &mut sqlx::PgConnection,
+    limit: u32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT set_config('hnsw.ef_search', $1, true), \
+         set_config('hnsw.iterative_scan', 'strict_order', true)",
+    )
+    .bind(limit.max(40).to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn execute_vector_search(
     cq: CompiledQuery,
     pool: &PgPool,
+    limit: u32,
 ) -> Result<QueryResult, RtDbError> {
     let CompiledQuery { sql, binds, .. } = cq;
     let mut query =
@@ -803,7 +821,10 @@ pub(crate) async fn execute_vector_search(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let rows = query.fetch_all(pool).await?;
+    let mut tx = pool.begin().await?;
+    set_hnsw_scan(&mut tx, limit).await?;
+    let rows = query.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     let docs = rows
         .into_iter()
         .map(|(id, doc, created_at, version)| merge_doc(id, doc, created_at, version))
@@ -1121,12 +1142,17 @@ pub(crate) async fn execute_ranked_paginated(
     pool: &PgPool,
     num_items: u32,
     snippet: bool,
+    ann_limit: Option<u32>,
 ) -> Result<QueryResult, RtDbError> {
     let CompiledQuery { sql, binds, .. } = cq;
     // `(id, doc, created_at, version, snippet?, rank)` — the snippet column is
     // present only for `search` with `snippet: true`, so the two row shapes are
     // fetched separately and normalized to one tuple.
     type RankedRow = (String, serde_json::Value, i64, i64, Option<String>, f64);
+    let mut tx = pool.begin().await?;
+    if let Some(limit) = ann_limit {
+        set_hnsw_scan(&mut tx, limit).await?;
+    }
     let mut rows: Vec<RankedRow> = if snippet {
         let mut query = sqlx::query_as::<_, (String, serde_json::Value, i64, i64, String, f64)>(
             sqlx::AssertSqlSafe(sql),
@@ -1140,7 +1166,7 @@ pub(crate) async fn execute_ranked_paginated(
             };
         }
         query
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .map(|(id, doc, created_at, version, snip, rank)| {
@@ -1160,12 +1186,14 @@ pub(crate) async fn execute_ranked_paginated(
             };
         }
         query
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .map(|(id, doc, created_at, version, rank)| (id, doc, created_at, version, None, rank))
             .collect()
     };
+
+    tx.commit().await?;
 
     let has_next = rows.len() > num_items as usize;
     if has_next {

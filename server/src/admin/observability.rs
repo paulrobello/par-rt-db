@@ -531,8 +531,13 @@ pub(super) async fn admin_explain(
             let ph = format!("${}", i + 1);
             explain_sql = explain_sql.replacen(&ph, &literal, 1);
         }
+        let mut tx = state.pool.begin().await?;
+        // The plan must run under the scan settings the query itself gets.
+        if let Some(vs) = &body.query.vector_search {
+            crate::query::set_hnsw_scan(&mut tx, vs.limit).await?;
+        }
         let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain_sql))
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "explain analyze failed");

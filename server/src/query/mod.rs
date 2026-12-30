@@ -49,6 +49,7 @@ pub use crate::dsl::{
 };
 // ARC-203: the compile/execute surface that used to live in this single file.
 pub(crate) use filter::{compile_filter, compile_filter_literal, compile_scan_where};
+pub(crate) use search::set_hnsw_scan;
 pub use terminals::{CompiledQuery, compile_query};
 
 /// Hard cap on rows returned by a single query, whether via an explicit
@@ -348,16 +349,23 @@ pub async fn execute_query(
                 // size is re-derived here — the same re-derive `snippet` above
                 // and the `paginate` arm below already use.
                 match ranked_page_size(q) {
-                    Some(num_items) => execute_ranked_paginated(cq, pool, num_items, snippet).await,
+                    Some(num_items) => {
+                        execute_ranked_paginated(cq, pool, num_items, snippet, None).await
+                    }
                     None => execute_search(cq, pool, snippet).await,
                 }
             }
-            "vectorSearch" => match ranked_page_size(q) {
-                Some(num_items) => execute_ranked_paginated(cq, pool, num_items, false).await,
-                None => execute_vector_search(cq, pool).await,
-            },
+            "vectorSearch" => {
+                let limit = q.vector_search.as_ref().map_or(0, |v| v.limit);
+                match ranked_page_size(q) {
+                    Some(num_items) => {
+                        execute_ranked_paginated(cq, pool, num_items, false, Some(limit)).await
+                    }
+                    None => execute_vector_search(cq, pool, limit).await,
+                }
+            }
             "hybridSearch" => match ranked_page_size(q) {
-                Some(num_items) => execute_ranked_paginated(cq, pool, num_items, false).await,
+                Some(num_items) => execute_ranked_paginated(cq, pool, num_items, false, None).await,
                 None => execute_hybrid_search(cq, pool).await,
             },
             "count" => execute_count_terminal(cq, pool).await,
