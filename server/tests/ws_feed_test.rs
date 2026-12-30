@@ -308,3 +308,36 @@ async fn scope_widening_on_an_open_feed_loses_no_op() {
     let (_, seqs) = collect(&mut ws, 1).await;
     assert_eq!(seqs, vec![3]);
 }
+
+#[tokio::test]
+async fn unacked_ops_stop_at_the_window() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let _guard = crate::common::background_guard(&state);
+    let token = mint(addr, &db.0, None).await;
+    let pid = project(&state.pool, &db.0, "p1").await; // seq 1
+    items(&state.pool, &db.0, &pid, 3999).await; // seq 2..=4000
+
+    let mut ws = WsClient::connect(addr, &db.0, &token).await;
+    ws.send(&subscribe(Some(0), None, &[])).await;
+    let (_, mut seqs) = collect(&mut ws, 2000).await;
+    assert_eq!(seqs.len(), 2000);
+    if let Some(extra) = ws.recv_timeout(Duration::from_secs(5)).await {
+        let ServerMessage::FeedEvents { ops, .. } = extra else {
+            panic!("unexpected frame while paused: {extra:?}");
+        };
+        panic!("{} more ops with 2000 unacked", ops.len());
+    }
+
+    while seqs.len() < 4000 {
+        ws.send(&ClientMessage::FeedAck {
+            feed_id: "f1".to_string(),
+            seq: *seqs.last().expect("ops"),
+        })
+        .await;
+        let (_, more) = collect(&mut ws, 1).await;
+        seqs.extend(more);
+    }
+    assert_eq!(seqs, (1..=4000).collect::<Vec<i64>>());
+}

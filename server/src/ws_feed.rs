@@ -184,25 +184,25 @@ async fn stream(
         )));
     }
     let base = cursor;
-    let mut sent_through = cursor;
     let mut confirmed = false;
-    // `(last seq, bytes)` of each unacked frame.
-    let mut in_flight: VecDeque<(i64, usize)> = VecDeque::new();
+    // `(last seq, bytes, op count)` of each unacked frame.
+    let mut in_flight: VecDeque<(i64, usize, i64)> = VecDeque::new();
     loop {
         // Backpressure: wait for the consumer to ack before sending more.
-        loop {
+        let unacked = loop {
             let acked = (*ack_rx.borrow()).max(base);
-            while in_flight.front().is_some_and(|(seq, _)| *seq <= acked) {
+            while in_flight.front().is_some_and(|(seq, ..)| *seq <= acked) {
                 in_flight.pop_front();
             }
-            let bytes: usize = in_flight.iter().map(|(_, bytes)| bytes).sum();
-            if sent_through - acked <= WINDOW && bytes < WINDOW_BYTES {
-                break;
+            let bytes: usize = in_flight.iter().map(|(_, bytes, _)| bytes).sum();
+            let ops: i64 = in_flight.iter().map(|(.., ops)| ops).sum();
+            if ops < WINDOW && bytes < WINDOW_BYTES {
+                break ops;
             }
             if ack_rx.changed().await.is_err() {
                 return Ok(());
             }
-        }
+        };
         authorize(&state.pool, principal, db).await?;
         // Read BEFORE the page: every op <= head_now is then visible to the
         // page read, so a consumer may treat `head` as a safe resume cursor
@@ -215,7 +215,8 @@ async fn stream(
                 more: false,
             }
         } else {
-            change_log::read_page_tables(&state.pool, db, cursor, &effective, BATCH, FRAME_BYTES)
+            let limit = BATCH.min(WINDOW - unacked);
+            change_log::read_page_tables(&state.pool, db, cursor, &effective, limit, FRAME_BYTES)
                 .await?
         };
         if let Some(min) = page.min_seq
@@ -269,9 +270,10 @@ async fn stream(
                 ops,
                 head: last.map_or(head_now.seq, |seq| head_now.seq.max(seq)),
             };
-            if let Some(op) = ops_last {
-                sent_through = op;
-                in_flight.push_back((op, bytes));
+            if let ServerMessage::FeedEvents { ops, .. } = &frame
+                && let Some(op) = ops_last
+            {
+                in_flight.push_back((op, bytes, ops.len() as i64));
             }
             if !out_tx.send(frame) {
                 return Ok(());
