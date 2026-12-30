@@ -56,30 +56,32 @@ def _test_schema(*, vector: bool = False) -> Any:
         .table(
             "items",
             lambda tb: (
-                tb.field("name", t.string())
-                .field("status", t.string())
-                .field("order", t.number())
-                .field("note", t.optional(t.string()))
-                .index("by_name", ["name"])
-                .index("by_status", ["status"])
-                .index("by_status_and_order", ["status", "order"])
-                # Not in the Rust/TS `items` fixtures — the search-terminal
-                # tests need a real search surface (the shared prologue rejects
-                # btree names for both modes, as the server does).
-                .search_index("search_name", ["name"])
-            )
-            if not vector
-            else (
-                tb.field("name", t.string())
-                .field("status", t.string())
-                .field("order", t.number())
-                .field("note", t.optional(t.string()))
-                .field("embedding", t.optional(t.vector(2)))
-                .index("by_name", ["name"])
-                .index("by_status", ["status"])
-                .index("by_status_and_order", ["status", "order"])
-                .search_index("search_name", ["name"])
-                .vector_index("vec", "embedding", 2)
+                (
+                    tb.field("name", t.string())
+                    .field("status", t.string())
+                    .field("order", t.number())
+                    .field("note", t.optional(t.string()))
+                    .index("by_name", ["name"])
+                    .index("by_status", ["status"])
+                    .index("by_status_and_order", ["status", "order"])
+                    # Not in the Rust/TS `items` fixtures — the search-terminal
+                    # tests need a real search surface (the shared prologue rejects
+                    # btree names for both modes, as the server does).
+                    .search_index("search_name", ["name"])
+                )
+                if not vector
+                else (
+                    tb.field("name", t.string())
+                    .field("status", t.string())
+                    .field("order", t.number())
+                    .field("note", t.optional(t.string()))
+                    .field("embedding", t.optional(t.vector(2)))
+                    .index("by_name", ["name"])
+                    .index("by_status", ["status"])
+                    .index("by_status_and_order", ["status", "order"])
+                    .search_index("search_name", ["name"])
+                    .vector_index("vec", "embedding", 2)
+                )
             ),
         )
         .build()
