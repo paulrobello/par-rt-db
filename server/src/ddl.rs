@@ -757,9 +757,9 @@ async fn prepare_push(
 
 /// The DDL transaction shared by both push entry points — advisory extension
 /// lock, additive apply, `meta` upsert — in one committed transaction.
-/// `lock_timeout` pins a transaction-scoped cap on lock waits on the gated
-/// path (see `schema_gate::DDL_LOCK_TIMEOUT`); `None` preserves the ungated
-/// behavior unchanged. `quiesce_generation` fences the transaction against
+/// A `gate` pins a transaction-scoped cap on lock waits
+/// (`schema_gate::DDL_LOCK_TIMEOUT`) and fences the transaction against other
+/// replicas' backups; `None` preserves the ungated behavior unchanged. `quiesce_generation` fences the transaction against
 /// quiesce; `None` leaves it unfenced.
 async fn execute_push(
     pool: &PgPool,
@@ -767,18 +767,21 @@ async fn execute_push(
     schema: SchemaDef,
     previous: Option<SchemaDef>,
     rerun: std::collections::BTreeSet<String>,
-    lock_timeout: Option<std::time::Duration>,
+    gate: Option<&crate::schema_gate::SchemaGate>,
     quiesce_generation: Option<i64>,
 ) -> Result<(SchemaDef, std::collections::BTreeSet<String>), RtDbError> {
     let mut tx = pool.begin().await?;
     // Const-derived literal, never client input. The `s` suffix is
     // required: a bare number is milliseconds in Postgres time GUCs.
-    let set_lock_timeout =
-        lock_timeout.map(|t| format!("SET LOCAL lock_timeout = '{}s'", t.as_secs()));
+    let set_lock_timeout = gate.map(|_| crate::schema_gate::set_local_lock_timeout_sql());
     if let Some(sql) = &set_lock_timeout {
         sqlx::query(AssertSqlSafe(sql.as_str()))
             .execute(&mut *tx)
             .await?;
+    }
+
+    if let Some(gate) = gate {
+        gate.fence_ddl(&mut tx).await?;
     }
 
     // Lock order: EXTENSION_LOCK_KEY, then the quiesce key. Database create
@@ -1026,6 +1029,9 @@ impl ImportPush {
             Some(gate) => Some(gate.begin_ddl().await?),
             None => None,
         };
+        if let Some(gate) = gate {
+            gate.fence_ddl(tx).await?;
+        }
         sqlx::query(AssertSqlSafe(
             crate::schema_gate::set_local_lock_timeout_sql(),
         ))
@@ -1064,6 +1070,9 @@ pub(crate) async fn prepare_import_push(
         drop(gate.begin_ddl().await?);
     }
     let mut tx = pool.begin().await?;
+    if let Some(gate) = gate {
+        gate.fence_ddl(&mut tx).await?;
+    }
     ensure_extensions(&mut tx).await?;
     tx.commit().await?;
     Ok(ImportPush {
@@ -1136,7 +1145,7 @@ pub(crate) async fn push_schema_gated(
                 schema,
                 previous,
                 rerun,
-                Some(crate::schema_gate::DDL_LOCK_TIMEOUT),
+                Some(gate),
                 Some(generation),
             )
             .await?;

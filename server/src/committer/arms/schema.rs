@@ -102,6 +102,7 @@ pub(in crate::committer) async fn handle_restore_schema(
     // transaction-scoped lock_timeout, same as push/migrate.
     let _ddl_permit = ctx.schema_gate.begin_ddl().await?;
     let mut tx = ctx.pool.begin().await?;
+    ctx.schema_gate.fence_ddl(&mut tx).await?;
     // Before the DDL timeout: the fence leaves `lock_timeout` at its default.
     crate::txn::lock_quiesce_fenced(&mut tx, &ctx.db, generation, true).await?;
     sqlx::query(sqlx::AssertSqlSafe(

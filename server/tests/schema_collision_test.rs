@@ -26,7 +26,8 @@ use crate::common::{
     TestDb, admin_get, admin_post, connect_and_bootstrap_pooled, spawn_app, test_config, test_hot,
     test_state, wrap_test_db,
 };
-use rtdb_server::schema_gate::MAX_CONCURRENT_SCHEMA_DDL;
+use rtdb_server::error::ErrorCode;
+use rtdb_server::schema_gate::{MAX_CONCURRENT_SCHEMA_DDL, SchemaGate};
 use rtdb_server::{AppState, db, ddl};
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -408,4 +409,106 @@ async fn backup_window_defers_changed_pushes_only() -> anyhow::Result<()> {
     let resp = push_via_api(addr, &db, collision_schema(true)).await;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     Ok(())
+}
+
+// ---- the backup window and DDL exclude each other across replicas ----
+
+/// A database of its own, since the gate's advisory keys are per database.
+async fn gate_database() -> (sqlx::PgPool, sqlx::PgPool, String) {
+    let admin = test_state().await.pool.clone();
+    let name = format!("gate_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        .execute(&admin)
+        .await
+        .expect("create gate database");
+    let options = (*admin.connect_options()).clone().database(&name);
+    let pool = sqlx::PgPool::connect_with(options)
+        .await
+        .expect("connect gate database");
+    (admin, pool, name)
+}
+
+async fn drop_gate_database(admin: &sqlx::PgPool, pool: sqlx::PgPool, name: &str) {
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE \"{name}\" WITH (FORCE)"
+    )))
+    .execute(admin)
+    .await
+    .expect("drop gate database");
+}
+
+/// Whether one DDL transaction is admitted on `gate` right now.
+async fn ddl_admitted(
+    gate: &SchemaGate,
+    pool: &sqlx::PgPool,
+) -> Result<(), rtdb_server::error::RtDbError> {
+    let mut tx = pool.begin().await.expect("begin");
+    gate.fence_ddl(&mut tx).await
+}
+
+#[tokio::test]
+async fn a_dump_on_one_replica_defers_ddl_on_another() {
+    let (admin, pool, name) = gate_database().await;
+    let dumper = Arc::new(SchemaGate::for_replicas(&pool));
+    let owner = SchemaGate::for_replicas(&pool);
+
+    let hold = dumper.begin_backup().await;
+    let err = ddl_admitted(&owner, &pool)
+        .await
+        .expect_err("DDL during another replica's dump");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(
+        err.message.contains("backup is in flight"),
+        "{}",
+        err.message
+    );
+    // A second replica on the same schedule dumps alongside, not after.
+    let second = Arc::new(SchemaGate::for_replicas(&pool));
+    let both = tokio::time::timeout(Duration::from_secs(60), second.begin_backup())
+        .await
+        .expect("two dumps overlap");
+
+    drop(both);
+    drop(hold);
+    let admitted = crate::common::wait_until(Duration::from_secs(60), || async {
+        ddl_admitted(&owner, &pool).await.is_ok()
+    })
+    .await;
+    assert!(admitted, "DDL is admitted again after the dumps");
+    drop_gate_database(&admin, pool, &name).await;
+}
+
+#[tokio::test]
+async fn open_ddl_on_one_replica_delays_a_dump_on_another() {
+    let (admin, pool, name) = gate_database().await;
+    let dumper = Arc::new(SchemaGate::for_replicas(&pool));
+    let owner = SchemaGate::for_replicas(&pool);
+
+    let mut ddl = pool.begin().await.expect("begin");
+    owner.fence_ddl(&mut ddl).await.expect("DDL admitted");
+    let dump = tokio::spawn(async move { dumper.begin_backup().await });
+    let waiting = crate::common::wait_until(Duration::from_secs(60), || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+             WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("pg_locks")
+    })
+    .await;
+    assert!(waiting, "the dump waits for the open DDL");
+    assert!(!dump.is_finished());
+    ddl_admitted(&owner, &pool)
+        .await
+        .expect_err("no new DDL while a dump waits");
+
+    ddl.commit().await.expect("commit");
+    let hold = tokio::time::timeout(Duration::from_secs(60), dump)
+        .await
+        .expect("the dump starts once the DDL ends")
+        .expect("join");
+    drop(hold);
+    drop_gate_database(&admin, pool, &name).await;
 }
