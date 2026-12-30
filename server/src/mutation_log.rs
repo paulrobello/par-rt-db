@@ -179,7 +179,7 @@ pub async fn run_cleanup(
                 // The change-feed trim rides this loop (same lifecycle, same
                 // idle-backoff economics); the max-rows value is read live so
                 // a `PATCH /admin/config` takes effect on the next sweep.
-                let max_rows = hot.load().change_log_max_rows as i64;
+                let max_rows = retention_rows(hot.load().change_log_max_rows);
                 let trimmed = match crate::change_log::trim_expired(&pool, &db, max_rows).await {
                     Ok(n) => n,
                     Err(err) => {
@@ -219,6 +219,12 @@ pub async fn run_cleanup(
             }
         }
     }
+}
+
+/// The change-log row cap as the trim's `bigint`, saturating: a wrapped
+/// negative cap would delete the whole log.
+pub fn retention_rows(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
 }
 
 /// How often `run_cleanup` sweeps expired dedup rows for one database.

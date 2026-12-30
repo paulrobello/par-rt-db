@@ -514,3 +514,11 @@ async fn a_huge_ttl_keeps_the_entry() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A retention above `i64::MAX` must not wrap negative and empty the log.
+#[tokio::test]
+async fn a_huge_change_log_retention_keeps_the_log() {
+    assert_eq!(mutation_log::retention_rows(usize::MAX), i64::MAX);
+    assert_eq!(mutation_log::retention_rows(100_000), 100_000);
+    assert_eq!(mutation_log::retention_rows(0), 0);
+}
