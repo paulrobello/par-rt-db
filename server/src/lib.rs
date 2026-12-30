@@ -118,6 +118,7 @@ use tower_http::trace::TraceLayer;
 pub struct BackgroundTasks {
     pub token: CancellationToken,
     handles: Mutex<Vec<JoinHandle<()>>>,
+    graceful: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl BackgroundTasks {
@@ -125,6 +126,7 @@ impl BackgroundTasks {
         Self {
             token: CancellationToken::new(),
             handles: Mutex::new(Vec::new()),
+            graceful: Mutex::new(Vec::new()),
         }
     }
 
@@ -153,6 +155,16 @@ impl BackgroundTasks {
     /// still have it stopped by `cancel`/`shutdown`.
     pub fn track(&self, handle: JoinHandle<()>) {
         self.push(handle);
+    }
+
+    /// Track a task that watches `token` itself and still has work to do once
+    /// it is cancelled. [`Self::cancel`] does not abort it; [`Self::shutdown`]
+    /// waits for it like the others.
+    pub fn track_graceful(&self, handle: JoinHandle<()>) {
+        self.graceful
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
     }
 
     fn push(&self, handle: JoinHandle<()>) {
@@ -184,12 +196,13 @@ impl BackgroundTasks {
     /// one wedged in a non-cancellable await (e.g. a stuck Postgres call).
     pub async fn shutdown(&self, timeout: Duration) {
         self.cancel();
-        let handles: Vec<_> = self
+        let mut handles: Vec<_> = self
             .handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect();
+        handles.append(&mut self.graceful.lock().unwrap_or_else(|e| e.into_inner()));
         let n = handles.len();
         if n == 0 {
             return;
@@ -831,6 +844,21 @@ fn redacted_request_uri(uri: &axum::http::Uri) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod lib_tests {
+    #[tokio::test]
+    async fn shutdown_waits_for_a_graceful_task_without_aborting_it() {
+        let tasks = super::BackgroundTasks::new();
+        let token = tasks.token.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        tasks.track_graceful(tokio::spawn(async move {
+            token.cancelled().await;
+            tokio::task::yield_now().await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        tasks.shutdown(std::time::Duration::from_secs(60)).await;
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     use super::*;
     use axum::http::Uri;
 
