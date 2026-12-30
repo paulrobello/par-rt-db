@@ -692,8 +692,8 @@ private func executeQueryUnprojected(
         )
     }
 
-    if query.hybridSearch != nil {
-        return try executeHybridSearchTerminal(query, eq: eq, hasRange: hasRange)
+    if let hybrid = query.hybridSearch {
+        return try executeHybridSearchTerminal(query, text: hybrid.query, eq: eq, hasRange: hasRange)
     }
 
     if let search = query.search {
@@ -1064,11 +1064,30 @@ private func executeVectorSearchTerminal(
 
 // swiftlint:enable function_parameter_count
 
+/// The text checks `search` and `hybridSearch` share; `terminal` opens the
+/// message.
+private func validateQueryText(_ terminal: String, _ text: String) throws {
+    if text.trimmingCharacters(in: .whitespaces).isEmpty {
+        throw RtDbError(code: .badRequest, message: "\(terminal) query text must not be empty")
+    }
+    // SEC-007: mirrors server `MAX_SEARCH_QUERY_BYTES` (UTF-8 bytes).
+    if text.utf8.count > InMemoryLimits.maxSearchQueryBytes {
+        throw RtDbError(
+            code: .badRequest,
+            message: "\(terminal) query text must be at most \(InMemoryLimits.maxSearchQueryBytes) bytes"
+        )
+    }
+    // Postgres text cannot carry U+0000 (RT-012).
+    if text.contains("\u{0000}") {
+        throw RtDbError(code: .badRequest, message: "\(terminal) query text must not contain NUL (U+0000)")
+    }
+}
+
 /// `hybridSearch` terminal (query.ts `executeHybridSearchTerminal`): the
 /// in-memory engine returns an empty result (no ts_rank + vector distance
 /// fusion) rather than silently misranking.
 private func executeHybridSearchTerminal(
-    _ query: Query, eq: [JSONValue], hasRange: Bool
+    _ query: Query, text: String, eq: [JSONValue], hasRange: Bool
 ) throws -> JSONValue {
     let combined = query.index != nil || !eq.isEmpty || hasRange || query.order != nil
         || query.unique || query.first || query.count || query.distinct
@@ -1080,6 +1099,7 @@ private func executeHybridSearchTerminal(
             message: "hybridSearch cannot be combined with any other terminal"
         )
     }
+    try validateQueryText("hybridSearch", text)
     // ENH-030: `paginate` composes, but there is nothing to page — this engine
     // fuses no ranking, so every page of an empty result is an empty page, and
     // an empty page is by definition the last one (no `nextCursor`).
@@ -1112,23 +1132,7 @@ private func executeSearchTerminal(
                 + "first, count, distinct, aggregate, filter, or vector search"
         )
     }
-    if search.query.trimmingCharacters(in: .whitespaces).isEmpty {
-        throw RtDbError(code: .badRequest, message: "search query text must not be empty")
-    }
-    // SEC-007: bound the text handed to the search engine before any
-    // compilation work happens. Mirrors server `MAX_SEARCH_QUERY_BYTES`,
-    // capping the UTF-8 byte length (not the character count).
-    if search.query.utf8.count > InMemoryLimits.maxSearchQueryBytes {
-        throw RtDbError(
-            code: .badRequest,
-            message: "search query text must be at most \(InMemoryLimits.maxSearchQueryBytes) bytes"
-        )
-    }
-    // Postgres text cannot carry U+0000; reject before the text reaches a
-    // bind (adversarial round 1 RT-012).
-    if search.query.contains("\u{0000}") {
-        throw RtDbError(code: .badRequest, message: "search query text must not contain NUL (U+0000)")
-    }
+    try validateQueryText("search", search.query)
     guard let searchDef = (tableDef.indexes ?? []).first(where: {
         $0.name == search.index && $0.search
     }) else {

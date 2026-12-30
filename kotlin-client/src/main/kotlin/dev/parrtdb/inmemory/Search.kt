@@ -172,11 +172,16 @@ private fun allDocs(s: Store, table: String): List<JsonObject> = collectAllLocke
 
 private class ScoredRow(val score: Double, val createdAt: Long, val id: String, val doc: JsonObject)
 
+/** The text checks `search` and `hybridSearch` share; [terminal] opens the message. */
+private fun validateQueryText(terminal: String, text: String) {
+    if (text.trim { isSpace(it) }.isEmpty()) throw bad("$terminal query text must not be empty")
+    if (byteLen(text) > maxSearchQueryBytes) throw bad("$terminal query text must be at most $maxSearchQueryBytes bytes")
+    // Postgres text cannot carry U+0000 (RT-012).
+    if (containsNUL(text)) throw bad("$terminal query text must not contain NUL (U+0000)")
+}
+
 internal fun executeSearchTerminal(s: Store, q: Query, search: SearchQuery, table: TableDef): JsonElement {
-    if (search.query.trim { isSpace(it) }.isEmpty()) throw bad("search query text must not be empty")
-    if (byteLen(search.query) > maxSearchQueryBytes) throw bad("search query text must be at most $maxSearchQueryBytes bytes")
-    // Postgres text cannot carry U+0000; reject before the text reaches a bind (RT-012).
-    if (containsNUL(search.query)) throw bad("search query text must not contain NUL (U+0000)")
+    validateQueryText("search", search.query)
     val indexDef =
         table.indexes.firstOrNull { it.name == search.index && it.search } ?: throw bad("search index '${search.index}' not found")
     if (search.mode == SearchMode.Trgm && !indexDef.trgm) {
@@ -259,6 +264,7 @@ internal fun executeVectorSearchTerminal(s: Store, q: Query, vector: VectorSearc
 
 /** Over-approximates the fused rank; a paginated hybrid returns an empty page. */
 internal fun executeHybridSearchTerminal(s: Store, q: Query, hybrid: HybridSearchQuery): JsonElement {
+    validateQueryText("hybridSearch", hybrid.query)
     q.paginate?.let { return paginateRanked(it, emptyList(), true) }
     return JsonArray(allDocs(s, q.table).take(hybrid.limit.coerceAtLeast(0)))
 }

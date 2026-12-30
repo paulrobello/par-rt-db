@@ -651,6 +651,24 @@ def _int64_group_key(pg: _PgType, value: Any) -> Any:
     return value
 
 
+def _validate_query_text(terminal: str, text: str) -> None:
+    """The text checks ``search`` and ``hybridSearch`` share; ``terminal``
+    opens the message."""
+    if not text.strip():
+        raise RtDbError(ErrorCode.BAD_REQUEST, f"{terminal} query text must not be empty")
+    # SEC-007: mirrors server ``query/search.rs::MAX_SEARCH_QUERY_BYTES``.
+    if len(text.encode("utf-8")) > MAX_SEARCH_QUERY_BYTES:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"{terminal} query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes",
+        )
+    # Postgres text cannot carry U+0000 (RT-012).
+    if "\x00" in text:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST, f"{terminal} query text must not contain NUL (U+0000)"
+        )
+
+
 def _dir_order(o: int, direction: str) -> int:
     return o if direction == "asc" else -o
 
@@ -1270,21 +1288,7 @@ class _QueryEngine(_Core):
         # resolution (a btree name is not a search surface), then the
         # snippet+trgm rejection (a snippet needs a tsquery tree to highlight),
         # then filter shape.
-        if not q.search.query.strip():
-            raise RtDbError(ErrorCode.BAD_REQUEST, "search query text must not be empty")
-        # SEC-007: mirrors server `query/search.rs::MAX_SEARCH_QUERY_BYTES`;
-        # the cap is on UTF-8 byte length, not code-point count.
-        if len(q.search.query.encode("utf-8")) > MAX_SEARCH_QUERY_BYTES:
-            raise RtDbError(
-                ErrorCode.BAD_REQUEST,
-                f"search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes",
-            )
-        # Postgres text cannot carry U+0000; reject before the text reaches a
-        # bind (RT-012).
-        if "\x00" in q.search.query:
-            raise RtDbError(
-                ErrorCode.BAD_REQUEST, "search query text must not contain NUL (U+0000)"
-            )
+        _validate_query_text("search", q.search.query)
         search_def = next(
             (i for i in table_def.indexes if i.name == q.search.index and i.search), None
         )
@@ -1508,6 +1512,7 @@ class _QueryEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 "hybridSearch cannot be combined with any other terminal",
             )
+        _validate_query_text("hybridSearch", q.hybrid_search.query)
         if q.paginate is not None:
             # ENH-030: RRF ranking is not modeled, so the unpaginated stub has
             # no rows — a paginated hybridSearch is therefore an empty PAGE

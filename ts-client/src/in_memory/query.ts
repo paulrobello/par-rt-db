@@ -600,7 +600,7 @@ function executeUnprojected(
   }
 
   if (q.hybridSearch !== undefined) {
-    return executeHybridSearchTerminal(q, eq, hasRange);
+    return executeHybridSearchTerminal(q, q.hybridSearch.query, eq, hasRange);
   }
 
   if (q.search !== undefined) {
@@ -968,9 +968,32 @@ function executeVectorSearchTerminal(
   return pool.map((row) => row.doc);
 }
 
+/** The text checks `search` and `hybridSearch` share; `terminal` opens the
+ *  message. */
+function validateQueryText(terminal: string, text: string): void {
+  if (text.trim() === "") {
+    throw new RtDbError("BAD_REQUEST", `${terminal} query text must not be empty`);
+  }
+  if (new TextEncoder().encode(text).length > MAX_SEARCH_QUERY_BYTES) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `${terminal} query text must be at most ${MAX_SEARCH_QUERY_BYTES} bytes`,
+    );
+  }
+  // Postgres text cannot carry U+0000 (RT-012).
+  if (text.includes("\u0000")) {
+    throw new RtDbError("BAD_REQUEST", `${terminal} query text must not contain NUL (U+0000)`);
+  }
+}
+
 /** `hybridSearch` terminal: in-memory returns an empty result (no ts_rank +
  *  vector distance fusion). */
-function executeHybridSearchTerminal(q: QueryJson, eq: unknown[], hasRange: boolean): unknown {
+function executeHybridSearchTerminal(
+  q: QueryJson,
+  text: string,
+  eq: unknown[],
+  hasRange: boolean,
+): unknown {
   if (
     q.index !== undefined ||
     eq.length > 0 ||
@@ -988,6 +1011,7 @@ function executeHybridSearchTerminal(q: QueryJson, eq: unknown[], hasRange: bool
   ) {
     throw new RtDbError("BAD_REQUEST", "hybridSearch cannot be combined with any other terminal");
   }
+  validateQueryText("hybridSearch", text);
   // No in-memory hybrid ranking; return an empty result rather than silently
   // misranking by falling through to the collect path.
   if (q.paginate !== undefined) {
@@ -1080,20 +1104,7 @@ interface SearchPlan {
 function planSearch(q: QueryJson, tableDef: TableJson): SearchPlan {
   // biome-ignore lint/style/noNonNullAssertion: dispatcher only calls this under q.search !== undefined
   const search = q.search!;
-  if (search.query.trim().length === 0) {
-    throw new RtDbError("BAD_REQUEST", "search query text must not be empty");
-  }
-  if (new TextEncoder().encode(search.query).length > MAX_SEARCH_QUERY_BYTES) {
-    throw new RtDbError(
-      "BAD_REQUEST",
-      `search query text must be at most ${MAX_SEARCH_QUERY_BYTES} bytes`,
-    );
-  }
-  // Postgres text cannot carry U+0000; reject before the text reaches a bind
-  // (RT-012).
-  if (search.query.includes("\u0000")) {
-    throw new RtDbError("BAD_REQUEST", "search query text must not contain NUL (U+0000)");
-  }
+  validateQueryText("search", search.query);
   const searchDef = tableDef.indexes?.find((i) => i.name === search.index && i.search);
   if (!searchDef) {
     throw new RtDbError("BAD_REQUEST", `search index '${search.index}' not found`);
