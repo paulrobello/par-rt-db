@@ -940,3 +940,42 @@ async fn share_read_stays_generic_when_db_deleted() -> anyhow::Result<()> {
     assert_generic(reqwest::get(format!("http://{addr}/share/{share}/signed-url")).await?).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn read_only_token_can_neither_mint_nor_revoke() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let body: serde_json::Value = admin_post(
+        addr,
+        "/admin/mint-token",
+        json!({"db": &db, "name": "ro", "readOnly": true}),
+    )
+    .await
+    .json()
+    .await?;
+    let read_only = body["token"].as_str().expect("token");
+    let id = insert_project(addr, &db, &token, "ro").await;
+    let target = json!({"table": "projects", "id": id});
+    let grant = mint_grant(addr, &db, &token, target.clone()).await;
+    let share = grant["token"].as_str().expect("token");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/db/{}/share-grants", db.as_str());
+    let mint = client
+        .post(&base)
+        .bearer_auth(read_only)
+        .json(&target)
+        .send()
+        .await?;
+    assert_eq!(mint.status(), 403, "mint");
+    let revoke = client
+        .delete(format!("{base}/{share}"))
+        .bearer_auth(read_only)
+        .send()
+        .await?;
+    assert_eq!(revoke.status(), 403, "revoke");
+    assert_eq!(grant_count(&state, &db).await, 1, "the grant stays");
+    Ok(())
+}

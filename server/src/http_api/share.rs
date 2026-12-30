@@ -318,6 +318,9 @@ pub(crate) async fn mint_share_grant_handler(
     ApiJson(body): ApiJson<ShareGrantRequest>,
 ) -> Result<Json<ShareGrantResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
     check_http_rate_limits(&state, &principal, &db, 1).await?;
     if !state.config.storage.share_grants_enabled {
         return Err(RtDbError::forbidden(
@@ -406,6 +409,9 @@ pub(crate) async fn revoke_share_grant_handler(
     ApiPath((db, token)): ApiPath<(String, String)>,
 ) -> Result<Json<crate::http_api::storage::OkResponse>, RtDbError> {
     let principal = authed(&state, &headers, &db).await?;
+    if principal.is_read_only() {
+        return Err(RtDbError::forbidden("read-only token cannot mutate"));
+    }
     check_http_rate_limits(&state, &principal, &db, 1).await?;
     if !state.config.storage.share_grants_enabled {
         return Err(RtDbError::forbidden(
