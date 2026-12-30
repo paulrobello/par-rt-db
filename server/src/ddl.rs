@@ -1638,12 +1638,12 @@ async fn backfill_ttl_default(
     pg_schema_name: &str,
     table_name: &str,
     new: &TableDef,
-) -> Result<(), RtDbError> {
+) -> Result<Vec<String>, RtDbError> {
     let Some(ttl) = &new.ttl else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let Some(d) = ttl.default_duration_ms else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let table_ident = pg_table(table_name);
     let col = pg_col(&ttl.field);
@@ -1656,16 +1656,16 @@ async fn backfill_ttl_default(
     } else {
         ""
     };
-    sqlx::query(AssertSqlSafe(format!(
+    let filled = sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
          SET \"{col}\" = {expiry}, \
              doc = doc || jsonb_build_object('{field}', ({expiry}){cast}) \
-         WHERE \"{col}\" IS NULL"
+         WHERE \"{col}\" IS NULL RETURNING id"
     )))
     .bind(d)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(())
+    Ok(filled)
 }
 
 /// Reads hide soft-deleted rows only while the schema declares `softDelete`,
@@ -1702,11 +1702,10 @@ async fn reject_revealing_deleted_rows(
 /// NEW tables/columns/indexes (in `schema` but not `previous`) are created.
 /// Runs inside the caller's transaction. No `meta` upsert — the caller owns
 /// that. Orchestrates the per-table create/alter, computed backfill, sequence,
-/// index, and TTL-backfill steps in the order the table must see them: columns
-/// before computed backfill (a computed expr may read a just-added column),
-/// computed backfill before indexes (a new index builds over final values),
-/// indexes before the TTL backfill (order-independent, kept last to match the
-/// pre-decomposition behavior).
+/// TTL-backfill, and index steps in the order the table must see them: columns
+/// first, then the TTL backfill, then the computed backfill (a computed expr
+/// may read a just-added column or the ttl field, as on an insert), and both
+/// backfills before indexes (a new index builds over final values).
 async fn apply_schema_additive(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
@@ -1732,6 +1731,19 @@ async fn apply_schema_additive(
             }
         }
 
+        let filled = backfill_ttl_default(tx, pg_schema_name, table_name, new_table).await?;
+        if let Some(ttl) = &new_table.ttl {
+            // Unchanged computed entries over the ttl field are stale too.
+            crate::migrate::restamp_computed_reading(
+                tx,
+                pg_schema_name,
+                table_name,
+                schema,
+                &ttl.field,
+                &filled,
+            )
+            .await?;
+        }
         backfill_computed(tx, pg_schema_name, table_name, schema, old_table, new_table).await?;
 
         // Auto-increment sequence: created (and repositioned past any stored
@@ -1742,8 +1754,6 @@ async fn apply_schema_additive(
         apply_sequence(tx, pg_schema_name, table_name, old_table, new_table).await?;
 
         create_indexes(tx, pg_schema_name, table_name, old_table, new_table).await?;
-
-        backfill_ttl_default(tx, pg_schema_name, table_name, new_table).await?;
     }
     Ok(())
 }
