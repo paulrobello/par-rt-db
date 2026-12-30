@@ -111,16 +111,33 @@ pub(crate) fn compile_filter(
     validate_filter_expr_fields(filter, table, false, allow_relative_time)
         .map_err(|e| RtDbError::bad_request(e.message))?;
     let mut binds: Vec<EqBind> = Vec::new();
-    let sql = compile_filter_node(filter, table, start_pos, &mut binds)?;
+    let sql = compile_filter_node(filter, table, start_pos, &mut binds, false)?;
     Ok((sql, binds))
 }
 
+///
+/// `null_is_false` is the authorize path's: there a null value is a principal
+/// marker the caller has no identity for, so the leaf matches nothing. In a
+/// client filter a null value stays a `BadRequest`.
 pub(crate) fn compile_filter_node(
     node: &FilterExpr,
     table: &TableDef,
     start_pos: usize,
     binds: &mut Vec<EqBind>,
+    null_is_false: bool,
 ) -> Result<String, RtDbError> {
+    if null_is_false
+        && let FilterExpr::Eq { value, .. }
+        | FilterExpr::Neq { value, .. }
+        | FilterExpr::Gt { value, .. }
+        | FilterExpr::Gte { value, .. }
+        | FilterExpr::Lt { value, .. }
+        | FilterExpr::Lte { value, .. }
+        | FilterExpr::Contains { value, .. } = node
+        && value.is_null()
+    {
+        return Ok("FALSE".to_string());
+    }
     match node {
         FilterExpr::And { exprs } | FilterExpr::Or { exprs } => {
             if exprs.is_empty() {
@@ -140,15 +157,21 @@ pub(crate) fn compile_filter_node(
             };
             let mut parts: Vec<String> = Vec::with_capacity(exprs.len());
             for expr in exprs {
-                parts.push(compile_filter_node(expr, table, start_pos, binds)?);
+                parts.push(compile_filter_node(
+                    expr,
+                    table,
+                    start_pos,
+                    binds,
+                    null_is_false,
+                )?);
             }
             Ok(format!("({})", parts.join(joiner)))
         }
         FilterExpr::Eq { field, value } => {
-            compile_comparison(field, "=", value, table, start_pos, binds)
+            compile_equality(field, "=", value, table, start_pos, binds)
         }
         FilterExpr::Neq { field, value } => {
-            compile_comparison(field, "<>", value, table, start_pos, binds)
+            compile_equality(field, "<>", value, table, start_pos, binds)
         }
         FilterExpr::Gt { field, value } => {
             compile_comparison(field, ">", value, table, start_pos, binds)
@@ -168,18 +191,18 @@ pub(crate) fn compile_filter_node(
                     "in filter requires at least one value",
                 ));
             }
-            let (lhs, first_bind) = field_lhs_and_bind(field, &values[0], table)?;
-            let mut placeholders: Vec<String> =
-                vec![push_filter_bind(start_pos, binds, first_bind)];
-            for value in &values[1..] {
-                let (this_lhs, bind) = field_lhs_and_bind(field, value, table)?;
-                if this_lhs != lhs {
-                    return Err(RtDbError::bad_request(
-                        "in filter values must all be the same type",
-                    ));
-                }
-                placeholders.push(push_filter_bind(start_pos, binds, bind));
+            let values: Vec<&serde_json::Value> = values
+                .iter()
+                .filter(|v| !(null_is_false && v.is_null()))
+                .collect();
+            if values.is_empty() {
+                return Ok("FALSE".to_string());
             }
+            let (lhs, operands) = in_operands(field, &values, table)?;
+            let placeholders: Vec<String> = operands
+                .into_iter()
+                .map(|(bind, cast)| push_filter_bind(start_pos, binds, bind) + cast)
+                .collect();
             Ok(format!("{lhs} IN ({})", placeholders.join(", ")))
         }
         // SEC-117: wrap the inner predicate in COALESCE(..., FALSE) before
@@ -196,7 +219,7 @@ pub(crate) fn compile_filter_node(
         // TRUE = row visible — the SQL and Rust paths agree.
         FilterExpr::Not { expr } => Ok(format!(
             "NOT COALESCE(({}), FALSE)",
-            compile_filter_node(expr, table, start_pos, binds)?
+            compile_filter_node(expr, table, start_pos, binds, null_is_false)?
         )),
         FilterExpr::Contains { field, value } => {
             let lhs = jsonb_field_lhs(field, table)?;
@@ -251,7 +274,17 @@ pub(crate) fn compile_filter_literal(
     render_filter_literal_node(filter, table)
 }
 
-/// Shared body of the six comparison arms in `render_filter_literal_node`:
+fn render_equality_literal(
+    op: &str,
+    field: &str,
+    value: &serde_json::Value,
+    table: &TableDef,
+) -> Result<String, RtDbError> {
+    let (lhs, bind, cast) = equality_operands(field, value, table)?;
+    Ok(format!("{lhs} {op} {}{cast}", render_literal(&bind)))
+}
+
+/// Shared body of the four ordering arms in `render_filter_literal_node`:
 /// emits `lhs <op> <literal>`. Splitting the arms per variant (rather than an
 /// `Eq | Neq | …` OR-pattern with an inner re-match) makes adding a new
 /// comparison variant a compile error in the outer match instead of a runtime
@@ -290,8 +323,8 @@ fn render_filter_literal_node(node: &FilterExpr, table: &TableDef) -> Result<Str
                 .collect::<Result<_, _>>()?;
             Ok(format!("({})", parts.join(joiner)))
         }
-        FilterExpr::Eq { field, value } => render_comparison_literal("=", field, value, table),
-        FilterExpr::Neq { field, value } => render_comparison_literal("<>", field, value, table),
+        FilterExpr::Eq { field, value } => render_equality_literal("=", field, value, table),
+        FilterExpr::Neq { field, value } => render_equality_literal("<>", field, value, table),
         FilterExpr::Gt { field, value } => render_comparison_literal(">", field, value, table),
         FilterExpr::Gte { field, value } => render_comparison_literal(">=", field, value, table),
         FilterExpr::Lt { field, value } => render_comparison_literal("<", field, value, table),
@@ -302,17 +335,12 @@ fn render_filter_literal_node(node: &FilterExpr, table: &TableDef) -> Result<Str
                     "in filter requires at least one value",
                 ));
             }
-            let (lhs, first) = field_lhs_and_bind(field, &values[0], table)?;
-            let mut lits = vec![render_literal(&first)];
-            for value in &values[1..] {
-                let (this_lhs, bind) = field_lhs_and_bind(field, value, table)?;
-                if this_lhs != lhs {
-                    return Err(RtDbError::bad_request(
-                        "in filter values must all be the same type",
-                    ));
-                }
-                lits.push(render_literal(&bind));
-            }
+            let values: Vec<&serde_json::Value> = values.iter().collect();
+            let (lhs, operands) = in_operands(field, &values, table)?;
+            let lits: Vec<String> = operands
+                .iter()
+                .map(|(bind, cast)| render_literal(bind) + cast)
+                .collect();
             Ok(format!("{lhs} IN ({})", lits.join(", ")))
         }
         // SEC-117: COALESCE the inner predicate before negation for the same
@@ -429,6 +457,84 @@ fn older_than_lhs_and_bind(
             "field '{field}' must be a number or int64 field for olderThan"
         ))),
     }
+}
+
+/// The LHS, bind and placeholder cast of an `eq`/`neq`/`in` operand. A
+/// declared-but-unindexed field with no fixed scalar kind compares as jsonb, so
+/// values match by JSON kind and a row holding another kind is not a cast error.
+fn equality_operands(
+    field: &str,
+    value: &serde_json::Value,
+    table: &TableDef,
+) -> Result<(String, EqBind, &'static str), RtDbError> {
+    let is_indexed = table
+        .indexes
+        .iter()
+        .any(|idx| idx.fields.iter().any(|f| f == field));
+    if !is_indexed
+        && let Some(field_type) = table.fields.get(field)
+        && !matches!(
+            inner_of(field_type),
+            FieldType::String
+                | FieldType::Id { .. }
+                | FieldType::Bytes
+                | FieldType::Number
+                | FieldType::Int64
+                | FieldType::Boolean
+        )
+    {
+        validate_jsonb_comparison_value(field, field_type, value)?;
+        if value.as_str().is_some_and(|s| s.contains('\0')) {
+            return Err(RtDbError::bad_request(
+                "filter value contains NUL (U+0000), which Postgres text/jsonb cannot store",
+            ));
+        }
+        return Ok((
+            format!("NULLIF(doc->'{field}', 'null'::jsonb)"),
+            EqBind::Text(value.to_string()),
+            "::jsonb",
+        ));
+    }
+    let (lhs, bind) = field_lhs_and_bind(field, value, table)?;
+    Ok((lhs, bind, ""))
+}
+
+fn compile_equality(
+    field: &str,
+    op: &str,
+    value: &serde_json::Value,
+    table: &TableDef,
+    start_pos: usize,
+    binds: &mut Vec<EqBind>,
+) -> Result<String, RtDbError> {
+    let (lhs, bind, cast) = equality_operands(field, value, table)?;
+    let placeholder = push_filter_bind(start_pos, binds, bind);
+    Ok(format!("{lhs} {op} {placeholder}{cast}"))
+}
+
+/// The shared LHS and per-value operands of a non-empty `in` list, which must
+/// hold one kind.
+#[allow(clippy::type_complexity)]
+fn in_operands(
+    field: &str,
+    values: &[&serde_json::Value],
+    table: &TableDef,
+) -> Result<(String, Vec<(EqBind, &'static str)>), RtDbError> {
+    let mut shared_lhs = String::new();
+    let mut operands = Vec::with_capacity(values.len());
+    for value in values {
+        let (lhs, bind, cast) = equality_operands(field, value, table)?;
+        let mixed_json =
+            !cast.is_empty() && std::mem::discriminant(*value) != std::mem::discriminant(values[0]);
+        if mixed_json || (!shared_lhs.is_empty() && lhs != shared_lhs) {
+            return Err(RtDbError::bad_request(
+                "in filter values must all be the same type",
+            ));
+        }
+        shared_lhs = lhs;
+        operands.push((bind, cast));
+    }
+    Ok((shared_lhs, operands))
 }
 
 /// Compiles a binary comparison leaf into `lhs OP $pos` and pushes one typed bind.

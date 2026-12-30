@@ -6224,3 +6224,141 @@ async fn int64_cursor_number_value_is_rejected() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+async fn adv_db(schema: serde_json::Value) -> (PgPool, crate::common::TestDb, SchemaDef) {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db_name = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(schema).expect("parse schema");
+    ddl::push_schema(&state.pool, &db_name, schema.clone())
+        .await
+        .expect("push schema");
+    (state.pool.clone(), db_name, schema)
+}
+
+async fn adv_insert(
+    pool: &PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    value: serde_json::Value,
+) -> Result<(), rtdb_server::error::RtDbError> {
+    execute_txn(
+        pool,
+        db,
+        schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "a".into(),
+                doc: doc(value),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn adv_query(
+    pool: &PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    q: serde_json::Value,
+) -> Result<QueryResult, rtdb_server::error::RtDbError> {
+    let q: Query = serde_json::from_value(q).expect("parse query");
+    execute_query(pool, db, schema, &q, &PrincipalCtx::bypass(), false).await
+}
+
+// r1-sql-schema-09
+#[tokio::test]
+async fn filter_on_any_and_union_fields_compares_by_json_kind() -> anyhow::Result<()> {
+    let (pool, db, schema) = adv_db(serde_json::json!({"tables":{"a":{
+        "fields":{"n":{"type":"string"},"x":{"type":"any"},
+                  "u":{"type":"union","variants":[{"type":"string"},{"type":"number"}]}},
+        "indexes":[]}}}))
+    .await;
+    for (n, x, u) in [
+        ("num", serde_json::json!(5), serde_json::json!(5)),
+        ("text", serde_json::json!("abc"), serde_json::json!("abc")),
+        ("five", serde_json::json!("5"), serde_json::json!("5")),
+        ("bool", serde_json::json!(true), serde_json::json!(7)),
+        ("null", serde_json::json!(null), serde_json::json!(8)),
+    ] {
+        adv_insert(&pool, &db, &schema, serde_json::json!({"n":n,"x":x,"u":u})).await?;
+    }
+    for (filter, expected) in [
+        (
+            serde_json::json!({"op":"eq","field":"u","value":5}),
+            vec!["num"],
+        ),
+        (
+            serde_json::json!({"op":"eq","field":"u","value":"5"}),
+            vec!["five"],
+        ),
+        (
+            serde_json::json!({"op":"eq","field":"x","value":true}),
+            vec!["bool"],
+        ),
+        (
+            serde_json::json!({"op":"neq","field":"x","value":5}),
+            vec!["bool", "five", "text"],
+        ),
+        (
+            serde_json::json!({"op":"in","field":"x","values":["5","abc"]}),
+            vec!["five", "text"],
+        ),
+    ] {
+        let res = adv_query(
+            &pool,
+            &db,
+            &schema,
+            serde_json::json!({"table":"a","filter":filter}),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{filter}: {}", e.message))?;
+        let QueryResult::Docs(docs) = res else {
+            panic!("expected Docs");
+        };
+        let mut got: Vec<&str> = docs.iter().map(|d| d["n"].as_str().expect("n")).collect();
+        got.sort();
+        assert_eq!(got, expected, "{filter}");
+    }
+    let err = adv_query(
+        &pool,
+        &db,
+        &schema,
+        serde_json::json!({"table":"a","filter":{"op":"in","field":"x","values":["5",5]}}),
+    )
+    .await
+    .expect_err("mixed in list");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    Ok(())
+}
+
+// r1-sql-schema-09, partial-index predicate
+#[tokio::test]
+async fn partial_index_on_any_field_accepts_rows_of_another_kind() -> anyhow::Result<()> {
+    let (pool, db, schema) = adv_db(serde_json::json!({"tables":{"a":{
+        "fields":{"n":{"type":"string"},"x":{"type":"any"}},
+        "indexes":[{"name":"by_n","fields":["n"],"unique":true,
+                    "where":{"op":"eq","field":"x","value":5}}]}}}))
+    .await;
+    for x in [
+        serde_json::json!("abc"),
+        serde_json::json!("zzz"),
+        serde_json::json!(true),
+    ] {
+        adv_insert(&pool, &db, &schema, serde_json::json!({"n":"a","x":x}))
+            .await
+            .map_err(|e| anyhow::anyhow!("{x}: {}", e.message))?;
+    }
+    adv_insert(&pool, &db, &schema, serde_json::json!({"n":"a","x":5})).await?;
+    let err = adv_insert(&pool, &db, &schema, serde_json::json!({"n":"a","x":5}))
+        .await
+        .expect_err("unique among x = 5");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    Ok(())
+}

@@ -5399,3 +5399,85 @@ async fn authorize_scan_and_point_paths_agree_for_every_operator_and_type() {
         }
     }
 }
+
+#[tokio::test]
+async fn authorize_email_marker_fails_closed_for_a_user_without_email() {
+    let marker = json!({"$email":true});
+    let arms = [
+        ("eq", json!({"op":"eq","field":"mail","value":marker})),
+        ("neq", json!({"op":"neq","field":"mail","value":marker})),
+        (
+            "inlist",
+            json!({"op":"in","field":"mail","values":[marker]}),
+        ),
+        (
+            "inmixed",
+            json!({"op":"in","field":"mail","values":[marker,"y@example.test"]}),
+        ),
+        (
+            "nott",
+            json!({"op":"not","expr":{"op":"eq","field":"mail","value":marker}}),
+        ),
+    ];
+    let mut tables = serde_json::Map::new();
+    for (name, arm) in &arms {
+        tables.insert(
+            (*name).to_string(),
+            json!({"fields":{"n":{"type":"string"},"mail":{"type":"string"},"pub":{"type":"boolean"}},
+                   "indexes":[],
+                   "authorize":{"op":"or","exprs":[{"op":"eq","field":"pub","value":true},arm]}}),
+        );
+    }
+    let (pool, db, schema) = authorize_matrix_db(tables).await;
+    let state = test_state().await;
+    let ctx = user_ctx(None);
+    for (table, _) in &arms {
+        let mut rows = Vec::new();
+        for (n, mail, public) in [
+            ("public", "x@example.test", true),
+            ("private", "x@example.test", false),
+            ("listed", "y@example.test", false),
+        ] {
+            let doc = json!({"n":n,"mail":mail,"pub":public});
+            rows.push((
+                n.to_string(),
+                insert_row(&pool, &db, &schema, table, doc).await,
+            ));
+        }
+        let expected: Vec<&str> = match *table {
+            "inmixed" => vec!["listed", "public"],
+            "nott" => vec!["listed", "private", "public"],
+            _ => vec!["public"],
+        };
+        let seen = visible_on_every_path(&pool, &db, &schema, table, &rows, &ctx).await;
+        assert_eq!(seen, expected, "{table}");
+
+        let (tx, mut rx) = rtdb_server::ws::Outbound::channel(64);
+        state
+            .realtime
+            .committers
+            .subscribe(
+                &db,
+                next_conn_id(),
+                format!("q-{table}"),
+                table_query(table),
+                tx,
+                ctx.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{table}: subscribe failed: {}", e.message));
+        let frame = timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("initial push")
+            .expect("channel open")
+            .into_msg()
+            .expect("decodes");
+        let ServerMessage::QueryUpdate { result, .. } = frame else {
+            panic!("{table}: expected QueryUpdate, got {frame:?}");
+        };
+        let docs: Vec<serde_json::Value> = serde_json::from_value(result).expect("docs");
+        let mut pushed: Vec<&str> = docs.iter().map(|d| d["n"].as_str().expect("n")).collect();
+        pushed.sort();
+        assert_eq!(pushed, expected, "{table}: subscribe");
+    }
+}
