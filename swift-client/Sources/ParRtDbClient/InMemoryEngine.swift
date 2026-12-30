@@ -991,9 +991,15 @@ public final class InMemoryRtDbClient: MigrationStore {
             switch row.doc[field] {
             case let .int(int)?: int < now
             case let .double(double)?: double < Double(now)
+            // An int64 field holds a decimal string, validated on write.
+            case let .string(text)?: isInt64Field(tableName, field) && Int64(text).map { $0 < now } == true
             default: false
             }
         }.map(\.id).sorted()
+    }
+
+    private func isInt64Field(_ tableName: String, _ field: String) -> Bool {
+        if case .int64 = schema?.tables[tableName]?.fields[field] { true } else { false }
     }
 
     /// Removes documents whose TTL field value is a number strictly less than

@@ -5,6 +5,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -356,7 +357,18 @@ func stampTTLDefault(table *TableDef, doc wire.Object, now int64) wire.Object {
 		return doc
 	}
 	out := cloneObject(doc)
-	out[table.TTL.Field] = wire.Number(strconv.FormatInt(now+*table.TTL.DefaultDurationMs, 10))
+	// Saturating, like the server.
+	expiry := now + *table.TTL.DefaultDurationMs
+	if expiry < now {
+		expiry = math.MaxInt64
+	}
+	text := strconv.FormatInt(expiry, 10)
+	// int64 travels as a decimal string.
+	if fty, declared := table.Fields[table.TTL.Field]; declared && fty.Kind == "int64" {
+		out[table.TTL.Field] = wire.String(text)
+	} else {
+		out[table.TTL.Field] = wire.Number(text)
+	}
 	return out
 }
 

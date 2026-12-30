@@ -38,7 +38,7 @@ from ..mutation import (
     _Upsert,
     _UpsertMany,
 )
-from ..schema import TableDef, _FNumber, _FOptional
+from ..schema import TableDef, _FInt64, _FNumber, _FOptional
 from ..wire import (
     ScheduleWhen,
     WorkflowSpec,
@@ -519,7 +519,10 @@ class _WritesEngine(_Core):
         # validation so a required TTL field is populated.
         ttl = table_def.ttl
         if ttl is not None and ttl.default_duration_ms is not None and ttl.field not in doc:
-            doc[ttl.field] = self._now() + ttl.default_duration_ms
+            expiry = min(self._now() + ttl.default_duration_ms, 2**63 - 1)
+            # int64 travels as a decimal string.
+            is_int64 = isinstance(table_def.fields.get(ttl.field), _FInt64)
+            doc[ttl.field] = str(expiry) if is_int64 else expiry
         # FM-36: the updatedAt stamp sits between the ttl default and the
         # FM-32 defaults (server `step_insert` order): it overwrites any
         # client-supplied value, a `defaults` entry on the same field loses

@@ -337,16 +337,17 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Declarative document TTL (auto-expiry). `field` names a declared numeric
-/// field whose value is each document's absolute epoch-ms expiry; a per-db
-/// reaper deletes rows whose value is in the past. `default_duration_ms`
-/// stamps the field at insert time when the client omits it. See
+/// Declarative document TTL (auto-expiry). `field` names a declared `number`
+/// or `int64` field whose value is each document's absolute epoch-ms expiry; a
+/// per-db reaper deletes rows whose value is in the past. `default_duration_ms`
+/// stamps the field at insert time when the client omits it, in the field's
+/// wire form (a decimal string for `int64`). See
 /// `docs/superpowers/specs/2026-08-01-document-ttl-design.md`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub struct TtlDef {
-    /// The declared numeric field holding each doc's epoch-ms expiry.
+    /// The declared `number` or `int64` field holding each doc's epoch-ms expiry.
     pub field: String,
     /// Stamped at insert time when the document omits `field`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

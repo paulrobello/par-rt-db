@@ -219,3 +219,32 @@ def test_tick_without_ttl_does_nothing() -> None:
     doc_id = _insert(c, {"expiresAt": 1})  # would be "expired" if a ttl existed
     c.tick(now_ms=1_000_000)
     assert c.get(_TABLE, doc_id) is not None
+
+
+def test_int64_ttl_default_is_a_saturating_decimal_string_and_reaps() -> None:
+    def schema(duration: int) -> Any:
+        return Schema.model_validate(
+            {
+                "tables": {
+                    _TABLE: {
+                        "fields": {"expiresAt": {"type": "int64"}},
+                        "indexes": [{"name": "by_expires", "fields": ["expiresAt"]}],
+                        "ttl": {"field": "expiresAt", "defaultDurationMs": duration},
+                    }
+                }
+            }
+        )
+
+    c = InMemoryRtDbClient(InMemoryRtDbClientOptions(now=lambda: 10_000, random=lambda: 0.5))
+    c.push_schema(schema(1000))
+    _insert(c, {})
+    [doc] = c.collect_all(_TABLE)
+    assert doc["expiresAt"] == "11000"
+    c.tick(12_000)
+    assert c.collect_all(_TABLE) == []
+
+    huge = InMemoryRtDbClient(InMemoryRtDbClientOptions(now=lambda: 10_000, random=lambda: 0.5))
+    huge.push_schema(schema(2**63 - 1))
+    _insert(huge, {})
+    [doc] = huge.collect_all(_TABLE)
+    assert doc["expiresAt"] == str(2**63 - 1)

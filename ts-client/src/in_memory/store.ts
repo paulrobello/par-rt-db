@@ -1027,7 +1027,10 @@ export class InMemoryRtDbClient {
       for (const id of [...this.rowsFor(tableName).keys()]) {
         const row = this.rowsFor(tableName).get(id);
         // An earlier expiry's cascade may already have removed this row.
-        const v = row?.doc[ttl.field];
+        const raw = row?.doc[ttl.field];
+        // An int64 field holds a decimal string, validated on write.
+        const int64 = tables[tableName]?.fields[ttl.field]?.type === "int64";
+        const v = int64 && typeof raw === "string" ? Number(raw) : raw;
         if (typeof v !== "number" || v >= now) {
           continue;
         }

@@ -613,7 +613,8 @@ pub(crate) struct PushOutcome {
 /// advisory-extension lock, no `meta` upsert. The exceptions are a trgm
 /// search index and a stale `NOT NULL` (RT-669). Behavior-preserving: with
 /// `previous == schema`, `apply_schema_additive` diffed out to zero
-/// statements anyway; only idempotent no-ops are skipped.
+/// statements anyway; only idempotent no-ops are skipped. A number stored in
+/// an int64 ttl field also needs the pass, to repair it.
 enum PreparedPush {
     /// Matches the committed schema — nothing to apply.
     NoOp(SchemaDef),
@@ -648,7 +649,12 @@ async fn prepare_push(
     if let Some(old_schema) = &previous {
         detect_destructive_changes(old_schema, &schema)?;
     }
+    let repaired = match &previous {
+        Some(old) => number_in_int64_ttl_tables(pool, &pg_schema(db), old, &schema).await?,
+        None => Vec::new(),
+    };
     if previous.as_ref() == Some(&schema)
+        && repaired.is_empty()
         && !has_trgm_search_index(&schema)
         && stale_not_null_columns(pool, &pg_schema(db), &schema)
             .await?
@@ -660,7 +666,8 @@ async fn prepare_push(
         );
         return Ok(PreparedPush::NoOp(schema));
     }
-    let backfilled = backfill_affected_tables(previous.as_ref(), &schema);
+    let mut backfilled = backfill_affected_tables(previous.as_ref(), &schema);
+    backfilled.extend(repaired);
     Ok(PreparedPush::Apply {
         schema,
         previous,
@@ -891,6 +898,7 @@ async fn apply_push_ddl(
     if let Some(previous) = previous {
         sync_index_names(tx, &pg_schema_name, previous, schema).await?;
         drop_stale_not_null(tx, &pg_schema_name, previous).await?;
+        repair_int64_ttl_values(tx, &pg_schema_name, previous, schema).await?;
     }
     apply_schema_additive(tx, &pg_schema_name, previous, schema).await?;
     reject_unbackfilled_required_fields(tx, &pg_schema_name, previous, schema).await?;
@@ -1428,6 +1436,70 @@ async fn create_indexes(
     Ok(())
 }
 
+fn is_int64(ty: Option<&FieldType>) -> bool {
+    matches!(ty, Some(FieldType::Int64))
+}
+
+/// `(table, ttl field)` of every surviving int64 ttl field, the ones an earlier
+/// release's ttl default could have filled with a JSON number.
+fn int64_ttl_fields<'a>(
+    previous: &'a SchemaDef,
+    schema: &'a SchemaDef,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    schema.tables.iter().filter_map(|(name, table)| {
+        let field = &table.ttl.as_ref()?.field;
+        let old = previous.tables.get(name)?;
+        (is_int64(table.fields.get(field)) && is_int64(old.fields.get(field)))
+            .then_some((name.as_str(), field.as_str()))
+    })
+}
+
+/// Tables holding a JSON number in an int64 ttl field.
+async fn number_in_int64_ttl_tables(
+    pool: &PgPool,
+    pg_schema_name: &str,
+    previous: &SchemaDef,
+    schema: &SchemaDef,
+) -> Result<Vec<String>, RtDbError> {
+    let mut tables = Vec::new();
+    for (table_name, field) in int64_ttl_fields(previous, schema) {
+        let table_ident = pg_table(table_name);
+        let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+             WHERE jsonb_typeof(doc->$1::text) = 'number')"
+        )))
+        .bind(field)
+        .fetch_one(pool)
+        .await?;
+        if held {
+            tables.push(table_name.to_string());
+        }
+    }
+    Ok(tables)
+}
+
+/// Turns those numbers into their decimal text. The typed column is already
+/// right, and `version` stays.
+async fn repair_int64_ttl_values(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    previous: &SchemaDef,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_name, field) in int64_ttl_fields(previous, schema) {
+        let table_ident = pg_table(table_name);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
+             SET doc = jsonb_set(doc, ARRAY[$1::text], to_jsonb(doc->>$1::text)) \
+             WHERE jsonb_typeof(doc->$1::text) = 'number'"
+        )))
+        .bind(field)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Backfills the TTL field on existing rows when a `default_duration_ms` is
 /// declared: stamps `f_<field> = created_at + default` for rows that lack the
 /// field. Runs for both new and existing tables (no NULL rows ⇒ no-op) and
@@ -1453,10 +1525,18 @@ async fn backfill_ttl_default(
     let table_ident = pg_table(table_name);
     let col = pg_col(&ttl.field);
     let field = &ttl.field;
+    // Saturates like the insert-time stamp.
+    let expiry = "LEAST(created_at::numeric + $1, 9223372036854775807)::bigint";
+    // int64 travels as a decimal string.
+    let cast = if is_int64(new.fields.get(field)) {
+        "::text"
+    } else {
+        ""
+    };
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
-         SET \"{col}\" = created_at + $1, \
-             doc = doc || jsonb_build_object('{field}', created_at + $1) \
+         SET \"{col}\" = {expiry}, \
+             doc = doc || jsonb_build_object('{field}', ({expiry}){cast}) \
          WHERE \"{col}\" IS NULL"
     )))
     .bind(d)

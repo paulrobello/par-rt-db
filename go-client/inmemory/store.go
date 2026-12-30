@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
 

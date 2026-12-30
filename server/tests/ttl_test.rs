@@ -979,3 +979,141 @@ async fn upsert_update_does_not_restamp_ttl_field() {
 
     let _ = db::drop_database(&pool, &db).await;
 }
+
+// ===========================================================================
+// int64 ttl fields: the backfill writes the wire form (a decimal string), a
+// push repairs numbers stored by earlier releases, and a huge duration
+// saturates.
+// ===========================================================================
+
+fn int64_ttl_schema(duration: i64) -> SchemaDef {
+    serde_json::from_value(serde_json::json!({
+        "tables": { "sessions": {
+            "fields": { "userId": { "type": "string" }, "expiresAt": { "type": "int64" } },
+            "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+            "ttl": { "field": "expiresAt", "defaultDurationMs": duration }
+        } }
+    }))
+    .expect("parse int64 ttl schema")
+}
+
+/// Pushes the minimal schema, inserts one row without `expiresAt`, returns both.
+async fn seeded_minimal_db(pool: &sqlx::PgPool) -> (crate::common::TestDb, String) {
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(pool, &name)
+        .await
+        .expect("create fresh database");
+    let db = crate::common::wrap_test_db(name);
+    let schema = sessions_minimal_schema();
+    ddl::push_schema(pool, &db, schema.clone())
+        .await
+        .expect("push minimal schema");
+    let outcome = execute_txn(
+        pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "sessions".to_string(),
+                doc: serde_json::json!({ "userId": "u1" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("insert");
+    let id = outcome.results[0]["id"].as_str().expect("id").to_string();
+    (db, id)
+}
+
+async fn patch_user_id(pool: &sqlx::PgPool, db: &str, schema: &SchemaDef, id: &str) {
+    execute_txn(
+        pool,
+        db,
+        schema,
+        &Transaction {
+            steps: vec![Step::Patch {
+                table: "sessions".to_string(),
+                id: id.to_string(),
+                fields: serde_json::json!({ "userId": "u2" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("the row accepts a later patch");
+}
+
+#[tokio::test]
+async fn ttl_backfill_writes_an_int64_field_as_a_decimal_string() {
+    let pool = crate::common::test_state().await.pool.clone();
+    let (db, id) = seeded_minimal_db(&pool).await;
+    let schema = int64_ttl_schema(DEFAULT_DURATION_MS);
+    ddl::push_schema(&pool, &db, schema.clone())
+        .await
+        .expect("push int64 ttl");
+    let doc = get_doc(&pool, &db, &schema, "sessions", &id).await;
+    let created = doc["_creationTime"].as_i64().expect("_creationTime");
+    assert_eq!(
+        doc["expiresAt"],
+        serde_json::json!((created + DEFAULT_DURATION_MS).to_string())
+    );
+    patch_user_id(&pool, &db, &schema, &id).await;
+}
+
+#[tokio::test]
+async fn re_push_repairs_a_number_stored_in_an_int64_ttl_field() {
+    let pool = crate::common::test_state().await.pool.clone();
+    let (db, id) = seeded_minimal_db(&pool).await;
+    let schema = int64_ttl_schema(DEFAULT_DURATION_MS);
+    ddl::push_schema(&pool, &db, schema.clone())
+        .await
+        .expect("push int64 ttl");
+    // The row an earlier release left behind.
+    let table = format!("\"{}\".\"t_sessions\"", ddl::pg_schema(&db));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET doc = jsonb_set(doc, '{{expiresAt}}', to_jsonb(\"f_expiresat\"))"
+    )))
+    .execute(&pool)
+    .await
+    .expect("store a number");
+    let before = get_doc(&pool, &db, &schema, "sessions", &id).await;
+    assert!(before["expiresAt"].is_i64(), "{before}");
+
+    let (_, backfilled) = ddl::push_schema(&pool, &db, schema.clone())
+        .await
+        .expect("re-push");
+    assert!(backfilled.contains("sessions"), "{backfilled:?}");
+    let after = get_doc(&pool, &db, &schema, "sessions", &id).await;
+    assert_eq!(
+        after["expiresAt"],
+        serde_json::json!(before["expiresAt"].to_string())
+    );
+    assert_eq!(after["_version"], before["_version"]);
+    patch_user_id(&pool, &db, &schema, &id).await;
+
+    let (_, again) = ddl::push_schema(&pool, &db, schema)
+        .await
+        .expect("third push");
+    assert!(again.is_empty(), "nothing left to repair: {again:?}");
+}
+
+#[tokio::test]
+async fn ttl_backfill_saturates_a_huge_default_duration() {
+    let pool = crate::common::test_state().await.pool.clone();
+    let (db, id) = seeded_minimal_db(&pool).await;
+    let schema = int64_ttl_schema(i64::MAX);
+    ddl::push_schema(&pool, &db, schema.clone())
+        .await
+        .expect("a huge default must not fail the backfill");
+    let doc = get_doc(&pool, &db, &schema, "sessions", &id).await;
+    assert_eq!(doc["expiresAt"], serde_json::json!(i64::MAX.to_string()));
+}

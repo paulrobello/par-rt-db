@@ -1,0 +1,33 @@
+{
+  "name": "ttl-default-int64-is-decimal-string",
+  "$comment": "A ttl defaultDurationMs on an int64 field stamps the wire form of int64, a decimal string, so an insert that omits the field validates. A JSON number is refused by the same validation that runs on every later write. The stamped wall-clock value is normalized out of the expected doc.",
+  "schema": {
+    "tables": {
+      "sessions": {
+        "fields": {
+          "token": { "type": "string" },
+          "expiresAt": { "type": "int64" }
+        },
+        "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+        "ttl": { "field": "expiresAt", "defaultDurationMs": 3600000 }
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "txn": {
+      "steps": [{ "op": "insert", "table": "sessions", "doc": { "token": "t" } }]
+    }
+  },
+  "expect": [{}],
+  "normalize": ["_id", "_creationTime", "_version", "id"],
+  "then": {
+    "query": {
+      "table": "sessions",
+      "filter": { "op": "gt", "field": "expiresAt", "value": "0" }
+    },
+    "expect": [{ "token": "t" }],
+    "normalize": ["_id", "_creationTime", "_version", "expiresAt"],
+    "unordered": true
+  }
+}

@@ -1,6 +1,7 @@
 package dev.parrtdb.inmemory
 
 import dev.parrtdb.errors.badRequest
+import dev.parrtdb.errors.schemaViolation
 import kotlinx.serialization.json.JsonElement
 
 /** Values a finite literal-union (or lone literal) accepts; null when the type is not a finite set. */
