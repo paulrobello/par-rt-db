@@ -60,7 +60,7 @@ references in server entries are relative to `server/src/`.
 - **A `fit=cover` image transform of an extreme-aspect source could abort the server** from one unauthenticated request. The source is now cropped first.
 - **A transform parameter on a non-image blob, or an ignored `Range` header, streams** like a plain fetch instead of loading the whole blob into memory.
 - **Unfinished HTTP requests are no longer held forever** (see the request timeouts above).
-- **Control-frame and fragment floods on `/sync`** ran without limit, before auth too. A client that flooded pings without reading the answers could grow server memory without logging in. PING and PONG frames now count against the frame-rate limit, and inbound bytes are capped: 256 KiB before auth, then 25 MiB per 10 s, also on `/admin/stream`. Only the answer to a server ping now keeps an idle connection open.
+- **Control-frame and fragment floods on `/sync`** ran without limit, before auth too. A client that flooded pings without reading the answers could grow server memory without logging in. PING and PONG frames now count against the frame-rate limit, and inbound bytes are capped: 256 KiB before auth, then 25 MiB per 10 s, also on `/admin/stream`. An unsolicited PING or PONG no longer keeps an idle connection open: of the control frames, only the answer to a server ping counts as activity.
 - **Abandoned ranked and large reads could hold every pool connection.** A search, vector, hybrid, count, distinct, aggregate, collect or paginate read whose client disconnects now frees its connection at once, and Postgres stops the statement.
 
 ### Fixed
