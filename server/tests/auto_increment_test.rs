@@ -790,3 +790,108 @@ async fn re_push_does_not_disturb_the_sequence() -> anyhow::Result<()> {
     assert_eq!(fetch_counter(&pool, &db, &id).await, "3");
     Ok(())
 }
+
+// ---- migrate directives that write the counter ----
+
+async fn run_migrate(
+    state: &rtdb_server::AppState,
+    db: &str,
+    directives: serde_json::Value,
+    dry_run: bool,
+) -> Result<rtdb_server::migrate::MigrateResult, rtdb_server::error::RtDbError> {
+    let request =
+        serde_json::from_value(serde_json::json!({"directives": directives, "dryRun": dry_run}))
+            .expect("parse migrate request");
+    state.realtime.committers.migrate(db, request).await
+}
+
+fn set_counter(value: &str) -> serde_json::Value {
+    serde_json::json!([{"op":"evalExpr","table":"tickets","set":"num",
+        "expr":{"op":"literal","value":value}}])
+}
+
+async fn strip_counter(pool: &PgPool, db: &str, id: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{db}\".\"t_tickets\" SET doc = doc - 'num' WHERE id = $1"
+    )))
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("strip the counter");
+}
+
+async fn next_counter(pool: &PgPool, db: &str, schema: &SchemaDef) -> String {
+    let id = insert(pool, db, schema, serde_json::json!({"title": "next"})).await;
+    fetch_counter(pool, db, &id).await
+}
+
+#[tokio::test]
+async fn migrate_that_renumbers_repositions_the_sequence() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let (db, schema) = fresh_db_with(&state, counter_schema(serde_json::json!({}))).await;
+    let id = insert(&pool, &db, &schema, serde_json::json!({"title": "A"})).await;
+
+    run_migrate(&state, &db, set_counter("40"), false).await?;
+    assert_eq!(next_counter(&pool, &db, &schema).await, "41");
+
+    // setDefault writes only rows that lack the field.
+    strip_counter(&pool, &db, &id).await;
+    let set_default = serde_json::json!([{"op":"setDefault","table":"tickets","field":"num",
+        "value":"100"}]);
+    run_migrate(&state, &db, set_default, false).await?;
+    assert_eq!(next_counter(&pool, &db, &schema).await, "101");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dry_run_that_renumbers_leaves_the_sequence() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let (db, schema) = fresh_db_with(&state, counter_schema(serde_json::json!({}))).await;
+    insert(&pool, &db, &schema, serde_json::json!({"title": "A"})).await;
+
+    run_migrate(&state, &db, set_counter("500"), true).await?;
+    assert_eq!(next_counter(&pool, &db, &schema).await, "2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_refuses_a_counter_value_with_no_successor() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let (db, schema) = fresh_db_with(&state, counter_schema(serde_json::json!({}))).await;
+    let id = insert(&pool, &db, &schema, serde_json::json!({"title": "A"})).await;
+    let max = i64::MAX.to_string();
+
+    for dry_run in [true, false] {
+        let err = run_migrate(&state, &db, set_counter(&max), dry_run)
+            .await
+            .expect_err("no next value");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::BadRequest,
+            "{err:?}"
+        );
+        assert!(
+            err.message.contains("evalExpr on 'tickets.num'"),
+            "{}",
+            err.message
+        );
+    }
+    assert_eq!(fetch_counter(&pool, &db, &id).await, "1", "rolled back");
+
+    strip_counter(&pool, &db, &id).await;
+    let set_default = serde_json::json!([{"op":"setDefault","table":"tickets","field":"num",
+        "value":max}]);
+    let err = run_migrate(&state, &db, set_default, false)
+        .await
+        .expect_err("no next value");
+    assert!(
+        err.message.contains("setDefault on 'tickets.num'"),
+        "{}",
+        err.message
+    );
+    assert_eq!(next_counter(&pool, &db, &schema).await, "2");
+    Ok(())
+}

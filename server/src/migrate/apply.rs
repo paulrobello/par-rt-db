@@ -10,7 +10,8 @@
 
 use crate::ddl::{
     backfill_expr, drop_stale_not_null, drop_token_table, indexed_fields, pg_col, pg_index_name,
-    pg_schema, pg_search_col, pg_sequence, pg_table, pg_vector_col, sync_index_names,
+    pg_schema, pg_search_col, pg_sequence, pg_table, pg_vector_col, reposition_sequence,
+    sync_index_names,
 };
 use crate::error::RtDbError;
 use crate::schema::{
@@ -62,6 +63,7 @@ struct MigrateCtx<'a, 'c> {
     /// The schema the whole batch arrives at.
     target: &'a SchemaDef,
     fx: &'a mut MigrationEffects,
+    dry_run: bool,
 }
 
 /// Applies already-validated `directives` inside `tx` against `db`'s physical
@@ -99,6 +101,7 @@ pub async fn apply_migration(
             derived: &step,
             target: derived,
             fx: &mut fx,
+            dry_run,
         };
         let report = apply_one(&mut ctx, d).await?;
         fx.reports.push(report);
@@ -109,7 +112,6 @@ pub async fn apply_migration(
             "migration steps do not fold to the planned schema",
         ));
     }
-    let _ = dry_run; // dry_run only governs commit/rollback in the caller
     Ok(fx)
 }
 
@@ -592,6 +594,7 @@ async fn apply_set_default(
     let tx = &mut *ctx.tx;
     let schema_name = ctx.schema_name;
     let derived = ctx.derived;
+    let dry_run = ctx.dry_run;
     let fx = &mut *ctx.fx;
     // SEC-124: see RenameField. `field` is interpolated unbound into
     // `NOT doc ? '{field}'` and a jsonb_set path literal.
@@ -645,6 +648,9 @@ async fn apply_set_default(
     }
     if backs_vector || !dependents.is_empty() {
         recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
+    }
+    if derived_table.auto_increment_field.as_deref() == Some(field) {
+        advance_counter(tx, schema_name, table, field, "setDefault", dry_run).await?;
     }
     let n = ids.len() as i64;
     fx.touched.insert(table.to_string());
@@ -833,6 +839,7 @@ async fn apply_eval_expr(
     let tx = &mut *ctx.tx;
     let schema_name = ctx.schema_name;
     let derived = ctx.derived;
+    let dry_run = ctx.dry_run;
     let fx = &mut *ctx.fx;
     // Capture the affected ids BEFORE the rewrite using the same predicate so
     // DocOps cover exactly the rows about to change. Scoping the indexed-column
@@ -931,6 +938,9 @@ async fn apply_eval_expr(
             )
             .await?;
             recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
+            if derived_table.auto_increment_field.as_deref() == Some(set) {
+                advance_counter(tx, schema_name, table, set, "evalExpr", dry_run).await?;
+            }
             Ok(report(table, ids, fx))
         }
         // Legacy raw-SQL path (SEC-107 boundary, gated to root admin_key by
@@ -996,9 +1006,44 @@ async fn apply_eval_expr(
             )
             .await?;
             recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
+            if derived_table.auto_increment_field.as_deref() == Some(set) {
+                advance_counter(tx, schema_name, table, set, "evalExpr", dry_run).await?;
+            }
             Ok(report(table, ids, fx))
         }
     }
+}
+
+/// Moves the table's sequence past the counter values a directive wrote, so
+/// later inserts do not repeat them. A stored value with no `bigint` successor
+/// is refused. A dry run skips the move: `setval` survives the rollback.
+async fn advance_counter(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table: &str,
+    field: &str,
+    op: &str,
+    dry_run: bool,
+) -> Result<(), RtDbError> {
+    require_field_ident(field)?;
+    let (unusable,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM \"{schema_name}\".\"{}\" \
+         WHERE CASE WHEN pg_input_is_valid(doc->>'{field}', 'bigint') \
+             THEN (doc->>'{field}')::bigint = 9223372036854775807 \
+             ELSE doc->>'{field}' IS NOT NULL END)",
+        pg_table(table)
+    )))
+    .fetch_one(&mut **tx)
+    .await?;
+    if unusable {
+        return Err(RtDbError::bad_request(format!(
+            "{op} on '{table}.{field}' leaves a value the autoIncrementField cannot count past"
+        )));
+    }
+    if dry_run {
+        return Ok(());
+    }
+    reposition_sequence(tx, schema_name, table, field).await
 }
 
 /// Maps a failure of the typed `evalExpr` statements. A data exception (class
