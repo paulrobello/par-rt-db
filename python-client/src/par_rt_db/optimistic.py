@@ -76,6 +76,17 @@ def project(
     """
     if any(step.get("op") == "expectBefore" for step in txn_steps):
         return (None, False)
+    # Projected or expanded docs cannot be reproduced from a step's full docs,
+    # and a distinct or ranked result's membership cannot be known.
+    if (
+        query_dict.get("fields") is not None
+        or query_dict.get("lookups")
+        or query_dict.get("distinct")
+        or query_dict.get("search") is not None
+        or query_dict.get("vectorSearch") is not None
+        or query_dict.get("hybridSearch") is not None
+    ):
+        return (None, False)
     if query_dict.get("get") is not None:
         return _project_get(query_dict, last_value, txn_steps)
     if not _is_array_query(query_dict):
@@ -86,21 +97,17 @@ def project(
 
 
 def _is_array_query(q: dict[str, Any]) -> bool:
-    """``get``/``unique``/``first``/``count``/``distinct``/``aggregate``/``paginate``/``search``/
-    ``vectorSearch`` terminals are non-array (or rank-based) shapes whose result
-    cannot be projected from cached documents alone. A ``filter`` predicate is NOT
-    excluded here: a filtered collect is still an array read, just one whose
-    membership is handled by ``_has_filter`` (delete-only)."""
+    """``get``/``unique``/``first``/``count``/``aggregate``/``paginate`` are non-array
+    shapes. A ``filter`` predicate is NOT excluded here: a filtered collect is
+    still an array read, just one whose membership is handled by ``_has_filter``
+    (delete-only)."""
     return (
         q.get("get") is None
         and not q.get("unique")
         and not q.get("first")
         and not q.get("count")
-        and not q.get("distinct")
         and q.get("aggregate") is None
         and q.get("paginate") is None
-        and q.get("search") is None
-        and q.get("vectorSearch") is None
     )
 
 

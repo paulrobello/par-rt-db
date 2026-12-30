@@ -510,3 +510,35 @@ describe("RtDbClient optimistic updates", () => {
     expect(updates.at(-1)).toHaveLength(3);
   });
 });
+
+// The same table of declined shapes runs in all six clients.
+describe("declined query shapes", () => {
+  const search = { index: "s", query: "q" };
+  const vectorSearch = { index: "v", vector: [1], limit: 5 };
+  const hybridSearch = { query: "q", vector: [1], limit: 5 };
+  const lookups = [{ field: "owner", table: "users", as: "ownerDoc" }];
+  const shapes: Record<string, QueryJson> = {
+    fields: { table: "items", fields: ["n"] },
+    getFields: { table: "items", get: "a", fields: ["n"] },
+    lookups: { table: "items", lookups },
+    getLookups: { table: "items", get: "a", lookups },
+    distinct: { table: "items", index: "i", distinct: true },
+    search: { table: "items", search },
+    vectorSearch: { table: "items", vectorSearch },
+    hybridSearch: { table: "items", hybridSearch },
+  };
+  const del = txn([{ op: "delete", table: "items", id: "a" }]);
+  const insert = txn([{ op: "insert", table: "items", doc: { n: 2 } }]);
+
+  it.each(Object.entries(shapes))("declines %s", (_name, query) => {
+    const last = query.get === undefined ? [{ _id: "a" }] : { _id: "a" };
+    expect(projectOptimisticUpdate(query, last, del).overlaid).toBe(false);
+    expect(projectOptimisticUpdate(query, last, insert).overlaid).toBe(false);
+  });
+
+  it("overlays only a delete on a filter query", () => {
+    const query: QueryJson = { table: "items", filter: { op: "eq", field: "n", value: 1 } };
+    expect(projectOptimisticUpdate(query, [{ _id: "a" }], del).overlaid).toBe(true);
+    expect(projectOptimisticUpdate(query, [{ _id: "a" }], insert).overlaid).toBe(false);
+  });
+});

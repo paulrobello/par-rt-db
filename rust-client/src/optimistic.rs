@@ -62,6 +62,9 @@ pub fn project_optimistic_update(
     {
         return OptimisticProjection::Skip;
     }
+    if is_unprojectable(query) {
+        return OptimisticProjection::Skip;
+    }
     if query.get.is_some() {
         return project_get(query, last, txn);
     }
@@ -75,21 +78,29 @@ pub fn project_optimistic_update(
     }
 }
 
-/// `get`-point-read, `unique`/`first`/`count`/`distinct`/`aggregate`/`paginate`,
-/// and the `search`/`vector_search` terminals are non-array shapes (or rank-based)
-/// whose result we cannot project from cached documents alone. A `filter`
-/// predicate is NOT excluded here: a filtered collect is still an array read,
-/// just one whose membership we cannot evaluate (handled by `has_filter`).
+/// Projected (`fields`) or expanded (`lookups`) docs cannot be reproduced from a
+/// step's full docs, and a `distinct` or ranked result's membership cannot be
+/// known.
+fn is_unprojectable(q: &Query) -> bool {
+    q.fields.is_some()
+        || !q.lookups.is_empty()
+        || q.distinct
+        || q.search.is_some()
+        || q.vector_search.is_some()
+        || q.hybrid_search.is_some()
+}
+
+/// `get`-point-read, `unique`/`first`/`count`/`aggregate`/`paginate` are
+/// non-array shapes whose result we cannot project from cached documents. A
+/// `filter` predicate is NOT excluded here: a filtered collect is still an array
+/// read, just one whose membership we cannot evaluate (handled by `has_filter`).
 fn is_array_query(q: &Query) -> bool {
     q.get.is_none()
         && !q.unique
         && !q.first
         && !q.count
-        && !q.distinct
         && q.aggregate.is_none()
         && q.paginate.is_none()
-        && q.search.is_none()
-        && q.vector_search.is_none()
 }
 
 /// A query whose result membership depends on a predicate we cannot evaluate
@@ -358,6 +369,43 @@ mod tests {
 
     fn collect_query() -> Query {
         TableQuery::new("items").collect()
+    }
+
+    // The same table of declined shapes runs in all six clients.
+    #[test]
+    fn declined_query_shapes() {
+        let lookups = json!([{"field": "owner", "table": "users", "as": "ownerDoc"}]);
+        let shapes = [
+            json!({"table": "items", "fields": ["n"]}),
+            json!({"table": "items", "get": "a", "fields": ["n"]}),
+            json!({"table": "items", "lookups": lookups}),
+            json!({"table": "items", "get": "a", "lookups": lookups}),
+            json!({"table": "items", "index": "i", "distinct": true}),
+            json!({"table": "items", "search": {"index": "s", "query": "q"}}),
+            json!({"table": "items", "vectorSearch": {"index": "v", "vector": [1.0], "limit": 5}}),
+            json!({"table": "items", "hybridSearch": {"query": "q", "vector": [1.0], "limit": 5}}),
+        ];
+        let txns = [
+            Mutation::new().delete("items", "a").build(),
+            Mutation::new().insert("items", json!({"n": 2})).build(),
+        ];
+        for shape in shapes {
+            let query: Query = serde_json::from_value(shape.clone()).expect("query shape");
+            let last = if query.get.is_some() {
+                json!({"_id": "a"})
+            } else {
+                json!([{"_id": "a"}])
+            };
+            for txn in &txns {
+                assert!(
+                    matches!(
+                        project_optimistic_update(&query, &last, txn, 99),
+                        OptimisticProjection::Skip
+                    ),
+                    "must decline {shape}"
+                );
+            }
+        }
     }
 
     #[test]

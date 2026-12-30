@@ -44,6 +44,9 @@ func Project(query wire.Query, last wire.JSONValue, txn wire.Transaction, now in
 			return Projection{Kind: ProjectionSkip}
 		}
 	}
+	if isUnprojectable(query) {
+		return Projection{Kind: ProjectionSkip}
+	}
 	if query.Get != nil {
 		return projectGet(query, last, txn)
 	}
@@ -56,13 +59,19 @@ func Project(query wire.Query, last wire.JSONValue, txn wire.Transaction, now in
 	return projectUnfilteredArray(query, last, txn, now)
 }
 
+// isUnprojectable reports shapes whose docs a step's full docs cannot
+// reproduce (fields, lookups) or whose membership cannot be known (distinct
+// and the ranked terminals).
+func isUnprojectable(q wire.Query) bool {
+	return q.Fields != nil || len(q.Lookups) > 0 || q.Distinct ||
+		q.Search != nil || q.VectorSearch != nil || q.HybridSearch != nil
+}
+
 // isArrayQuery reports whether the query's result is a plain doc array.
-// get/unique/first/count/distinct/aggregate/paginate/search/vectorSearch are
-// non-array or rank-based shapes we cannot project.
+// get/unique/first/count/aggregate/paginate are non-array shapes.
 func isArrayQuery(q wire.Query) bool {
 	return q.Get == nil &&
-		!q.Unique && !q.First && !q.Count && !q.Distinct && q.Aggregate == nil &&
-		q.Paginate == nil && q.Search == nil && q.VectorSearch == nil
+		!q.Unique && !q.First && !q.Count && q.Aggregate == nil && q.Paginate == nil
 }
 
 // hasFilter reports whether membership depends on a predicate we cannot

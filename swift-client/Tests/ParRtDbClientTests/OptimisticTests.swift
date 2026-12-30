@@ -262,6 +262,38 @@ struct OptimisticTests {
         }
     }
 
+    /// The same table of declined shapes runs in all six clients.
+    @Test func declinedQueryShapes() throws {
+        let lookups = #"[{"field":"owner","table":"users","as":"ownerDoc"}]"#
+        let shapes = [
+            #"{"table":"items","fields":["n"]}"#,
+            #"{"table":"items","get":"a","fields":["n"]}"#,
+            #"{"table":"items","lookups":\#(lookups)}"#,
+            #"{"table":"items","get":"a","lookups":\#(lookups)}"#,
+            #"{"table":"items","index":"i","distinct":true}"#,
+            #"{"table":"items","search":{"index":"s","query":"q"}}"#,
+            #"{"table":"items","vectorSearch":{"index":"v","vector":[1],"limit":5}}"#,
+            #"{"table":"items","hybridSearch":{"query":"q","vector":[1],"limit":5}}"#
+        ]
+        let txns = try [
+            MutationBuilder().delete("items", "a").build(),
+            MutationBuilder().insert("items", ["n": .int(2)]).build()
+        ]
+        let doc = JSONValue.object(["_id": .string("a")])
+        for shape in shapes {
+            let query = try JSONDecoder().decode(Query.self, from: Data(shape.utf8))
+            let last = query.get == nil ? JSONValue.array([doc]) : doc
+            for txn in txns {
+                guard case .skip = projectOptimisticUpdate(
+                    query: query, last: last, txn: txn, now: 99
+                ) else {
+                    Issue.record("must decline \(shape)")
+                    continue
+                }
+            }
+        }
+    }
+
     @Test func aggregateSubscriptionSkips() throws {
         // A grouped multi-op aggregate result is an array of {keys, values}
         // rows, not documents: it must never be treated as a collect. No

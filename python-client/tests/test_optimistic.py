@@ -617,3 +617,29 @@ async def test_optimistic_off_does_not_overlay():
         await asyncio.wait_for(task, 1.0)
     finally:
         await client.close()
+
+
+# The same table of declined shapes runs in all six clients.
+_LOOKUPS = [{"field": "owner", "table": "users", "as": "ownerDoc"}]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"table": "items", "fields": ["n"]},
+        {"table": "items", "get": "a", "fields": ["n"]},
+        {"table": "items", "lookups": _LOOKUPS},
+        {"table": "items", "get": "a", "lookups": _LOOKUPS},
+        {"table": "items", "index": "i", "distinct": True},
+        {"table": "items", "search": {"index": "s", "query": "q"}},
+        {"table": "items", "vectorSearch": {"index": "v", "vector": [1.0], "limit": 5}},
+        {"table": "items", "hybridSearch": {"query": "q", "vector": [1.0], "limit": 5}},
+    ],
+)
+def test_declined_query_shapes(query: dict[str, Any]) -> None:
+    last: Any = {"_id": "a"} if "get" in query else [{"_id": "a"}]
+    for step in (
+        {"op": "delete", "table": "items", "id": "a"},
+        {"op": "insert", "table": "items", "doc": {"n": 2}},
+    ):
+        assert project(query, last, [step], 99) == (None, False)
