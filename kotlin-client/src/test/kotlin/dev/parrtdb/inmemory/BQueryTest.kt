@@ -268,4 +268,14 @@ class BQueryTest {
         val error = assertFailsWith<RtDbException> { validateFilterExpr(over, table) }
         assertTrue(error.message.contains("filter: at most 60000 values in total"))
     }
+
+    @Test
+    fun ttlDefaultSaturatesInsteadOfWrapping() {
+        for (kind in listOf("int64", "number")) {
+            val table = TableDef(fields = mapOf("at" to FieldType(kind = kind)), ttl = TtlDef("at", Long.MAX_VALUE))
+            val stamped = stampTtlDefault(table, JsonObject(emptyMap()), 1000)["at"] as JsonPrimitive
+            assertEquals("9223372036854775807", stamped.content, kind)
+            assertEquals(kind == "int64", stamped.isString, kind)
+        }
+    }
 }
