@@ -2,7 +2,7 @@ import type { ChangeOp, RtDbAdminClient } from "@parcom/par-rt-db";
 import { RtDbError } from "@parcom/par-rt-db";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const deletedIdsForTest = vi.hoisted(() => new Set<string>());
@@ -11,12 +11,13 @@ const mocks = vi.hoisted(() => ({
   adminMutate: vi.fn(),
   adminChanges: vi.fn(),
   adminQuery: vi.fn(),
+  docs: [] as { _id: string; _creationTime: number; _version: number; [k: string]: unknown }[],
 }));
 vi.mock("../lib/admin", () => ({ useAdmin: () => ({ client: mocks }) }));
 vi.mock("../lib/useLiveTable", () => ({
   useLiveTable: () => ({
     deletedIds: deletedIdsForTest,
-    docs: [{ _id: "d1", _creationTime: 1, _version: 3, name: "current", extra: true }],
+    docs: mocks.docs,
     loading: false,
     error: null,
     live: false,
@@ -63,6 +64,7 @@ const versions = [
   op(3, { _id: "d1", _creationTime: 1, _version: 3, name: "third", nested: { a: 1 } }),
 ];
 beforeEach(() => {
+  mocks.docs = [{ _id: "d1", _creationTime: 1, _version: 3, name: "current", extra: true }];
   mocks.getSchema.mockReset().mockResolvedValue({ tables: {} });
   mocks.adminMutate.mockReset().mockResolvedValue([]);
   mocks.adminChanges.mockReset().mockImplementation((_db: string, opts: { since?: number }) =>
@@ -269,5 +271,50 @@ describe("soft-deleted rows", () => {
     } finally {
       deletedIdsForTest.clear();
     }
+  });
+});
+
+describe("an open editor and the live window", () => {
+  function tree() {
+    return (
+      <MemoryRouter initialEntries={["/dbs/test-db/tables/docs"]}>
+        <Link to="/dbs/test-db/tables/other">other table</Link>
+        <Routes>
+          <Route path="/dbs/:db/tables/:table" element={<DataBrowserPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+  }
+  const draft = '{"name":"my long edit"}';
+
+  async function typeDraft() {
+    const view = render(tree());
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Document JSON"), { target: { value: draft } });
+    return { user, rerender: () => view.rerender(tree()) };
+  }
+
+  it("keeps the draft when the row leaves the window", async () => {
+    const { rerender } = await typeDraft();
+    mocks.docs = [{ _id: "d2", _creationTime: 2, _version: 1, name: "newer" }];
+    rerender();
+    expect(screen.getByLabelText("Document JSON")).toHaveValue(draft);
+  });
+
+  it("keeps the draft and the opened version when the row changes", async () => {
+    const { user, rerender } = await typeDraft();
+    mocks.docs = [{ _id: "d1", _creationTime: 1, _version: 4, name: "theirs" }];
+    rerender();
+    expect(screen.getByLabelText("Document JSON")).toHaveValue(draft);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(mocks.adminMutate.mock.calls[0][1].steps[0]).toMatchObject({ version: 3 });
+  });
+
+  it("closes the editor on navigation to another table", async () => {
+    const { user } = await typeDraft();
+    await user.click(screen.getByRole("link", { name: "other table" }));
+    expect(screen.queryByLabelText("Document JSON")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "other" })).toBeTruthy());
   });
 });
