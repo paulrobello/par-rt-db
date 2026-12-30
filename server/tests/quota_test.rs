@@ -821,12 +821,16 @@ async fn over_cap_fires_keep_recurrence_and_admit_delete_only_work() -> anyhow::
         )
         .await?;
 
+    // The list that satisfied the wait: the cron job may be `running` again in
+    // a later read.
+    let seen = std::cell::RefCell::new(Vec::new());
     let settled = crate::common::wait_until(std::time::Duration::from_secs(120), || async {
         let jobs = scheduler::list(&pool, &db).await.unwrap_or_default();
         let ran = jobs.len() == 4
             && jobs.iter().all(|j| {
                 j.status != ScheduleStatus::Running && (j.last_error.is_some() || j.fired_count > 0)
             });
+        *seen.borrow_mut() = jobs;
         let done = workflows::get(&pool, &db, &run).await.ok().flatten();
         ran && done.is_some_and(|w| {
             matches!(
@@ -836,7 +840,7 @@ async fn over_cap_fires_keep_recurrence_and_admit_delete_only_work() -> anyhow::
         })
     })
     .await;
-    let jobs = scheduler::list(&pool, &db).await?;
+    let jobs = seen.into_inner();
     assert!(settled, "{jobs:?}");
     let job = |id: &str| jobs.iter().find(|j| j.id == id).expect("job");
     for id in [&cron, &interval] {

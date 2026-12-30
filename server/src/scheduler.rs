@@ -383,7 +383,7 @@ pub async fn ensure_table(pool: &PgPool, db: &str) -> Result<(), RtDbError> {
         ),
     )
     .await?;
-    // Expiries of the write bound in a row; see `defer_timed_out`.
+    // Expiries of the write bound in a row; see `has_timed_out`.
     ensure_module_table(
         pool,
         db,
@@ -1266,6 +1266,9 @@ pub enum ExternalOutcome {
 /// — anything else (never claimed, already finalized, re-claimed after lease
 /// expiry by another worker, or an ordinary internal job) is a `409 CONFLICT`,
 /// never a silent no-op. `missing_row` names the 404 case (unknown id).
+///
+/// Returns the number of missed windows it counted on the row: 0 for a one-shot
+/// and for [`ExternalOutcome::Fail`].
 #[allow(clippy::too_many_lines)]
 pub async fn finalize_external(
     pool: &PgPool,
