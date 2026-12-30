@@ -9,7 +9,7 @@ import { toErrorMessage } from "../lib/errors";
 import { downloadTextFile, toCsvString, toJsonString } from "../lib/exportResults";
 import { cellText, formatNumber, formatTime } from "../lib/format";
 import { useDocMutations } from "../lib/useDocMutations";
-import { useLiveTable } from "../lib/useLiveTable";
+import { type Doc, useLiveTable } from "../lib/useLiveTable";
 import { DocumentEditorPanel } from "./DocumentEditorPanel";
 import { DocumentHistoryPanel } from "./DocumentHistoryPanel";
 import s from "./DataBrowserPage.module.css";
@@ -77,9 +77,15 @@ export function DataBrowserPage() {
     };
   }, [client, db]);
 
-  // Editor: null = closed, "new" = create, otherwise the document id being edited.
-  const [editTarget, setEditTarget] = useState<string | null>(null);
-  const editDoc = docs.find((doc) => doc._id === editTarget);
+  // Editor: null = closed, "new" = create, otherwise the document as it was
+  // opened. Not looked up in the live rows: a draft outlives the row's window.
+  const [editTarget, setEditTarget] = useState<Doc | "new" | null>(null);
+  // A draft must never be saved into another table.
+  const [editScope, setEditScope] = useState(`${db}/${table}`);
+  if (editScope !== `${db}/${table}`) {
+    setEditScope(`${db}/${table}`);
+    setEditTarget(null);
+  }
   const [historyId, setHistoryId] = useState<string | null>(null);
   const historyDoc = docs.find((doc) => doc._id === historyId);
 
@@ -206,12 +212,12 @@ export function DataBrowserPage() {
           busy={mutBusy}
         />
       )}
-      {editTarget && (editTarget === "new" || editDoc) && (
+      {editTarget && (
         <DocumentEditorPanel
-          key={`${db}/${table}/${editTarget}`}
+          key={`${db}/${table}/${editTarget === "new" ? "new" : editTarget._id}`}
           db={db}
           table={table}
-          doc={editTarget === "new" ? null : (editDoc ?? null)}
+          doc={editTarget === "new" ? null : editTarget}
           onClose={() => setEditTarget(null)}
           onSaved={async () => {
             await refresh();
@@ -293,7 +299,9 @@ export function DataBrowserPage() {
                         className={s.linkBtn}
                         onClick={() => {
                           setPatchOpen(false);
-                          setEditTarget(doc._id);
+                          setEditTarget((open) =>
+                            open !== "new" && open?._id === doc._id ? open : doc,
+                          );
                         }}
                       >
                         Edit

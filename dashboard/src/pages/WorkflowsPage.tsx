@@ -1,6 +1,6 @@
 /** Workflows — durable run list with per-step timeline, cancel, and start. */
 
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Button, Placard, Spinner } from "../components/ui";
 import { useAdmin } from "../lib/admin";
 import { toErrorMessage } from "../lib/errors";
@@ -106,6 +106,9 @@ export function WorkflowsPage() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<WorkflowInfoFull | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
+  // The run a detail answer must belong to by the time it arrives.
+  const expandedRef = useRef(expandedId);
+  expandedRef.current = expandedId;
 
   // Per-row action state. `confirming` arms one inline confirm at a time.
   const [actionError, setActionError] = useState<string | null>(null);
@@ -172,8 +175,10 @@ export function WorkflowsPage() {
     async (id: string) => {
       setDetailError(null);
       try {
-        setDetail(await client.adminGetWorkflow(db, id));
+        const run = await client.adminGetWorkflow(db, id);
+        if (expandedRef.current === id) setDetail(run);
       } catch (e) {
+        if (expandedRef.current !== id) return;
         setDetailError(toErrorMessage(e));
         setDetail(null);
       }

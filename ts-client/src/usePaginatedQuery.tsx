@@ -52,9 +52,45 @@ interface Page {
   readonly cursor: string | undefined;
   /** Latest page result, or `null` while the subscription has not delivered. */
   result: PaginatedResultJson | null;
+  /** Why the subscription at `cursor` ended, if it did. */
+  error?: Error;
 }
 
 const DEFAULT_PAGE_SIZE = 20;
+
+/** Records why a page's subscription ended. */
+function applyError(prev: Page[], index: number, cursor: string | undefined, error: Error): Page[] {
+  const page = prev[index];
+  if (!page || page.cursor !== cursor) {
+    return prev; // page dropped or moved since it subscribed — stale write
+  }
+  const next = prev.slice();
+  next[index] = { cursor, result: page.result, error };
+  return next;
+}
+
+/** Stores a page's result and re-anchors the page that follows it. */
+function applyResult(
+  prev: Page[],
+  index: number,
+  cursor: string | undefined,
+  result: PaginatedResultJson,
+): Page[] {
+  if (prev[index]?.cursor !== cursor) {
+    return prev; // page dropped or moved since it subscribed — stale write
+  }
+  const next = prev.slice();
+  next[index] = { cursor, result };
+  const end = result.nextCursor;
+  if (end == null) {
+    return next.slice(0, index + 1);
+  }
+  const following = next[index + 1];
+  if (following && following.cursor !== end) {
+    next[index + 1] = { cursor: end, result: following.result };
+  }
+  return next;
+}
 
 /**
  * Reactive, cursor-based pagination over a `paginate` query. Each loaded page
@@ -62,6 +98,11 @@ const DEFAULT_PAGE_SIZE = 20;
  * and `loadMore` advances the cursor returned by the last page. Mirrors the
  * `useQuery` subscription lifecycle (context-sourced client, keyed by the
  * serialized query shape, immediate cached-value replay on re-subscribe).
+ *
+ * A page's end moves as rows are inserted or deleted, so each result re-anchors
+ * the following page to its `nextCursor` (dropping the following pages when
+ * there is none). A moved page keeps its old rows until the new subscription
+ * delivers.
  *
  * The page-subscription set is incrementally diffed against the desired cursor
  * list, so requesting page N+1 does not re-subscribe pages 1..N.
@@ -96,7 +137,9 @@ export function usePaginatedQuery<T>(
     setPages(enabled ? [{ cursor: undefined, result: null }] : []);
   }
 
-  // Live page subscriptions, keyed by (query shape, page size, cursor, nonce).
+  // Live page subscriptions, keyed by (position, query shape, page size, cursor,
+  // nonce). The position is part of the key because a page can move onto the
+  // cursor a later page still holds.
   // Incrementally diffed so a stable page keeps its subscription — and its
   // cached value — across loads of later pages.
   const subsRef = useRef<Map<string, () => void>>(new Map());
@@ -113,13 +156,12 @@ export function usePaginatedQuery<T>(
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed by client + serialized query shape + cursor set + refetch nonce; baseQuery/pages are captured via queryKey/cursorsKey
   useEffect(() => {
-    if (!enabled || pages.length === 0) {
-      return;
-    }
     const subs = subsRef.current;
-    const pageKey = (cursor: string | undefined) =>
-      `${queryKey} ${pageSize} ${cursor ?? ""} ${refetchNonce}`;
-    const desired = new Set(pages.map((p) => pageKey(p.cursor)));
+    const pageKey = (cursor: string | undefined, index: number) =>
+      `${index} ${queryKey} ${pageSize} ${cursor ?? ""} ${refetchNonce}`;
+    // A disabled hook wants no subscription, so re-enabling starts a fresh one.
+    const wanted = enabled ? pages : [];
+    const desired = new Set(wanted.map((p, i) => pageKey(p.cursor, i)));
     // Tear down stale subs BEFORE creating new ones: `client.subscribe` dedupes
     // by serialized query and replays the cached value to a new listener, so an
     // add-before-remove ordering would replay a stale page on refetch instead of
@@ -130,9 +172,9 @@ export function usePaginatedQuery<T>(
         subs.delete(key);
       }
     }
-    for (const page of pages) {
+    for (const [index, page] of wanted.entries()) {
       const cursor = page.cursor;
-      const key = pageKey(cursor);
+      const key = pageKey(cursor, index);
       if (!subs.has(key)) {
         // ARC-133: Paginate.cursor is `?:`-optional; include only when non-empty
         // (exactOptionalPropertyTypes forbids literal `undefined`).
@@ -145,20 +187,19 @@ export function usePaginatedQuery<T>(
         };
         // A throw out of an effect unmounts the React tree.
         try {
-          const off = client.subscribe<PaginatedResultJson>(q, (result) => {
-            setPages((prev) => {
-              const idx = prev.findIndex((p) => p.cursor === cursor);
-              if (idx < 0) {
-                return prev; // page dropped by reset/refetch — stale write
-              }
-              const next = prev.slice();
-              next[idx] = { cursor, result };
-              return next;
-            });
-          });
+          const off = client.subscribe<PaginatedResultJson>(
+            q,
+            (result) => {
+              setPages((prev) => applyResult(prev, index, cursor, result));
+            },
+            (error) => {
+              setPages((prev) => applyError(prev, index, cursor, error));
+            },
+          );
           subs.set(key, off);
         } catch (error) {
           console.error("usePaginatedQuery could not subscribe", error);
+          setPages((prev) => applyError(prev, index, cursor, error as Error));
         }
       }
     }
@@ -182,12 +223,10 @@ export function usePaginatedQuery<T>(
   }, []);
 
   const data = pages.flatMap((p) => (p.result ? (p.result.docs as T[]) : []));
-  const loading = enabled && pages.some((p) => p.result === null);
+  const loading = enabled && pages.some((p) => p.result === null && !p.error);
   const lastResult = pages.length > 0 ? pages[pages.length - 1].result : null;
   const hasNextPage = lastResult ? lastResult.nextCursor != null : false;
-  // This hook passes no `onError` to `subscribe` (a failed page stays `null`);
-  // surfaced for API parity.
-  const error: Error | null = null;
+  const error = [...pages].reverse().find((p) => p.error)?.error ?? null;
 
   return { data, loading, error, hasNextPage, loadMore, refetch };
 }

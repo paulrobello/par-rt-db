@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { type ReactNode, useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
 import type { QueryJson } from "../src/protocol.js";
@@ -20,6 +21,7 @@ import {
   type OAuthProvider,
   useConnectionState,
   usePaginatedQuery,
+  usePresence,
   useQuery,
   useRtDbAuth,
 } from "../src/react.js";
@@ -65,6 +67,14 @@ function setup() {
     clearTimeoutImpl: () => {},
   });
   return { client, sockets };
+}
+
+function wrapperFor(client: RtDbClient) {
+  return ({ children }: { children?: ReactNode }) => (
+    <RtDbProvider client={client} authBaseUrl="http://h:8300">
+      {children}
+    </RtDbProvider>
+  );
 }
 
 function QueryItemsView({ query }: { query: RtQuery<Array<{ _id: string }>> }) {
@@ -927,6 +937,254 @@ describe("usePaginatedQuery", () => {
       });
     });
     expect(screen.getByText("count:2")).toBeTruthy();
+  });
+});
+
+async function renderPages() {
+  const { client, sockets } = setup();
+  const view = renderHook(
+    (props: { table: string }) =>
+      usePaginatedQuery<{ _id: string }>(() => ({ table: props.table }), { pageSize: 2 }),
+    { wrapper: wrapperFor(client), initialProps: { table: "items" } },
+  );
+  await act(async () => {
+    sockets[0].open();
+    sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+  });
+  const socket = sockets[0];
+  // a refused subscription ends without an unsubscribe frame
+  const refused = new Set<string>();
+  const live = () => {
+    const open = new Map<string, string | undefined>();
+    for (const m of socket.parsed()) {
+      if (m.type === "subscribe") open.set(m.queryId, m.query.paginate?.cursor);
+      if (m.type === "unsubscribe") open.delete(m.queryId);
+    }
+    for (const queryId of refused) open.delete(queryId);
+    return open;
+  };
+  const idAt = (cursor: string | undefined) => {
+    const hit = [...live()].find(([, c]) => c === cursor);
+    if (!hit) throw new Error(`no live subscription at cursor ${cursor}`);
+    return hit[0];
+  };
+  const page = async (cursor: string | undefined, ids: string[], nextCursor?: string) => {
+    const queryId = idAt(cursor);
+    await act(async () => {
+      socket.deliver({
+        type: "queryUpdate",
+        queryId,
+        result: { docs: ids.map((_id) => ({ _id })), ...(nextCursor ? { nextCursor } : {}) },
+      });
+    });
+  };
+  const refuse = async (cursor: string | undefined) => {
+    const queryId = idAt(cursor);
+    refused.add(queryId);
+    await act(async () => {
+      socket.deliver({
+        type: "subscribeErr",
+        queryId,
+        error: { code: "BAD_REQUEST", message: "index 'nope' not found" },
+      });
+    });
+  };
+  const frames = () => socket.parsed().filter((m) => m.type.endsWith("subscribe")).length;
+  return {
+    ...view,
+    page,
+    refuse,
+    frames,
+    cursors: () => [...live().values()],
+    ids: () => view.result.current.data.map((d) => d._id),
+    more: () => act(() => view.result.current.loadMore()),
+  };
+}
+
+async function threePages() {
+  const h = await renderPages();
+  await h.page(undefined, ["10", "20"], "a20");
+  await h.more();
+  await h.page("a20", ["30", "40"], "a40");
+  await h.more();
+  await h.page("a40", ["50", "60"], "a60");
+  return h;
+}
+
+describe("usePaginatedQuery re-anchors following pages", () => {
+  it("moves later pages after an insert into page 1", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["05", "10"], "a10");
+    // old rows stay on screen while the new subscription is pending
+    expect(h.ids()).toEqual(["05", "10", "30", "40", "50", "60"]);
+    expect(h.result.current.loading).toBe(false);
+    await h.page("a10", ["20", "30"], "a30");
+    await h.page("a30", ["40", "50"], "a50");
+    expect(h.ids()).toEqual(["05", "10", "20", "30", "40", "50"]);
+    expect(h.cursors().sort()).toEqual([undefined, "a10", "a30"].sort());
+  });
+
+  it("moves later pages after a delete in page 1", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["20", "30"], "a30");
+    expect(h.result.current.loading).toBe(false);
+    await h.page("a30", ["40", "50"], "a50");
+    await h.page("a50", ["60"]);
+    expect(h.ids()).toEqual(["20", "30", "40", "50", "60"]);
+    expect(h.result.current.hasNextPage).toBe(false);
+  });
+
+  it("follows a page that moves onto a cursor a later page still holds", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["30", "40"], "a40");
+    await h.page("a40", ["50", "60"], "a60");
+    await h.page("a60", ["70"]);
+    expect(h.ids()).toEqual(["30", "40", "50", "60", "70"]);
+  });
+
+  it("drops the following pages when page 1 no longer has a next cursor", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["10"]);
+    expect(h.ids()).toEqual(["10"]);
+    expect(h.result.current.hasNextPage).toBe(false);
+    expect(h.result.current.loading).toBe(false);
+    expect(h.cursors()).toEqual([undefined]);
+  });
+
+  it("does not resubscribe when the last row of a page stays", async () => {
+    const h = await threePages();
+    const before = h.frames();
+    await h.page(undefined, ["15", "20"], "a20");
+    expect(h.ids()).toEqual(["15", "20", "30", "40", "50", "60"]);
+    expect(h.frames()).toBe(before);
+  });
+});
+
+describe("usePaginatedQuery errors", () => {
+  it("reports a refused first page and stops loading", async () => {
+    const h = await renderPages();
+    await h.refuse(undefined);
+    expect(h.result.current.error?.message).toContain("not found");
+    expect(h.result.current.loading).toBe(false);
+  });
+
+  it("keeps delivered rows when a later page is refused", async () => {
+    const h = await renderPages();
+    await h.page(undefined, ["10", "20"], "a20");
+    await h.more();
+    await h.refuse("a20");
+    expect(h.ids()).toEqual(["10", "20"]);
+    expect(h.result.current.error?.message).toContain("not found");
+    expect(h.result.current.loading).toBe(false);
+  });
+
+  it("clears the error on refetch and on a change of query", async () => {
+    const h = await renderPages();
+    await h.refuse(undefined);
+    await act(() => h.result.current.refetch());
+    expect(h.result.current.error).toBeNull();
+    expect(h.result.current.loading).toBe(true);
+    await h.refuse(undefined);
+    await act(async () => h.rerender({ table: "other" }));
+    expect(h.result.current.error).toBeNull();
+    await h.page(undefined, ["1"]);
+    expect(h.ids()).toEqual(["1"]);
+  });
+});
+
+describe("usePaginatedQuery enabled", () => {
+  it("subscribes again after being disabled, without the old error", async () => {
+    const { client, sockets } = setup();
+    const view = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        usePaginatedQuery(() => ({ table: "items" }), { enabled }),
+      { wrapper: wrapperFor(client), initialProps: { enabled: true } },
+    );
+    await act(async () => {
+      sockets[0].open();
+      sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    });
+    const subs = () => sockets[0].parsed().filter((m) => m.type === "subscribe");
+    await act(async () => {
+      sockets[0].deliver({
+        type: "subscribeErr",
+        queryId: subs()[0].queryId,
+        error: { code: "BAD_REQUEST", message: "nope" },
+      });
+    });
+    expect(view.result.current.error).not.toBeNull();
+    await act(async () => view.rerender({ enabled: false }));
+    expect(view.result.current.error).toBeNull();
+    await act(async () => view.rerender({ enabled: true }));
+    expect(subs()).toHaveLength(2);
+    expect(view.result.current.loading).toBe(true);
+  });
+});
+
+describe("a result is shown only under what it was subscribed for", () => {
+  it("useQuery never commits the previous query's rows", async () => {
+    const { client, sockets } = setup();
+    const seen: string[] = [];
+    const view = renderHook(
+      ({ table }: { table: string }) => {
+        const rows = useQuery<string[]>(
+          table === "skip" ? "skip" : ({ json: { table } } as RtQuery<string[]>),
+        );
+        useLayoutEffect(() => {
+          seen.push(`${table}:${rows?.join() ?? "-"}`);
+        });
+        return rows;
+      },
+      { wrapper: wrapperFor(client), initialProps: { table: "a" } },
+    );
+    await act(async () => {
+      sockets[0].open();
+      sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    });
+    const answer = async (table: string) => {
+      const sub = sockets[0]
+        .parsed()
+        .reverse()
+        .find((m) => m.type === "subscribe" && m.query.table === table);
+      await act(async () => {
+        sockets[0].deliver({ type: "queryUpdate", queryId: sub.queryId, result: [table] });
+      });
+    };
+    await answer("a");
+    await act(async () => view.rerender({ table: "b" }));
+    await answer("b");
+    await act(async () => view.rerender({ table: "skip" }));
+    expect(view.result.current).toBeUndefined();
+    expect(seen).toContain("a:a");
+    expect(seen).toContain("b:b");
+    expect(seen.filter((s) => !["a:-", "a:a", "b:-", "b:b", "skip:-"].includes(s))).toEqual([]);
+  });
+
+  it("usePresence never commits the previous room's members", async () => {
+    const { client, sockets } = setup();
+    const seen: string[] = [];
+    const view = renderHook(
+      ({ room }: { room: string }) => {
+        const { members } = usePresence(room);
+        useLayoutEffect(() => {
+          seen.push(`${room}:${members.length}`);
+        });
+        return members;
+      },
+      { wrapper: wrapperFor(client), initialProps: { room: "a" } },
+    );
+    await act(async () => {
+      sockets[0].open();
+      sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    });
+    const empty = view.result.current;
+    await act(async () => {
+      sockets[0].deliver({ type: "presenceSnapshot", room: "a", members: [{ user: "u" }] });
+    });
+    expect(view.result.current).toHaveLength(1);
+    await act(async () => view.rerender({ room: "b" }));
+    expect(seen).not.toContain("b:1");
+    expect(view.result.current).toBe(empty);
   });
 });
 

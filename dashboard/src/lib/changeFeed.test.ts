@@ -82,7 +82,7 @@ describe("loadDocumentHistory", () => {
     ]);
     const history = await loadDocumentHistory(client, "db1", "docs", "doc-1", signal);
     expect(history.entries.map((e) => e.seq)).toEqual([1, 61]);
-    expect(history.bounded).toBe(false);
+    expect(history.skipped).toBeNull();
     expect(history.scanned).toBe(3);
     expect(client.adminChanges).toHaveBeenNthCalledWith(1, "db1", {
       // A trimmed log answers 410 for position 0, so the first page names none.
@@ -96,15 +96,19 @@ describe("loadDocumentHistory", () => {
     });
   });
 
-  it("reports bounded when the scan cap is exhausted before reaching head", async () => {
+  it("reports a skipped range when the two scans cannot reach the head", async () => {
     const pages: ChangeFeedResponse[] = [];
     for (let i = 0; i < HISTORY_SCAN_LIMIT / 500; i++) {
       const ops = Array.from({ length: 500 }, (_, n) => op({ seq: i * 500 + n + 1 }));
       pages.push(page({ ops, nextSeq: (i + 1) * 500, head: 6000 }));
     }
-    // 5000 ops scanned without reaching head=6000 -> bounded scan.
+    // The second scan starts at 20000 - 5000, past the first one's cursor.
+    for (const p of pages) p.head = 20_000;
+    for (let i = 0; i < HISTORY_SCAN_LIMIT / 500; i++) {
+      pages.push(page({ ops: [], nextSeq: 15_000 + (i + 1) * 500, head: 20_000 }));
+    }
     const history = await loadDocumentHistory(makeClient(pages), "db1", "docs", "doc-1", signal);
-    expect(history.bounded).toBe(true);
+    expect(history.skipped).toEqual({ from: 5001, to: 15_000 });
   });
 
   it("keeps paging when the server cuts pages short of the op cap", async () => {
@@ -113,7 +117,7 @@ describe("loadDocumentHistory", () => {
     );
     const history = await loadDocumentHistory(makeClient(pages), "db1", "docs", "doc-1", signal);
     expect(history.scanned).toBe(20);
-    expect(history.bounded).toBe(false);
+    expect(history.skipped).toBeNull();
   });
 
   it("rejects when the database is recreated mid-scan (logId changes)", async () => {
@@ -140,5 +144,40 @@ describe("loadDocumentHistory", () => {
     await expect(loadDocumentHistory(client, "db1", "docs", "doc-1", ctl.signal)).rejects.toThrow(
       "Aborted",
     );
+  });
+});
+
+describe("loadDocumentHistory past the scan limit", () => {
+  const signal = new AbortController().signal;
+
+  /** A log of `head` ops of one table: doc-1 is written at `writes`. */
+  function logClient(head: number, writes: number[]) {
+    const adminChanges = vi.fn(async (_db: string, o: { since?: number; limit: number }) => {
+      const since = o.since ?? 0;
+      const nextSeq = Math.min(head, since + o.limit);
+      const ops = Array.from({ length: nextSeq - since }, (_, i) => {
+        const seq = since + i + 1;
+        return op({ seq, docId: writes.includes(seq) ? "doc-1" : "other" });
+      });
+      return page({ ops, nextSeq, head });
+    });
+    return { adminChanges, client: { adminChanges } as unknown as RtDbAdminClient };
+  }
+
+  it("continues to the head when the rest fits in one more scan", async () => {
+    const { client } = logClient(5002, [1, 5002]);
+    const history = await loadDocumentHistory(client, "db1", "docs", "doc-1", signal);
+    expect(history.entries.map((e) => e.seq)).toEqual([1, 5002]);
+    expect(history.skipped).toBeNull();
+    expect(history.scanned).toBe(5002);
+  });
+
+  it("scans the newest ops and reports the range it skipped", async () => {
+    const { client, adminChanges } = logClient(20000, [1, 9000, 15001, 20000]);
+    const history = await loadDocumentHistory(client, "db1", "docs", "doc-1", signal);
+    expect(history.entries.map((e) => e.seq)).toEqual([1, 15001, 20000]);
+    expect(history.skipped).toEqual({ from: 5001, to: 15000 });
+    expect(history.scanned).toBe(2 * HISTORY_SCAN_LIMIT);
+    expect(adminChanges).toHaveBeenCalledTimes(20);
   });
 });

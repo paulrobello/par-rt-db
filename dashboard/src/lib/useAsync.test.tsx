@@ -86,3 +86,54 @@ describe("useAsync", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("useAsync overlapping loads", () => {
+  // Every load is held until the test answers it.
+  function mount() {
+    const calls: { db: string; ok: (v: string[]) => void; fail: (e: unknown) => void }[] = [];
+    const view = renderHook(
+      ({ db }: { db: string }) =>
+        useAsync(
+          () => new Promise<string[]>((ok, fail) => calls.push({ db, ok, fail })),
+          [db],
+          [] as string[],
+          { resetOnChange: true },
+        ),
+      { initialProps: { db: "a" } },
+    );
+    return { ...view, calls };
+  }
+
+  it("ignores a late success for the previous deps", async () => {
+    const { result, rerender, calls } = mount();
+    await act(async () => rerender({ db: "b" }));
+    await act(async () => calls[1].ok(["row of b"]));
+    await act(async () => calls[0].ok(["row of a"]));
+    expect(result.current.data).toEqual(["row of b"]);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("ignores a late rejection for the previous deps, and keeps loading until the current answer", async () => {
+    const { result, rerender, calls } = mount();
+    await act(async () => rerender({ db: "b" }));
+    await act(async () => calls[0].fail(new Error("a failed")));
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+    await act(async () => calls[1].ok(["row of b"]));
+    expect(result.current.data).toEqual(["row of b"]);
+  });
+
+  it("with the same deps, applies answers in call order only", async () => {
+    const { result, calls } = mount();
+    await act(async () => {
+      void result.current.refresh();
+      void result.current.refresh();
+    });
+    await act(async () => calls[1].ok(["second"]));
+    expect(result.current.data).toEqual(["second"]);
+    await act(async () => calls[0].ok(["first"]));
+    expect(result.current.data).toEqual(["second"]);
+    await act(async () => calls[2].ok(["third"]));
+    expect(result.current.data).toEqual(["third"]);
+  });
+});

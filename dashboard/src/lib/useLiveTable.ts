@@ -87,7 +87,14 @@ export function useLiveTable(
     }
 
     let cancelled = false;
+    // Polls overlap and answer in any order: apply one only if it is newer than
+    // the last applied. Requiring the newest would show nothing on a server
+    // slower than the fallback interval.
+    let issued = 0;
+    let applied = 0;
     const poll = async () => {
+      const n = ++issued;
+      const supersedes = () => !cancelled && n > applied;
       try {
         const r = (await admin.adminQuery(db, query, { includeDeleted })) as Doc[];
         // The server does not stamp deleted rows in the result. The live-only
@@ -99,15 +106,19 @@ export function useLiveTable(
           const liveIds = new Set(liveRows.map((d) => d._id));
           for (const d of r) if (!liveIds.has(d._id)) deleted.add(d._id);
         }
-        if (!cancelled) {
+        if (supersedes()) {
+          applied = n;
           setDocs(r);
           setDeletedIds(deleted);
           setError(null);
+          setLoading(false);
         }
       } catch (e) {
-        if (!cancelled) setError(toErrorMessage(e));
-      } finally {
-        if (!cancelled) setLoading(false);
+        if (supersedes()) {
+          applied = n;
+          setError(toErrorMessage(e));
+          setLoading(false);
+        }
       }
     };
     refresh.current = poll;
@@ -136,7 +147,8 @@ export function useLiveTable(
   useEffect(() => {
     if (live) return;
     if (!ops || ops.length === 0) {
-      lastSeen.current = null;
+      // An empty feed is still a position: the next frame is news.
+      lastSeen.current = { feedEpoch: "", seq: 0 };
       return;
     }
     const { feedEpoch } = ops[0];
@@ -150,7 +162,7 @@ export function useLiveTable(
       if (op.db === db && op.table === table) match = true;
     }
     lastSeen.current = { feedEpoch, seq };
-    // First sighting (mount or stream just came up) only sets the mark: the
+    // A mount onto a feed that already holds ops only sets the mark: the
     // mount-time poll above already loaded fresh data.
     if (match && mark) void refresh.current();
   }, [ops, db, table, live]);

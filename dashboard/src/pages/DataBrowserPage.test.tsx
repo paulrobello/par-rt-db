@@ -2,7 +2,7 @@ import type { ChangeOp, RtDbAdminClient } from "@parcom/par-rt-db";
 import { RtDbError } from "@parcom/par-rt-db";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const deletedIdsForTest = vi.hoisted(() => new Set<string>());
@@ -11,12 +11,13 @@ const mocks = vi.hoisted(() => ({
   adminMutate: vi.fn(),
   adminChanges: vi.fn(),
   adminQuery: vi.fn(),
+  docs: [] as { _id: string; _creationTime: number; _version: number; [k: string]: unknown }[],
 }));
 vi.mock("../lib/admin", () => ({ useAdmin: () => ({ client: mocks }) }));
 vi.mock("../lib/useLiveTable", () => ({
   useLiveTable: () => ({
     deletedIds: deletedIdsForTest,
-    docs: [{ _id: "d1", _creationTime: 1, _version: 3, name: "current", extra: true }],
+    docs: mocks.docs,
     loading: false,
     error: null,
     live: false,
@@ -54,7 +55,8 @@ function mount(): void {
 async function openHistory(): Promise<ReturnType<typeof userEvent.setup>> {
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "History" }));
-  await screen.findByLabelText("Version history");
+  // The ceiling only catches a hang: a two-scan history is thousands of ops.
+  await screen.findByLabelText("Version history", {}, { timeout: 60_000 });
   return user;
 }
 const versions = [
@@ -63,6 +65,7 @@ const versions = [
   op(3, { _id: "d1", _creationTime: 1, _version: 3, name: "third", nested: { a: 1 } }),
 ];
 beforeEach(() => {
+  mocks.docs = [{ _id: "d1", _creationTime: 1, _version: 3, name: "current", extra: true }];
   mocks.getSchema.mockReset().mockResolvedValue({ tables: {} });
   mocks.adminMutate.mockReset().mockResolvedValue([]);
   mocks.adminChanges.mockReset().mockImplementation((_db: string, opts: { since?: number }) =>
@@ -123,21 +126,23 @@ describe("document history", () => {
     });
     await screen.findByRole("status");
   });
-  it("caps scanning at ten pages and shows the bound/retention disclosure", async () => {
+  it("caps each scan at ten pages and names the changes it did not scan", async () => {
     mocks.adminChanges.mockImplementation((_db: string, opts: { since?: number }) => {
       const since = opts.since ?? 0;
       const ops = Array.from({ length: 500 }, (_, i) => op(since + i + 1, { value: i }, "other"));
-      return feed(ops, since + 500, 6000);
+      return feed(ops, since + 500, 20_000);
     });
     mount();
     await openHistory();
-    expect(await screen.findByText(/Scan stopped after 5000 ops/)).toBeInTheDocument();
-    expect(mocks.adminChanges).toHaveBeenCalledTimes(10);
+    expect(
+      await screen.findByText("Changes between seq 5001 and seq 15000 were not scanned."),
+    ).toBeInTheDocument();
     expect(mocks.adminChanges.mock.calls.map((call) => call[1].since)).toEqual([
       undefined,
       ...Array.from({ length: 9 }, (_, i) => (i + 1) * 500),
+      ...Array.from({ length: 10 }, (_, i) => 15_000 + i * 500),
     ]);
-  });
+  }, 120_000);
   it("surfaces expired retention without inventing versions", async () => {
     mocks.adminChanges.mockRejectedValueOnce(
       RtDbError.fromEnvelope({ code: "CURSOR_EXPIRED", message: "cursor predates retention" }, 410),
@@ -269,5 +274,52 @@ describe("soft-deleted rows", () => {
     } finally {
       deletedIdsForTest.clear();
     }
+  });
+});
+
+describe("an open editor and the live window", { timeout: 120_000 }, () => {
+  function tree() {
+    return (
+      <MemoryRouter initialEntries={["/dbs/test-db/tables/docs"]}>
+        <Link to="/dbs/test-db/tables/other">other table</Link>
+        <Routes>
+          <Route path="/dbs/:db/tables/:table" element={<DataBrowserPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+  }
+  const draft = '{"name":"my long edit"}';
+
+  async function typeDraft() {
+    const view = render(tree());
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Document JSON"), { target: { value: draft } });
+    return { user, rerender: () => view.rerender(tree()) };
+  }
+
+  it("keeps the draft when the row leaves the window", async () => {
+    const { rerender } = await typeDraft();
+    mocks.docs = [{ _id: "d2", _creationTime: 2, _version: 1, name: "newer" }];
+    rerender();
+    expect(screen.getByLabelText("Document JSON")).toHaveValue(draft);
+  });
+
+  it("keeps the draft and the opened version when the row changes", async () => {
+    const { user, rerender } = await typeDraft();
+    mocks.docs = [{ _id: "d1", _creationTime: 1, _version: 4, name: "theirs" }];
+    rerender();
+    expect(screen.getByLabelText("Document JSON")).toHaveValue(draft);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(mocks.adminMutate.mock.calls[0][1].steps[0]).toMatchObject({ version: 3 });
+  });
+
+  it("closes the editor on navigation to another table", async () => {
+    const { user } = await typeDraft();
+    await user.click(screen.getByRole("link", { name: "other table" }));
+    expect(screen.queryByLabelText("Document JSON")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "other" })).toBeTruthy(), {
+      timeout: 60_000,
+    });
   });
 });
