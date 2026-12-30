@@ -536,9 +536,10 @@ async fn ws_upgrade(
         })
 }
 
-/// Tracks a sliding 10s message-count window per connection: more than 200
-/// messages within ANY 10s span closes the connection (see
-/// `handle_text_frame`). Sliding, not tumbling: a fixed window that resets on
+/// Tracks a sliding 10s count of inbound frames per connection: more than 200
+/// within ANY 10s span closes the connection. On `/sync` it counts text
+/// messages (`handle_text_frame`) and PING and PONG frames, before
+/// authentication too; `/admin/stream` counts what it reads. Sliding, not tumbling: a fixed window that resets on
 /// a boundary admitted ~400 messages in under a second when a client burst
 /// on both sides of it (RT-042), twice the rate the README promises.
 pub(crate) struct ConnRateLimiter {

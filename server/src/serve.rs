@@ -7,6 +7,8 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -34,6 +36,39 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest gap allowed between two frames of a request body. It does not
 /// bound the total time of an upload.
 pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Test-only switch (`test-support` feature): while set, no meter refills, so
+/// a test can spend a bucket however slowly the server reads.
+#[cfg(any(test, feature = "test-support"))]
+static TEST_NO_REFILL: AtomicBool = AtomicBool::new(false);
+
+/// Stops every [`ByteMeter`] from refilling until the returned guard drops.
+#[cfg(any(test, feature = "test-support"))]
+pub fn stop_byte_meter_refill() -> RefillStopped {
+    TEST_NO_REFILL.store(true, Ordering::Relaxed);
+    RefillStopped
+}
+
+/// Restores the refill when dropped. See [`stop_byte_meter_refill`].
+#[cfg(any(test, feature = "test-support"))]
+pub struct RefillStopped;
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for RefillStopped {
+    fn drop(&mut self) {
+        TEST_NO_REFILL.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn refill_stopped() -> bool {
+    TEST_NO_REFILL.load(Ordering::Relaxed)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn refill_stopped() -> bool {
+    false
+}
 
 /// A connection's inbound byte allowance, shared between its stream and the
 /// handler that upgraded it. It counts nothing until armed, so plain HTTP is
@@ -90,12 +125,20 @@ impl ByteMeter {
 
     /// Takes `bytes` from the allowance. `false` means it ran out.
     fn charge(&self, bytes: usize) -> bool {
+        self.charge_at(bytes, Instant::now())
+    }
+
+    fn charge_at(&self, bytes: usize, now: Instant) -> bool {
         let mut meter = self.lock();
         let Meter::On(allowance) = &mut *meter else {
             return matches!(*meter, Meter::Off);
         };
-        let now = Instant::now();
-        let refill = now.duration_since(allowance.since).as_secs_f64() * allowance.per_second;
+        let per_second = if refill_stopped() {
+            0.0
+        } else {
+            allowance.per_second
+        };
+        let refill = now.duration_since(allowance.since).as_secs_f64() * per_second;
         allowance.since = now;
         allowance.left = (allowance.left + refill).min(allowance.capacity) - bytes as f64;
         if allowance.left < 0.0 {
@@ -233,4 +276,49 @@ where
     connections.close();
     connections.wait().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_spent_bucket_trips_and_stays_tripped() {
+        let meter = ByteMeter::default();
+        meter.arm_bucket(100, WINDOW);
+        let now = Instant::now();
+        assert!(meter.charge_at(100, now));
+        assert!(!meter.charge_at(1, now));
+        assert!(meter.tripped());
+        assert!(!meter.charge_at(0, now + WINDOW));
+    }
+
+    #[test]
+    fn a_bucket_refills_over_its_window_up_to_its_capacity() {
+        let meter = ByteMeter::default();
+        meter.arm_bucket(100, WINDOW);
+        let start = Instant::now();
+        assert!(meter.charge_at(100, start));
+        assert!(meter.charge_at(100, start + WINDOW));
+        // A longer pause buys no more than the capacity.
+        assert!(!meter.charge_at(101, start + WINDOW * 5));
+    }
+
+    #[test]
+    fn a_total_does_not_refill() {
+        let meter = ByteMeter::default();
+        meter.arm_total(100);
+        let start = Instant::now();
+        assert!(meter.charge_at(100, start));
+        assert!(!meter.charge_at(1, start + WINDOW));
+    }
+
+    #[test]
+    fn an_unarmed_meter_never_trips() {
+        let meter = ByteMeter::default();
+        assert!(meter.charge_at(usize::MAX, Instant::now()));
+        assert!(!meter.tripped());
+    }
 }

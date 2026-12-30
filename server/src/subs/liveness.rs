@@ -215,8 +215,8 @@ pub(super) async fn token_scope(
         }
     };
     // RT-420: re-read each token's live owner scope alongside its allowlist so a
-    // `PATCH /admin/token` owner change ends the token's live subscriptions on
-    // the next fan-out, on every replica (the documented cross-replica path; the
+    // `PATCH /admin/token` owner change ends the token's live subscriptions at
+    // the next fan-out that re-runs one of them, on every replica (the documented cross-replica path; the
     // replica that handled the PATCH also ends them synchronously via
     // `revoke_token_subs`). A failure here fails closed like the allowlist read.
     let live_owner = match crate::auth::tokens::live_owner_many(pool, &ids).await {

@@ -43,10 +43,14 @@ async fn send_json(ws: &mut WsStream, msg: Value) {
         .expect("send frame");
 }
 
+/// The next text frame. The server's liveness Ping may arrive at any time.
 async fn recv_json(ws: &mut WsStream) -> Value {
-    match ws.next().await.expect("stream ended").expect("frame ok") {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Text(text) => break serde_json::from_str(&text).expect("parse json"),
+            Message::Ping(_) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
 }
 
@@ -599,27 +603,54 @@ async fn rate_limit_exceeded_closes_connection() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sends one frame more than the rate limit as protocol pings and expects the
-/// text flood's answer: the `error_type` frame, then `4400`.
-async fn expect_ping_flood_refused(ws: &mut WsStream, error_type: &str) {
-    for _ in 0..201 {
-        ws.send(Message::Ping(Vec::new().into()))
-            .await
-            .expect("send ping frame");
-    }
-    let msg = loop {
-        match ws.next().await.expect("stream ended").expect("frame ok") {
-            Message::Pong(_) => {}
-            Message::Text(text) => break serde_json::from_str::<Value>(&text).expect("json"),
-            other => panic!("expected pongs, then an error frame, got {other:?}"),
+/// Sends protocol pings, one more than the rate limit at a time, until a frame
+/// satisfies `is_refusal`. Another burst follows once the last one is answered,
+/// or after a silence longer than the limiter's window (PONGs can coalesce), so
+/// a server slower than the window gets more and, on a fast one, the close does
+/// not race unread input.
+async fn flood_pings_until(ws: &mut WsStream, is_refusal: fn(&Message) -> bool) -> Message {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let mut owed = 0;
+        loop {
+            if owed == 0 {
+                // A send fails once the server has closed: the refusal is
+                // then already on its way.
+                for _ in 0..201 {
+                    let _ = ws.feed(Message::Ping(Vec::new().into())).await;
+                }
+                let _ = ws.flush().await;
+                owed = 201;
+            }
+            let Ok(next) = tokio::time::timeout(Duration::from_secs(15), ws.next()).await else {
+                owed = 0;
+                continue;
+            };
+            match next.expect("stream ended").expect("frame ok") {
+                msg if is_refusal(&msg) => break msg,
+                Message::Pong(_) => owed -= 1,
+                Message::Ping(_) | Message::Text(_) => {}
+                other => panic!("expected the refusal, got {other:?}"),
+            }
         }
+    })
+    .await
+    .expect("the flood was never refused")
+}
+
+/// Floods `/sync` with pings and expects the text flood's answer: the
+/// `error_type` frame, then `4400`.
+async fn expect_ping_flood_refused(ws: &mut WsStream, error_type: &str) {
+    let refusal = flood_pings_until(ws, |msg| matches!(msg, Message::Text(_))).await;
+    let Message::Text(text) = refusal else {
+        unreachable!()
     };
+    let msg: Value = serde_json::from_str(&text).expect("json");
     assert_eq!(msg["type"], json!(error_type));
     assert_eq!(msg["error"]["message"], json!("rate limit exceeded"));
     // Pongs already owed may still precede the close.
     loop {
         match ws.next().await.expect("stream ended").expect("frame ok") {
-            Message::Pong(_) => {}
+            Message::Pong(_) | Message::Ping(_) => {}
             Message::Close(Some(frame)) => break assert_eq!(u16::from(frame.code), 4400),
             other => panic!("expected a close frame with code 4400, got {other:?}"),
         }
@@ -659,8 +690,7 @@ fn fragment(payload: &str, op: Data, fin: bool) -> Message {
 
 /// Starts a message it never finishes, then sends empty continuation frames
 /// until the server answers. Each frame spells its zero length the long way
-/// (14 bytes), so a slow build parses the allowance away faster than it
-/// refills.
+/// (14 bytes).
 async fn expect_fragment_flood_refused(mut ws: WsStream, error_type: &str) {
     ws.send(fragment("{", Data::Text, false))
         .await
@@ -704,6 +734,8 @@ async fn fragment_flood_is_closed() -> anyhow::Result<()> {
     let db = fresh_db(&state).await;
     let token = mint_token(addr, &db).await;
 
+    // Without this the server must read faster than the bucket refills.
+    let _no_refill = rtdb_server::serve::stop_byte_meter_refill();
     let mut ws = ws_connect(addr).await;
     auth(&mut ws, &token, &db).await;
     expect_fragment_flood_refused(ws, "protocolErr").await;
@@ -2918,6 +2950,24 @@ async fn expect_only_the_marker_pushed(ws: &mut WsStream) {
     }
 }
 
+/// Holds the rate limiter's clock mid-minute, so a slow run cannot roll into a
+/// fresh allowance. Drop restores the wall clock.
+struct PinnedMinute;
+
+impl PinnedMinute {
+    fn pin() -> Self {
+        let now = u64::try_from(rtdb_server::db::now_ms()).expect("clock after epoch") / 1000;
+        rtdb_server::rate_limit::pin_rate_limit_clock((now / 60) * 60 + 30);
+        PinnedMinute
+    }
+}
+
+impl Drop for PinnedMinute {
+    fn drop(&mut self) {
+        rtdb_server::rate_limit::unpin_rate_limit_clock();
+    }
+}
+
 /// Sends `query` under the live queryId `q1`, expects it to be refused with
 /// `code`, then writes and expects the replaced query to stay silent.
 async fn expect_refusal_ends_q1(
@@ -2959,6 +3009,7 @@ async fn refused_resubscribe_with_a_bad_query_ends_the_old_subscription() -> any
 
 #[tokio::test]
 async fn refused_resubscribe_over_the_rate_limit_ends_the_old_subscription() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
     let state = test_state_with_rate_limits(2, 0).await;
     let addr = spawn_app(state.clone()).await;
     let db = fresh_db(&state).await;
@@ -2982,17 +3033,6 @@ async fn refused_resubscribe_with_a_too_large_result_ends_the_old_subscription()
     let addr = spawn_app(state.clone()).await;
     let db = fresh_db(&state).await;
     let token = mint_token(addr, &db).await;
-    let mut ws = ws_connect(addr).await;
-    auth(&mut ws, &token, &db).await;
-    send_json(
-        &mut ws,
-        json!({"type": "subscribe", "queryId": "q1",
-               "query": {"table": "workItems", "index": "by_status", "eq": ["done"]}}),
-    )
-    .await;
-    assert_eq!(recv_json(&mut ws).await["type"], json!("queryUpdate"));
-    let done = json!({"table": "workItems", "index": "by_status", "eq": ["done"], "count": true});
-    subscribe_marker(&mut ws, done).await;
     // 17 MB of backlog rows: over the live-result ceiling for the replacement.
     let writer_id = "0".repeat(32);
     for _ in 0..34 {
@@ -3013,6 +3053,17 @@ async fn refused_resubscribe_with_a_too_large_result_ends_the_old_subscription()
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
     }
 
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q1",
+               "query": {"table": "workItems", "index": "by_status", "eq": ["done"]}}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("queryUpdate"));
+    let done = json!({"table": "workItems", "index": "by_status", "eq": ["done"], "count": true});
+    subscribe_marker(&mut ws, done).await;
     send_json(
         &mut ws,
         json!({"type": "subscribe", "queryId": "q1", "query": {"table": "workItems"}}),
@@ -3042,6 +3093,7 @@ async fn refused_resubscribe_with_a_too_large_result_ends_the_old_subscription()
 
 #[tokio::test]
 async fn refused_feed_resubscribe_ends_the_old_feed() -> anyhow::Result<()> {
+    let _pinned = PinnedMinute::pin();
     let state = test_state_with_rate_limits(1, 0).await;
     let addr = spawn_app(state.clone()).await;
     let db = fresh_db(&state).await;
@@ -3105,7 +3157,7 @@ async fn expect_close_handshake(mut ws: WsStream) {
                     break;
                 }
                 // Stream traffic already on its way.
-                Some(Ok(Message::Text(_))) => {}
+                Some(Ok(Message::Text(_) | Message::Ping(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
             }
         }
@@ -3173,19 +3225,10 @@ async fn admin_stream_ping_flood_is_closed() -> anyhow::Result<()> {
     let addr = spawn_app(state.clone()).await;
 
     let mut ws = admin_stream(addr).await;
-    for _ in 0..201 {
-        ws.send(Message::Ping(Vec::new().into())).await?;
-    }
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match ws.next().await.expect("stream ended").expect("frame ok") {
-                Message::Close(Some(frame)) => break assert_eq!(u16::from(frame.code), 4400),
-                Message::Pong(_) | Message::Text(_) => {}
-                other => panic!("expected a close frame, got {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("the flood was never refused");
+    let refusal = flood_pings_until(&mut ws, |msg| matches!(msg, Message::Close(_))).await;
+    let Message::Close(Some(frame)) = refusal else {
+        panic!("expected a close frame with a code, got {refusal:?}");
+    };
+    assert_eq!(u16::from(frame.code), 4400);
     Ok(())
 }
