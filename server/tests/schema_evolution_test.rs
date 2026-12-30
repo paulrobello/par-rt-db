@@ -702,3 +702,43 @@ async fn restore_rebuilds_partial_index_from_string_to_int64() {
 async fn restore_rebuilds_partial_index_from_int64_to_string() {
     restore_keeps_partial_unique_index("string", "int64", "toInt64").await;
 }
+
+/// The stored schema comes back from jsonb with `1e17` as an integer; pushing
+/// the same schema again is still a no-op, and a real change is still refused.
+#[tokio::test]
+async fn re_push_of_a_schema_holding_a_large_float_is_a_no_op() {
+    let schema = |n: f64| {
+        json_schema(serde_json::json!({ "tables": { "t": {
+            "fields": {
+                "n": { "type": "number" },
+                "l": { "type": "optional", "inner": { "type": "literal", "value": n } },
+                "c": { "type": "optional", "inner": { "type": "number" } }
+            },
+            "indexes": [{ "name": "i", "fields": ["n"], "where":
+                { "op": "lt", "field": "n", "value": n } }],
+            "defaults": { "n": n },
+            "authorize": { "op": "lt", "field": "n", "value": n },
+            "computed": { "c": { "op": "literal", "value": n } }
+        }}}))
+    };
+    let state = test_state().await;
+    let db = fresh_empty_db(&state).await;
+    let committers = &state.realtime.committers;
+    committers
+        .push_schema(&db, schema(1e17))
+        .await
+        .expect("push");
+    committers
+        .push_schema(&db, schema(1e17))
+        .await
+        .expect("the same schema again");
+    let history = rtdb_server::schema_history::list(&state.pool, &db, 10, 0)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 1, "the second push applied nothing");
+    let err = committers
+        .push_schema(&db, schema(2e17))
+        .await
+        .expect_err("a changed literal is destructive");
+    assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+}

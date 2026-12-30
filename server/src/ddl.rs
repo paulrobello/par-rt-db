@@ -633,6 +633,19 @@ pub(crate) struct PushOutcome {
     pub ddl_executed: bool,
 }
 
+/// `schema` with every number in the form jsonb gives back.
+pub(crate) fn as_stored(schema: &SchemaDef) -> Result<SchemaDef, RtDbError> {
+    let round_trip = || {
+        let mut value = serde_json::to_value(schema)?;
+        par_rt_db_core::engine::to_stored_form(&mut value);
+        serde_json::from_value(value)
+    };
+    round_trip().map_err(|e: serde_json::Error| {
+        tracing::error!(error = %e, "failed to normalize schema");
+        RtDbError::internal("failed to read schema")
+    })
+}
+
 /// Shared pre-flight for both push entry points: validation, previous-schema
 /// load, trgm grandfathering, destructive-change rejection — and the
 /// unchanged-schema short-circuit. 2026-11-05 incident: clients re-pushing an
@@ -657,8 +670,10 @@ enum PreparedPush {
 async fn prepare_push(
     pool: &PgPool,
     db: &str,
-    mut schema: SchemaDef,
+    schema: SchemaDef,
 ) -> Result<PreparedPush, RtDbError> {
+    // The stored schema is read back from jsonb, so compare in that form.
+    let mut schema = as_stored(&schema)?;
     schema.validate()?;
     validate_db_name(db)?;
     validate_search_languages(pool, &schema).await?;

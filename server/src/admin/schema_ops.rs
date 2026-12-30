@@ -109,7 +109,8 @@ pub(super) async fn preview_schema(
     }
     body.schema.validate()?;
     let current = db::load_schema(&state.pool, &db).await?;
-    let diff = crate::schema_diff::diff(current.as_ref(), &body.schema);
+    let schema = crate::ddl::as_stored(&body.schema)?;
+    let diff = crate::schema_diff::diff(current.as_ref(), &schema);
     Ok(Json(diff))
 }
 
