@@ -56,12 +56,40 @@ interface Page {
 
 const DEFAULT_PAGE_SIZE = 20;
 
+/** Stores a page's result and re-anchors the page that follows it. */
+function applyResult(
+  prev: Page[],
+  index: number,
+  cursor: string | undefined,
+  result: PaginatedResultJson,
+): Page[] {
+  if (prev[index]?.cursor !== cursor) {
+    return prev; // page dropped or moved since it subscribed — stale write
+  }
+  const next = prev.slice();
+  next[index] = { cursor, result };
+  const end = result.nextCursor;
+  if (end == null) {
+    return next.slice(0, index + 1);
+  }
+  const following = next[index + 1];
+  if (following && following.cursor !== end) {
+    next[index + 1] = { cursor: end, result: following.result };
+  }
+  return next;
+}
+
 /**
  * Reactive, cursor-based pagination over a `paginate` query. Each loaded page
  * is a live `client.subscribe` subscription; docs are stitched across pages,
  * and `loadMore` advances the cursor returned by the last page. Mirrors the
  * `useQuery` subscription lifecycle (context-sourced client, keyed by the
  * serialized query shape, immediate cached-value replay on re-subscribe).
+ *
+ * A page's end moves as rows are inserted or deleted, so each result re-anchors
+ * the following page to its `nextCursor` (dropping the following pages when
+ * there is none). A moved page keeps its old rows until the new subscription
+ * delivers.
  *
  * The page-subscription set is incrementally diffed against the desired cursor
  * list, so requesting page N+1 does not re-subscribe pages 1..N.
@@ -96,7 +124,9 @@ export function usePaginatedQuery<T>(
     setPages(enabled ? [{ cursor: undefined, result: null }] : []);
   }
 
-  // Live page subscriptions, keyed by (query shape, page size, cursor, nonce).
+  // Live page subscriptions, keyed by (position, query shape, page size, cursor,
+  // nonce). The position is part of the key because a page can move onto the
+  // cursor a later page still holds.
   // Incrementally diffed so a stable page keeps its subscription — and its
   // cached value — across loads of later pages.
   const subsRef = useRef<Map<string, () => void>>(new Map());
@@ -117,9 +147,9 @@ export function usePaginatedQuery<T>(
       return;
     }
     const subs = subsRef.current;
-    const pageKey = (cursor: string | undefined) =>
-      `${queryKey} ${pageSize} ${cursor ?? ""} ${refetchNonce}`;
-    const desired = new Set(pages.map((p) => pageKey(p.cursor)));
+    const pageKey = (cursor: string | undefined, index: number) =>
+      `${index} ${queryKey} ${pageSize} ${cursor ?? ""} ${refetchNonce}`;
+    const desired = new Set(pages.map((p, i) => pageKey(p.cursor, i)));
     // Tear down stale subs BEFORE creating new ones: `client.subscribe` dedupes
     // by serialized query and replays the cached value to a new listener, so an
     // add-before-remove ordering would replay a stale page on refetch instead of
@@ -130,9 +160,9 @@ export function usePaginatedQuery<T>(
         subs.delete(key);
       }
     }
-    for (const page of pages) {
+    for (const [index, page] of pages.entries()) {
       const cursor = page.cursor;
-      const key = pageKey(cursor);
+      const key = pageKey(cursor, index);
       if (!subs.has(key)) {
         // ARC-133: Paginate.cursor is `?:`-optional; include only when non-empty
         // (exactOptionalPropertyTypes forbids literal `undefined`).
@@ -146,15 +176,7 @@ export function usePaginatedQuery<T>(
         // A throw out of an effect unmounts the React tree.
         try {
           const off = client.subscribe<PaginatedResultJson>(q, (result) => {
-            setPages((prev) => {
-              const idx = prev.findIndex((p) => p.cursor === cursor);
-              if (idx < 0) {
-                return prev; // page dropped by reset/refetch — stale write
-              }
-              const next = prev.slice();
-              next[idx] = { cursor, result };
-              return next;
-            });
+            setPages((prev) => applyResult(prev, index, cursor, result));
           });
           subs.set(key, off);
         } catch (error) {

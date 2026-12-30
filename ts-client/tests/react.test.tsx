@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
 import type { QueryJson } from "../src/protocol.js";
@@ -65,6 +66,15 @@ function setup() {
     clearTimeoutImpl: () => {},
   });
   return { client, sockets };
+}
+
+function wrapperFor(client: RtDbClient) {
+  return ({ children }: { children?: ReactNode }) =>
+    createElement(
+      RtDbProvider,
+      { client, authBaseUrl: "http://h:8300", children: null },
+      children,
+    );
 }
 
 function QueryItemsView({ query }: { query: RtQuery<Array<{ _id: string }>> }) {
@@ -927,6 +937,111 @@ describe("usePaginatedQuery", () => {
       });
     });
     expect(screen.getByText("count:2")).toBeTruthy();
+  });
+});
+
+async function renderPages() {
+  const { client, sockets } = setup();
+  const view = renderHook(
+    (props: { table: string }) =>
+      usePaginatedQuery<{ _id: string }>(() => ({ table: props.table }), { pageSize: 2 }),
+    { wrapper: wrapperFor(client), initialProps: { table: "items" } },
+  );
+  await act(async () => {
+    sockets[0].open();
+    sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+  });
+  const socket = sockets[0];
+  const live = () => {
+    const open = new Map<string, string | undefined>();
+    for (const m of socket.parsed()) {
+      if (m.type === "subscribe") open.set(m.queryId, m.query.paginate?.cursor);
+      if (m.type === "unsubscribe") open.delete(m.queryId);
+    }
+    return open;
+  };
+  const idAt = (cursor: string | undefined) => {
+    const hit = [...live()].find(([, c]) => c === cursor);
+    if (!hit) throw new Error(`no live subscription at cursor ${cursor}`);
+    return hit[0];
+  };
+  const page = async (cursor: string | undefined, ids: string[], nextCursor?: string) => {
+    const queryId = idAt(cursor);
+    await act(async () => {
+      socket.deliver({
+        type: "queryUpdate",
+        queryId,
+        result: { docs: ids.map((_id) => ({ _id })), ...(nextCursor ? { nextCursor } : {}) },
+      });
+    });
+  };
+  const frames = () => socket.parsed().filter((m) => m.type.endsWith("subscribe")).length;
+  return {
+    ...view,
+    page,
+    frames,
+    cursors: () => [...live().values()],
+    ids: () => view.result.current.data.map((d) => d._id),
+    more: () => act(() => view.result.current.loadMore()),
+  };
+}
+
+async function threePages() {
+  const h = await renderPages();
+  await h.page(undefined, ["10", "20"], "a20");
+  await h.more();
+  await h.page("a20", ["30", "40"], "a40");
+  await h.more();
+  await h.page("a40", ["50", "60"], "a60");
+  return h;
+}
+
+describe("usePaginatedQuery re-anchors following pages", () => {
+  it("moves later pages after an insert into page 1", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["05", "10"], "a10");
+    // old rows stay on screen while the new subscription is pending
+    expect(h.ids()).toEqual(["05", "10", "30", "40", "50", "60"]);
+    expect(h.result.current.loading).toBe(false);
+    await h.page("a10", ["20", "30"], "a30");
+    await h.page("a30", ["40", "50"], "a50");
+    expect(h.ids()).toEqual(["05", "10", "20", "30", "40", "50"]);
+    expect(h.cursors().sort()).toEqual([undefined, "a10", "a30"].sort());
+  });
+
+  it("moves later pages after a delete in page 1", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["20", "30"], "a30");
+    expect(h.result.current.loading).toBe(false);
+    await h.page("a30", ["40", "50"], "a50");
+    await h.page("a50", ["60"]);
+    expect(h.ids()).toEqual(["20", "30", "40", "50", "60"]);
+    expect(h.result.current.hasNextPage).toBe(false);
+  });
+
+  it("follows a page that moves onto a cursor a later page still holds", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["30", "40"], "a40");
+    await h.page("a40", ["50", "60"], "a60");
+    await h.page("a60", ["70"]);
+    expect(h.ids()).toEqual(["30", "40", "50", "60", "70"]);
+  });
+
+  it("drops the following pages when page 1 no longer has a next cursor", async () => {
+    const h = await threePages();
+    await h.page(undefined, ["10"]);
+    expect(h.ids()).toEqual(["10"]);
+    expect(h.result.current.hasNextPage).toBe(false);
+    expect(h.result.current.loading).toBe(false);
+    expect(h.cursors()).toEqual([undefined]);
+  });
+
+  it("does not resubscribe when the last row of a page stays", async () => {
+    const h = await threePages();
+    const before = h.frames();
+    await h.page(undefined, ["15", "20"], "a20");
+    expect(h.ids()).toEqual(["15", "20", "30", "40", "50", "60"]);
+    expect(h.frames()).toBe(before);
   });
 });
 
