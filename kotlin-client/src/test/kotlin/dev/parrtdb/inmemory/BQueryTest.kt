@@ -266,6 +266,6 @@ class BQueryTest {
         validateFilterExpr(atCap, table)
         val over = FilterExpr.Or(listOf(atCap, FilterExpr.Eq("n", JsonPrimitive(1))))
         val error = assertFailsWith<RtDbException> { validateFilterExpr(over, table) }
-        assertTrue(error.message!!.contains("filter: at most 60000 values in total"))
+        assertTrue(error.message.contains("filter: at most 60000 values in total"))
     }
 }
