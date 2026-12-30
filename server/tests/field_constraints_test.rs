@@ -423,3 +423,103 @@ async fn change_type_apply_revalidates_coerced_values_against_constraints() {
         .expect("apply valid retype (coerced values satisfy constraints)");
     tx.commit().await.expect("commit migration");
 }
+
+// ---- index size limits ----
+
+/// Text that pglz cannot compress below the btree entry limit.
+fn incompressible(len: usize) -> String {
+    std::iter::repeat_with(|| uuid::Uuid::new_v4().simple().to_string())
+        .flat_map(|s| s.chars().collect::<Vec<_>>())
+        .take(len)
+        .collect()
+}
+
+/// Distinct words whose tsvector passes the 1 MB limit.
+fn too_many_words() -> String {
+    (0..100_000).map(|i| format!("w{i:07} ")).collect()
+}
+
+async fn size_limit_db(
+    state: &rtdb_server::AppState,
+    schema_json: serde_json::Value,
+) -> (crate::common::TestDb, SchemaDef) {
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name)
+        .await
+        .expect("create database");
+    let db = wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(schema_json).expect("parse schema");
+    push_schema(&state.pool, &db, schema.clone())
+        .await
+        .expect("push schema");
+    (db, schema)
+}
+
+fn assert_too_large(err: rtdb_server::error::RtDbError) {
+    assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+    assert_eq!(err.message, "an indexed value is too large");
+}
+
+fn sized_schema(indexes: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"tables":{"docs":{
+        "fields":{"s":{"type":"string"},"b":{"type":"string"}},
+        "indexes": indexes
+    }}})
+}
+
+fn size_indexes() -> serde_json::Value {
+    serde_json::json!([
+        {"name":"by_s","fields":["s"]},
+        {"name":"ft","fields":["b"],"search":true}
+    ])
+}
+
+fn insert_docs(s: String, b: String) -> Vec<Step> {
+    vec![Step::Insert {
+        table: "docs".into(),
+        doc: doc(serde_json::json!({"s": s, "b": b})),
+    }]
+}
+
+#[tokio::test]
+async fn a_value_too_large_for_its_index_is_a_bad_request() {
+    let state = test_state().await;
+    let (db, schema) = size_limit_db(&state, sized_schema(size_indexes())).await;
+    // Over one btree page third, and over a whole page: two Postgres routines.
+    for s in [incompressible(3_000), incompressible(9_000)] {
+        let err = run(&state.pool, &db, &schema, insert_docs(s, "ok".into()))
+            .await
+            .expect_err("btree limit");
+        assert_too_large(err);
+    }
+    let err = run(
+        &state.pool,
+        &db,
+        &schema,
+        insert_docs("ok".into(), too_many_words()),
+    )
+    .await
+    .expect_err("tsvector limit");
+    assert_too_large(err);
+}
+
+#[tokio::test]
+async fn pushing_an_index_over_too_large_rows_is_a_bad_request() {
+    let state = test_state().await;
+    for (index, s, b) in [
+        (0, incompressible(9_000), "ok".to_string()),
+        (1, "ok".to_string(), too_many_words()),
+    ] {
+        let (db, schema) = size_limit_db(&state, sized_schema(serde_json::json!([]))).await;
+        run(&state.pool, &db, &schema, insert_docs(s, b))
+            .await
+            .expect("unindexed insert");
+        let indexed: SchemaDef =
+            serde_json::from_value(sized_schema(serde_json::json!([size_indexes()[index]])))
+                .expect("parse schema");
+        let err = push_schema(&state.pool, &db, indexed)
+            .await
+            .expect_err("index build over large rows");
+        assert_too_large(err);
+    }
+}
