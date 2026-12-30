@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -11,7 +10,7 @@ use rtdb_server::config::HotConfig;
 use rtdb_server::merge::MergeScope;
 use rtdb_server::schema::SchemaDef;
 use rtdb_server::{
-    AppState, build_router,
+    AppState,
     config::{Config, OAuthConfig},
     db, ddl,
 };
@@ -601,6 +600,20 @@ pub async fn admin_put(addr: SocketAddr, path: &str, body: serde_json::Value) ->
 }
 
 pub async fn spawn_app(state: Arc<AppState>) -> SocketAddr {
+    spawn_app_with_timeouts(
+        state,
+        rtdb_server::serve::HEADER_READ_TIMEOUT,
+        rtdb_server::serve::BODY_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// [`spawn_app`] with the header-read and body-idle bounds a test chooses.
+pub async fn spawn_app_with_timeouts(
+    state: Arc<AppState>,
+    header_read: Duration,
+    body_idle: Duration,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
@@ -612,14 +625,14 @@ pub async fn spawn_app(state: Arc<AppState>) -> SocketAddr {
     // Tracking its handle here at least lets `background_guard`/`cancel`/
     // `shutdown` stop the HTTP server itself, not just the listener loops.
     let background = state.background.clone();
-    // `into_make_service_with_connect_info` provides the peer `SocketAddr` to
-    // handlers via the `ConnectInfo<SocketAddr>` extractor — mirrors `main.rs`
-    // and is required by `serve_public_handler` (per-IP storage rate limit).
-    let serve = axum::serve(
+    // The same loop `main.rs` runs; it provides `ConnectInfo<SocketAddr>`,
+    // which `serve_public_handler` needs (per-IP storage rate limit).
+    let serve = rtdb_server::serve::serve(
         listener,
-        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .into_future();
+        rtdb_server::build_router_with_body_timeout(state, body_idle),
+        header_read,
+        std::future::pending(),
+    );
     background.track(tokio::spawn(async move {
         let _ = serve.await;
     }));

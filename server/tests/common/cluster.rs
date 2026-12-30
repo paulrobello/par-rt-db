@@ -457,14 +457,14 @@ async fn spawn_replica(pool: &PgPool, _db: &str, opts: ReplicaOpts) -> Replica {
     let addr = listener.local_addr().expect("read local addr");
 
     let (tx, rx) = oneshot::channel();
-    let serve = axum::serve(
+    let serve = rtdb_server::serve::serve(
         listener,
-        app.clone()
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = rx.await;
-    });
+        app.clone(),
+        rtdb_server::serve::HEADER_READ_TIMEOUT,
+        async move {
+            let _ = rx.await;
+        },
+    );
 
     let task = tokio::spawn(async move {
         let _ = serve.await;
