@@ -1,5 +1,5 @@
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
-import { createElement, type ReactNode } from "react";
+import { createElement, type ReactNode, useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
 import type { QueryJson } from "../src/protocol.js";
@@ -21,6 +21,7 @@ import {
   type OAuthProvider,
   useConnectionState,
   usePaginatedQuery,
+  usePresence,
   useQuery,
   useRtDbAuth,
 } from "../src/react.js";
@@ -1118,6 +1119,73 @@ describe("usePaginatedQuery enabled", () => {
     await act(async () => view.rerender({ enabled: true }));
     expect(subs()).toHaveLength(2);
     expect(view.result.current.loading).toBe(true);
+  });
+});
+
+describe("a result is shown only under what it was subscribed for", () => {
+  it("useQuery never commits the previous query's rows", async () => {
+    const { client, sockets } = setup();
+    const seen: string[] = [];
+    const view = renderHook(
+      ({ table }: { table: string }) => {
+        const rows = useQuery<string[]>(
+          table === "skip" ? "skip" : ({ json: { table } } as RtQuery<string[]>),
+        );
+        useLayoutEffect(() => {
+          seen.push(`${table}:${rows?.join() ?? "-"}`);
+        });
+        return rows;
+      },
+      { wrapper: wrapperFor(client), initialProps: { table: "a" } },
+    );
+    await act(async () => {
+      sockets[0].open();
+      sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    });
+    const answer = async (table: string) => {
+      const sub = sockets[0]
+        .parsed()
+        .reverse()
+        .find((m) => m.type === "subscribe" && m.query.table === table);
+      await act(async () => {
+        sockets[0].deliver({ type: "queryUpdate", queryId: sub.queryId, result: [table] });
+      });
+    };
+    await answer("a");
+    await act(async () => view.rerender({ table: "b" }));
+    await answer("b");
+    await act(async () => view.rerender({ table: "skip" }));
+    expect(view.result.current).toBeUndefined();
+    expect(seen).toContain("a:a");
+    expect(seen).toContain("b:b");
+    expect(seen.filter((s) => !["a:-", "a:a", "b:-", "b:b", "skip:-"].includes(s))).toEqual([]);
+  });
+
+  it("usePresence never commits the previous room's members", async () => {
+    const { client, sockets } = setup();
+    const seen: string[] = [];
+    const view = renderHook(
+      ({ room }: { room: string }) => {
+        const { members } = usePresence(room);
+        useLayoutEffect(() => {
+          seen.push(`${room}:${members.length}`);
+        });
+        return members;
+      },
+      { wrapper: wrapperFor(client), initialProps: { room: "a" } },
+    );
+    await act(async () => {
+      sockets[0].open();
+      sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+    });
+    const empty = view.result.current;
+    await act(async () => {
+      sockets[0].deliver({ type: "presenceSnapshot", room: "a", members: [{ user: "u" }] });
+    });
+    expect(view.result.current).toHaveLength(1);
+    await act(async () => view.rerender({ room: "b" }));
+    expect(seen).not.toContain("b:1");
+    expect(view.result.current).toBe(empty);
   });
 });
 

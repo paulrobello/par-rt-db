@@ -96,31 +96,31 @@ export function useRtDbClient(): RtDbClient {
  * serialized query shape changes; an identical shape does not. */
 export function useQuery<R>(query: RtQuery<R> | "skip"): R | undefined {
   const { client } = useContextValue();
-  const [value, setValue] = useState<R | undefined>(undefined);
   const key = query === "skip" ? "skip" : JSON.stringify(query.json);
+  // The value carries what it was subscribed for: the effect below runs only
+  // after the first render with a new query has been committed.
+  const [held, setHeld] = useState<{ client: RtDbClient; key: string; value: R } | null>(null);
 
   // `key` (the serialized query shape) is the real dependency; a new object
-  // with the same shape must not resubscribe. `query`/`setValue` are read but
+  // with the same shape must not resubscribe. `query`/`setHeld` are read but
   // intentionally excluded — keyed re-subscription is the desired behavior.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-subscribe keyed by serialized query shape
   useEffect(() => {
+    // Drop the prior result, so that returning to an earlier query does not
+    // show what it held then; `subscribe` immediately replays a cached value.
+    setHeld(null);
     if (query === "skip") {
-      setValue(undefined);
       return;
     }
-    // Reset to `undefined` when the query changes so a prior query's result is
-    // not shown under the new one; `subscribe` immediately replays a cached
-    // value if this query already has one.
-    setValue(undefined);
     // A throw out of an effect unmounts the React tree.
     try {
-      return client.subscribe(query, (next) => setValue(next));
+      return client.subscribe(query, (value) => setHeld({ client, key, value }));
     } catch (error) {
       console.error("useQuery could not subscribe", error);
     }
   }, [client, key]);
 
-  return value;
+  return held?.client === client && held.key === key ? held.value : undefined;
 }
 
 /** Returns a stable `mutate(txn)` function that runs a transaction over the
@@ -129,6 +129,8 @@ export function useMutation(): (txn: TransactionJson) => Promise<StepResult[]> {
   const { client } = useContextValue();
   return useCallback((txn: TransactionJson) => client.mutate(txn), [client]);
 }
+
+const NO_MEMBERS: PresenceMember[] = [];
 
 /**
  * Subscribes to presence room `room`: joins on mount, returns the current
@@ -153,19 +155,26 @@ export function usePresence(room: string): {
   leavePresence: () => void;
 } {
   const { client } = useContextValue();
-  const [members, setMembers] = useState<PresenceMember[]>([]);
+  const [held, setHeld] = useState<{
+    client: RtDbClient;
+    room: string;
+    members: PresenceMember[];
+  } | null>(null);
+  const members = held?.client === client && held.room === room ? held.members : NO_MEMBERS;
 
   // `client` and `room` are both read inside the effect and listed as deps —
   // exhaustive. Changing `room` leaves the old room and joins the new.
   const release = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    setMembers([]);
+    setHeld(null);
     release.current = null;
     // A throw out of an effect unmounts the React tree.
     let join: PresenceHandle;
     try {
-      join = client.presence(room, undefined, setMembers);
+      join = client.presence(room, undefined, (next) =>
+        setHeld({ client, room, members: next }),
+      );
     } catch (error) {
       console.error("usePresence could not join", error);
       return;
