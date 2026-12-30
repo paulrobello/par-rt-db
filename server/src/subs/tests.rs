@@ -1,3 +1,4 @@
+use super::decide::{Decision, decide};
 use super::liveness::HostLive;
 use super::read_set::*;
 use super::*;
@@ -1144,6 +1145,59 @@ fn ordered_reruns_when_a_doc_cannot_be_ranked() {
             "unrankable doc must re-run: {bad}"
         );
     }
+}
+
+/// delete + undelete + patch: the doc existed before the transaction, but the
+/// delete captured no before-state, so it must not read as "created here".
+#[test]
+fn a_doc_deleted_first_and_restored_outside_the_window_reruns() {
+    let key = ("items".to_string(), "d1".to_string());
+    let outside = doc_with_status("done");
+    let mut write_set = crate::txn::WriteSet::default();
+    write_set.tables.insert("items".to_string());
+    write_set.docs.insert(key.clone());
+    for kind in [
+        crate::txn::OpKind::Delete,
+        crate::txn::OpKind::Patch,
+        crate::txn::OpKind::Patch,
+    ] {
+        write_set.ops.push(crate::txn::DocOp {
+            table: key.0.clone(),
+            id: key.1.clone(),
+            kind,
+        });
+    }
+    write_set.capture_doc(&key.0, &key.1, None, Some(None), None);
+    write_set.capture_doc(&key.0, &key.1, None, Some(Some(&outside)), Some(1));
+
+    let td = test_table_def();
+    for extra in [
+        serde_json::json!({}),
+        serde_json::json!({ "count": true }),
+        serde_json::json!({ "take": 5 }),
+    ] {
+        let mut query = serde_json::json!({"table": "items", "index": "by_status", "eq": ["open"]});
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let read_set = ReadSet::from_query(&q(query), &td);
+        assert!(
+            matches!(decide(&read_set, "items", &write_set), Decision::Rerun),
+            "{extra} skipped"
+        );
+    }
+
+    // A doc created in the transaction, never deleted first, stays skippable.
+    write_set.ops[0].kind = crate::txn::OpKind::Insert;
+    let read_set = ReadSet::from_query(
+        &q(serde_json::json!({"table": "items", "index": "by_status", "eq": ["open"]})),
+        &td,
+    );
+    assert!(matches!(
+        decide(&read_set, "items", &write_set),
+        Decision::Skip(_)
+    ));
 }
 
 /// A non-owner replica can handle a write set before its schema cache has

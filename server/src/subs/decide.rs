@@ -4,9 +4,11 @@
 //! under-approximation is a missed realtime update, so every uncertain case
 //! answers re-run.
 
+use std::collections::HashSet;
+
 use super::read_set::{ReadSet, indexed_affects, ordered_affects};
 use crate::metrics::SkipClass;
-use crate::txn::{DocValues, WriteSet};
+use crate::txn::{DocValues, OpKind, WriteSet};
 
 /// What `fan_out` should do with one subscription whose table was written.
 pub(super) enum Decision {
@@ -76,6 +78,8 @@ fn any_written_affects(
     if table_touched_without_docs(write_set, table) {
         return true;
     }
+    // Built only when a doc that looks created here would be skipped.
+    let mut deleted_first = None;
     for (doc_table, doc_id) in &write_set.docs {
         if doc_table != table {
             continue;
@@ -89,8 +93,30 @@ fn any_written_affects(
                 if affects(values) {
                     return true;
                 }
+                // A delete captures no before-state, so a doc deleted first
+                // and restored later only looks created: it existed.
+                if values.before.is_none()
+                    && values.after.is_some()
+                    && deleted_first
+                        .get_or_insert_with(|| deleted_on_first_touch(write_set, table))
+                        .contains(doc_id.as_str())
+                {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// The docs of `table` whose first op in the transaction is a delete.
+fn deleted_on_first_touch<'a>(write_set: &'a WriteSet, table: &str) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    write_set
+        .ops
+        .iter()
+        .filter(|op| op.table == table && seen.insert(op.id.as_str()))
+        .filter(|op| matches!(op.kind, OpKind::Delete))
+        .map(|op| op.id.as_str())
+        .collect()
 }
