@@ -198,19 +198,16 @@ func projectGet(query wire.Query, last wire.JSONValue, txn wire.Transaction) Pro
 		}
 		switch st := step.(type) {
 		case wire.StepPatch:
-			if st.ID == id {
+			if st.ID == id && working != nil {
 				mergeInto(working, st.Fields)
 			}
 		case wire.StepReplace:
-			if st.ID == id {
+			if st.ID == id && working != nil {
 				rep, ok := st.Doc.(wire.Object)
 				if !ok {
 					return Projection{Kind: ProjectionSkip}
 				}
-				working = wire.Object{}
-				for k, v := range rep {
-					working[k] = v
-				}
+				working = replaced(working, rep)
 			}
 		case wire.StepDelete:
 			if st.ID == id {
@@ -261,6 +258,20 @@ func mergeInto(target wire.Object, fields wire.JSONValue) {
 	}
 }
 
+// replaced is rep with old's system fields, which a step cannot override.
+func replaced(old, rep wire.Object) wire.Object {
+	next := wire.Object{}
+	for k, v := range rep {
+		next[k] = v
+	}
+	for _, k := range []string{"_id", "_creationTime"} {
+		if v, ok := old[k]; ok {
+			next[k] = v
+		}
+	}
+	return next
+}
+
 // replaceByID swaps the doc with the given id for a new body.
 func replaceByID(arr wire.Array, id string, doc wire.JSONValue) {
 	for i, item := range arr {
@@ -273,12 +284,7 @@ func replaceByID(arr wire.Array, id string, doc wire.JSONValue) {
 			if !ok {
 				return
 			}
-			next := wire.Object{}
-			for k, v := range rep {
-				next[k] = v
-			}
-			next["_id"] = wire.String(id)
-			arr[i] = next
+			arr[i] = replaced(obj, rep)
 			return
 		}
 	}

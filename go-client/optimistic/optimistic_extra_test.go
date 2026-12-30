@@ -79,7 +79,7 @@ func TestGetPointReadOverlays(t *testing.T) {
 			t.Fatalf("kind %v", proj.Kind)
 		}
 		got := proj.Value.(wire.Object)
-		if len(got) != 1 || got["n"] != wire.JSONValue(wire.Number("7")) {
+		if len(got) != 2 || got["_id"] != wire.JSONValue(wire.String("a")) || got["n"] != wire.JSONValue(wire.Number("7")) {
 			t.Fatalf("replace wrong: %v", got)
 		}
 	})
