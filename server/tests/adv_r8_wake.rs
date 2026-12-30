@@ -349,3 +349,51 @@ async fn rt670_sweep_does_not_keep_an_idle_database_from_being_reclaimed() {
     .await;
     assert!(reclaimed, "the wake sweep keeps an idle database alive");
 }
+
+/// A probe that is given up must not stay queued in Postgres holding its pool
+/// connection while the table lock lasts.
+#[tokio::test]
+async fn a_probe_that_is_given_up_frees_its_connection() {
+    let state = booted().await;
+    let db = bare_db(&state).await;
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables": {"sessions": {
+        "fields": { "expiresAt": { "type": "number" } },
+        "indexes": [{ "name": "by_expiry", "fields": ["expiresAt"] }],
+        "ttl": { "field": "expiresAt" }
+    }}}))
+    .expect("ttl schema");
+    ddl::push_schema(&state.pool, &db, schema)
+        .await
+        .expect("push ttl schema");
+    let relation = format!(
+        "\"{}\".\"{}\"",
+        ddl::pg_schema(&db),
+        ddl::pg_table("sessions")
+    );
+    let mut blocker = state.pool.begin().await.expect("begin");
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *blocker)
+    .await
+    .expect("lock");
+
+    assert_eq!(wake(&state, &[&db]).await, 0);
+    assert_eq!(wake(&state, &[&db]).await, 0);
+
+    // An abandoned probe stays queued as long as the lock is held, so the long
+    // ceiling only covers a busy machine.
+    let freed = wait_until(Duration::from_secs(60), || async {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = $1::regclass",
+        )
+        .bind(&relation)
+        .fetch_one(&state.pool)
+        .await
+        .expect("pg_locks");
+        waiting == 0
+    })
+    .await;
+    blocker.rollback().await.expect("release");
+    assert!(freed, "abandoned probes still wait for the lock");
+}
