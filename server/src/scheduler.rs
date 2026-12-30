@@ -1334,20 +1334,6 @@ pub async fn finalize_external(
     Ok(true)
 }
 
-/// Finalizes an internal one-shot job after a successful fire: the row is
-/// gone (its effects are durable in the document tables).
-pub async fn finalize_one_shot_done(pool: &PgPool, db: &str, id: &str) -> Result<(), RtDbError> {
-    validate_db_name(db)?;
-    let schema = pg_schema(db);
-    sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{schema}\".scheduled_txns WHERE id = $1 AND status = 'running'"
-    )))
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Finalizes a recurring (cron/interval) job after a successful fire: back to
 /// `pending` at `next_due`, bump `fired_count`, clear `last_error`. `missed`
 /// is the count of windows that elapsed before this fire (0 for the common

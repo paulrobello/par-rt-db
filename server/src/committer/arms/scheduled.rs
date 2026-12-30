@@ -6,7 +6,8 @@ use super::recheck::{Refire, fence_refused, release_job, token_principal, write_
 use crate::error::ErrorCode;
 
 /// Executes one claimed scheduled job through the normal write path and
-/// finalizes its row. A
+/// finalizes its row. The write checks the claim inside its transaction, so a
+/// job cancelled while queued does not run, and deletes a one-shot there. A
 /// transient fault returns the row to `pending`; a finalize failure is retried
 /// without firing again. Delivery stays at-least-once: a crash between a
 /// recurring job's commit and its finalize fires it again.
@@ -115,6 +116,10 @@ pub(in crate::committer) async fn handle_scheduled(
         // ENH-048: system arm — no idem key, exempt from the freeze gate.
         crate::txn::MutatePreamble {
             admission_epoch: Some(admission_epoch),
+            claim: Some(crate::txn::JobClaim {
+                id: &id,
+                one_shot: kind == "oneshot",
+            }),
             ..Default::default()
         },
     )
@@ -140,12 +145,8 @@ pub(in crate::committer) async fn handle_scheduled(
             .await;
             let now = now_ms();
             match kind.as_str() {
-                "oneshot" => {
-                    write_claim(ctx, &id, |pool, db, id| async move {
-                        scheduler::finalize_one_shot_done(&pool, &db, &id).await
-                    })
-                    .await;
-                }
+                // Deleted by the write itself.
+                "oneshot" => {}
                 "cron" => match cron.as_deref() {
                     Some(expr) => match scheduler::next_fire(expr, now, tz.as_deref()) {
                         Ok(next) => {
@@ -169,6 +170,9 @@ pub(in crate::committer) async fn handle_scheduled(
                 },
                 other => fail(ctx, &id, format!("unknown kind {other}")).await,
             }
+        }
+        Err(err) if crate::txn::is_claim_gone(&err) => {
+            tracing::debug!(db = %ctx.db, %id, "scheduled job cancelled before it ran");
         }
         Err(err) if fence_refused(ctx, &err, admission_epoch).await => release_job(ctx, &id).await,
         Err(err) if err.code == ErrorCode::Overloaded => defer(ctx, &id, &err).await,

@@ -370,6 +370,14 @@ pub fn is_idempotency_replay(err: &RtDbError) -> bool {
     err.code == ErrorCode::Internal && err.message == IDEMPOTENCY_REPLAY_MSG
 }
 
+const CLAIM_GONE_MSG: &str = "scheduled job is no longer claimed";
+
+/// The write was rolled back because its job was cancelled. Internal signal,
+/// like [`IDEMPOTENCY_REPLAY_MSG`].
+pub(crate) fn is_claim_gone(err: &RtDbError) -> bool {
+    err.code == ErrorCode::Internal && err.message == CLAIM_GONE_MSG
+}
+
 /// IMP-004: the request fingerprint stored alongside an idempotency key — the
 /// hash of [`par_rt_db_core::engine::idempotency_fingerprint`], so the same
 /// logical payload hashes identically on every replica and every replay.
@@ -446,6 +454,18 @@ pub struct MutatePreamble<'a> {
     /// Admission epoch captured at transport ingress. `None` is used by
     /// internal producers, which capture their own epoch at execution.
     pub admission_epoch: Option<i64>,
+    /// The scheduled job this write fires. It runs only while the job is still
+    /// claimed, checked inside the transaction.
+    pub claim: Option<JobClaim<'a>>,
+}
+
+/// A claimed `scheduled_txns` row.
+#[derive(Debug, Clone, Copy)]
+pub struct JobClaim<'a> {
+    pub id: &'a str,
+    /// A one-shot is deleted by the write, so a cancel arriving behind it
+    /// finds nothing to cancel.
+    pub one_shot: bool,
 }
 
 impl Default for MutatePreamble<'_> {
@@ -455,6 +475,7 @@ impl Default for MutatePreamble<'_> {
             check_freeze: false,
             check_quiesce: true,
             admission_epoch: None,
+            claim: None,
         }
     }
 }
@@ -554,6 +575,12 @@ pub(crate) async fn execute_txn_with_side(
             }
             TxnAdmission::Admitted => {}
         }
+        if let Some(claim) = preamble.claim
+            && !take_claim(&mut tx, &pg_schema_name, claim).await?
+        {
+            tx.rollback().await?;
+            return Err(RtDbError::internal(CLAIM_GONE_MSG));
+        }
         authorize_txn_inserts(ctx, schema, txn)?;
 
         let mut sctx = StepCtx {
@@ -584,6 +611,26 @@ pub(crate) async fn execute_txn_with_side(
     }
     .instrument(span)
     .await
+}
+
+/// Whether the job is still claimed. Runs under the exclusive quiesce key, so a
+/// cancel, which takes it shared, lands wholly before or after the write.
+async fn take_claim(
+    conn: &mut sqlx::PgConnection,
+    pg_schema_name: &str,
+    claim: JobClaim<'_>,
+) -> Result<bool, RtDbError> {
+    let claimed = "WHERE id = $1 AND status = 'running'";
+    let sql = if claim.one_shot {
+        format!("DELETE FROM \"{pg_schema_name}\".scheduled_txns {claimed} RETURNING id")
+    } else {
+        format!("SELECT id FROM \"{pg_schema_name}\".scheduled_txns {claimed}")
+    };
+    let row: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(claim.id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.is_some())
 }
 
 /// The non-document rows that share the documents' transaction, written

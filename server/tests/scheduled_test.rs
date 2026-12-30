@@ -142,9 +142,7 @@ async fn claim_due_and_finalize() {
         .unwrap();
     assert_eq!(claimed.len(), 2);
 
-    scheduler::finalize_one_shot_done(&pool, &db, &one)
-        .await
-        .unwrap();
+    scheduler::cancel(&pool, &db, &one).await.unwrap();
     let next = scheduler::next_fire("*/5 * * * *", rtdb_server::db::now_ms(), None).unwrap();
     scheduler::finalize_recurring_next(&pool, &db, &cron, next, 0)
         .await
@@ -2003,6 +2001,45 @@ async fn a_claim_release_outlasts_a_long_outage() {
     mend_inserts(&pool, &db).await;
     wait_row(&pool, &db, "scheduled_txns", &id, |r| r["fired_count"] == 1).await;
     assert_eq!(items(&pool, &db, 1).await, 1);
+}
+
+#[tokio::test]
+async fn a_job_cancelled_while_queued_does_not_run() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = unique_db(&pool).await;
+    push_simple_schema(&pool, &db).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    // Far in the future, so only the claim below takes them.
+    let due = db::now_ms() + HOUR;
+    let once = add_job(&pool, &db, "oneshot", due, &insert_n(1)).await;
+    let every = add_job(&pool, &db, "interval", due, &insert_n(2)).await;
+    let epoch = db::admission_epoch(&pool).await.unwrap();
+    let claimed = scheduler::claim_due(&pool, &db, i64::MAX, 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+    for id in [&once, &every] {
+        assert!(scheduler::cancel(&pool, &db, id).await.unwrap());
+    }
+    for job in claimed {
+        state
+            .realtime
+            .committers
+            .submit(&db, run_request(job, epoch))
+            .await
+            .unwrap();
+    }
+    // Queued behind both fires, so its reply means both were handled.
+    state
+        .realtime
+        .committers
+        .mutate(&db, None, insert_n(9), PrincipalCtx::bypass())
+        .await
+        .unwrap();
+    assert_eq!(items(&pool, &db, 9).await, 1);
+    assert_eq!(items(&pool, &db, 1).await, 0);
+    assert_eq!(items(&pool, &db, 2).await, 0);
 }
 
 #[tokio::test]

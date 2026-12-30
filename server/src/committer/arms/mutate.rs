@@ -87,6 +87,7 @@ pub(in crate::committer) async fn handle_mutate(
         check_freeze: true,
         check_quiesce: true,
         admission_epoch,
+        claim: None,
     };
     // ENH-047: the audit and webhook side-writes run INSIDE execute_txn's
     // transaction (the outbox guarantee), so this arm's tap skips them.
