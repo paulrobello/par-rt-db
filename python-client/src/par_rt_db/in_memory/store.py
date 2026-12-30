@@ -1720,8 +1720,9 @@ class _InMemoryStoreCore:
                 ):
                     raise RtDbError(
                         ErrorCode.SCHEMA_VIOLATION,
-                        f"table '{name}': cannot remove softDelete while it holds "
-                        "soft-deleted rows; undelete them or let the ttl reaper remove them",
+                        f"cannot remove softDelete from table '{name}': it holds deleted rows, "
+                        "which would become visible again; undelete them, or let the ttl "
+                        "reaper remove them",
                     )
         # FM-33: the server validates `onDelete` placement/shape in
         # `SchemaDef::validate` on every push; mirror both passes here.
