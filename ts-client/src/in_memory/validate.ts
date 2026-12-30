@@ -457,6 +457,11 @@ function compareLeaf(
   if (docVal === null || docVal === undefined) {
     return false;
   }
+  // A field with no fixed scalar kind compares by JSON kind, as the server's
+  // jsonb comparison does.
+  if ((op === "eq" || op === "neq") && !hasScalarKind(fields[field])) {
+    return (docVal === filterValue) === (op === "eq");
+  }
   if (
     isInt64Field(fields[field]) &&
     (typeof filterValue === "string" ||
@@ -489,6 +494,14 @@ function compareLeaf(
     return compareValues(op, docVal, filterValue as boolean);
   }
   return false;
+}
+
+function hasScalarKind(ty: FieldTypeJson | undefined): boolean {
+  if (ty === undefined) {
+    return true;
+  }
+  const inner = ty.type === "optional" ? ty.inner : ty;
+  return ["string", "id", "bytes", "number", "int64", "boolean"].includes(inner.type);
 }
 
 /** Whether a declared field type is `int64` (an `optional<int64>` unwraps to

@@ -255,6 +255,10 @@ private fun olderThan(e: FilterExpr.OlderThan, doc: JsonObject, fields: Map<Stri
 private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, doc: JsonObject, fields: Map<String, FieldType>): Boolean {
     val dv = doc[field] ?: return false
     if (dv is JsonNull) return false
+    // A field with no fixed scalar kind compares by JSON kind, as the server's jsonb comparison does.
+    if ((op == FilterOp.Eq || op == FilterOp.Neq) && !hasScalarKind(fields[field])) {
+        return jsonEq(dv, filterValue) == (op == FilterOp.Eq)
+    }
     val fs = strOf(filterValue)
     if (isInt64Field(fields[field])) {
         // RT-002: the server binds int64 filter comparisons (decimal string
@@ -281,6 +285,11 @@ private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, d
     val fb = boolOf(filterValue) ?: return false
     val db = boolOf(dv) ?: return false
     return cmp(op, db.compareTo(fb))
+}
+
+private fun hasScalarKind(ty: FieldType?): Boolean {
+    val inner = if (ty?.kind == "optional") ty.inner else ty
+    return inner == null || inner.kind in setOf("string", "id", "bytes", "number", "int64", "boolean")
 }
 
 private fun cmp(op: FilterOp, c: Int): Boolean =

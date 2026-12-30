@@ -323,6 +323,11 @@ def _compare_leaf(
     doc_val = doc.get(field)
     if doc_val is None:
         return False
+    # A field with no fixed scalar kind compares by JSON kind, as the server's
+    # jsonb comparison does.
+    if op in ("eq", "neq") and not _has_scalar_kind(fields.get(field)):
+        same = isinstance(doc_val, bool) == isinstance(filter_value, bool) and doc_val == filter_value
+        return same == (op == "eq")
     if _is_int64_field(fields.get(field)) and (
         isinstance(filter_value, str)
         or (isinstance(filter_value, int) and not isinstance(filter_value, bool))
@@ -356,6 +361,14 @@ def _compare_leaf(
             return False
         return _compare_values(op, lhs, float(filter_value))
     return False
+
+
+def _has_scalar_kind(ty: Any) -> bool:
+    if ty is None:
+        return True
+    if _field_type_tag(ty) == "optional":
+        ty = ty["inner"] if isinstance(ty, dict) else ty.inner
+    return _field_type_tag(ty) in ("string", "id", "bytes", "number", "int64", "boolean")
 
 
 def _field_type_tag(ty: Any) -> Any:

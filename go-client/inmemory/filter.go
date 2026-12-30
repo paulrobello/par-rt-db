@@ -520,6 +520,11 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	if _, isNull := dv.(wire.Null); isNull {
 		return false
 	}
+	// A field with no fixed scalar kind compares by JSON kind, as the server's
+	// jsonb comparison does.
+	if (op == opEq || op == opNeq) && !hasScalarKind(fields, field) {
+		return jsonEq(dv, filterValue) == (op == opEq)
+	}
 	if isInt64Field2(fields[field]) {
 		// RT-002: the server binds int64 filter comparisons (decimal string
 		// OR integral number) as exact int8/i64 on both paths. Parse both
@@ -584,6 +589,21 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	default:
 		return false
 	}
+}
+
+func hasScalarKind(fields map[string]FieldType, field string) bool {
+	fty, ok := fields[field]
+	if !ok {
+		return true
+	}
+	if fty.Kind == "optional" && fty.Inner != nil {
+		fty = *fty.Inner
+	}
+	switch fty.Kind {
+	case "string", "id", "bytes", "number", "int64", "boolean":
+		return true
+	}
+	return false
 }
 
 // isInt64Field2 reports whether a declared field type (looked up in the

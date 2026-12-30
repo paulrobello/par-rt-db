@@ -1,0 +1,66 @@
+{
+ "name": "filter-any-field-compares-by-json-kind",
+ "$comment": "eq on an any field compares JSON values: the string \"5\" does not match the number 5.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "x": {
+      "type": "any"
+     },
+     "n": {
+      "type": "number"
+     }
+    }
+   }
+  }
+ },
+ "seed": [
+  {
+   "x": 5,
+   "n": 1
+  },
+  {
+   "x": "5",
+   "n": 2
+  },
+  {
+   "x": true,
+   "n": 3
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "t",
+   "filter": {
+    "op": "eq",
+    "field": "x",
+    "value": "5"
+   }
+  }
+ },
+ "expect": [
+  {
+   "x": "5",
+   "n": 2
+  }
+ ],
+ "then": {
+  "query": {
+   "table": "t",
+   "filter": {
+    "op": "in",
+    "field": "x",
+    "values": [
+     5
+    ]
+   }
+  },
+  "expect": [
+   {
+    "x": 5,
+    "n": 1
+   }
+  ]
+ }
+}
