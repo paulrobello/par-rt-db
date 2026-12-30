@@ -668,7 +668,8 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		return nil
 	}
 	var fallback wire.JSONValue
-	if t.Default != nil {
+	// A null default is no default, as the server decodes it.
+	if _, null := t.Default.(wire.Null); t.Default != nil && !null {
 		if fallback = coerceToTarget(t.Default); fallback == nil {
 			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 				"changeType default for "+t.Table+"."+t.Field+" is not representable under cast "+string(t.Cast))

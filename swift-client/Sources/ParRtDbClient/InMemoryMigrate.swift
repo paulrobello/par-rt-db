@@ -1292,7 +1292,7 @@ private func applyChangeTypeDirective(
         coerceValue(cast, value).flatMap { validateValue(to, $0) ? $0 : nil }
     }
     var fallback: JSONValue?
-    if let defaultValue {
+    if let defaultValue, defaultValue != .null {
         guard let coerced = coerceToTarget(defaultValue) else {
             throw RtDbError(
                 code: .badRequest,

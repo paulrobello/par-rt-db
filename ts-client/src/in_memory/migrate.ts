@@ -934,8 +934,9 @@ function applyChangeTypeDirective(
     const out = coerceValue(d.cast, v);
     return out !== undefined && validateValue(d.to, out) ? out : undefined;
   };
-  const fallback = d.default === undefined ? undefined : coerceToTarget(d.default);
-  if (d.default !== undefined && fallback === undefined) {
+  // A null default is no default, as the server decodes it.
+  const fallback = d.default == null ? undefined : coerceToTarget(d.default);
+  if (d.default != null && fallback === undefined) {
     throw new RtDbError(
       "BAD_REQUEST",
       `changeType default for ${d.table}.${d.field} is not representable under cast ${d.cast}`,

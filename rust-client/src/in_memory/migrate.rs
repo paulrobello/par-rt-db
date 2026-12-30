@@ -255,7 +255,7 @@ impl InMemoryRtDbClient {
                 format!("cast {cast:?} is not valid for {table}.{field}"),
             ));
         }
-        let fallback = match default {
+        let fallback = match default.filter(|d| !d.is_null()) {
             None => None,
             Some(d) => match coerce_value(*cast, d).filter(|v| validate_value(to, v)) {
                 Some(v) => Some(v),

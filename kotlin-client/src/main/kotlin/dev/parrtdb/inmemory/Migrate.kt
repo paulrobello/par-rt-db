@@ -290,7 +290,7 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
     if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
     fun coerceToTarget(v: JsonElement): JsonElement? = coerceValue(t.cast, v)?.takeIf { validateValue(newTy, it) }
     val fallback =
-        t.default?.let {
+        t.default?.takeUnless { it is JsonNull }?.let {
             coerceToTarget(it)
                 ?: throw badRequest("changeType default for ${t.table}.${t.field} is not representable under cast ${t.cast.wire}")
         }
