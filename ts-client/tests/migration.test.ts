@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
-import { defineSchema, defineTable, t } from "../src/schema.js";
 import { Migration } from "../src/migration.js";
+import { defineSchema, defineTable, t } from "../src/schema.js";
 
 describe("Migration builder", () => {
   it("builds every directive with the exact wire shape (op tag, camelCase, cast casing)", () => {
@@ -106,7 +106,7 @@ describe("InMemoryRtDbClient migrate — setDefault counter and trgm limit", () 
 
   it("does not turn trgm on for a search index over 32 fields", () => {
     const schema = defineSchema({
-      docs: defineTable(wide).searchIndex("s", Object.keys(wide)),
+      docs: defineTable(wide).searchIndex("s", Object.keys(wide) as [string, ...string[]]),
     });
     const c = new InMemoryRtDbClient();
     c.pushSchema(schema);
