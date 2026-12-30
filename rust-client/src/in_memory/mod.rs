@@ -552,10 +552,40 @@ impl InMemoryRtDbClient {
         par_rt_db_core::engine::grandfather_trgm(self.schema.as_ref(), &mut schema);
         if let Some(prev) = &self.schema {
             detect_destructive_changes(prev, &schema)?;
+            self.reject_revealing_deleted_rows(prev, &schema)?;
         }
         self.schema = Some(schema.clone());
         for (name, def) in &schema.tables {
             self.tables.insert(name.clone(), def.clone());
+        }
+        Ok(())
+    }
+
+    /// Reads hide soft-deleted rows only while the schema declares
+    /// `softDelete`, so dropping it over such a row would show it again.
+    fn reject_revealing_deleted_rows(
+        &self,
+        old: &SchemaDef,
+        new: &SchemaDef,
+    ) -> Result<(), RtDbError> {
+        for (name, table) in &new.tables {
+            if table.soft_delete || !old.tables.get(name).is_some_and(|t| t.soft_delete) {
+                continue;
+            }
+            if self
+                .docs
+                .iter()
+                .any(|((t, _), row)| t == name && row.deleted_at.is_some())
+            {
+                return Err(RtDbError::new(
+                    ErrorCode::SchemaViolation,
+                    format!(
+                        "cannot remove softDelete from table '{name}': it holds deleted rows, \
+                         which would become visible again; undelete them, or let the ttl reaper \
+                         remove them"
+                    ),
+                ));
+            }
         }
         Ok(())
     }

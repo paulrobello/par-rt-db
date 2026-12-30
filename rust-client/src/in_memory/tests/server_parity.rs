@@ -174,3 +174,29 @@ async fn int64_ttl_default_is_a_saturating_decimal_string() {
     assert_eq!(c.tick(Some(1_700_000_001_000)), 0);
     assert_eq!(c.tick(Some(1_700_000_001_001)), 1);
 }
+
+#[tokio::test]
+async fn soft_delete_cannot_be_dropped_over_deleted_rows() {
+    let with = || Table::new().field("s", FieldType::String).soft_delete();
+    let without = Schema::builder()
+        .table("t", Table::new().field("s", FieldType::String))
+        .build();
+    client(with())
+        .push_schema(&without)
+        .expect("no deleted rows");
+
+    let mut c = client(with());
+    insert(&mut c, json!({ "s": "a" })).await;
+    let docs = c.run_query(&TableQuery::new("t").collect()).expect("query");
+    let id = docs[0]["_id"].as_str().expect("id").to_string();
+    c.mutate(&Mutation::new().delete("t", &id).build(), None)
+        .await
+        .expect("delete");
+    let err = c.push_schema(&without).expect_err("deleted rows");
+    assert_eq!(err.code, ErrorCode::SchemaViolation);
+    assert_eq!(
+        err.message,
+        "cannot remove softDelete from table 't': it holds deleted rows, which would become \
+         visible again; undelete them, or let the ttl reaper remove them"
+    );
+}
