@@ -229,6 +229,20 @@ async fn apply_rename_field(
     require_field_ident(to)?;
     let t = pg_table(table);
     let old_table = table_def(old, table)?;
+    // A document may still hold `to` as an undeclared key (a schema restore
+    // keeps data). The rename would leave it beside a NULL column, or
+    // overwrite it.
+    let held: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM \"{schema_name}\".\"{t}\" WHERE doc ? '{to}' LIMIT 1"
+    )))
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((id,)) = held {
+        return Err(RtDbError::bad_request(format!(
+            "cannot rename onto '{table}.{to}': document '{id}' still holds a '{to}' key; \
+             declare '{to}' with its old type, drop it with dropField, then rename"
+        )));
+    }
     // A predicate on an unindexed field reads `doc->>'{from}'`, which Postgres
     // cannot follow across the key rewrite.
     for ix in indexes_reading(old_table, &[from]) {

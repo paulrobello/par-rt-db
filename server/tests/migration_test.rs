@@ -2687,3 +2687,75 @@ async fn drop_field_rejects_a_field_a_partial_index_predicate_reads() {
     drop_db(&db).await;
 }
 
+/// A document holding a key its schema does not declare, which is what a
+/// schema restore leaves behind.
+async fn set_raw_doc(db: &Db, table: &str, id: &str, doc: serde_json::Value) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{}\".\"t_{table}\" SET doc = $1 WHERE id = $2",
+        db.name
+    )))
+    .bind(doc)
+    .bind(id)
+    .execute(&db.state.pool)
+    .await
+    .expect("set raw doc");
+}
+
+#[tokio::test]
+async fn rename_field_refuses_a_target_name_that_documents_still_hold() {
+    let schema = r#"{"tables":{"t":{"fields":{"g":{"type":"optional","inner":{"type":"number"}}},
+        "indexes":[{"name":"by_g","fields":["g"]}]}}}"#;
+    for leftover in [serde_json::json!({"x":7}), serde_json::json!({"g":1,"x":7})] {
+        let db = setup_db_with_schema(schema).await;
+        let id = insert_doc(&db, "t", r#"{"g":1}"#).await;
+        set_raw_doc(&db, "t", &id, leftover.clone()).await;
+        for dry_run in [true, false] {
+            let request: MigrateRequest = serde_json::from_value(serde_json::json!({
+                "directives":[{"op":"renameField","table":"t","from":"g","to":"x"}],
+                "dryRun": dry_run
+            }))
+            .expect("parse");
+            let err = db
+                .state
+                .realtime
+                .committers
+                .migrate(&db.name, request)
+                .await
+                .expect_err("the rename must be refused");
+            assert_eq!(
+                err.code,
+                rtdb_server::error::ErrorCode::BadRequest,
+                "{err:?}"
+            );
+            assert!(
+                err.message.contains("'t.x'") && err.message.contains(&id),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(get_doc(&db, "t", &id).await, leftover);
+        drop_db(&db).await;
+    }
+
+    // dropField earlier in the batch clears the leftover first.
+    let mut db = setup_db_with_schema(
+        r#"{"tables":{"t":{"fields":{"g":{"type":"optional","inner":{"type":"number"}},
+            "x":{"type":"optional","inner":{"type":"number"}}},"indexes":[]}}}"#,
+    )
+    .await;
+    let held = insert_doc(&db, "t", r#"{"x":7}"#).await;
+    let source = insert_doc(&db, "t", r#"{"g":3}"#).await;
+    commit_migration(
+        &mut db,
+        serde_json::json!([
+            {"op":"dropField","table":"t","field":"x"},
+            {"op":"renameField","table":"t","from":"g","to":"x"}
+        ]),
+    )
+    .await
+    .expect("dropField then renameField");
+    assert_eq!(get_doc(&db, "t", &held).await, serde_json::json!({}));
+    assert_eq!(get_doc(&db, "t", &source).await, serde_json::json!({"x":3}));
+    drop_db(&db).await;
+}
+
