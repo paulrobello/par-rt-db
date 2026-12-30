@@ -66,6 +66,7 @@ func ApplyMigration(s *Store, directives []admin.Directive, dryRun bool) (admin.
 	for name, def := range planned.Tables {
 		s.tables[name] = def
 	}
+	advanceMigratedCounters(s, directives)
 	notifySubs(s, touched)
 	return admin.MigrateResult{Applied: true, Schema: schemaJSON, Directives: reports}, nil
 }
@@ -904,6 +905,34 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 		}
 	}
 	return admin.DirectiveReport{Op: "setDefault", AffectedRows: affected}, table, nil
+}
+
+// advanceMigratedCounters moves a table's counter past the values a committed
+// setDefault wrote into its autoIncrementField, so later inserts do not repeat
+// them.
+func advanceMigratedCounters(s *Store, directives []admin.Directive) {
+	for _, d := range directives {
+		set, ok := d.(admin.DirectiveSetDefault)
+		if !ok {
+			continue
+		}
+		td := s.tables[set.Table]
+		if td == nil || td.AutoIncrementField == nil || *td.AutoIncrementField != set.Field {
+			continue
+		}
+		highest := s.autoIncrementCounters[set.Table]
+		for key, row := range s.docs {
+			if key.Table != set.Table {
+				continue
+			}
+			if text, ok := row.Doc[set.Field].(wire.String); ok {
+				if v, ok := parseI64(string(text)); ok {
+					highest = max(highest, v)
+				}
+			}
+		}
+		s.autoIncrementCounters[set.Table] = highest
+	}
 }
 
 // schemaToWire renders the typed schema back to its wire JSON shape (the

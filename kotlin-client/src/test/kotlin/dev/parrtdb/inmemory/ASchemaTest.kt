@@ -1,13 +1,19 @@
 package dev.parrtdb.inmemory
 
+import dev.parrtdb.admin.Directive
 import dev.parrtdb.errors.ErrorCode
 import dev.parrtdb.errors.RtDbException
+import dev.parrtdb.wire.Query
+import dev.parrtdb.wire.Step
+import dev.parrtdb.wire.Transaction
 import dev.parrtdb.wire.WireJson
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 
 class ASchemaTest {
     private fun parse(json: String): SchemaDef = parseSchema(WireJson.parse(json))
@@ -126,6 +132,33 @@ class ASchemaTest {
         s.pushSchema(WireJson.parse("""{"tables":{"t":{"fields":{"a":{"type":"string"},"b":{"type":"optional","inner":{"type":"string"}}}}}}"""))
         assertEquals(setOf("a", "b"), s.tables.getValue("t").fields.keys)
         assertEquals(ErrorCode.BAD_REQUEST, code { s.pushSchema(WireJson.parse("""{"tables":{}}""")) })
+    }
+
+    @Test
+    fun setDefaultOnTheAutoIncrementFieldAdvancesTheCounter() {
+        fun schema(numbered: Boolean): String {
+            val no = if (numbered) ""","no":{"type":"int64"}""" else ""
+            val auto = if (numbered) ""","autoIncrementField":"no"""" else ""
+            return """{"tables":{"docs":{"fields":{"name":{"type":"string"}$no},"indexes":[]$auto}}}"""
+        }
+
+        fun nextNumber(dryRun: Boolean): String {
+            val c = InMemoryClient()
+            fun insert(name: String) =
+                c.mutate(Transaction(listOf(Step.Insert("docs", WireJson.parse("""{"name":"$name"}""")))))
+            c.pushSchema(WireJson.parse(schema(false)))
+            insert("a")
+            c.pushSchema(WireJson.parse(schema(true)))
+            insert("seed")
+            c.applyMigration(listOf(Directive.SetDefault("docs", "no", WireJson.parse("\"40\""))), dryRun)
+            insert("b")
+            val docs = c.query(Query(table = "docs")) as JsonArray
+            val inserted = docs.map { it as JsonObject }.single { it["name"].toString() == "\"b\"" }
+            return inserted["no"].toString()
+        }
+
+        assertEquals("\"41\"", nextNumber(false))
+        assertEquals("\"2\"", nextNumber(true))
     }
 
     @Test

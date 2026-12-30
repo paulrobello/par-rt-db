@@ -672,8 +672,27 @@ class _MigrateEngine(_Core):
         self._tables.clear()
         for name, def_ in planned.tables.items():
             self._tables[name] = def_
+        self._advance_migrated_counters(directives)
         self._notify_subs(touched)
         return MigrateResult(applied=True, schema=planned, directives=reports)
+
+    def _advance_migrated_counters(self, directives: list[Directive]) -> None:
+        """Moves a table's counter past the values a committed ``setDefault``
+        wrote into its ``autoIncrementField``, so later inserts do not repeat
+        them."""
+        for d in directives:
+            if not isinstance(d, _SetDefault):
+                continue
+            table = self._tables.get(d.table)
+            if table is None or table.auto_increment_field != d.field:
+                continue
+            values = [
+                int(row.doc[d.field])
+                for (name, _), row in self._docs.items()
+                if name == d.table and isinstance(row.doc.get(d.field), str)
+            ]
+            highest = max(values, default=0)
+            self._auto_counters[d.table] = max(self._auto_counters.get(d.table, 0), highest)
 
     def _apply_migration_directive(
         self,

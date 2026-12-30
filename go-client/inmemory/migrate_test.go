@@ -244,6 +244,54 @@ func TestMigrateDryRunRenameLeavesTheInstalledSchema(t *testing.T) {
 	}
 }
 
+func TestMigrateSetDefaultAdvancesTheAutoIncrementCounter(t *testing.T) {
+	nextNumber := func(dryRun bool) wire.JSONValue {
+		s := NewStore()
+		push := func(numbered bool) {
+			if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+				b.Table("docs", func(tb *dsl.TableBuilder) {
+					tb.Field("name", dsl.Str())
+					if numbered {
+						tb.Field("no", dsl.Int64()).AutoIncrementField("no")
+					}
+				})
+			})); err != nil {
+				t.Fatalf("push: %v", err)
+			}
+		}
+		push(false)
+		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "a")); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		push(true)
+		if _, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "seed")); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if _, err := ApplyMigration(s, []admin.Directive{admin.DirectiveSetDefault{
+			Table: "docs", Field: "no", Value: wire.String("40"),
+		}}, dryRun); err != nil {
+			t.Fatalf("setDefault: %v", err)
+		}
+		id, err := doInsert(s, "docs", s.SchemaSnapshot().Tables["docs"], docObj("name", "b"))
+		if err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		for key, row := range s.docs {
+			if key.Table == "docs" && row.Doc["name"] == wire.String("b") {
+				return row.Doc["no"]
+			}
+		}
+		t.Fatalf("no row for %s", id)
+		return nil
+	}
+	if got := nextNumber(false); got != wire.String("41") {
+		t.Fatalf("after setDefault: %v", got)
+	}
+	if got := nextNumber(true); got != wire.String("2") {
+		t.Fatalf("after dry run: %v", got)
+	}
+}
+
 func TestRepushLeavesTrgmOffOnAWideSearchIndex(t *testing.T) {
 	s := NewStore()
 	schema := buildSchema(func(b *dsl.SchemaBuilder) {

@@ -541,6 +541,38 @@ impl InMemoryRtDbClient {
         ))
     }
 
+    /// Moves a table's counter past the values a committed `setDefault` wrote
+    /// into its `autoIncrementField`, so later inserts do not repeat them.
+    pub(super) fn advance_migrated_counters(
+        &mut self,
+        directives: &[crate::wire::admin::Directive],
+    ) {
+        for d in directives {
+            let crate::wire::admin::Directive::SetDefault { table, field, .. } = d else {
+                continue;
+            };
+            let auto = self
+                .tables
+                .get(table)
+                .and_then(|def| def.auto_increment_field.as_ref());
+            if auto != Some(field) {
+                continue;
+            }
+            let highest = self
+                .docs
+                .iter()
+                .filter(|(key, _)| &key.0 == table)
+                .filter_map(|(_, row)| row.doc.get(field)?.as_str()?.parse::<i64>().ok())
+                .max()
+                .unwrap_or(0);
+            let counter = self
+                .auto_increment_counters
+                .entry(table.clone())
+                .or_insert(0);
+            *counter = (*counter).max(highest);
+        }
+    }
+
     /// `evalExpr` directive — no in-memory SQL engine exists, so both the
     /// ENH-020 typed `ValueExpr` path and the legacy raw-SQL path raise
     /// `BadRequest`. Mirrors the ts/python engines' `applyEvalExprDirective` /

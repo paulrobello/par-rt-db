@@ -17,6 +17,7 @@ from typing import Any
 
 from par_rt_db import Mutation
 from par_rt_db.in_memory import InMemoryRtDbClient, InMemoryRtDbClientOptions
+from par_rt_db.migration import MigrateRequest
 from par_rt_db.schema import Schema, TableDef, t
 
 _TABLE = "tasks"
@@ -200,6 +201,40 @@ def test_ttl_default_wins_over_defaults_entry_on_same_field() -> None:
     doc = c.get("sessions", str(res.model_dump()["id"]))
     assert doc is not None
     assert doc["expiresAt"] == 11_000
+
+
+def test_set_default_on_the_auto_increment_field_advances_the_counter() -> None:
+    before = {"tables": {"docs": {"fields": {"name": {"type": "string"}}, "indexes": []}}}
+    after = {
+        "tables": {
+            "docs": {
+                "fields": {"name": {"type": "string"}, "no": {"type": "int64"}},
+                "indexes": [],
+                "autoIncrementField": "no",
+            }
+        }
+    }
+
+    def next_number(dry_run: bool) -> Any:
+        c = _new_client(Schema.model_validate(before))
+        c.mutate(Mutation.builder().insert("docs", {"name": "a"}).build())
+        c.push_schema(Schema.model_validate(after))
+        c.mutate(Mutation.builder().insert("docs", {"name": "seed"}).build())
+        request = MigrateRequest.model_validate(
+            {
+                "directives": [{"op": "setDefault", "table": "docs", "field": "no", "value": "40"}],
+                "dryRun": dry_run,
+            }
+        )
+        c.migrate_schema(list(request.directives), dry_run=dry_run)
+        [res] = c.mutate(Mutation.builder().insert("docs", {"name": "b"}).build())
+        assert res is not None
+        doc = c.get("docs", str(res.model_dump()["id"]))
+        assert doc is not None
+        return doc["no"]
+
+    assert next_number(False) == "41"
+    assert next_number(True) == "2"
 
 
 def test_repush_leaves_trgm_off_on_a_search_index_over_32_fields() -> None:

@@ -53,6 +53,7 @@ fun applyMigration(s: Store, directives: List<Directive>, dryRun: Boolean): Migr
             s.schema = planned
             s.tables.clear()
             s.tables.putAll(planned.tables)
+            advanceMigratedCounters(s, directives)
             notifySubs(s, touched)
             result = MigrateResult(true, schemaJson, reports)
         }
@@ -62,6 +63,18 @@ fun applyMigration(s: Store, directives: List<Directive>, dryRun: Boolean): Migr
     }
     for (f in fires) f.callback(f.value)
     return result
+}
+
+/** Moves a table's counter past the values a committed `setDefault` wrote into its `autoIncrementField`. */
+private fun advanceMigratedCounters(s: Store, directives: List<Directive>) {
+    for (d in directives.filterIsInstance<Directive.SetDefault>()) {
+        if (s.tables[d.table]?.autoIncrementField != d.field) continue
+        val highest =
+            tableRows(s, d.table)
+                .mapNotNull { row -> (row.doc[d.field] as? JsonPrimitive)?.takeIf { it.isString }?.let { parseI64(it.content) } }
+                .maxOrNull() ?: 0L
+        s.autoIncrementCounters[d.table] = maxOf(s.autoIncrementCounters[d.table] ?: 0L, highest)
+    }
 }
 
 private data class Applied(val schema: SchemaDef, val report: DirectiveReport, val table: String)
