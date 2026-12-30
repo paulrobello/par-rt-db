@@ -177,6 +177,32 @@ struct InMemoryTests {
         #expect(descendingDocs.map(\.objectValue?["title"]) == [.string("a"), .string("c"), .string("b")])
     }
 
+    // MARK: vectorSearch system fields
+
+    @Test func vectorSearchHitsCarrySystemFields() throws {
+        let client = deterministicClient()
+        let schema = try SchemaBuilder()
+            .table("docs") {
+                $0.field("name", .string)
+                    .field("v", .vector(2))
+                    .vectorIndex("ve", on: "v", dimensions: 2)
+            }
+            .build()
+        try client.pushSchema(schema)
+        _ = try client.mutate(Transaction(steps: [
+            .insert(table: "docs", doc: ["name": .string("a"), "v": .array([.int(1), .int(0)])])
+        ]))
+        let base = TableQuery("docs").vectorSearch("ve", [1, 0], limit: 5)
+        let hits = try array(client.query(base.build()))
+        let page = try client.query(base.paginate(numItems: 5).build())
+        let paged = try array(page.objectValue?["docs"] ?? .null)
+        for hit in [hits.first, paged.first] {
+            #expect(hit?.objectValue?["_id"] != nil)
+            #expect(hit?.objectValue?["_creationTime"] == .int(pinnedNow))
+            #expect(hit?.objectValue?["_version"] == .int(1))
+        }
+    }
+
     // MARK: Trigram search (FM-30)
 
     private func noTrgmSchema() -> SchemaDef {

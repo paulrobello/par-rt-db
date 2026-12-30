@@ -4631,3 +4631,35 @@ describe("InMemoryRtDbClient — int64 ttl default", () => {
     await expect(stamped("number")).resolves.toBe(2 ** 63);
   });
 });
+
+describe("InMemoryRtDbClient — vectorSearch system fields", () => {
+  const vectorSchema = defineSchema({
+    docs: defineTable({ name: t.string(), v: t.vector(2) }).vectorIndex("ve", "v", 2),
+  });
+  const vectorSearch = { index: "ve", vector: [1, 0], limit: 5 };
+
+  function seeded(): InMemoryRtDbClient {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(vectorSchema);
+    c.mutate(mutation().insert("docs", { name: "a", v: [1, 0] }).build());
+    return c;
+  }
+
+  const systemFields = {
+    _id: expect.any(String),
+    _creationTime: expect.any(Number),
+    _version: 1,
+  };
+
+  it("returns _id, _creationTime and _version on an unpaginated hit", async () => {
+    const hits = await seeded().query({ json: { table: "docs", vectorSearch } });
+    expect(hits).toEqual([{ name: "a", v: [1, 0], ...systemFields }]);
+  });
+
+  it("returns them on a paginated hit", async () => {
+    const page = (await seeded().query({
+      json: { table: "docs", vectorSearch, paginate: { numItems: 5 } },
+    })) as PaginatedResultJson;
+    expect(page.docs).toEqual([{ name: "a", v: [1, 0], ...systemFields }]);
+  });
+});

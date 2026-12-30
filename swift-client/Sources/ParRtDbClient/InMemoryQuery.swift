@@ -1091,13 +1091,13 @@ private func executeVectorSearchTerminal(
             paginate,
             pool.map {
                 RankedRow(
-                    sortValues: [.int($0.createdAt), .string($0.id)], doc: .object($0.doc)
+                    sortValues: [.int($0.createdAt), .string($0.id)], doc: mergeDoc($0)
                 )
             },
             [.createdAt, .id]
         )
     }
-    return .array(candidates.prefix(Int(vectorSearch.limit)).map { .object($0.doc) })
+    return .array(candidates.prefix(Int(vectorSearch.limit)).map(mergeDoc))
 }
 
 // swiftlint:enable function_parameter_count

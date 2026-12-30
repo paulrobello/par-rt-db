@@ -993,7 +993,7 @@ function executeVectorSearchTerminal(
       validateCursor: validateTiebreakCursorValues,
     });
   }
-  return pool.map((row) => row.doc);
+  return pool.map(mergeDoc);
 }
 
 /** The text checks `search` and `hybridSearch` share; `terminal` opens the
