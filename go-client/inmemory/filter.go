@@ -17,6 +17,10 @@ import (
 // filter::MAX_FILTER_DEPTH).
 const maxFilterDepth = 32
 
+// maxFilterBinds caps the values one filter holds in total (server
+// MAX_FILTER_BINDS).
+const maxFilterBinds = 60_000
+
 // maxInValues is the SEC-007 ceiling on an in list (server filter::MAX_IN_VALUES).
 const maxInValues = 1000
 
@@ -25,13 +29,50 @@ const maxInValues = 1000
 // execution-time-relative olderThan leaf; only by-query step filters admit
 // it). Call once before evaluating per row.
 func validateFilterExpr(expr wire.FilterExpr, table *TableDef) error {
-	return validateFilterExprAt(expr, table, false, 1)
+	return validateWholeFilter(expr, table, false)
 }
 
 // validateByQueryFilter is the patchByQuery/deleteByQuery chokepoint — the
 // one filter context that accepts olderThan.
 func validateByQueryFilter(expr wire.FilterExpr, table *TableDef) error {
-	return validateFilterExprAt(expr, table, true, 1)
+	return validateWholeFilter(expr, table, true)
+}
+
+func validateWholeFilter(expr wire.FilterExpr, table *TableDef, allowRelativeTime bool) error {
+	if err := validateFilterExprAt(expr, table, allowRelativeTime, 1); err != nil {
+		return err
+	}
+	if countFilterValues(expr) > maxFilterBinds {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"filter: at most "+strconv.Itoa(maxFilterBinds)+" values in total")
+	}
+	return nil
+}
+
+// countFilterValues is the values the server would bind for expr.
+func countFilterValues(expr wire.FilterExpr) int {
+	switch e := expr.(type) {
+	case wire.FilterAnd:
+		n := 0
+		for _, sub := range e.Exprs {
+			n += countFilterValues(sub)
+		}
+		return n
+	case wire.FilterOr:
+		n := 0
+		for _, sub := range e.Exprs {
+			n += countFilterValues(sub)
+		}
+		return n
+	case wire.FilterNot:
+		return countFilterValues(e.Expr)
+	case wire.FilterIn:
+		return len(e.Values)
+	case wire.FilterExists:
+		return 0
+	default:
+		return 1
+	}
 }
 
 func validateFilterExprAt(expr wire.FilterExpr, table *TableDef, allowRelativeTime bool, depth int) error {
@@ -340,8 +381,8 @@ func indexColumnType(ty FieldType) (IndexedType, error) {
 }
 
 // coerceIndexValue type-checks an eq/range bind value against the field's
-// indexed storage type (server eq_bind_for). The value passes through
-// unchanged.
+// indexed storage type (server eq_bind_for) and returns it in the stored form:
+// an int64 bind becomes its canonical decimal string.
 func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (wire.JSONValue, error) {
 	fty, ok := table.Fields[fieldName]
 	if !ok {
@@ -368,15 +409,15 @@ func coerceIndexValue(table *TableDef, fieldName string, value wire.JSONValue) (
 	case PgInt64:
 		// RT-002: an integral JSON number is accepted alongside the canonical
 		// decimal string (mirrors the server's eq_bind_for).
-		integralNumber := false
 		if n, isNum := value.(wire.Number); isNum {
-			if _, parsed := parseI64(jsonNumberText(n)); parsed {
-				integralNumber = true
-			} else if f, ferr := strconv.ParseFloat(jsonNumberText(n), 64); ferr == nil {
-				integralNumber = integralF64(f)
+			if i, parsed := parseI64(string(n)); parsed {
+				return wire.String(strconv.FormatInt(i, 10)), nil
+			}
+			if f, ferr := strconv.ParseFloat(string(n), 64); ferr == nil && integralF64(f) {
+				return wire.String(strconv.FormatInt(int64(f), 10)), nil
 			}
 		}
-		if !isInt64String(value) && !integralNumber {
+		if !isInt64String(value) {
 			return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq value must be an int64 string or integer number")
 		}
 	case PgBoolean:
@@ -520,6 +561,11 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	if _, isNull := dv.(wire.Null); isNull {
 		return false
 	}
+	// A field with no fixed scalar kind compares by JSON kind, as the server's
+	// jsonb comparison does.
+	if (op == opEq || op == opNeq) && !hasScalarKind(fields, field) {
+		return jsonEq(dv, filterValue) == (op == opEq)
+	}
 	if isInt64Field2(fields[field]) {
 		// RT-002: the server binds int64 filter comparisons (decimal string
 		// OR integral number) as exact int8/i64 on both paths. Parse both
@@ -584,6 +630,21 @@ func compareLeaf(op filterOp, field string, filterValue wire.JSONValue, doc wire
 	default:
 		return false
 	}
+}
+
+func hasScalarKind(fields map[string]FieldType, field string) bool {
+	fty, ok := fields[field]
+	if !ok {
+		return true
+	}
+	if fty.Kind == "optional" && fty.Inner != nil {
+		fty = *fty.Inner
+	}
+	switch fty.Kind {
+	case "string", "id", "bytes", "number", "int64", "boolean":
+		return true
+	}
+	return false
 }
 
 // isInt64Field2 reports whether a declared field type (looked up in the

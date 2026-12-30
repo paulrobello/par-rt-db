@@ -692,8 +692,8 @@ private func executeQueryUnprojected(
         )
     }
 
-    if query.hybridSearch != nil {
-        return try executeHybridSearchTerminal(query, eq: eq, hasRange: hasRange)
+    if let hybrid = query.hybridSearch {
+        return try executeHybridSearchTerminal(query, text: hybrid.query, eq: eq, hasRange: hasRange)
     }
 
     if let search = query.search {
@@ -777,6 +777,12 @@ private func prepareScan(
     var plan = ScanPlan()
     if let indexName = query.index {
         plan.indexDef = try requireIndex(tableDef, indexName)
+        // A vector index has no column to order or filter by.
+        if plan.indexDef?.vector != nil {
+            throw RtDbError(
+                code: .badRequest, message: "index \(indexName) is a vector index; use vectorSearch"
+            )
+        }
     } else if !eq.isEmpty {
         throw RtDbError(code: .badRequest, message: "eq requires an index")
     }
@@ -1058,11 +1064,30 @@ private func executeVectorSearchTerminal(
 
 // swiftlint:enable function_parameter_count
 
+/// The text checks `search` and `hybridSearch` share; `terminal` opens the
+/// message.
+private func validateQueryText(_ terminal: String, _ text: String) throws {
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw RtDbError(code: .badRequest, message: "\(terminal) query text must not be empty")
+    }
+    // SEC-007: mirrors server `MAX_SEARCH_QUERY_BYTES` (UTF-8 bytes).
+    if text.utf8.count > InMemoryLimits.maxSearchQueryBytes {
+        throw RtDbError(
+            code: .badRequest,
+            message: "\(terminal) query text must be at most \(InMemoryLimits.maxSearchQueryBytes) bytes"
+        )
+    }
+    // Postgres text cannot carry U+0000 (RT-012).
+    if text.contains("\u{0000}") {
+        throw RtDbError(code: .badRequest, message: "\(terminal) query text must not contain NUL (U+0000)")
+    }
+}
+
 /// `hybridSearch` terminal (query.ts `executeHybridSearchTerminal`): the
 /// in-memory engine returns an empty result (no ts_rank + vector distance
 /// fusion) rather than silently misranking.
 private func executeHybridSearchTerminal(
-    _ query: Query, eq: [JSONValue], hasRange: Bool
+    _ query: Query, text: String, eq: [JSONValue], hasRange: Bool
 ) throws -> JSONValue {
     let combined = query.index != nil || !eq.isEmpty || hasRange || query.order != nil
         || query.unique || query.first || query.count || query.distinct
@@ -1074,6 +1099,7 @@ private func executeHybridSearchTerminal(
             message: "hybridSearch cannot be combined with any other terminal"
         )
     }
+    try validateQueryText("hybridSearch", text)
     // ENH-030: `paginate` composes, but there is nothing to page — this engine
     // fuses no ranking, so every page of an empty result is an empty page, and
     // an empty page is by definition the last one (no `nextCursor`).
@@ -1106,23 +1132,7 @@ private func executeSearchTerminal(
                 + "first, count, distinct, aggregate, filter, or vector search"
         )
     }
-    if search.query.trimmingCharacters(in: .whitespaces).isEmpty {
-        throw RtDbError(code: .badRequest, message: "search query text must not be empty")
-    }
-    // SEC-007: bound the text handed to the search engine before any
-    // compilation work happens. Mirrors server `MAX_SEARCH_QUERY_BYTES`,
-    // capping the UTF-8 byte length (not the character count).
-    if search.query.utf8.count > InMemoryLimits.maxSearchQueryBytes {
-        throw RtDbError(
-            code: .badRequest,
-            message: "search query text must be at most \(InMemoryLimits.maxSearchQueryBytes) bytes"
-        )
-    }
-    // Postgres text cannot carry U+0000; reject before the text reaches a
-    // bind (adversarial round 1 RT-012).
-    if search.query.contains("\u{0000}") {
-        throw RtDbError(code: .badRequest, message: "search query text must not contain NUL (U+0000)")
-    }
+    try validateQueryText("search", search.query)
     guard let searchDef = (tableDef.indexes ?? []).first(where: {
         $0.name == search.index && $0.search
     }) else {
@@ -1269,10 +1279,8 @@ private func executeDistinctTerminal(
     let fieldPg = try indexColumnType(requireFieldType(tableDef, field)).pg
     // RT-014: an int64 field projects through the decimal-string wire
     // convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
-    // precision as strings, and the ordering runs over the jsonb string
-    // projection — lexicographic on the string forms, not int64-numeric.
+    // precision as strings; the ordering and the cap stay numeric.
     let fieldIsInt64 = fieldPg == .int64
-    let sortPg: PgType? = fieldIsInt64 ? .text : fieldPg
     var seen = Set<JSONValue>()
     var values: [JSONValue] = []
     for row in filtered {
@@ -1285,7 +1293,7 @@ private func executeDistinctTerminal(
             values.append(value)
         }
     }
-    values.sort { compareIndexValues($0, $1, sortPg) < 0 }
+    values.sort { compareIndexValues($0, $1, fieldPg) < 0 }
     return .array(Array(values.prefix(maxQueryTake)))
 }
 

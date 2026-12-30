@@ -1,0 +1,51 @@
+{
+ "name": "error-vector-index-query",
+ "$comment": "A vector index serves only vectorSearch; a btree read through it is refused, count included.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "v": {
+      "type": "vector",
+      "dimensions": 3
+     },
+     "s": {
+      "type": "string"
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_v",
+      "fields": [
+       "v"
+      ],
+      "vector": {
+       "dimensions": 3,
+       "filterFields": []
+      }
+     },
+     {
+      "name": "by_s",
+      "fields": [
+       "s"
+      ],
+      "search": true
+     }
+    ]
+   }
+  }
+ },
+ "seed": [],
+ "op": {
+  "query": {
+   "table": "t",
+   "index": "by_v",
+   "count": true
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "BAD_REQUEST"
+  }
+ }
+}

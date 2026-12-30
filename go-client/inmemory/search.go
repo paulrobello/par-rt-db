@@ -263,23 +263,31 @@ type searchPlan struct {
 	snippet     bool
 }
 
+// validateQueryText is the text checks search and hybridSearch share;
+// terminal opens the message.
+func validateQueryText(terminal, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return rtdberrors.New(rtdberrors.CodeBadRequest, terminal+" query text must not be empty")
+	}
+	if len(text) > maxSearchQueryBytes {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			terminal+" query text must be at most "+formatI64(maxSearchQueryBytes)+" bytes")
+	}
+	// Postgres text cannot carry U+0000 (RT-012).
+	if containsNUL(text) {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			terminal+" query text must not contain NUL (U+0000)")
+	}
+	return nil
+}
+
 // planSearch validates the search spec against the table and resolves its
 // index (non-empty query, SEC-007 byte cap, index resolution, the
 // trgm/snippet/rankMode/minSimilarity mode combinations, and the composed
 // filter's field validation). Mirrors ts-client's planSearch.
 func planSearch(search *wire.SearchQuery, table *TableDef) (*searchPlan, error) {
-	if strings.TrimSpace(search.Query) == "" {
-		return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "search query text must not be empty")
-	}
-	if len(search.Query) > maxSearchQueryBytes {
-		return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
-			"search query text must be at most "+formatI64(maxSearchQueryBytes)+" bytes")
-	}
-	// Postgres text cannot carry U+0000; reject before the text reaches a
-	// bind (adversarial round 1 RT-012).
-	if containsNUL(search.Query) {
-		return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
-			"search query text must not contain NUL (U+0000)")
+	if err := validateQueryText("search", search.Query); err != nil {
+		return nil, err
 	}
 	var indexDef *IndexDef
 	for i := range table.Indexes {
@@ -530,6 +538,9 @@ func executeVectorSearchTerminal(s *Store, q *wire.Query, vector *wire.VectorSea
 // doc is a candidate capped at limit. A paginated hybrid returns an empty
 // page (no honest fused ordering exists in-memory).
 func executeHybridSearchTerminal(s *Store, q *wire.Query, hybrid *wire.HybridSearchQuery) (wire.JSONValue, error) {
+	if err := validateQueryText("hybridSearch", hybrid.Query); err != nil {
+		return nil, err
+	}
 	if q.Paginate != nil {
 		return paginateRanked(q.Paginate, nil, true)
 	}

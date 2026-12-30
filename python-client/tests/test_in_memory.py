@@ -1845,25 +1845,22 @@ def test_distinct_over_number_field_still_returns_numbers() -> None:
     assert all(isinstance(x, int) and not isinstance(x, bool) for x in v)
 
 
-def test_distinct_int64_values_are_decimal_strings_in_string_order() -> None:
+def test_distinct_int64_values_are_decimal_strings_in_numeric_order() -> None:
     # RT-014 (wire-corpus/semantics/distinct-int64-string-convention.json):
-    # the server projects DISTINCT over an int64 field to its decimal-string
-    # form (`to_jsonb(col)::text`) — values past 2^53 keep their exact digits,
-    # and the result sorts lexicographically by the projected string, not by
-    # the int8 column's numeric order.
+    # decimal strings, ordered as numbers; values past 2^53 keep their exact
+    # digits.
     c = _int64_events_client()
     _seed_int64_events(c, [("1", "a"), ("9007199254740993", "b"), ("9223372036854775807", "c")])
     v = c.run_query(TableQuery("events").with_index("by_ts").distinct().build())
     assert v == ["1", "9007199254740993", "9223372036854775807"]
 
 
-def test_distinct_int64_sorts_lexicographically_not_numerically() -> None:
-    # "10" < "3" < "9" bytewise; the int8 column's numeric order would be
-    # 3 < 9 < 10.
+def test_distinct_int64_sorts_numerically_not_lexicographically() -> None:
+    # Bytewise order would be "10", "3", "9".
     c = _int64_events_client()
     _seed_int64_events(c, [("3", "a"), ("10", "b"), ("9", "c")])
     v = c.run_query(TableQuery("events").with_index("by_ts").distinct().build())
-    assert v == ["10", "3", "9"]
+    assert v == ["3", "9", "10"]
 
 
 def test_distinct_empty_matching_set_returns_empty_list() -> None:
@@ -4487,3 +4484,80 @@ def test_aggregate_int64_group_keys_are_decimal_strings() -> None:
         .build()
     )
     assert wire_v2 == [{"keys": ["2"], "values": {"n": 2}}, {"keys": ["10"], "values": {"n": 1}}]
+
+
+@pytest.mark.parametrize(
+    ("literal", "other"),
+    [(1, True), (0, False), (True, 1), (False, 0)],
+)
+def test_literal_does_not_accept_the_other_json_kind(literal: Any, other: Any) -> None:
+    lit = {"type": "literal", "value": literal}
+    union = {"type": "union", "variants": [lit, {"type": "literal", "value": "x"}]}
+    for field in (lit, union):
+        client = InMemoryRtDbClient()
+        client.push_schema(SchemaDef.model_validate({"tables": {"t": {"fields": {"v": field}}}}))
+        client.mutate(Mutation.builder().insert("t", {"v": literal}).build())
+        with pytest.raises(RtDbError):
+            client.mutate(Mutation.builder().insert("t", {"v": other}).build())
+
+
+def test_filter_holds_at_most_60000_values_in_total() -> None:
+    client = InMemoryRtDbClient()
+    client.push_schema(
+        SchemaDef.model_validate({"tables": {"t": {"fields": {"n": {"type": "number"}}}}})
+    )
+    at_cap = {"op": "or", "exprs": [{"op": "in", "field": "n", "values": [1] * 1000}] * 60}
+    client.run_query(Query.model_validate({"table": "t", "filter": at_cap}))
+    over = {"op": "or", "exprs": [at_cap, {"op": "eq", "field": "n", "value": 1}]}
+    with pytest.raises(RtDbError, match="filter: at most 60000 values in total"):
+        client.run_query(Query.model_validate({"table": "t", "filter": over}))
+
+
+def _push_one(table: dict[str, Any]) -> InMemoryRtDbClient:
+    client = InMemoryRtDbClient()
+    client.push_schema(SchemaDef.model_validate({"tables": {"t": table}}))
+    return client
+
+
+@pytest.mark.parametrize(
+    ("unique", "count", "ok"), [(False, 31, True), (False, 32, False), (True, 32, True)]
+)
+def test_btree_index_column_limit(unique: bool, count: int, ok: bool) -> None:
+    fields = {f"f{i}": {"type": "number"} for i in range(count)}
+    table = {"fields": fields, "indexes": [{"name": "i", "fields": list(fields), "unique": unique}]}
+    if ok:
+        _push_one(table)
+        return
+    with pytest.raises(RtDbError, match="index 'i': at most 31 fields"):
+        _push_one(table)
+
+
+def test_vector_index_dimension_limit() -> None:
+    def table(n: int) -> dict[str, Any]:
+        index = {"name": "v", "fields": ["v"], "vector": {"dimensions": n}}
+        return {"fields": {"v": {"type": "vector", "dimensions": n}}, "indexes": [index]}
+
+    _push_one(table(2000))
+    with pytest.raises(RtDbError, match="at most 2000 dimensions"):
+        _push_one(table(2001))
+
+
+def test_index_where_must_name_a_declared_field() -> None:
+    where = {"op": "eq", "field": "nope", "value": 1}
+    index = {"name": "i", "fields": ["n"], "where": where}
+    with pytest.raises(RtDbError, match="unknown field 'nope'"):
+        _push_one({"fields": {"n": {"type": "number"}}, "indexes": [index]})
+
+
+def test_soft_delete_stays_while_deleted_rows_exist() -> None:
+    fields = {"n": {"type": "number"}}
+    plain = SchemaDef.model_validate({"tables": {"t": {"fields": fields}}})
+    client = _push_one({"fields": fields, "softDelete": True})
+    client.push_schema(plain)
+    client = _push_one({"fields": fields, "softDelete": True})
+    [res] = client.mutate(Mutation.builder().insert("t", {"n": 1}).build())
+    client.mutate(Mutation.builder().delete("t", res.id).build())  # type: ignore[union-attr]
+    with pytest.raises(
+        RtDbError, match="cannot remove softDelete from table 't': it holds deleted rows"
+    ):
+        client.push_schema(plain)

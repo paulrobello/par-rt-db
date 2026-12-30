@@ -159,10 +159,12 @@ export function checkConstraintsForField(table: TableJson, field: string, value:
       }
     }
   } else if (base === "string" && typeof value === "string") {
-    if (fc.minLength !== undefined && value.length < fc.minLength) {
+    // Code points, as the server counts; `length` counts UTF-16 units.
+    const length = [...value].length;
+    if (fc.minLength !== undefined && length < fc.minLength) {
       throw violate("minLength");
     }
-    if (fc.maxLength !== undefined && value.length > fc.maxLength) {
+    if (fc.maxLength !== undefined && length > fc.maxLength) {
       throw violate("maxLength");
     }
     if (fc.pattern !== undefined && !new RegExp(fc.pattern).test(value)) {
@@ -242,7 +244,16 @@ export function stampTtlDefault(
   const ttl = table.ttl;
   if (ttl?.defaultDurationMs != null && !(ttl.field in doc)) {
     const out: Record<string, unknown> = { ...doc };
-    out[ttl.field] = now + ttl.defaultDurationMs;
+    // Capped at the int64 maximum as the server saturates; int64 is a decimal string.
+    const ty = table.fields[ttl.field];
+    const inner = ty?.type === "optional" ? ty.inner : ty;
+    if (inner?.type === "int64") {
+      const max = 2n ** 63n - 1n;
+      const at = BigInt(now) + BigInt(ttl.defaultDurationMs);
+      out[ttl.field] = (at > max ? max : at).toString();
+    } else {
+      out[ttl.field] = Math.min(now + ttl.defaultDurationMs, 2 ** 63);
+    }
     return out;
   }
   return doc;

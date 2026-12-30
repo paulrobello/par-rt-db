@@ -26,10 +26,29 @@ data class IndexedType(val pg: PgType, val nullable: Boolean)
  * Read-context structural validation of a FilterExpr against a table's declared fields.
  * `olderThan` is rejected here; only by-query step filters admit it ([validateByQueryFilter]).
  */
-fun validateFilterExpr(expr: FilterExpr, table: TableDef) = validateFilterExprAt(expr, table, false, 1)
+fun validateFilterExpr(expr: FilterExpr, table: TableDef) = validateWholeFilter(expr, table, false)
 
 /** The patchByQuery/deleteByQuery chokepoint, the one filter context that accepts `olderThan`. */
-fun validateByQueryFilter(expr: FilterExpr, table: TableDef) = validateFilterExprAt(expr, table, true, 1)
+fun validateByQueryFilter(expr: FilterExpr, table: TableDef) = validateWholeFilter(expr, table, true)
+
+/** Cap on the values one filter holds in total (server `MAX_FILTER_BINDS`). */
+private const val MAX_FILTER_BINDS = 60_000
+
+private fun validateWholeFilter(expr: FilterExpr, table: TableDef, allowRelativeTime: Boolean) {
+    validateFilterExprAt(expr, table, allowRelativeTime, 1)
+    if (countFilterValues(expr) > MAX_FILTER_BINDS) throw badRequest("filter: at most $MAX_FILTER_BINDS values in total")
+}
+
+/** The values the server would bind for [expr]. */
+private fun countFilterValues(expr: FilterExpr): Int =
+    when (expr) {
+        is FilterExpr.And -> expr.exprs.sumOf { countFilterValues(it) }
+        is FilterExpr.Or -> expr.exprs.sumOf { countFilterValues(it) }
+        is FilterExpr.Not -> countFilterValues(expr.expr)
+        is FilterExpr.In -> expr.values.size
+        is FilterExpr.Exists -> 0
+        else -> 1
+    }
 
 private fun leafOf(e: FilterExpr): Pair<String, JsonElement>? =
     when (e) {
@@ -176,7 +195,10 @@ fun indexColumnType(ty: FieldType): IndexedType {
     throw RtDbException(ErrorCode.SCHEMA_VIOLATION, "field type '${ty.kind}' is not indexable")
 }
 
-/** Type-checks an eq/range bind value against the field's indexed storage type; the value passes through unchanged. */
+/**
+ * Type-checks an eq/range bind value against the field's indexed storage type and returns it in the
+ * stored form: an int64 bind becomes its canonical decimal string.
+ */
 fun coerceIndexValue(table: TableDef, fieldName: String, value: JsonElement): JsonElement {
     val fty = table.fields[fieldName] ?: throw RtDbException(ErrorCode.INTERNAL, "index references unknown field '$fieldName'")
     when (indexColumnType(fty).pg) {
@@ -191,9 +213,15 @@ fun coerceIndexValue(table: TableDef, fieldName: String, value: JsonElement): Js
         PgType.Number -> if (!isJsonNumber(value)) throw badRequest("eq value must be a number")
         // RT-002: an integral JSON number is accepted alongside the
         // canonical decimal string (mirrors the server's eq_bind_for).
-        PgType.Int64 ->
-            if (!isInt64String(value) && !integralNumber(value))
-                throw badRequest("eq value must be an int64 string or integer number")
+        PgType.Int64 -> {
+            if (isInt64String(value)) return value
+            val number = numOf(value)?.content?.let { text ->
+                parseI64(text) ?: text.toDoubleOrNull()
+                    ?.takeIf { it == Math.floor(it) && Math.abs(it) <= 9_007_199_254_740_992.0 }
+                    ?.toLong()
+            } ?: throw badRequest("eq value must be an int64 string or integer number")
+            return JsonPrimitive(number.toString())
+        }
         PgType.Boolean -> if (boolOf(value) == null) throw badRequest("eq value must be a boolean")
     }
     return value
@@ -246,6 +274,10 @@ private fun olderThan(e: FilterExpr.OlderThan, doc: JsonObject, fields: Map<Stri
 private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, doc: JsonObject, fields: Map<String, FieldType>): Boolean {
     val dv = doc[field] ?: return false
     if (dv is JsonNull) return false
+    // A field with no fixed scalar kind compares by JSON kind, as the server's jsonb comparison does.
+    if ((op == FilterOp.Eq || op == FilterOp.Neq) && !hasScalarKind(fields[field])) {
+        return jsonEq(dv, filterValue) == (op == FilterOp.Eq)
+    }
     val fs = strOf(filterValue)
     if (isInt64Field(fields[field])) {
         // RT-002: the server binds int64 filter comparisons (decimal string
@@ -272,6 +304,11 @@ private fun compareLeaf(op: FilterOp, field: String, filterValue: JsonElement, d
     val fb = boolOf(filterValue) ?: return false
     val db = boolOf(dv) ?: return false
     return cmp(op, db.compareTo(fb))
+}
+
+private fun hasScalarKind(ty: FieldType?): Boolean {
+    val inner = if (ty?.kind == "optional") ty.inner else ty
+    return inner == null || inner.kind in setOf("string", "id", "bytes", "number", "int64", "boolean")
 }
 
 private fun cmp(op: FilterOp, c: Int): Boolean =

@@ -1,0 +1,44 @@
+{
+ "name": "constraint-length-counts-code-points",
+ "$comment": "minLength/maxLength count Unicode scalar values: two emoji fit a length of exactly 2, one emoji does not.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "s": {
+      "type": "string"
+     }
+    },
+    "constraints": {
+     "s": {
+      "minLength": 2,
+      "maxLength": 2
+     }
+    }
+   }
+  }
+ },
+ "seed": [
+  {
+   "s": "😀😀"
+  }
+ ],
+ "op": {
+  "txn": {
+   "steps": [
+    {
+     "op": "insert",
+     "table": "t",
+     "doc": {
+      "s": "😀"
+     }
+    }
+   ]
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "SCHEMA_VIOLATION"
+  }
+ }
+}

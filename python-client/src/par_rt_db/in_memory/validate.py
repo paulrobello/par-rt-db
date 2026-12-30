@@ -36,6 +36,10 @@ from ..wire import (
 # the top-level expr and increments for each child of And/Or/Not.
 MAX_FILTER_DEPTH = 32
 
+# Cap on the values one filter holds in total. Mirrors server
+# ``MAX_FILTER_BINDS``.
+MAX_FILTER_BINDS = 60_000
+
 # SEC-007: hard ceiling on `in` list length. Mirrors server
 # `schema/filter.rs::MAX_IN_VALUES`.
 MAX_IN_VALUES = 1000
@@ -55,6 +59,25 @@ def _validate_filter(
     ``compile_scan_where``); every read-path caller keeps the default, which
     rejects it there."""
     _validate_filter_at(expr, table_def, allow_relative_time=allow_relative_time, depth=1)
+    if _count_filter_values(expr) > MAX_FILTER_BINDS:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST, f"filter: at most {MAX_FILTER_BINDS} values in total"
+        )
+
+
+def _count_filter_values(expr: FilterExpr) -> int:
+    """The values the server would bind for ``expr``."""
+    match expr:
+        case _FilterAnd(exprs=exprs) | _FilterOr(exprs=exprs):
+            return sum(_count_filter_values(e) for e in exprs)
+        case _FilterNot(expr=inner):
+            return _count_filter_values(inner)
+        case _FilterIn(values=values):
+            return len(values)
+        case _FilterExists():
+            return 0
+        case _:
+            return 1
 
 
 def _validate_filter_at(
@@ -323,6 +346,13 @@ def _compare_leaf(
     doc_val = doc.get(field)
     if doc_val is None:
         return False
+    # A field with no fixed scalar kind compares by JSON kind, as the server's
+    # jsonb comparison does.
+    if op in ("eq", "neq") and not _has_scalar_kind(fields.get(field)):
+        same = (
+            isinstance(doc_val, bool) == isinstance(filter_value, bool) and doc_val == filter_value
+        )
+        return same == (op == "eq")
     if _is_int64_field(fields.get(field)) and (
         isinstance(filter_value, str)
         or (isinstance(filter_value, int) and not isinstance(filter_value, bool))
@@ -356,6 +386,14 @@ def _compare_leaf(
             return False
         return _compare_values(op, lhs, float(filter_value))
     return False
+
+
+def _has_scalar_kind(ty: Any) -> bool:
+    if ty is None:
+        return True
+    if _field_type_tag(ty) == "optional":
+        ty = ty["inner"] if isinstance(ty, dict) else ty.inner
+    return _field_type_tag(ty) in ("string", "id", "bytes", "number", "int64", "boolean")
 
 
 def _field_type_tag(ty: Any) -> Any:

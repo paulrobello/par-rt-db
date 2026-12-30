@@ -7,6 +7,7 @@ import dev.parrtdb.inmemory.BSupport.json
 import dev.parrtdb.inmemory.BSupport.put
 import dev.parrtdb.wire.AggregateOp
 import dev.parrtdb.wire.AggregateSpec
+import dev.parrtdb.wire.FilterExpr
 import dev.parrtdb.wire.GroupBy
 import dev.parrtdb.wire.LookupSpec
 import dev.parrtdb.wire.Order
@@ -213,12 +214,9 @@ class BQueryTest {
     // is the server's Postgres 22003 mapping — BadRequest "value out of range".
 
     @Test
-    fun distinctInt64IsDecimalStringsOrderedLexicographically() {
-        // Mirrors corpus distinct-int64-string-convention: distinct over an
-        // int64 index returns decimal strings, ordered lexicographically (the
-        // server's ORDER BY runs over the jsonb string projection). The 3/20
-        // pair separates the lexicographic domain from int64-numeric
-        // ("20" < "3" as strings).
+    fun distinctInt64IsDecimalStringsOrderedNumerically() {
+        // Distinct over an int64 index returns decimal strings, ordered as numbers. The 3/20 pair
+        // separates that from string order.
         val s = BSupport.store()
         put(s, "items", "d1", 10, """{"status":"todo","big":"1"}""")
         put(s, "items", "d2", 20, """{"status":"todo","big":"9223372036854775807"}""")
@@ -227,7 +225,7 @@ class BQueryTest {
         put(s, "items", "d5", 50, """{"status":"todo","big":"20"}""")
         put(s, "items", "d6", 60, """{"status":"todo","big":"9007199254740993"}""")
         val q = Query("items", index = "by_status_big", eq = listOf(json("\"todo\"")), distinct = true)
-        assertEquals(json("""["1","20","3","9007199254740993","9223372036854775807"]"""), evalQuery(s, q))
+        assertEquals(json("""["1","3","20","9007199254740993","9223372036854775807"]"""), evalQuery(s, q))
     }
 
     @Test
@@ -258,5 +256,26 @@ class BQueryTest {
         val maxPrimitive = max as JsonPrimitive
         assertTrue(!maxPrimitive.isString)
         assertEquals(1e308, maxPrimitive.content.toDouble(), 0.0)
+    }
+
+    @Test
+    fun filterHoldsAtMost60000ValuesInTotal() {
+        val table = TableDef(fields = mapOf("n" to FieldType(kind = "number")))
+        val list = FilterExpr.In("n", List(1000) { JsonPrimitive(1) })
+        val atCap = FilterExpr.Or(List(60) { list })
+        validateFilterExpr(atCap, table)
+        val over = FilterExpr.Or(listOf(atCap, FilterExpr.Eq("n", JsonPrimitive(1))))
+        val error = assertFailsWith<RtDbException> { validateFilterExpr(over, table) }
+        assertTrue(error.message.contains("filter: at most 60000 values in total"))
+    }
+
+    @Test
+    fun ttlDefaultSaturatesInsteadOfWrapping() {
+        for (kind in listOf("int64", "number")) {
+            val table = TableDef(fields = mapOf("at" to FieldType(kind = kind)), ttl = TtlDef("at", Long.MAX_VALUE))
+            val stamped = stampTtlDefault(table, JsonObject(emptyMap()), 1000)["at"] as JsonPrimitive
+            assertEquals("9223372036854775807", stamped.content, kind)
+            assertEquals(kind == "int64", stamped.isString, kind)
+        }
     }
 }

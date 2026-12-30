@@ -106,7 +106,9 @@ export function indexColumnType(ty: TableJson["fields"][string]): IndexedType {
   }
 }
 
-/** Type-checks an eq/range bind value, mirroring server `eq_bind_for`. */
+/** Type-checks an eq/range bind value, mirroring server `eq_bind_for`, and
+ *  returns it in the stored form: an int64 bind becomes its decimal string, so
+ *  callers compare the returned value, not the one they passed. */
 export function coerceIndexValue(table: TableJson, fieldName: string, value: unknown): unknown {
   const fieldTy = table.fields[fieldName];
   if (!fieldTy) {
@@ -131,17 +133,17 @@ export function coerceIndexValue(table: TableJson, fieldName: string, value: unk
         throw new RtDbError("BAD_REQUEST", "eq value must be a number");
       }
       return value;
-    case "int64":
-      // Canonical decimal string, validated exactly as on insert: `isInt64String`
-      // mirrors the server's `i64::from_str` (rejects a leading `+` and
-      // out-of-range values). eq is string === string, so the value is returned
-      // as-is; only the comparator parses to BigInt for ordering.
+    case "int64": {
       // RT-002: an integral JSON number is accepted alongside the canonical
-      // decimal string (mirrors the server's `eq_bind_for`).
-      if (!isInt64String(value) && !(typeof value === "number" && Number.isInteger(value))) {
-        throw new RtDbError("BAD_REQUEST", "eq value must be an int64 string or integer number");
+      // decimal string. BigInt, not String(), so large numbers do not become
+      // exponent text.
+      if (isInt64String(value)) return value;
+      if (typeof value === "number" && Number.isInteger(value)) {
+        const text = BigInt(value).toString();
+        if (isInt64String(text)) return text;
       }
-      return value;
+      throw new RtDbError("BAD_REQUEST", "eq value must be an int64 string or integer number");
+    }
     case "boolean":
       if (typeof value !== "boolean") {
         throw new RtDbError("BAD_REQUEST", "eq value must be a boolean");
@@ -161,6 +163,10 @@ export const MAX_FILTER_DEPTH = 32;
  * (`filter.rs`). Each value becomes one bound placeholder, so an unbounded
  * list is an unbounded query plan. */
 export const MAX_IN_VALUES = 1000;
+
+/** Cap on the values one filter holds in total, mirroring server
+ * `MAX_FILTER_BINDS`. */
+export const MAX_FILTER_BINDS = 60_000;
 
 /**
  * Structural validation of a `FilterExpr` against a table's declared fields,
@@ -184,6 +190,26 @@ export function validateFilter(
   allowRelativeTime = false,
 ): void {
   validateFilterAt(node, table, allowRelativeTime, 1);
+  if (countFilterValues(node) > MAX_FILTER_BINDS) {
+    throw new RtDbError("BAD_REQUEST", `filter: at most ${MAX_FILTER_BINDS} values in total`);
+  }
+}
+
+/** The values the server would bind for `node`. */
+function countFilterValues(node: FilterExpr): number {
+  switch (node.op) {
+    case "and":
+    case "or":
+      return node.exprs.reduce((n, e) => n + countFilterValues(e), 0);
+    case "not":
+      return countFilterValues(node.expr);
+    case "in":
+      return node.values.length;
+    case "exists":
+      return 0;
+    default:
+      return 1;
+  }
 }
 
 function validateFilterAt(
@@ -455,6 +481,11 @@ function compareLeaf(
   if (docVal === null || docVal === undefined) {
     return false;
   }
+  // A field with no fixed scalar kind compares by JSON kind, as the server's
+  // jsonb comparison does.
+  if ((op === "eq" || op === "neq") && !hasScalarKind(fields[field])) {
+    return (docVal === filterValue) === (op === "eq");
+  }
   if (
     isInt64Field(fields[field]) &&
     (typeof filterValue === "string" ||
@@ -487,6 +518,14 @@ function compareLeaf(
     return compareValues(op, docVal, filterValue as boolean);
   }
   return false;
+}
+
+function hasScalarKind(ty: FieldTypeJson | undefined): boolean {
+  if (ty === undefined) {
+    return true;
+  }
+  const inner = ty.type === "optional" ? ty.inner : ty;
+  return ["string", "id", "bytes", "number", "int64", "boolean"].includes(inner.type);
 }
 
 /** Whether a declared field type is `int64` (an `optional<int64>` unwraps to
@@ -527,11 +566,27 @@ function docToNumber(docVal: unknown): number | null {
   return null;
 }
 
+/** String order by code point, which is UTF-8 byte order: the server's `C`
+ *  collation. `<` orders by UTF-16 unit and puts U+20000 before U+FFEE. */
+export function compareStrings(a: string, b: string): number {
+  let i = 0;
+  while (i < a.length && i < b.length && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  if (i === a.length || i === b.length) return Math.sign(a.length - b.length);
+  // Equal prefix: a difference in a low surrogate has the same high surrogate on
+  // both sides, so codePointAt at `i` still orders correctly.
+  return Math.sign((a.codePointAt(i) as number) - (b.codePointAt(i) as number));
+}
+
 function compareValues(
   op: FilterLeafOp,
   lhs: string | number | boolean | bigint,
   rhs: string | number | boolean | bigint,
 ): boolean {
+  if (typeof lhs === "string" && typeof rhs === "string") {
+    const order = compareStrings(lhs, rhs);
+    lhs = order;
+    rhs = 0;
+  }
   switch (op) {
     case "eq":
       return lhs === rhs;

@@ -114,7 +114,8 @@ pub fn index_column_type(ty: &FieldType) -> Result<IndexedType, RtDbError> {
 
 /// Type-checks an eq/range bind value, mirroring server `eq_bind_for` and the
 /// TS `coerceIndexValue` (`ts-client/src/in_memory.ts:301-324`). Returns the
-/// value unchanged on success.
+/// value in its stored form: an int64 bind becomes its canonical decimal
+/// string, every other value is returned unchanged.
 pub fn coerce_index_value(
     table: &TableDef,
     field_name: &str,
@@ -162,22 +163,25 @@ pub fn coerce_index_value(
             }
         }
         PgType::Int64 => {
-            // Int64 fields are stored as decimal strings; eq stays structural
-            // equality on the string, so the value is returned unchanged. We
-            // only validate that it parses as `i64` (mirrors `is_int64_string`).
             // RT-002: an integral JSON number is accepted too, matching the
             // server's `eq_bind_for` and the unindexed jsonb path.
-            let ok = value.as_str().and_then(parse_canonical_i64).is_some()
-                || value.as_i64().is_some()
-                || value
-                    .as_f64()
-                    .is_some_and(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0);
-            if !ok {
+            let number = value
+                .as_str()
+                .and_then(parse_canonical_i64)
+                .or_else(|| value.as_i64())
+                .or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
+                        .map(|f| f as i64)
+                });
+            let Some(number) = number else {
                 return Err(RtDbError::new(
                     ErrorCode::BadRequest,
                     "eq value must be an int64 string or integer number",
                 ));
-            }
+            };
+            return Ok(Value::String(number.to_string()));
         }
     }
     Ok(value.clone())

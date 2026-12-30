@@ -75,7 +75,12 @@ from .migrate import (
     _grandfather_trgm,
     _validate_on_delete,
 )
-from .value_expr import _reject_relative_time, _stamp_computed, _validate_computed
+from .value_expr import (
+    _reject_relative_time,
+    _stamp_computed,
+    _validate_computed,
+    walk_filter_expr_fields,
+)
 
 #: Maximum number of steps in a single transaction (mirrors the server cap).
 MAX_STEPS = 1024
@@ -836,7 +841,8 @@ def validate_value(ty: Any, value: Any) -> bool:
         case _FId():
             return is_hex_id(value)
         case _FLiteral(value=lit):
-            return value == lit
+            # Python has True == 1; JSON does not.
+            return isinstance(value, bool) == isinstance(lit, bool) and value == lit
         case _FOptional(inner=inner):
             return value is None or validate_value(inner, value)
         case _FUnion(variants=variants):
@@ -1001,9 +1007,43 @@ def _optional_rejects_null(ty: Any) -> bool:
 def _compiled_pattern(pattern: str) -> re.Pattern[str]:
     """Compile and cache a constraints ``pattern`` for unanchored
     ``re.search`` matching (the server's regex-crate ``is_match`` semantics).
-    Callers validate compilability at push time (``_validate_constraints``),
-    so a push-validated pattern never raises here."""
-    return re.compile(pattern)
+    Push validation (``_validate_constraints``) compiles through this too, so
+    a push-validated pattern never raises on a write."""
+    return re.compile(_end_anchored(pattern))
+
+
+_MULTILINE_FLAG_RE = re.compile(r"\(\?[a-zA-Z]*m")
+
+
+def _end_anchored(pattern: str) -> str:
+    """Rewrite each anchoring ``$`` to ``\\Z``: Python's ``$`` also matches
+    before a final newline, the server's does not. Escaped ``$``, character
+    classes and multiline-mode patterns are left alone."""
+    if _MULTILINE_FLAG_RE.search(pattern):
+        return pattern
+    out: list[str] = []
+    i, in_class = 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            # A `]` first in a class is a literal.
+            head = re.match(r"\[\^?\]?", pattern[i:])
+            assert head is not None
+            out.append(head.group())
+            i += len(head.group())
+            continue
+        elif c == "$":
+            c = "\\Z"
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _check_constraints_for_field(table: TableDef, field: str, value: Any) -> None:
@@ -1154,7 +1194,7 @@ def _validate_constraints(schema: SchemaDef) -> None:
     ``validate_constraints``: each key names a declared field, ``min``/``max``
     sit only on number/int64 (integer bounds on int64),
     ``minLength``/``maxLength``/``pattern`` only on string, bounds don't cross,
-    and ``pattern`` compiles under ``re.compile`` (unanchored search).
+    and ``pattern`` compiles (unanchored search).
     Violations are SCHEMA_VIOLATION naming the field, matching the server's
     typed push error."""
     for table_name, table in schema.tables.items():
@@ -1195,9 +1235,13 @@ def _validate_constraints(schema: SchemaDef) -> None:
             if fc.pattern is not None:
                 try:
                     # Validate compile only (same check the server runs at push time).
-                    re.compile(fc.pattern)
+                    _compiled_pattern(fc.pattern)
                 except re.error:
                     raise violate(f"invalid pattern: '{fc.pattern}'") from None
+
+
+MAX_VECTOR_INDEX_DIMENSIONS = 2000
+MAX_INDEX_COLUMNS = 32
 
 
 def _validate_schema(schema: SchemaDef) -> None:
@@ -1237,6 +1281,35 @@ def _validate_schema(schema: SchemaDef) -> None:
                     "olderThan filter is not allowed in a partial-index predicate",
                     code=ErrorCode.BAD_REQUEST,
                 )
+            if index.where is not None:
+                # Server ``validate_indexes``: a predicate names declared fields.
+                unknown: list[str] = []
+                walk_filter_expr_fields(
+                    index.where,
+                    lambda f, t=table, out=unknown: None if f in t.fields else out.append(f),
+                )
+                if unknown:
+                    raise RtDbError(
+                        ErrorCode.BAD_REQUEST,
+                        f"filter references unknown field '{unknown[0]}'",
+                    )
+            # pgvector's HNSW index refuses a wider column.
+            if index.vector is not None and index.vector.dimensions > MAX_VECTOR_INDEX_DIMENSIONS:
+                raise RtDbError(
+                    ErrorCode.SCHEMA_VIOLATION,
+                    f"index '{index.name}': a vector index supports at most "
+                    f"{MAX_VECTOR_INDEX_DIMENSIONS} dimensions",
+                )
+            # Postgres takes 32 index columns and a non-unique btree also
+            # carries ``created_at``; a search index without ``trgm`` is one
+            # generated column.
+            if index.vector is None and (index.trgm or not index.search):
+                limit = MAX_INDEX_COLUMNS - (0 if index.search or index.unique else 1)
+                if len(index.fields) > limit:
+                    raise RtDbError(
+                        ErrorCode.SCHEMA_VIOLATION,
+                        f"index '{index.name}': at most {limit} fields",
+                    )
             # A vector index's ``fields[0]`` is a Vector column, which is not
             # btree-indexable — the server validates vector specs in their own
             # branch and skips the per-field loop below.
@@ -1363,7 +1436,8 @@ def _pg_for_field(table_def: TableDef, field: str) -> _PgType:
 
 
 def _coerce_index_value(table_def: TableDef, field_name: str, value: Any) -> Any:
-    """Type-check an eq/range bind value. Returns the value unchanged on success."""
+    """Type-check an eq/range bind value and return it in the stored form: an
+    int64 bind becomes its canonical decimal string."""
     field_ty = table_def.fields.get(field_name)
     if field_ty is None:
         raise RtDbError(ErrorCode.INTERNAL, f"index references unknown field '{field_name}'")
@@ -1376,13 +1450,12 @@ def _coerce_index_value(table_def: TableDef, field_name: str, value: Any) -> Any
         ok = isinstance(value, bool)
     elif pg == _INT64:
         # RT-002: an integral JSON number is accepted alongside the canonical
-        # decimal string (mirrors the server's ``eq_bind_for``). Python ints
-        # are arbitrary precision, so a JSON integer arrives exact.
-        ok = (
-            is_int64_string(value)
-            or (isinstance(value, int) and not isinstance(value, bool))
-            or (isinstance(value, float) and value.is_integer())
-        )
+        # decimal string (mirrors the server's ``eq_bind_for``).
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
+        elif isinstance(value, float) and value.is_integer() and abs(value) <= 2**53:
+            value = str(int(value))
+        ok = is_int64_string(value)
     else:
         ok = True
     if not ok:
@@ -1635,6 +1708,22 @@ class _InMemoryStoreCore:
         _grandfather_trgm(self._schema, schema)
         if self._schema is not None:
             _detect_destructive_changes(self._schema, schema)
+            # Reads hide soft-deleted rows only while the schema declares
+            # softDelete, so dropping it would bring them back.
+            for name, old_def in self._schema.tables.items():
+                new_def = schema.tables.get(name)
+                if (
+                    old_def.soft_delete
+                    and new_def is not None
+                    and not new_def.soft_delete
+                    and any(t == name and not _is_live(row) for (t, _), row in self._docs.items())
+                ):
+                    raise RtDbError(
+                        ErrorCode.SCHEMA_VIOLATION,
+                        f"cannot remove softDelete from table '{name}': it holds deleted rows, "
+                        "which would become visible again; undelete them, or let the ttl "
+                        "reaper remove them",
+                    )
         # FM-33: the server validates `onDelete` placement/shape in
         # `SchemaDef::validate` on every push; mirror both passes here.
         _validate_on_delete(schema)

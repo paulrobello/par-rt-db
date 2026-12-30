@@ -1,0 +1,45 @@
+{
+ "name": "string-index-orders-by-code-point",
+ "$comment": "Strings order by UTF-8 bytes (code points), so U+FFEE sorts before U+20000.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "s": {
+      "type": "string"
+     }
+    },
+    "indexes": [
+     {
+      "name": "by_s",
+      "fields": [
+       "s"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "seed": [
+  {
+   "s": "𠀀"
+  },
+  {
+   "s": "￮"
+  }
+ ],
+ "op": {
+  "query": {
+   "table": "t",
+   "index": "by_s"
+  }
+ },
+ "expect": [
+  {
+   "s": "￮"
+  },
+  {
+   "s": "𠀀"
+  }
+ ]
+}

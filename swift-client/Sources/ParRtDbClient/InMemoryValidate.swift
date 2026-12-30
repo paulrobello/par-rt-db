@@ -206,8 +206,8 @@ func jsonEq(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
 // swiftlint:enable cyclomatic_complexity
 
 /// Type-checks an eq/range bind value, mirroring server `eq_bind_for`
-/// (validate.ts `coerceIndexValue`). The value passes through unchanged; only
-/// its kind is validated against the field's indexed storage type.
+/// (validate.ts `coerceIndexValue`), and returns it in the stored form: an
+/// int64 bind becomes its canonical decimal string.
 public func coerceIndexValue(
     _ table: TableDef, _ fieldName: String, _ value: JSONValue
 ) throws -> JSONValue {
@@ -235,13 +235,18 @@ public func coerceIndexValue(
         }
         return value
     case .int64:
-        // Canonical decimal string, validated exactly as on insert
-        // (`isInt64String` mirrors the server's `i64::from_str`). RT-002: an
-        // integral JSON number is accepted too, mirroring `eq_bind_for`.
-        guard isInt64String(value) || isIntegralJSONNumber(value) else {
-            throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
+        // RT-002: an integral JSON number is accepted alongside the canonical
+        // decimal string, mirroring `eq_bind_for`.
+        if isInt64String(value) {
+            return value
         }
-        return value
+        if case let .int(number) = value {
+            return .string(String(number))
+        }
+        if case let .double(number) = value, number == number.rounded(), abs(number) <= 9_007_199_254_740_992 {
+            return .string(String(Int64(number)))
+        }
+        throw RtDbError(code: .badRequest, message: "eq value must be an int64 string or integer number")
     case .boolean:
         guard case .bool = value else {
             throw RtDbError(code: .badRequest, message: "eq value must be a boolean")
@@ -269,6 +274,29 @@ public func validateFilter(
     _ node: FilterExpr, _ table: TableDef, allowRelativeTime: Bool = false
 ) throws {
     try validateFilterAt(node, table, allowRelativeTime: allowRelativeTime, depth: 1)
+    if countFilterValues(node) > maxFilterBinds {
+        throw RtDbError(code: .badRequest, message: "filter: at most \(maxFilterBinds) values in total")
+    }
+}
+
+/// Cap on the values one filter holds in total. Mirrors server
+/// `MAX_FILTER_BINDS`.
+let maxFilterBinds = 60000
+
+/// The values the server would bind for `node`.
+private func countFilterValues(_ node: FilterExpr) -> Int {
+    switch node {
+    case let .and(exprs), let .or(exprs):
+        exprs.reduce(0) { $0 + countFilterValues($1) }
+    case let .not(expr):
+        countFilterValues(expr)
+    case let .inValues(_, values):
+        values.count
+    case .exists:
+        0
+    default:
+        1
+    }
 }
 
 /// SEC-007: hard ceiling on `and`/`or`/`not` nesting in a filter expression.
@@ -614,6 +642,11 @@ private func compareLeaf(
     guard let docVal = doc[field], docVal != .null else {
         return false
     }
+    // A field with no fixed scalar kind compares by JSON kind, as the server's
+    // jsonb comparison does.
+    if op == .eq || op == .neq, !hasScalarKind(fields[field]) {
+        return jsonEq(docVal, filterValue) == (op == .eq)
+    }
     if isInt64Field(fields[field]) {
         // RT-002: the server binds int64 filter comparisons (decimal string
         // OR integral number) as exact int8/i64 on both paths. Parse both
@@ -634,6 +667,17 @@ private func compareLeaf(
         return compareValues(op, docBool, filterBool)
     }
     return false
+}
+
+private func hasScalarKind(_ ty: FieldType?) -> Bool {
+    guard var ty else { return true }
+    if case let .optional(inner) = ty {
+        ty = inner
+    }
+    switch ty {
+    case .string, .id, .bytes, .number, .int64, .boolean: return true
+    default: return false
+    }
 }
 
 /// Whether a declared field type is `int64` (an `optional<int64>` unwraps to
@@ -829,7 +873,7 @@ func checkConstraintsForField(_ table: TableDef, _ field: String, _ value: JSONV
             // a pattern that fails to compile is a violation, matching the
             // push-time gate that rejects it before any write.
             let matches: Bool
-            if let regex = try? NSRegularExpression(pattern: pattern) {
+            if let regex = try? NSRegularExpression(pattern: endAnchored(pattern)) {
                 let range = NSRange(text.startIndex..., in: text)
                 matches = regex.firstMatch(in: text, range: range) != nil
             } else {
@@ -845,3 +889,47 @@ func checkConstraintsForField(_ table: TableDef, _ field: String, _ value: JSONV
 }
 
 // swiftlint:enable cyclomatic_complexity function_body_length
+
+/// Rewrites each anchoring `$` to `\z`: ICU's `$` also matches before a final
+/// line terminator, the server's does not. Escaped `$`, character classes and
+/// multiline-mode patterns are left alone.
+private func endAnchored(_ pattern: String) -> String {
+    if pattern.range(of: #"\(\?[a-zA-Z]*m"#, options: .regularExpression) != nil {
+        return pattern
+    }
+    var out = ""
+    var depth = 0
+    var escaped = false
+    var classHead = false
+    for char in pattern {
+        if escaped {
+            escaped = false
+            classHead = false
+            out.append(char)
+            continue
+        }
+        // A `]` first in a class (after an optional `^`) is a literal.
+        if classHead, char == "^" || char == "]" {
+            classHead = char == "^"
+            out.append(char)
+            continue
+        }
+        classHead = false
+        switch char {
+        case "\\":
+            escaped = true
+        case "[":
+            depth += 1
+            classHead = true
+        case "]" where depth > 0:
+            depth -= 1
+        case "$" where depth == 0:
+            out += "\\z"
+            continue
+        default:
+            break
+        }
+        out.append(char)
+    }
+    return out
+}

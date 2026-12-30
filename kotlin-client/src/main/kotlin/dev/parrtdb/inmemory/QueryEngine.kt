@@ -103,6 +103,8 @@ internal class ScanPlan(
 /** Resolves the index, binds the eq prefix, coerces range bounds, validates the filter once. */
 private fun prepareScan(q: Query, table: TableDef, hasRange: Boolean): ScanPlan {
     val indexDef = q.index?.let { requireIndex(table, it) }
+    // A vector index has no column to order or filter by.
+    if (indexDef?.vector != null) throw bad("index ${indexDef.name} is a vector index; use vectorSearch")
     val eq = q.eq ?: emptyList()
     if (indexDef == null && eq.isNotEmpty()) throw bad("eq requires an index")
     if (indexDef != null && eq.size > indexDef.fields.size) {
@@ -282,10 +284,8 @@ internal fun executeDistinctTerminal(table: TableDef, plan: ScanPlan, filtered: 
     val pg = plan.fieldPg(table, field)
     // RT-014: an int64 field projects through the decimal-string wire
     // convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
-    // precision as strings, and the ordering runs over the jsonb string
-    // projection — lexicographic on the string forms, not int64-numeric.
+    // precision as strings; the ordering and the cap stay numeric.
     val fieldIsInt64 = pg == PgType.Int64
-    val sortPg = if (fieldIsInt64) PgType.Text else pg
     val seen = HashSet<String>()
     val values = ArrayList<JsonElement>()
     for (row in filtered) {
@@ -293,7 +293,7 @@ internal fun executeDistinctTerminal(table: TableDef, plan: ScanPlan, filtered: 
         if (fieldIsInt64) v = int64DistinctValue(v)
         if (seen.add(canonical(v))) values += v
     }
-    val sorted = values.sortedWith { x, y -> compareIndexValues(x, y, sortPg) }
+    val sorted = values.sortedWith { x, y -> compareIndexValues(x, y, pg) }
     return JsonArray(sorted.take(maxTake))
 }
 

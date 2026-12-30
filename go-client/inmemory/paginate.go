@@ -122,6 +122,12 @@ func validateCursorValues(values []wire.JSONValue, cols []sortCol, table *TableD
 		switch c.kind {
 		case "index":
 			if !isNullValue(v) {
+				// A cursor keeps the stored form: an int64 component is a
+				// decimal string, even though eq also takes a number.
+				fty := table.Fields[c.field]
+				if isInt64Field2(fty) && !isInt64String(v) {
+					return rtdberrors.New(rtdberrors.CodeBadRequest, "cursor value must be an int64 string")
+				}
 				if _, err := coerceIndexValue(table, c.field, v); err != nil {
 					return err
 				}

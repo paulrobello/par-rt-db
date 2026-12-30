@@ -407,6 +407,12 @@ def _prepare_scan(q: Query, table_def: TableDef, eq: list[Any], has_range: bool)
     index_def: IndexDef | None = None
     if q.index is not None:
         index_def = _require_index(table_def, q.index)
+        # A vector index has no column to order or filter by.
+        if index_def.vector is not None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"index {index_def.name} is a vector index; use vectorSearch",
+            )
     elif eq:
         raise RtDbError(ErrorCode.BAD_REQUEST, "eq requires an index")
 
@@ -645,19 +651,22 @@ def _int64_group_key(pg: _PgType, value: Any) -> Any:
     return value
 
 
-def _distinct_int64_cmp(a: Any, b: Any) -> int:
-    """DISTINCT ordering for an int64 field: the server's ``ORDER BY v`` runs
-    over the projected jsonb STRING form (``to_jsonb(col)::text``, RT-014),
-    whose comparison is bytewise lexicographic — not the int8 column's numeric
-    order (``"100"`` < ``"20"`` < ``"3"``). Nulls keep the server's NULLS-last
-    default."""
-    if a is None and b is None:
-        return 0
-    if a is None:
-        return 1
-    if b is None:
-        return -1
-    return (a > b) - (a < b)
+def _validate_query_text(terminal: str, text: str) -> None:
+    """The text checks ``search`` and ``hybridSearch`` share; ``terminal``
+    opens the message."""
+    if not text.strip():
+        raise RtDbError(ErrorCode.BAD_REQUEST, f"{terminal} query text must not be empty")
+    # SEC-007: mirrors server ``query/search.rs::MAX_SEARCH_QUERY_BYTES``.
+    if len(text.encode("utf-8")) > MAX_SEARCH_QUERY_BYTES:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"{terminal} query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes",
+        )
+    # Postgres text cannot carry U+0000 (RT-012).
+    if "\x00" in text:
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST, f"{terminal} query text must not contain NUL (U+0000)"
+        )
 
 
 def _dir_order(o: int, direction: str) -> int:
@@ -1279,21 +1288,7 @@ class _QueryEngine(_Core):
         # resolution (a btree name is not a search surface), then the
         # snippet+trgm rejection (a snippet needs a tsquery tree to highlight),
         # then filter shape.
-        if not q.search.query.strip():
-            raise RtDbError(ErrorCode.BAD_REQUEST, "search query text must not be empty")
-        # SEC-007: mirrors server `query/search.rs::MAX_SEARCH_QUERY_BYTES`;
-        # the cap is on UTF-8 byte length, not code-point count.
-        if len(q.search.query.encode("utf-8")) > MAX_SEARCH_QUERY_BYTES:
-            raise RtDbError(
-                ErrorCode.BAD_REQUEST,
-                f"search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes",
-            )
-        # Postgres text cannot carry U+0000; reject before the text reaches a
-        # bind (RT-012).
-        if "\x00" in q.search.query:
-            raise RtDbError(
-                ErrorCode.BAD_REQUEST, "search query text must not contain NUL (U+0000)"
-            )
+        _validate_query_text("search", q.search.query)
         search_def = next(
             (i for i in table_def.indexes if i.name == q.search.index and i.search), None
         )
@@ -1517,6 +1512,7 @@ class _QueryEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 "hybridSearch cannot be combined with any other terminal",
             )
+        _validate_query_text("hybridSearch", q.hybrid_search.query)
         if q.paginate is not None:
             # ENH-030: RRF ranking is not modeled, so the unpaginated stub has
             # no rows — a paginated hybridSearch is therefore an empty PAGE
@@ -1548,9 +1544,7 @@ class _QueryEngine(_Core):
         last — the server's ``SELECT DISTINCT to_jsonb("<col>")`` keeps a
         single NULL row and ``ORDER BY v`` defaults to NULLS LAST. An int64
         field projects through the decimal-string wire convention (RT-014):
-        values emit as decimal strings sorted lexicographically
-        (:func:`_distinct_int64_cmp`), not as the raw numbers the int8 column
-        order would give.
+        values emit as decimal strings, ordered and capped as numbers.
 
         Lift of the former inline ``if q.distinct:`` arm of :meth:`run_query`;
         mirrors ``ts-client``'s ``executeDistinctTerminal``.
@@ -1578,10 +1572,7 @@ class _QueryEngine(_Core):
             if key not in seen:
                 seen.add(key)
                 distinct_values.append(v)
-        if field_pg == _INT64:
-            distinct_values.sort(key=cmp_to_key(_distinct_int64_cmp))
-        else:
-            distinct_values.sort(key=cmp_to_key(lambda a, b: _compare_index_values(a, b, field_pg)))
+        distinct_values.sort(key=cmp_to_key(lambda a, b: _compare_index_values(a, b, field_pg)))
         return distinct_values[:MAX_TAKE]
 
     def _execute_aggregate_terminal(

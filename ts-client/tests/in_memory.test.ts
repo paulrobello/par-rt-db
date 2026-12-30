@@ -2201,25 +2201,23 @@ describe("InMemoryRtDbClient — int64 index", () => {
     expect((lt as Array<{ kind: string }>).map((d) => d.kind)).toEqual(["c"]); // 3
   });
 
-  it("distinct returns unique int64 values as decimal strings in string order (RT-014)", async () => {
+  it("distinct returns unique int64 values as decimal strings in numeric order (RT-014)", async () => {
     const c = newClient();
     await seed(c);
     // Add a duplicate ts to confirm distinct collapses by string equality.
     await c.mutate(mutation().insert("events", { ts: "20", kind: "d" }).build());
 
     // RT-014: the server projects DISTINCT over an int64 field to its
-    // decimal-string form (`to_jsonb(col)::text`), so the result sorts
-    // lexicographically — "100" < "20" < "3" — not by the int8 column's
-    // numeric order.
+    // decimal-string form, ordered by the int8 column: 3, 20, 100.
     const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
-    expect(values).toEqual(["100", "20", "3"]);
+    expect(values).toEqual(["3", "20", "100"]);
   });
 
   it("distinct matches the corpus decimal-string convention past 2^53 (RT-014)", async () => {
     const c = newClient();
     // wire-corpus/semantics/distinct-int64-string-convention.json: values
-    // past 2^53 keep their exact digits as decimal strings, ordered by the
-    // projected string form.
+    // past 2^53 keep their exact digits as decimal strings, ordered as
+    // numbers.
     for (const [ts, kind] of [
       ["1", "a"],
       ["9007199254740993", "b"],
@@ -2231,10 +2229,9 @@ describe("InMemoryRtDbClient — int64 index", () => {
     expect(values).toEqual(["1", "9007199254740993", "9223372036854775807"]);
   });
 
-  it("distinct sorts int64 values lexicographically, not numerically (RT-014)", async () => {
+  it("distinct sorts int64 values numerically, not lexicographically (RT-014)", async () => {
     const c = newClient();
-    // "10" < "3" < "9" bytewise; the int8 column's numeric order would be
-    // 3 < 9 < 10.
+    // Bytewise order would be "10", "3", "9".
     for (const [ts, kind] of [
       ["3", "a"],
       ["10", "b"],
@@ -2243,7 +2240,7 @@ describe("InMemoryRtDbClient — int64 index", () => {
       await c.mutate(mutation().insert("events", { ts, kind }).build());
     }
     const values = await c.query(int64Api.events.query().withIndex("by_ts").distinct());
-    expect(values).toEqual(["10", "3", "9"]);
+    expect(values).toEqual(["3", "9", "10"]);
   });
 
   it("eq matches an int64 by decimal-string equality", async () => {
@@ -2938,8 +2935,14 @@ describe("InMemoryRtDbClient — migrate", () => {
     const c = newClient();
     await c.mutate(mutation().insert("items", { name: "a", status: "todo", order: 1 }).build());
 
-    const res = c.migrate(new Migration().dropField("items", "status").build());
-    expect(res.directives).toEqual([{ op: "dropField", affectedRows: 1 }]);
+    const res = c.migrate(
+      new Migration()
+        .dropIndex("items", "by_status")
+        .dropIndex("items", "by_status_and_order")
+        .dropField("items", "status")
+        .build(),
+    );
+    expect(res.directives.at(-1)).toEqual({ op: "dropField", affectedRows: 1 });
     expect(res.schema.tables.items.fields).not.toHaveProperty("status");
 
     const docs = await c.query(api.items.query().collect());
@@ -4540,5 +4543,91 @@ describe("RT-012: NUL (U+0000) and float4-range vector validation", () => {
         .build(),
     );
     expect((res as { id: string }).id).toMatch(/^[0-9a-f]{32}$/);
+  });
+});
+
+describe("InMemoryRtDbClient — server-compatible index values", () => {
+  const push = () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema({
+      tables: {
+        t: {
+          fields: { i: { type: "int64" }, s: { type: "string" } },
+          indexes: [
+            { name: "by_i", fields: ["i"] },
+            { name: "by_s", fields: ["s"] },
+          ],
+        },
+      },
+    });
+    return c;
+  };
+
+  it("accepts the server's numeric int64 bind range", async () => {
+    const c = push();
+    for (const bound of [2 ** 63, -(2 ** 64), 1.5]) {
+      await expect(
+        c.query({ json: { table: "t", index: "by_i", gt: bound } }),
+      ).rejects.toThrowError(RtDbError);
+    }
+    await c.mutate({
+      steps: [{ op: "insert", table: "t", doc: { i: "9007199254740992", s: "a" } }],
+    });
+    const count = { json: { table: "t", index: "by_i", eq: [2 ** 53], count: true } };
+    await expect(c.query(count)).resolves.toBe(1);
+  });
+
+  it("orders strings by code point in index order and filters", async () => {
+    const c = push();
+    await c.mutate({
+      steps: ["\u{20000}", "\uffee"].map((v) => ({
+        op: "insert" as const,
+        table: "t",
+        doc: { i: "1", s: v },
+      })),
+    });
+    const docs = (await c.query({ json: { table: "t", index: "by_s" } })) as { s: string }[];
+    expect(docs.map((d) => d.s)).toEqual(["\uffee", "\u{20000}"]);
+    const after = c.query({
+      json: { table: "t", filter: { op: "gt", field: "s", value: "\uffee" }, count: true },
+    });
+    await expect(after).resolves.toBe(1);
+  });
+});
+
+describe("validateFilter: total value cap", () => {
+  it("accepts 60000 values and refuses one more", () => {
+    const table = { fields: { n: { type: "number" as const } }, indexes: [] };
+    const list = { op: "in" as const, field: "n", values: Array<number>(1000).fill(1) };
+    const atCap = { op: "or" as const, exprs: Array(60).fill(list) };
+    expect(() => validateFilter(atCap, table)).not.toThrow();
+    const over = { op: "or" as const, exprs: [atCap, { op: "eq" as const, field: "n", value: 1 }] };
+    expect(() => validateFilter(over, table)).toThrowError("filter: at most 60000 values in total");
+  });
+});
+
+describe("InMemoryRtDbClient — int64 ttl default", () => {
+  const stamped = async (type: "int64" | "number") => {
+    const c = new InMemoryRtDbClient({ now: () => 1000 });
+    c.pushSchema({
+      tables: {
+        t: {
+          fields: { at: { type } },
+          indexes: [{ name: "by_at", fields: ["at"] }],
+          ttl: { field: "at", defaultDurationMs: 1e19 },
+        },
+      },
+    });
+    await c.mutate({ steps: [{ op: "insert", table: "t", doc: {} }] });
+    const docs = (await c.query({ json: { table: "t" } })) as { at: unknown }[];
+    return docs[0].at;
+  };
+
+  it("stamps a decimal string capped at the int64 maximum", async () => {
+    await expect(stamped("int64")).resolves.toBe("9223372036854775807");
+  });
+
+  it("caps a number field at the int64 maximum too", async () => {
+    await expect(stamped("number")).resolves.toBe(2 ** 63);
   });
 });

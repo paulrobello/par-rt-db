@@ -709,3 +709,21 @@ private func buildError(_ compose: (TableQuery) -> TableQuery) -> RtDbError? {
         return nil
     }
 }
+
+/// The in-memory engine's cap on the values one filter holds in total.
+struct FilterValueCapTests {
+    @Test func filterHoldsAtMost60000ValuesInTotal() throws {
+        let table = TableDef(fields: ["n": .number])
+        let list = FilterExpr.inValues(field: "n", values: Array(repeating: .int(1), count: 1000))
+        let atCap = FilterExpr.or(exprs: Array(repeating: list, count: 60))
+        try validateFilter(atCap, table)
+        let over = FilterExpr.or(exprs: [atCap, .eq(field: "n", value: .int(1))])
+        do {
+            try validateFilter(over, table)
+            Issue.record("expected the filter to be refused")
+        } catch let error as RtDbError {
+            #expect(error.code == .badRequest)
+            #expect(error.message.contains("filter: at most 60000 values in total"))
+        }
+    }
+}

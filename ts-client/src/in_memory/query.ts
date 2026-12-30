@@ -34,6 +34,7 @@ import { QUERY_COMBO_RULES, type QueryComboClause } from "./query-combinations.j
 import type { StoredRow } from "./store.js";
 import {
   coerceIndexValue,
+  compareStrings,
   evalFilterExpr,
   type FieldMap,
   indexColumnType,
@@ -191,35 +192,15 @@ function compareIndexValues(a: unknown, b: unknown, pg?: PgType): number {
     }
     return 0;
   }
-  const av = a as number | string;
-  const bv = b as number | string;
+  if (typeof a === "string" && typeof b === "string") {
+    return compareStrings(a, b);
+  }
+  const av = a as number;
+  const bv = b as number;
   if (av < bv) {
     return -1;
   }
   if (av > bv) {
-    return 1;
-  }
-  return 0;
-}
-
-/** DISTINCT ordering for an int64 field: the server's `ORDER BY v` runs over
- *  the projected jsonb STRING form (`to_jsonb(col)::text`, RT-014), whose
- *  comparison is bytewise lexicographic — not the int8 column's numeric order
- *  (`"100"` < `"20"` < `"3"`). Nulls keep the server's NULLS-last default. */
-function compareDistinctInt64Values(a: string | null, b: string | null): number {
-  if (a === null && b === null) {
-    return 0;
-  }
-  if (a === null) {
-    return 1;
-  }
-  if (b === null) {
-    return -1;
-  }
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
     return 1;
   }
   return 0;
@@ -619,7 +600,7 @@ function executeUnprojected(
   }
 
   if (q.hybridSearch !== undefined) {
-    return executeHybridSearchTerminal(q, eq, hasRange);
+    return executeHybridSearchTerminal(q, q.hybridSearch.query, eq, hasRange);
   }
 
   if (q.search !== undefined) {
@@ -726,6 +707,14 @@ function prepareScan(
           throw new RtDbError("BAD_REQUEST", "eq requires an index");
         })()
       : null;
+
+  // A vector index has no column to order or filter by.
+  if (indexDef?.vector !== undefined) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `index ${indexDef.name} is a vector index; use vectorSearch`,
+    );
+  }
 
   const eqLen = eq.length;
   if (indexDef && eqLen > indexDef.fields.length) {
@@ -979,9 +968,32 @@ function executeVectorSearchTerminal(
   return pool.map((row) => row.doc);
 }
 
+/** The text checks `search` and `hybridSearch` share; `terminal` opens the
+ *  message. */
+function validateQueryText(terminal: string, text: string): void {
+  if (text.trim() === "") {
+    throw new RtDbError("BAD_REQUEST", `${terminal} query text must not be empty`);
+  }
+  if (new TextEncoder().encode(text).length > MAX_SEARCH_QUERY_BYTES) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `${terminal} query text must be at most ${MAX_SEARCH_QUERY_BYTES} bytes`,
+    );
+  }
+  // Postgres text cannot carry U+0000 (RT-012).
+  if (text.includes("\u0000")) {
+    throw new RtDbError("BAD_REQUEST", `${terminal} query text must not contain NUL (U+0000)`);
+  }
+}
+
 /** `hybridSearch` terminal: in-memory returns an empty result (no ts_rank +
  *  vector distance fusion). */
-function executeHybridSearchTerminal(q: QueryJson, eq: unknown[], hasRange: boolean): unknown {
+function executeHybridSearchTerminal(
+  q: QueryJson,
+  text: string,
+  eq: unknown[],
+  hasRange: boolean,
+): unknown {
   if (
     q.index !== undefined ||
     eq.length > 0 ||
@@ -999,6 +1011,7 @@ function executeHybridSearchTerminal(q: QueryJson, eq: unknown[], hasRange: bool
   ) {
     throw new RtDbError("BAD_REQUEST", "hybridSearch cannot be combined with any other terminal");
   }
+  validateQueryText("hybridSearch", text);
   // No in-memory hybrid ranking; return an empty result rather than silently
   // misranking by falling through to the collect path.
   if (q.paginate !== undefined) {
@@ -1091,20 +1104,7 @@ interface SearchPlan {
 function planSearch(q: QueryJson, tableDef: TableJson): SearchPlan {
   // biome-ignore lint/style/noNonNullAssertion: dispatcher only calls this under q.search !== undefined
   const search = q.search!;
-  if (search.query.trim().length === 0) {
-    throw new RtDbError("BAD_REQUEST", "search query text must not be empty");
-  }
-  if (new TextEncoder().encode(search.query).length > MAX_SEARCH_QUERY_BYTES) {
-    throw new RtDbError(
-      "BAD_REQUEST",
-      `search query text must be at most ${MAX_SEARCH_QUERY_BYTES} bytes`,
-    );
-  }
-  // Postgres text cannot carry U+0000; reject before the text reaches a bind
-  // (RT-012).
-  if (search.query.includes("\u0000")) {
-    throw new RtDbError("BAD_REQUEST", "search query text must not contain NUL (U+0000)");
-  }
+  validateQueryText("search", search.query);
   const searchDef = tableDef.indexes?.find((i) => i.name === search.index && i.search);
   if (!searchDef) {
     throw new RtDbError("BAD_REQUEST", `search index '${search.index}' not found`);
@@ -1227,9 +1227,8 @@ function executeCountTerminal(filtered: StoredRow[]): number {
 
 /** `distinct` terminal: unique values of the index field after the eq prefix
  *  over the matching set. An int64 field projects through the decimal-string
- *  wire convention (RT-014) — values emit as decimal strings sorted
- *  lexicographically (`compareDistinctInt64Values`), not as the raw numbers
- *  the int8 column order would give. */
+ *  wire convention (RT-014): values emit as decimal strings, ordered and
+ *  capped as numbers. */
 function executeDistinctTerminal(
   tableDef: TableJson,
   indexDef: IndexJson | null,
@@ -1271,11 +1270,7 @@ function executeDistinctTerminal(
       values.push(out);
     }
   }
-  values.sort((a, b) =>
-    isInt64Field
-      ? compareDistinctInt64Values(a as string | null, b as string | null)
-      : compareIndexValues(a, b, fieldPg),
-  );
+  values.sort((a, b) => compareIndexValues(a, b, fieldPg));
   return values.slice(0, MAX_TAKE);
 }
 

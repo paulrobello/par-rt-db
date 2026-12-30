@@ -142,10 +142,41 @@ fun validateDoc(table: TableDef, doc: JsonObject) {
 internal fun compileRe2Pattern(pattern: String): Regex? {
     if (Regex("""\(\?<?[=!]|\\[1-9]|\\k<""").containsMatchIn(pattern)) return null
     return try {
-        Regex(pattern)
+        Regex(endAnchored(pattern))
     } catch (_: Exception) {
         null
     }
+}
+
+/**
+ * Rewrites each anchoring `$` to `\z`: Java's `$` also matches before a final line terminator, the
+ * server's does not. Escaped `$`, character classes and multiline-mode patterns are left alone.
+ */
+private fun endAnchored(pattern: String): String {
+    if (Regex("""\(\?[a-zA-Z]*m""").containsMatchIn(pattern)) return pattern
+    val out = StringBuilder()
+    var depth = 0
+    var i = 0
+    while (i < pattern.length) {
+        val c = pattern[i]
+        if (c == '\\') {
+            out.append(pattern, i, minOf(i + 2, pattern.length))
+            i += 2
+            continue
+        }
+        if (c == '[') {
+            depth++
+            // A `]` first in a class is a literal.
+            val head = Regex("""^\[\^?]?""").find(pattern.substring(i))!!.value
+            out.append(head)
+            i += head.length
+            continue
+        }
+        if (c == ']' && depth > 0) depth--
+        if (c == '$' && depth == 0) out.append("\\z") else out.append(c)
+        i++
+    }
+    return out.toString()
 }
 
 /**
@@ -214,7 +245,13 @@ fun stampTtlDefault(table: TableDef, doc: JsonObject, now: Long): JsonObject {
     val ttl = table.ttl ?: return doc
     val dur = ttl.defaultDurationMs ?: return doc
     if (doc.containsKey(ttl.field)) return doc
-    return doc.with(ttl.field, jsonNum((now + dur).toString()))
+    // Saturate like the server; an int64 field takes the decimal-string wire form.
+    val sum = now + dur
+    val expiresAt = if (dur > 0 && sum < now) Long.MAX_VALUE else sum
+    var ty = table.fields[ttl.field]
+    while (ty?.kind == "optional") ty = ty.inner
+    val value = if (ty?.kind == "int64") JsonPrimitive(expiresAt.toString()) else jsonNum(expiresAt.toString())
+    return doc.with(ttl.field, value)
 }
 
 /** Stamps the table's updatedAtField with [now], overwriting any client-supplied value. */

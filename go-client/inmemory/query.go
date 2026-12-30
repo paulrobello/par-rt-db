@@ -225,6 +225,11 @@ func prepareScan(q *wire.Query, table *TableDef, hasRange bool) (*scanPlan, erro
 		if err != nil {
 			return nil, err
 		}
+		// A vector index has no column to order or filter by.
+		if plan.indexDef.Vector != nil {
+			return nil, rtdberrors.New(rtdberrors.CodeBadRequest,
+				"index "+plan.indexDef.Name+" is a vector index; use vectorSearch")
+		}
 	} else if len(q.Eq) > 0 {
 		return nil, rtdberrors.New(rtdberrors.CodeBadRequest, "eq requires an index")
 	}
@@ -627,13 +632,8 @@ func executeDistinctTerminal(table *TableDef, plan *scanPlan, filtered []*Stored
 	fieldPg := plan.fieldPg(table, field)
 	// RT-014: an int64 field projects through the decimal-string wire
 	// convention (server `to_jsonb("col"::text)`), so values past 2^53 keep
-	// precision as strings, and the ordering runs over the jsonb string
-	// projection — lexicographic on the string forms, not int64-numeric.
+	// precision as strings; the ordering and the cap stay numeric.
 	fieldIsInt64 := fieldPg == PgInt64
-	sortPg := fieldPg
-	if fieldIsInt64 {
-		sortPg = PgText
-	}
 	seen := map[string]bool{}
 	var values wire.Array
 	for _, row := range filtered {
@@ -651,7 +651,7 @@ func executeDistinctTerminal(table *TableDef, plan *scanPlan, filtered []*Stored
 		}
 	}
 	sort.SliceStable(values, func(a, b int) bool {
-		return compareIndexValues(values[a], values[b], sortPg) == cmpLess
+		return compareIndexValues(values[a], values[b], fieldPg) == cmpLess
 	})
 	if len(values) > maxTake {
 		values = values[:maxTake]

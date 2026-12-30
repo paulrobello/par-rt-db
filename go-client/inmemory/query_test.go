@@ -389,16 +389,14 @@ func TestQueryInt64AggregateSumPast2p53AndU64(t *testing.T) {
 
 // ---- RT-014: distinct int64 decimal-string convention + aggregate overflow
 //
-// Distinct over an int64 index projects through the decimal-string wire
-// convention (server `to_jsonb("col"::text)`) and orders the string forms
-// lexicographically; a number-field sum/avg whose double result overflows is
+// Distinct over an int64 index returns decimal strings, ordered as numbers; a
+// number-field sum/avg whose double result overflows is
 // the server's Postgres 22003 mapping — BadRequest "value out of range".
 
 // TestQueryDistinctInt64DecimalStringConvention mirrors corpus
 // `distinct-int64-string-convention`: distinct over an int64 index returns
-// decimal strings, ordered lexicographically (the server's ORDER BY runs
-// over the jsonb string projection). The 3/20 pair separates the
-// lexicographic domain from int64-numeric ("20" < "3" as strings).
+// decimal strings, ordered as numbers. The 3/20 pair separates that from
+// string order.
 func TestQueryDistinctInt64DecimalStringConvention(t *testing.T) {
 	s := NewStore()
 	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
@@ -419,7 +417,7 @@ func TestQueryDistinctInt64DecimalStringConvention(t *testing.T) {
 		Eq:       []wire.JSONValue{wire.String("b")},
 		Distinct: true})
 	want := wire.Array{
-		wire.String("1"), wire.String("20"), wire.String("3"),
+		wire.String("1"), wire.String("3"), wire.String("20"),
 		wire.String("9007199254740993"), wire.String("9223372036854775807"),
 	}
 	if !jsonEq(v, want) {
@@ -516,5 +514,26 @@ func TestAggregateInt64GroupKeysAreDecimalStrings(t *testing.T) {
 	keys := arr[0].(wire.Object)["keys"].(wire.Array)
 	if _, ok := keys[0].(wire.String); !ok {
 		t.Fatalf("wire-v2 int64 group key must be a decimal string: %v", arr[0])
+	}
+}
+
+func TestFilterHoldsAtMost60000ValuesInTotal(t *testing.T) {
+	table := &TableDef{Fields: map[string]FieldType{"n": {Kind: "number"}}}
+	values := make([]wire.JSONValue, 1000)
+	for i := range values {
+		values[i] = wire.Number("1")
+	}
+	exprs := make([]wire.FilterExpr, 60)
+	for i := range exprs {
+		exprs[i] = wire.FilterIn{Field: "n", Values: values}
+	}
+	atCap := wire.FilterOr{Exprs: exprs}
+	if err := validateFilterExpr(atCap, table); err != nil {
+		t.Fatalf("at the cap: %v", err)
+	}
+	over := wire.FilterOr{Exprs: []wire.FilterExpr{atCap, wire.FilterEq{Field: "n", Value: wire.Number("1")}}}
+	err := validateFilterExpr(over, table)
+	if err == nil || !strings.Contains(err.Error(), "filter: at most 60000 values in total") {
+		t.Fatalf("over the cap: %v", err)
 	}
 }
