@@ -270,8 +270,8 @@ fn spawn_listeners(
             deps.instance_id.clone(),
             deps.metrics.clone(),
         ));
-        // Not `spawn`: the task watches the token itself, so that a stop
-        // never cuts a beat short.
+        // Not `spawn`: after cancellation the task still has its registry
+        // rows to delete, and shutdown waits for that.
         let heartbeat = quota::SubHeartbeat::new(
             deps.quotas.sub_registry().clone(),
             deps.subs.clone(),

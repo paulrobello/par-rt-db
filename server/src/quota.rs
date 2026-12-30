@@ -271,8 +271,8 @@ impl UsageCache {
 /// Window after which another instance's registry row stops counting toward
 /// the global subscription cap. [`SubHeartbeat::run`] beats at least every
 /// 60 s on every replica, owner or not, so a healthy replica refreshes well
-/// inside this window. A dead replica's row ages
-/// out of the sums instead of pinning its count forever.
+/// inside this window. A clean stop deletes its rows; a killed replica's row
+/// ages out of the sums, so its successor counts it for up to this long.
 const SUB_REGISTRY_STALE_MS: i64 = 180_000;
 
 /// Rows this much older than the stale window are garbage (a dead instance's
@@ -391,6 +391,21 @@ impl SubRegistry {
         Ok(n)
     }
 
+    /// Deletes every row of `instance_id`: a stopping process's counts are
+    /// gone with its sockets.
+    pub async fn remove_instance(&self, pool: &PgPool, instance_id: &str) -> Result<(), RtDbError> {
+        self.ensure_table(pool).await?;
+        sqlx::query("DELETE FROM rtdb.sub_registry WHERE instance_id = $1")
+            .bind(instance_id)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "sub_registry: remove instance failed");
+                RtDbError::internal("failed to remove subscription counts")
+            })?;
+        Ok(())
+    }
+
     /// Opportunistic garbage collection of rows whose heartbeat died more
     /// than the 24 h registry GC window. Called from the quota warmer's
     /// heartbeat so the tiny table never accumulates dead instances' rows.
@@ -409,6 +424,9 @@ impl SubRegistry {
         Ok(())
     }
 }
+
+/// How long a stopping process waits to delete its registry rows.
+const SUB_REGISTRY_REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Rewrites this replica's registry rows from the in-memory local counts.
 /// Multi-instance only: one task per process ([`SubHeartbeat::run`]), because
@@ -460,6 +478,8 @@ impl SubHeartbeat {
 
     /// Beats every `interval` for each database with a subscription shard,
     /// empty shards included so that a count that fell to 0 is published.
+    /// When `token` is cancelled it stops beating and then deletes this
+    /// instance's rows, so no later beat can write one again.
     pub(crate) async fn run(self, pool: PgPool, interval: Duration, token: CancellationToken) {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -484,6 +504,12 @@ impl SubHeartbeat {
                 }
             }
             self.gc(&pool).await;
+        }
+        let remove = self.registry.remove_instance(&pool, &self.instance_id);
+        match tokio::time::timeout(SUB_REGISTRY_REMOVE_TIMEOUT, remove).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "sub_registry: rows left behind on stop"),
+            Err(_) => tracing::warn!("sub_registry: timed out removing rows on stop"),
         }
     }
 }
