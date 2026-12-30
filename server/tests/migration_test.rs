@@ -2518,3 +2518,71 @@ async fn computed_int64_cast_field_stamps_and_backfills_decimal_strings() {
     );
     drop_db(&db).await;
 }
+
+// ---- Adversarial round 1: migrate lane -------------------------------------
+
+/// Migrates through the committer, which persists the derived schema, and
+/// advances `db.schema` to it.
+async fn commit_migration(
+    db: &mut Db,
+    directives: serde_json::Value,
+) -> Result<MigrateResult, rtdb_server::error::RtDbError> {
+    let request: MigrateRequest =
+        serde_json::from_value(serde_json::json!({ "directives": directives }))
+            .expect("parse migrate request");
+    let result = db
+        .state
+        .realtime
+        .committers
+        .migrate(&db.name, request)
+        .await?;
+    db.schema = result.schema.clone();
+    Ok(result)
+}
+
+async fn try_insert(
+    db: &Db,
+    table: &str,
+    doc: serde_json::Value,
+) -> Result<(), rtdb_server::error::RtDbError> {
+    let txn = Transaction {
+        steps: vec![Step::Insert {
+            table: table.into(),
+            doc: doc.as_object().expect("doc is an object").clone(),
+        }],
+    };
+    execute_txn(
+        &db.state.pool,
+        &db.name,
+        &db.schema,
+        &txn,
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+const VECTOR_FILTER_SCHEMA: &str = r#"{"tables":{"a":{"fields":{
+    "c":{"type":"string"},"e":{"type":"vector","dimensions":2}},
+    "indexes":[{"name":"v","fields":["e"],"vector":{"dimensions":2,"filterFields":["c"]}}]}}}"#;
+
+#[tokio::test]
+async fn drop_index_of_a_vector_index_drops_its_filter_columns() {
+    let mut db = setup_db_with_schema(VECTOR_FILTER_SCHEMA).await;
+    try_insert(&db, "a", serde_json::json!({"c":"1","e":[1,2]}))
+        .await
+        .expect("insert before");
+    commit_migration(
+        &mut db,
+        serde_json::json!([{"op":"dropIndex","table":"a","name":"v"}]),
+    )
+    .await
+    .expect("dropIndex");
+    assert!(!column_exists(&db, "a", "f_c").await);
+    try_insert(&db, "a", serde_json::json!({"c":"2","e":[1,2]}))
+        .await
+        .expect("insert after dropIndex");
+    drop_db(&db).await;
+}
+

@@ -494,20 +494,18 @@ async fn apply_drop_index(
         .execute(&mut **tx)
         .await?;
     }
-    // Drop backing `f_` columns the dropped index owned and NO remaining
-    // index still uses. Without this, an orphan column makes a later
-    // push_schema's ADD COLUMN fail with "column already exists".
-    let still_indexed: BTreeSet<String> = derived
-        .tables
-        .get(table)
-        .map(indexed_fields)
-        .unwrap_or_default();
-    let dropped_fields: Vec<String> = dropped_index.map(|i| i.fields.clone()).unwrap_or_default();
-    for field_name in dropped_fields {
-        if still_indexed.contains(&field_name) {
-            continue;
-        }
-        let col = pg_col(&field_name);
+    // Drop the `f_` columns no surviving index owns, a vector index's
+    // `filterFields` included. An orphan column blocks a later push's ADD
+    // COLUMN, and a NOT NULL one blocks every insert.
+    let derived_table = table_def(derived, table)?;
+    let still_indexed = indexed_fields(derived_table);
+    let owned = indexed_fields(table_def(old, table)?);
+    let dropped: Vec<&str> = owned
+        .difference(&still_indexed)
+        .map(String::as_str)
+        .collect();
+    for field_name in &dropped {
+        let col = pg_col(field_name);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{schema_name}\".\"{t_ident}\" DROP COLUMN IF EXISTS \"{col}\""
         )))
