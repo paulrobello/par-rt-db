@@ -2163,3 +2163,50 @@ async fn renamed_table_ends_the_live_query_with_subscribe_err() -> anyhow::Resul
     expect_ended(&state, &db, &mut rx).await;
     Ok(())
 }
+
+// ---- 18. a bounded page's cursor depends on the rows beyond it ----
+
+#[tokio::test]
+async fn paginate_pushes_when_the_only_next_page_row_leaves_the_window() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let ids = seed(&state, &db, &[10.0, 20.0, 30.0]).await?;
+    let mut rx = sub(&state, &db, paginate_by_project_order(PROJ, 2)).await;
+    state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            patch_field(&ids[2], "projectId", OTHER_PROJ.into()),
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    expect_update(&mut rx, "next-page row left by an indexed field").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paginate_pushes_when_the_only_next_page_row_fails_the_filter() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let ids = seed(&state, &db, &[10.0, 20.0, 30.0]).await?;
+    let query = serde_json::from_value(serde_json::json!({
+        "table": "workItems", "index": "by_project_and_order", "eq": [PROJ],
+        "filter": { "op": "eq", "field": "title", "value": "item" },
+        "paginate": { "numItems": 2 }
+    }))?;
+    let mut rx = sub(&state, &db, query).await;
+    state
+        .realtime
+        .committers
+        .mutate(
+            &db,
+            None,
+            patch_field(&ids[2], "title", "other".into()),
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    expect_update(&mut rx, "next-page row left by a filter field").await;
+    Ok(())
+}

@@ -250,8 +250,9 @@ pub(super) fn indexed_affects(indexed: &IndexedRead, values: &DocValues) -> bool
 ///
 /// The result is the first N documents of `window` in sort order (plus
 /// `filter` / per-row ownership, which only narrow it further). So a written
-/// document can change the result only if it is inside `window` AND ranks at
-/// or before the boundary, in either its before- or after-state:
+/// document can change the DOCS only if it is inside `window` AND ranks at
+/// or before the boundary, in either its before- or after-state (a paginate
+/// cursor also depends on rows beyond it, see `OrderedTerminal::Paginate`):
 ///
 /// - a document ranking beyond the boundary cannot be in the top N, because
 ///   the N documents that are all rank strictly before it;
@@ -294,6 +295,10 @@ pub(super) enum OrderedTerminal {
     /// `numItems` docs but NO next cursor is deliberately treated as not full:
     /// an insert beyond its last row would flip `hasNext` on and mint a cursor,
     /// which changes the result even though the docs are untouched.
+    ///
+    /// The cursor of a full page also says a row exists beyond it, so a write
+    /// to a doc that was inside the window re-runs at any rank: that row may
+    /// have been the last one there.
     Paginate,
 }
 
@@ -449,6 +454,10 @@ impl OrderedRead {
 ///   change, and a doc leaving the window changes the result even though its
 ///   after-state is outside it.
 ///
+/// - a bounded paginate page: a doc whose before-state is inside the window
+///   affects at any rank (it may stop being the row behind the cursor). A doc
+///   created beyond the boundary can only keep the cursor valid.
+///
 /// Owner filtering and `filter` are intentionally NOT consulted, exactly as in
 /// `indexed_affects` — they only narrow the real result, so ignoring them
 /// over-approximates. (They also only push the boundary further out, never
@@ -458,7 +467,10 @@ pub(super) fn ordered_affects(ordered: &OrderedRead, values: &DocValues) -> bool
         (_, None) => true,
         (None, Some(after)) => ordered.state_affects(after, values.created_at),
         (Some(before), Some(after)) => {
-            ordered.state_affects(before, values.created_at)
+            (matches!(ordered.terminal, OrderedTerminal::Paginate)
+                && ordered.boundary.is_some()
+                && ordered.window.contains(before))
+                || ordered.state_affects(before, values.created_at)
                 || ordered.state_affects(after, values.created_at)
         }
     }
