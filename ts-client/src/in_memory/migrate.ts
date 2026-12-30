@@ -784,6 +784,10 @@ function applyRenameFieldDirective(
     for (let i = 0; i < ix.fields.length; i++) {
       if (ix.fields[i] === d.from) ix.fields[i] = d.to;
     }
+    if (ix.vector?.filterFields) {
+      ix.vector.filterFields = ix.vector.filterFields.map((f) => (f === d.from ? d.to : f));
+    }
+    if (ix.where !== undefined) renameFilterFields(ix.where, d.from, d.to);
   }
   if (t.ownerField === d.from) t.ownerField = d.to;
   if (t.collaboratorsField === d.from) t.collaboratorsField = d.to;

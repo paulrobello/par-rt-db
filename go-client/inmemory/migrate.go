@@ -271,6 +271,16 @@ func renameFieldRefs(schema *SchemaDef, table, from, to string) {
 				td.Indexes[i].Fields[j] = to
 			}
 		}
+		if v := td.Indexes[i].Vector; v != nil {
+			for j, f := range v.FilterFields {
+				if f == from {
+					v.FilterFields[j] = to
+				}
+			}
+		}
+		if td.Indexes[i].WhereClause != nil {
+			td.Indexes[i].WhereClause = renamedFilterExpr(td.Indexes[i].WhereClause, from, to)
+		}
 	}
 	if td.OwnerField != nil && *td.OwnerField == from {
 		td.OwnerField = stringPtr(to)

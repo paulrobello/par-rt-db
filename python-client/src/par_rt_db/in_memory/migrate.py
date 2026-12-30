@@ -656,6 +656,12 @@ class _MigrateEngine(_Core):
         t.fields[d.to] = ft
         for ix in t.indexes:
             ix.fields = [d.to if f == d.from_ else f for f in ix.fields]
+            if ix.vector is not None:
+                ix.vector.filter_fields = [
+                    d.to if f == d.from_ else f for f in ix.vector.filter_fields
+                ]
+            if ix.where is not None:
+                ix.where = _rename_filter_fields(ix.where, d.from_, d.to)
         if t.owner_field == d.from_:
             t.owner_field = d.to
         if t.collaborators_field == d.from_:

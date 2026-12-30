@@ -167,7 +167,15 @@ private fun applyRenameField(s: Store, planned: SchemaDef, table: String, from: 
     val fty = td.fields[from] ?: throw badRequest("renamed field '$table.$from' does not exist")
     fun rn(x: String?): String? = if (x == from) to else x
     val fields = LinkedHashMap(td.fields).also { it.remove(from); it[to] = fty }
-    val indexes = td.indexes.map { idx -> idx.copy(fields = idx.fields.map { f -> if (f == from) to else f }) }
+    fun renamed(names: List<String>) = names.map { if (it == from) to else it }
+    val indexes =
+        td.indexes.map { idx ->
+            idx.copy(
+                fields = renamed(idx.fields),
+                vector = idx.vector?.let { it.copy(filterFields = renamed(it.filterFields)) },
+                whereClause = idx.whereClause?.let { renamedFilterExpr(it, from, to) },
+            )
+        }
     val computed = LinkedHashMap<String, ValueExpr>()
     // ENH-028: the computed map follows the rename; every expression reference is rewritten.
     for ((k, v) in td.computed) computed[if (k == from) to else k] = renamedValueExpr(v, from, to)

@@ -79,10 +79,14 @@ impl InMemoryRtDbClient {
         })?;
         t.fields.insert(to.to_string(), ft);
         for ix in t.indexes.iter_mut() {
-            for f in ix.fields.iter_mut() {
+            let filters = ix.vector.iter_mut().flat_map(|v| v.filter_fields.iter_mut());
+            for f in ix.fields.iter_mut().chain(filters) {
                 if f == from {
                     *f = to.to_string();
                 }
+            }
+            if let Some(pred) = ix.r#where.as_mut() {
+                rename_filter_fields(pred, from, to);
             }
         }
         if t.owner_field.as_deref() == Some(from) {

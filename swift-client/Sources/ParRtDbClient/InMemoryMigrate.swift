@@ -1016,6 +1016,13 @@ private func renameFieldRefs(_ planned: inout SchemaDef, _ table: String, _ from
     if var indexes = planned.tables[table]?.indexes {
         for position in indexes.indices {
             indexes[position].fields = indexes[position].fields.map { $0 == from ? to : $0 }
+            if var vector = indexes[position].vector {
+                vector.filterFields = vector.filterFields.map { $0 == from ? to : $0 }
+                indexes[position].vector = vector
+            }
+            if let predicate = indexes[position].whereClause {
+                indexes[position].whereClause = renamedFilterExpr(predicate, from, to)
+            }
         }
         planned.tables[table]?.indexes = indexes
     }

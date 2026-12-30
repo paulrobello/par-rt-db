@@ -1,0 +1,106 @@
+{
+  "name": "migrate-rename-field-index-where",
+  "$comment": "renameField rewrites a partial index predicate.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "k": {
+            "type": "string"
+          },
+          "st": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "u",
+            "fields": [
+              "k"
+            ],
+            "unique": true,
+            "where": {
+              "op": "eq",
+              "field": "st",
+              "value": "on"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "k": "a",
+      "st": "on"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "renameField",
+          "table": "items",
+          "from": "st",
+          "to": "state"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "k": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "indexes": [
+            {
+              "name": "u",
+              "fields": [
+                "k"
+              ],
+              "unique": true,
+              "where": {
+                "op": "eq",
+                "field": "state",
+                "value": "on"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "renameField",
+        "affectedRows": 1
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "k": "a",
+        "state": "on"
+      }
+    ],
+    "unordered": true
+  }
+}
