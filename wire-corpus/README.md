@@ -138,7 +138,11 @@ tests, the per-client admin-surface tests, and (for HTTP-shape drift) the
 batch-transport bodies (`/api/query-batch`, `/api/mutate-batch` request and
 slot-response shapes) under `queryBatch*`/`mutateBatch*` keys, verified
 server-side by `protocol::tests::http_shapes_fixture_parity` and mirrored by
-per-client tests wherever the client models the batch slots.
+per-client tests wherever the client models the batch slots. It also pins two
+admin answers, `metricsSnapshot` (`GET /admin/metrics`) and `slowQueryEntry` (a
+row of `GET /admin/slow-queries`), built from the server structs and read by the
+client tests, so a new counter changes the fixture and every client type in the
+same commit.
 
 **Documented decision — the legacy raw-SQL `evalExpr` role check (2026-12-15,
 adversarial round 1 IMP-001).** The server refuses a string-form `evalExpr`
@@ -172,6 +176,15 @@ precisely the property under test. The transport behavior (mutateErr frame,
 open socket, protocolErr + 4400 for unattributable frames) is pinned by the
 server integration tests instead (`server/tests/ws_test.rs` and
 `server/tests/adv_r4_ws.rs::imp049_malformed_step_answers_mutate_err_and_keeps_the_socket`).
+
+**Documented decision — removing `softDelete` over deleted rows.** Removing
+`softDelete` from a table is refused with `SCHEMA_VIOLATION` while the table
+holds deleted rows. This ships without a semantics case because a case has one
+schema push only, and the refusal needs a second push over a soft-deleted row. It
+is pinned by
+`server/tests/cascade_test.rs::removing_soft_delete_is_refused_while_a_deleted_row_is_held`,
+`server/tests/schema_history_test.rs::restore_that_removes_soft_delete_is_refused_over_deleted_rows`
+and a test in each engine.
 
 **Documented decision — adversarial round 5 (2026-12-22).** The round's
 wire-visible changes ship without semantics cases because a case is one schema

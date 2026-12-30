@@ -215,7 +215,9 @@ over-approximates to re-run, so it never under-approximates):
   nor displace a member, since displacement requires a member's own write). The
   boundary is seeded at registration and refreshed on every re-run; an unfull
   result (fewer than N docs, or a page with no next cursor) leaves it unset ⇒
-  plain membership. Ranking needs `created_at`, which `doc_values` carries (a
+  plain membership. A bounded `paginate` page also re-runs when a document that
+  was inside the window is written, at any rank, because `nextCursor` depends on
+  rows beyond the boundary. Ranking needs `created_at`, which `doc_values` carries (a
   `Delete` captures none ⇒ deletes always re-run).
 
 `distinct`/`search`/`vector`/`hybrid` stay table-level by design — their
@@ -223,6 +225,12 @@ results depend on member values beyond the eq/range window or on a ranking
 function (over-approximate freely, never under-approximate). An `aggregate`
 with no eq/range bound (window = whole table, no skip benefit) or an
 unresolvable index also falls back to `Table`, same as `count`/`collect`.
+
+Each subscription keeps the table definition its read set was derived from; a
+pass that sees a different one rebuilds the set and re-runs. On a non-owner
+replica write sets arrive outside the committer turn, so a subscribe reads
+invalidation counters before its query and after registering, and re-runs once if
+they moved.
 
 ### Safety nets
 
@@ -272,18 +280,17 @@ before the sequence repositioning and commit (`setval` survives a rollback).
 It holds row and table locks by then while a committer write takes the key
 first, so it only tries the lock, for up to 2 s, and answers `409 CONFLICT`
 instead of queueing into a deadlock.
-Its DDL runs on the document transaction (`ddl::begin_import_push`), so there
-is nothing to clean up after a refused or failed import; a separate commit
-would need cleanup that could itself be cut off, and could not restore an
-altered table. The extensions commit first, so `EXTENSION_LOCK_KEY` is not
-held while a client streams. The DDL pass takes a schema-gate permit, released
-before the body is read, so a stalled client holds no server-wide slot. The
-locks on the tables that pass altered are held until the import ends, and they
-block reads and `pg_dump`. Nothing else ends an open transaction whose client
-has gone quiet, so `JsonlLineReader` limits the wait for each chunk to the
-upload idle limit (60 s), answering `400 BAD_REQUEST`. A client that keeps
-sending slowly still holds them. clone-db feeds the reader from an export it
-has already read into memory.
+It stages the `doc` lines in an `ON COMMIT DROP` temporary table on its own
+transaction (`snapshot::stage_documents`). Only after the last line does it check
+that the stored schema is unchanged and the target still empty, take the
+schema-gate permit, run the DDL (`ddl::ImportPush::apply`) and replay the rows in
+order. No table is locked while a client streams, so a stalled body holds one
+connection and no table lock; `JsonlLineReader` limits the wait for each chunk to
+the upload idle limit (60 s), answering `400 BAD_REQUEST`. Staging stops at four
+times the storage cap, and the exact cap is checked during replay. The extensions
+commit before the body, so `EXTENSION_LOCK_KEY` is not held while a client
+streams. clone-db feeds the reader from an export it has already read into
+memory.
 
 ### The two `evalExpr` arms and their boundaries
 
@@ -422,7 +429,8 @@ and `pg_try_advisory_lock` settles races between replicas. A running database is
 skipped without refreshing its idle clock, so idle reclaim still retires it.
 Spawns are paced in batches because the scheduler's startup DDL and
 `reset_running` run after `channel_for` returns. A probe or spawn failure is
-logged and the pass continues. With `RTDB_DB_IDLE_RECLAIM_SECS` shorter than the
+logged and the pass continues. Each probe runs in one transaction with a 4 s
+`statement_timeout`, so a given-up probe frees its pool connection. With `RTDB_DB_IDLE_RECLAIM_SECS` shorter than the
 TTL sweep interval, a database woken only for expired rows can be reclaimed
 before the reaper first ticks; that interval pairing already stops TTL expiry on
 idle databases. An expired row the reaper cannot delete (a `restrict` child
@@ -440,16 +448,30 @@ reactive committer task exit too.
 **Idle-database reclamation** (`RTDB_DB_IDLE_RECLAIM_SECS`, default 0 = off,
 ARC-102 step 4): when non-zero, a server-wide background sweep retires a
 database's five per-db tasks once it has had no client activity for that long
-AND has no live subscriptions AND no pending scheduled jobs or workflows
-(`scheduler::next_due` and `workflows::next_due` are both `None`) — reusing the
+AND has no live subscriptions AND no pending or running scheduled jobs or
+workflows (`scheduler::next_due` and `workflows::next_due` are both `None`, and
+no internal job or run is `running`) — reusing the
 same evict-channel + `Shutdown` cascade as `delete-db`, so the single-writer
 invariant and the pollers' `committer_tx.closed()` exit all hold. Steps 1–3
 already gate each poller's per-tick work (scheduler skips `claim_due` when
 nothing is due; reaper skips when no table declares a ttl; mutation-log cleanup
 backs off after a zero-row sweep), so reclamation is opt-in task-slot release,
 not a correctness fix; the next request respawns the tasks via `channel_for`.
-A db with a live subscription, a pending cron/one-shot, or a pending workflow
-is never reclaimed.
+A db with a live subscription, a pending or running cron/one-shot, or a pending
+or running workflow is never reclaimed. If the committer queue is full,
+`Shutdown` cannot be delivered and the entry stays live until a later sweep. A
+scheduler that finds its database deleted sends `Shutdown` to its committer.
+
+A transient fault returns a claimed job or workflow step to `pending` and retries
+it after 5 s; a failed bookkeeping write is retried until it succeeds, the
+database is gone or the lease is lost. Delivery stays at-least-once.
+
+Each mutate, scheduled and workflow write sets
+`idle_in_transaction_session_timeout` to 30 s and is bounded at 75 s, after which
+its connection is closed (migrate, purge, bulk and reaper transactions are not
+covered). After an unknown commit outcome the committer waits for the old
+backend, re-runs every subscription on the database and notifies peers; the
+in-memory op feed misses the event.
 
 ### TTL reaper (`reaper.rs`)
 
@@ -577,6 +599,9 @@ graph LR
   place and logged once per process. Nothing is dropped from a table while one
   of its declared indexes is unaccounted for. A restore that rebuilds a typed column is the exception:
   Postgres drops every index on that column, hand-made ones included.
+- **Unindexed columns**: the same repair drops `NOT NULL` from an `f_` column no
+  index uses, and a restore runs it too. A restore that drops a column rebuilds
+  the surviving partial indexes whose predicate reads it.
 - **Stale `NOT NULL` repair**: releases before this one kept `NOT NULL` on a
   typed column when `changeType` made its field optional. A schema push (an
   unchanged re-push included) and every migrate drop it, reading nullability
@@ -926,7 +951,9 @@ windows meet that exit, and each has one answer:
 ### Forwarding a write to the owner
 
 `committer/forwarding.rs` (origin side) and `forward.rs` (transport). A write
-submitted to a shadow committer is forwarded:
+submitted to a shadow committer is forwarded (a bulk delete's freeze and chunks,
+`BulkDeleteStart`/`BulkDeleteChunk`, included; its op registry and driver stay on
+the origin replica):
 
 ```mermaid
 sequenceDiagram
@@ -1028,7 +1055,7 @@ Two details shape what the receiving replica can do with the payload:
 | `rtdb_ops` | Op-feed events, so `/admin/stream` on any replica shows every replica's writes | `notify.rs` (`publish_ops` / `run_listener`) |
 | `rtdb_presence` | Per-room member snapshots (gated on presence also being enabled) | `notify.rs` (`run_presence_listener`) |
 | `rtdb_write_sets` | Subscription invalidation | `notify.rs` |
-| `rtdb_schema` | Schema-cache invalidation after a push, migrate, or restore | `notify.rs` (`publish_schema_changed`) |
+| `rtdb_schema` | Schema-cache invalidation after a push, migrate, restore, import or clone; with `dropped: true` after `delete-db`, which makes every other replica evict the database (schema cache, subscriptions, committer, quota entry) | `notify.rs` (`publish_schema_changed`) |
 | `rtdb_config` | Hot-config reload after `PATCH /admin/config` | `notify.rs` (`run_config_listener`) |
 | `rtdb_write_fwd` / `rtdb_write_replies` | Forward request and reply row ids | `forward.rs` |
 | `rtdb_auth.rate_counters` | One rate-limit ceiling per route/token/db/ip across the fleet, rather than one per process | `rate_limit.rs` |
@@ -1135,7 +1162,9 @@ On top of the db-level gate:
   writes (pre-check → `NotFound`/404; post-write verify → `Forbidden`/403,
   atomic), and subscription re-runs; the `FilterExpr` `Not`/`Contains`/`Exists` variants
   it adds are also available in client `.filter()`, while principal markers
-  are valid only in `authorize`. The design's §7-8 re-stamp on update is
+  are valid only in `authorize`. Point reads and writes compare by the declared
+  field type, as scans do, and a principal marker the caller has no identity for
+  matches nothing. The design's §7-8 re-stamp on update is
   superseded by the next bullet.
 - **`$user` and `$email` fields in `authorize` are server-controlled.** A field
   compared as `eq` to `{"$user": true}` or `{"$email": true}` (reached through
@@ -1170,9 +1199,10 @@ defense, SEC-012); completion is relayed by the parent polling
 `GET /auth/{provider}/begin` (not `window.opener.postMessage`, which
 `noopener` severs) — the callback sets the HttpOnly session cookie and closes
 the popup without interpolating the parent origin. The poll is keyed on the
-state token plus the `SameSite=None` `rtdb-oauth-state` cookie set at `/begin`
-(SEC-121 — constant-time-compared to the `state` param, so a leaked state URL
-alone cannot poll), which is what lets the flow work cross-origin where the
+state token plus the `SameSite=None` `rtdb-oauth-state` cookie set by `/begin`
+(SEC-121 — its value is HMAC-SHA256 of `oauth-poll-v1.{state}` under the
+server's signed-URL key, compared in constant time, so a leaked state URL alone
+cannot poll; `GET /auth/login` does not set it), which is what lets the flow work cross-origin where the
 `SameSite=Lax` session cookie would not be sent. Login-CSRF is defended by a
 double-submit nonce cookie (`rtdb-oauth-csrf`, value = the `state` token;
 `SameSite=None;HttpOnly`, 10-min) set at `/begin` and constant-time-verified at
@@ -1333,8 +1363,9 @@ shared quiesce key, as a `storage_chunks` row with `staged_at` set; no
 exclusively, rechecks quiesce, the admission epoch and the storage cap, and
 writes the last chunk, the metadata row and the index row. A rejected or
 disconnected upload deletes its staged rows; a sweep (at `ensure_table` and at
-an upload's first staged chunk) removes rows older than 24 hours that a crash
-left. A body that sends nothing for 60 seconds is abandoned. Downloads of
+an upload's first staged chunk) removes the rows a crash left, from uploads whose
+newest chunk is older than 15 minutes (a live upload refreshes its newest chunk
+when 5 minutes pass without staging one). A body that sends nothing for 60 seconds is abandoned. Downloads of
 chunked blobs read one chunk per statement, so a slow client holds no
 connection; a send stalled for 60 seconds, or a blob deleted mid-download,
 aborts the response (RT-615).
@@ -1350,7 +1381,9 @@ and both ids stay readable (RT-616).
   `RTDB_IMAGE_MAX_DIM`/`RTDB_IMAGE_MAX_PIXELS` decode caps — the pixel cap
   is a source pixel count, checked against the image header before any
   pixel is decoded, so a grayscale source does not decode to four times it
-  (RT-027); the 4-bytes-per-pixel `max_alloc` stays as a second guard;
+  (RT-027); the 4-bytes-per-pixel `max_alloc` stays as a second guard, and the
+  same cap bounds the intermediate of a `fit=cover` render (when scaling the
+  whole source would exceed it, the centred source window is cropped first);
   `RTDB_IMAGE_CACHE_BYTES`, `RTDB_IMAGE_CONCURRENCY`,
   `RTDB_IMAGE_DEFAULT_QUALITY`); a request with no transform params is a
   zero-overhead passthrough. Every storage response's `Cache-Control` is
@@ -1378,7 +1411,10 @@ and both ids stay readable (RT-616).
   `Content-Length` + `Accept-Ranges: bytes`; out-of-bounds → `416 Range Not
   Satisfiable`; no/ignored range → `200` full body. Single-range only
   (multipart/non-`bytes`/malformed ranges are ignored per RFC 7233); Range is
-  skipped for on-the-fly image transforms (cache-keyed whole renders).
+  skipped for on-the-fly image transforms (cache-keyed whole renders). A
+  transform request on a blob that is not a supported image (judged from its
+  first bytes) or fails to decode, and an ignored `Range`, are served like a
+  plain fetch, chunk by chunk.
 
 ## Per-database resource quotas
 
@@ -1416,13 +1452,13 @@ a shared instance.
   keep the reading current — both are fire-and-forget, never block the client
   or the committer turn, and only re-measure + write the cache (never a
   document write); the warmer skips its tick entirely when no storage cap is
-  configured (default off), but it always heartbeats the replica's local
-  subscription count into the shared `rtdb.sub_registry` table (per-instance
-  rows keyed by `instance_id`, GC'd past a staleness cutoff) — that registry
-  is what makes the subscription cap db-global under `RTDB_MULTI_INSTANCE`:
-  each check sums the other instances' fresh rows, and the publish runs
-  before the check so a replica pinned at the cap still refreshes its
-  heartbeat instead of aging out of the others' sums. The `upload_handler`
+  configured (default off). Under `RTDB_MULTI_INSTANCE` one task per process
+  (`SubHeartbeat::run`), not the warmer, rewrites this replica's
+  `rtdb.sub_registry` row for every database with a subscription shard, owner or
+  not and zero counts included, at least every 60 s; it garbage-collects once per
+  pass and deletes the instance's rows on a clean stop. A killed replica's rows
+  count until the 180 s stale window passes. That registry is what makes the
+  subscription cap db-global: each check sums the other instances' fresh rows. The `upload_handler`
   path uses `current_usage` (TTL-bounded, measure-on-miss) for the exact
   `used + blob > cap` figure
   since it is per-HTTP-request, not the serialized committer. That baseline only
@@ -1505,7 +1541,9 @@ frames answer `FORBIDDEN` ("presence not enabled").
 Under `RTDB_MULTI_INSTANCE` each replica republishes its **full** local
 membership for a room on `rtdb_presence` at a configured cadence. A full
 snapshot rather than a delta, because a snapshot is idempotent and needs no
-reconciliation, and rooms are capped small enough for it to stay cheap.
+reconciliation, and rooms are capped small enough for it to stay cheap. A
+snapshot of 7500 bytes or more is split into parts sent by one statement, and the
+listener ingests only a complete message.
 
 Client-facing broadcasts are incremental for connections that negotiated
 protocol version 3 or newer: after a connection's first full `PresenceSnapshot`
@@ -1697,6 +1735,8 @@ directive records the previous owner before it runs and the post-images are
 read back from the final tables. A schema restore logs a delete per live row of
 each table it drops (`change_log::insert_table_deletes`, one `INSERT … SELECT`
 ahead of the `DROP TABLE`).
+A WebSocket feed that has read the log to its head advances its cursor to the
+head, so a trim cannot expire a connected quiet feed.
 A page read is bounded by bytes as well as rows (`change_log::PAGE_BYTES`;
 `ws_feed` passes its frame budget). The query walks the candidate seqs one at a
 time and stops at the bound, so rows past the cut are neither detoasted nor
@@ -1905,6 +1945,9 @@ write-set listener re-fans-out its subscriptions, the config listener reloads
 the hot row, the schema listener drops the whole `SchemaCache` (which also
 carries a 300 s TTL as a backstop), and the op-feed, presence and forward
 listeners only log, because their loss is bounded elsewhere or best-effort.
+A `LISTEN` connection quiet for 15 s is probed with `SELECT 1` (5 s timeout), so
+one that goes silent without a close is noticed within about 20 s and
+reconnected.
 `rtdb_listener_reconnects_total{listener}` counts reconnects per listener and
 `rtdb_listener_connected{listener}` reports whether each holds a live connection
 (see Degradation watchdogs). The `CorsLayer` is built once but its

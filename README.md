@@ -34,6 +34,7 @@
 * [Make targets](#make-targets)
    * [Verification gates](#verification-gates)
 * [Graceful shutdown](#graceful-shutdown)
+* [Request timeouts](#request-timeouts)
 * [Multi-instance](#multi-instance)
 * [Known MVP limitations](#known-mvp-limitations)
 * [Clients](#clients)
@@ -286,7 +287,7 @@ JSON request bodies over the 2 MiB cap answer `413 PAYLOAD_TOO_LARGE` naming the
 | `POST /api/schedule/{id}/{cancel,pause,resume}` | Bearer token | Cancels, pauses, or resumes a scheduled job. For a table-scoped token the job's stored transaction must lie inside the token's live allowlist (`403 FORBIDDEN` otherwise); the WebSocket twins follow the same rule. |
 | `POST /api/schedules` | Bearer token | Lists scheduled jobs for a database (`ScheduleInfo[]`). A table-scoped token sees only jobs whose every step targets a table on its allowlist, on HTTP and the WebSocket twin alike. |
 | `POST /api/bulk/delete` | Bearer token | Starts a background bulk delete: freezes the `filter`'s matching ids in a read-only serialized turn (cap 100k, over-cap is `400` "narrow the filter"), then deletes them in 500-row chunks across committer turns so interactive writes interleave and subscribers see progressive updates. Returns `{opId, matched, state:"running"}` immediately. |
-| `GET /api/bulk/{id}?db=` | Bearer token | Polls a bulk op: `{id, state: "running"\|"complete"\|"failed", matched, deleted, error?}` (`error` present only on `failed`). The op registry is per-instance — a server restart loses running ops (rows remain; re-submitting is safe since deletes are idempotent). |
+| `GET /api/bulk/{id}?db=` | Bearer token | Polls a bulk op: `{id, state: "running"\|"complete"\|"failed", matched, deleted, error?}` (`error` present only on `failed`). The op registry is per-instance — a server restart loses running ops (rows remain; re-submitting is safe since deletes are idempotent). Under multi-instance the op lives on the replica that accepted the `POST`, so the poll must reach that replica (any other answers `404`). |
 | `POST /api/workflows` | Bearer token | Starts a durable workflow run from a `WorkflowSpec` (FM-29); returns `{id}`. See [Durable workflows](#durable-workflows). |
 | `POST /api/workflows/list` | Bearer token | Lists workflow runs for a database (`WorkflowInfo[]`, newest first; optional `status` filter). A table-scoped token sees only runs whose every step targets a table on its allowlist, on HTTP and the WebSocket twin alike. A run parked on an `awaitSignal` step without `timeoutMs` reports `sleepUntil` as `9223372036854775807` (`i64::MAX`), meaning no sleep is scheduled. |
 | `POST /api/workflows/{id}/cancel` | Bearer token | Cancels a non-terminal run → `{"cancelled": bool}` (`false` = unknown or already terminal — a no-op, not an error; the admin twin answers `{"ok": bool}`). For a table-scoped token the run's spec must lie inside the token's live allowlist (`403 FORBIDDEN` otherwise); the WebSocket twin follows the same rule. |
@@ -397,7 +398,7 @@ the op feed, audit, and webhooks all fire under the same single-writer
 invariant as `handle_mutate`. `renameTable` rewrites machine-token table allowlists and [insert rules](#insert-rules) from the old name to the new one, and `renameField` carries a rule's `field` along. `dropTable` removes the dropped name and its rule, and revokes tokens whose allowlists become empty; a schema restore that drops a table does the same. `renameTable` also renames the table's indexes, and every migrate, restore and schema-changing push repairs index names left stale by earlier releases, and drops an undeclared `i_`/`tg_` index only if it holds a name a declared index needs, or is a unique index over indexed fields (a constraint the schema no longer has). Other undeclared indexes stay and are logged at warn level. A batch whose intermediate step would give two tables' indexes one physical name is a `400`. A rename onto a name that differs only in case from another table or field is a `400`. `changeType` takes a closed `cast`
 (`toString`/`toNumber`/`toInt64`/`toBoolean`); the optional `default`
 substitutes for un-coercible rows (without it one bad value rolls the whole
-migrate back atomically). An optional source requires an optional target, and explicit nulls stay null. A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. Spec:
+migrate back atomically). An optional source requires an optional target, and explicit nulls stay null. The coerced value and the `default` must satisfy the target type. `renameField` is refused with `400` when any document, soft-deleted ones included, still holds a key with the new name (a schema restore keeps undeclared data): declare that field with its old type, drop it with `dropField`, then rename. `dropField` refuses a field that an index names, in its fields, its vector `filterFields` or its `where` predicate, until that index is dropped. A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. Spec:
 [`docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md`](docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md).
 
 A field type object with a scalar tag (`string`, `number`, `boolean`, `null`, `int64`, `bytes`, `any`) rejects every key but `type` at push and preview (`BAD_REQUEST` naming the key), so `{"type":"int64","optional":true}` is an error: write `{"type":"optional","inner":{"type":"int64"}}`.
@@ -469,6 +470,12 @@ document and nothing changes. Where an indexed column's type differs, the table'
 rebuilt from the documents, which takes time on a large table.
 Migrate data-transforms
 (`renameField`/`changeType`/…) applied after the captured snapshot are not rewound.
+The values of a removed field stay in the documents. A push that declares the
+field again on that table checks them and answers `400` naming the table, field
+and document when one does not fit: declare the field with its old type first,
+then use a migrate `changeType` or `dropField`. Removing `softDelete` from a
+table (push, import or restore) is refused with `SCHEMA_VIOLATION` while it holds
+deleted rows: undelete them, or let the ttl reaper remove them.
 
 ### Admin: dashboard operator surface
 
@@ -519,7 +526,7 @@ Migrate data-transforms
 | `DELETE /admin/backups/{name}` | Bearer admin key | Deletes a dump file. |
 | `POST /admin/restore` | Bearer admin key | Restores a dump into a fresh `rtdb_restored_<stamp>` Postgres DB via `pg_restore --no-owner --no-privileges`. Body `{ name, confirm }`, `confirm` = name. The live `rtdb` DB is never touched (single-writer invariant intact). |
 | `GET /admin/export-db?db=` | Bearer admin key | Snapshot export: schema line + one JSONL doc line per document. Streams (per-table server-side cursor; bounded server memory). Pages are independent queries — under concurrent writes the export can mix per-table time points; quiesce the database for a consistent point-in-time copy. |
-| `POST /admin/import-db?db=` | Bearer admin key | Snapshot import: applies the schema line, replays each doc with original id/timestamp/version. The request body is consumed line-by-line — bounded server memory, no request size cap. A transport-interrupted body (declared-length/chunked framing violation) aborts and rolls back; a cleanly terminated body at a record boundary is indistinguishable from a complete snapshot without an out-of-band length/hash contract, so validate against one for authoritative restores. The schema and the documents commit in one transaction, so a failed import leaves the database as it was. A table the schema line alters stays locked, for reads too, until the import ends. A body that sends nothing for 60 s is `400 BAD_REQUEST` and rolls back; the import as a whole has no time limit. A [quiesced](#per-database-quiescence-cutover) database is `409 READ_ONLY`, also when the quiesce lands while the body streams. Requires an empty target — importing into a database that already holds documents is `409 CONFLICT` (clone-db and restore always target fresh databases). Held to the per-db table and storage caps: a schema over `maxTablesPerDb` is `507 QUOTA_EXCEEDED` before any table is created, and documents that would take the target to `maxStorageBytesPerDb` or past it are `507` with nothing committed. |
+| `POST /admin/import-db?db=` | Bearer admin key | Snapshot import: applies the schema line, replays each doc with original id/timestamp/version. The request body is consumed line-by-line — bounded server memory, no request size cap. A transport-interrupted body (declared-length/chunked framing violation) aborts and rolls back; a cleanly terminated body at a record boundary is indistinguishable from a complete snapshot without an out-of-band length/hash contract, so validate against one for authoritative restores. The schema and the documents commit in one transaction, so a failed import leaves the database as it was. The whole body is received before any table is altered or locked; a table the schema line alters is locked while the schema change and the documents are applied. If the schema changes or documents are written while the body streams, the import is `409 CONFLICT`. A body that sends nothing for 60 s is `400 BAD_REQUEST` and rolls back; the import as a whole has no time limit. A [quiesced](#per-database-quiescence-cutover) database is `409 READ_ONLY`, also when the quiesce lands while the body streams. Requires an empty target — importing into a database that already holds documents is `409 CONFLICT` (clone-db and restore always target fresh databases). Held to the per-db table and storage caps: a schema over `maxTablesPerDb` is `507 QUOTA_EXCEEDED` before any table is created, and documents that would take the target to `maxStorageBytesPerDb` or past it are `507` with nothing committed. |
 | `POST /admin/merge-users` | Bearer admin key | Runs the anon→real account merge synchronously and returns the full report. Body `{ anonUserId, realUserId, confirm }`, `confirm` must equal `realUserId`; 404 when the anon row does not exist. Operator escape hatch (crash-window cleanup, manual consolidation) — the OAuth callback merges automatically on sign-in. A quiesced database holding any of the anonymous user's rows or blobs makes the merge answer `READ_ONLY` and keeps the anonymous user; run it again after releasing the quiesce. |
 
 #### Per-database quiescence (cutover)
@@ -856,7 +863,7 @@ behind a proxy or runs as more than one replica.
 | `RTDB_FORWARD_TIMEOUT_MS` | `5000` | How long a non-owner waits for the lease owner's reply before attempting takeover. Clamped to a 100 ms floor. |
 | `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. Under `RTDB_MULTI_INSTANCE`, ownership leases and listeners add to this; see [Connection budget](#connection-budget). Must be `>= 1`; `0` fails boot with a named error. |
 | `RTDB_ADMIN_EMAILS` | empty | Comma-separated emails seeded into `rtdb_auth.admins` at startup, so an OAuth login can reach the dashboard before any admin exists. |
-| `RTDB_BACKUP_ENABLED` | `false` | Enables scheduled `pg_dump` backups. Paired with `RTDB_BACKUP_CRON` (default daily at 03:00 UTC), `RTDB_BACKUP_DIR`, and `RTDB_BACKUP_RETENTION` (default `7` dumps kept). The cron is validated at boot while enabled: a malformed expression, or one with no future fire time, fails startup naming the variable. Defaults and semantics live in `server/src/config/`. |
+| `RTDB_BACKUP_ENABLED` | `false` | Enables scheduled `pg_dump` backups. Paired with `RTDB_BACKUP_CRON` (default daily at 03:00 UTC), `RTDB_BACKUP_DIR`, and `RTDB_BACKUP_RETENTION` (default `7` dumps kept). The cron is validated at boot while enabled: a malformed expression, or one with no future fire time, fails startup naming the variable. Defaults and semantics live in `server/src/config/`. `RTDB_BACKUP_RETENTION=0` keeps every dump. |
 | `RTDB_SHUTDOWN_DRAIN_MS` | `30000` | Upper bound in milliseconds on the graceful-shutdown drain; `0` waits forever (the behavior before this knob existed). See [Graceful shutdown](#graceful-shutdown). |
 
 
@@ -922,11 +929,11 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `RATE_LIMITED`        | 429         | Per-token or per-db rate limit hit (HTTP and WS frames). Carries `retryAfter`. The WS connection stays open for this error; the separate per-connection frame-rate limit below closes it instead. |
 | `INTERNAL`            | 500         | Unexpected server error (generic message; detail logged via `tracing`). |
 | `CURSOR_EXPIRED`      | 410         | Change-feed cursor older than the retention window or ahead of the log; omit `since`, snapshot, resume from `head` (see [Change feed](#change-feed)). |
-| `QUOTA_EXCEEDED`      | 507         | Per-database resource cap hit (tables / storage bytes / concurrent subscriptions — ENH-011). |
+| `QUOTA_EXCEEDED`      | 507         | Per-database resource cap hit (tables / storage bytes / concurrent subscriptions — ENH-011). A keyed retry (same `idempotencyKey`) of a write that already committed still replays its stored result, even over the cap. |
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`; client-plane document writes are rejected until it is unfrozen) or [quiesced](#per-database-quiescence-cutover) (writes are rejected until `DELETE /admin/db/{db}/quiesce` with the `x-rtdb-quiesce-generation` header). |
 | `IDEMPOTENCY_MISMATCH` | 409        | An `idempotencyKey` was reused with a DIFFERENT payload: the dedup row's request fingerprint does not match this request, so replaying would answer the wrong mutation. The message names the key (escaped, truncated to 64 characters) and carries no token identity. Numerically equal JSON numbers (`1` and `1.0`) count as the same payload. The fix is a NEW key (or re-checking what was sent under the old one), not a retry. |
 | `NOT_CONFIGURED`      | 503         | An optional integration is configured off — today an OAuth provider with no credentials (`GET /auth/{provider}/begin`). A server-state condition, not a fault: configure the provider, or do not offer that login. |
-| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`). Two login answers use it where nothing was written: `GET /auth/{provider}/begin` when the server is at its cap of live pending login states, and the login callback when the identity provider is unreachable, times out, or answers 5xx. The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. |
+| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`). Two login answers use it where nothing was written: `GET /auth/{provider}/begin` when the server is at its cap of live pending login states, and the login callback when the identity provider is unreachable, times out, or answers 5xx. The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. A write also answers it with `the outcome is unknown` when the database connection failed during commit, or the commit did not finish within the 75 s write bound. |
 
 ## Wire protocol
 
@@ -948,18 +955,18 @@ accompany `search`/`vectorSearch`/`hybridSearch` (see
 | `first` | Sugar over `take(1)`. |
 | `unique` | Returns the single matching document, or null when none matches, and answers `PRECONDITION_FAILED` (409) when more than one matches. |
 | `search` | Ranks by `ts_rank` over a generated tsvector — see [Search modes](#search-modes). |
-| `vectorSearch` | Ranks by the index's declared metric distance over a write-maintained pgvector column (also accepting an optional full `filter`). |
-| `hybridSearch` | Fuses the full-text (`ts_rank`) and `vectorSearch` rankings for the same table into one list via Reciprocal Rank Fusion. |
+| `vectorSearch` | Ranks by the index's declared metric distance over a write-maintained pgvector column (also accepting an optional full `filter`). A very selective filter can end at pgvector's `hnsw.max_scan_tuples` and return fewer than `limit` rows. |
+| `hybridSearch` | Fuses the full-text (`ts_rank`) and `vectorSearch` rankings for the same table into one list via Reciprocal Rank Fusion. `search` and `hybridSearch` query text must be non-empty, at most 4096 bytes and free of NUL. |
 | `paginate` | Opaque-cursor keyset pagination. |
-| `distinct` | Returns the unique values of the index field after the `eq` prefix (ascending; NULLs included, sorted last). |
+| `distinct` | Returns the unique values of the index field after the `eq` prefix (ascending; NULLs included, sorted last). `int64` values are ordered as numbers and returned as decimal strings. |
 | `aggregate` | Runs a scalar `sum`/`min`/`max`/`avg`/`count`, optionally grouped — see [Aggregates](#aggregates). |
 
 #### Index clauses
 
 - `index` prefix binds; range predicates (`gt`/`gte`/`lt`/`lte`) follow the `eq` prefix. Each range bound takes a single value, not the array used by `eq`. Type errors name the offending bound.
 - `order: "asc"|"desc"`; `take` is capped at 4096; `unique` returns the single matching document, or null when none matches, and answers `PRECONDITION_FAILED` (409) when more than one matches.
-- Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`).
-- `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL.
+- Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`). A vector index takes at most 2000 dimensions, a non-unique btree index 31 fields, and a unique btree index or `trgm` search index 32. An index `where` may name only declared fields. Naming a vector index in `index` is `BAD_REQUEST`.
+- `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL. A filter holds at most 60000 values in total, beside the 1000-value `in` limit. On `any`, `union` and other non-scalar fields `eq`/`neq`/`in` compare by JSON kind.
 
 #### Search modes
 
@@ -1089,6 +1096,11 @@ client re-scheduling (server-side sweeps: archive done rows older than 7 days,
 expire claim leases). The op is by-query-only — read/query filters, `authorize`
 predicates, partial-index `where` predicates, and computed `case` whens reject
 it — and requires a declared `number`/`int64` field with `ms ≥ 0`.
+
+A live query that starts to fail (for example a `unique` query that now matches
+several documents, or one whose index a migration removed) ends with
+`subscribeErr`; subscribe again once the cause is fixed. Server-side failures
+that can pass (`OVERLOADED`, `INTERNAL`) are retried instead.
 
 ### WebSocket example: subscribe, then mutate
 
@@ -1456,7 +1468,9 @@ subscriptions fire on schedule-driven writes too). Delivery is **at-least-once**
 apps should write idempotent scheduled transactions. A one-shot catches up if past
 due; a cron or interval job **skips** missed windows with no backfill (each fire
 re-arms from its actual fire time, and `resume` shifts the next fire one full
-interval/expression step from the resume). Each job's lifecycle is
+interval/expression step from the resume). A transient fault (`OVERLOADED`, an
+unreadable schema or quota) returns a claimed job or workflow step to `pending`
+and retries it after 5 s without spending a workflow attempt. Each job's lifecycle is
 managed with `cancel` / `pause` / `resume` and listed via `listSchedules`.
 
 #### External jobs (app-worker claims with fencing tokens)
@@ -1926,7 +1940,9 @@ Per type:
 - `string` accepts `minLength`/`maxLength` (inclusive, counted in Unicode
   scalar values) and `pattern` — an **unanchored** regex search (`is_match` /
   `RegExp.test` semantics; declare `^…$` anchors in the pattern itself when
-  you want a full match).
+  you want a full match). The server uses the Rust regex crate; the in-memory
+  engines use their host regex library, where Unicode classes (such as `\w`) and
+  inline flags (such as `(?i)`) can differ.
 
 `Optional` fields check their non-null values; `null` and absent keys never
 violate. Push-time validation rejects a **misapplied** constraint (e.g. `min`
@@ -2213,7 +2229,7 @@ name.
 ## Graceful shutdown
 
 The server exits cleanly on `SIGINT` or `SIGTERM`: it stops accepting new connections and
-lets in-flight requests finish (via `axum::serve(...).with_graceful_shutdown(...)`) before
+lets in-flight requests finish (via the server's own HTTP/1.1 serve loop, `server/src/serve.rs`) before
 the process stops.
 
 What the drain waits for is any connection whose response is still in flight — most
@@ -2229,6 +2245,16 @@ Docker's SIGTERM→SIGKILL window was the only backstop. The bundled
 `docker-compose.yml` sets `stop_grace_period: 45s` so the bound can actually elapse
 there; any other deploy recipe needs a container grace period larger than the drain
 bound (plus the ~10 s of bounded cleanup) or Docker's 10 s default SIGKILL wins.
+
+## Request timeouts
+
+A connection has 120 s to deliver a complete request head. This also closes a
+keep-alive connection that stays idle that long, so keep a proxy's or client's
+idle pool below it (cloudflared and reqwest use 90 s). A request body may pause
+at most 90 s between two chunks; streamed uploads and imports keep their own
+60 s idle bound. Neither limits the total time of a request, and neither applies
+to an open WebSocket or to a response being downloaded. The bounds are not
+configurable.
 
 ## Multi-instance
 

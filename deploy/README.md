@@ -27,6 +27,7 @@ VPS and no reverse proxy is needed — TLS is terminated at Cloudflare's edge.
 - [Tracing (OpenTelemetry / OTLP, ENH-018)](#tracing-opentelemetry--otlp-enh-018)
 - [Secrets (`/docker/par-rt-db/.env`, not committed)](#secrets-dockerpar-rt-dbenv-not-committed)
 - [Rate limiting behind the tunnel](#rate-limiting-behind-the-tunnel)
+- [Request timeouts](#request-timeouts)
 - [Dashboard / SPA](#dashboard--spa)
 - [Admin bootstrap (after first deploy)](#admin-bootstrap-after-first-deploy)
 - [Hot config beats env](#hot-config-beats-env)
@@ -897,6 +898,14 @@ this design, and the server logs a `WARN` at boot for either:
   caller that rotates the headers; behind a tunnel every user shares the
   tunnel's peer address, so that bucket is an aggregate ceiling. The server
   warns at boot while `RTDB_TRUSTED_PROXY_CIDRS` is empty.
+
+## Request timeouts
+
+A connection has 120 s to deliver a complete request head; this also closes a
+keep-alive connection that stays idle that long, so keep a proxy's idle pool
+below it (cloudflared uses 90 s). A request body may pause at most 90 s between
+two chunks. Neither bound applies to an open WebSocket, and neither is
+configurable.
 
 ## Dashboard / SPA
 
