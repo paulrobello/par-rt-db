@@ -3166,3 +3166,26 @@ async fn admin_stream_answers_pings_and_close() -> anyhow::Result<()> {
     expect_close_handshake(ws).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn admin_stream_ping_flood_is_closed() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let mut ws = admin_stream(addr).await;
+    for _ in 0..201 {
+        ws.send(Message::Ping(Vec::new().into())).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match ws.next().await.expect("stream ended").expect("frame ok") {
+                Message::Close(Some(frame)) => break assert_eq!(u16::from(frame.code), 4400),
+                Message::Pong(_) | Message::Text(_) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the flood was never refused");
+    Ok(())
+}

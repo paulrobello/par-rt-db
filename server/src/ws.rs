@@ -477,7 +477,7 @@ impl FrameRecvExt for mpsc::Receiver<OutboundFrame> {
 const CLOSE_AUTH_FAILED: u16 = 4401;
 /// WS close code for any other protocol violation (oversized/malformed
 /// frame, rate limit exceeded, out-of-order message).
-const CLOSE_PROTOCOL_VIOLATION: u16 = 4400;
+pub(crate) const CLOSE_PROTOCOL_VIOLATION: u16 = 4400;
 
 /// WS close code for a graceful server shutdown (RT-038): the standard
 /// `1001 Going Away`, so clients distinguish a deliberate restart from an
@@ -541,7 +541,7 @@ async fn ws_upgrade(
 /// `handle_text_frame`). Sliding, not tumbling: a fixed window that resets on
 /// a boundary admitted ~400 messages in under a second when a client burst
 /// on both sides of it (RT-042), twice the rate the README promises.
-struct ConnRateLimiter {
+pub(crate) struct ConnRateLimiter {
     /// Arrival time of each counted message still inside the window, oldest
     /// first. Bounded by `RATE_LIMIT_MAX`: a message that finds the window
     /// full is refused without being recorded.
@@ -549,7 +549,7 @@ struct ConnRateLimiter {
 }
 
 impl ConnRateLimiter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             arrivals: VecDeque::new(),
         }
@@ -557,7 +557,7 @@ impl ConnRateLimiter {
 
     /// Records one message received at `now` and returns whether it pushed
     /// the connection over the limit.
-    fn hit(&mut self, now: Instant) -> bool {
+    pub(crate) fn hit(&mut self, now: Instant) -> bool {
         while self
             .arrivals
             .front()

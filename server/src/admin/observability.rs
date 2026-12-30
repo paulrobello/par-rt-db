@@ -320,6 +320,8 @@ async fn run_admin_stream(
         }
     }
     let mut rx = state.realtime.op_feed.subscribe();
+    // Each inbound Ping queues a Pong, so input is rate limited like `/sync`.
+    let mut rate_limiter = crate::ws::ConnRateLimiter::new();
     let mut gauge_tick = tokio::time::interval(GAUGE_TICK);
     gauge_tick.tick().await; // skip immediate
     loop {
@@ -331,7 +333,17 @@ async fn run_admin_stream(
                     crate::ws::flush_close_reply(&mut socket).await;
                     break;
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => {
+                    if rate_limiter.hit(tokio::time::Instant::now()) {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: crate::ws::CLOSE_PROTOCOL_VIOLATION,
+                                reason: "rate limit exceeded".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
                 Some(Err(_)) | None => break,
             },
             ev = rx.recv() => {
