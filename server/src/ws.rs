@@ -1366,6 +1366,19 @@ async fn check_rate_limit_mutate(
     }
 }
 
+/// Answers a refused `Subscribe`. `subscribeErr` ends a queryId, so the
+/// subscription it was meant to replace goes first.
+async fn refuse_subscribe(fctx: &FrameCtx<'_>, query_id: String, error: RtDbError) {
+    fctx.state
+        .realtime
+        .subs
+        .remove(fctx.db, fctx.conn_id, &query_id)
+        .await;
+    let _ = fctx
+        .out_tx
+        .send(ServerMessage::SubscribeErr { query_id, error });
+}
+
 /// `Subscribe` arm: re-run [`authorize_op`] (SEC-004), check the RPM limiter,
 /// then register the subscription via the committer. The initial-query
 /// duration is timed end to end (channel enqueue → committer queue →
@@ -1387,7 +1400,7 @@ async fn handle_subscribe(
     let (principal_ctx, _admin) = match authorize_or_close(fctx).await {
         AuthzOutcome::Ok(ctx, admin) => (*ctx, admin),
         AuthzOutcome::Reply(error) => {
-            let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
+            refuse_subscribe(fctx, query_id, error).await;
             return false;
         }
         AuthzOutcome::Closed => return true,
@@ -1399,10 +1412,7 @@ async fn handle_subscribe(
             .bind_principal(fctx.conn_id, principal)
             .await;
         if let Err(retry_after_secs) = check_rate_limit(state, principal, db).await {
-            let _ = out_tx.send(ServerMessage::SubscribeErr {
-                query_id,
-                error: RtDbError::rate_limited(retry_after_secs),
-            });
+            refuse_subscribe(fctx, query_id, RtDbError::rate_limited(retry_after_secs)).await;
             return false;
         }
         let t = Instant::now();
@@ -1424,9 +1434,7 @@ async fn handle_subscribe(
                 state.runtime.metrics.record_subscribe_duration(elapsed_us);
                 state.runtime.metrics.record_query();
             }
-            Err(error) => {
-                let _ = out_tx.send(ServerMessage::SubscribeErr { query_id, error });
-            }
+            Err(error) => refuse_subscribe(fctx, query_id, error).await,
         }
     }
     false
@@ -1449,6 +1457,7 @@ async fn handle_feed_subscribe(
         Err(error) => Err(error),
     };
     if let Err(error) = gate {
+        ws_feed::unsubscribe(fctx.feeds, &feed_id).await;
         let _ = fctx.out_tx.send(ServerMessage::FeedErr { feed_id, error });
         return false;
     }

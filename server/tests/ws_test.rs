@@ -2888,3 +2888,200 @@ async fn open_sockets_are_promoted_by_an_anonymous_merge() -> anyhow::Result<()>
     recv_until(&mut idle, |m| shows_notes(m, &real, &["d1", "d2"])).await;
     Ok(())
 }
+
+/// Subscribes `marker`, a second live query that the same write changes.
+async fn subscribe_marker(ws: &mut WsStream, query: Value) {
+    send_json(
+        ws,
+        json!({"type": "subscribe", "queryId": "marker", "query": query}),
+    )
+    .await;
+    assert_eq!(recv_json(ws).await["queryId"], json!("marker"));
+}
+
+/// After a write: waits for the marker's push, so the fan-out pass has run,
+/// then expects no push for `q1` up to the pong.
+async fn expect_only_the_marker_pushed(ws: &mut WsStream) {
+    let mut marker = false;
+    let mut pinged = false;
+    loop {
+        let msg = recv_json(ws).await;
+        assert_ne!(msg["queryId"], json!("q1"), "the replaced query pushed");
+        marker |= msg["queryId"] == json!("marker");
+        if marker && !pinged {
+            send_json(ws, json!({"type": "ping"})).await;
+            pinged = true;
+        }
+        if msg["type"] == json!("pong") {
+            break;
+        }
+    }
+}
+
+/// Sends `query` under the live queryId `q1`, expects it to be refused with
+/// `code`, then writes and expects the replaced query to stay silent.
+async fn expect_refusal_ends_q1(
+    addr: SocketAddr,
+    writer: &str,
+    db: &str,
+    ws: &mut WsStream,
+    query: Value,
+    code: &str,
+) {
+    send_json(
+        ws,
+        json!({"type": "subscribe", "queryId": "q1", "query": query}),
+    )
+    .await;
+    let msg = recv_json(ws).await;
+    assert_eq!(msg["type"], json!("subscribeErr"), "{msg}");
+    assert_eq!(msg["error"]["code"], json!(code), "{msg}");
+    write_via_second_client(addr, writer, db, "after-refusal").await;
+    expect_only_the_marker_pushed(ws).await;
+}
+
+// r2-txn-subs-02: a refused re-subscribe ends the subscription it replaces.
+#[tokio::test]
+async fn refused_resubscribe_with_a_bad_query_ends_the_old_subscription() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    subscribe_work_items(&mut ws).await;
+    subscribe_marker(&mut ws, json!({"table": "workItems"})).await;
+
+    let bad = json!({"table": "workItems", "index": "no_such_index", "eq": ["x"]});
+    expect_refusal_ends_q1(addr, &token, db.as_str(), &mut ws, bad, "BAD_REQUEST").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_resubscribe_over_the_rate_limit_ends_the_old_subscription() -> anyhow::Result<()> {
+    let state = test_state_with_rate_limits(2, 0).await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    // The writer needs its own bucket.
+    let writer = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    subscribe_work_items(&mut ws).await;
+    subscribe_marker(&mut ws, json!({"table": "workItems"})).await;
+
+    let query = json!({"table": "workItems"});
+    expect_refusal_ends_q1(addr, &writer, db.as_str(), &mut ws, query, "RATE_LIMITED").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_resubscribe_with_a_too_large_result_ends_the_old_subscription()
+-> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q1",
+               "query": {"table": "workItems", "index": "by_status", "eq": ["done"]}}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("queryUpdate"));
+    let done = json!({"table": "workItems", "index": "by_status", "eq": ["done"], "count": true});
+    subscribe_marker(&mut ws, done).await;
+    // 17 MB of backlog rows: over the live-result ceiling for the replacement.
+    let writer_id = "0".repeat(32);
+    for _ in 0..34 {
+        let docs: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({"projectId": writer_id, "title": "x".repeat(50_000),
+                       "status": "backlog", "order": i, "completedAt": null})
+            })
+            .collect();
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/mutate"))
+            .bearer_auth(&token)
+            .json(&json!({"db": db.as_str(), "txn": {"steps": [
+                {"op": "insertMany", "table": "workItems", "docs": docs}
+            ]}}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    send_json(
+        &mut ws,
+        json!({"type": "subscribe", "queryId": "q1", "query": {"table": "workItems"}}),
+    )
+    .await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(
+        msg["error"]["code"],
+        json!("PAYLOAD_TOO_LARGE"),
+        "{}",
+        msg["type"]
+    );
+    // A row the replaced query would push.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/mutate"))
+        .bearer_auth(&token)
+        .json(&json!({"db": db.as_str(), "txn": {"steps": [
+            {"op": "insert", "table": "workItems", "doc": {"projectId": writer_id,
+             "title": "t", "status": "done", "order": 1, "completedAt": null}}
+        ]}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    expect_only_the_marker_pushed(&mut ws).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_feed_resubscribe_ends_the_old_feed() -> anyhow::Result<()> {
+    let state = test_state_with_rate_limits(1, 0).await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    // One request per token per minute, so every request gets its own token.
+    let mut tokens = Vec::new();
+    for _ in 0..5 {
+        tokens.push(mint_token(addr, &db).await);
+    }
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &tokens[0], db.as_str()).await;
+    let subscribe = json!({"type": "feedSubscribe", "feedId": "f1", "tables": ["workItems"]});
+    send_json(&mut ws, subscribe.clone()).await;
+    // The live feed delivers its confirmation, so a refusal has something to end.
+    assert_eq!(recv_json(&mut ws).await["type"], json!("feedEvents"));
+
+    send_json(&mut ws, subscribe).await;
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("feedErr"), "{msg}");
+    assert_eq!(msg["error"]["code"], json!("RATE_LIMITED"));
+
+    // A feed on another connection marks that a write reached the feeds.
+    let mut marker = ws_connect(addr).await;
+    auth(&mut marker, &tokens[1], db.as_str()).await;
+    let marker_feed = json!({"type": "feedSubscribe", "feedId": "m", "tables": ["workItems"]});
+    send_json(&mut marker, marker_feed).await;
+    for writer in &tokens[2..4] {
+        write_via_second_client(addr, writer, db.as_str(), "after").await;
+        loop {
+            let msg = recv_json(&mut marker).await;
+            if msg["ops"].as_array().is_some_and(|ops| !ops.is_empty()) {
+                break;
+            }
+        }
+    }
+    send_json(&mut ws, json!({"type": "ping"})).await;
+    let next = recv_json(&mut ws).await;
+    assert_eq!(
+        next["type"],
+        json!("pong"),
+        "the old feed delivered: {next}"
+    );
+    Ok(())
+}
