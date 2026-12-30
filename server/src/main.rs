@@ -21,6 +21,20 @@ async fn stop_statements_of_gone_clients(conn: &mut sqlx::PgConnection) {
     }
 }
 
+/// Once a minute, for the process lifetime. Replicas may all run it.
+async fn sweep_expired_share_grants(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    interval.tick().await; // skip the immediate first tick
+    loop {
+        interval.tick().await;
+        match rtdb_server::http_api::sweep_expired_grants(&pool).await {
+            Ok(n) if n > 0 => tracing::debug!(expired = n, "share grant sweep: pruned rows"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "share grant sweep failed"),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Config is parsed BEFORE the tracing subscriber is installed so the
@@ -168,6 +182,17 @@ async fn main() {
                         }
                     }
                 } => {}
+            }
+        }));
+    }
+
+    if config.storage.share_grants_enabled {
+        let sweep = sweep_expired_share_grants(pool.clone());
+        let token = main_shutdown_token.clone();
+        main_bg_handles.push(tokio::spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = sweep => {}
             }
         }));
     }

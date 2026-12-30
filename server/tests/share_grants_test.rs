@@ -979,3 +979,29 @@ async fn read_only_token_can_neither_mint_nor_revoke() -> anyhow::Result<()> {
     assert_eq!(grant_count(&state, &db).await, 1, "the grant stays");
     Ok(())
 }
+
+#[tokio::test]
+async fn sweep_removes_expired_grants_and_keeps_live_ones() -> anyhow::Result<()> {
+    let state = test_state_with_share_grants().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let token = mint_token(addr, &db).await;
+    let id = insert_project(addr, &db, &token, "sweep").await;
+    let target = json!({"table": "projects", "id": id});
+    mint_grant(addr, &db, &token, target.clone()).await;
+    let old = mint_grant(addr, &db, &token, target).await;
+    let old_hash = db::sha256_hex(old["token"].as_str().expect("token"));
+    sqlx::query("UPDATE rtdb.share_grants SET expires_at = 1 WHERE token_hash = $1")
+        .bind(&old_hash)
+        .execute(&state.pool)
+        .await?;
+
+    rtdb_server::http_api::sweep_expired_grants(&state.pool).await?;
+
+    assert_eq!(
+        grant_count(&state, &db).await,
+        1,
+        "only the live grant stays"
+    );
+    Ok(())
+}
