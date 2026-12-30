@@ -3303,3 +3303,124 @@ async fn duplicate_create_db_answers_conflict() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+// r2-lifecycle-01: a restore whose client goes away still replaces the dump's
+// hot config by the live one. Dropping the request future is what a disconnect
+// does.
+#[tokio::test]
+async fn a_restore_finishes_after_its_request_is_dropped() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    if tokio::process::Command::new("pg_restore")
+        .arg("--version")
+        .output()
+        .await
+        .is_err()
+    {
+        eprintln!("pg client tools not on PATH — skipping");
+        return Ok(());
+    }
+    let mut config = crate::common::test_config();
+    let base = config.database_url.clone();
+    let at = |db: &str| {
+        let mut url = url::Url::parse(&base).expect("database url");
+        url.set_path(db);
+        url.to_string()
+    };
+    // A database of its own as the "live" one: the dump stays small and no
+    // other test changes it.
+    let source = format!("t{}", uuid::Uuid::now_v7().simple());
+    let admin = sqlx::PgPool::connect(&base).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{source}\"")))
+        .execute(&admin)
+        .await?;
+    let mut dbs = rtdb_server::test_databases::TestDatabases::new(&base);
+    dbs.track(&source);
+
+    let dir = tempfile::tempdir()?;
+    config.database_url = at(&source);
+    config.backup.dir = dir.path().to_str().expect("utf-8 path").to_string();
+    let pool = crate::common::connect_and_bootstrap(&config.database_url).await?;
+    let live = |origin: &str| serde_json::json!({"allowedOrigins": [origin]});
+    sqlx::query("INSERT INTO rtdb_config (id, hot) VALUES (1, $1)")
+        .bind(live("https://dump.example"))
+        .execute(&pool)
+        .await?;
+
+    // A dump under a stamp no other test can produce: the target name is
+    // cluster-wide.
+    let random = uuid::Uuid::now_v7().as_u128() as u32;
+    let stamp = format!(
+        "19{:02}0101T{:02}{:02}{:02}Z",
+        random % 100,
+        (random >> 8) % 24,
+        (random >> 16) % 60,
+        (random >> 24) % 60
+    );
+    let name = format!("rtdb-{stamp}.dump");
+    let target = format!("rtdb_restored_{}", stamp.to_ascii_lowercase());
+    let dumped = tokio::process::Command::new("pg_dump")
+        .arg("--format=custom")
+        .arg("--file")
+        .arg(dir.path().join(&name))
+        .arg("--dbname")
+        .arg(&config.database_url)
+        .status()
+        .await?;
+    assert!(dumped.success(), "pg_dump failed");
+    sqlx::query("UPDATE rtdb_config SET hot = $1 WHERE id = 1")
+        .bind(live("https://live.example"))
+        .execute(&pool)
+        .await?;
+
+    // Hold the restore at the step that reads the live row.
+    let locker = sqlx::PgPool::connect(&config.database_url).await?;
+    let mut lock = locker.begin().await?;
+    sqlx::query("LOCK TABLE rtdb_config IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let state = rtdb_server::AppState::new(pool.clone(), config.clone(), crate::common::test_hot());
+    let request = Request::post("/admin/restore")
+        .header("authorization", "Bearer test-admin-key")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"name": name, "confirm": name}).to_string(),
+        ))?;
+    dbs.track(&target);
+    let call = tokio::spawn(rtdb_server::build_router(state).oneshot(request));
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = $1 \
+                   AND wait_event_type = 'Lock' AND query LIKE 'SELECT hot FROM rtdb_config%')";
+    let held = crate::common::wait_until(WAIT, || async {
+        sqlx::query_scalar::<_, bool>(waiting)
+            .bind(&source)
+            .fetch_one(&admin)
+            .await
+            .expect("pg_stat_activity")
+    })
+    .await;
+    assert!(held, "the restore never reached the live row");
+    call.abort();
+    assert!(call.await.expect_err("request aborted").is_cancelled());
+    lock.commit().await?;
+
+    let restored = sqlx::PgPool::connect(&at(&target)).await?;
+    let carried = crate::common::wait_until(WAIT, || async {
+        sqlx::query_scalar::<_, serde_json::Value>("SELECT hot FROM rtdb_config WHERE id = 1")
+            .fetch_optional(&restored)
+            .await
+            .expect("restored rtdb_config")
+            == Some(live("https://live.example"))
+    })
+    .await;
+    assert!(
+        carried,
+        "the dump's hot config is still in the restored database"
+    );
+    restored.close().await;
+    locker.close().await;
+    pool.close().await;
+    Ok(())
+}
