@@ -381,7 +381,7 @@ async fn begin_unknown_mode_still_rejects() -> anyhow::Result<()> {
 // --- CLI login bootstrap (GET /auth/login) -----------------------------------
 
 #[tokio::test]
-async fn login_bootstrap_redirects_and_mints_cookies() -> anyhow::Result<()> {
+async fn login_bootstrap_redirects_and_mints_csrf_cookie() -> anyhow::Result<()> {
     let mock = MockServer::start().await;
     let (_state, addr) = bearer_state(&mock).await;
 
@@ -401,22 +401,26 @@ async fn login_bootstrap_redirects_and_mints_cookies() -> anyhow::Result<()> {
     );
     assert!(location.contains("/login/oauth/authorize"), "{location}");
 
-    // Both begin-shaped cookies are minted in the opening browser, bound to
-    // the state value the login-CSRF gate (and the cookie poll) compares.
+    // The opening browser gets the login-CSRF nonce and no poll cookie: anyone
+    // who knows a pending state can reach this route.
     let set_cookies: Vec<String> = resp
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok().map(str::to_string))
         .collect();
-    for name in ["rtdb-oauth-csrf", "rtdb-oauth-state"] {
-        let cookie = set_cookies
+    let cookie = set_cookies
+        .iter()
+        .find(|c| c.starts_with(&format!("rtdb-oauth-csrf={state_token}")))
+        .expect("bootstrap mints rtdb-oauth-csrf");
+    assert!(cookie.contains("HttpOnly"), "{cookie}");
+    assert!(cookie.contains("SameSite=None"), "{cookie}");
+    assert!(
+        !set_cookies
             .iter()
-            .find(|c| c.starts_with(&format!("{name}={state_token}")))
-            .expect("bootstrap mints {name}");
-        assert!(cookie.contains("HttpOnly"), "{cookie}");
-        assert!(cookie.contains("SameSite=None"), "{cookie}");
-    }
+            .any(|c| c.starts_with("rtdb-oauth-state=")),
+        "bootstrap must not mint the poll cookie: {set_cookies:?}"
+    );
     Ok(())
 }
 

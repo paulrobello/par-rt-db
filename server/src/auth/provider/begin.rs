@@ -62,7 +62,7 @@ struct BeginResponse {
     /// CLI bootstrap entry (`GET /auth/login?state=…`), minted ONLY for
     /// bearer-delivery logins: the URL a human opens in their browser when the
     /// login was initiated by a non-browser client (a CLI). Serving it mints
-    /// the login-CSRF + poll cookies in THAT browser and redirects to the
+    /// the login-CSRF cookie in THAT browser and redirects to the
     /// provider authorize URL — re-establishing the begin-browser binding the
     /// login-CSRF callback gate requires, without the initiating client ever
     /// needing a cookie jar. Absent for default/cookie deliveries (the
@@ -273,14 +273,15 @@ pub(super) async fn provider_begin<P: OAuthProvider>(
     if let Ok(csrf) = crate::auth::cookie::set_oauth_csrf_cookie(&state_token, secure) {
         response.headers_mut().append(SET_COOKIE, csrf);
     }
-    // SEC-121: bind the `/auth/state` poll to the SAME browser. The `state` token
-    // alone transit URLs, edge logs, and the server's TraceLayer — a leaked URL
-    // without this cookie cannot poll for the resulting session token. Unlike the
-    // CSRF cookie (cleared at /callback for one-shot hygiene), this one survives
-    // the callback so the post-callback poll — which is how the parent receives
-    // the token — still carries it. Same value, so an attacker needs the cookie,
-    // not just the URL.
-    if let Ok(state_cookie) = crate::auth::cookie::set_oauth_state_cookie(&state_token, secure) {
+    // SEC-121: bind the `/auth/state` poll to the SAME browser. The `state`
+    // token transits URLs, edge logs, and the server's TraceLayer, so the
+    // cookie carries a keyed MAC of it that only this response hands out.
+    // Unlike the CSRF cookie (cleared at /callback for one-shot hygiene), this
+    // one survives the callback so the post-callback poll, which is how the
+    // parent receives the token, still carries it.
+    let poll_value =
+        crate::auth::cookie::oauth_poll_value(&state.limits.signed_url_key, &state_token);
+    if let Ok(state_cookie) = crate::auth::cookie::set_oauth_state_cookie(&poll_value, secure) {
         response.headers_mut().append(SET_COOKIE, state_cookie);
     }
     response
@@ -295,15 +296,16 @@ pub(super) struct LoginBootstrapParams {
 /// client (a CLI) initiates the login at `/auth/{provider}/begin?mode=bearer`
 /// and receives `{authorizeUrl, loginUrl, state, revokeSecret}` — but the
 /// begin-minted cookies land on the CALLER's response, so the browser that
-/// eventually authorizes carries none of them and the login-CSRF callback
+/// eventually authorizes carries no CSRF nonce and the login-CSRF callback
 /// gate rejects the flow structurally (every time, with
 /// `oauth_login_csrf=true`). This route closes that gap: the human opens
 /// `loginUrl` — never `authorizeUrl` — in their browser; serving it mints the
-/// two cookies in THAT browser and 303-redirects the navigation to the
+/// login-CSRF cookie in THAT browser and 303-redirects the navigation to the
 /// provider authorize URL, so the begin-browser == callback-browser binding
 /// the login-CSRF gate enforces holds again. The initiating CLI polls
 /// `/auth/state` presenting the revoke secret as the
-/// `x-rtdb-oauth-revoke-secret` header (see `auth_state`).
+/// `x-rtdb-oauth-revoke-secret` header (see `auth_state`). No poll cookie is
+/// minted here: anyone who knows `state` can reach this route.
 ///
 /// Binding semantics (documented, accepted risk): whoever learns `state` can
 /// serve this page and thus bind the next authorizing browser to that login —
@@ -388,9 +390,6 @@ pub(super) async fn login_bootstrap(
     let mut response = Redirect::to(&authorize_url).into_response();
     if let Ok(csrf) = crate::auth::cookie::set_oauth_csrf_cookie(&params.state, secure) {
         response.headers_mut().append(SET_COOKIE, csrf);
-    }
-    if let Ok(state_cookie) = crate::auth::cookie::set_oauth_state_cookie(&params.state, secure) {
-        response.headers_mut().append(SET_COOKIE, state_cookie);
     }
     response
 }

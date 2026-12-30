@@ -20,8 +20,8 @@
 //! carries none of the begin-minted cookies and the login-CSRF callback gate
 //! rejects the flow structurally. `GET /auth/login?state=` (the begin
 //! response's `loginUrl`, bearer delivery only) re-establishes the binding:
-//! serving it mints the CSRF + poll cookies in the browser that opens it and
-//! redirects to the provider authorize URL. The initiating CLI then polls
+//! serving it mints the CSRF cookie (never the poll cookie) in the browser that
+//! opens it and redirects to the provider authorize URL. The initiating CLI then polls
 //! `/auth/state` presenting the revoke secret as a header — the same
 //! `{state, revokeSecret}` capability `/auth/state/revoke` requires.
 //!

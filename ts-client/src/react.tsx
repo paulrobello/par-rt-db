@@ -362,7 +362,7 @@ async function pollOAuthState(
   let resp: Response;
   try {
     // SEC-121: send credentials so the `rtdb-oauth-state` cookie (set at
-    // /begin, same value as `state`) is attached. Without it the server
+    // /begin, a server-keyed MAC of `state`) is attached. Without it the server
     // rejects the poll as if the flow had expired — a leaked `state` URL
     // alone cannot poll. A browser flow here is default/cookie delivery, so
     // the capability halves are simply absent from the body; types stay

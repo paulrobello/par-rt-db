@@ -738,8 +738,8 @@ async fn begin_with_unknown_mode_returns_bad_request() -> anyhow::Result<()> {
 }
 
 // SEC-121: a leaked `state` URL alone is NOT the capability to poll. The poll
-// must also carry the `rtdb-oauth-state` cookie (set at /begin, same value);
-// without it, the server returns `expired`. This means a state token leaked
+// must also carry the `rtdb-oauth-state` cookie (set at /begin, a keyed MAC of
+// the state); without it, the server returns `expired`. This means a state token leaked
 // via an edge log, browser history, or the server's own TraceLayer cannot be
 // used to retrieve the session token — the attacker needs the cookie too.
 #[tokio::test]
@@ -806,6 +806,51 @@ async fn sec121_state_poll_with_mismatched_cookie_is_rejected() -> anyhow::Resul
         body["status"], "expired",
         "SEC-121: a mismatched rtdb-oauth-state cookie must be rejected"
     );
+    Ok(())
+}
+
+// SEC-121: knowing `state` must not be enough to poll. Neither a cookie forged
+// from the state string nor the cookies `GET /auth/login` hands to a caller
+// that knows a pending state may collect the session token; the browser that
+// called begin still does.
+#[tokio::test]
+async fn sec121_state_alone_cannot_poll_a_completed_login() -> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    mount_github_mocks(&mock, verified_primary_email(&unique_email())).await;
+    let (_state, addr) = oauth_state(&mock).await;
+
+    let victim = no_redirect_client();
+    let state_token = begin_login(&victim, addr, "http://localhost:5173").await;
+
+    let attacker = no_redirect_client();
+    let resp = attacker
+        .get(format!("http://{addr}/auth/login?state={state_token}"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::SEE_OTHER);
+
+    let resp = callback(&victim, addr, &state_token).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let poll_url = format!("http://{addr}/auth/state?state={state_token}");
+    let forged: Value = reqwest::Client::new()
+        .get(&poll_url)
+        .header("cookie", format!("rtdb-oauth-state={state_token}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(forged["status"], "expired", "forged from state: {forged}");
+
+    let bootstrap: Value = attacker.get(&poll_url).send().await?.json().await?;
+    assert_eq!(
+        bootstrap["status"], "expired",
+        "cookies from /auth/login: {bootstrap}"
+    );
+
+    let own: Value = victim.get(&poll_url).send().await?.json().await?;
+    assert_eq!(own["status"], "complete", "begin browser: {own}");
+    assert!(own["token"].is_string(), "{own}");
     Ok(())
 }
 
