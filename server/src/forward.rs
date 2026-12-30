@@ -82,7 +82,7 @@ pub const WRITE_FORWARD_CHANNEL: &str = "rtdb_write_fwd";
 pub const WRITE_REPLY_CHANNEL: &str = "rtdb_write_replies";
 
 /// Hard ceiling on a spooled forward payload (ARC-002). Postgres would happily
-/// take far more into a `jsonb` column, but a forwarded write this large is a
+/// take far more into a `json` column, but a forwarded write this large is a
 /// client bug rather than a workload — reject it at the edge instead of
 /// pushing tens of megabytes through the fleet's shared Postgres.
 const MAX_FORWARD_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;

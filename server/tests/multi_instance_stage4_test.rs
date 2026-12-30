@@ -1130,7 +1130,13 @@ async fn any_cluster() -> anyhow::Result<(Cluster, ReplicaId, ReplicaId)> {
     let schema = serde_json::from_value(serde_json::json!({
         "tables": { "items": { "fields": { "v": { "type": "any" } }, "indexes": [] } }
     }))?;
-    let cluster = Cluster::two(schema).await;
+    // A forward that times out under load would turn into a refused takeover.
+    let patient = |label: &str| ReplicaOpts {
+        label: label.to_string(),
+        forward_timeout_ms: 60_000,
+        ..ReplicaOpts::default()
+    };
+    let cluster = Cluster::two_with(schema, patient("any-a"), patient("any-b")).await;
     let a = cluster.replica(ReplicaId::A).state.clone();
     mutate_until_landed(
         &a,

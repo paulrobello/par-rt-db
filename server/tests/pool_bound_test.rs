@@ -135,8 +135,9 @@ async fn an_abandoned_read_frees_its_pool_slot() -> anyhow::Result<()> {
             }
         }
         // The lock is still held, so only abandoning the statement frees the slot.
-        let conn = tokio::time::timeout(Duration::from_secs(20), state.pool.acquire()).await;
-        assert!(conn.is_ok_and(|c| c.is_ok()), "{raw} kept the pool slot");
+        // The pool's acquire_timeout catches a slot that never comes back.
+        let conn = state.pool.acquire().await;
+        assert!(conn.is_ok(), "{raw} kept the pool slot");
         lock.rollback().await?;
     }
     Ok(())
