@@ -1089,3 +1089,25 @@ fn eq_on_an_untyped_field_compares_large_integers_exactly() {
     assert!(is(json!(100_000_000_000_000_000_i64), json!(1e17)));
     assert!(is(json!(5), json!(5.0)));
 }
+
+/// The server converts each `in` value to the declared int64 before comparing,
+/// so decimal strings and integers mix.
+#[test]
+fn in_over_int64_accepts_strings_and_integers_together() {
+    for (field, ty) in int64_typed_fields() {
+        let table = Schema::builder()
+            .table("unit", Table::new().field(&field, ty.clone()))
+            .build()
+            .tables["unit"]
+            .clone();
+        let filter = FilterExpr::In {
+            field: field.clone(),
+            values: vec![json!("1"), json!(0)],
+        };
+        assert_eq!(
+            validate_filter(&filter, &table).is_ok(),
+            field != "name",
+            "{field}"
+        );
+    }
+}

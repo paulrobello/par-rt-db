@@ -811,9 +811,11 @@ fn validate_filter_expr_fields_at(
             for v in values {
                 check_leaf_value(field, v, table)?;
             }
+            // int64 values convert to one kind, so strings and integers mix.
+            let converts = is_int64_field(Some(leaf_field_type(field, table)?));
             let first_kind = in_value_kind(&values[0]);
             for v in &values[1..] {
-                if in_value_kind(v) != first_kind {
+                if !converts && in_value_kind(v) != first_kind {
                     return Err(RtDbError::new(
                         ErrorCode::BadRequest,
                         "in filter values must all be the same type",
