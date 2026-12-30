@@ -316,3 +316,24 @@ describe("useLiveTable overlapping polls", () => {
     expect(ids()).toEqual(["c"]);
   });
 });
+
+describe("useLiveTable first op after an empty feed", () => {
+  beforeEach(() => {
+    mocks.adminQuery.mockReset().mockResolvedValue([]);
+    mocks.box.method = "adminkey";
+    mocks.box.connection = "connected";
+    mocks.box.ops = [];
+  });
+
+  it("refreshes exactly once for the first matching op", async () => {
+    const { rerender } = renderHook(() => useLiveTable("db1", "items", "asc", 10));
+    await act(async () => {});
+    const mountCalls = mocks.adminQuery.mock.calls.length;
+    mocks.box.ops = [
+      { db: "db1", table: "items", kind: "insert", ts: 1, seq: 1, feedEpoch: "e1" },
+    ];
+    await act(async () => rerender());
+    await act(async () => rerender());
+    expect(mocks.adminQuery.mock.calls.length).toBe(mountCalls + 1);
+  });
+});

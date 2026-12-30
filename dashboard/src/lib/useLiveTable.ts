@@ -147,7 +147,8 @@ export function useLiveTable(
   useEffect(() => {
     if (live) return;
     if (!ops || ops.length === 0) {
-      lastSeen.current = null;
+      // An empty feed is still a position: the next frame is news.
+      lastSeen.current = { feedEpoch: "", seq: 0 };
       return;
     }
     const { feedEpoch } = ops[0];
@@ -161,7 +162,7 @@ export function useLiveTable(
       if (op.db === db && op.table === table) match = true;
     }
     lastSeen.current = { feedEpoch, seq };
-    // First sighting (mount or stream just came up) only sets the mark: the
+    // A mount onto a feed that already holds ops only sets the mark: the
     // mount-time poll above already loaded fresh data.
     if (match && mark) void refresh.current();
   }, [ops, db, table, live]);
