@@ -337,7 +337,8 @@ capacity instead of adding to the total.
 
 Set `max_connections` to at least
 `replicas × (RTDB_POOL_MAX_CONNECTIONS + databases owned per replica)`, plus
-headroom for backups and operator sessions, and size the owned-databases term
+headroom for backups (one dedicated connection per running dump) and operator
+sessions, and size the owned-databases term
 for a failover, when one replica briefly owns more than its share. A pool below
 roughly 10 leaves almost nothing for requests once the listeners hold their six.
 Leases are held until the database's committer exits, so an instance without
@@ -987,7 +988,8 @@ calls and are mirrored in the ts/rust/python admin clients.
 Enable the built-in managed backup loop with `RTDB_BACKUP_ENABLED=true`
 (default `false`) plus `RTDB_BACKUP_CRON` (5-field UTC cron, default
 `0 3 * * *`), `RTDB_BACKUP_DIR` (Compose default `/backups`), and
-`RTDB_BACKUP_RETENTION` (count, default `7`; `0` keeps every dump). The canonical Compose file mounts
+`RTDB_BACKUP_RETENTION` (count, default `7`; `0` keeps every dump; only
+`rtdb-<stamp>.dump` files are counted and deleted). The canonical Compose file mounts
 `/backups` from the persistent `rtdb-backups` named volume. Keep
 `RTDB_BACKUP_DIR=/backups` for retained backups; changing it requires mounting
 another persistent path. The generic server and `.env.example` default remains
@@ -1062,7 +1064,8 @@ schema pushes from an earlier deploy were still retrying. Each push's
 table locks (~15s each, one 125s), every queued ALTER pinned a sqlx pool
 connection, and the shared query pool exhausted — every API query 500'd for
 ~9 minutes while Postgres itself stayed healthy (69/100 connections, zero
-lock waits). Four mechanisms now bound this, all in-process
+lock waits). Four mechanisms now bound this, in-process plus two
+advisory locks under `RTDB_MULTI_INSTANCE`
 (`server/src/schema_gate.rs`, `ddl::push_schema_gated`):
 
 1. **Unchanged-push short-circuit** — a push whose tables map already matches
@@ -1106,18 +1109,22 @@ Runbook guidance:
   connection error, not a hard failure).
 - A `409` with code `READ_ONLY` from either route means the database is
   quiesced. Retrying does not help until the quiesce is released.
-- Multi-instance note: only the lease owner executes DDL, so the owner's
-  gate is the one that counts. Keep `RTDB_BACKUP_ENABLED` on the owner
-  replica (or single instance) — a backup enabled on a non-owner replica
-  is not serialized against the owner's migrations by this gate (the
-  admission cap still bounds the blast radius).
+- Multi-instance: a dump on any replica defers schema changes on every replica
+  (`409`), and waits for DDL already open anywhere. `RTDB_BACKUP_ENABLED` may be
+  set on any replica; replicas on the same cron dump concurrently. Each running
+  dump holds one extra Postgres connection.
 
 ### Restore
 
 `POST /admin/restore` (typed body: `confirm == "<dump-name>"`) restores a dump
 into a **fresh `rtdb_restored_<stamp>` Postgres database** via `createdb` +
-`pg_restore --no-owner --no-privileges`. The live `rtdb` database is never
-touched, so there are no locks or races with the writer.
+`pg_restore --no-owner --no-privileges`. The database the server runs on is
+never touched, so there are no locks or races with the writer. A dump whose
+target `rtdb_restored_<stamp>` is that database (the state after a cutover to it)
+is refused with `409`. A started restore goes on after the client disconnects;
+the server log line `restore completed` or `restore failed` tells when it ended.
+When a `409` asks you to drop the target by hand, first make sure no server runs
+on it.
 
 **`CREATEDB` privilege is required on the DB role** (new — the server previously
 only ran `CREATE SCHEMA`/`CREATE EXTENSION`). For the docker-compose deploy the

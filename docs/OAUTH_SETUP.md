@@ -491,7 +491,9 @@ controlled by two env vars (`server/src/config/`):
   each login.
 - **`RTDB_ANONYMOUS_SESSION_TTL_DAYS`** (default `1`) — the shorter TTL for
   sessions minted by `POST /auth/anonymous`, so ephemeral guest rows expire
-  quickly instead of accumulating as permanent users/sessions. Boot-only
+  quickly. A guest session is deleted 30 days after it expires, and the guest user
+  once it has no session and is older than this TTL plus 30 days; its documents and
+  files stay under the old owner id. Boot-only
   (`server/src/config/mod.rs`), not hot-reloadable.
 
 Expiry is enforced server-side: the `authorize` check re-runs on every

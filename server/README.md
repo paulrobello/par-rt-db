@@ -284,7 +284,7 @@ the open sqlx tx, atomic with the txn's writes); WS frames
 `{code, message}` envelope); HTTP `POST
 /api/workflows`, `POST /api/workflows/list` (capped at 100), `POST
 /api/workflows/{id}/cancel`, `POST /api/workflows/{id}/signal` (body
-`{db, name, payload?}` → `{"delivered": true}`; payload capped at 64 KiB
+`{db, name, payload?}` → `{"delivered": true}`; payload capped at 100 levels of nesting and 64 KiB
 serialized; typed 404 unknown id / 409 not-waiting or name-mismatch); admin
 `GET|POST /admin/db/{db}/workflows`,
 `GET /admin/db/{db}/workflows/{id}` (full row + step-outcome trail),

@@ -204,8 +204,9 @@ over-approximates to re-run, so it never under-approximates):
   optional range bound) (`subs::ReadSet::Indexed`) skip when every written doc
   is provably outside their window — `WriteSet.doc_values` carries each
   written doc's before/after state so `fan_out` evaluates `Window::contains`
-  per written doc (deleted ⇒ re-run; `count` is membership-only,
-  `collect`/`unique`/`aggregate` are content-bearing). `aggregate`'s window is
+  per written doc (deleted ⇒ re-run; a `count` with no `filter` under a bypass
+  context is membership-only; `collect`, `unique`, `aggregate` and a filtered or
+  row-gated `count` are content-bearing). `aggregate`'s window is
   the same eq/range `WHERE` clause regardless of `groupBy` shape, so grouping
   doesn't need its own branch here.
 - **`take(N)`/`first`/`paginate`** (`subs::ReadSet::Ordered`) pair that window
@@ -464,7 +465,10 @@ scheduler that finds its database deleted sends `Shutdown` to its committer.
 
 A transient fault returns a claimed job or workflow step to `pending` and retries
 it after 5 s; a failed bookkeeping write is retried until it succeeds, the
-database is gone or the lease is lost. Delivery stays at-least-once.
+database is gone or the lease is lost. Delivery stays at-least-once. The
+exception is an expiry of the 75 s write bound, which spends a workflow attempt
+and, for a job, is retried once (`scheduled_txns.timeouts`) before it counts as a
+failed fire.
 
 Each mutate, scheduled and workflow write sets
 `idle_in_transaction_session_timeout` to 30 s and is bounded at 75 s, after which
@@ -472,6 +476,17 @@ its connection is closed (migrate, purge, bulk and reaper transactions are not
 covered). After an unknown commit outcome the committer waits for the old
 backend, re-runs every subscription on the database and notifies peers; the
 in-memory op feed misses the event.
+
+Search, vector, hybrid, count, distinct, aggregate, collect and paginate reads
+close their pool connection when the request is abandoned (`query::ReadConn`),
+and the server's pool sets `client_connection_check_interval = 1s`, so Postgres
+stops the statement.
+
+A 60 s loop in the server also removes abandoned anonymous users
+(`auth/guest_sweep.rs`, at most 1000 rows per table and pass): guest sessions
+expired for 30 days, then guests older than the anonymous session TTL plus 30
+days with no session. With share grants enabled, a second task deletes expired
+grants every minute.
 
 ### TTL reaper (`reaper.rs`)
 
@@ -963,7 +978,7 @@ sequenceDiagram
     participant O as Owner replica
 
     C->>S: mutate
-    S->>Q: INSERT request row (payload jsonb)
+    S->>Q: INSERT request row (payload json)
     S->>O: NOTIFY rtdb_write_fwd (row id only)
     Note over O: every replica reads the row;<br/>non-owners drop it silently
     O->>O: execute inside the committer turn
@@ -1236,6 +1251,12 @@ merge answers `READ_ONLY` before the session re-point and the delete; the
 sign-in itself still succeeds (RT-618). A later sign-in retries only if it
 begins with the anonymous session token, so a client that has switched to the
 real session needs `POST /admin/merge-users`.
+The merge also hands the guest's scheduled jobs and workflow runs to the target
+account, which can then cancel and signal them. A quiesced database holding only
+such a job or run answers `READ_ONLY` and keeps the guest, and a job claimed just
+before the hand-over may fire once more as the old user. An open `/sync` socket
+re-reads its session before every frame that authorizes and on every ping tick,
+and rebinds its subscriptions and presence members to the new user.
 Soft-deleted rows are restamped but not published or logged (RT-617). `POST /admin/merge-users` (typed
 confirm, 404 on a missing anon row) runs the merge synchronously as the
 operator escape hatch; `rtdb_merge_docs_total` counts restamped docs. The
@@ -1272,11 +1293,12 @@ since lazy deletion fires only when that session is used again) and
 **next op** over an already-open connection (no force-disconnect needed). A
 push carries data without any client frame, so open subscriptions are
 re-authorized on the fan-out path instead (SEC-301): every `fan_out` batch runs
-one `push_still_authorized` check per unique credential (not per subscription),
+one `push_still_authorized` check per unique credential of the subscriptions it
+re-runs (not per subscription),
 and a revoked, expired, de-admined, de-allowlisted or anonymous-disabled
 subscriber is dropped before publication. Revocation therefore takes effect on
-open subscriptions at the next fan-out batch for that database, with no per-op
-wait. A transient Postgres failure suppresses that pass's pushes but keeps the
+open subscriptions at the next fan-out that re-runs one of the credential's
+subscriptions, with no per-op wait. A transient Postgres failure suppresses that pass's pushes but keeps the
 subscription. The admin dashboard mirrors this at `/sessions`;
 `list_sessions`/`revoke_session`/`revoke_user_sessions`/`revoke_expired_sessions`
 mirror into all client SDKs and the `rtdb sessions list|revoke` CLI.
@@ -1414,7 +1436,10 @@ and both ids stay readable (RT-616).
   skipped for on-the-fly image transforms (cache-keyed whole renders). A
   transform request on a blob that is not a supported image (judged from its
   first bytes) or fails to decode, and an ignored `Range`, are served like a
-  plain fetch, chunk by chunk.
+  plain fetch, chunk by chunk. An honored range on a chunked blob also streams, one
+  covering chunk per statement, with `Content-Length` set to the range length (a
+  blob deleted mid-reply aborts the body). A legacy inline blob reads only the
+  slice.
 
 ## Per-database resource quotas
 
@@ -1470,8 +1495,8 @@ a shared instance.
   evicts the entry. `handle_mutate` skips the check for a transaction whose
   every step is a `delete`, a `deleteByQuery` or a read-only precondition
   (`expect*`): it cannot grow the db, and refusing it left an over-cap db no
-  per-row way back under the cap (RT-026). The scheduled and workflow arms
-  still check every transaction.
+  per-row way back under the cap (RT-026). The scheduled arm and each
+  workflow step skip it for the same transactions.
 - **Snapshot import** (`import-db`, `clone-db`): `snapshot::import_lines`
   takes the caps as an `ImportQuotas`, read once from hot config by the
   handler. Tables are checked on the snapshot's schema before the schema
@@ -1512,9 +1537,9 @@ digest holds the deployed stack on the verified 0.8.5 build until the
 **No admin bypass** — `PrincipalCtx` cannot distinguish admin from a machine
 token at the committer (both arrive as `PrincipalCtx::bypass()`,
 `user_id == None`), so quotas apply uniformly to every principal; raise the
-cap via `PATCH /admin/config` (instant, no restart) for a large op. A
-scheduled job over the storage cap is `mark_error`'d (terminal — a config
-constraint won't clear on retry). Over-cap is `QUOTA_EXCEEDED` (HTTP 507);
+cap via `PATCH /admin/config` (instant, no restart) for a large op. An
+over-cap scheduled fire is a failed fire: a cron or interval job goes to its next
+window with `lastError` set, and a one-shot ends in `error`. Over-cap is `QUOTA_EXCEEDED` (HTTP 507);
 metric `rtdb_quota_rejections_total{kind=tables|storage|subs}` with a per-db
 breakdown on the `/admin/metrics` JSON only (never the Prometheus scrape —
 per-db labels would blow up cardinality). `db_stats` exposes quota+usage;
@@ -1690,7 +1715,7 @@ point — the `publish_taps` helper (`committer/taps.rs`) — called from
 | `handle_purge` | `"purge"` | yes | Admin purge of insertOnly rows (`POST /admin/db/{db}/purge`, confirm-token handshake) — durable writes, `owner = None`, forwardable to the lease owner. The audit row is committed IN the txn and is unconditional (written even when `RTDB_AUDIT_LOG_ENABLED` is off), the webhook tap is best-effort post-commit |
 | `handle_bulk_delete_chunk` | `"bulk"` | yes | One 500-row slice of a background bulk delete (`POST /api/bulk/delete`, ARC-005) — `owner` is the submitting principal's user id (`None` for a machine token), best-effort post-commit taps. `handle_bulk_delete_start` is a read-only id freeze and publishes nothing |
 | `handle_merge_users` | `"merge"` | yes | The anon→real merge's committed doc restamps — best-effort post-commit taps |
-| `handle_push_schema` | `"push"` | no | `docop_taps = false`: fan-out + cross-replica invalidation only — DDL/backfills emit no DocOps, so no op-feed/audit/webhook taps |
+| `handle_push_schema` | `"push"` | no | `docop_taps = false`: fan-out + cross-replica invalidation only — DDL/backfills emit no DocOps, so no op-feed/audit/webhook taps. Re-runs the subscriptions of backfilled tables and of tables whose declaration changed, on peers too (a peer drops its cached schema first) |
 | `handle_restore_schema` | `"restore"` | no | Same shape as push, for schema-history restore |
 
 ENH-047 splits the audit and webhook taps by arm. The mutate, scheduled, and
@@ -1782,7 +1807,10 @@ ops, so a page of large documents is sent over several iterations, each behind
 the same ack wait, authorization and allowlist re-read; an op over half of
 `MAX_OUT_BYTES` goes out with `doc: null`, since no frame could carry it. It sleeps on the op-feed broadcast
 as a wake-up hint (which also carries peer-replica writes under
-`RTDB_MULTI_INSTANCE`) with a 1 s poll as the backstop, so a missed broadcast
+`RTDB_MULTI_INSTANCE`) with a 1 s poll as the backstop. A feed wakes only for
+events of its own database (a lagged receiver also wakes it) and drains queued
+events, so one page read answers a burst; other databases' events do not restart
+the poll timer. So a missed broadcast
 costs latency, never correctness. `head` is read before each page so an empty
 frame's `head` is a safe resume cursor. The sender pauses once 2 000 ops are
 unacknowledged, or 4 MB of frames, and resumes on `feedAck`. Principal authorization is re-run per
@@ -1832,6 +1860,11 @@ move — no behavior changed.
   paths (ENH-047; the other arms best-effort post-commit), and a boot worker
   drains the outbox via reqwest POSTs with exponential
   backoff (at-least-once); admin CRUD at `/admin/db/{db}/webhooks`.
+  A request error, any 5xx, 408 or 429 gets 20 attempts (the last about 64
+  minutes after the first); any other non-2xx answer, and a payload that cannot be
+  encoded, gets 6. Later events of the same webhook wait behind a retrying row.
+  Deliveries connect directly and ignore proxy variables, so the connect-time
+  address check always runs.
   Deliveries to different webhooks run concurrently (one task per webhook, up
   to 32 at a time) while one webhook's rows stay in order. A webhook with
   `enabled=false` is skipped, so its queued rows stay pending until it is
@@ -1891,10 +1924,12 @@ spawns one `pg_dump` **outside the committer** (a read — same as the cron
 task) and is gated by an `AppState` `backup_running` flag (a second call while
 running → 409). `POST /admin/restore` restores a dump into a **fresh
 `rtdb_restored_<stamp>` Postgres DB** via `createdb` + `pg_restore
---no-owner --no-privileges` — the live `rtdb` DB is never touched, so the
-single-writer invariant is preserved and there are no locks/races. An existing
-target of the same name is pre-dropped (the name is `rtdb_restored_`-scoped,
-never the live DB), so retrying the same dump is an idempotent
+--no-owner --no-privileges` — the database the server runs on is never touched,
+so the single-writer invariant is preserved and there are no locks/races. After a
+cutover the server runs on an `rtdb_restored_` database, so a target equal to the
+database in `RTDB_DATABASE_URL` answers `409` before any subprocess runs. The
+restore runs in its own task, so a client disconnect does not cut it short. Any other existing
+target of the same name is pre-dropped, so retrying the same dump is an idempotent
 drop-and-recreate; when the drop cannot run (a connection still open on the
 target), the route 409s naming the manual recovery step.
 `GET|DELETE /admin/backups/{name}` download/delete a dump; all name-bearing
