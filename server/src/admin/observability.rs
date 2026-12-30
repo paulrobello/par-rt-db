@@ -324,6 +324,16 @@ async fn run_admin_stream(
     gauge_tick.tick().await; // skip immediate
     loop {
         tokio::select! {
+            // The protocol layer answers a Ping or a Close only while the
+            // socket is read. The stream takes no input otherwise.
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) => {
+                    crate::ws::flush_close_reply(&mut socket).await;
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            },
             ev = rx.recv() => {
                 match ev {
                     Ok(ev) => {

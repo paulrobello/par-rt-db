@@ -3085,3 +3085,84 @@ async fn refused_feed_resubscribe_ends_the_old_feed() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Sends `Close(1000)` and expects the server's Close frame, then the end of
+/// the stream.
+async fn expect_close_handshake(mut ws: WsStream) {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    ws.close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    }))
+    .await
+    .expect("send close");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    assert_eq!(frame.code, CloseCode::Normal);
+                    break;
+                }
+                // Stream traffic already on its way.
+                Some(Ok(Message::Text(_))) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+        match ws.next().await {
+            None => {}
+            other => panic!("expected the end of the stream, got {other:?}"),
+        }
+    })
+    .await
+    .expect("the close handshake never finished");
+}
+
+async fn admin_stream(addr: SocketAddr) -> WsStream {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{addr}/admin/stream")
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "Authorization",
+        "Bearer test-admin-key".parse().expect("header"),
+    );
+    connect_async(request).await.expect("connect stream").0
+}
+
+// r2-transport-2-02: a client's close is acknowledged and its ping answered.
+#[tokio::test]
+async fn sync_acknowledges_a_client_close() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    expect_close_handshake(ws_connect(addr).await).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+    expect_close_handshake(ws).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_stream_answers_pings_and_close() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+
+    let mut ws = admin_stream(addr).await;
+    ws.send(Message::Ping(b"hi".to_vec().into())).await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match ws.next().await.expect("stream ended").expect("frame ok") {
+                Message::Pong(payload) => break assert_eq!(&payload[..], b"hi"),
+                Message::Text(_) => {}
+                other => panic!("expected a pong, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the ping was never answered");
+    expect_close_handshake(ws).await;
+    Ok(())
+}

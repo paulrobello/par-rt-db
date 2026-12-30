@@ -740,7 +740,10 @@ async fn handle_socket(
                          _ => last_activity = Instant::now(),
                      }
                      match msg {
-                         Message::Close(_) => break,
+                         Message::Close(_) => {
+                             flush_close_reply(&mut socket).await;
+                             break;
+                         }
                          Message::Ping(_) | Message::Pong(_) => {
                              if rate_limiter.hit(Instant::now()) {
                                  terminate(&outbound, rate_limit_exceeded());
@@ -883,7 +886,11 @@ async fn authenticate(
         tokio::select! {
             res = tokio::time::timeout(remaining, socket.recv()) => match res {
                 Ok(Some(Ok(Message::Text(text)))) => break text,
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
+                Ok(Some(Ok(Message::Close(_)))) => {
+                    flush_close_reply(socket).await;
+                    return None;
+                }
+                Ok(None) => return None,
                 Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
                     if rate_limiter.hit(Instant::now()) {
                         reject_handshake(socket, rate_limit_exceeded()).await;
@@ -2053,6 +2060,13 @@ fn is_invalid_utf8(err: &axum::Error) -> bool {
             .and_then(|source| source.downcast_ref::<tungstenite::Error>()),
         Some(tungstenite::Error::Utf8(_))
     )
+}
+
+/// Finishes a close the client started. The protocol layer has queued the
+/// reply and writes it on the next read, which then ends the stream; dropping
+/// the socket instead leaves the client with a bare EOF.
+pub(crate) async fn flush_close_reply(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(FINAL_FRAME_TIMEOUT, socket.recv()).await;
 }
 
 /// Sends a dropped connection's last error frame and its close frame,
