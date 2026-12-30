@@ -123,3 +123,17 @@ async def test_a_rate_limited_answer_with_retry_after_is_retried_and_settles_a_c
         assert e.value.retry_after == 7
     finally:
         await client.close()
+
+
+async def test_an_unknown_code_is_terminal_and_keeps_its_name():
+    client, _, conn, _ = await make()
+    try:
+        sub = client.subscribe(q(1))
+        await settle()
+        await conn.deliver(sub_err("BRAND_NEW_CODE"))
+        with pytest.raises(RtDbError) as e:
+            await asyncio.wait_for(sub.__aiter__().__anext__(), 60)
+        assert e.value.code == ErrorCode.INTERNAL
+        assert e.value.message == "BRAND_NEW_CODE: x"
+    finally:
+        await client.close()

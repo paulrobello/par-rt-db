@@ -24,6 +24,8 @@ import dev.parrtdb.wire.WorkflowStatus
 import java.io.IOException
 import java.net.http.HttpClient
 import java.util.UUID
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -79,7 +81,11 @@ private val TRANSIENT_SUBSCRIBE_ERRORS = setOf(ErrorCode.RATE_LIMITED, ErrorCode
 
 internal fun newCorrelationId(): String = UUID.randomUUID().toString().replace("-", "")
 
-internal fun ErrorEnvelope.toException(): RtDbException = RtDbException(ErrorCode.fromWire(code) ?: ErrorCode.INTERNAL, message, retryAfter)
+internal fun ErrorEnvelope.toException(): RtDbException {
+    // A code from a newer server becomes INTERNAL; the message keeps its name.
+    val known = ErrorCode.fromWire(code) ?: return RtDbException(ErrorCode.INTERNAL, "$code: $message", retryAfter)
+    return RtDbException(known, message, retryAfter)
+}
 
 /** Maps `http(s)://host[:port]` to `ws(s)://host[:port]/sync`. */
 fun syncUrl(baseUrl: String): String {
@@ -382,13 +388,38 @@ class RtDbWsClient(
                     else withTimeoutOrNull(silenceMs) { c.incoming.receiveCatching() }
                         ?: return WsClosedException(1006, "no frame from the server in $silenceMs ms")
                 val text = frame.getOrNull() ?: return frame.exceptionOrNull() ?: WsClosedException(1006, "connection closed")
-                val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { continue }
+                val msg = try { ServerMessage.fromJson(WireJson.parse(text)) } catch (e: Exception) { undecodable(text); continue }
                 dispatch(msg)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             return e
+        }
+    }
+
+    /**
+     * Fails whatever waits on a reply that strict decoding refused (a newer server's error code or
+     * field). Unknown types and ids are ignored.
+     */
+    private suspend fun undecodable(text: String) {
+        val frame = runCatching { WireJson.parse(text) as? JsonObject }.getOrNull() ?: return
+        fun JsonObject.string(name: String) = (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val detail = frame["error"] as? JsonObject
+        val message =
+            if (detail != null) "${detail.string("code")}: ${detail.string("message")}"
+            else "the reply could not be decoded; the call may have been applied"
+        val error = ErrorEnvelope(ErrorCode.INTERNAL.name, message)
+        when (frame.string("type")) {
+            "mutateOk", "mutateErr" -> frame.string("mutId")?.let { dispatch(ServerMessage.MutateErr(it, error)) }
+            "scheduleOk", "scheduleErr", "scheduleAck", "listSchedulesOk" ->
+                frame.string("scheduleId")?.let { dispatch(ServerMessage.ScheduleErr(it, error)) }
+            "startWorkflowOk", "startWorkflowErr", "workflowAck", "listWorkflowsOk" ->
+                frame.string("workflowId")?.let { dispatch(ServerMessage.StartWorkflowErr(it, error)) }
+            "feedErr" -> frame.string("feedId")?.let { dispatch(ServerMessage.FeedErr(it, error)) }
+            // Dispatched as a SubscribeErr this would be retried.
+            "subscribeErr" ->
+                frame.string("queryId")?.let { id -> synchronized(lock) { subs[id] }?.updates?.close(error.toException()) }
         }
     }
 
@@ -451,7 +482,7 @@ class RtDbWsClient(
                     sub.updates.trySend(msg.result)
                 }
             }
-            is ServerMessage.SubscribeErr -> subscribeError(msg.queryId, msg.error.toException())
+            is ServerMessage.SubscribeErr -> subscribeError(msg.queryId, msg.error)
             is ServerMessage.MutateOk -> {
                 if (options.optimisticUpdates) synchronized(lock) {
                     for (sub in subs.values) sub.overlays.remove(msg.mutId)
@@ -485,11 +516,12 @@ class RtDbWsClient(
      * the reconnect backoff (a subscribe is a read, so repeating it is safe). Any other code ends the
      * flow.
      */
-    private fun subscribeError(id: String, e: RtDbException) {
+    private fun subscribeError(id: String, error: ErrorEnvelope) {
         synchronized(lock) {
             val sub = subs[id] ?: return
-            if (e.code !in TRANSIENT_SUBSCRIBE_ERRORS) {
-                sub.updates.close(e)
+            // The raw code: an unknown one reads as INTERNAL once converted, and must stay terminal.
+            if (ErrorCode.fromWire(error.code) !in TRANSIENT_SUBSCRIBE_ERRORS) {
+                sub.updates.close(error.toException())
                 return
             }
             val c = conn ?: return

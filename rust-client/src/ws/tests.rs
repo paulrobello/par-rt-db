@@ -1938,3 +1938,42 @@ async fn unsubscribe_cancels_a_pending_subscribe_retry() {
         assert_eq!((&next["type"], &next["queryId"]), (&json!("subscribe"), &b));
     }
 }
+
+#[tokio::test]
+async fn a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscription() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let mut sub = client.subscribe(TableQuery::new("items").collect());
+    let qid = next_frame(&mut ws).await.unwrap()["queryId"].clone();
+    let error = json!({"code": "BRAND_NEW_CODE", "message": "why"});
+    let cases = [
+        (
+            "k1",
+            json!({"type": "mutateOk", "results": [], "newField": 1}),
+            "may have been applied",
+        ),
+        (
+            "k2",
+            json!({"type": "mutateErr", "error": error}),
+            "BRAND_NEW_CODE: why",
+        ),
+    ];
+    for (key, mut reply, want) in cases {
+        let call = spawn_mutate(&client, key);
+        let id = next_frame(&mut ws).await.unwrap()["mutId"].clone();
+        send_json(&mut ws, json!({"type": "brandNewFrame", "mutId": id})).await;
+        reply["mutId"] = id;
+        send_json(&mut ws, reply).await;
+        let err = timeout(WAIT, call).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert!(err.message.contains(want), "{}", err.message);
+    }
+    send_json(
+        &mut ws,
+        json!({"type": "subscribeErr", "queryId": qid, "error": error}),
+    )
+    .await;
+    timeout(WAIT, sub.changed()).await.unwrap().unwrap();
+    assert!(matches!(sub.snapshot(), Snapshot::Error(e) if e.message == "BRAND_NEW_CODE: why"));
+}

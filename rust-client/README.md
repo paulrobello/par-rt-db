@@ -246,6 +246,11 @@ the same connection with the reconnect backoff: the subscription stays
 registered and its snapshot does not change. Any other code arrives as
 `Snapshot::Error` and ends the subscription.
 
+A reply this client cannot decode (an error code or field from a newer server)
+fails its call, subscription or feed with `INTERNAL`. For an error frame the
+message carries the raw code and message; for a success frame the call may have
+been applied.
+
 ## Scheduling
 
 `RtDbHttpClient` and the reactive `RtDbClient` (`ws` feature) both expose

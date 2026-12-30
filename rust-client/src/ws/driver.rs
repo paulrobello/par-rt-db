@@ -1,5 +1,6 @@
 use super::server_msg::{
-    apply_server_message, maybe_unsubscribe, reject_all, reject_inflight, retry_frame,
+    apply_server_message, apply_undecodable, maybe_unsubscribe, reject_all, reject_inflight,
+    retry_frame,
 };
 use super::state::{
     ClientInner, Cmd, Config, ConnectionState, Liveness, MutReply, Pacer, PendingQueues,
@@ -660,15 +661,16 @@ async fn run_session(
             }
             incoming = stream.next() => match incoming {
                 Some(Ok(WsMessage::Text(t))) => {
-                    if let Ok(msg) = serde_json::from_str::<ServerMessage>(t.as_str()) {
-                        match msg {
+                    match serde_json::from_str::<ServerMessage>(t.as_str()) {
+                        Ok(msg) => match msg {
                             // The heartbeat is an app-level `{type:"ping"}` TEXT
                             // frame answered by `{type:"pong"}`; neither side
                             // sends protocol-level pings, so this is the only
                             // path that refreshes `Liveness` on a healthy link.
                             ServerMessage::Pong => liveness.note_pong(),
                             msg => apply_server_message(&driver.inner, msg, queues),
-                        }
+                        },
+                        Err(_) => apply_undecodable(&driver.inner, t.as_str(), queues),
                     }
                 }
                 Some(Ok(WsMessage::Ping(p))) => {

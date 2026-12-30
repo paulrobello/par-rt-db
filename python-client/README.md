@@ -282,6 +282,11 @@ A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried with
 the reconnect backoff and does not reach the iterator. Any other code ends the subscription and
 raises.
 
+A reply the client cannot decode (an error code or field from a newer server)
+fails its call, subscription or feed with `INTERNAL`. For an error frame the
+message carries the raw code and message; for a success frame the call may have
+been applied.
+
 `Presence.unsubscribe()` only stops listening. `Presence.leave()` also releases
 that handle's join, once, and leaves the room when no other live handle holds it.
 `leave_presence(room)` names only the room and releases every handle on it,

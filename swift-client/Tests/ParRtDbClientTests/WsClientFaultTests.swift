@@ -509,3 +509,30 @@ extension WsClientTests {
         await harness.client.close()
     }
 }
+
+// MARK: - Undecodable replies
+
+extension WsClientTests {
+    @Test(.timeLimit(.minutes(1)))
+    func anUndecodableSubscribeErrEndsTheSubscription() async throws {
+        // One unknown code, then one extra field.
+        for error in [
+            #"{"code":"BRAND_NEW_CODE","message":"why"}"#,
+            #"{"code":"RATE_LIMITED","message":"why","newField":1},"newField":1"#
+        ] {
+            let harness = try await connectedClient()
+            let sub = try await harness.client.subscribe(
+                TableQuery("t").collect().build(), as: [Task14Doc].self
+            )
+            try await waitUntil("subscribe frame") {
+                await frames(ofType: "subscribe", in: harness.fake.sent).count == 1
+            }
+            await harness.fake.release(#"{"type":"subscribeErr","queryId":"sub-1","error":\#(error)}"#)
+            try await waitUntil("failed snapshot") {
+                if case let .failed(failure) = sub.current { return failure.code == .internal }
+                return false
+            }
+            await harness.client.close()
+        }
+    }
+}

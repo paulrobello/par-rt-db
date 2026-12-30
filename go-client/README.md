@@ -51,6 +51,11 @@ other code is terminal: it arrives as a `SnapshotError`, and the next
 `Subscribe` of the same query is sent to the server again; close the failed
 handle when you replace it.
 
+A reply the client cannot decode (a field from a newer server) fails its call,
+subscription or feed with `INTERNAL`. For an error frame the
+message carries the raw code and message; for a success frame the call may have
+been applied.
+
 `OnPresenceError` reports `presenceErr` frames. The room stays registered and
 `LeavePresence` still leaves it. An error before the first member list may
 answer the join or an update sent behind it: the room is not rejoined after a

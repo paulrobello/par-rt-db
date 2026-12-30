@@ -101,13 +101,60 @@ fn on_query_update(
                 retries.push((due, query_id));
                 return;
             }
-            if let Some(key) = maps.by_id.remove(&query_id)
-                && let Some(sub) = maps.by_key.remove(&key)
-            {
-                let _ = sub.tx.send(Snapshot::Error(error));
-            }
+            end_subscription(&mut maps, &query_id, error);
         }
         _ => unreachable!("on_query_update called with a non-query message"),
+    }
+}
+
+fn end_subscription(maps: &mut SubMaps, query_id: &str, error: RtDbError) {
+    if let Some(key) = maps.by_id.remove(query_id)
+        && let Some(sub) = maps.by_key.remove(&key)
+    {
+        let _ = sub.tx.send(Snapshot::Error(error));
+    }
+}
+
+/// Fail whatever waits on a reply that strict decoding refused (a newer
+/// server's error code or field). Unknown types and ids are ignored.
+pub(super) fn apply_undecodable(inner: &Arc<ClientInner>, text: &str, queues: &mut PendingQueues) {
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let field = |name: &str| frame.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+    let message = match frame.get("error").filter(|e| e.is_object()) {
+        Some(error) => format!(
+            "{}: {}",
+            error["code"].as_str().unwrap_or_default(),
+            error["message"].as_str().unwrap_or_default()
+        ),
+        None => "the reply could not be decoded; the call may have been applied".into(),
+    };
+    let error = RtDbError::new(ErrorCode::Internal, message);
+    let msg = match frame.get("type").and_then(|v| v.as_str()) {
+        Some("mutateOk" | "mutateErr") => {
+            field("mutId").map(|mut_id| ServerMessage::MutateErr { mut_id, error })
+        }
+        Some("scheduleOk" | "scheduleErr" | "scheduleAck" | "listSchedulesOk") => {
+            field("scheduleId").map(|schedule_id| ServerMessage::ScheduleErr { schedule_id, error })
+        }
+        Some("startWorkflowOk" | "startWorkflowErr" | "workflowAck" | "listWorkflowsOk") => {
+            field("workflowId")
+                .map(|workflow_id| ServerMessage::StartWorkflowErr { workflow_id, error })
+        }
+        Some("feedErr") => field("feedId").map(|feed_id| ServerMessage::FeedErr { feed_id, error }),
+        // Routed as a `SubscribeErr` this would be retried.
+        Some("subscribeErr") => {
+            if let Some(query_id) = field("queryId") {
+                let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
+                end_subscription(&mut maps, &query_id, error);
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(msg) = msg {
+        apply_server_message(inner, msg, queues);
     }
 }
 

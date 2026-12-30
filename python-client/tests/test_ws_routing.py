@@ -976,3 +976,40 @@ async def test_signal_workflow_sends_frame_and_resolves_on_ack():
         assert ei.value.code is ErrorCode.CONFLICT
     finally:
         await client.close()
+
+
+async def test_a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscription():
+    conn = FakeConn()
+    client, _ = make_client(conn, heartbeat=0)
+    try:
+        await client.connect()
+        await _wait_until(lambda: conn.sent)
+        await conn._inbox.put('{"type":"authOk","user":{"kind":"machine"}}')
+        await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED)
+        sub = client.subscribe(TableQuery("t"))
+        calls = [
+            asyncio.create_task(client.mutate(Mutation.builder().insert("t", {}).build()))
+            for _ in range(2)
+        ]
+        await _wait_until(lambda: len(conn.sent) >= 4)
+        ids = [f["mutId"] for f in map(json.loads, conn.sent) if f["type"] == "mutate"]
+        qid = next(f["queryId"] for f in map(json.loads, conn.sent) if f["type"] == "subscribe")
+        error = {"code": "BRAND_NEW_CODE", "message": "why"}
+        for frame in (
+            {"type": "brandNewFrame", "mutId": ids[0]},
+            {"type": "mutateOk", "mutId": ids[0], "results": [], "newField": 1},
+            {"type": "mutateErr", "mutId": ids[1], "error": error, "newField": 1},
+            {"type": "subscribeErr", "queryId": qid, "error": error, "newField": 1},
+        ):
+            await conn._inbox.put(json.dumps(frame))
+        ok, err = await asyncio.wait_for(asyncio.gather(*calls, return_exceptions=True), 60)
+        assert isinstance(ok, RtDbError) and isinstance(err, RtDbError)
+        assert ok.code == err.code == ErrorCode.INTERNAL
+        assert "may have been applied" in ok.message
+        assert err.message == "BRAND_NEW_CODE: why"
+        with pytest.raises(RtDbError) as ended:
+            await asyncio.wait_for(sub.__aiter__().__anext__(), 60)
+        assert ended.value.message == "BRAND_NEW_CODE: why"
+        assert client.status().state is ConnectionState.CONNECTED
+    finally:
+        await client.close()

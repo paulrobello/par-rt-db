@@ -584,8 +584,10 @@ func (c *Client) readPump(ctx context.Context, tr transport, lastInbound *atomic
 		}
 		lastInbound.Store(0)
 		msg, err := wire.UnmarshalServerMessage(data)
-		if err == nil { // a malformed frame is dropped; the session stays
+		if err == nil {
 			c.dispatch(ctx, msg)
+		} else { // the session stays
+			c.failUndecodable(data)
 		}
 		lastInbound.Store(time.Now().UnixNano())
 	}
@@ -627,19 +629,66 @@ func (c *Client) dispatch(ctx context.Context, msg wire.ServerMessage) {
 			s.retryLater(c.currentSession())
 			return
 		}
-		// the next Subscribe of this query must reach the server, not join a
-		// failed one; s stays in subs so its handles close with the client
-		if s != nil && c.byKey[s.key] == s {
-			delete(c.byKey, s.key)
-		}
 		c.subsMu.Unlock()
-		if s != nil {
-			s.deliver(Snapshot{Kind: SnapshotError, Err: envelopeToRtDb(m.Error)})
-		}
+		c.endQuery(m.QueryID, envelopeToRtDb(m.Error))
 	case wire.ServerPong:
 		// liveness is tracked on every inbound frame by readPump.
 	default:
 		// mutate/schedule/presence replies surface via their own surfaces.
+	}
+}
+
+// endQuery fails a live query for good.
+func (c *Client) endQuery(queryID string, err *rtdberrors.RtDbError) {
+	c.subsMu.Lock()
+	s := c.subs[queryID]
+	// the next Subscribe of this query must reach the server, not join a
+	// failed one; s stays in subs so its handles close with the client
+	if s != nil && c.byKey[s.key] == s {
+		delete(c.byKey, s.key)
+	}
+	c.subsMu.Unlock()
+	if s != nil {
+		s.deliver(Snapshot{Kind: SnapshotError, Err: err})
+	}
+}
+
+// failUndecodable fails whatever waits on a reply that strict decoding refused
+// (a newer server's field). Unknown types and ids are ignored.
+func (c *Client) failUndecodable(data []byte) {
+	var f struct {
+		Type       string `json:"type"`
+		MutID      string `json:"mutId"`
+		ScheduleID string `json:"scheduleId"`
+		WorkflowID string `json:"workflowId"`
+		QueryID    string `json:"queryId"`
+		FeedID     string `json:"feedId"`
+		Error      *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &f) != nil {
+		return
+	}
+	e := wire.ErrorEnvelope{
+		Code:    string(rtdberrors.CodeInternal),
+		Message: "the reply could not be decoded; the call may have been applied",
+	}
+	if f.Error != nil {
+		e.Message = f.Error.Code + ": " + f.Error.Message
+	}
+	switch f.Type {
+	case "mutateOk", "mutateErr":
+		c.routeReply(wire.ServerMutateErr{MutID: f.MutID, Error: e})
+	case "scheduleOk", "scheduleErr", "scheduleAck", "listSchedulesOk":
+		c.routeReply(wire.ServerScheduleErr{ScheduleID: f.ScheduleID, Error: e})
+	case "startWorkflowOk", "startWorkflowErr", "workflowAck", "listWorkflowsOk":
+		c.routeReply(wire.ServerStartWorkflowErr{WorkflowID: f.WorkflowID, Error: e})
+	case "subscribeErr":
+		c.endQuery(f.QueryID, envelopeToRtDb(e))
+	case "feedErr":
+		c.routeFeed(wire.ServerFeedErr{FeedID: f.FeedID, Error: e})
 	}
 }
 

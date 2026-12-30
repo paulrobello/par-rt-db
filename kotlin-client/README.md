@@ -161,6 +161,11 @@ A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried on t
 same connection with the reconnect backoff and emits nothing. Any other code ends
 the flow with an `RtDbException`.
 
+A reply the client cannot decode (an error code or field from a newer server)
+fails its call or flow with `INTERNAL`. For an error frame the
+message carries the raw code and message; for a success frame the call may have
+been applied.
+
 Flows may be collected before `connect()` returns; the first session sends them.
 The backoff starts over only after a session has lasted 5 s.
 

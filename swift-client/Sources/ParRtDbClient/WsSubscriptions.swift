@@ -287,18 +287,23 @@ extension RtDbClient {
                 retrySubscribe(queryId: queryId)
                 return
             }
-            // The shape is rejected and removed: every handle sees the error,
-            // a fresh subscribe to the same shape mints a new queryId.
-            guard let key = queryIdToKey.removeValue(forKey: queryId),
-                  let entry = subscriptionsByKey.removeValue(forKey: key)
-            else { return }
-            subscriptionOrder.removeAll { $0 == key }
-            for sink in entry.sinks {
-                sink.deliver(.failed(error))
-                sink.finish()
-            }
+            endSubscription(queryId: queryId, error: error)
         default:
             preconditionFailure("onQueryUpdate called with a non-query message")
+        }
+    }
+
+    /// The shape is rejected and removed: every handle sees the error, and a
+    /// fresh subscribe to the same shape mints a new queryId.
+    func endSubscription(queryId: String, error: RtDbError) {
+        guard let key = queryIdToKey.removeValue(forKey: queryId),
+              let entry = subscriptionsByKey.removeValue(forKey: key)
+        else { return }
+        entry.retry?.cancel()
+        subscriptionOrder.removeAll { $0 == key }
+        for sink in entry.sinks {
+            sink.deliver(.failed(error))
+            sink.finish()
         }
     }
 
