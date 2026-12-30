@@ -86,7 +86,8 @@ pub(crate) fn row_auth_predicate_body(
 /// `compile_filter` can `$n`-bind them like any other value. A marker whose
 /// principal field is `None` resolves to `Null` — the safe no-match
 /// over-approximation (a predicate can never match erroneously on a missing
-/// identity; it simply fails to match).
+/// identity; it simply fails to match). `authorize_predicate_body` compiles
+/// such a leaf to FALSE.
 fn resolve_predicate_markers(expr: &FilterExpr, ctx: &PrincipalCtx) -> FilterExpr {
     match expr {
         FilterExpr::Eq { field, value } => FilterExpr::Eq {
@@ -171,6 +172,6 @@ pub(crate) fn authorize_predicate_body(
         return Ok(None);
     }
     let resolved = resolve_predicate_markers(expr, ctx);
-    let fragment = compile_filter_node(&resolved, table, start_pos, binds)?;
+    let fragment = compile_filter_node(&resolved, table, start_pos, binds, true)?;
     Ok(Some(fragment))
 }

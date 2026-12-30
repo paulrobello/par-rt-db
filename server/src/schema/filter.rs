@@ -42,6 +42,9 @@ pub const MAX_FILTER_DEPTH: usize = 32;
 /// SEC-007: hard ceiling on `in` list length. Each value becomes one bound
 /// placeholder, so an unbounded list is an unbounded query plan.
 pub const MAX_IN_VALUES: usize = 1000;
+/// Cap on the values one filter binds in total. Postgres takes 65535
+/// parameters per statement; this leaves room for the other ones.
+pub const MAX_FILTER_BINDS: usize = 60_000;
 
 /// Walk `expr` validating its field references against `table`'s declared
 /// fields. Reused by `validate_structure` (for the server-declared `authorize`

@@ -1879,3 +1879,50 @@ async fn ranking_options_reject_wrong_mode_and_out_of_range() {
         assert_eq!(err.code, ErrorCode::BadRequest, "{extra}");
     }
 }
+
+// r1-sql-schema-20
+#[tokio::test]
+async fn hybrid_search_caps_its_query_text_like_search() {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let name = crate::common::wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables":{"notes":{
+        "fields":{"body":{"type":"string"},"e":{"type":"vector","dimensions":2}},
+        "indexes":[{"name":"s","fields":["body"],"search":true},
+                   {"name":"v","fields":["e"],"vector":{"dimensions":2}}]}}}))
+    .expect("schema");
+    ddl::push_schema(&state.pool, &name, schema.clone())
+        .await
+        .expect("push");
+    let hybrid = |text: String| -> Query {
+        serde_json::from_value(serde_json::json!({"table":"notes",
+            "hybridSearch":{"query":text,"vector":[1,0],"limit":5}}))
+        .expect("query")
+    };
+    let ctx = PrincipalCtx::bypass();
+    execute_query(
+        &state.pool,
+        &name,
+        &schema,
+        &hybrid("a".repeat(4096)),
+        &ctx,
+        false,
+    )
+    .await
+    .expect("4096 bytes is accepted");
+    for text in ["a".repeat(4097), "a\0b".to_string(), "  ".to_string()] {
+        let len = text.len();
+        let err = execute_query(&state.pool, &name, &schema, &hybrid(text), &ctx, false)
+            .await
+            .expect_err("refused text");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{len}: {}", err.message);
+        assert!(
+            err.message.starts_with("hybridSearch query text"),
+            "{}",
+            err.message
+        );
+    }
+}

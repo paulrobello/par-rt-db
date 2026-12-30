@@ -275,7 +275,12 @@ pub(crate) fn verify_authorize_doc(
 ) -> Result<(), RtDbError> {
     if let Some(authorize) = &table_def.authorize
         && ctx.user_id.is_some()
-        && !filter_matches(&serde_json::Value::Object(doc.clone()), authorize, ctx)
+        && !filter_matches(
+            &serde_json::Value::Object(doc.clone()),
+            authorize,
+            ctx,
+            table_def,
+        )
     {
         return Err(RtDbError::forbidden(
             "write conflicts with the table's authorize predicate",
@@ -299,7 +304,15 @@ pub(crate) fn stamp_ttl_default(
         && let Some(duration) = ttl.default_duration_ms
         && !doc.contains_key(&ttl.field)
     {
-        doc.insert(ttl.field.clone(), serde_json::Value::from(now + duration));
+        let expires_at = now.saturating_add(duration);
+        let value = match table_def.fields.get(&ttl.field) {
+            Some(FieldType::Int64) => serde_json::Value::String(expires_at.to_string()),
+            Some(FieldType::Optional { inner }) if matches!(**inner, FieldType::Int64) => {
+                serde_json::Value::String(expires_at.to_string())
+            }
+            _ => serde_json::Value::from(expires_at),
+        };
+        doc.insert(ttl.field.clone(), value);
     }
     doc
 }
@@ -402,9 +415,10 @@ pub(crate) fn stamp_computed(
     now: i64,
 ) -> Result<serde_json::Map<String, serde_json::Value>, RtDbError> {
     for (name, expr) in &table_def.computed {
-        let value = eval_value_expr(expr, &doc, now, &PrincipalCtx::bypass()).map_err(|e| {
-            RtDbError::bad_request(format!("computed field '{name}': {}", e.message))
-        })?;
+        let value =
+            eval_value_expr(expr, &doc, now, &PrincipalCtx::bypass(), table_def).map_err(|e| {
+                RtDbError::bad_request(format!("computed field '{name}': {}", e.message))
+            })?;
         if value.is_null() {
             doc.remove(name);
         } else {
@@ -442,6 +456,30 @@ fn normalize_computed_value(ty: &FieldType, value: serde_json::Value) -> serde_j
 
 #[cfg(test)]
 mod computed_normalization_tests {
+    #[test]
+    fn ttl_default_follows_the_field_type_and_saturates() {
+        let table = |ty: serde_json::Value| -> crate::schema::TableDef {
+            serde_json::from_value(serde_json::json!({
+                "fields": {"at": ty}, "indexes": [],
+                "ttl": {"field": "at", "defaultDurationMs": 10}
+            }))
+            .expect("table")
+        };
+        let stamped = |ty: serde_json::Value, now: i64| {
+            super::stamp_ttl_default(&table(ty), serde_json::Map::new(), now)["at"].clone()
+        };
+        let int64 = serde_json::json!({"type":"int64"});
+        let optional = serde_json::json!({"type":"optional","inner":{"type":"int64"}});
+        let number = serde_json::json!({"type":"number"});
+        assert_eq!(stamped(int64.clone(), 5), serde_json::json!("15"));
+        assert_eq!(stamped(optional, 5), serde_json::json!("15"));
+        assert_eq!(stamped(number, 5), serde_json::json!(15));
+        assert_eq!(
+            stamped(int64, i64::MAX),
+            serde_json::json!(i64::MAX.to_string())
+        );
+    }
+
     use super::*;
 
     /// RT-164: an integral interpreter result stores the canonical decimal

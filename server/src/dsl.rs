@@ -391,15 +391,9 @@ pub(crate) fn resolve_value(v: &serde_json::Value, ctx: &PrincipalCtx) -> serde_
     v.clone()
 }
 
-/// Typed comparison between a doc field value (`a`, `None` when the field is
-/// absent) and a resolved predicate value (`b`). Numbers compare as `f64`,
-/// strings compare as `str`, booleans compare as `bool`. Returns `None` on any
-/// type-mismatch or missing field — the over-approximation that ensures a
-/// `Gt`/`Gte`/`Lt`/`Lte` leaf with doubt can never match erroneously (the
-/// comparison arms in `filter_matches` treat `None` as "no match").
-fn cmp_json(a: Option<&serde_json::Value>, b: &serde_json::Value) -> Option<Ordering> {
-    let a = a?;
-    // Numbers compare as f64 regardless of integer/float width.
+/// Orders two JSON scalars: numbers as `f64`, strings as `str`, booleans as
+/// `bool`. `None` for any other pairing.
+fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> Option<Ordering> {
     if let (Some(an), Some(bn)) = (a.as_f64(), b.as_f64()) {
         return an.partial_cmp(&bn);
     }
@@ -412,14 +406,72 @@ fn cmp_json(a: Option<&serde_json::Value>, b: &serde_json::Value) -> Option<Orde
     None
 }
 
+/// Orders two binds of one kind, as the typed SQL comparison does.
+fn cmp_binds(a: &EqBind, b: &EqBind) -> Option<Ordering> {
+    match (a, b) {
+        (EqBind::Text(x), EqBind::Text(y)) => Some(x.cmp(y)),
+        (EqBind::Num(x), EqBind::Num(y)) => x.partial_cmp(y),
+        (EqBind::Bool(x), EqBind::Bool(y)) => Some(x.cmp(y)),
+        (EqBind::I64(x), EqBind::I64(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+/// Whether SQL compares `field` as a typed scalar: an indexed column, or a
+/// declared scalar extracted from jsonb. Every other type compares as jsonb.
+fn compares_typed(table: &TableDef, field: &str, ty: &FieldType) -> bool {
+    let inner = match ty {
+        FieldType::Optional { inner } => inner.as_ref(),
+        _ => ty,
+    };
+    indexed_column_type(ty).is_ok()
+        && (matches!(
+            inner,
+            FieldType::String
+                | FieldType::Id { .. }
+                | FieldType::Number
+                | FieldType::Int64
+                | FieldType::Boolean
+        ) || table
+            .indexes
+            .iter()
+            .any(|index| index.fields.iter().any(|f| f == field)))
+}
+
+/// Compares the stored `field` with one predicate value the way the SQL scan
+/// does. The outer `None` is SQL NULL (a null or absent side, or one that does
+/// not convert to the declared scalar type): no operator matches it, `neq`
+/// included. `Some(None)` is two comparable values of different kinds, which
+/// only `neq` matches.
+fn compare_field(
+    table: &TableDef,
+    doc: &serde_json::Value,
+    field: &str,
+    value: &serde_json::Value,
+    ctx: &PrincipalCtx,
+) -> Option<Option<Ordering>> {
+    let stored = doc.get(field).filter(|v| !v.is_null())?;
+    let value = resolve_value(value, ctx);
+    if value.is_null() {
+        return None;
+    }
+    match table.fields.get(field) {
+        Some(ty) if compares_typed(table, field, ty) => {
+            let stored = eq_bind_for(ty, stored).ok()?;
+            let value = eq_bind_for(ty, &value).ok()?;
+            cmp_binds(&stored, &value).map(Some)
+        }
+        _ => Some(cmp_json(stored, &value)),
+    }
+}
+
 /// Evaluates `expr` against an in-memory `doc` with principal markers resolved
 /// against `ctx`. This is the Rust-level counterpart to the SQL `compile_filter`
 /// path, used where a doc is already materialized: point-reads, write
 /// pre-checks, and insert verification (Tasks 7-9).
 ///
-/// Over-approximation rule: any missing-field or type-mismatch doubt in a
-/// comparison yields "no match" (`cmp_json` returns `None` ⇒ the comparison
-/// arms are `false`), so `filter_matches` never matches erroneously. It is a
+/// Comparisons follow the declared field type in `table` (`compare_field`), so
+/// int64 decimal strings order as numbers and `5` equals `5.0`. It is a
 /// pure boolean; the caller decides the security default on a `false` result
 /// (Forbidden for writes, excluded for reads) — `filter_matches` does NOT
 /// decide Forbidden vs. filter.
@@ -438,31 +490,38 @@ fn cmp_json(a: Option<&serde_json::Value>, b: &serde_json::Value) -> Option<Orde
 /// `authorize` predicates, which use `filter_matches` on the write path and the
 /// SQL compile on the read path; a divergence there was an auth bypass.
 /// Reviewers adding a new comparison variant must keep both arms consistent.
-pub fn filter_matches(doc: &serde_json::Value, expr: &FilterExpr, ctx: &PrincipalCtx) -> bool {
+pub fn filter_matches(
+    doc: &serde_json::Value,
+    expr: &FilterExpr,
+    ctx: &PrincipalCtx,
+    table: &TableDef,
+) -> bool {
+    let cmp = |field: &str, value: &serde_json::Value| compare_field(table, doc, field, value, ctx);
+    let matches = |e: &FilterExpr| filter_matches(doc, e, ctx, table);
     match expr {
-        FilterExpr::Eq { field, value } => doc
-            .get(field)
-            .is_some_and(|d| d == &resolve_value(value, ctx)),
-        FilterExpr::Neq { field, value } => doc
-            .get(field)
-            .is_some_and(|d| d != &resolve_value(value, ctx)),
-        FilterExpr::Gt { field, value } => cmp_json(doc.get(field), &resolve_value(value, ctx))
-            .is_some_and(|o| o == Ordering::Greater),
-        FilterExpr::Gte { field, value } => cmp_json(doc.get(field), &resolve_value(value, ctx))
-            .is_some_and(|o| o != Ordering::Less),
-        FilterExpr::Lt { field, value } => cmp_json(doc.get(field), &resolve_value(value, ctx))
-            .is_some_and(|o| o == Ordering::Less),
-        FilterExpr::Lte { field, value } => cmp_json(doc.get(field), &resolve_value(value, ctx))
-            .is_some_and(|o| o != Ordering::Greater),
-        FilterExpr::In { field, values } => doc
-            .get(field)
-            .is_some_and(|d| values.iter().any(|v| d == &resolve_value(v, ctx))),
-        FilterExpr::And { exprs } => exprs.iter().all(|e| filter_matches(doc, e, ctx)),
-        FilterExpr::Or { exprs } => exprs.iter().any(|e| filter_matches(doc, e, ctx)),
+        FilterExpr::Eq { field, value } => cmp(field, value) == Some(Some(Ordering::Equal)),
+        FilterExpr::Neq { field, value } => {
+            cmp(field, value).is_some_and(|o| o != Some(Ordering::Equal))
+        }
+        FilterExpr::Gt { field, value } => cmp(field, value) == Some(Some(Ordering::Greater)),
+        FilterExpr::Gte { field, value } => matches!(
+            cmp(field, value),
+            Some(Some(Ordering::Greater | Ordering::Equal))
+        ),
+        FilterExpr::Lt { field, value } => cmp(field, value) == Some(Some(Ordering::Less)),
+        FilterExpr::Lte { field, value } => matches!(
+            cmp(field, value),
+            Some(Some(Ordering::Less | Ordering::Equal))
+        ),
+        FilterExpr::In { field, values } => values
+            .iter()
+            .any(|v| cmp(field, v) == Some(Some(Ordering::Equal))),
+        FilterExpr::And { exprs } => exprs.iter().all(matches),
+        FilterExpr::Or { exprs } => exprs.iter().any(matches),
         // `Not` inverts the inner boolean. The SQL compile path emits
         // `NOT COALESCE((<inner>), FALSE)` so a NULL inner (absent field)
         // becomes FALSE→TRUE here and on SQL — the two agree (SEC-117).
-        FilterExpr::Not { expr } => !filter_matches(doc, expr, ctx),
+        FilterExpr::Not { expr } => !matches(expr),
         FilterExpr::Contains { field, value } => doc
             .get(field)
             .and_then(|v| v.as_array())

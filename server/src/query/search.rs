@@ -299,6 +299,31 @@ fn escape_like(s: &str) -> String {
     out
 }
 
+/// The text checks `search` and `hybridSearch` share; `terminal` opens the
+/// message.
+fn validate_query_text(terminal: &str, text: &str) -> Result<(), RtDbError> {
+    if text.trim().is_empty() {
+        return Err(RtDbError::bad_request(format!(
+            "{terminal} query text must not be empty"
+        )));
+    }
+    // SEC-007: bound the text handed to `websearch_to_tsquery`/`ILIKE` before
+    // any compilation work happens.
+    if text.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(RtDbError::bad_request(format!(
+            "{terminal} query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"
+        )));
+    }
+    // Postgres text cannot carry U+0000; reject before the text reaches a
+    // bind (adversarial round 1 RT-012).
+    if text.contains('\0') {
+        return Err(RtDbError::bad_request(format!(
+            "{terminal} query text must not contain NUL (U+0000)"
+        )));
+    }
+    Ok(())
+}
+
 /// Request-shape validation for a `search` terminal, run before any SQL is
 /// built. Returns the matching search index. Rejection order is part of the
 /// wire contract (first failing check wins): empty text, oversized text,
@@ -308,25 +333,7 @@ fn validate_search<'a>(
     table_def: &'a TableDef,
     search: &SearchQuery,
 ) -> Result<&'a IndexDef, RtDbError> {
-    if search.query.trim().is_empty() {
-        return Err(RtDbError::bad_request(
-            "search query text must not be empty",
-        ));
-    }
-    // SEC-007: bound the text handed to `websearch_to_tsquery`/`ILIKE` before
-    // any compilation work happens.
-    if search.query.len() > MAX_SEARCH_QUERY_BYTES {
-        return Err(RtDbError::bad_request(format!(
-            "search query text must be at most {MAX_SEARCH_QUERY_BYTES} bytes"
-        )));
-    }
-    // Postgres text cannot carry U+0000; reject before the text reaches a
-    // bind (adversarial round 1 RT-012).
-    if search.query.contains('\0') {
-        return Err(RtDbError::bad_request(
-            "search query text must not contain NUL (U+0000)",
-        ));
-    }
+    validate_query_text("search", &search.query)?;
     let index_def = table_def
         .indexes
         .iter()
@@ -781,9 +788,27 @@ pub(crate) fn compile_vector_search(
     })
 }
 
+/// Makes an HNSW scan in this transaction deliver up to `limit` rows. The
+/// default `hnsw.ef_search` of 40 ends a scan after about 40 candidates, and
+/// without iterative scanning a selective filter leaves fewer still.
+pub(crate) async fn set_hnsw_scan(
+    conn: &mut sqlx::PgConnection,
+    limit: u32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT set_config('hnsw.ef_search', $1, true), \
+         set_config('hnsw.iterative_scan', 'strict_order', true)",
+    )
+    .bind(limit.max(40).to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn execute_vector_search(
     cq: CompiledQuery,
     pool: &PgPool,
+    limit: u32,
 ) -> Result<QueryResult, RtDbError> {
     let CompiledQuery { sql, binds, .. } = cq;
     let mut query =
@@ -796,7 +821,10 @@ pub(crate) async fn execute_vector_search(
             EqBind::I64(v) => query.bind(v),
         };
     }
-    let rows = query.fetch_all(pool).await?;
+    let mut tx = pool.begin().await?;
+    set_hnsw_scan(&mut tx, limit).await?;
+    let rows = query.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     let docs = rows
         .into_iter()
         .map(|(id, doc, created_at, version)| merge_doc(id, doc, created_at, version))
@@ -831,11 +859,7 @@ pub(crate) fn compile_hybrid_search(
     let owner_field = sctx.owner_field;
     let collaborators_field = sctx.collaborators_field;
     let ctx = sctx.ctx;
-    if hs.query.trim().is_empty() {
-        return Err(RtDbError::bad_request(
-            "hybrid search query text must not be empty",
-        ));
-    }
+    validate_query_text("hybridSearch", &hs.query)?;
 
     // Resolve the search index (named or first search index on the table).
     let search_index = match &hs.search_index {
@@ -1101,6 +1125,20 @@ pub(crate) async fn execute_hybrid_search(
     Ok(QueryResult::Docs(docs))
 }
 
+/// The cursor form of a ranking key. JSON has no NaN or infinity, which a
+/// zero cosine query vector or an overflowing distance produces.
+fn rank_cursor_value(rank: f64) -> serde_json::Value {
+    if rank.is_nan() {
+        "NaN".into()
+    } else if rank == f64::INFINITY {
+        "Infinity".into()
+    } else if rank == f64::NEG_INFINITY {
+        "-Infinity".into()
+    } else {
+        rank.into()
+    }
+}
+
 /// Execute tail shared by `search`/`vectorSearch`/`hybridSearch` when the
 /// query carries a `paginate` block (ENH-030). Every one of the three compiles
 /// to the same paginated row shape — the terminal's four document columns, the
@@ -1118,12 +1156,17 @@ pub(crate) async fn execute_ranked_paginated(
     pool: &PgPool,
     num_items: u32,
     snippet: bool,
+    ann_limit: Option<u32>,
 ) -> Result<QueryResult, RtDbError> {
     let CompiledQuery { sql, binds, .. } = cq;
     // `(id, doc, created_at, version, snippet?, rank)` — the snippet column is
     // present only for `search` with `snippet: true`, so the two row shapes are
     // fetched separately and normalized to one tuple.
     type RankedRow = (String, serde_json::Value, i64, i64, Option<String>, f64);
+    let mut tx = pool.begin().await?;
+    if let Some(limit) = ann_limit {
+        set_hnsw_scan(&mut tx, limit).await?;
+    }
     let mut rows: Vec<RankedRow> = if snippet {
         let mut query = sqlx::query_as::<_, (String, serde_json::Value, i64, i64, String, f64)>(
             sqlx::AssertSqlSafe(sql),
@@ -1137,7 +1180,7 @@ pub(crate) async fn execute_ranked_paginated(
             };
         }
         query
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .map(|(id, doc, created_at, version, snip, rank)| {
@@ -1157,12 +1200,14 @@ pub(crate) async fn execute_ranked_paginated(
             };
         }
         query
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .map(|(id, doc, created_at, version, rank)| (id, doc, created_at, version, None, rank))
             .collect()
     };
+
+    tx.commit().await?;
 
     let has_next = rows.len() > num_items as usize;
     if has_next {
@@ -1171,7 +1216,7 @@ pub(crate) async fn execute_ranked_paginated(
     let next_cursor =
         if has_next && let Some((last_id, _, last_created_at, _, _, last_rank)) = rows.last() {
             Some(encode_cursor(&[
-                serde_json::json!(last_rank),
+                rank_cursor_value(*last_rank),
                 serde_json::json!(*last_created_at),
                 serde_json::Value::String(last_id.clone()),
             ])?)

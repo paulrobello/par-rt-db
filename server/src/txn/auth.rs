@@ -120,7 +120,7 @@ pub(crate) async fn check_owner(
     }
     if let Some(authorize) = authorize
         && user_is_some
-        && !filter_matches(&doc, authorize, ctx)
+        && !filter_matches(&doc, authorize, ctx, table_def)
     {
         return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
@@ -169,7 +169,7 @@ pub(crate) fn check_owner_doc(
     }
     if let Some(authorize) = authorize
         && user_is_some
-        && !filter_matches(&doc_value, authorize, ctx)
+        && !filter_matches(&doc_value, authorize, ctx, table_def)
     {
         return Err(RtDbError::not_found(format!("document '{id}' not found")));
     }
@@ -228,7 +228,7 @@ pub(crate) fn doc_visible_to(
     }
     if let Some(authorize) = authorize
         && user_is_some
-        && !filter_matches(doc, authorize, ctx)
+        && !filter_matches(doc, authorize, ctx, table_def)
     {
         visible = false;
     }

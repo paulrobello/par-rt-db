@@ -9,6 +9,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::query::FilterExpr;
+use rtdb_server::schema::TableDef;
 use rtdb_server::value_expr::{CaseWhen, ValueExpr, eval_value_expr};
 use serde_json::json;
 use std::hint::black_box;
@@ -85,6 +86,7 @@ fn bench_exprs() -> Vec<(&'static str, ValueExpr)> {
 fn bench_eval_value_expr(c: &mut Criterion) {
     let doc = bench_doc();
     let ctx = PrincipalCtx::bypass();
+    let table = TableDef::default();
     let exprs = bench_exprs();
 
     let mut group = c.benchmark_group("eval_value_expr");
@@ -96,6 +98,7 @@ fn bench_eval_value_expr(c: &mut Criterion) {
                     black_box(&doc),
                     black_box(1_700_000_000_000_i64),
                     black_box(&ctx),
+                    black_box(&table),
                 );
                 black_box(result).expect("eval value expr");
             });

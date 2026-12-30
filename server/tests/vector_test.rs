@@ -1609,3 +1609,197 @@ async fn hybrid_search_paginate_binds_after_the_owner_predicate() {
         "pages bind after the owner predicate and reconstruct the owner-scoped ranking"
     );
 }
+
+async fn vector_db(schema: &SchemaDef) -> (sqlx::PgPool, crate::common::TestDb) {
+    let state = test_state().await;
+    let db = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &db)
+        .await
+        .expect("create database");
+    let db = crate::common::wrap_test_db(db);
+    push_schema(&state.pool, &db, schema.clone())
+        .await
+        .expect("push schema");
+    (state.pool.clone(), db)
+}
+
+fn ids_of(docs: &[serde_json::Value]) -> Vec<String> {
+    docs.iter()
+        .map(|d| d["_id"].as_str().expect("_id").to_string())
+        .collect()
+}
+
+async fn vector_query(
+    pool: &sqlx::PgPool,
+    db: &str,
+    schema: &SchemaDef,
+    q: serde_json::Value,
+) -> QueryResult {
+    let q: Query = serde_json::from_value(q).expect("query");
+    execute_query(pool, db, schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .unwrap_or_else(|e| panic!("vectorSearch failed: {:?} {}", e.code, e.message))
+}
+
+// r1-sql-schema-12
+#[tokio::test]
+async fn vector_search_returns_limit_rows_from_a_large_and_a_filtered_table() {
+    let schema = vector_schema(8, true);
+    let (pool, db) = vector_db(&schema).await;
+    let mut seed = 12345u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+    };
+    for chunk in 0..3 {
+        let steps = (0..1000)
+            .map(|i| {
+                let user = if (chunk * 1000 + i) % 100 == 0 {
+                    "rare"
+                } else {
+                    "common"
+                };
+                let e: Vec<f64> = (0..8).map(|_| next()).collect();
+                Step::Insert {
+                    table: "docs".into(),
+                    doc: serde_json::json!({"userId":user,"embedding":e})
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                }
+            })
+            .collect();
+        execute_txn(
+            &pool,
+            &db,
+            &schema,
+            &Transaction { steps },
+            &PrincipalCtx::bypass(),
+            None,
+        )
+        .await
+        .expect("seed");
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ANALYZE \"db_{}\".\"t_docs\"",
+        &*db
+    )))
+    .execute(&pool)
+    .await
+    .expect("analyze");
+    let probe = serde_json::json!([1, 0, 0, 0, 0, 0, 0, 1]);
+    for limit in [100, 256] {
+        let res = vector_query(
+            &pool,
+            &db,
+            &schema,
+            serde_json::json!({"table":"docs",
+            "vectorSearch":{"index":"by_embedding","vector":probe,"limit":limit}}),
+        )
+        .await;
+        let QueryResult::Docs(docs) = res else {
+            panic!("docs")
+        };
+        assert_eq!(docs.len(), limit, "unfiltered");
+        let res = vector_query(
+            &pool,
+            &db,
+            &schema,
+            serde_json::json!({"table":"docs",
+            "vectorSearch":{"index":"by_embedding","vector":probe,"limit":limit},
+            "paginate":{"numItems":limit}}),
+        )
+        .await;
+        let QueryResult::Paginated(page) = res else {
+            panic!("page")
+        };
+        assert_eq!(page.docs.len(), limit, "paginated");
+    }
+    let res = vector_query(
+        &pool,
+        &db,
+        &schema,
+        serde_json::json!({"table":"docs",
+        "vectorSearch":{"index":"by_embedding","vector":probe,"limit":20,
+                        "filter":{"op":"eq","field":"userId","value":"rare"}}}),
+    )
+    .await;
+    let QueryResult::Docs(docs) = res else {
+        panic!("docs")
+    };
+    assert_eq!(docs.len(), 20, "filter keeping 1 percent");
+}
+
+/// Walks every page one row at a time and compares it with the ranking. Equal
+/// distances have no order in the unpaginated query, so the order is taken from
+/// one page holding everything, which applies the pagination tie-breakers.
+async fn walk_matches_ranking(metric: DistanceMetric, rows: &[[f64; 2]], probe: [f64; 2]) {
+    let schema = vector_schema_with_metric(2, false, metric);
+    let (pool, db) = vector_db(&schema).await;
+    for e in rows {
+        execute_txn(
+            &pool,
+            &db,
+            &schema,
+            &Transaction {
+                steps: vec![Step::Insert {
+                    table: "docs".into(),
+                    doc: serde_json::json!({"embedding":e})
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                }],
+            },
+            &PrincipalCtx::bypass(),
+            None,
+        )
+        .await
+        .expect("insert");
+    }
+    let base = serde_json::json!({"table":"docs",
+        "vectorSearch":{"index":"by_embedding","vector":probe,"limit":50}});
+    let QueryResult::Docs(all) = vector_query(&pool, &db, &schema, base.clone()).await else {
+        panic!("docs")
+    };
+    assert!(all.len() >= 2, "need two pages");
+    let mut whole = base.clone();
+    whole["paginate"] = serde_json::json!({"numItems":50});
+    let QueryResult::Paginated(ranking) = vector_query(&pool, &db, &schema, whole).await else {
+        panic!("page")
+    };
+    let ranking = ids_of(&ranking.docs);
+    let (mut unpaged, mut paged) = (ids_of(&all), ranking.clone());
+    unpaged.sort();
+    paged.sort();
+    assert_eq!(paged, unpaged, "both forms serve the same rows");
+    let mut walked = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..=all.len() {
+        let mut q = base.clone();
+        q["paginate"] = serde_json::json!({"numItems":1,"cursor":cursor});
+        let QueryResult::Paginated(page) = vector_query(&pool, &db, &schema, q).await else {
+            panic!("page")
+        };
+        walked.extend(ids_of(&page.docs));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(walked, ranking);
+}
+
+// r1-sql-schema-13
+#[tokio::test]
+async fn vector_pagination_resumes_over_nan_distances() {
+    let rows = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    walk_matches_ranking(DistanceMetric::Cosine, &rows, [0.0, 0.0]).await;
+}
+
+// r1-sql-schema-13
+#[tokio::test]
+async fn vector_pagination_resumes_over_infinite_distances() {
+    let rows = [[3.0e38, 0.0], [3.0e38, 1.0], [-3.0e38, 0.0], [0.0, 0.0]];
+    walk_matches_ranking(DistanceMetric::L2, &rows, [-3.0e38, 0.0]).await;
+    walk_matches_ranking(DistanceMetric::Ip, &rows, [3.0e38, 0.0]).await;
+}

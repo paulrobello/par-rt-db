@@ -49,6 +49,7 @@ pub use crate::dsl::{
 };
 // ARC-203: the compile/execute surface that used to live in this single file.
 pub(crate) use filter::{compile_filter, compile_filter_literal, compile_scan_where};
+pub(crate) use search::set_hnsw_scan;
 pub use terminals::{CompiledQuery, compile_query};
 
 /// Hard cap on rows returned by a single query, whether via an explicit
@@ -348,16 +349,23 @@ pub async fn execute_query(
                 // size is re-derived here — the same re-derive `snippet` above
                 // and the `paginate` arm below already use.
                 match ranked_page_size(q) {
-                    Some(num_items) => execute_ranked_paginated(cq, pool, num_items, snippet).await,
+                    Some(num_items) => {
+                        execute_ranked_paginated(cq, pool, num_items, snippet, None).await
+                    }
                     None => execute_search(cq, pool, snippet).await,
                 }
             }
-            "vectorSearch" => match ranked_page_size(q) {
-                Some(num_items) => execute_ranked_paginated(cq, pool, num_items, false).await,
-                None => execute_vector_search(cq, pool).await,
-            },
+            "vectorSearch" => {
+                let limit = q.vector_search.as_ref().map_or(0, |v| v.limit);
+                match ranked_page_size(q) {
+                    Some(num_items) => {
+                        execute_ranked_paginated(cq, pool, num_items, false, Some(limit)).await
+                    }
+                    None => execute_vector_search(cq, pool, limit).await,
+                }
+            }
             "hybridSearch" => match ranked_page_size(q) {
-                Some(num_items) => execute_ranked_paginated(cq, pool, num_items, false).await,
+                Some(num_items) => execute_ranked_paginated(cq, pool, num_items, false, None).await,
                 None => execute_hybrid_search(cq, pool).await,
             },
             "count" => execute_count_terminal(cq, pool).await,
@@ -666,6 +674,7 @@ mod tests {
                 value: json!({"$user": true}),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Different principal -> no match.
         assert!(!filter_matches(
@@ -679,6 +688,7 @@ mod tests {
                 email: None,
                 ..Default::default()
             },
+            &TableDef::default(),
         ));
         // Neq: a present-and-unequal field matches; present-and-equal does not.
         assert!(filter_matches(
@@ -688,6 +698,7 @@ mod tests {
                 value: json!("u9"),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -696,6 +707,7 @@ mod tests {
                 value: json!("u1"),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Gt/Gte/Lt/Lte over a numeric field (doc.n == 5).
         assert!(filter_matches(
@@ -705,6 +717,7 @@ mod tests {
                 value: json!(3),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -713,6 +726,7 @@ mod tests {
                 value: json!(7),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(filter_matches(
             &doc,
@@ -721,6 +735,7 @@ mod tests {
                 value: json!(5),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(filter_matches(
             &doc,
@@ -729,6 +744,7 @@ mod tests {
                 value: json!(7),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(filter_matches(
             &doc,
@@ -737,6 +753,7 @@ mod tests {
                 value: json!(5),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -745,6 +762,7 @@ mod tests {
                 value: json!(3),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // In: member present -> true; absent -> false.
         assert!(filter_matches(
@@ -754,6 +772,7 @@ mod tests {
                 values: vec![json!("u1"), json!("u3")],
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -762,6 +781,7 @@ mod tests {
                 values: vec![json!("u9")],
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Contains with `$user` marker against editors[] (deep-equality semantics).
         assert!(filter_matches(
@@ -771,6 +791,7 @@ mod tests {
                 value: json!({"$user": true}),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // And: both children true -> true; one false -> false.
         assert!(filter_matches(
@@ -788,6 +809,7 @@ mod tests {
                 ],
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -804,6 +826,7 @@ mod tests {
                 ],
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Or: visibility public OR owner is caller.
         assert!(filter_matches(
@@ -821,6 +844,7 @@ mod tests {
                 ],
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Not(Exists{archivedat}) -> Exists is false (field present but null) -> Not is true.
         // The absent-field case is covered in the over-approximation companion.
@@ -832,6 +856,7 @@ mod tests {
                 }),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // `$email` marker resolves to ctx.email. Here ctx.email == "u1" matches owner.
         assert!(filter_matches(
@@ -845,6 +870,7 @@ mod tests {
                 email: Some("u1".to_string()),
                 ..Default::default()
             },
+            &TableDef::default(),
         ));
     }
 
@@ -873,6 +899,7 @@ mod tests {
                 value: json!(1),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // `Neq` over a missing field is ALSO false: `is_some_and` means "absent"
         // is treated as "not a match" rather than "trivially unequal". This is
@@ -885,6 +912,7 @@ mod tests {
                 value: json!("x"),
             },
             &ctx,
+            &TableDef::default(),
         ));
         // Eq over a missing field is likewise false.
         assert!(!filter_matches(
@@ -894,6 +922,7 @@ mod tests {
                 value: json!("x"),
             },
             &ctx,
+            &TableDef::default(),
         ));
 
         // 2. Type mismatch on a comparison leaf -> false. `doc.owner` is a
@@ -906,6 +935,7 @@ mod tests {
                 value: json!(1),
             },
             &ctx,
+            &TableDef::default(),
         ));
         assert!(!filter_matches(
             &doc,
@@ -914,6 +944,7 @@ mod tests {
                 value: json!(1),
             },
             &ctx,
+            &TableDef::default(),
         ));
 
         // 3. Not(Exists) over an ABSENT field -> true. Distinct from the
@@ -928,6 +959,7 @@ mod tests {
                 }),
             },
             &ctx,
+            &TableDef::default(),
         ));
 
         // 4. Not(Eq) over an absent field -> true (the permissive direction
@@ -947,6 +979,7 @@ mod tests {
                 }),
             },
             &ctx,
+            &TableDef::default(),
         ));
     }
 
@@ -978,5 +1011,26 @@ mod tests {
             value: json!("a"),
         };
         assert!(compile_filter(&ok, &table, 1, false).is_ok());
+    }
+
+    #[test]
+    fn filter_values_are_capped_in_total() {
+        let table = one_indexed_field_table("n", FieldType::Number);
+        let list = |len: usize| FilterExpr::In {
+            field: "n".into(),
+            values: vec![json!(1); len],
+        };
+        let mut exprs = vec![list(1000); 60];
+        let at = FilterExpr::Or {
+            exprs: exprs.clone(),
+        };
+        assert_eq!(
+            compile_filter(&at, &table, 1, false).unwrap().1.len(),
+            60_000
+        );
+        exprs.push(list(1));
+        let err = compile_filter(&FilterExpr::Or { exprs }, &table, 1, false).unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::BadRequest);
+        assert_eq!(err.message, "filter: at most 60000 values in total");
     }
 }

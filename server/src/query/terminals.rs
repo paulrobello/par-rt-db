@@ -278,7 +278,16 @@ pub(crate) fn compile_query_window<'a>(
     include_deleted: bool,
 ) -> Result<QueryWindow<'a>, RtDbError> {
     let index_def: Option<&IndexDef> = match &q.index {
-        Some(name) => Some(table_def.index(name)?),
+        Some(name) => {
+            let index = table_def.index(name)?;
+            // A vector index has no `f_` column to order or filter by.
+            if index.vector.is_some() {
+                return Err(RtDbError::bad_request(format!(
+                    "index {name} is a vector index; use vectorSearch"
+                )));
+            }
+            Some(index)
+        }
         None => {
             if !q.eq.is_empty() {
                 return Err(RtDbError::bad_request("eq requires an index"));
@@ -532,12 +541,13 @@ fn compile_distinct_terminal(
     // An int64 field projects through the same decimal-string wire
     // convention as aggregate sum/min/max (`OP(col)::text`): a raw jsonb
     // number loses precision past 2^53 in every JS/double client (RT-014).
+    // It is ordered and capped on the column itself, so it sorts as a number.
     let field_is_int64 = table_def
         .fields
         .get(field_name)
         .is_some_and(is_int64_index_field);
     let projection = if field_is_int64 {
-        format!("to_jsonb(\"{col}\"::text)")
+        format!("\"{col}\"")
     } else {
         format!("to_jsonb(\"{col}\")")
     };
@@ -548,6 +558,10 @@ fn compile_distinct_terminal(
         sql.push_str(&where_conditions.join(" AND "));
     }
     sql.push_str(&format!(" ORDER BY v LIMIT ${limit_placeholder}"));
+    if field_is_int64 {
+        // `s.v`, because a bare `v` here would name the text output column.
+        sql = format!("SELECT to_jsonb(s.v::text) AS v FROM ({sql}) s ORDER BY s.v");
+    }
     let mut all = Vec::with_capacity(binds.len() + range_binds.len() + filter_binds.len() + 1);
     all.extend(binds);
     all.extend(range_binds);
@@ -1674,7 +1688,15 @@ impl SortCol<'_> {
                 Ok((format!("${pos}"), EqBind::Text(s.to_string())))
             }
             SortCol::Rank => {
-                let n = value.as_f64().ok_or_else(|| {
+                // JSON has no non-finite numbers, so a NaN or infinite
+                // distance travels as one of these three strings.
+                let non_finite = match value.as_str() {
+                    Some("NaN") => Some(f64::NAN),
+                    Some("Infinity") => Some(f64::INFINITY),
+                    Some("-Infinity") => Some(f64::NEG_INFINITY),
+                    _ => None,
+                };
+                let n = value.as_f64().or(non_finite).ok_or_else(|| {
                     RtDbError::bad_request("cursor value for the ranking key must be a number")
                 })?;
                 Ok((format!("${pos}::float8"), EqBind::Num(n)))
@@ -1858,7 +1880,7 @@ pub(crate) async fn point_read(
             // Convex-style point-read filtering above.
             if let Some(expr) = &table_def.authorize
                 && ctx.user_id.is_some()
-                && !filter_matches(&doc, expr, ctx)
+                && !filter_matches(&doc, expr, ctx, table_def)
             {
                 return Ok(QueryResult::Doc(None));
             }
