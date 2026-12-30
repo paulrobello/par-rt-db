@@ -391,11 +391,11 @@ pub(crate) fn resolve_value(v: &serde_json::Value, ctx: &PrincipalCtx) -> serde_
     v.clone()
 }
 
-/// Orders two JSON scalars: numbers as `f64`, strings as `str`, booleans as
+/// Orders two JSON scalars: numbers as jsonb does (`cmp_numbers`), strings as `str`, booleans as
 /// `bool`. `None` for any other pairing.
 fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> Option<Ordering> {
-    if let (Some(an), Some(bn)) = (a.as_f64(), b.as_f64()) {
-        return an.partial_cmp(&bn);
+    if let (serde_json::Value::Number(an), serde_json::Value::Number(bn)) = (a, b) {
+        return par_rt_db_core::engine::cmp_numbers(an, bn);
     }
     if let (Some(as_), Some(bs)) = (a.as_str(), b.as_str()) {
         return Some(as_.cmp(bs));

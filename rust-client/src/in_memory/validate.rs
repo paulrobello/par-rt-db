@@ -1140,6 +1140,12 @@ fn compare_leaf(
     };
     // A field with no fixed scalar kind compares by JSON kind, as the server's
     // jsonb comparison does.
+    if !has_scalar_kind(fields.get(field))
+        && let (Value::Number(lhs), Value::Number(rhs)) = (doc_val, filter_value)
+    {
+        return par_rt_db_core::engine::cmp_numbers(lhs, rhs)
+            .is_some_and(|order| compare_values(op, &order, &std::cmp::Ordering::Equal));
+    }
     if matches!(op, FilterOp::Eq | FilterOp::Neq) && !has_scalar_kind(fields.get(field)) {
         return query::same_value(doc_val, filter_value) == (op == FilterOp::Eq);
     }

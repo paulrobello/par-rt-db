@@ -5481,3 +5481,90 @@ async fn authorize_email_marker_fails_closed_for_a_user_without_email() {
         assert_eq!(pushed, expected, "{table}: subscribe");
     }
 }
+
+/// The scan (SQL) and the point-read evaluator (Rust) agree on `eq`, `neq`,
+/// `in` and `not` over int64-range numbers in `any` and mixed-union fields.
+#[tokio::test]
+async fn sql_and_rust_agree_on_large_integers_in_untyped_fields() {
+    use rtdb_server::query::filter_matches;
+    let schema: SchemaDef = serde_json::from_value(json!({ "tables": { "items": { "fields": {
+        "a": { "type": "any" },
+        "u": { "type": "union", "variants": [{ "type": "number" }, { "type": "string" }] }
+    }}}}))
+    .expect("schema");
+    let (pool, db, schema) = sec117_setup(schema).await;
+    let user = PrincipalCtx {
+        user_id: Some("alice".to_string()),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            json!(9_007_199_254_740_992_i64),
+            json!(9_007_199_254_740_993_i64),
+            false,
+        ),
+        (
+            json!(9_007_199_254_740_993_i64),
+            json!(9_007_199_254_740_993_i64),
+            true,
+        ),
+        (json!(100_000_000_000_000_000_i64), json!(1e17), true),
+        (json!(1e17), json!(100_000_000_000_000_000_i64), true),
+        (json!(5), json!(5.0), true),
+    ];
+    for (stored, wanted, equal) in cases {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let doc = json!({ "a": stored, "u": stored });
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{}\".\"{}\" (id, doc, created_at, version) VALUES ($1, $2, 1, 1)",
+            rtdb_server::ddl::pg_schema(&db),
+            rtdb_server::ddl::pg_table("items")
+        )))
+        .bind(&id)
+        .bind(&doc)
+        .execute(&pool)
+        .await
+        .expect("seed");
+        for field in ["a", "u"] {
+            let eq = json!({ "op": "eq", "field": field, "value": wanted });
+            for (predicate, expected) in [
+                (eq.clone(), equal),
+                (
+                    json!({ "op": "neq", "field": field, "value": wanted }),
+                    !equal,
+                ),
+                (
+                    json!({ "op": "in", "field": field, "values": [wanted] }),
+                    equal,
+                ),
+                (json!({ "op": "not", "expr": eq }), !equal),
+            ] {
+                let filter: FilterExpr = serde_json::from_value(predicate).expect("filter");
+                let query: Query =
+                    serde_json::from_value(json!({ "table": "items", "filter": filter }))
+                        .expect("query");
+                let result = execute_query(&pool, &db, &schema, &query, &user, false)
+                    .await
+                    .expect("scan");
+                let QueryResult::Docs(docs) = result else {
+                    panic!("expected docs");
+                };
+                let sql = !docs.is_empty();
+                let rust = filter_matches(&doc, &filter, &user, &schema.tables["items"]);
+                assert_eq!(
+                    (sql, rust),
+                    (expected, expected),
+                    "stored {stored}, {filter:?}"
+                );
+            }
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM \"{}\".\"{}\"",
+            rtdb_server::ddl::pg_schema(&db),
+            rtdb_server::ddl::pg_table("items")
+        )))
+        .execute(&pool)
+        .await
+        .expect("clear");
+    }
+}
