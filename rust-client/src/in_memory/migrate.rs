@@ -233,7 +233,15 @@ impl InMemoryRtDbClient {
                 format!("changed field '{table}.{field}' does not exist"),
             )
         })?;
-        if !cast_valid_for(*cast, old_ty) {
+        if matches!(old_ty, FieldType::Optional { .. }) && !matches!(to, FieldType::Optional { .. }) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "changeType for {table}.{field} requires an optional target for an optional source"
+                ),
+            ));
+        }
+        if !cast_valid_for(*cast, super::validate::strip_optional(old_ty)) {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("cast {cast:?} is not valid for {table}.{field}"),
@@ -249,7 +257,7 @@ impl InMemoryRtDbClient {
             let Some(obj) = row.doc.as_object_mut() else {
                 continue;
             };
-            let Some(val) = obj.get(&field_owned).cloned() else {
+            let Some(val) = obj.get(&field_owned).filter(|v| !v.is_null()).cloned() else {
                 continue;
             };
             affected += 1;
@@ -457,12 +465,21 @@ impl InMemoryRtDbClient {
     ) -> Result<(crate::wire::admin::DirectiveReport, Option<String>), RtDbError> {
         use crate::wire::admin::DirectiveReport;
         let t = migrate_table_mut(planned, table)?;
-        if !t.fields.contains_key(field) {
+        let Some(ty) = t.fields.get(field) else {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("setDefault target '{table}.{field}' does not exist"),
             ));
+        };
+        if !validate_value(ty, value) {
+            return Err(RtDbError::new(
+                ErrorCode::SchemaViolation,
+                format!(
+                    "setDefault value for '{table}.{field}' does not match the field's declared type"
+                ),
+            ));
         }
+        super::validate::check_constraints_for_field(t, field, value)?;
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
             if tname != table {

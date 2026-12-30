@@ -1,0 +1,49 @@
+{
+  "name": "migrate-change-type-optional-to-required-rejected",
+  "$comment": "An optional source needs an optional target.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "n": {
+            "type": "optional",
+            "inner": {
+              "type": "number"
+            }
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x",
+      "n": 7
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "n",
+          "to": {
+            "type": "string"
+          },
+          "cast": "toString"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

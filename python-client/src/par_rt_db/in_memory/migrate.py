@@ -747,7 +747,14 @@ class _MigrateEngine(_Core):
                 ErrorCode.BAD_REQUEST,
                 f"changed field '{d.table}.{d.field}' does not exist",
             )
-        if not _cast_valid_for(d.cast, old_ty):
+        if isinstance(old_ty, _FOptional) and not isinstance(d.to, _FOptional):
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"changeType for {d.table}.{d.field} requires an optional target "
+                "for an optional source",
+            )
+        source_ty = old_ty.inner if isinstance(old_ty, _FOptional) else old_ty
+        if not _cast_valid_for(d.cast, source_ty):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"cast {d.cast.value} is not valid for {d.table}.{d.field}",
@@ -878,12 +885,22 @@ class _MigrateEngine(_Core):
     ) -> Any:
         from ..http_client import DirectiveReport
 
+        # Deferred import: store imports this module at load time.
+        from .store import _check_constraints_for_field, validate_value
+
         t = _migrate_table_mut(planned, d.table)
         if d.field not in t.fields:
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"setDefault target '{d.table}.{d.field}' does not exist",
             )
+        if not validate_value(t.fields[d.field], d.value):
+            raise RtDbError(
+                ErrorCode.SCHEMA_VIOLATION,
+                f"setDefault value for '{d.table}.{d.field}' does not match "
+                "the field's declared type",
+            )
+        _check_constraints_for_field(t, d.field, d.value)
         affected = 0
         for (tname, _), row in self._docs.items():
             if tname != d.table:

@@ -617,7 +617,15 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"changed field '"+t.Table+"."+t.Field+"' does not exist")
 	}
-	if !castValidFor(t.Cast, oldTy) {
+	source := oldTy
+	if oldTy.Kind == "optional" {
+		if newTy.Kind != "optional" {
+			return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+				"changeType for "+t.Table+"."+t.Field+" requires an optional target for an optional source")
+		}
+		source = *oldTy.Inner
+	}
+	if !castValidFor(t.Cast, source) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cast "+string(t.Cast)+" is not valid for "+t.Table+"."+t.Field)
 	}
@@ -632,7 +640,7 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 	for _, key := range rows {
 		row := s.docs[key]
 		original, present := row.Doc[t.Field]
-		if !present {
+		if _, null := original.(wire.Null); !present || null {
 			continue
 		}
 		affected++
@@ -771,6 +779,13 @@ func applySetDefault(s *Store, planned **SchemaDef, table, field string, value w
 	if _, ok := td.Fields[field]; !ok {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"setDefault target '"+table+"."+field+"' does not exist")
+	}
+	if !validateValue(td.Fields[field], value) {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeSchemaViolation,
+			"setDefault value for '"+table+"."+field+"' does not match the field's declared type")
+	}
+	if err := checkConstraintsForField(td, field, value); err != nil {
+		return admin.DirectiveReport{}, "", err
 	}
 	affected := int64(0)
 	for key, row := range s.docs {

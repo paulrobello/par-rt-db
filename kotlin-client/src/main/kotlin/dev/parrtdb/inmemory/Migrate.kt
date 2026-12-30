@@ -4,6 +4,7 @@ import dev.parrtdb.admin.Directive
 import dev.parrtdb.admin.DirectiveReport
 import dev.parrtdb.admin.MigrateResult
 import dev.parrtdb.errors.badRequest
+import dev.parrtdb.errors.schemaViolation
 import dev.parrtdb.wire.Cast
 import dev.parrtdb.wire.CaseWhen
 import dev.parrtdb.wire.FilterExpr
@@ -12,6 +13,7 @@ import dev.parrtdb.wire.jsonBool
 import dev.parrtdb.wire.jsonNum
 import dev.parrtdb.wire.jsonStr
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -266,11 +268,15 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
 private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeType): Applied {
     val td = requireMigrateTable(planned, t.table)
     val oldTy = td.fields[t.field] ?: throw badRequest("changed field '${t.table}.${t.field}' does not exist")
-    if (!castValidFor(t.cast, oldTy)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
     val newTy = parseFieldType(t.to)
+    if (oldTy.kind == "optional" && newTy.kind != "optional") {
+        throw badRequest("changeType for ${t.table}.${t.field} requires an optional target for an optional source")
+    }
+    val source = if (oldTy.kind == "optional") oldTy.inner ?: oldTy else oldTy
+    if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
     var affected = 0L
     for (row in tableRows(s, t.table).sortedBy { it.id }) {
-        val original = row.doc[t.field] ?: continue
+        val original = row.doc[t.field]?.takeUnless { it is JsonNull } ?: continue
         affected++
         val coerced = coerceValue(t.cast, original)
         if (coerced != null) {
@@ -336,7 +342,11 @@ private fun applyDropIndex(s: Store, planned: SchemaDef, table: String, name: St
 
 private fun applySetDefault(s: Store, planned: SchemaDef, table: String, field: String, value: JsonElement): Applied {
     val td = requireMigrateTable(planned, table)
-    if (field !in td.fields) throw badRequest("setDefault target '$table.$field' does not exist")
+    val fty = td.fields[field] ?: throw badRequest("setDefault target '$table.$field' does not exist")
+    if (!validateValue(fty, value)) {
+        throw schemaViolation("setDefault value for '$table.$field' does not match the field's declared type")
+    }
+    checkConstraintsForField(td, field, value)
     var affected = 0L
     for (row in tableRows(s, table)) {
         if (!row.doc.containsKey(field)) {

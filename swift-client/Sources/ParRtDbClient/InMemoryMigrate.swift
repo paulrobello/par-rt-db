@@ -1219,7 +1219,18 @@ private func applyChangeTypeDirective(
             code: .badRequest, message: "changed field '\(table).\(field)' does not exist"
         )
     }
-    guard castValidFor(cast, oldTy) else {
+    var source = oldTy
+    if case let .optional(inner) = oldTy {
+        guard case .optional = to else {
+            throw RtDbError(
+                code: .badRequest,
+                message: "changeType for \(table).\(field) requires an optional target "
+                    + "for an optional source"
+            )
+        }
+        source = inner
+    }
+    guard castValidFor(cast, source) else {
         throw RtDbError(
             code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
         )
@@ -1227,7 +1238,7 @@ private func applyChangeTypeDirective(
     let rows = Array(store.rowsFor(table).values)
     var affected: Int64 = 0
     for row in rows {
-        guard let original = row.doc[field] else { continue }
+        guard let original = row.doc[field], original != .null else { continue }
         affected += 1
         if let coerced = coerceValue(cast, original) {
             row.doc[field] = coerced
@@ -1349,11 +1360,19 @@ private func applySetDefaultDirective(
     _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {
     try requireMigrateTable(planned, table)
-    guard planned.tables[table]?.fields[field] != nil else {
+    guard let def = planned.tables[table], let fieldType = def.fields[field] else {
         throw RtDbError(
             code: .badRequest, message: "setDefault target '\(table).\(field)' does not exist"
         )
     }
+    guard validateValue(fieldType, value) else {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "setDefault value for '\(table).\(field)' does not match the field's "
+                + "declared type"
+        )
+    }
+    try checkConstraintsForField(def, field, value)
     var affected: Int64 = 0
     for row in store.rowsFor(table).values {
         let missing = row.doc[field] == nil

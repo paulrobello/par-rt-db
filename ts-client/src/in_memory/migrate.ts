@@ -24,6 +24,7 @@ import type {
   TableJson,
   ValueExprJson,
 } from "../protocol.js";
+import { checkConstraintsForField, validateValue } from "./doc_stamp.js";
 import type { StoredRow } from "./store.js";
 import {
   clone,
@@ -873,13 +874,19 @@ function applyChangeTypeDirective(
   if (!oldTy) {
     throw new RtDbError("BAD_REQUEST", `changed field '${d.table}.${d.field}' does not exist`);
   }
-  if (!castValidFor(d.cast, oldTy)) {
+  if (oldTy.type === "optional" && d.to.type !== "optional") {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `changeType for ${d.table}.${d.field} requires an optional target for an optional source`,
+    );
+  }
+  if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
     throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
   }
   const rows = [...store.rowsFor(d.table).values()];
   let affected = 0;
   for (const row of rows) {
-    if (!(d.field in row.doc)) continue;
+    if (!(d.field in row.doc) || row.doc[d.field] === null) continue;
     affected++;
     const coerced = coerceValue(d.cast, row.doc[d.field]);
     if (coerced !== undefined) {
@@ -1000,6 +1007,13 @@ function applySetDefaultDirective(
   if (!(d.field in t.fields)) {
     throw new RtDbError("BAD_REQUEST", `setDefault target '${d.table}.${d.field}' does not exist`);
   }
+  if (!validateValue(t.fields[d.field]!, d.value)) {
+    throw new RtDbError(
+      "SCHEMA_VIOLATION",
+      `setDefault value for '${d.table}.${d.field}' does not match the field's declared type`,
+    );
+  }
+  checkConstraintsForField(t, d.field, d.value);
   let affected = 0;
   for (const row of store.rowsFor(d.table).values()) {
     if (!(d.field in row.doc)) {

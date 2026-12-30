@@ -1,0 +1,61 @@
+{
+  "name": "migrate-set-default-constraint-rejected",
+  "$comment": "setDefault applies the field constraints to the value.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "n": {
+            "type": "optional",
+            "inner": {
+              "type": "number"
+            }
+          }
+        },
+        "indexes": [],
+        "constraints": {
+          "n": {
+            "max": 5
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "setDefault",
+          "table": "items",
+          "field": "n",
+          "value": 9
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "SCHEMA_VIOLATION"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "a": "x"
+      }
+    ],
+    "unordered": true
+  }
+}
