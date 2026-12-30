@@ -149,3 +149,28 @@ fn a_filter_binds_at_most_60000_values() {
     c.run_query(&filter(0)).expect("at the cap");
     refused(&c, &filter(1), "filter: at most 60000 values in total");
 }
+
+#[tokio::test]
+async fn int64_ttl_default_is_a_saturating_decimal_string() {
+    for (duration, expected) in [(1000, "1700000001000"), (i64::MAX, "9223372036854775807")] {
+        let mut c = client(
+            Table::new()
+                .field("e", FieldType::Int64)
+                .index("by_e", &["e"])
+                .ttl("e", Some(duration)),
+        );
+        insert(&mut c, json!({})).await;
+        let docs = c.run_query(&TableQuery::new("t").collect()).expect("query");
+        assert_eq!(docs[0]["e"], json!(expected));
+    }
+    // A number field keeps a number, and the reaper reads the int64 string.
+    let mut c = client(
+        Table::new()
+            .field("e", FieldType::Int64)
+            .index("by_e", &["e"])
+            .ttl("e", Some(1000)),
+    );
+    insert(&mut c, json!({})).await;
+    assert_eq!(c.tick(Some(1_700_000_001_000)), 0);
+    assert_eq!(c.tick(Some(1_700_000_001_001)), 1);
+}

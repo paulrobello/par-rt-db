@@ -479,7 +479,14 @@ pub(super) fn stamp_ttl_default(
         && !doc.contains_key(&ttl.field)
     {
         let mut out = doc.clone();
-        out.insert(ttl.field.clone(), Value::from(now + d));
+        let at = now.saturating_add(d);
+        // int64 travels as a decimal string.
+        let value = if is_int64_field(table_def.fields.get(&ttl.field)) {
+            Value::String(at.to_string())
+        } else {
+            Value::from(at)
+        };
+        out.insert(ttl.field.clone(), value);
         out
     } else {
         doc.clone()

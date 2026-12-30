@@ -2538,7 +2538,12 @@ impl InMemoryRtDbClient {
                 if t != table_name {
                     continue;
                 }
-                if let Some(at) = row.doc.get(&ttl.field).and_then(Value::as_f64)
+                // An int64 field holds a decimal string, validated on write.
+                let at = row.doc.get(&ttl.field).and_then(|v| match v {
+                    Value::String(s) => s.parse::<i64>().ok().map(|i| i as f64),
+                    other => other.as_f64(),
+                });
+                if let Some(at) = at
                     && at < now as f64
                 {
                     to_remove.push((at, table_name.clone(), id.clone()));
