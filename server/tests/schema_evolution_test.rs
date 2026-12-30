@@ -487,3 +487,37 @@ async fn schema_descriptions_round_trip_through_storage() {
         Some("Renamed description")
     );
 }
+
+// ===========================================================================
+// Declaring a field again after a restore removed it, pkey name collisions,
+// and columns no index uses.
+// ===========================================================================
+
+fn json_schema(value: serde_json::Value) -> SchemaDef {
+    serde_json::from_value(value).expect("schema")
+}
+
+fn tables_schema(names: &[&str]) -> SchemaDef {
+    let mut tables = serde_json::Map::new();
+    for name in names {
+        tables.insert(
+            (*name).to_string(),
+            serde_json::json!({ "fields": { "x": { "type": "string" } } }),
+        );
+    }
+    json_schema(serde_json::json!({ "tables": tables }))
+}
+
+#[tokio::test]
+async fn tables_x_and_x_pkey_coexist_in_either_push_order() {
+    let state = test_state().await;
+    for first in [vec!["a"], vec!["a_pkey"], vec!["a", "a_pkey"]] {
+        let db = fresh_empty_db(&state).await;
+        push_schema(&state.pool, &db, tables_schema(&first))
+            .await
+            .expect("first push");
+        push_schema(&state.pool, &db, tables_schema(&["a", "a_pkey"]))
+            .await
+            .expect("both tables");
+    }
+}

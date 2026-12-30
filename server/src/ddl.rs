@@ -266,6 +266,31 @@ pub fn pg_schema(db: &str) -> String {
     format!("db_{db}")
 }
 
+/// Frees the relation name a table is about to take. Postgres names a primary
+/// key's index `t_<table>_pkey` in the same namespace as the tables, so table
+/// `x`'s key holds the name table `x_pkey` needs. Nothing refers to the key by
+/// name.
+pub(crate) async fn free_table_name(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    table_name: &str,
+) -> Result<(), RtDbError> {
+    let wanted = pg_table(table_name);
+    let holder: Option<i64> = sqlx::query_scalar(
+        "SELECT c.oid::bigint FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace \
+         WHERE ns.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'",
+    )
+    .bind(pg_schema_name)
+    .bind(&wanted)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(oid) = holder {
+        rename_index(tx, pg_schema_name, &wanted, &format!("pk_{oid}")).await?;
+    }
+    Ok(())
+}
+
 /// Shared tail for the per-module `ensure_table` functions (QA-007): one
 /// validate + one `AssertSqlSafe` execute per bare-DDL statement, so the
 /// SQL-invariant checklist has a single enforcement point instead of six.
@@ -1461,6 +1486,7 @@ async fn apply_schema_additive(
 
         match old_table {
             None => {
+                free_table_name(tx, pg_schema_name, table_name).await?;
                 for stmt in create_table_ddl(pg_schema_name, table_name, new_table)? {
                     sqlx::query(AssertSqlSafe(stmt)).execute(&mut **tx).await?;
                 }
@@ -1777,7 +1803,6 @@ pub async fn reconcile_schema_destructive(
 
     sync_index_names(tx, &pg_schema_name, current, target).await?;
     plan_column_rebuild(tx, &pg_schema_name, current, target, &mut diff).await?;
-
     // Standalone sequences (no column dependency), so they can go first.
     for table in &diff.drop_sequences {
         let seq_ident = pg_sequence(table);
