@@ -159,10 +159,12 @@ export function checkConstraintsForField(table: TableJson, field: string, value:
       }
     }
   } else if (base === "string" && typeof value === "string") {
-    if (fc.minLength !== undefined && value.length < fc.minLength) {
+    // Code points, as the server counts; `length` counts UTF-16 units.
+    const length = [...value].length;
+    if (fc.minLength !== undefined && length < fc.minLength) {
       throw violate("minLength");
     }
-    if (fc.maxLength !== undefined && value.length > fc.maxLength) {
+    if (fc.maxLength !== undefined && length > fc.maxLength) {
       throw violate("maxLength");
     }
     if (fc.pattern !== undefined && !new RegExp(fc.pattern).test(value)) {

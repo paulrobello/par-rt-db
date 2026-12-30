@@ -1001,9 +1001,43 @@ def _optional_rejects_null(ty: Any) -> bool:
 def _compiled_pattern(pattern: str) -> re.Pattern[str]:
     """Compile and cache a constraints ``pattern`` for unanchored
     ``re.search`` matching (the server's regex-crate ``is_match`` semantics).
-    Callers validate compilability at push time (``_validate_constraints``),
-    so a push-validated pattern never raises here."""
-    return re.compile(pattern)
+    Push validation (``_validate_constraints``) compiles through this too, so
+    a push-validated pattern never raises on a write."""
+    return re.compile(_end_anchored(pattern))
+
+
+_MULTILINE_FLAG_RE = re.compile(r"\(\?[a-zA-Z]*m")
+
+
+def _end_anchored(pattern: str) -> str:
+    """Rewrite each anchoring ``$`` to ``\\Z``: Python's ``$`` also matches
+    before a final newline, the server's does not. Escaped ``$``, character
+    classes and multiline-mode patterns are left alone."""
+    if _MULTILINE_FLAG_RE.search(pattern):
+        return pattern
+    out: list[str] = []
+    i, in_class = 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            # A `]` first in a class is a literal.
+            head = re.match(r"\[\^?\]?", pattern[i:])
+            assert head is not None
+            out.append(head.group())
+            i += len(head.group())
+            continue
+        elif c == "$":
+            c = "\\Z"
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _check_constraints_for_field(table: TableDef, field: str, value: Any) -> None:
@@ -1154,7 +1188,7 @@ def _validate_constraints(schema: SchemaDef) -> None:
     ``validate_constraints``: each key names a declared field, ``min``/``max``
     sit only on number/int64 (integer bounds on int64),
     ``minLength``/``maxLength``/``pattern`` only on string, bounds don't cross,
-    and ``pattern`` compiles under ``re.compile`` (unanchored search).
+    and ``pattern`` compiles (unanchored search).
     Violations are SCHEMA_VIOLATION naming the field, matching the server's
     typed push error."""
     for table_name, table in schema.tables.items():
@@ -1195,7 +1229,7 @@ def _validate_constraints(schema: SchemaDef) -> None:
             if fc.pattern is not None:
                 try:
                     # Validate compile only (same check the server runs at push time).
-                    re.compile(fc.pattern)
+                    _compiled_pattern(fc.pattern)
                 except re.error:
                     raise violate(f"invalid pattern: '{fc.pattern}'") from None
 

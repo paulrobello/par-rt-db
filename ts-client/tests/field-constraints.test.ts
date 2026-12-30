@@ -229,3 +229,22 @@ describe("field constraints — in-memory write-path enforcement", () => {
     ).resolves.toBeDefined();
   });
 });
+
+describe("field constraints — server-compatible length and pattern", () => {
+  const insert = (constraints: { minLength?: number; maxLength?: number }, s: string) => {
+    const c = client();
+    c.pushSchema(
+      defineSchema({ t: defineTable({ s: t.string() }).constraints({ s: constraints }) }),
+    );
+    return c.mutate({ steps: [{ op: "insert", table: "t", doc: { s } }] });
+  };
+
+  it("counts code points at both length bounds", async () => {
+    await expect(
+      insert({ minLength: 2, maxLength: 2 }, "\u{1F600}\u{1F600}"),
+    ).resolves.toBeDefined();
+    await expect(insert({ minLength: 2 }, "\u{1F600}")).rejects.toMatchObject({
+      code: "SCHEMA_VIOLATION",
+    });
+  });
+});

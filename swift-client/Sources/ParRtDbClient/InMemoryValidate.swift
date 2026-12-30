@@ -834,7 +834,7 @@ func checkConstraintsForField(_ table: TableDef, _ field: String, _ value: JSONV
             // a pattern that fails to compile is a violation, matching the
             // push-time gate that rejects it before any write.
             let matches: Bool
-            if let regex = try? NSRegularExpression(pattern: pattern) {
+            if let regex = try? NSRegularExpression(pattern: endAnchored(pattern)) {
                 let range = NSRange(text.startIndex..., in: text)
                 matches = regex.firstMatch(in: text, range: range) != nil
             } else {
@@ -850,3 +850,47 @@ func checkConstraintsForField(_ table: TableDef, _ field: String, _ value: JSONV
 }
 
 // swiftlint:enable cyclomatic_complexity function_body_length
+
+/// Rewrites each anchoring `$` to `\z`: ICU's `$` also matches before a final
+/// line terminator, the server's does not. Escaped `$`, character classes and
+/// multiline-mode patterns are left alone.
+private func endAnchored(_ pattern: String) -> String {
+    if pattern.range(of: #"\(\?[a-zA-Z]*m"#, options: .regularExpression) != nil {
+        return pattern
+    }
+    var out = ""
+    var depth = 0
+    var escaped = false
+    var classHead = false
+    for char in pattern {
+        if escaped {
+            escaped = false
+            classHead = false
+            out.append(char)
+            continue
+        }
+        // A `]` first in a class (after an optional `^`) is a literal.
+        if classHead, char == "^" || char == "]" {
+            classHead = char == "^"
+            out.append(char)
+            continue
+        }
+        classHead = false
+        switch char {
+        case "\\":
+            escaped = true
+        case "[":
+            depth += 1
+            classHead = true
+        case "]" where depth > 0:
+            depth -= 1
+        case "$" where depth == 0:
+            out += "\\z"
+            continue
+        default:
+            break
+        }
+        out.append(char)
+    }
+    return out
+}

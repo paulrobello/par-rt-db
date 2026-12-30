@@ -16,7 +16,7 @@ from par_rt_db import Mutation
 from par_rt_db.errors import ErrorCode, RtDbError
 from par_rt_db.in_memory import InMemoryRtDbClient, InMemoryRtDbClientOptions
 from par_rt_db.query import Query
-from par_rt_db.schema import SchemaBuilder, t
+from par_rt_db.schema import SchemaBuilder, SchemaDef, t
 
 _TABLE = "tasks"
 
@@ -298,3 +298,27 @@ def test_schema_export_unchanged() -> None:
     exported = c.to_schema_json()
     assert exported is not None
     assert exported.tables[_TABLE].constraints == schema.tables[_TABLE].constraints
+
+
+@pytest.mark.parametrize(
+    ("pattern", "value", "ok"),
+    [
+        ("^a+$", "aa", True),
+        ("^a+$", "a\n", False),
+        (r"^a\$$", "a$", True),
+        ("^[$]$", "$", True),
+        ("^[]$]+$", "]$", True),
+        ("^[]$]+$", "$\n", False),
+        ("(?m)^a$", "a\nb", True),
+    ],
+)
+def test_pattern_dollar_matches_only_at_the_end(pattern: str, value: str, ok: bool) -> None:
+    client = InMemoryRtDbClient()
+    table = {"fields": {"s": {"type": "string"}}, "constraints": {"s": {"pattern": pattern}}}
+    client.push_schema(SchemaDef.model_validate({"tables": {"t": table}}))
+    txn = Mutation.builder().insert("t", {"s": value}).build()
+    if ok:
+        client.mutate(txn)
+    else:
+        with pytest.raises(RtDbError):
+            client.mutate(txn)

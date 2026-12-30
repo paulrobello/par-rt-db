@@ -1,0 +1,43 @@
+{
+ "name": "constraint-pattern-dollar-trailing-newline",
+ "$comment": "`$` matches only at the very end of the value (server regex crate), not before a final newline.",
+ "schema": {
+  "tables": {
+   "t": {
+    "fields": {
+     "s": {
+      "type": "string"
+     }
+    },
+    "constraints": {
+     "s": {
+      "pattern": "^a+$"
+     }
+    }
+   }
+  }
+ },
+ "seed": [
+  {
+   "s": "aa"
+  }
+ ],
+ "op": {
+  "txn": {
+   "steps": [
+    {
+     "op": "insert",
+     "table": "t",
+     "doc": {
+      "s": "a\n"
+     }
+    }
+   ]
+  }
+ },
+ "expect": {
+  "error": {
+   "code": "SCHEMA_VIOLATION"
+  }
+ }
+}
