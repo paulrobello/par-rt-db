@@ -79,7 +79,10 @@ impl InMemoryRtDbClient {
         })?;
         t.fields.insert(to.to_string(), ft);
         for ix in t.indexes.iter_mut() {
-            let filters = ix.vector.iter_mut().flat_map(|v| v.filter_fields.iter_mut());
+            let filters = ix
+                .vector
+                .iter_mut()
+                .flat_map(|v| v.filter_fields.iter_mut());
             for f in ix.fields.iter_mut().chain(filters) {
                 if f == from {
                     *f = to.to_string();
@@ -237,7 +240,8 @@ impl InMemoryRtDbClient {
                 format!("changed field '{table}.{field}' does not exist"),
             )
         })?;
-        if matches!(old_ty, FieldType::Optional { .. }) && !matches!(to, FieldType::Optional { .. }) {
+        if matches!(old_ty, FieldType::Optional { .. }) && !matches!(to, FieldType::Optional { .. })
+        {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!(
@@ -548,10 +552,14 @@ fn rename_id_refs(ty: &mut FieldType, from: &str, to: &str) {
         FieldType::Array { element } => rename_id_refs(element, from, to),
         FieldType::Record { value } => rename_id_refs(value, from, to),
         FieldType::Union { variants } => {
-            variants.iter_mut().for_each(|v| rename_id_refs(v, from, to));
+            variants
+                .iter_mut()
+                .for_each(|v| rename_id_refs(v, from, to));
         }
         FieldType::Object { fields } => {
-            fields.values_mut().for_each(|f| rename_id_refs(f, from, to));
+            fields
+                .values_mut()
+                .for_each(|f| rename_id_refs(f, from, to));
         }
         _ => {}
     }

@@ -1041,7 +1041,10 @@ describe("computed migrate interplay (ENH-028)", () => {
     expect(dropped.schema.tables.users?.computed).toHaveProperty("fullName");
 
     const droppedComputed = c.migrate({
-      directives: [{ op: "dropField", table: "users", field: "fullName" }],
+      directives: [
+        { op: "dropIndex", table: "users", name: "by_fullName" },
+        { op: "dropField", table: "users", field: "fullName" },
+      ],
     });
     expect(droppedComputed.schema.tables.users?.computed).toBeUndefined();
   });

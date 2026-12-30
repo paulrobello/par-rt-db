@@ -972,7 +972,13 @@ def test_migrate_drop_computed_field_removes_its_entry() -> None:
     from par_rt_db import Migration
 
     c = _migrate_client()
-    directives = Migration.builder().drop_field(_TABLE, "fullName").build().directives
+    directives = (
+        Migration.builder()
+        .drop_index(_TABLE, "by_fullName")
+        .drop_field(_TABLE, "fullName")
+        .build()
+        .directives
+    )
     result = c.migrate_schema(directives)
     table = result.schema_.tables[_TABLE]
     assert "fullName" not in table.computed
