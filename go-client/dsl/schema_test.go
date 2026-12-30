@@ -112,3 +112,38 @@ func TestTableBuilderInsertOnly(t *testing.T) {
 		t.Fatalf("insertOnly emitted wrongly: %s", b)
 	}
 }
+
+// A modifier after VectorIndex amends that index, not the one before it.
+func TestModifiersAfterVectorIndexAmendTheVectorIndex(t *testing.T) {
+	filter := wire.FilterExpr(wire.FilterEq{Field: "n", Value: wire.Number("1")})
+	for key, modify := range map[string]func(*TableBuilder){
+		"unique": func(tb *TableBuilder) { tb.Unique() },
+		"trgm":   func(tb *TableBuilder) { tb.Trgm() },
+		"where":  func(tb *TableBuilder) { tb.Where(filter) },
+	} {
+		schema := DefineSchema()
+		schema.Table("t", func(tb *TableBuilder) {
+			tb.Field("n", Int64()).Index("byN", "n").VectorIndex("vec", "v", 2, nil, "cosine")
+			modify(tb)
+		})
+		b, err := json.Marshal(schema.Build())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Tables map[string]struct {
+				Indexes []map[string]any `json:"indexes"`
+			} `json:"tables"`
+		}
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		idx := got.Tables["t"].Indexes
+		if _, ok := idx[0][key]; ok {
+			t.Errorf("%s changed byN: %s", key, b)
+		}
+		if _, ok := idx[1][key]; !ok {
+			t.Errorf("%s missing on vec: %s", key, b)
+		}
+	}
+}

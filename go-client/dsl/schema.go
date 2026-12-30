@@ -236,6 +236,7 @@ func (t *TableBuilder) VectorIndex(name, field string, dims int, filterFields []
 		"name": wire.String(name), "fields": strArray([]string{field}), "vector": wire.Object(spec),
 	}
 	t.indexes = append(t.indexes, wire.Object(idx))
+	t.lastIndex = idx
 	return t
 }
 
