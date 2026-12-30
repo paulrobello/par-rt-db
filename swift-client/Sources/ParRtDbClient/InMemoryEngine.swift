@@ -293,10 +293,13 @@ public final class InMemoryRtDbClient: MigrationStore {
         var touched: Set<String> = []
         let tableSnap = snapshotTables()
         var reports: [DirectiveReport] = []
+        // Counter values a setDefault wrote; applied only when the migration commits.
+        var counterFloors: [String: Int64] = [:]
         do {
             for directive in request.directives {
                 let (report, table) = try applyMigrationDirective(&planned, directive, self)
                 reports.append(report)
+                noteCounterFloor(directive, planned, &counterFloors)
                 if let table {
                     touched.insert(table)
                 }
@@ -322,9 +325,30 @@ public final class InMemoryRtDbClient: MigrationStore {
             restoreTables(tableSnap)
             return MigrateResult(applied: false, schema: planned, directives: reports)
         }
+        advanceCounters(past: counterFloors)
         schema = planned
         notifySubs(touched)
         return MigrateResult(applied: true, schema: planned, directives: reports)
+    }
+
+    private func noteCounterFloor(
+        _ directive: Directive, _ planned: SchemaDef, _ floors: inout [String: Int64]
+    ) {
+        guard case let .setDefault(table, field, _) = directive,
+              planned.tables[table]?.autoIncrementField == field,
+              let store = tables[table] else { return }
+        for row in store.rows.values {
+            if case let .string(text)? = row.doc[field], let value = Int64(text), value > floors[table] ?? 0 {
+                floors[table] = value
+            }
+        }
+    }
+
+    private func advanceCounters(past floors: [String: Int64]) {
+        for (table, highest) in floors where highest < Int64.max {
+            guard let store = tables[table] else { continue }
+            store.autoIncrementNext = max(store.autoIncrementNext, highest + 1)
+        }
     }
 
     // MARK: Queries & transactions

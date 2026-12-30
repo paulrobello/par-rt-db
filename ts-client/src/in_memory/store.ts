@@ -499,6 +499,8 @@ export class InMemoryRtDbClient {
     const touched = new Set<string>();
     const tableSnap = this.snapshotTables();
     const reports: DirectiveReportJson[] = [];
+    // Counter values a setDefault wrote; applied only when the migration commits.
+    const counterFloors = new Map<string, bigint>();
     try {
       for (const d of req.directives) {
         const { report, table } = applyMigrationDirective(planned, d, {
@@ -507,6 +509,9 @@ export class InMemoryRtDbClient {
         });
         reports.push(report);
         if (table) touched.add(table);
+        if (d.op === "setDefault" && planned.tables[d.table]?.autoIncrementField === d.field) {
+          counterFloors.set(d.table, this.highestStored(d.table, d.field));
+        }
       }
       // ENH-028: directive folding must not be able to invalidate a computed
       // entry — e.g. `changeType` retyping a computed field so its
@@ -524,9 +529,24 @@ export class InMemoryRtDbClient {
       this.restoreTables(tableSnap);
       return { applied: false, schema: planned, directives: reports };
     }
+    for (const [table, highest] of counterFloors) {
+      if (highest > (this.autoCounters.get(table) ?? 0n)) this.autoCounters.set(table, highest);
+    }
     this.schema = planned;
     this.notifySubs(touched);
     return { applied: true, schema: planned, directives: reports };
+  }
+
+  /** The highest counter value stored in `field`, or 0. */
+  private highestStored(table: string, field: string): bigint {
+    let highest = 0n;
+    for (const row of this.rowsFor(table).values()) {
+      const value = row.doc[field];
+      if (typeof value === "string" && /^\d+$/.test(value) && BigInt(value) > highest) {
+        highest = BigInt(value);
+      }
+    }
+    return highest;
   }
 
   /** One-shot query — same shape as {@link RtDbHttpClient.query}. */

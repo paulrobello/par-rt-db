@@ -177,6 +177,28 @@ struct InMemoryTests {
         #expect(descendingDocs.map(\.objectValue?["title"]) == [.string("a"), .string("c"), .string("b")])
     }
 
+    // MARK: setDefault on the auto-increment field
+
+    @Test func setDefaultOnTheCounterAdvancesIt() throws {
+        let client = deterministicClient()
+        let schema = try SchemaBuilder()
+            .table("docs") {
+                $0.field("name", .string)
+                    .field("no", .int64)
+                    .autoIncrementField("no")
+            }
+            .build()
+        try client.pushSchema(SchemaBuilder().table("docs") { $0.field("name", .string) }.build())
+        _ = try client.mutate(Transaction(steps: [.insert(table: "docs", doc: ["name": .string("a")])]))
+        try client.pushSchema(schema)
+        _ = try client.migrate(MigrateRequest(directives: [
+            .setDefault(table: "docs", field: "no", value: .string("40"))
+        ]))
+        _ = try client.mutate(Transaction(steps: [.insert(table: "docs", doc: ["name": .string("b")])]))
+        let docs = try array(client.query(Query(table: "docs")))
+        #expect(docs.contains { $0.objectValue?["no"] == .string("41") })
+    }
+
     // MARK: authorize against field types
 
     @Test func pushRefusesAnAuthorizeRuleThatDoesNotFit() throws {

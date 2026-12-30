@@ -4697,3 +4697,29 @@ describe("InMemoryRtDbClient — push checks authorize against field types", () 
     expect(() => new InMemoryRtDbClient().pushSchema(withRule(1))).not.toThrow();
   });
 });
+
+describe("InMemoryRtDbClient — setDefault on the auto-increment field", () => {
+  const before = defineSchema({ docs: defineTable({ name: t.string() }) });
+  const after = defineSchema({
+    docs: defineTable({ name: t.string(), no: t.int64() }).autoIncrementField("no"),
+  });
+
+  async function nextNumber(dryRun: boolean): Promise<unknown> {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(before);
+    await c.mutate(mutation().insert("docs", { name: "a" }).build());
+    c.pushSchema(after);
+    c.migrate({ ...new Migration().setDefault("docs", "no", "40").build(), dryRun });
+    await c.mutate(mutation().insert("docs", { name: "b" }).build());
+    const docs = (await c.query({ json: { table: "docs" } })) as Array<Record<string, unknown>>;
+    return docs.find((d) => d.name === "b")?.no;
+  }
+
+  it("advances the counter past the written value", async () => {
+    expect(await nextNumber(false)).toBe("41");
+  });
+
+  it("leaves the counter alone on a dry run", async () => {
+    expect(await nextNumber(true)).toBe("1");
+  });
+});
