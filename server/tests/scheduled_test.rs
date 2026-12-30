@@ -2260,8 +2260,9 @@ async fn slow_insert_db(pool: &PgPool) -> crate::common::TestDb {
     run_sql(
         pool,
         format!(
-            "CREATE FUNCTION \"{s}\".slow() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN PERFORM pg_sleep(8); RETURN NEW; END $$;
+            "CREATE SEQUENCE \"{s}\".slow_fires;
+             CREATE FUNCTION \"{s}\".slow() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM nextval('\"{s}\".slow_fires'); PERFORM pg_sleep(8); RETURN NEW; END $$;
              CREATE TRIGGER slow BEFORE INSERT ON \"{s}\".\"t_items\"
                FOR EACH ROW WHEN (NEW.doc->>'n' = '1') EXECUTE FUNCTION \"{s}\".slow()"
         ),
@@ -2290,12 +2291,6 @@ async fn a_one_shot_past_the_write_bound_is_retried_once() {
     let slow = add_job(&pool, &db, "oneshot", 2, &insert_n(1)).await;
     warm_up_committer(&state.realtime.committers, &db).await;
     let row = wait_row(&pool, &db, "scheduled_txns", &slow, |r| {
-        r["status"] != "running" && !r["last_error"].is_null()
-    })
-    .await;
-    assert_eq!(row["status"], "pending", "{row}");
-    assert_eq!(row["timeouts"], 1, "{row}");
-    let row = wait_row(&pool, &db, "scheduled_txns", &slow, |r| {
         r["status"] == "error"
     })
     .await;
@@ -2303,6 +2298,14 @@ async fn a_one_shot_past_the_write_bound_is_retried_once() {
         row["last_error"].as_str().unwrap().contains("bound"),
         "{row}"
     );
+    let fires: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT last_value FROM \"{}\".slow_fires",
+        ddl::pg_schema(&db)
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fires, 2);
     let row = row_json(&pool, &db, "scheduled_txns", &good).await;
     assert_eq!(row["fired_count"], 1, "{row}");
     assert_eq!(row["timeouts"], 0, "{row}");
