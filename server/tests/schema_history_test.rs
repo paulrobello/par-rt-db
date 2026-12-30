@@ -529,3 +529,34 @@ async fn restore_that_removes_soft_delete_is_refused_over_deleted_rows() -> anyh
     assert_eq!(rows, json!([]), "the deleted row stays hidden");
     Ok(())
 }
+
+/// A restore that drops a column takes every partial index reading it along;
+/// the surviving ones are built again.
+#[tokio::test]
+async fn reconcile_rebuilds_a_partial_index_whose_column_is_dropped() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = bare_db(&state).await;
+    let schema = |indexes: serde_json::Value| -> rtdb_server::schema::SchemaDef {
+        serde_json::from_value(json!({ "tables": { "items": {
+            "fields": { "k": { "type": "string" }, "st": { "type": "string" } },
+            "indexes": indexes
+        } } }))
+        .expect("schema")
+    };
+    let uk = json!({ "name": "uk", "fields": ["k"], "unique": true,
+        "where": { "op": "eq", "field": "st", "value": "on" } });
+    let current = schema(json!([uk, { "name": "by_st", "fields": ["st"] }]));
+    let target = schema(json!([uk]));
+    rtdb_server::ddl::push_schema(&state.pool, &db, current.clone()).await?;
+    let mut tx = state.pool.begin().await?;
+    rtdb_server::ddl::reconcile_schema_destructive(&mut tx, &db, &current, &target).await?;
+    tx.commit().await?;
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND indexname = 'i_items_uk'",
+    )
+    .bind(format!("db_{}", &*db))
+    .fetch_one(&state.pool)
+    .await?;
+    assert_eq!(count, 1, "the surviving unique index is rebuilt");
+    Ok(())
+}

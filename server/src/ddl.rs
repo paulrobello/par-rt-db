@@ -291,6 +291,14 @@ pub(crate) async fn free_table_name(
     Ok(())
 }
 
+/// Whether a partial-index predicate reads `field`.
+fn predicate_reads(pred: &crate::query::FilterExpr, field: &str) -> bool {
+    let mut renamed = pred.clone();
+    // No field can be named "", so a rewrite shows as a difference.
+    par_rt_db_core::engine::rename_filter_fields(&mut renamed, field, "");
+    renamed != *pred
+}
+
 /// Shared tail for the per-module `ensure_table` functions (QA-007): one
 /// validate + one `AssertSqlSafe` execute per bare-DDL statement, so the
 /// SQL-invariant checklist has a single enforcement point instead of six.
@@ -1119,7 +1127,8 @@ fn create_table_ddl(
 
 /// `ALTER TABLE ADD COLUMN IF NOT EXISTS` + backfill for indexed fields
 /// present in `new` but absent from `old`. No-op when `old` is `None` — a
-/// brand-new table's columns are created by `create_table_ddl` instead.
+/// brand-new table's columns are created by `create_table_ddl` instead. Every
+/// row is written: a column left behind by a dropped index may hold old values.
 async fn add_missing_columns(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
@@ -1146,7 +1155,7 @@ async fn add_missing_columns(
 
         let expr = backfill_expr(pg_type, field_name)?;
         sqlx::query(AssertSqlSafe(format!(
-            "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"{col}\" = {expr} WHERE doc ? '{field_name}'"
+            "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"{col}\" = {expr}"
         )))
         .execute(&mut **tx)
         .await?;
@@ -1756,7 +1765,7 @@ pub(crate) fn reconcile_diff(current: &SchemaDef, target: &SchemaDef) -> Reconci
 }
 
 /// `(table_ident, column)` of every typed column that is `NOT NULL` in the
-/// catalog although its field is declared optional.
+/// catalog although its field is declared optional, or no index uses it.
 async fn stale_not_null_columns<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     pg_schema_name: &str,
@@ -1772,20 +1781,25 @@ async fn stale_not_null_columns<'e>(
     let not_null: HashSet<(String, String)> = not_null.into_iter().collect();
     let mut stale = Vec::new();
     for (table_name, table) in &schema.tables {
+        let table_ident = pg_table(table_name);
+        let mut required = HashSet::new();
         for field in indexed_fields(table) {
-            let column = (pg_table(table_name), pg_col(&field));
-            if matches!(field_type(table, &field)?, FieldType::Optional { .. })
-                && not_null.contains(&column)
-            {
-                stale.push(column);
+            if !matches!(field_type(table, &field)?, FieldType::Optional { .. }) {
+                required.insert(pg_col(&field));
             }
         }
+        stale.extend(
+            not_null
+                .iter()
+                .filter(|(t, c)| *t == table_ident && c.starts_with("f_") && !required.contains(c))
+                .cloned(),
+        );
     }
     Ok(stale)
 }
 
 /// Repairs columns an earlier release left `NOT NULL` when `changeType` made
-/// their field optional. `schema` is the one the tables currently implement.
+/// their field optional, or left one behind with a dropped index. `schema` is the one the tables currently implement.
 /// Catalog-only: no row is rewritten, and `NOT NULL` is never added.
 pub(crate) async fn drop_stale_not_null(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1974,7 +1988,27 @@ pub async fn reconcile_schema_destructive(
     let mut touched: HashSet<String> = HashSet::new();
 
     sync_index_names(tx, &pg_schema_name, current, target).await?;
+    drop_stale_not_null(tx, &pg_schema_name, current).await?;
     plan_column_rebuild(tx, &pg_schema_name, current, target, &mut diff).await?;
+    // Dropping a column takes every partial index reading it along; dropping
+    // those here makes the additive pass build them again.
+    for (table_name, field) in &diff.drop_columns {
+        let Some(table) = current.tables.get(table_name) else {
+            continue;
+        };
+        for index in &table.indexes {
+            let entry = (table_name.clone(), index.name.clone());
+            if index
+                .r#where
+                .as_ref()
+                .is_some_and(|pred| predicate_reads(pred, field))
+                && !diff.drop_indexes.contains(&entry)
+            {
+                diff.drop_indexes.push(entry);
+            }
+        }
+    }
+
     // Standalone sequences (no column dependency), so they can go first.
     for table in &diff.drop_sequences {
         let seq_ident = pg_sequence(table);
