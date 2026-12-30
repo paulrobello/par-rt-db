@@ -879,3 +879,49 @@ async fn purge_ttl_table_before_after_counts() {
         "ttl rows outside the predicate survive"
     );
 }
+
+/// r2-new-code-01: a purge at its default limit audits every row it deletes.
+#[tokio::test]
+async fn purge_at_the_default_limit_audits_every_row() {
+    let base = test_state_with_audit().await;
+    let mut config = base.config.clone();
+    config.max_affected_docs = 10_000;
+    let state = rtdb_server::AppState::new(base.pool.clone(), config, crate::common::test_hot());
+    let addr = spawn_app(state.clone()).await;
+    let (_guard, db) = fresh(&state).await;
+    push_schema(addr, &db).await;
+    let steps: Vec<Value> = (0..10)
+        .map(|_| json!({"op": "insertMany", "table": "feed", "docs": vec![json!({"kind": "wake"}); 1000]}))
+        .collect();
+    let seeded = admin_post(
+        addr,
+        &format!("/admin/db/{db}/mutate"),
+        json!({"txn": {"steps": steps}}),
+    )
+    .await;
+    assert_eq!(seeded.status(), reqwest::StatusCode::OK, "seed failed");
+    let filter = json!({"op": "eq", "field": "kind", "value": "wake"});
+    let (matching, token, limit) = preview_body(addr, &db, "feed", filter.clone(), None).await;
+    assert_eq!((matching, limit), (10_000, 10_000));
+
+    let done = purge(
+        addr,
+        &db,
+        json!({"table": "feed", "filter": filter, "confirm": token}),
+    )
+    .await;
+    let status = done.status();
+    let body = done.text().await.unwrap_or_default();
+    assert_eq!(status, reqwest::StatusCode::OK, "purge failed: {body}");
+    let body: Value = serde_json::from_str(&body).expect("purge body");
+    assert_eq!(body["deleted"], json!(10_000));
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM rtdb.audit_log WHERE db = $1 AND source = 'purge'",
+    )
+    .bind(&db)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count audit rows");
+    assert_eq!(audited, 10_000);
+}

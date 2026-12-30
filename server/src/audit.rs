@@ -47,20 +47,27 @@ pub async fn write_audit_rows_on(
     if ops.is_empty() {
         return Ok(());
     }
-    let ts_ms = now_ms();
-    let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "INSERT INTO rtdb.audit_log (ts_ms, db, tbl, op, doc_id, principal, source) ",
-    );
-    builder.push_values(ops, |mut b, op| {
-        b.push_bind(ts_ms)
-            .push_bind(db)
-            .push_bind(&op.table)
-            .push_bind(op_kind_name(op.kind))
-            .push_bind(&op.id)
-            .push_bind(owner)
-            .push_bind(source);
-    });
-    builder.build().execute(conn).await?;
+    // One array per column: the statement binds a fixed number of values, so no
+    // op count reaches Postgres's 65535-parameter limit.
+    let tables: Vec<&str> = ops.iter().map(|op| op.table.as_str()).collect();
+    let kinds: Vec<&str> = ops.iter().map(|op| op_kind_name(op.kind)).collect();
+    let ids: Vec<&str> = ops.iter().map(|op| op.id.as_str()).collect();
+    sqlx::query(
+        "INSERT INTO rtdb.audit_log (ts_ms, db, tbl, op, doc_id, principal, source) \
+         SELECT $4, $5, o.tbl, o.op, o.doc_id, $6, $7 \
+         FROM UNNEST($1::text[], $2::text[], $3::text[]) \
+             WITH ORDINALITY AS o(tbl, op, doc_id, ord) \
+         ORDER BY o.ord",
+    )
+    .bind(&tables)
+    .bind(&kinds)
+    .bind(&ids)
+    .bind(now_ms())
+    .bind(db)
+    .bind(owner)
+    .bind(source)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
