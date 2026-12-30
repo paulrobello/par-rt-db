@@ -164,3 +164,18 @@ func TestStampComputedInt64ResultsStoreDecimalStrings(t *testing.T) {
 		t.Fatalf("non-i64 result must pass through, got %#v", out["frac"])
 	}
 }
+
+func TestFractionTextFollowsTheServer(t *testing.T) {
+	for in, want := range map[string]string{
+		"12.5": "12.5", "1234567.89": "1234567.89", "1700000000000.5": "1700000000000.5",
+		"0.00001": "0.00001", "-0.000015": "-0.000015", "1e-05": "0.00001",
+		"0.0000015": "1.5e-6", "-1e-7": "-1e-7",
+	} {
+		if got, _ := valueText(wire.Number(in)); got != want {
+			t.Errorf("%s: got %s, want %s", in, got, want)
+		}
+		if got, _ := valueText(wire.Array{wire.Number(in)}); got != "["+want+"]" {
+			t.Errorf("[%s]: got %s", in, got)
+		}
+	}
+}

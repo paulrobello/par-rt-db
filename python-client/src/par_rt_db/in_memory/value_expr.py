@@ -24,6 +24,7 @@ import math
 import re
 from collections.abc import Callable
 from copy import deepcopy
+from decimal import Decimal
 from typing import Any
 
 from ..errors import ErrorCode, RtDbError
@@ -86,7 +87,7 @@ def to_text(v: Any) -> str | None:
     compile path emits. ``None`` means SQL NULL (JSON ``null``) — only a JSON
     null maps to ``None``. Numbers use their JSON number text form (``42`` →
     ``"42"``, ``42.5`` → ``"42.5"``, ``43.0`` → ``"43.0"`` — the serde_json
-    float rendering); objects/arrays use compact JSON text (``{"a":1}`` —
+    float rendering, see ``_float_text``); objects/arrays use compact JSON text (``{"a":1}`` —
     deliberately not Postgres's spaced jsonb text; the semantics table pins
     this convention for all five implementations)."""
     if v is None:
@@ -95,10 +96,30 @@ def to_text(v: Any) -> str | None:
         return "true" if v else "false"
     if isinstance(v, int):
         return str(v)
-    if isinstance(v, float):
-        return json.dumps(v)
     if isinstance(v, str):
         return v
+    return _compact_json(v)
+
+
+def _float_text(v: float) -> str:
+    """The server's text for a float. A fraction is plain shortest decimal
+    down to 0.00001 and an unpadded exponent below it."""
+    if v.is_integer() or not math.isfinite(v):
+        return json.dumps(v)
+    if abs(v) >= 1e-5:
+        return format(Decimal(repr(v)), "f")
+    return repr(v).replace("e-0", "e-")
+
+
+def _compact_json(v: Any) -> str:
+    """Compact JSON text whose floats are written by ``_float_text``."""
+    if isinstance(v, float):
+        return _float_text(v)
+    if isinstance(v, list):
+        return "[" + ",".join(_compact_json(x) for x in v) + "]"
+    if isinstance(v, dict):
+        items = (f"{json.dumps(k)}:{_compact_json(x)}" for k, x in v.items())
+        return "{" + ",".join(items) + "}"
     return json.dumps(v, separators=(",", ":"))
 
 

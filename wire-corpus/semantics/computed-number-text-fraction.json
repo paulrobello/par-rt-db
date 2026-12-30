@@ -1,0 +1,170 @@
+{
+  "name": "computed-number-text-fraction",
+  "$comment": "A computed text of a number with a fraction is plain shortest decimal down to 0.00001 and an unpadded exponent below it, in every engine.",
+  "schema": {
+    "tables": {
+      "t": {
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "label": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_name",
+            "fields": [
+              "name"
+            ]
+          }
+        ],
+        "computed": {
+          "label": {
+            "op": "concat",
+            "parts": [
+              {
+                "op": "literal",
+                "value": "EUR "
+              },
+              {
+                "op": "field",
+                "field": "price"
+              }
+            ]
+          },
+          "text": {
+            "op": "cast",
+            "value": {
+              "op": "field",
+              "field": "price"
+            },
+            "to": "toString"
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "name": "a",
+      "price": 12.5
+    },
+    {
+      "name": "b",
+      "price": 1234567.89
+    },
+    {
+      "name": "c",
+      "price": 1700000000000.5
+    },
+    {
+      "name": "d",
+      "price": 1e-05
+    },
+    {
+      "name": "e",
+      "price": 1.5e-06
+    },
+    {
+      "name": "f",
+      "price": -12.5
+    },
+    {
+      "name": "g",
+      "price": -1234567.89
+    },
+    {
+      "name": "h",
+      "price": -1700000000000.5
+    },
+    {
+      "name": "i",
+      "price": -1e-05
+    },
+    {
+      "name": "j",
+      "price": -1.5e-06
+    }
+  ],
+  "op": {
+    "query": {
+      "table": "t",
+      "index": "by_name"
+    }
+  },
+  "expect": [
+    {
+      "name": "a",
+      "price": 12.5,
+      "label": "EUR 12.5",
+      "text": "12.5"
+    },
+    {
+      "name": "b",
+      "price": 1234567.89,
+      "label": "EUR 1234567.89",
+      "text": "1234567.89"
+    },
+    {
+      "name": "c",
+      "price": 1700000000000.5,
+      "label": "EUR 1700000000000.5",
+      "text": "1700000000000.5"
+    },
+    {
+      "name": "d",
+      "price": 1e-05,
+      "label": "EUR 0.00001",
+      "text": "0.00001"
+    },
+    {
+      "name": "e",
+      "price": 1.5e-06,
+      "label": "EUR 1.5e-6",
+      "text": "1.5e-6"
+    },
+    {
+      "name": "f",
+      "price": -12.5,
+      "label": "EUR -12.5",
+      "text": "-12.5"
+    },
+    {
+      "name": "g",
+      "price": -1234567.89,
+      "label": "EUR -1234567.89",
+      "text": "-1234567.89"
+    },
+    {
+      "name": "h",
+      "price": -1700000000000.5,
+      "label": "EUR -1700000000000.5",
+      "text": "-1700000000000.5"
+    },
+    {
+      "name": "i",
+      "price": -1e-05,
+      "label": "EUR -0.00001",
+      "text": "-0.00001"
+    },
+    {
+      "name": "j",
+      "price": -1.5e-06,
+      "label": "EUR -1.5e-6",
+      "text": "-1.5e-6"
+    }
+  ],
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version"
+  ]
+}

@@ -149,8 +149,19 @@ private fun goFormatG(f: Double): String {
     return sb.toString()
 }
 
-/** Renders a double the way the Go engine does: integral values below 1e15 print without a fraction. */
+/** The server's text for a number with a fraction: plain shortest decimal down to 0.00001, an unpadded exponent below. */
+private fun fractionText(f: Double): String {
+    val bd = BigDecimal(java.lang.Double.toString(f)).stripTrailingZeros()
+    if (Math.abs(f) >= 1e-5) return bd.toPlainString()
+    val digits = bd.unscaledValue().abs().toString()
+    val mantissa = if (digits.length == 1) digits else digits.take(1) + "." + digits.drop(1)
+    val sign = if (f < 0) "-" else ""
+    return "$sign${mantissa}e${digits.length - 1 - bd.scale()}"
+}
+
+/** Numbers with a fraction follow the server; integral values below 1e15 print without a fraction. */
 fun jsNumberString(f: Double): String {
+    if (f != Math.floor(f) && !f.isNaN()) return fractionText(f)
     if (f == Math.floor(f) && !f.isInfinite() && Math.abs(f) < 1e15) return f.toLong().toString()
     return goFormatG(f)
 }
@@ -243,7 +254,19 @@ fun valueText(v: JsonElement?): String? =
         strOf(v) != null -> strOf(v)
         numOf(v) != null -> jsonNumberText(v)
         boolOf(v) != null -> if (boolOf(v) == true) "true" else "false"
-        else -> compactJson(v)
+        else -> compactJson(numberForms(v))
+    }
+
+/** Rewrites every number with a fraction inside arrays and objects into the server's text. */
+private fun numberForms(v: JsonElement): JsonElement =
+    when {
+        v is JsonArray -> JsonArray(v.map { numberForms(it) })
+        v is JsonObject -> JsonObject(v.mapValues { numberForms(it.value) })
+        numOf(v) != null -> {
+            val f = jsonNumberF64(v)
+            if (f != Math.floor(f)) jsonNum(jsNumberString(f)) else v
+        }
+        else -> v
     }
 
 private class NumRes(val value: Double?, val err: RtDbException?) {

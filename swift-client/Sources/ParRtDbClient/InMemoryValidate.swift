@@ -743,9 +743,25 @@ func docToNumber(_ docVal: JSONValue) -> Double? {
     }
 }
 
-/// JS number-to-string: integral doubles print without a fraction (`5.0` is
-/// `"5"`, matching `String(5)` in JS and `JSON.stringify`).
+/// The server's text for a number with a fraction: plain shortest decimal down
+/// to 0.00001, an unpadded exponent below it.
+private func fractionText(_ double: Double) -> String {
+    let text = String(double)
+    guard let mark = text.range(of: "e-"), let exponent = Int(text[mark.upperBound...]) else {
+        return text
+    }
+    let mantissa = text[..<mark.lowerBound]
+    guard abs(double) >= 1e-5 else { return "\(mantissa)e-\(exponent)" }
+    let zeros = String(repeating: "0", count: exponent - 1)
+    return (double < 0 ? "-0." : "0.") + zeros + mantissa.filter(\.isNumber)
+}
+
+/// Numbers with a fraction follow the server; integral doubles print without a
+/// fraction (`5.0` is `"5"`, matching `String(5)` in JS and `JSON.stringify`).
 func jsNumberString(_ double: Double) -> String {
+    if double.isFinite, double != double.rounded() {
+        return fractionText(double)
+    }
     if double.isFinite, double == double.rounded(), abs(double) < 1e15, let int = Int64(exactly: double) {
         return String(int)
     }

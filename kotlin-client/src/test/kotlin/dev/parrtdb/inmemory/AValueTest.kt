@@ -161,8 +161,8 @@ class AValueTest {
         assertEquals("5", jsNumberString(5.0))
         assertEquals("1.5", jsNumberString(1.5))
         assertEquals("1e+15", jsNumberString(1e15))
-        assertEquals("1.2345675e+06", jsNumberString(1234567.5))
-        assertEquals("1e-05", jsNumberString(0.00001))
+        assertEquals("1234567.5", jsNumberString(1234567.5))
+        assertEquals("0.00001", jsNumberString(0.00001))
         assertEquals("0.0001", jsNumberString(0.0001))
         assertEquals(3L, jsonNumberI64(j("3")))
         assertFailsWith<RtDbException> { jsonNumberI64(j("3.0")) }
@@ -206,5 +206,19 @@ class AValueTest {
         validateFilterExpr(FilterExpr.In("plain", mixed), t)
         assertFailsWith<RtDbException> { validateFilterExpr(FilterExpr.In("total", listOf(j("\"x\""), j("0"))), t) }
         assertFailsWith<RtDbException> { validateFilterExpr(FilterExpr.In("any", mixed), t) }
+    }
+
+    @Test
+    fun fractionTextFollowsTheServer() {
+        val cases =
+            mapOf(
+                "12.5" to "12.5", "1234567.89" to "1234567.89", "1700000000000.5" to "1700000000000.5",
+                "0.00001" to "0.00001", "-0.000015" to "-0.000015", "1e-05" to "0.00001",
+                "0.0000015" to "1.5e-6", "-1e-7" to "-1e-7",
+            )
+        for ((input, want) in cases) {
+            assertEquals(want, valueText(j(input)), input)
+            assertEquals("[$want]", valueText(j("[$input]")), input)
+        }
     }
 }

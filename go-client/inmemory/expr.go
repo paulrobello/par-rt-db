@@ -146,10 +146,17 @@ func parseCanonicalI64(text string) (int64, bool) {
 	return parseI64(text)
 }
 
-// jsNumberString renders a finite double the way JS String(number) does:
-// integral values print without a fraction.
+// jsNumberString renders a finite double: integral values below 1e15 print
+// without a fraction. A number with a fraction follows the server, which
+// writes plain shortest decimal down to 0.00001 and an unpadded exponent below.
 func jsNumberString(f float64) string {
-	if f == math.Trunc(f) && math.Abs(f) < 1e15 {
+	if f != math.Trunc(f) {
+		if math.Abs(f) >= 1e-5 {
+			return strconv.FormatFloat(f, 'f', -1, 64)
+		}
+		return strings.Replace(strconv.FormatFloat(f, 'e', -1, 64), "e-0", "e-", 1)
+	}
+	if math.Abs(f) < 1e15 {
 		return strconv.FormatInt(int64(f), 10)
 	}
 	return strconv.FormatFloat(f, 'g', -1, 64)
@@ -186,8 +193,34 @@ func valueText(v wire.JSONValue) (string, bool) {
 		}
 		return "false", true
 	default:
-		text, ok := compactJSON(v)
+		text, ok := compactJSON(numberForms(v))
 		return text, ok
+	}
+}
+
+// numberForms rewrites every number with a fraction inside arrays and objects
+// into the server's text; integral literals stay as they are spelled.
+func numberForms(v wire.JSONValue) wire.JSONValue {
+	switch t := v.(type) {
+	case wire.Number:
+		if f := jsonNumberF64(t); f != math.Trunc(f) {
+			return wire.Number(jsNumberString(f))
+		}
+		return t
+	case wire.Array:
+		out := make(wire.Array, len(t))
+		for i, item := range t {
+			out[i] = numberForms(item)
+		}
+		return out
+	case wire.Object:
+		out := make(wire.Object, len(t))
+		for k, item := range t {
+			out[k] = numberForms(item)
+		}
+		return out
+	default:
+		return v
 	}
 }
 

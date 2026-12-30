@@ -29,9 +29,27 @@ func valueText(_ value: JSONValue) -> String? {
     case let .bool(bool):
         return bool ? "true" : "false"
     case .array, .object:
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        guard let data = try? encoder.encode(value) else { return nil }
+        return compactText(value)
+    }
+}
+
+/// Compact JSON with sorted keys whose numbers follow `jsNumberString`, which
+/// `JSONEncoder` cannot be told to do.
+private func compactText(_ value: JSONValue) -> String? {
+    switch value {
+    case let .array(items):
+        return "[" + items.compactMap(compactText).joined(separator: ",") + "]"
+    case let .object(object):
+        let members = object.keys.sorted().compactMap { key -> String? in
+            guard let name = compactText(.string(key)), let child = object[key],
+                  let text = compactText(child) else { return nil }
+            return name + ":" + text
+        }
+        return "{" + members.joined(separator: ",") + "}"
+    case let .double(double) where double != double.rounded():
+        return jsNumberString(double)
+    default:
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 }
