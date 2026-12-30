@@ -1,0 +1,62 @@
+{
+  "name": "migrate-drop-field-composite-index-rejected",
+  "$comment": "dropField of a field a composite index covers is BAD_REQUEST; drop the index first.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_a_b",
+            "fields": [
+              "a",
+              "b"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "x",
+      "b": "y"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "dropField",
+          "table": "items",
+          "field": "b"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "a": "x",
+        "b": "y"
+      }
+    ],
+    "unordered": true
+  }
+}

@@ -923,10 +923,18 @@ function applyDropFieldDirective(
       }
     }
   }
-  delete t.fields[d.field];
-  for (const ix of t.indexes ?? []) {
-    ix.fields = ix.fields.filter((f) => f !== d.field);
+  // Server `migrate::apply_drop_field`: an index that names the field must be
+  // dropped first.
+  const blocking = (t.indexes ?? [])
+    .filter((ix) => ix.fields.includes(d.field) || ix.vector?.filterFields?.includes(d.field))
+    .map((ix) => ix.name);
+  if (blocking.length > 0) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `drop index '${blocking.join("', '")}' before dropping field '${d.table}.${d.field}'`,
+    );
   }
+  delete t.fields[d.field];
   // ARC-133: `delete` rather than `= undefined` because TableJson's
   // ownerField/collaboratorsField are `?:`-optional (omitted on the wire
   // when unset, per protocol.ts); exactOptionalPropertyTypes forbids

@@ -298,10 +298,14 @@ private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: S
             throw badRequest("cannot drop field '$table.$field': it is referenced by computed field '$table.$name'; drop the computed field first")
         }
     }
+    // Server migrate::apply_drop_field: an index that names the field must be dropped first.
+    val blocking = td.indexes.filter { field in it.fields || it.vector?.filterFields?.contains(field) == true }
+    if (blocking.isNotEmpty()) {
+        throw badRequest("drop index '${blocking.joinToString("', '") { it.name }}' before dropping field '$table.$field'")
+    }
     val updated =
         td.copy(
             fields = LinkedHashMap(td.fields).also { it.remove(field) },
-            indexes = td.indexes.map { idx -> idx.copy(fields = idx.fields.filter { it != field }) },
             ownerField = td.ownerField.takeIf { it != field },
             collaboratorsField = td.collaboratorsField.takeIf { it != field },
             computed = LinkedHashMap(td.computed).also { it.remove(field) },

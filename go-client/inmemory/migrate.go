@@ -7,6 +7,7 @@ package inmemory
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -664,22 +665,6 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"dropped field '"+table+"."+field+"' does not exist")
 	}
-	delete(td.Fields, field)
-	for i := range td.Indexes {
-		kept := td.Indexes[i].Fields[:0]
-		for _, f := range td.Indexes[i].Fields {
-			if f != field {
-				kept = append(kept, f)
-			}
-		}
-		td.Indexes[i].Fields = kept
-	}
-	if td.OwnerField != nil && *td.OwnerField == field {
-		td.OwnerField = nil
-	}
-	if td.CollaboratorsField != nil && *td.CollaboratorsField == field {
-		td.CollaboratorsField = nil
-	}
 	// ENH-028: a computed expression reading the dropped field would dangle —
 	// reject, naming the computed field, so the caller amends the map first.
 	var computedOffender string
@@ -699,6 +684,25 @@ func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.D
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cannot drop field '"+table+"."+field+"': it is referenced by computed field '"+
 				table+"."+computedOffender+"'; drop the computed field first")
+	}
+	// Server migrate::apply_drop_field: an index that names the field must be
+	// dropped first.
+	var blocking []string
+	for _, ix := range td.Indexes {
+		if slices.Contains(ix.Fields, field) || (ix.Vector != nil && slices.Contains(ix.Vector.FilterFields, field)) {
+			blocking = append(blocking, ix.Name)
+		}
+	}
+	if len(blocking) > 0 {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+			"drop index '"+strings.Join(blocking, "', '")+"' before dropping field '"+table+"."+field+"'")
+	}
+	delete(td.Fields, field)
+	if td.OwnerField != nil && *td.OwnerField == field {
+		td.OwnerField = nil
+	}
+	if td.CollaboratorsField != nil && *td.CollaboratorsField == field {
+		td.CollaboratorsField = nil
 	}
 	delete(td.Computed, field)
 	affected := int64(0)

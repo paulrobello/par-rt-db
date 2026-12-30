@@ -1259,19 +1259,6 @@ private func applyDropFieldDirective(
             code: .badRequest, message: "dropped field '\(table).\(field)' does not exist"
         )
     }
-    planned.tables[table]?.fields.removeValue(forKey: field)
-    if var indexes = planned.tables[table]?.indexes {
-        for position in indexes.indices {
-            indexes[position].fields.removeAll { $0 == field }
-        }
-        planned.tables[table]?.indexes = indexes
-    }
-    if planned.tables[table]?.ownerField == field {
-        planned.tables[table]?.ownerField = nil
-    }
-    if planned.tables[table]?.collaboratorsField == field {
-        planned.tables[table]?.collaboratorsField = nil
-    }
     // ENH-028: a computed expression reading the dropped field would dangle —
     // every future write fails its stamp. Reject, naming the computed field,
     // so the caller amends the computed map first (a push removing the entry
@@ -1295,6 +1282,25 @@ private func applyDropFieldDirective(
             message: "cannot drop field '\(table).\(field)': it is referenced by computed "
                 + "field '\(table).\(computedField)'; drop the computed field first"
         )
+    }
+    // Server `migrate::apply_drop_field`: an index that names the field must
+    // be dropped first.
+    let blocking = (planned.tables[table]?.indexes ?? [])
+        .filter { $0.fields.contains(field) || $0.vector?.filterFields.contains(field) == true }
+        .map(\.name)
+    if !blocking.isEmpty {
+        throw RtDbError(
+            code: .badRequest,
+            message: "drop index '\(blocking.joined(separator: "', '"))' before dropping field "
+                + "'\(table).\(field)'"
+        )
+    }
+    planned.tables[table]?.fields.removeValue(forKey: field)
+    if planned.tables[table]?.ownerField == field {
+        planned.tables[table]?.ownerField = nil
+    }
+    if planned.tables[table]?.collaboratorsField == field {
+        planned.tables[table]?.collaboratorsField = nil
     }
     // An entry KEYED on the dropped field goes with it (the `defaults`
     // discipline): the applier removes the stored key from every doc, so

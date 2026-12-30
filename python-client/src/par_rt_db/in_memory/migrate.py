@@ -783,17 +783,11 @@ class _MigrateEngine(_Core):
         from ..http_client import DirectiveReport
 
         t = _migrate_table_mut(planned, d.table)
-        if t.fields.pop(d.field, None) is None:
+        if d.field not in t.fields:
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"dropped field '{d.table}.{d.field}' does not exist",
             )
-        for ix in t.indexes:
-            ix.fields = [f for f in ix.fields if f != d.field]
-        if t.owner_field == d.field:
-            t.owner_field = None
-        if t.collaborators_field == d.field:
-            t.collaborators_field = None
         # ENH-028: a computed expression reading the dropped field would
         # dangle — every future write fails its stamp. Reject, naming the
         # computed field, so the caller amends the computed map first (mirrors
@@ -811,6 +805,25 @@ class _MigrateEngine(_Core):
                 f"cannot drop field '{d.table}.{d.field}': it is referenced by computed"
                 f" field '{d.table}.{computed_offender}'; drop the computed field first",
             )
+        # Server ``migrate::apply_drop_field``: an index that names the field
+        # must be dropped first.
+        blocking = [
+            ix.name
+            for ix in t.indexes
+            if d.field in ix.fields
+            or (ix.vector is not None and d.field in ix.vector.filter_fields)
+        ]
+        if blocking:
+            names = "', '".join(blocking)
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"drop index '{names}' before dropping field '{d.table}.{d.field}'",
+            )
+        del t.fields[d.field]
+        if t.owner_field == d.field:
+            t.owner_field = None
+        if t.collaborators_field == d.field:
+            t.collaborators_field = None
         # An entry KEYED on the dropped field goes with it: the applier below
         # removes the stored key from every doc, so leaving the entry would
         # fail `validate_computed`'s declared-field rule on the derived schema.

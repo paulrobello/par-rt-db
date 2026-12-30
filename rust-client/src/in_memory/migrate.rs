@@ -292,20 +292,11 @@ impl InMemoryRtDbClient {
     ) -> Result<(crate::wire::admin::DirectiveReport, Option<String>), RtDbError> {
         use crate::wire::admin::DirectiveReport;
         let t = migrate_table_mut(planned, table)?;
-        if t.fields.remove(field).is_none() {
+        if !t.fields.contains_key(field) {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
                 format!("dropped field '{table}.{field}' does not exist"),
             ));
-        }
-        for ix in t.indexes.iter_mut() {
-            ix.fields.retain(|f| f != field);
-        }
-        if t.owner_field.as_deref() == Some(field) {
-            t.owner_field = None;
-        }
-        if t.collaborators_field.as_deref() == Some(field) {
-            t.collaborators_field = None;
         }
         // ENH-028: a computed expression reading the dropped field would
         // dangle — every future write fails its stamp. Reject, naming the
@@ -332,6 +323,36 @@ impl InMemoryRtDbClient {
                     "cannot drop field '{table}.{field}': it is referenced by computed field '{table}.{computed_field}'; drop the computed field first"
                 ),
             ));
+        }
+        // Server `migrate::apply_drop_field`: an index that names the field
+        // must be dropped first.
+        let blocking: Vec<&str> = t
+            .indexes
+            .iter()
+            .filter(|ix| {
+                ix.fields.iter().any(|f| f == field)
+                    || ix
+                        .vector
+                        .as_ref()
+                        .is_some_and(|v| v.filter_fields.iter().any(|f| f == field))
+            })
+            .map(|ix| ix.name.as_str())
+            .collect();
+        if !blocking.is_empty() {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "drop index '{}' before dropping field '{table}.{field}'",
+                    blocking.join("', '")
+                ),
+            ));
+        }
+        t.fields.remove(field);
+        if t.owner_field.as_deref() == Some(field) {
+            t.owner_field = None;
+        }
+        if t.collaborators_field.as_deref() == Some(field) {
+            t.collaborators_field = None;
         }
         // An entry KEYED on the dropped field goes with it: the applier
         // removes the stored key from every doc, so leaving the entry would

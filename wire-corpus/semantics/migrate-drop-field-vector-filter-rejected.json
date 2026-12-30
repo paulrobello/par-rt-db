@@ -1,0 +1,51 @@
+{
+  "name": "migrate-drop-field-vector-filter-rejected",
+  "$comment": "dropField of a vector index filterField is BAD_REQUEST.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "c": {
+            "type": "string"
+          },
+          "v": {
+            "type": "vector",
+            "dimensions": 3
+          }
+        },
+        "indexes": [
+          {
+            "name": "by_v",
+            "fields": [
+              "v"
+            ],
+            "vector": {
+              "dimensions": 3,
+              "filterFields": [
+                "c"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "dropField",
+          "table": "items",
+          "field": "c"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}
