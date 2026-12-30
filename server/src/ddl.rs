@@ -266,6 +266,39 @@ pub fn pg_schema(db: &str) -> String {
     format!("db_{db}")
 }
 
+/// Frees the relation name a table is about to take. Postgres names a primary
+/// key's index `t_<table>_pkey` in the same namespace as the tables, so table
+/// `x`'s key holds the name table `x_pkey` needs. Nothing refers to the key by
+/// name.
+pub(crate) async fn free_table_name(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    table_name: &str,
+) -> Result<(), RtDbError> {
+    let wanted = pg_table(table_name);
+    let holder: Option<i64> = sqlx::query_scalar(
+        "SELECT c.oid::bigint FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace \
+         WHERE ns.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'",
+    )
+    .bind(pg_schema_name)
+    .bind(&wanted)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(oid) = holder {
+        rename_index(tx, pg_schema_name, &wanted, &format!("pk_{oid}")).await?;
+    }
+    Ok(())
+}
+
+/// Whether a partial-index predicate reads `field`.
+fn predicate_reads(pred: &crate::query::FilterExpr, field: &str) -> bool {
+    let mut renamed = pred.clone();
+    // No field can be named "", so a rewrite shows as a difference.
+    par_rt_db_core::engine::rename_filter_fields(&mut renamed, field, "");
+    renamed != *pred
+}
+
 /// Shared tail for the per-module `ensure_table` functions (QA-007): one
 /// validate + one `AssertSqlSafe` execute per bare-DDL statement, so the
 /// SQL-invariant checklist has a single enforcement point instead of six.
@@ -588,7 +621,8 @@ pub(crate) struct PushOutcome {
 /// advisory-extension lock, no `meta` upsert. The exceptions are a trgm
 /// search index and a stale `NOT NULL` (RT-669). Behavior-preserving: with
 /// `previous == schema`, `apply_schema_additive` diffed out to zero
-/// statements anyway; only idempotent no-ops are skipped.
+/// statements anyway; only idempotent no-ops are skipped. A number stored in
+/// an int64 ttl field also needs the pass, to repair it.
 enum PreparedPush {
     /// Matches the committed schema — nothing to apply.
     NoOp(SchemaDef),
@@ -623,7 +657,12 @@ async fn prepare_push(
     if let Some(old_schema) = &previous {
         detect_destructive_changes(old_schema, &schema)?;
     }
+    let repaired = match &previous {
+        Some(old) => number_in_int64_ttl_tables(pool, &pg_schema(db), old, &schema).await?,
+        None => Vec::new(),
+    };
     if previous.as_ref() == Some(&schema)
+        && repaired.is_empty()
         && !has_trgm_search_index(&schema)
         && stale_not_null_columns(pool, &pg_schema(db), &schema)
             .await?
@@ -635,7 +674,8 @@ async fn prepare_push(
         );
         return Ok(PreparedPush::NoOp(schema));
     }
-    let backfilled = backfill_affected_tables(previous.as_ref(), &schema);
+    let mut backfilled = backfill_affected_tables(previous.as_ref(), &schema);
+    backfilled.extend(repaired);
     Ok(PreparedPush::Apply {
         schema,
         previous,
@@ -866,6 +906,8 @@ async fn apply_push_ddl(
     if let Some(previous) = previous {
         sync_index_names(tx, &pg_schema_name, previous, schema).await?;
         drop_stale_not_null(tx, &pg_schema_name, previous).await?;
+        repair_int64_ttl_values(tx, &pg_schema_name, previous, schema).await?;
+        reject_unfit_new_fields(tx, &pg_schema_name, previous, schema).await?;
     }
     apply_schema_additive(tx, &pg_schema_name, previous, schema).await?;
     reject_unbackfilled_required_fields(tx, &pg_schema_name, previous, schema).await?;
@@ -886,42 +928,77 @@ async fn apply_push_ddl(
     Ok(())
 }
 
-/// Snapshot import's push: applies `schema` and returns the still-open
-/// transaction, so the DDL commits or rolls back with the documents. The
-/// extensions commit on their own first, because holding EXTENSION_LOCK_KEY
-/// while a client streams the body would stall every push and database create.
-pub(crate) async fn begin_import_push(
+/// Snapshot import's push, planned before the body arrives and applied by
+/// [`ImportPush::apply`] after it, so no table is locked while a client streams.
+pub(crate) struct ImportPush {
+    /// The schema the import arrives at.
+    pub schema: SchemaDef,
+    /// The stored schema the plan was made against.
+    pub previous: Option<SchemaDef>,
+    apply: bool,
+}
+
+impl ImportPush {
+    /// Applies the DDL on the import's transaction, under the gate's permit and
+    /// a transaction-scoped `lock_timeout`.
+    pub(crate) async fn apply(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        db: &str,
+        gate: Option<&crate::schema_gate::SchemaGate>,
+    ) -> Result<(), RtDbError> {
+        if !self.apply {
+            return Ok(());
+        }
+        let _ddl_permit = match gate {
+            Some(gate) => Some(gate.begin_ddl().await?),
+            None => None,
+        };
+        sqlx::query(AssertSqlSafe(
+            crate::schema_gate::set_local_lock_timeout_sql(),
+        ))
+        .execute(&mut **tx)
+        .await?;
+        apply_push_ddl(tx, db, self.previous.as_ref(), &self.schema).await?;
+        sqlx::query("SET LOCAL lock_timeout = DEFAULT")
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Plans an import's push. The extensions commit on their own, because holding
+/// EXTENSION_LOCK_KEY while a client streams the body would stall every push
+/// and database create. A gate that refuses DDL now refuses before the body.
+pub(crate) async fn prepare_import_push(
     pool: &PgPool,
     db: &str,
     schema: SchemaDef,
     gate: Option<&crate::schema_gate::SchemaGate>,
-) -> Result<(SchemaDef, sqlx::Transaction<'static, sqlx::Postgres>), RtDbError> {
+) -> Result<ImportPush, RtDbError> {
     let (schema, previous) = match prepare_push(pool, db, schema).await? {
-        PreparedPush::NoOp(schema) => return Ok((schema, pool.begin().await?)),
+        PreparedPush::NoOp(schema) => {
+            return Ok(ImportPush {
+                previous: Some(schema.clone()),
+                schema,
+                apply: false,
+            });
+        }
         PreparedPush::Apply {
             schema, previous, ..
         } => (schema, previous),
     };
-    // The permit covers the DDL pass only: the transaction then stays open for
-    // as long as the client streams, and permits are server-wide.
-    let _ddl_permit = match gate {
-        Some(gate) => Some(gate.begin_ddl().await?),
-        None => None,
-    };
+    if let Some(gate) = gate {
+        drop(gate.begin_ddl().await?);
+    }
     let mut tx = pool.begin().await?;
     ensure_extensions(&mut tx).await?;
     tx.commit().await?;
-    let mut tx = pool.begin().await?;
-    sqlx::query(AssertSqlSafe(
-        crate::schema_gate::set_local_lock_timeout_sql(),
-    ))
-    .execute(&mut *tx)
-    .await?;
-    apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
-    sqlx::query("SET LOCAL lock_timeout = DEFAULT")
-        .execute(&mut *tx)
-        .await?;
-    Ok((schema, tx))
+    Ok(ImportPush {
+        schema,
+        previous,
+        apply: true,
+    })
 }
 
 /// Validates `schema`, diffs it against whatever is currently pushed for `db`
@@ -1085,7 +1162,8 @@ fn create_table_ddl(
 
 /// `ALTER TABLE ADD COLUMN IF NOT EXISTS` + backfill for indexed fields
 /// present in `new` but absent from `old`. No-op when `old` is `None` — a
-/// brand-new table's columns are created by `create_table_ddl` instead.
+/// brand-new table's columns are created by `create_table_ddl` instead. Every
+/// row is written: a column left behind by a dropped index may hold old values.
 async fn add_missing_columns(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
@@ -1112,7 +1190,7 @@ async fn add_missing_columns(
 
         let expr = backfill_expr(pg_type, field_name)?;
         sqlx::query(AssertSqlSafe(format!(
-            "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"{col}\" = {expr} WHERE doc ? '{field_name}'"
+            "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"{col}\" = {expr}"
         )))
         .execute(&mut **tx)
         .await?;
@@ -1403,6 +1481,114 @@ async fn create_indexes(
     Ok(())
 }
 
+fn is_int64(ty: Option<&FieldType>) -> bool {
+    matches!(ty, Some(FieldType::Int64))
+}
+
+/// `(table, ttl field)` of every surviving int64 ttl field, the ones an earlier
+/// release's ttl default could have filled with a JSON number.
+fn int64_ttl_fields<'a>(
+    previous: &'a SchemaDef,
+    schema: &'a SchemaDef,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    schema.tables.iter().filter_map(|(name, table)| {
+        let field = &table.ttl.as_ref()?.field;
+        let old = previous.tables.get(name)?;
+        (is_int64(table.fields.get(field)) && is_int64(old.fields.get(field)))
+            .then_some((name.as_str(), field.as_str()))
+    })
+}
+
+/// Tables holding a JSON number in an int64 ttl field.
+async fn number_in_int64_ttl_tables(
+    pool: &PgPool,
+    pg_schema_name: &str,
+    previous: &SchemaDef,
+    schema: &SchemaDef,
+) -> Result<Vec<String>, RtDbError> {
+    let mut tables = Vec::new();
+    for (table_name, field) in int64_ttl_fields(previous, schema) {
+        let table_ident = pg_table(table_name);
+        let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+             WHERE jsonb_typeof(doc->$1::text) = 'number')"
+        )))
+        .bind(field)
+        .fetch_one(pool)
+        .await?;
+        if held {
+            tables.push(table_name.to_string());
+        }
+    }
+    Ok(tables)
+}
+
+/// Turns those numbers into their decimal text. The typed column is already
+/// right, and `version` stays.
+async fn repair_int64_ttl_values(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    previous: &SchemaDef,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_name, field) in int64_ttl_fields(previous, schema) {
+        let table_ident = pg_table(table_name);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
+             SET doc = jsonb_set(doc, ARRAY[$1::text], to_jsonb(doc->>$1::text)) \
+             WHERE jsonb_typeof(doc->$1::text) = 'number'"
+        )))
+        .bind(field)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A field declared on an existing table can already hold values: a restore
+/// that removed it kept them in `doc`. They must fit the declared type.
+async fn reject_unfit_new_fields(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    previous: &SchemaDef,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_name, table) in &schema.tables {
+        let Some(old) = previous.tables.get(table_name) else {
+            continue;
+        };
+        let added: Vec<&str> = table
+            .fields
+            .keys()
+            .filter(|field| !old.fields.contains_key(*field))
+            .map(String::as_str)
+            .collect();
+        if added.is_empty() {
+            continue;
+        }
+        let table_ident = pg_table(table_name);
+        let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+             WHERE doc ?| $1)"
+        )))
+        .bind(&added)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !held {
+            continue;
+        }
+        let indexed = indexed_fields(table);
+        for (field, ty) in &table.fields {
+            // An unindexed computed value is re-stamped before anything reads it.
+            let restamped = table.computed.contains_key(field) && !indexed.contains(field);
+            if added.contains(&field.as_str()) && !restamped {
+                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty, Unfit::Push).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Backfills the TTL field on existing rows when a `default_duration_ms` is
 /// declared: stamps `f_<field> = created_at + default` for rows that lack the
 /// field. Runs for both new and existing tables (no NULL rows ⇒ no-op) and
@@ -1428,15 +1614,52 @@ async fn backfill_ttl_default(
     let table_ident = pg_table(table_name);
     let col = pg_col(&ttl.field);
     let field = &ttl.field;
+    // Saturates like the insert-time stamp.
+    let expiry = "LEAST(created_at::numeric + $1, 9223372036854775807)::bigint";
+    // int64 travels as a decimal string.
+    let cast = if is_int64(new.fields.get(field)) {
+        "::text"
+    } else {
+        ""
+    };
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{pg_schema_name}\".\"{table_ident}\" \
-         SET \"{col}\" = created_at + $1, \
-             doc = doc || jsonb_build_object('{field}', created_at + $1) \
+         SET \"{col}\" = {expiry}, \
+             doc = doc || jsonb_build_object('{field}', ({expiry}){cast}) \
          WHERE \"{col}\" IS NULL"
     )))
     .bind(d)
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Reads hide soft-deleted rows only while the schema declares `softDelete`,
+/// so dropping the declaration over a stamped row would bring it back. Runs for
+/// push, import and restore alike.
+async fn reject_revealing_deleted_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    table_name: &str,
+    old: &TableDef,
+    new: &TableDef,
+) -> Result<(), RtDbError> {
+    if !old.soft_delete || new.soft_delete {
+        return Ok(());
+    }
+    let table_ident = pg_table(table_name);
+    let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{table_ident}\" \
+         WHERE \"deleted_at\" IS NOT NULL)"
+    )))
+    .fetch_one(&mut **tx)
+    .await?;
+    if held {
+        return Err(RtDbError::schema(format!(
+            "cannot remove softDelete from table '{table_name}': it holds deleted rows, which \
+             would become visible again; undelete them, or let the ttl reaper remove them"
+        )));
+    }
     Ok(())
 }
 
@@ -1461,11 +1684,14 @@ async fn apply_schema_additive(
 
         match old_table {
             None => {
+                free_table_name(tx, pg_schema_name, table_name).await?;
                 for stmt in create_table_ddl(pg_schema_name, table_name, new_table)? {
                     sqlx::query(AssertSqlSafe(stmt)).execute(&mut **tx).await?;
                 }
             }
-            Some(_) => {
+            Some(old) => {
+                reject_revealing_deleted_rows(tx, pg_schema_name, table_name, old, new_table)
+                    .await?;
                 add_missing_columns(tx, pg_schema_name, table_name, old_table, new_table).await?;
                 ensure_soft_delete_column(tx, pg_schema_name, table_name, old_table, new_table)
                     .await?;
@@ -1574,7 +1800,7 @@ pub(crate) fn reconcile_diff(current: &SchemaDef, target: &SchemaDef) -> Reconci
 }
 
 /// `(table_ident, column)` of every typed column that is `NOT NULL` in the
-/// catalog although its field is declared optional.
+/// catalog although its field is declared optional, or no index uses it.
 async fn stale_not_null_columns<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     pg_schema_name: &str,
@@ -1590,20 +1816,25 @@ async fn stale_not_null_columns<'e>(
     let not_null: HashSet<(String, String)> = not_null.into_iter().collect();
     let mut stale = Vec::new();
     for (table_name, table) in &schema.tables {
+        let table_ident = pg_table(table_name);
+        let mut required = HashSet::new();
         for field in indexed_fields(table) {
-            let column = (pg_table(table_name), pg_col(&field));
-            if matches!(field_type(table, &field)?, FieldType::Optional { .. })
-                && not_null.contains(&column)
-            {
-                stale.push(column);
+            if !matches!(field_type(table, &field)?, FieldType::Optional { .. }) {
+                required.insert(pg_col(&field));
             }
         }
+        stale.extend(
+            not_null
+                .iter()
+                .filter(|(t, c)| *t == table_ident && c.starts_with("f_") && !required.contains(c))
+                .cloned(),
+        );
     }
     Ok(stale)
 }
 
 /// Repairs columns an earlier release left `NOT NULL` when `changeType` made
-/// their field optional. `schema` is the one the tables currently implement.
+/// their field optional, or left one behind with a dropped index. `schema` is the one the tables currently implement.
 /// Catalog-only: no row is rewritten, and `NOT NULL` is never added.
 pub(crate) async fn drop_stale_not_null(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1693,7 +1924,8 @@ async fn plan_column_rebuild(
                 .get(field)
                 .is_some_and(|expr| old.computed.get(field) != Some(expr));
             if rebuilt || (old.fields.get(field) != Some(ty) && !restamped) {
-                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty).await?;
+                reject_unfit_rows(tx, pg_schema_name, table_name, field, ty, Unfit::Restore)
+                    .await?;
             }
         }
         if wrong.is_empty() {
@@ -1719,12 +1951,20 @@ async fn plan_column_rebuild(
     Ok(())
 }
 
+/// The operation a stored value blocks.
+#[derive(Clone, Copy)]
+enum Unfit {
+    Push,
+    Restore,
+}
+
 async fn reject_unfit_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pg_schema_name: &str,
     table_name: &str,
     field: &str,
     ty: &FieldType,
+    operation: Unfit,
 ) -> Result<(), RtDbError> {
     let physical = pg_table(table_name);
     let mut after = String::new();
@@ -1739,10 +1979,17 @@ async fn reject_unfit_rows(
         .fetch_all(&mut **tx)
         .await?;
         if let Some((id, _)) = rows.iter().find(|(_, v)| !validate_value(ty, v)) {
-            return Err(RtDbError::bad_request(format!(
-                "cannot restore: '{table_name}.{field}' of document {id} does not fit the \
-                 restored type; rewrite those values with a migrate, or restore another version"
-            )));
+            return Err(RtDbError::bad_request(match operation {
+                Unfit::Restore => format!(
+                    "cannot restore: '{table_name}.{field}' of document {id} does not fit the \
+                     restored type; rewrite those values with a migrate, or restore another version"
+                ),
+                Unfit::Push => format!(
+                    "cannot add field '{table_name}.{field}': document {id} still holds a value \
+                     that does not fit the declared type; declare the field with its old type \
+                     first, then use a migrate changeType or dropField"
+                ),
+            }));
         }
         let Some((last, _)) = rows.into_iter().next_back() else {
             return Ok(());
@@ -1776,7 +2023,26 @@ pub async fn reconcile_schema_destructive(
     let mut touched: HashSet<String> = HashSet::new();
 
     sync_index_names(tx, &pg_schema_name, current, target).await?;
+    drop_stale_not_null(tx, &pg_schema_name, current).await?;
     plan_column_rebuild(tx, &pg_schema_name, current, target, &mut diff).await?;
+    // Dropping a column takes every partial index reading it along; dropping
+    // those here makes the additive pass build them again.
+    for (table_name, field) in &diff.drop_columns {
+        let Some(table) = current.tables.get(table_name) else {
+            continue;
+        };
+        for index in &table.indexes {
+            let entry = (table_name.clone(), index.name.clone());
+            if index
+                .r#where
+                .as_ref()
+                .is_some_and(|pred| predicate_reads(pred, field))
+                && !diff.drop_indexes.contains(&entry)
+            {
+                diff.drop_indexes.push(entry);
+            }
+        }
+    }
 
     // Standalone sequences (no column dependency), so they can go first.
     for table in &diff.drop_sequences {

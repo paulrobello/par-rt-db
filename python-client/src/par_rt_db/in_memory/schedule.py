@@ -12,6 +12,7 @@ from ..errors import ErrorCode, RtDbError
 from ..mutation import (
     Transaction,
 )
+from ..schema import _FInt64
 from ..wire import (
     AfterMs,
     Cron,
@@ -145,7 +146,7 @@ class _ScheduleEngine(_Core):
         return [_schedule_info(job) for job in self._schedules]
 
     def _reap_ttl(self, now: int) -> int:
-        """Remove docs whose declared TTL ``field`` (a number) is ``< now`` — the
+        """Remove docs whose declared TTL ``field`` (number or int64) is ``< now`` — the
         in-memory mirror of the server's per-tick TTL reaper. Fires only on
         tables that declare ``ttl``; non-numeric or absent values are left alone.
         Notifies subscribers on each touched table so reactive subscriptions see
@@ -172,6 +173,9 @@ class _ScheduleEngine(_Core):
             if (table, doc_id) not in self._docs:
                 continue
             value = row.doc.get(tdef.ttl.field)
+            # An int64 field holds a decimal string, validated on write.
+            if isinstance(value, str) and isinstance(tdef.fields.get(tdef.ttl.field), _FInt64):
+                value = int(value)
             if isinstance(value, (int, float)) and value < now:
                 if any(
                     _on_delete_ref(ft, table) is not None

@@ -386,6 +386,7 @@ export class InMemoryRtDbClient {
     grandfatherTrgm(this.schema ?? undefined, next);
     if (this.schema) {
       detectDestructiveChanges(this.schema, next);
+      this.rejectRevealingDeletedRows(this.schema, next);
       // Additive: keep existing tables' rows and the idempotency cache; only
       // seed empty doc stores for brand-new tables.
       for (const tableName of Object.keys(next.tables)) {
@@ -399,6 +400,20 @@ export class InMemoryRtDbClient {
       }
     }
     this.schema = next;
+  }
+
+  /** Refuses to drop `softDelete` from a table that holds deleted rows: reads
+   * hide them only while the schema declares it. */
+  private rejectRevealingDeletedRows(old: SchemaJson, next: SchemaJson): void {
+    for (const [tableName, table] of Object.entries(next.tables)) {
+      if (table.softDelete || !old.tables[tableName]?.softDelete) continue;
+      if ([...this.rowsFor(tableName).values()].some((row) => row.deletedAt !== undefined)) {
+        throw new RtDbError(
+          "SCHEMA_VIOLATION",
+          `cannot remove softDelete from table '${tableName}': it holds deleted rows, which would become visible again; undelete them, or let the ttl reaper remove them`,
+        );
+      }
+    }
   }
 
   /** Applies (or previews) a declarative schema migration — a port of server
@@ -1012,7 +1027,10 @@ export class InMemoryRtDbClient {
       for (const id of [...this.rowsFor(tableName).keys()]) {
         const row = this.rowsFor(tableName).get(id);
         // An earlier expiry's cascade may already have removed this row.
-        const v = row?.doc[ttl.field];
+        const raw = row?.doc[ttl.field];
+        // An int64 field holds a decimal string, validated on write.
+        const int64 = tables[tableName]?.fields[ttl.field]?.type === "int64";
+        const v = int64 && typeof raw === "string" ? Number(raw) : raw;
         if (typeof v !== "number" || v >= now) {
           continue;
         }

@@ -230,6 +230,7 @@ public final class InMemoryRtDbClient: MigrationStore {
         grandfatherTrgm(old: self.schema, next: &schema)
         if let current = self.schema {
             try detectDestructiveChanges(current, schema)
+            try rejectRevealingDeletedRows(current, schema)
             // Additive: keep existing tables' rows; only brand-new tables
             // seed empty doc stores.
             for tableName in schema.tables.keys where tables[tableName] == nil {
@@ -242,6 +243,20 @@ public final class InMemoryRtDbClient: MigrationStore {
         }
         repositionAutoIncrementCounters(from: self.schema, to: schema)
         self.schema = schema
+    }
+
+    /// Refuses to drop `softDelete` from a table that holds deleted rows:
+    /// reads hide them only while the schema declares it.
+    private func rejectRevealingDeletedRows(_ current: SchemaDef, _ next: SchemaDef) throws {
+        for (name, table) in next.tables where !table.softDelete && current.tables[name]?.softDelete == true {
+            if tables[name]?.rows.values.contains(where: { $0.deletedAt != nil }) == true {
+                throw RtDbError(
+                    code: .schemaViolation,
+                    message: "cannot remove softDelete from table '\(name)': it holds deleted rows, "
+                        + "which would become visible again; undelete them, or let the ttl reaper remove them"
+                )
+            }
+        }
     }
 
     /// A push that ADDS an `autoIncrementField` declaration to a table with
@@ -686,11 +701,16 @@ public final class InMemoryRtDbClient: MigrationStore {
 
     private func dueAtFor(_ when: ScheduleWhen, _ now: Int64) -> Int64 {
         switch when {
-        case let .afterMs(ms): now + ms
+        case let .afterMs(ms): saturatingAdd(now, ms)
         case let .runAt(ms): ms
         case .cron: now + InMemoryLimits.cronStepMs
-        case let .interval(ms): now + ms
+        case let .interval(ms): saturatingAdd(now, ms)
         }
+    }
+
+    private func saturatingAdd(_ now: Int64, _ ms: Int64) -> Int64 {
+        let (sum, overflow) = now.addingReportingOverflow(ms)
+        return overflow ? Int64.max : sum
     }
 
     private func toScheduleInfo(_ job: ScheduledJob) -> ScheduleInfo {
@@ -976,9 +996,15 @@ public final class InMemoryRtDbClient: MigrationStore {
             switch row.doc[field] {
             case let .int(int)?: int < now
             case let .double(double)?: double < Double(now)
+            // An int64 field holds a decimal string, validated on write.
+            case let .string(text)?: isInt64Field(tableName, field) && Int64(text).map { $0 < now } == true
             default: false
             }
         }.map(\.id).sorted()
+    }
+
+    private func isInt64Field(_ tableName: String, _ field: String) -> Bool {
+        if case .int64 = schema?.tables[tableName]?.fields[field] { true } else { false }
     }
 
     /// Removes documents whose TTL field value is a number strictly less than

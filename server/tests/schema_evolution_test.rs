@@ -487,3 +487,153 @@ async fn schema_descriptions_round_trip_through_storage() {
         Some("Renamed description")
     );
 }
+
+// ===========================================================================
+// Declaring a field again after a restore removed it, pkey name collisions,
+// and columns no index uses.
+// ===========================================================================
+
+fn json_schema(value: serde_json::Value) -> SchemaDef {
+    serde_json::from_value(value).expect("schema")
+}
+
+/// `t` with field `n` indexed, plus `extra` fields and `indexes`.
+fn t_schema(x: Option<&str>, x_indexed: bool) -> SchemaDef {
+    let mut fields = serde_json::json!({ "n": { "type": "number" } });
+    if let Some(ty) = x {
+        fields["x"] = serde_json::json!({ "type": "optional", "inner": { "type": ty } });
+    }
+    let mut indexes = vec![serde_json::json!({ "name": "by_n", "fields": ["n"] })];
+    if x_indexed {
+        indexes.push(serde_json::json!({ "name": "by_x", "fields": ["x"] }));
+    }
+    json_schema(serde_json::json!({ "tables": { "t": { "fields": fields, "indexes": indexes } } }))
+}
+
+/// A table whose one document holds `x = "abc"` although `x` is not declared,
+/// the state a schema restore leaves behind.
+async fn db_with_leftover_value(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+) -> crate::common::TestDb {
+    let db = fresh_empty_db(state).await;
+    push_schema(&state.pool, &db, t_schema(None, false))
+        .await
+        .expect("push");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"db_{}\".t_t (id, doc, created_at, f_n) \
+         VALUES ('leftover', '{{\"n\":1,\"x\":\"abc\"}}', 1, 1)",
+        &*db
+    )))
+    .execute(&state.pool)
+    .await
+    .expect("seed leftover");
+    db
+}
+
+#[tokio::test]
+async fn push_redeclaring_a_field_over_an_unfit_leftover_value_is_refused() {
+    let state = test_state().await;
+    let db = db_with_leftover_value(&state).await;
+    for indexed in [true, false] {
+        let err = push_schema(&state.pool, &db, t_schema(Some("number"), indexed))
+            .await
+            .expect_err("a stored string cannot become a number field");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+        assert!(
+            err.message.contains("'t.x'")
+                && err.message.contains("leftover")
+                && err.message.contains("changeType"),
+            "{}",
+            err.message
+        );
+    }
+    let stored = rtdb_server::db::load_schema(&state.pool, &db)
+        .await
+        .expect("load")
+        .expect("schema");
+    assert_eq!(
+        stored,
+        t_schema(None, false),
+        "a refused push changes nothing"
+    );
+
+    push_schema(&state.pool, &db, t_schema(Some("string"), true))
+        .await
+        .expect("a fitting leftover value is accepted");
+}
+
+fn tables_schema(names: &[&str]) -> SchemaDef {
+    let mut tables = serde_json::Map::new();
+    for name in names {
+        tables.insert(
+            (*name).to_string(),
+            serde_json::json!({ "fields": { "x": { "type": "string" } } }),
+        );
+    }
+    json_schema(serde_json::json!({ "tables": tables }))
+}
+
+#[tokio::test]
+async fn tables_x_and_x_pkey_coexist_in_either_push_order() {
+    let state = test_state().await;
+    for first in [vec!["a"], vec!["a_pkey"], vec!["a", "a_pkey"]] {
+        let db = fresh_empty_db(&state).await;
+        push_schema(&state.pool, &db, tables_schema(&first))
+            .await
+            .expect("first push");
+        push_schema(&state.pool, &db, tables_schema(&["a", "a_pkey"]))
+            .await
+            .expect("both tables");
+    }
+}
+
+async fn not_null(pool: &sqlx::PgPool, db: &str, column: &str) -> bool {
+    let (nullable,): (String,) = sqlx::query_as(
+        "SELECT is_nullable::text FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 't_t' AND column_name = $2",
+    )
+    .bind(format!("db_{db}"))
+    .bind(column)
+    .fetch_one(pool)
+    .await
+    .expect("column");
+    nullable == "NO"
+}
+
+/// A NOT NULL column no index uses refuses every insert; a no-op push repairs
+/// it, and indexing the field again serves no stale value.
+#[tokio::test]
+async fn re_push_drops_not_null_on_a_column_no_index_uses() {
+    let state = test_state().await;
+    let db = fresh_empty_db(&state).await;
+    push_schema(&state.pool, &db, t_schema(Some("string"), false))
+        .await
+        .expect("push");
+    for sql in [
+        "ALTER TABLE \"db_DB\".t_t ADD COLUMN f_x text",
+        "INSERT INTO \"db_DB\".t_t (id, doc, created_at, f_n, f_x) \
+         VALUES ('a', '{\"n\":1}', 1, 1, 'stale')",
+        "ALTER TABLE \"db_DB\".t_t ALTER COLUMN f_x SET NOT NULL",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql.replace("DB", &db)))
+            .execute(&state.pool)
+            .await
+            .expect("orphan column");
+    }
+    push_schema(&state.pool, &db, t_schema(Some("string"), false))
+        .await
+        .expect("no-op push");
+    assert!(!not_null(&state.pool, &db, "f_x").await);
+
+    push_schema(&state.pool, &db, t_schema(Some("string"), true))
+        .await
+        .expect("index x");
+    let (value,): (Option<String>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT f_x FROM \"db_{}\".t_t WHERE id = 'a'",
+        &*db
+    )))
+    .fetch_one(&state.pool)
+    .await
+    .expect("row");
+    assert_eq!(value, None, "the backfill covers rows that lack the field");
+}

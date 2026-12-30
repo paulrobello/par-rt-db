@@ -14,7 +14,7 @@ use futures::{Stream, StreamExt};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::db::validate_db_name;
-use crate::ddl::{begin_import_push, pg_schema, pg_table, reposition_sequence};
+use crate::ddl::{ImportPush, pg_schema, pg_table, prepare_import_push, reposition_sequence};
 use crate::error::RtDbError;
 use crate::metrics::{Metrics, QuotaKind};
 use crate::quota::UsageCache;
@@ -414,8 +414,9 @@ where
                 }
                 return Ok(Some(self.buf.split().to_vec()));
             }
-            // The import holds table locks while it waits here, so the gap
-            // between chunks is bounded. The import as a whole is not.
+            // The import holds a transaction and a pool connection while it
+            // waits here, so the gap between chunks is bounded. The import as
+            // a whole is not.
             let next = tokio::time::timeout(self.idle, self.stream.next())
                 .await
                 .map_err(|_| RtDbError::bad_request("upload stalled: no data received"))?;
@@ -439,19 +440,22 @@ fn invalid_line(line: u64, error: &serde_json::Error) -> RtDbError {
     RtDbError::bad_request(format!("invalid snapshot line {line}"))
 }
 
-/// Shared import core for both wire paths: consumes JSONL lines from `reader`,
-/// pushing the schema line, replaying each `doc` line with
-/// `txn::insert_snapshot_row` (id/createdAt/version preserved), and stamping
-/// the change feed in bounded batches — flush once `STAMP_FLUSH_ROWS` rows or
-/// `STAMP_FLUSH_BYTES` bytes of raw line input have accumulated, whichever
-/// comes first. Schema, documents and stamps share ONE transaction: any error —
-/// malformed JSON, unknown table, oversized line, transport failure, a quota
-/// rejection, a quiesce — leaves the database as it was.
+/// Shared import core for both wire paths. The body is received first, its
+/// `doc` lines checked and written to a temporary table; only after the last
+/// line are the schema pushed and the documents replayed with
+/// `txn::insert_snapshot_row` (id/createdAt/version preserved), so no table of
+/// the target is locked while a client streams. The change feed is stamped in
+/// bounded batches — flush once `STAMP_FLUSH_ROWS` rows or `STAMP_FLUSH_BYTES`
+/// bytes of raw line input have accumulated, whichever comes first. Staging,
+/// schema, documents and stamps share ONE transaction on one connection: any
+/// error — malformed JSON, unknown table, oversized line, transport failure, a
+/// quota rejection, a quiesce — leaves the database as it was.
 ///
 /// # Errors
 ///
 /// `READ_ONLY` when the database is quiesced, or was quiesced while the body
-/// streamed.
+/// streamed. `CONFLICT` when the target's schema changed or one of its tables
+/// gained rows while the body streamed.
 pub async fn import_lines<S, B, E>(
     pool: &PgPool,
     db: &str,
@@ -492,10 +496,10 @@ where
         Err(err) => return Err(invalid_line(line_no, &err)),
     };
 
-    // The snapshot's schema enters through `ddl::begin_import_push`, which checks no
-    // cap (the test harness relies on that), so import and clone built
-    // databases that push-schema refuses. Checked here, before any DDL. The
-    // target is guaranteed empty (see below), so the pre-change count is 0:
+    // The snapshot's schema enters through `ddl::prepare_import_push`, which
+    // checks no cap (the test harness relies on that), so import and clone
+    // built databases that push-schema refuses. Checked here, before any DDL.
+    // The target is guaranteed empty (see below), so the pre-change count is 0:
     // an over-cap import is a full add and stays rejected (RT-123 keeps the
     // two-condition rule a push-path rule, not an import loophole).
     schema
@@ -504,11 +508,10 @@ where
             quotas.metrics.record_quota_rejection(db, QuotaKind::Tables);
         })?;
 
-    // Import replays into a freshly-created database (no subscribers, no
-    // concurrent writers), so the backfill-affected set is always empty here.
     // ARC-002 contract: the caller guarantees an EMPTY target — import_db
     // rejects a database that already holds documents; clone-db and backup
-    // restore create fresh databases. Import itself does not enforce this.
+    // restore create fresh databases. Emptiness is checked again below,
+    // because the body may have streamed for a long time.
     let pg_schema_name = pg_schema(db);
     // Both ensures below run before the import transaction opens.
     if !crate::db::database_exists(pool, db).await? {
@@ -517,86 +520,15 @@ where
     // A database created before RT-421 gains `changes.pre_owner` here, ahead
     // of the first append below.
     crate::change_log::ensure_table_cached(pool, db).await?;
-    let (applied, mut tx) =
-        begin_import_push(pool, db, schema, quotas.schema_gate.as_deref()).await?;
+    let push = prepare_import_push(pool, db, schema, quotas.schema_gate.as_deref()).await?;
 
-    let mut stamps = crate::txn::WriteSet::default();
-    let mut stamp_rows: usize = 0;
-    let mut stamp_bytes: usize = 0;
-    let mut saw_any_doc = false;
-    loop {
-        let line = match reader.next_line().await? {
-            Some(line) => line,
-            None => break,
-        };
-        line_no += 1;
-        if is_blank(&line) {
-            continue;
-        }
-        let parsed: SnapshotLine =
-            serde_json::from_slice(&line).map_err(|err| invalid_line(line_no, &err))?;
-        let (table, id, doc, created_at, version, deleted_at) = match parsed {
-            SnapshotLine::Doc {
-                table,
-                id,
-                doc,
-                created_at,
-                version,
-                deleted_at,
-            } => (table, id, doc, created_at, version, deleted_at),
-            SnapshotLine::Schema { .. } => {
-                return Err(RtDbError::bad_request("schema line must be the first line"));
-            }
-        };
-        let table_def = applied.table(&table)?;
-        if deleted_at.is_some() && !table_def.soft_delete {
-            return Err(RtDbError::bad_request(format!(
-                "deletedAt on table '{table}', which is not softDelete"
-            )));
-        }
-        insert_snapshot_row(
-            &mut tx,
-            &pg_schema_name,
-            table_def,
-            &table,
-            &id,
-            &doc,
-            created_at,
-            version,
-        )
+    let mut tx = pool.begin().await?;
+    stage_documents(&mut tx, db, reader, line_no, &push.schema, quotas).await?;
+    check_target_unchanged(&mut tx, &pg_schema_name, &push).await?;
+    push.apply(&mut tx, db, quotas.schema_gate.as_deref())
         .await?;
-        if let Some(deleted_at) = deleted_at {
-            // Restores the stamp without a version bump. A deleted row is not
-            // announced as an insert on the change feed.
-            let table_ident = pg_table(&table);
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"deleted_at\" = to_timestamp($1::bigint / 1000.0::double precision) WHERE \"id\" = $2"
-            )))
-            .bind(deleted_at)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            stamps.touch(&table, &id, crate::txn::OpKind::Insert);
-            stamps.capture_doc(&table, &id, Some(None), Some(Some(&doc)), Some(created_at));
-        }
-        stamp_rows += 1;
-        stamp_bytes += line.len();
-        saw_any_doc = true;
-        if stamp_rows >= STAMP_FLUSH_ROWS || stamp_bytes >= STAMP_FLUSH_BYTES {
-            // Measured again at every stamp boundary, so an import headed over
-            // the storage cap is cut off within one batch instead of after
-            // the whole body has been written only to roll back.
-            check_import_storage(&mut tx, db, quotas).await?;
-            crate::change_log::append(&mut tx, &pg_schema_name, &applied, &stamps).await?;
-            stamps = crate::txn::WriteSet::default();
-            stamp_rows = 0;
-            stamp_bytes = 0;
-        }
-    }
-    if saw_any_doc && stamp_rows > 0 {
-        crate::change_log::append(&mut tx, &pg_schema_name, &applied, &stamps).await?;
-    }
+    let applied = push.schema;
+    replay_documents(&mut tx, db, &applied, quotas).await?;
 
     // The complete import against the cap. A passing reading is the db's size
     // once it commits.
@@ -620,6 +552,248 @@ where
         usage.store(db, bytes);
     }
     Ok(applied)
+}
+
+/// The staging table may grow to this multiple of the storage cap before an
+/// import is cut off. The exact cap is checked during the replay.
+const STAGING_CAP_FACTOR: u64 = 4;
+
+/// Reads the rest of the body, checks every `doc` line against `schema` and
+/// writes the raw lines, in batches, to a temporary table that lives as long
+/// as the import's transaction.
+async fn stage_documents<S, B, E>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    reader: &mut JsonlLineReader<S, B, E>,
+    mut line_no: u64,
+    schema: &SchemaDef,
+    quotas: &ImportQuotas,
+) -> Result<(), RtDbError>
+where
+    S: Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: Display,
+{
+    sqlx::query(
+        "CREATE TEMPORARY TABLE rtdb_import_staging \
+         (line bigint PRIMARY KEY, body bytea NOT NULL) ON COMMIT DROP",
+    )
+    .execute(&mut **tx)
+    .await?;
+    let mut numbers: Vec<i64> = Vec::new();
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    let mut bytes: usize = 0;
+    loop {
+        let line = reader.next_line().await?;
+        let done = line.is_none();
+        if let Some(line) = line {
+            line_no += 1;
+            if is_blank(&line) {
+                continue;
+            }
+            parse_doc_line(&line, line_no, schema)?;
+            bytes += line.len();
+            numbers.push(line_no as i64);
+            bodies.push(line);
+        }
+        if done || numbers.len() >= STAMP_FLUSH_ROWS || bytes >= STAMP_FLUSH_BYTES {
+            sqlx::query(
+                "INSERT INTO rtdb_import_staging (line, body) \
+                 SELECT * FROM UNNEST($1::bigint[], $2::bytea[])",
+            )
+            .bind(&numbers)
+            .bind(&bodies)
+            .execute(&mut **tx)
+            .await?;
+            numbers.clear();
+            bodies.clear();
+            bytes = 0;
+            check_staging_size(tx, db, quotas).await?;
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+async fn check_staging_size(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    quotas: &ImportQuotas,
+) -> Result<(), RtDbError> {
+    let cap = quotas.max_storage_bytes_per_db;
+    if cap == 0 {
+        return Ok(());
+    }
+    let staged: i64 =
+        sqlx::query_scalar("SELECT pg_total_relation_size('pg_temp.rtdb_import_staging')")
+            .fetch_one(&mut **tx)
+            .await?;
+    if staged as u64 > cap.saturating_mul(STAGING_CAP_FACTOR) {
+        quotas
+            .metrics
+            .record_quota_rejection(db, QuotaKind::Storage);
+        return Err(RtDbError::quota_exceeded(format!(
+            "import would put db '{db}' over the limit of {cap} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// The plan was made before the body streamed: refuse a target whose schema
+/// changed or which gained rows since.
+async fn check_target_unchanged(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pg_schema_name: &str,
+    push: &ImportPush,
+) -> Result<(), RtDbError> {
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT value FROM \"{pg_schema_name}\".meta WHERE key = 'schema'"
+    )))
+    .fetch_optional(&mut **tx)
+    .await?;
+    let stored: Option<SchemaDef> =
+        stored
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to deserialize stored schema");
+                RtDbError::internal("failed to read stored schema")
+            })?;
+    if stored != push.previous {
+        return Err(RtDbError::conflict(
+            "the database's schema changed during the import; retry the import",
+        ));
+    }
+    let Some(previous) = &push.previous else {
+        return Ok(());
+    };
+    for table_name in previous.tables.keys() {
+        let has_rows: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{pg_schema_name}\".\"{}\")",
+            pg_table(table_name)
+        )))
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_rows {
+            return Err(RtDbError::conflict(
+                "documents were written to the database during the import; \
+                 import into an empty database",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One `doc` line, checked against the snapshot's schema.
+fn parse_doc_line(
+    line: &[u8],
+    line_no: u64,
+    schema: &SchemaDef,
+) -> Result<SnapshotLine, RtDbError> {
+    let parsed: SnapshotLine =
+        serde_json::from_slice(line).map_err(|err| invalid_line(line_no, &err))?;
+    let SnapshotLine::Doc {
+        table, deleted_at, ..
+    } = &parsed
+    else {
+        return Err(RtDbError::bad_request("schema line must be the first line"));
+    };
+    if !schema.table(table)?.soft_delete && deleted_at.is_some() {
+        return Err(RtDbError::bad_request(format!(
+            "deletedAt on table '{table}', which is not softDelete"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Inserts the staged documents in line order and stamps the change feed.
+async fn replay_documents(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &str,
+    applied: &SchemaDef,
+    quotas: &ImportQuotas,
+) -> Result<(), RtDbError> {
+    let pg_schema_name = pg_schema(db);
+    let mut stamps = crate::txn::WriteSet::default();
+    let mut stamp_rows: usize = 0;
+    let mut stamp_bytes: usize = 0;
+    let mut after: i64 = 0;
+    loop {
+        // At most one batch of lines, cut short by size.
+        let lines: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT line, body FROM ( \
+                 SELECT line, body, \
+                        sum(octet_length(body)) OVER (ORDER BY line) - octet_length(body) AS before \
+                 FROM (SELECT line, body FROM rtdb_import_staging \
+                       WHERE line > $1 ORDER BY line LIMIT $2) batch \
+             ) sized WHERE before < $3 ORDER BY line",
+        )
+        .bind(after)
+        .bind(STAMP_FLUSH_ROWS as i64)
+        .bind(STAMP_FLUSH_BYTES as i64)
+        .fetch_all(&mut **tx)
+        .await?;
+        let Some((last, _)) = lines.last() else {
+            break;
+        };
+        after = *last;
+        for (line_no, line) in lines {
+            let SnapshotLine::Doc {
+                table,
+                id,
+                doc,
+                created_at,
+                version,
+                deleted_at,
+            } = parse_doc_line(&line, line_no as u64, applied)?
+            else {
+                return Err(RtDbError::internal("staged line is not a document"));
+            };
+            let table_def = applied.table(&table)?;
+            insert_snapshot_row(
+                tx,
+                &pg_schema_name,
+                table_def,
+                &table,
+                &id,
+                &doc,
+                created_at,
+                version,
+            )
+            .await?;
+            if let Some(deleted_at) = deleted_at {
+                // Restores the stamp without a version bump. A deleted row is
+                // not announced as an insert on the change feed.
+                let table_ident = pg_table(&table);
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE \"{pg_schema_name}\".\"{table_ident}\" SET \"deleted_at\" = to_timestamp($1::bigint / 1000.0::double precision) WHERE \"id\" = $2"
+                )))
+                .bind(deleted_at)
+                .bind(&id)
+                .execute(&mut **tx)
+                .await?;
+            } else {
+                stamps.touch(&table, &id, crate::txn::OpKind::Insert);
+                stamps.capture_doc(&table, &id, Some(None), Some(Some(&doc)), Some(created_at));
+            }
+            stamp_rows += 1;
+            stamp_bytes += line.len();
+            if stamp_rows >= STAMP_FLUSH_ROWS || stamp_bytes >= STAMP_FLUSH_BYTES {
+                // Measured again at every stamp boundary, so an import headed
+                // over the storage cap is cut off within one batch.
+                check_import_storage(tx, db, quotas).await?;
+                crate::change_log::append(tx, &pg_schema_name, applied, &stamps).await?;
+                stamps = crate::txn::WriteSet::default();
+                stamp_rows = 0;
+                stamp_bytes = 0;
+            }
+        }
+    }
+    if stamp_rows > 0 {
+        crate::change_log::append(tx, &pg_schema_name, applied, &stamps).await?;
+    }
+    Ok(())
 }
 
 /// Takes the quiesce key shared without ever queueing for it. The import
@@ -682,7 +856,7 @@ fn is_blank(line: &[u8]) -> bool {
 
 /// Loads a snapshot produced by `export_database` into `db` through the shared
 /// line-reader core ([`import_lines`]). The first non-blank line must be a
-/// `schema` line, applied via `ddl::push_schema`; every following `doc` line is
+/// `schema` line, applied as a push is; every following `doc` line is
 /// inserted with its original id, `doc`, `createdAt`, and `version` preserved
 /// exactly via `txn::insert_snapshot_row`. Blank lines are skipped. Malformed
 /// JSON or a doc line before the schema line is a `BadRequest`; a doc naming a

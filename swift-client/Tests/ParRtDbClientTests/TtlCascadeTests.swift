@@ -97,3 +97,62 @@ extension TtlCascadeTests {
         return rows.count
     }
 }
+
+extension TtlCascadeTests {
+    @Test
+    func anInt64DefaultSaturatesAndExpires() throws {
+        func client(_ duration: Int64) throws -> InMemoryRtDbClient {
+            let client = InMemoryRtDbClient(options: InMemoryRtDbClientOptions(now: { 1000 }))
+            try client.pushSchema(
+                SchemaBuilder()
+                    .table("s") {
+                        $0.field("at", .int64).index("by_at", on: ["at"]).ttl("at", defaultDurationMs: duration)
+                    }
+                    .build()
+            )
+            _ = try client.mutate(Transaction(steps: [.insert(table: "s", doc: [:])]))
+            return client
+        }
+        #expect(try client(500).tick(nowMs: 2000) == 1)
+        #expect(try client(Int64.max).tick(nowMs: 2000) == 0)
+    }
+
+    @Test
+    func aHeldDeletedRowBlocksDroppingSoftDelete() throws {
+        func schema(_ soft: Bool) throws -> SchemaDef {
+            try SchemaBuilder()
+                .table("s") { table in
+                    let typed = table.field("n", .number)
+                    return soft ? typed.softDelete() : typed
+                }
+                .build()
+        }
+        let client = InMemoryRtDbClient(options: InMemoryRtDbClientOptions(now: { 1000 }))
+        try client.pushSchema(schema(true))
+        guard case let .insert(id) = try client.mutate(Transaction(steps: [
+            .insert(table: "s", doc: ["n": .int(1)])
+        ]))[0] else { throw RtDbError(code: .internal, message: "expected an insert result") }
+        try client.pushSchema(schema(false))
+        try client.pushSchema(schema(true))
+        _ = try client.mutate(Transaction(steps: [.delete(table: "s", id: id)]))
+        #expect(throws: RtDbError.self) { try client.pushSchema(schema(false)) }
+    }
+}
+
+extension TtlCascadeTests {
+    @Test
+    func aHugeScheduleDelaySaturates() throws {
+        let client = InMemoryRtDbClient(options: InMemoryRtDbClientOptions(now: { 1000 }))
+        try client.pushSchema(SchemaBuilder().table("s") { $0.field("n", .number) }.build())
+        _ = try client.schedule(
+            Transaction(steps: [.insert(table: "s", doc: ["n": .int(1)])]),
+            when: .afterMs(ms: Int64.max)
+        )
+        _ = try client.tick(nowMs: 2000)
+        guard case let .array(rows) = try client.query(Query(table: "s")) else {
+            throw RtDbError(code: .internal, message: "expected rows")
+        }
+        #expect(rows.isEmpty)
+        #expect(client.listSchedules().map(\.dueAt) == [Int64.max])
+    }
+}

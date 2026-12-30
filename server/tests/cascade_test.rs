@@ -2491,3 +2491,78 @@ async fn cascade_over_budget_conflicts_and_rolls_back() {
 
     let _ = db::drop_database(&pool, &db).await;
 }
+
+// ===========================================================================
+// Turning softDelete OFF must not bring deleted rows back.
+// ===========================================================================
+
+fn tasks_without_soft_delete() -> SchemaDef {
+    let mut schema = soft_tasks_schema();
+    schema["tables"]["tasks"]
+        .as_object_mut()
+        .expect("table")
+        .remove("softDelete");
+    parse_schema(schema)
+}
+
+#[tokio::test]
+async fn removing_soft_delete_is_refused_while_a_deleted_row_is_held() {
+    let pool = crate::common::test_state().await.pool.clone();
+    let schema = parse_schema(soft_tasks_schema());
+    let db = setup_db(&pool, schema.clone()).await;
+    let id = insert(
+        &pool,
+        &db,
+        &schema,
+        "tasks",
+        serde_json::json!({ "name": "z", "done": false }),
+    )
+    .await;
+    delete(&pool, &db, &schema, "tasks", &id)
+        .await
+        .expect("soft delete");
+
+    let err = ddl::push_schema(&pool, &db, tasks_without_soft_delete())
+        .await
+        .expect_err("the deleted row would become visible");
+    assert_eq!(err.code, rtdb_server::error::ErrorCode::SchemaViolation);
+    assert!(
+        err.message.contains("'tasks'") && err.message.contains("undelete"),
+        "{}",
+        err.message
+    );
+
+    run_steps(
+        &pool,
+        &db,
+        &schema,
+        vec![Step::Undelete {
+            table: "tasks".into(),
+            id,
+        }],
+    )
+    .await
+    .expect("undelete");
+    ddl::push_schema(&pool, &db, tasks_without_soft_delete())
+        .await
+        .expect("allowed once no deleted row is held");
+}
+
+#[tokio::test]
+async fn removing_soft_delete_without_deleted_rows_is_allowed() {
+    let pool = crate::common::test_state().await.pool.clone();
+    let schema = parse_schema(soft_tasks_schema());
+    let db = setup_db(&pool, schema.clone()).await;
+    insert(
+        &pool,
+        &db,
+        &schema,
+        "tasks",
+        serde_json::json!({ "name": "z", "done": false }),
+    )
+    .await;
+    ddl::push_schema(&pool, &db, tasks_without_soft_delete())
+        .await
+        .expect("no deleted rows, the change stays allowed");
+    assert_eq!(table_count(&pool, &db, "tasks").await, 1);
+}

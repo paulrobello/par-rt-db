@@ -1,6 +1,7 @@
 package dev.parrtdb.inmemory
 
 import dev.parrtdb.errors.RtDbException
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Fires due non-paused jobs (external jobs are never executed internally) through the same
@@ -94,7 +95,15 @@ fun reapTtl(s: Store, now: Long): Int {
         for ((key, row) in s.docs) {
             if (key.table != tableName) continue
             val v = row.doc[ttl.field]
-            if (v != null && isJsonNumber(v) && jsonNumberF64(v) < now.toDouble()) toRemove += key
+            // An int64 field holds a decimal string, validated on write.
+            val at =
+                when {
+                    v == null -> null
+                    isJsonNumber(v) -> jsonNumberF64(v)
+                    tableDef.fields[ttl.field]?.kind == "int64" -> (v as? JsonPrimitive)?.content?.toDoubleOrNull()
+                    else -> null
+                }
+            if (at != null && at < now.toDouble()) toRemove += key
         }
     }
     val byTable = LinkedHashMap<String, MutableList<String>>()

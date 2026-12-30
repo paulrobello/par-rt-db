@@ -480,3 +480,83 @@ async fn restore_dropping_vector_index_drops_its_column() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// Restoring a version without `softDelete` would surface every deleted row.
+#[tokio::test]
+async fn restore_that_removes_soft_delete_is_refused_over_deleted_rows() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = bare_db(&state).await;
+    let fields = json!({ "name": { "type": "string" } });
+    push(
+        addr,
+        &db,
+        json!({ "tables": { "items": { "fields": fields } } }),
+    )
+    .await;
+    let v1 = history(addr, &db).await.as_array().unwrap()[0]["version"]
+        .as_i64()
+        .unwrap();
+    push(
+        addr,
+        &db,
+        json!({ "tables": { "items": { "fields": fields, "softDelete": true } } }),
+    )
+    .await;
+    let results = mutate(
+        addr,
+        &db,
+        json!([{ "op": "insert", "table": "items", "doc": { "name": "gone" } }]),
+    )
+    .await;
+    mutate(
+        addr,
+        &db,
+        json!([{ "op": "delete", "table": "items", "id": results[0]["id"] }]),
+    )
+    .await;
+
+    let resp = admin_post(
+        addr,
+        &format!("/admin/db/{db}/schema/restore"),
+        json!({ "version": v1, "confirm": db.to_string() }),
+    )
+    .await;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(body["code"], "SCHEMA_VIOLATION", "{status} {body}");
+    let rows = query(addr, &db, "items").await;
+    assert_eq!(rows, json!([]), "the deleted row stays hidden");
+    Ok(())
+}
+
+/// A restore that drops a column takes every partial index reading it along;
+/// the surviving ones are built again.
+#[tokio::test]
+async fn reconcile_rebuilds_a_partial_index_whose_column_is_dropped() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = bare_db(&state).await;
+    let schema = |indexes: serde_json::Value| -> rtdb_server::schema::SchemaDef {
+        serde_json::from_value(json!({ "tables": { "items": {
+            "fields": { "k": { "type": "string" }, "st": { "type": "string" } },
+            "indexes": indexes
+        } } }))
+        .expect("schema")
+    };
+    let uk = json!({ "name": "uk", "fields": ["k"], "unique": true,
+        "where": { "op": "eq", "field": "st", "value": "on" } });
+    let current = schema(json!([uk, { "name": "by_st", "fields": ["st"] }]));
+    let target = schema(json!([uk]));
+    rtdb_server::ddl::push_schema(&state.pool, &db, current.clone()).await?;
+    let mut tx = state.pool.begin().await?;
+    rtdb_server::ddl::reconcile_schema_destructive(&mut tx, &db, &current, &target).await?;
+    tx.commit().await?;
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND indexname = 'i_items_uk'",
+    )
+    .bind(format!("db_{}", &*db))
+    .fetch_one(&state.pool)
+    .await?;
+    assert_eq!(count, 1, "the surviving unique index is rebuilt");
+    Ok(())
+}

@@ -168,7 +168,15 @@ func stampTtlDefault(
         return doc
     }
     var out = doc
-    out[ttl.field] = .int(now + duration)
+    // Saturating, like the server: a plain `+` traps on overflow.
+    let (sum, overflow) = now.addingReportingOverflow(duration)
+    let expiry = overflow ? Int64.max : sum
+    // int64 travels as a decimal string.
+    if case .int64 = table.fields[ttl.field] {
+        out[ttl.field] = .string(String(expiry))
+    } else {
+        out[ttl.field] = .int(expiry)
+    }
     return out
 }
 

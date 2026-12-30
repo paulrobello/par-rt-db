@@ -1,6 +1,7 @@
 package dev.parrtdb.inmemory
 
 import dev.parrtdb.errors.badRequest
+import dev.parrtdb.errors.schemaViolation
 import kotlinx.serialization.json.JsonElement
 
 /** Values a finite literal-union (or lone literal) accepts; null when the type is not a finite set. */
@@ -99,6 +100,18 @@ fun detectDestructiveChanges(old: SchemaDef, next: SchemaDef) {
     }
 }
 
+/** Refuses to drop softDelete from a table that holds deleted rows: reads hide them only while it is declared. */
+private fun Store.rejectRevealingDeletedRows(old: SchemaDef, next: SchemaDef) {
+    for ((key, row) in docs) {
+        if (row.deletedAt == null || old.tables[key.table]?.softDelete != true) continue
+        if (next.tables[key.table]?.softDelete == false) {
+            throw schemaViolation(
+                "cannot remove softDelete from table '${key.table}': it holds deleted rows, which would become visible again; undelete them, or let the ttl reaper remove them",
+            )
+        }
+    }
+}
+
 /**
  * Installs [schema] as the sole database schema, merging additively on later pushes: documents and
  * idempotency entries are preserved and the denormalized table map is repopulated. Validation runs
@@ -110,7 +123,10 @@ fun Store.pushSchema(schema: JsonElement) {
         validateSchema(parsed)
         validateOnDelete(parsed)
         val adjusted = grandfatherTrgm(this.schema, parsed)
-        this.schema?.let { detectDestructiveChanges(it, adjusted) }
+        this.schema?.let {
+            detectDestructiveChanges(it, adjusted)
+            rejectRevealingDeletedRows(it, adjusted)
+        }
         this.schema = adjusted
         for ((name, def) in adjusted.tables) tables[name] = def
     }
