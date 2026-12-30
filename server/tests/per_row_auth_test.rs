@@ -5568,3 +5568,37 @@ async fn sql_and_rust_agree_on_large_integers_in_untyped_fields() {
         .expect("clear");
     }
 }
+
+/// An `authorize` rule that can never compile against its field's type would
+/// fail every scan, so the push is refused.
+#[tokio::test]
+async fn push_refuses_an_authorize_rule_that_does_not_fit_its_field() {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name)
+        .await
+        .expect("create db");
+    let db = crate::common::wrap_test_db(name);
+    let eq = json!({ "op": "eq", "field": "n", "value": "x" });
+    for rule in [
+        eq.clone(),
+        json!({ "op": "in", "field": "n", "values": ["x"] }),
+        json!({ "op": "not", "expr": eq }),
+        json!({ "op": "eq", "field": "n", "value": { "$user": true } }),
+    ] {
+        let schema: SchemaDef = serde_json::from_value(json!({ "tables": { "items": {
+            "fields": { "n": { "type": "number" } },
+            "authorize": rule
+        }}}))
+        .expect("schema");
+        let err = push_schema(&state.pool, &db, schema)
+            .await
+            .expect_err("unfit authorize rule");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{rule}: {}", err.message);
+        assert!(
+            err.message.contains("items") && err.message.contains("'n'"),
+            "{}",
+            err.message
+        );
+    }
+}

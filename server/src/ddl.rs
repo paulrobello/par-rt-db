@@ -633,6 +633,40 @@ pub(crate) struct PushOutcome {
     pub ddl_executed: bool,
 }
 
+/// Refuses an `authorize` rule that does not compile against its field types,
+/// which would fail every user's scan. A table whose rule and field types are
+/// unchanged is skipped, so a database already holding such a rule can re-push.
+fn reject_unfit_authorize(
+    db: &str,
+    previous: Option<&SchemaDef>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    let sample = crate::auth::PrincipalCtx {
+        user_id: Some("sample".to_string()),
+        email: Some("sample@example.com".to_string()),
+        ..Default::default()
+    };
+    for (name, table) in &schema.tables {
+        let unchanged = previous
+            .and_then(|s| s.tables.get(name))
+            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
+        if table.authorize.is_none() || unchanged {
+            continue;
+        }
+        let scan = crate::query::Query {
+            table: name.clone(),
+            ..Default::default()
+        };
+        if let Err(e) = crate::query::compile_query(db, schema, &scan, &sample, false) {
+            return Err(RtDbError::bad_request(format!(
+                "authorize on table '{name}' does not fit its fields: {}",
+                e.message
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `schema` with every number in the form jsonb gives back.
 pub(crate) fn as_stored(schema: &SchemaDef) -> Result<SchemaDef, RtDbError> {
     let round_trip = || {
@@ -693,6 +727,7 @@ async fn prepare_push(
     if let Some(old_schema) = &previous {
         detect_destructive_changes(old_schema, &schema)?;
     }
+    reject_unfit_authorize(db, previous.as_ref(), &schema)?;
     let repaired = match &previous {
         Some(old) => number_in_int64_ttl_tables(pool, &pg_schema(db), old, &schema).await?,
         None => Vec::new(),
