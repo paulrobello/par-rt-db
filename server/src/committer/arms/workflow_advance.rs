@@ -458,8 +458,9 @@ async fn advance_txn_step(
             release_run(ctx, &row.id).await;
             Flow::Return
         }
-        // Capacity and outage faults say nothing about the step.
-        Err(err) if err.code == ErrorCode::Overloaded => {
+        // Capacity and outage faults say nothing about the step. Outlasting the
+        // write bound does, so it spends an attempt like any step failure.
+        Err(err) if err.code == ErrorCode::Overloaded && !crate::txn::is_txn_timeout(&err) => {
             defer(ctx, row, &err).await;
             Flow::Return
         }

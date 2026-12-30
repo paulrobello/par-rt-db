@@ -152,7 +152,8 @@ pub async fn create_database(pool: &PgPool, name: &str) -> Result<String, RtDbEr
             missed_count bigint NOT NULL DEFAULT 0,
             last_missed_at bigint,
             enqueuer jsonb,
-            enqueuer_token text
+            enqueuer_token text,
+            timeouts integer NOT NULL DEFAULT 0
         )"
     )))
     .execute(&mut *tx)

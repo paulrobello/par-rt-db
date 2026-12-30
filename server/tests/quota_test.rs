@@ -813,7 +813,12 @@ async fn over_cap_fires_keep_recurrence_and_admit_delete_only_work() -> anyhow::
     state
         .realtime
         .committers
-        .mutate(&db, None, Transaction { steps: vec![] }, PrincipalCtx::bypass())
+        .mutate(
+            &db,
+            None,
+            Transaction { steps: vec![] },
+            PrincipalCtx::bypass(),
+        )
         .await?;
 
     let settled = crate::common::wait_until(std::time::Duration::from_secs(120), || async {

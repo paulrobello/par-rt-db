@@ -204,10 +204,7 @@ pub(crate) async fn run_finalize_op(
     let missed =
         scheduler::finalize_external(&state.pool, db, id, lease, outcome, error_text).await?;
     if missed > 0 {
-        state
-            .runtime
-            .metrics
-            .record_scheduled_missed(missed as u64);
+        state.runtime.metrics.record_scheduled_missed(missed as u64);
     }
     Ok(Json(ManageResponse { ok: true }))
 }

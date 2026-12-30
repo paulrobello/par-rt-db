@@ -2225,16 +2225,9 @@ async fn failed_deferred_and_external_finalizes_count_missed_windows() {
             .await
             .unwrap();
         assert_eq!(claimed[0].id, id);
-        scheduler::finalize_external(
-            &pool,
-            &db,
-            &id,
-            claimed[0].lease_generation,
-            outcome,
-            None,
-        )
-        .await
-        .unwrap();
+        scheduler::finalize_external(&pool, &db, &id, claimed[0].lease_generation, outcome, None)
+            .await
+            .unwrap();
         counts.push(row_json(&pool, &db, "scheduled_txns", &id).await);
     }
     for row in counts {
@@ -2257,4 +2250,100 @@ async fn failed_deferred_and_external_finalizes_count_missed_windows() {
         assert_eq!(row["missed_count"], 5, "{row}");
         assert_eq!(row["fired_count"], 0, "{row}");
     }
+}
+
+/// A database whose inserts of `n = 1` outlast its 3 s write bound.
+async fn slow_insert_db(pool: &PgPool) -> crate::common::TestDb {
+    let db = unique_db(pool).await;
+    push_simple_schema(pool, &db).await;
+    let s = ddl::pg_schema(&db);
+    run_sql(
+        pool,
+        format!(
+            "CREATE FUNCTION \"{s}\".slow() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(8); RETURN NEW; END $$;
+             CREATE TRIGGER slow BEFORE INSERT ON \"{s}\".\"t_items\"
+               FOR EACH ROW WHEN (NEW.doc->>'n' = '1') EXECUTE FUNCTION \"{s}\".slow()"
+        ),
+    )
+    .await;
+    rtdb_server::txn::test_support::set_txn_timeout(&db, Duration::from_secs(3));
+    db
+}
+
+/// r2-new-code-03: a one-shot that outlasts the write bound gets one retry and
+/// then stops; a committed fire clears the count.
+#[tokio::test]
+async fn a_one_shot_past_the_write_bound_is_retried_once() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = slow_insert_db(&pool).await;
+    let good = add_job(&pool, &db, "interval", 1, &insert_n(2)).await;
+    run_sql(
+        &pool,
+        format!(
+            "UPDATE \"{}\".scheduled_txns SET timeouts = 1",
+            ddl::pg_schema(&db)
+        ),
+    )
+    .await;
+    let slow = add_job(&pool, &db, "oneshot", 2, &insert_n(1)).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    let row = wait_row(&pool, &db, "scheduled_txns", &slow, |r| {
+        r["status"] != "running" && !r["last_error"].is_null()
+    })
+    .await;
+    assert_eq!(row["status"], "pending", "{row}");
+    assert_eq!(row["timeouts"], 1, "{row}");
+    let row = wait_row(&pool, &db, "scheduled_txns", &slow, |r| {
+        r["status"] == "error"
+    })
+    .await;
+    assert!(
+        row["last_error"].as_str().unwrap().contains("bound"),
+        "{row}"
+    );
+    let row = row_json(&pool, &db, "scheduled_txns", &good).await;
+    assert_eq!(row["fired_count"], 1, "{row}");
+    assert_eq!(row["timeouts"], 0, "{row}");
+    assert_eq!(items(&pool, &db, 1).await, 0);
+}
+
+#[tokio::test]
+async fn an_interval_job_past_the_write_bound_goes_to_its_next_window() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = slow_insert_db(&pool).await;
+    let id = add_job(&pool, &db, "interval", 1, &insert_n(1)).await;
+    warm_up_committer(&state.realtime.committers, &db).await;
+    let row = wait_row(&pool, &db, "scheduled_txns", &id, |r| {
+        r["due_at"].as_i64() > Some(rtdb_server::db::now_ms() + HOUR / 2)
+    })
+    .await;
+    assert_eq!(row["status"], "pending", "{row}");
+    assert_eq!(row["timeouts"], 0, "{row}");
+    assert_eq!(row["fired_count"], 0, "{row}");
+    assert!(
+        row["last_error"].as_str().unwrap().contains("bound"),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_step_past_the_write_bound_spends_its_attempts() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let db = slow_insert_db(&pool).await;
+    rtdb_server::workflows::ensure_table(&pool, &db)
+        .await
+        .unwrap();
+    let spec = serde_json::from_value(serde_json::json!({ "name": "slow", "steps": [ {
+        "txn": insert_n(1), "retry": { "maxAttempts": 2, "initialRetryMs": 10 } } ] }))
+    .unwrap();
+    let id = rtdb_server::workflows::insert(&pool, &db, &spec, None)
+        .await
+        .unwrap();
+    warm_up_committer(&state.realtime.committers, &db).await;
+    let row = wait_row(&pool, &db, "workflows", &id, |r| r["status"] == "failed").await;
+    assert_eq!(row["step_outcomes"][0]["attempts"], 2, "{row}");
 }

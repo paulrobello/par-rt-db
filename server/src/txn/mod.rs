@@ -390,9 +390,36 @@ pub(crate) fn is_unknown_commit(err: &RtDbError) -> bool {
     err.code == ErrorCode::Overloaded && err.message == UNKNOWN_COMMIT_MSG
 }
 
+const TXN_TIMEOUT_MSG: &str = "the write transaction exceeded its time bound and was rolled \
+     back; retry with backoff";
+
+/// The write outlasted [`TXN_TIMEOUT`] before its commit, so nothing committed.
+pub(crate) fn is_txn_timeout(err: &RtDbError) -> bool {
+    err.code == ErrorCode::Overloaded && err.message == TXN_TIMEOUT_MSG
+}
+
 /// Bound on one write transaction, above [`STATEMENT_TIMEOUT_MS`]. A silent
 /// connection answers neither a statement nor the server's timeouts.
 const TXN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
+#[cfg(any(test, feature = "test-support"))]
+static SHORT_BOUNDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Duration>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// [`TXN_TIMEOUT`], or the bound a test set for `db`.
+fn txn_bound(db: &str) -> std::time::Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(bound) = SHORT_BOUNDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(db)
+    {
+        return *bound;
+    }
+    let _ = db;
+    TXN_TIMEOUT
+}
 
 /// IMP-004: the request fingerprint stored alongside an idempotency key — the
 /// hash of [`par_rt_db_core::engine::idempotency_fingerprint`], so the same
@@ -639,7 +666,7 @@ pub(crate) async fn execute_txn_with_side(
             })?;
             Ok(TxnOutcome { results, write_set })
         };
-        let done = tokio::time::timeout(TXN_TIMEOUT, turn).await;
+        let done = tokio::time::timeout(txn_bound(db), turn).await;
         done.unwrap_or_else(|_| {
             tracing::error!(
                 db,
@@ -650,7 +677,7 @@ pub(crate) async fn execute_txn_with_side(
             Err(if committing {
                 unknown_commit()
             } else {
-                RtDbError::overloaded()
+                RtDbError::new(ErrorCode::Overloaded, TXN_TIMEOUT_MSG)
             })
         })
     }
@@ -753,6 +780,14 @@ pub mod test_support {
     use crate::auth::PrincipalCtx;
     use crate::error::RtDbError;
     use crate::schema::SchemaDef;
+
+    /// Shortens the write-transaction bound for one database.
+    pub fn set_txn_timeout(db: &str, bound: std::time::Duration) {
+        super::SHORT_BOUNDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(db.to_string(), bound);
+    }
 
     /// No-side-write form of `execute_txn_with_side`: the audit/webhook taps
     /// stay post-commit at the caller, and no preamble checks run (the timeout

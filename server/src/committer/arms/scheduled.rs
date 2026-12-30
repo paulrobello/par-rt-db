@@ -186,6 +186,15 @@ pub(in crate::committer) async fn handle_scheduled(
             defer(ctx, &id, &timing, &err).await;
         }
         Err(err) if fence_refused(ctx, &err, admission_epoch).await => release_job(ctx, &id).await,
+        // A silent connection looks like a job too slow for the write bound,
+        // so one expiry is retried and the next in a row is a failed fire.
+        Err(err) if crate::txn::is_txn_timeout(&err) => {
+            match scheduler::has_timed_out(&ctx.pool, &ctx.db, &id).await {
+                Ok(true) => failed_fire(ctx, &id, &timing, err.message).await,
+                Ok(false) => release(ctx, &id, &timing, &err, true).await,
+                Err(read) => defer(ctx, &id, &timing, &read).await,
+            }
+        }
         Err(err) if err.code == ErrorCode::Overloaded => defer(ctx, &id, &timing, &err).await,
         // Execution failed (precondition/step error). No retry (see spec).
         Err(err) => failed_fire(ctx, &id, &timing, err.message).await,
@@ -237,8 +246,7 @@ async fn failed_fire(ctx: &CommitterCtx, id: &str, timing: &Timing<'_>, msg: Str
             write_claim(ctx, id, move |pool, db, id| {
                 let msg = msg.clone();
                 async move {
-                    scheduler::reschedule_recurring_error(&pool, &db, &id, next, &msg, missed)
-                        .await
+                    scheduler::reschedule_recurring_error(&pool, &db, &id, next, &msg, missed).await
                 }
             })
             .await;
@@ -273,13 +281,26 @@ const RECHECK_RETRY_MS: i64 = 5_000;
 /// Puts a claimed job back to `pending`: a transient fault must not strand it
 /// as `running` or stop a recurring job.
 async fn defer(ctx: &CommitterCtx, id: &str, timing: &Timing<'_>, err: &RtDbError) {
+    release(ctx, id, timing, err, false).await;
+}
+
+/// [`defer`], counting the fire against the write bound when `timed_out`.
+async fn release(
+    ctx: &CommitterCtx,
+    id: &str,
+    timing: &Timing<'_>,
+    err: &RtDbError,
+    timed_out: bool,
+) {
     tracing::warn!(db = %ctx.db, id, error = %err, "scheduled job deferred");
     let due_at = now_ms().saturating_add(RECHECK_RETRY_MS);
     let reason = err.message.clone();
     let missed = timing.missed(ctx, due_at);
     write_claim(ctx, id, move |pool, db, id| {
         let reason = reason.clone();
-        async move { scheduler::defer_claimed(&pool, &db, &id, due_at, &reason, missed).await }
+        async move {
+            scheduler::defer_claimed(&pool, &db, &id, due_at, &reason, missed, timed_out).await
+        }
     })
     .await;
 }
