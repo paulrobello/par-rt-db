@@ -111,6 +111,7 @@ async fn main() {
     // best-effort (errors logged, never aborts).
     {
         let sweep_pool = pool.clone();
+        let guest_ttl_days = config.anonymous_session_ttl_days;
         let token = main_shutdown_token.clone();
         main_bg_handles.push(tokio::spawn(async move {
             tokio::select! {
@@ -134,6 +135,17 @@ async fn main() {
                             Ok(_) => {}
                             Err(err) => {
                                 tracing::warn!(error = %err, "session tombstone sweep failed")
+                            }
+                        }
+                        match auth::guest_sweep::sweep_abandoned_guests(&sweep_pool, guest_ttl_days)
+                            .await
+                        {
+                            Ok(n) if n > 0 => {
+                                tracing::debug!(pruned = n, "abandoned guest sweep: pruned rows");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %err, "abandoned guest sweep failed")
                             }
                         }
                     }

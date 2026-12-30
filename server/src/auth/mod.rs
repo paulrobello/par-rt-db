@@ -10,6 +10,7 @@ pub mod enrollment;
 pub mod github;
 pub mod gitlab;
 pub mod google;
+pub mod guest_sweep;
 pub mod host_policy;
 pub mod jwks;
 pub mod microsoft;

@@ -414,3 +414,82 @@ async fn anonymous_owns_its_inserted_docs() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A guest `age_days` old, with one session expiring `expires_in_days` from
+/// now when given.
+async fn seed_user(
+    pool: &sqlx::PgPool,
+    anonymous: bool,
+    age_days: i64,
+    expires_in_days: Option<i64>,
+) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    let id = rtdb_server::db::new_id();
+    let now = rtdb_server::db::now_ms();
+    sqlx::query(
+        "INSERT INTO rtdb_auth.users (id, login, email, anonymous, created_at) \
+         VALUES ($1, 'sweep', NULL, $2, $3)",
+    )
+    .bind(&id)
+    .bind(anonymous)
+    .bind(now - age_days * DAY_MS)
+    .execute(pool)
+    .await
+    .expect("insert user");
+    if let Some(days) = expires_in_days {
+        sqlx::query(
+            "INSERT INTO rtdb_auth.sessions (token_hash, user_id, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(rtdb_server::db::sha256_hex(&rtdb_server::db::random_token()))
+        .bind(&id)
+        .bind(now + days * DAY_MS)
+        .bind(now - age_days * DAY_MS)
+        .execute(pool)
+        .await
+        .expect("insert session");
+    }
+    id
+}
+
+#[tokio::test]
+async fn abandoned_guests_are_swept_and_everyone_else_is_kept() -> anyhow::Result<()> {
+    let pool = anon_enabled_state().await.pool.clone();
+    let gone = [
+        seed_user(&pool, true, 400, None).await,
+        seed_user(&pool, true, 400, Some(-100)).await,
+    ];
+    let kept = [
+        seed_user(&pool, true, 0, None).await,
+        seed_user(&pool, true, 400, Some(1)).await,
+        // Expired, but within the 30 days that leave merge open.
+        seed_user(&pool, true, 400, Some(-10)).await,
+        seed_user(&pool, false, 400, None).await,
+        seed_user(&pool, false, 400, Some(-100)).await,
+    ];
+
+    while rtdb_server::auth::guest_sweep::sweep_abandoned_guests(&pool, 1).await? > 0 {}
+
+    let left = |ids: Vec<String>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM rtdb_auth.users WHERE id = ANY($1)")
+                .bind(ids)
+                .fetch_one(&pool)
+                .await
+        }
+    };
+    assert_eq!(
+        left(gone.to_vec()).await?,
+        0,
+        "abandoned guests are removed"
+    );
+    assert_eq!(left(kept.to_vec()).await?, 5, "everyone else stays");
+    let expired_real: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rtdb_auth.sessions WHERE user_id = $1")
+            .bind(&kept[4])
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(expired_real, 1, "a real user's sessions are not touched");
+    Ok(())
+}
