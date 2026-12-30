@@ -637,3 +637,68 @@ async fn re_push_drops_not_null_on_a_column_no_index_uses() {
     .expect("row");
     assert_eq!(value, None, "the backfill covers rows that lack the field");
 }
+
+/// Restoring across a type change of an unindexed field that a partial unique
+/// index reads rebuilds that index, so it keeps refusing duplicates.
+async fn restore_keeps_partial_unique_index(from: &str, to: &str, cast: &str) {
+    let schema = |ty: &str| {
+        json_schema(serde_json::json!({ "tables": { "t": {
+            "fields": { "k": { "type": "string" }, "st": { "type": ty } },
+            "indexes": [{ "name": "p", "fields": ["k"], "unique": true,
+                          "where": { "op": "gt", "field": "st", "value": "5" } }]
+        }}}))
+    };
+    let state = test_state().await;
+    let db = fresh_empty_db(&state).await;
+    let committers = &state.realtime.committers;
+    let insert = |st: serde_json::Value| Transaction {
+        steps: vec![Step::Insert {
+            table: "t".to_string(),
+            doc: serde_json::json!({ "k": "a", "st": st })
+                .as_object()
+                .expect("doc")
+                .clone(),
+        }],
+    };
+    let value = |ty: &str| match ty {
+        "int64" => serde_json::json!("10"),
+        // Not a number, so an index left typed for int64 cannot take it.
+        _ => serde_json::json!("x"),
+    };
+    let bypass = rtdb_server::auth::PrincipalCtx::bypass;
+    committers
+        .push_schema(&db, schema(from))
+        .await
+        .expect("push v1");
+    let request = serde_json::from_value(serde_json::json!({ "directives": [
+        { "op": "dropIndex", "table": "t", "name": "p" },
+        { "op": "changeType", "table": "t", "field": "st", "to": { "type": to }, "cast": cast }
+    ]}))
+    .expect("migrate request");
+    committers.migrate(&db, request).await.expect("migrate");
+    committers
+        .push_schema(&db, schema(to))
+        .await
+        .expect("push v2");
+    committers.restore_schema(&db, 1).await.expect("restore v1");
+
+    committers
+        .mutate(&db, None, insert(value(from)), bypass())
+        .await
+        .expect("first insert");
+    let err = committers
+        .mutate(&db, None, insert(value(from)), bypass())
+        .await
+        .expect_err("the restored unique index refuses a duplicate");
+    assert_eq!(err.code, ErrorCode::Conflict, "{}", err.message);
+}
+
+#[tokio::test]
+async fn restore_rebuilds_partial_index_from_string_to_int64() {
+    restore_keeps_partial_unique_index("int64", "string", "toString").await;
+}
+
+#[tokio::test]
+async fn restore_rebuilds_partial_index_from_int64_to_string() {
+    restore_keeps_partial_unique_index("string", "int64", "toInt64").await;
+}

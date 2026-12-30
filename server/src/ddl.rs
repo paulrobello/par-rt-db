@@ -299,6 +299,25 @@ fn predicate_reads(pred: &crate::query::FilterExpr, field: &str) -> bool {
     renamed != *pred
 }
 
+/// Adds every partial index of `table` whose predicate reads `field`.
+fn drop_indexes_reading(
+    drop: &mut Vec<(String, String)>,
+    table_name: &str,
+    table: &TableDef,
+    field: &str,
+) {
+    for index in &table.indexes {
+        let entry = (table_name.to_string(), index.name.clone());
+        let reads = index
+            .r#where
+            .as_ref()
+            .is_some_and(|pred| predicate_reads(pred, field));
+        if reads && !drop.contains(&entry) {
+            drop.push(entry);
+        }
+    }
+}
+
 /// Shared tail for the per-module `ensure_table` functions (QA-007): one
 /// validate + one `AssertSqlSafe` execute per bare-DDL statement, so the
 /// SQL-invariant checklist has a single enforcement point instead of six.
@@ -2043,19 +2062,23 @@ pub async fn reconcile_schema_destructive(
     // Dropping a column takes every partial index reading it along; dropping
     // those here makes the additive pass build them again.
     for (table_name, field) in &diff.drop_columns {
-        let Some(table) = current.tables.get(table_name) else {
+        if let Some(table) = current.tables.get(table_name) {
+            drop_indexes_reading(&mut diff.drop_indexes, table_name, table, field);
+        }
+    }
+
+    // A partial index over an unindexed field has no column to drop, yet its
+    // SQL casts to the field's declared type.
+    for (table_name, table) in &current.tables {
+        let Some(wanted) = target.tables.get(table_name) else {
             continue;
         };
-        for index in &table.indexes {
-            let entry = (table_name.clone(), index.name.clone());
-            if index
-                .r#where
-                .as_ref()
-                .is_some_and(|pred| predicate_reads(pred, field))
-                && !diff.drop_indexes.contains(&entry)
-            {
-                diff.drop_indexes.push(entry);
-            }
+        let retyped = table
+            .fields
+            .iter()
+            .filter(|(field, ty)| wanted.fields.get(*field).is_some_and(|w| w != *ty));
+        for (field, _) in retyped {
+            drop_indexes_reading(&mut diff.drop_indexes, table_name, table, field);
         }
     }
 
