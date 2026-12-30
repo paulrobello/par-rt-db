@@ -538,6 +538,32 @@ def _rename_filter_fields(expr: FilterExpr, from_: str, to: str) -> FilterExpr:
     return _FILTER_ADAPTER.validate_python(_rewrite_filter_fields(dumped, from_, to))
 
 
+def _check_predicates_fit(t: TableDef, table: str, field: str) -> None:
+    """The server rebuilds every partial index whose predicate reads a retyped
+    field, so each predicate's literals must fit the new type."""
+    # Deferred import: ``validate`` imports ``store``, which imports this module.
+    from .validate import _validate_filter
+
+    unfit: list[str] = []
+    for ix in t.indexes:
+        if ix.search or ix.vector is not None or ix.where is None:
+            continue
+        reads: list[str] = []
+        walk_filter_expr_fields(ix.where, reads.append)
+        if field not in reads:
+            continue
+        try:
+            _validate_filter(ix.where, t)
+        except RtDbError:
+            unfit.append(ix.name)
+    if unfit:
+        names = "', '".join(unfit)
+        raise RtDbError(
+            ErrorCode.BAD_REQUEST,
+            f"drop index '{names}' before changing the type of field '{table}.{field}'",
+        )
+
+
 class _MigrateEngine(_Core):
     """``migrate_schema`` and the per-directive appliers over ``self._docs``."""
 
@@ -803,6 +829,7 @@ class _MigrateEngine(_Core):
         # The new type goes in first so the constraint check reads it; a failed
         # directive discards `planned`.
         t.fields[d.field] = d.to
+        _check_predicates_fit(t, d.table, d.field)
         affected = 0
         for (tname, row_id), row in self._docs.items():
             if tname != d.table:

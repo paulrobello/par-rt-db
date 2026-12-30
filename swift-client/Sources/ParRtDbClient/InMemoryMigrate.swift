@@ -1310,6 +1310,9 @@ private func applyChangeTypeDirective(
     // The new type goes in first so the constraint check reads it; a failed
     // directive discards `planned`.
     planned.tables[table]?.fields[field] = to
+    if let def = planned.tables[table] {
+        try checkPredicatesFit(def, table, field)
+    }
     let rows = Array(store.rowsFor(table).values)
     var affected: Int64 = 0
     for row in rows {
@@ -1333,6 +1336,24 @@ private func applyChangeTypeDirective(
 // swiftlint:enable function_parameter_count function_body_length
 
 // swiftlint:disable:next cyclomatic_complexity function_body_length
+/// The server rebuilds every partial index whose predicate reads a retyped
+/// field, so each predicate's literals must fit the new type.
+private func checkPredicatesFit(_ def: TableDef, _ table: String, _ field: String) throws {
+    let unfit = (def.indexes ?? []).filter { index in
+        guard !index.search, index.vector == nil, let predicate = index.whereClause else { return false }
+        var reads = false
+        walkFilterExprFieldNames(predicate) { reads = reads || $0 == field }
+        return reads && (try? validateFilter(predicate, def)) == nil
+    }.map(\.name)
+    if !unfit.isEmpty {
+        throw RtDbError(
+            code: .badRequest,
+            message: "drop index '\(unfit.joined(separator: "', '"))' before changing the type of field "
+                + "'\(table).\(field)'"
+        )
+    }
+}
+
 private func applyDropFieldDirective(
     _ planned: inout SchemaDef, _ table: String, _ field: String, _ store: MigrationStore
 ) throws -> (report: DirectiveReport, table: String?) {

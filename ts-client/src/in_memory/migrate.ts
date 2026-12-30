@@ -30,6 +30,7 @@ import {
   clone,
   filterContainsOlderThan,
   indexColumnType,
+  validateFilter,
   isInt64String,
   walkFilterExprFields,
   walkValueExprFields,
@@ -914,6 +915,33 @@ function applyRenameTableDirective(
   return { report: { op: "renameTable", affectedRows: 0 }, table: d.to };
 }
 
+/** The server rebuilds every partial index whose predicate reads a retyped
+ *  field, so each predicate's literals must fit the new type. */
+function checkPredicatesFit(t: TableJson, table: string, field: string): void {
+  const unfit = (t.indexes ?? []).filter((ix) => {
+    if (ix.search || ix.vector || ix.where === undefined) return false;
+    let reads = false;
+    walkFilterExprFields(ix.where, (f) => {
+      if (f === field) reads = true;
+    });
+    if (!reads) return false;
+    try {
+      validateFilter(ix.where, t);
+      return false;
+    } catch (e) {
+      if (!(e instanceof RtDbError)) throw e;
+      return true;
+    }
+  });
+  if (unfit.length > 0) {
+    const names = unfit.map((ix) => ix.name).join("', '");
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `drop index '${names}' before changing the type of field '${table}.${field}'`,
+    );
+  }
+}
+
 function applyChangeTypeDirective(
   planned: SchemaJson,
   d: ChangeTypeDirective,
@@ -949,6 +977,7 @@ function applyChangeTypeDirective(
   // The new type goes in first so the constraint check reads it; a failed
   // directive discards `planned`.
   t.fields[d.field] = d.to;
+  checkPredicatesFit(t, d.table, d.field);
   const rows = [...store.rowsFor(d.table).values()];
   let affected = 0;
   for (const row of rows) {

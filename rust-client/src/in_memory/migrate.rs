@@ -272,6 +272,7 @@ impl InMemoryRtDbClient {
         // The new type goes in first so the constraint check below reads it; a
         // failed directive discards `planned`.
         t.fields.insert(field.to_string(), to.clone());
+        check_predicates_fit(t, table, field)?;
         let field_owned = field.to_string();
         let mut affected = 0i64;
         for ((tname, _), row) in self.docs.iter_mut() {
@@ -1346,4 +1347,33 @@ fn field_has_nested_on_delete(ty: &FieldType) -> bool {
         FieldType::Object { fields } => fields.values().any(field_has_nested_on_delete),
         _ => false,
     }
+}
+
+/// The server rebuilds every partial index whose predicate reads a retyped
+/// field, so each predicate's literals must fit the new type.
+#[cfg(feature = "admin")]
+fn check_predicates_fit(t: &TableDef, table: &str, field: &str) -> Result<(), RtDbError> {
+    let unfit: Vec<&str> = t
+        .indexes
+        .iter()
+        .filter(|ix| !ix.search && ix.vector.is_none())
+        .filter(|ix| {
+            ix.r#where.as_ref().is_some_and(|pred| {
+                let mut reads = false;
+                crate::value_expr::walk_filter_expr_fields(pred, &mut |f| reads |= f == field);
+                reads && super::validate::validate_filter(pred, t).is_err()
+            })
+        })
+        .map(|ix| ix.name.as_str())
+        .collect();
+    if unfit.is_empty() {
+        return Ok(());
+    }
+    Err(RtDbError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "drop index '{}' before changing the type of field '{table}.{field}'",
+            unfit.join("', '")
+        ),
+    ))
 }

@@ -1,0 +1,71 @@
+{
+  "name": "migrate-change-type-index-where-unfit-rejected",
+  "$comment": "r2-sql-schema-01: the partial index predicate literal does not fit the new type, so the index has to be dropped first.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "k": {
+            "type": "string"
+          },
+          "st": {
+            "type": "string"
+          }
+        },
+        "indexes": [
+          {
+            "name": "u",
+            "fields": [
+              "k"
+            ],
+            "unique": true,
+            "where": {
+              "op": "eq",
+              "field": "st",
+              "value": "open"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "k": "a",
+      "st": "7"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "st",
+          "to": {
+            "type": "number"
+          },
+          "cast": "toNumber"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  },
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "k": "a",
+        "st": "7"
+      }
+    ],
+    "unordered": true
+  }
+}

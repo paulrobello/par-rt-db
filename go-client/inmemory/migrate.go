@@ -682,6 +682,9 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 	// The new type goes in first so the constraint check reads it; a failed
 	// directive discards the planned schema.
 	td.Fields[t.Field] = *newTy
+	if err := checkPredicatesFit(td, t.Table, t.Field); err != nil {
+		return admin.DirectiveReport{}, "", err
+	}
 	var rows []rowKey
 	for key := range s.docs {
 		if key.Table == t.Table {
@@ -712,6 +715,27 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		row.Doc[t.Field] = next
 	}
 	return admin.DirectiveReport{Op: "changeType", AffectedRows: affected}, t.Table, nil
+}
+
+// checkPredicatesFit: the server rebuilds every partial index whose predicate
+// reads a retyped field, so each predicate's literals must fit the new type.
+func checkPredicatesFit(td *TableDef, table, field string) error {
+	var unfit []string
+	for _, ix := range td.Indexes {
+		if ix.Search || ix.Vector != nil || ix.WhereClause == nil {
+			continue
+		}
+		reads := false
+		walkFilterExprFieldNames(ix.WhereClause, func(name string) { reads = reads || name == field })
+		if reads && validateFilterExpr(ix.WhereClause, td) != nil {
+			unfit = append(unfit, ix.Name)
+		}
+	}
+	if len(unfit) > 0 {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"drop index '"+strings.Join(unfit, "', '")+"' before changing the type of field '"+table+"."+field+"'")
+	}
+	return nil
 }
 
 func applyDropField(s *Store, planned **SchemaDef, table, field string) (admin.DirectiveReport, string, error) {

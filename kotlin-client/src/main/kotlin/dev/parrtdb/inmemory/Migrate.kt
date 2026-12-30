@@ -297,6 +297,7 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
                 ?: throw badRequest("changeType default for ${t.table}.${t.field} is not representable under cast ${t.cast.wire}")
         }
     val updated = td.copy(fields = LinkedHashMap(td.fields).also { it[t.field] = newTy })
+    checkPredicatesFit(updated, t.table, t.field)
     var affected = 0L
     for (row in tableRows(s, t.table).sortedBy { it.id }) {
         val original = row.doc[t.field]?.takeUnless { it is JsonNull } ?: continue
@@ -308,6 +309,21 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
         row.doc = row.doc.withField(t.field, next)
     }
     return Applied(planned.withTable(t.table, updated), DirectiveReport("changeType", affected), t.table)
+}
+
+/** The server rebuilds every partial index whose predicate reads a retyped field, so its literals must fit. */
+private fun checkPredicatesFit(td: TableDef, table: String, field: String) {
+    val unfit =
+        td.indexes.filter { ix ->
+            val pred = ix.whereClause
+            if (ix.search || ix.vector != null || pred == null) return@filter false
+            var reads = false
+            walkFilterExprFieldNames(pred) { reads = reads || it == field }
+            reads && runCatching { validateFilterExpr(pred, td) }.isFailure
+        }
+    if (unfit.isNotEmpty()) {
+        throw badRequest("drop index '${unfit.joinToString("', '") { it.name }}' before changing the type of field '$table.$field'")
+    }
 }
 
 private fun applyDropField(s: Store, planned: SchemaDef, table: String, field: String): Applied {
