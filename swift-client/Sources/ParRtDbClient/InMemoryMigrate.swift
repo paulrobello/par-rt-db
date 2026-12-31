@@ -1348,12 +1348,12 @@ private func applyChangeTypeDirective(
         }
         source = inner
     }
-    try rejectComputedDefault(planned.tables[table], table, field, defaultValue)
     guard castValidFor(cast, source) else {
         throw RtDbError(
             code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
         )
     }
+    try rejectComputedDefault(planned.tables[table], table, field, defaultValue)
     func coerceToTarget(_ value: JSONValue) -> JSONValue? {
         coerceValue(cast, value).flatMap { validateValue(to, $0) ? $0 : nil }
     }
@@ -1404,7 +1404,7 @@ private func rejectComputedDefault(
     guard def?.computed[field] != nil, let defaultValue, defaultValue != .null else { return }
     throw RtDbError(
         code: .badRequest,
-        message: "changeType default for computed field '\(table).\(field)' is not allowed"
+        message: "changeType default target '\(table).\(field)' is a computed field"
     )
 }
 
@@ -1426,7 +1426,8 @@ private func restampComputed(
     guard fits else {
         throw RtDbError(
             code: .badRequest,
-            message: "computed field '\(table).\(field)' does not fit its new type in \(row.id)"
+            message: "changeType of computed field '\(table).\(field)': its expression does not "
+                + "give the new type (doc \(row.id))"
         )
     }
     return doc

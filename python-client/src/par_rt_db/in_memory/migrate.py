@@ -873,18 +873,18 @@ class _MigrateEngine(_Core):
                 f"changeType for {d.table}.{d.field} requires an optional target "
                 "for an optional source",
             )
-        # A computed field holds what its expression gives, never a supplied value.
-        computed = d.field in t.computed
-        if computed and d.default is not None:
-            raise RtDbError(
-                ErrorCode.BAD_REQUEST,
-                f"changeType default for computed field '{d.table}.{d.field}' is not allowed",
-            )
         source_ty = old_ty.inner if isinstance(old_ty, _FOptional) else old_ty
         if not _cast_valid_for(d.cast, source_ty):
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"cast {d.cast.value} is not valid for {d.table}.{d.field}",
+            )
+        # A computed field holds what its expression gives, never a supplied value.
+        computed = d.field in t.computed
+        if computed and d.default is not None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"changeType default target '{d.table}.{d.field}' is a computed field",
             )
         # Deferred import: store imports this module at load time.
         from .store import _check_constraints_for_field, validate_value
@@ -937,8 +937,8 @@ class _MigrateEngine(_Core):
                 if not fits:
                     raise RtDbError(
                         ErrorCode.BAD_REQUEST,
-                        f"computed field '{d.table}.{d.field}' does not fit its new type"
-                        f" in {row_id}",
+                        f"changeType of computed field '{d.table}.{d.field}': its expression"
+                        f" does not give the new type (doc {row_id})",
                     )
         return DirectiveReport(op="changeType", affected_rows=affected)
 

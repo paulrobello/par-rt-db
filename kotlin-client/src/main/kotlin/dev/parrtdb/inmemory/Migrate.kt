@@ -311,13 +311,13 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
     if (oldTy.kind == "optional" && newTy.kind != "optional") {
         throw badRequest("changeType for ${t.table}.${t.field} requires an optional target for an optional source")
     }
+    val source = if (oldTy.kind == "optional") oldTy.inner ?: oldTy else oldTy
+    if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
     // A computed field holds what its expression gives, never a supplied value.
     val expr = td.computed[t.field]
     if (expr != null && t.default != null && t.default !is JsonNull) {
-        throw badRequest("changeType default for computed field '${t.table}.${t.field}' is not allowed")
+        throw badRequest("changeType default target '${t.table}.${t.field}' is a computed field")
     }
-    val source = if (oldTy.kind == "optional") oldTy.inner ?: oldTy else oldTy
-    if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
     fun coerceToTarget(v: JsonElement): JsonElement? = coerceValue(t.cast, v)?.takeIf { validateValue(newTy, it) }
     val fallback =
         t.default?.takeUnless { it is JsonNull }?.let {
@@ -340,7 +340,9 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
             row.doc = stampComputed(updated.copy(computed = mapOf(t.field to expr)), row.doc, s.now())
             val value = row.doc[t.field]
             val fits = if (value == null) newTy.kind == "optional" else validateValue(newTy, value)
-            if (!fits) throw badRequest("computed field '${t.table}.${t.field}' does not fit its new type in ${row.id}")
+            if (!fits) {
+                throw badRequest("changeType of computed field '${t.table}.${t.field}': its expression does not give the new type (doc ${row.id})")
+            }
         }
     }
     return Applied(planned.withTable(t.table, updated), DirectiveReport("changeType", affected), t.table)

@@ -252,18 +252,18 @@ impl InMemoryRtDbClient {
                 ),
             ));
         }
+        if !cast_valid_for(*cast, super::validate::strip_optional(old_ty)) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("cast {cast:?} is not valid for {table}.{field}"),
+            ));
+        }
         // A computed field holds what its expression gives, never a supplied value.
         let computed = t.computed.contains_key(field);
         if computed && default.is_some_and(|d| !d.is_null()) {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
-                format!("changeType default for computed field '{table}.{field}' is not allowed"),
-            ));
-        }
-        if !cast_valid_for(*cast, super::validate::strip_optional(old_ty)) {
-            return Err(RtDbError::new(
-                ErrorCode::BadRequest,
-                format!("cast {cast:?} is not valid for {table}.{field}"),
+                format!("changeType default target '{table}.{field}' is a computed field"),
             ));
         }
         let fallback = match default.filter(|d| !d.is_null()) {
@@ -326,7 +326,7 @@ impl InMemoryRtDbClient {
                     return Err(RtDbError::new(
                         ErrorCode::BadRequest,
                         format!(
-                            "computed field '{table}.{field}' does not fit its new type in {}",
+                            "changeType of computed field '{table}.{field}': its expression does not give the new type (doc {})",
                             row.id
                         ),
                     ));

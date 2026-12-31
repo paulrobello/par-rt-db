@@ -1053,16 +1053,16 @@ function applyChangeTypeDirective(
       `changeType for ${d.table}.${d.field} requires an optional target for an optional source`,
     );
   }
+  if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
+    throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
+  }
   // A computed field holds what its expression gives, never a supplied value.
   const expr = Object.hasOwn(t.computed ?? {}, d.field) ? t.computed?.[d.field] : undefined;
   if (expr !== undefined && d.default != null) {
     throw new RtDbError(
       "BAD_REQUEST",
-      `changeType default for computed field '${d.table}.${d.field}' is not allowed`,
+      `changeType default target '${d.table}.${d.field}' is a computed field`,
     );
-  }
-  if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
-    throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
   }
   const coerceToTarget = (v: unknown): unknown => {
     const out = coerceValue(d.cast, v);
@@ -1103,7 +1103,7 @@ function applyChangeTypeDirective(
       if (!fits) {
         throw new RtDbError(
           "BAD_REQUEST",
-          `computed field '${d.table}.${d.field}' does not fit its new type in ${row.id}`,
+          `changeType of computed field '${d.table}.${d.field}': its expression does not give the new type (doc ${row.id})`,
         );
       }
     }
