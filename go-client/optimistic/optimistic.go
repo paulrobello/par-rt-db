@@ -139,7 +139,12 @@ func projectUnfilteredArray(query wire.Query, last wire.JSONValue, txn wire.Tran
 			d["_id"] = wire.String(syntheticID())
 			d["_creationTime"] = wire.Number(fmt.Sprintf("%d", now))
 			d["_version"] = wire.Number("1")
-			working = append(working, d)
+			// an indexless read is ordered by creation, in the query's direction
+			if query.Order != nil && *query.Order == wire.OrderDesc {
+				working = append(wire.Array{d}, working...)
+			} else {
+				working = append(working, d)
+			}
 		case wire.StepPatch:
 			mergeByID(working, st.ID, st.Fields)
 		case wire.StepReplace:

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Map, Value};
 
 use crate::mutation::{Step, Transaction};
-use crate::query::Query;
+use crate::query::{Order, Query};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -145,7 +145,12 @@ fn project_unfiltered_array(
                 d.insert("_id".into(), Value::String(synthetic_id()));
                 d.insert("_creationTime".into(), Value::Number(now.into()));
                 d.insert("_version".into(), Value::Number(1.into()));
-                working.push(Value::Object(d));
+                // An indexless read is ordered by creation, in the query's direction.
+                if query.order == Some(Order::Desc) {
+                    working.insert(0, Value::Object(d));
+                } else {
+                    working.push(Value::Object(d));
+                }
             }
             Step::Patch { id, fields, .. } => merge_by_id(&mut working, id, fields),
             Step::Replace { id, doc, .. } => replace_by_id(&mut working, id, doc),
@@ -405,6 +410,30 @@ mod tests {
                     "must decline {shape}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inserts_take_their_place_by_query_order() {
+        let last = json!([{ "_id": "a", "n": 1 }]);
+        let txn = Mutation::new()
+            .insert("items", json!({ "n": 2 }))
+            .insert("items", json!({ "n": 3 }))
+            .build();
+        for (order, expected) in [("desc", [3, 2, 1]), ("asc", [1, 2, 3])] {
+            let q: Query = serde_json::from_value(json!({"table": "items", "order": order}))
+                .expect("query shape");
+            let OptimisticProjection::Overlaid(v) = project_optimistic_update(&q, &last, &txn, 99)
+            else {
+                panic!("expected overlay");
+            };
+            let got: Vec<_> = v
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|d| d["n"].as_i64())
+                .collect();
+            assert_eq!(got, expected.map(Some), "{order}");
         }
     }
 

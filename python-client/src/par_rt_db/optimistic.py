@@ -165,7 +165,11 @@ def _project_unfiltered_array(
             new_doc["_id"] = _synthetic_id()
             new_doc["_creationTime"] = now_ms
             new_doc["_version"] = 1
-            working.append(new_doc)
+            # An indexless read is ordered by creation, in the query's direction.
+            if query_dict.get("order") == "desc":
+                working.insert(0, new_doc)
+            else:
+                working.append(new_doc)
         elif op == "patch":
             _merge_by_id(working, step.get("id"), step.get("fields") or {})
         elif op == "replace":

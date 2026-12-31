@@ -619,6 +619,15 @@ async def test_optimistic_off_does_not_overlay():
         await client.close()
 
 
+@pytest.mark.parametrize(("order", "expected"), [("desc", [3, 2, 1]), ("asc", [1, 2, 3])])
+def test_inserts_take_their_place_by_query_order(order: str, expected: list[int]) -> None:
+    last = [{"_id": "a", "_creationTime": 1, "_version": 1, "n": 1}]
+    steps = _steps(Mutation.builder().insert("items", {"n": 2}).insert("items", {"n": 3}))
+    value, did = project({"table": "items", "order": order}, last, steps, 99)
+    assert did
+    assert [d["n"] for d in value] == expected
+
+
 # The same table of declined shapes runs in all six clients.
 _LOOKUPS = [{"field": "owner", "table": "users", "as": "ownerDoc"}]
 
