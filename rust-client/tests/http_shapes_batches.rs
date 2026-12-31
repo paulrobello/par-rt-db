@@ -78,6 +78,7 @@ fn mutate_batch_request_entries_round_trip() {
 }
 
 /// The workflow cancel/signal replies each carry their own flag.
+#[cfg(feature = "http")]
 #[tokio::test]
 async fn workflow_replies_decode() {
     let shapes = load_shapes();
