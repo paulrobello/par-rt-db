@@ -329,6 +329,34 @@ async fn rt615_a_blob_deleted_mid_download_aborts_the_response() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn rt615_a_chunk_is_read_only_when_the_stream_is_polled() -> anyhow::Result<()> {
+    use futures_util::StreamExt;
+
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, db.as_str()).await;
+    let resp = upload(addr, db.as_str(), &token, vec![5u8; 4 * MIB]).await;
+    let id = resp.json::<Value>().await?["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let mut stream = std::pin::pin!(storage::stream_chunks(
+        state.pool.clone(),
+        db.as_str().to_string(),
+        id.clone(),
+        0..4 * MIB as u64,
+    ));
+    assert_eq!(stream.next().await.expect("first chunk")?.len(), MIB);
+    assert!(storage::delete(&state.pool, db.as_str(), &id).await?);
+    // A chunk read ahead of the poll would still be delivered after the delete.
+    assert!(stream.next().await.expect("an abort").is_err());
+    assert!(stream.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn rt619_upload_works_without_the_dedup_index() -> anyhow::Result<()> {
     let state = test_state().await;
     let addr = spawn_app(state.clone()).await;
