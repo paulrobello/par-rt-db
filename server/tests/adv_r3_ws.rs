@@ -28,11 +28,19 @@ async fn send_json(ws: &mut WsStream, msg: Value) {
         .expect("send frame");
 }
 
-async fn recv_json(ws: &mut WsStream) -> Value {
-    match ws.next().await.expect("stream ended").expect("frame ok") {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+/// The next text frame's payload. The server's keepalive pings are skipped.
+async fn recv_text(ws: &mut WsStream) -> String {
+    loop {
+        match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Text(text) => break text.to_string(),
+            Message::Ping(_) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
+}
+
+async fn recv_json(ws: &mut WsStream) -> Value {
+    serde_json::from_str(&recv_text(ws).await).expect("parse json")
 }
 
 async fn auth(ws: &mut WsStream, token: &str, db: &str) -> Value {
@@ -108,13 +116,11 @@ async fn subscribe_and_read(ws: &mut WsStream, query_id: &str, take: u32) -> Str
                "query": {"table": "other", "take": take}}),
     )
     .await;
-    let Message::Text(text) = ws.next().await.expect("stream ended").expect("frame ok") else {
-        panic!("expected a text frame for {query_id}");
-    };
+    let text = recv_text(ws).await;
     let frame: Value = serde_json::from_str(&text).expect("parse json");
     assert_eq!(frame["type"], json!("queryUpdate"), "{query_id}: {frame}");
     assert_eq!(frame["queryId"], json!(query_id));
-    text.to_string()
+    text
 }
 
 // RT-044: a reader that holds live results close to the 16 MB outbound cap and

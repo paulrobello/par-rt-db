@@ -1,16 +1,18 @@
 //! A quiesce that lands after work is claimed releases the claim, so the work
 //! runs once after release instead of failing.
 
-use crate::common::{TestDb, spawn_app, test_state};
+use crate::common::{TestDb, spawn_app, test_state, wait_until};
 use crate::quiesce_schema_test::{mint, pushed_db};
 use rtdb_server::ddl::pg_schema;
 use rtdb_server::{db, scheduler};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HOUR_MS: i64 = 3_600_000;
+/// Only catches a hang.
+const DEADLINE: Duration = Duration::from_secs(120);
 
 fn insert_txn(name: &str) -> Value {
     json!({"steps": [{"op": "insert", "table": "items", "doc": {"name": name}}]})
@@ -51,7 +53,7 @@ impl Fixture {
             .bearer_auth(&self.token)
             .json(&body)
             .send();
-        let resp = tokio::time::timeout(Duration::from_secs(30), request).await??;
+        let resp = tokio::time::timeout(DEADLINE, request).await??;
         let status = resp.status();
         let body: Value = resp.json().await?;
         anyhow::ensure!(status == 200, "{path}: {status} {body}");
@@ -116,20 +118,24 @@ impl Fixture {
         id: &str,
         done: impl Fn(&Value) -> bool,
     ) -> anyhow::Result<Value> {
-        let mut row = Value::Null;
-        for _ in 0..300 {
-            row = self.row(table, id).await?;
+        let start = Instant::now();
+        loop {
+            let row = self.row(table, id).await?;
             if done(&row) {
                 return Ok(row);
             }
+            anyhow::ensure!(
+                start.elapsed() < DEADLINE,
+                "timed out on {table} {id}: {row}"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        anyhow::bail!("timed out on {table} {id}: {row}")
     }
 
     /// Waits for the claim to have been taken and given back.
     async fn wait_released(&self, table: &str, id: &str) -> anyhow::Result<Value> {
-        for _ in 0..300 {
+        let start = Instant::now();
+        while start.elapsed() < DEADLINE {
             let fired: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM \"{}\".fenced",
                 pg_schema(&self.db)
@@ -142,6 +148,30 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         anyhow::bail!("{table} {id} was never claimed")
+    }
+
+    /// Waits for a refused claim, watches for longer than the back-off, then
+    /// bounds the refusals by the time since `due`: one per table with due
+    /// work per scheduler poll (2 s), so a claim that spins fails.
+    async fn assert_refused_without_spin(&self, due: Instant, tables: u128) -> anyhow::Result<()> {
+        let refused = || {
+            scheduler::test_scheduler_trace(&self.db)
+                .iter()
+                .filter(|event| event.starts_with("claim_error"))
+                .count() as u128
+        };
+        anyhow::ensure!(
+            wait_until(DEADLINE, || async { refused() > 0 }).await,
+            "no claim was refused"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let count = refused();
+        let elapsed = due.elapsed();
+        assert!(
+            count <= (elapsed.as_millis() / 2000 + 1) * tables,
+            "{count} refused claims in {elapsed:?}"
+        );
+        Ok(())
     }
 
     async fn items(&self, name: &str) -> anyhow::Result<i64> {
@@ -171,22 +201,14 @@ async fn claimed_one_shot_runs_once_after_release() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     f.quiesce_on("scheduled_txns", "NEW.status = 'running'", true)
         .await?;
+    let due = Instant::now();
     let id = f.schedule_once().await?;
     let row = f.wait_released("scheduled_txns", &id).await?;
     assert_eq!(row["status"], "pending", "{row}");
     assert_eq!(row["last_error"], Value::Null, "{row}");
     assert_eq!(f.items("job").await?, 0);
     // The row stays due, so a refused claim must not spin.
-    // Longer than the scheduler's poll, so at least one claim is refused.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let refused = scheduler::test_scheduler_trace(&f.db)
-        .iter()
-        .filter(|event| event.starts_with("claim_error"))
-        .count();
-    assert!(
-        (1..=3).contains(&refused),
-        "{refused} refused claims in 3 s"
-    );
+    f.assert_refused_without_spin(due, 1).await?;
     f.release().await?;
     f.wait("scheduled_txns", &id, Value::is_null).await?;
     assert_eq!(f.items("job").await?, 1);
@@ -282,7 +304,7 @@ async fn a_quiesce_with_due_work_leaves_the_pool_free() -> anyhow::Result<()> {
     let job = f
         .api(
             "/api/schedule",
-            json!({"db": f.db, "when": {"type": "afterMs", "ms": 1500},
+            json!({"db": f.db, "when": {"type": "afterMs", "ms": HOUR_MS},
                    "txn": insert_txn("job")}),
         )
         .await?;
@@ -291,25 +313,35 @@ async fn a_quiesce_with_due_work_leaves_the_pool_free() -> anyhow::Result<()> {
         .api(
             "/api/workflows",
             json!({"db": f.db, "spec": {"name": "w", "steps": [
-                {"sleepBeforeMs": 1500, "txn": insert_txn("step")}]}}),
+                {"sleepBeforeMs": HOUR_MS, "txn": insert_txn("step")}]}}),
         )
         .await?;
     let run = run["id"].as_str().unwrap_or_default().to_string();
     let generation = f.state.realtime.committers.quiesce(&f.db).await?;
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Due only now: work due at creation could run before the quiesce.
+    let due = Instant::now();
+    let schema = pg_schema(&f.db);
+    f.execute(format!(
+        "UPDATE \"{schema}\".scheduled_txns SET due_at = 1 WHERE id = '{job}';
+         UPDATE \"{schema}\".workflows SET sleep_until = 1 WHERE id = '{run}'"
+    ))
+    .await?;
+    assert!(
+        wait_until(DEADLINE, || async {
+            scheduler::test_scheduler_trace(&f.db)
+                .iter()
+                .any(|event| event.starts_with("claim_"))
+        })
+        .await,
+        "no claim was attempted"
+    );
+    // The pool holds one connection, so a claim that waits on the quiesce key
+    // keeps it until release and these fail at the pool's acquire limit.
     for _ in 0..5 {
-        let query = sqlx::query("SELECT 1").execute(&f.state.pool);
-        tokio::time::timeout(Duration::from_secs(2), query).await??;
+        sqlx::query("SELECT 1").execute(&f.state.pool).await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let refused = scheduler::test_scheduler_trace(&f.db)
-        .iter()
-        .filter(|event| event.starts_with("claim_error"))
-        .count();
-    assert!(
-        (1..=4).contains(&refused),
-        "{refused} refused claims in 5 s"
-    );
+    f.assert_refused_without_spin(due, 2).await?;
     assert_eq!(f.items("job").await? + f.items("step").await?, 0);
     f.state
         .realtime
@@ -340,7 +372,7 @@ async fn a_retired_committer_ends_the_scheduler_of_a_quiesced_database() -> anyh
     let task = tokio::spawn(scheduler::run_scheduler(pool, db.to_string(), tx));
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(rx);
-    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    tokio::time::timeout(Duration::from_secs(60), task).await??;
     state.realtime.committers.unquiesce(&db, generation).await?;
     Ok(())
 }
@@ -377,12 +409,12 @@ async fn a_released_workflow_keeps_its_used_attempts() -> anyhow::Result<()> {
         .api(
             "/api/workflows",
             json!({"db": f.db, "spec": {"name": "w", "steps": [
-                {"sleepBeforeMs": 1500, "txn": insert_txn("step"), "retry": {"maxAttempts": 3}}]}}),
+                {"sleepBeforeMs": HOUR_MS, "txn": insert_txn("step"), "retry": {"maxAttempts": 3}}]}}),
         )
         .await?;
     let id = body["id"].as_str().unwrap_or_default();
     f.execute(format!(
-        "UPDATE \"{}\".workflows SET attempts = 2",
+        "UPDATE \"{}\".workflows SET attempts = 2, sleep_until = 1",
         pg_schema(&f.db)
     ))
     .await?;

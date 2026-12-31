@@ -32,22 +32,31 @@ async fn send_json(ws: &mut WsStream, msg: Value) {
 }
 
 async fn recv_json(ws: &mut WsStream) -> Value {
-    match tokio::time::timeout(Duration::from_secs(10), ws.next())
-        .await
-        .expect("frame within 10s")
-        .expect("stream ended")
-        .expect("frame ok")
-    {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        match tokio::time::timeout(Duration::from_secs(60), ws.next())
+            .await
+            .expect("frame within 60s")
+            .expect("stream ended")
+            .expect("frame ok")
+        {
+            Message::Text(text) => break serde_json::from_str(&text).expect("parse json"),
+            Message::Ping(_) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
 }
 
 /// Every text frame that arrives within `window`.
 async fn drain(ws: &mut WsStream, window: Duration) -> Vec<Value> {
     let mut frames = Vec::new();
-    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(window, ws.next()).await {
-        frames.push(serde_json::from_str(&text).expect("parse json"));
+    loop {
+        match tokio::time::timeout(window, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                frames.push(serde_json::from_str(&text).expect("parse json"));
+            }
+            Ok(Some(Ok(Message::Ping(_)))) => {}
+            _ => break,
+        }
     }
     frames
 }

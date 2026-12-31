@@ -33,9 +33,12 @@ async fn ws_send(ws: &mut WsStream, msg: Value) {
 }
 
 async fn ws_recv(ws: &mut WsStream) -> Value {
-    match ws.next().await.expect("stream ended").expect("frame ok") {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        break match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
+            Message::Ping(_) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        };
     }
 }
 

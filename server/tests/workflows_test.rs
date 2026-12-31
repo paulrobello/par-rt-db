@@ -1110,11 +1110,14 @@ async fn ws_send_json(ws: &mut WsStream, msg: serde_json::Value) {
 
 async fn ws_recv_json(ws: &mut WsStream) -> serde_json::Value {
     use futures_util::StreamExt as _;
-    match ws.next().await.expect("stream ended").expect("frame ok") {
-        tokio_tungstenite::tungstenite::Message::Text(text) => {
-            serde_json::from_str(&text).expect("parse json")
-        }
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        break match ws.next().await.expect("stream ended").expect("frame ok") {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                serde_json::from_str(&text).expect("parse json")
+            }
+            tokio_tungstenite::tungstenite::Message::Ping(_) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        };
     }
 }
 
