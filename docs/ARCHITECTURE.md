@@ -963,11 +963,11 @@ windows meet that exit, and each has one answer:
   receiver surfaces `RtDbError::committer_gone()` (`Internal`, safe to retry).
 - **Accepted during the drain.** The drain closes the receiver before it
   collects, so a send that lost the race fails (and is resubmitted as above)
-  and a send that already held a permit is queued and answered CONFLICT. No
+  and a send that already held a permit is queued and answered OVERLOADED. No
   accepted request is dropped with the task.
 - **Task panic.** A panic while handling a request drops its reply channel.
   The caller sees `RtDbError::committer_dropped_reply()` (`Internal`). The
-  outcome is unknown, so it is never retried or relabelled CONFLICT. Callers
+  outcome is unknown, so it is never retried or relabelled as a lease answer. Callers
   match both cases through `is_committer_gone` / `is_committer_dropped_reply`,
   not the message text.
 
@@ -1039,7 +1039,7 @@ non-`Mutate` arms are
 idempotent by construction.
 
 What the *client* observes is still ambiguous in the timeout window — the write
-may have committed even though the caller saw `CONFLICT`. A caller that must
+may have committed even though the caller saw `OVERLOADED`. A caller that must
 distinguish the two sends its own idempotency key and retries with it.
 
 The request fingerprint hashes the transaction with integral floats rewritten
