@@ -62,11 +62,6 @@ pub(super) async fn admin_storage_upload(
         return Err(RtDbError::read_only());
     }
     storage::ensure_table_cached(&state.pool, &db).await?;
-    let content_type = _headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    storage::check_content_type(content_type.as_deref())?;
     let limit = crate::config::HARD_MAX_FILE_SIZE.min(state.runtime.hot.load().max_file_size);
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
@@ -75,6 +70,10 @@ pub(super) async fn admin_storage_upload(
         })?;
     let size = bytes.len() as i64;
     let sha256 = storage::sha256_hex_bytes(&bytes);
+    let content_type = _headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let id = storage::put_with_epoch(
         &state.pool,
         &db,

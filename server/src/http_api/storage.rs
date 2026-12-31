@@ -65,7 +65,6 @@ pub(crate) async fn upload_handler(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    storage::check_content_type(content_type.as_deref())?;
     // SEC-118: stamp the uploading principal's identity onto the row —
     // `user_id` for OAuth users, `machine:{token_id}` for machine tokens
     // (card 01a18ac4943: an unowned machine upload was deletable by every
