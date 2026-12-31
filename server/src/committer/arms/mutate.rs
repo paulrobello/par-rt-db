@@ -107,6 +107,7 @@ pub(in crate::committer) async fn handle_mutate(
         check_quiesce: true,
         admission_epoch,
         claim: None,
+        guest: guest_session(&principal_ctx),
     };
     // ENH-047: the audit and webhook side-writes run INSIDE execute_txn's
     // transaction (the outbox guarantee), so this arm's tap skips them.
@@ -192,6 +193,16 @@ pub(in crate::committer) async fn handle_mutate(
     .await;
 
     Ok(outcome)
+}
+
+/// The session to re-check inside the write transaction; only an anonymous
+/// user's can move to another user.
+fn guest_session(ctx: &PrincipalCtx) -> Option<crate::txn::GuestSession<'_>> {
+    ctx.enqueuer.as_ref().filter(|e| e.anonymous)?;
+    Some(crate::txn::GuestSession {
+        session_hash: ctx.session_hash.as_deref()?,
+        user_id: ctx.user_id.as_deref()?,
+    })
 }
 
 /// Whether `txn` can only free storage or leave it untouched: every step is a

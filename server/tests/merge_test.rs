@@ -1702,3 +1702,131 @@ async fn merge_users_refuses_a_quiesced_database_holding_only_a_job() -> anyhow:
     assert_eq!(users, 1);
     Ok(())
 }
+
+/// The session an anonymous user's requests run under, as a principal context.
+async fn guest_ctx(pool: &sqlx::PgPool, anon_id: &str) -> anyhow::Result<PrincipalCtx> {
+    let hash = db::sha256_hex(&format!("tok_{}", uuid::Uuid::now_v7().simple()));
+    sqlx::query(
+        "INSERT INTO rtdb_auth.sessions (token_hash, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&hash)
+    .bind(anon_id)
+    .bind(db::now_ms())
+    .bind(db::now_ms() + 86_400_000)
+    .execute(pool)
+    .await?;
+    let principal = rtdb_server::auth::Principal::User {
+        user_id: anon_id.to_string(),
+        email: None,
+        name: None,
+        expires_at: i64::MAX,
+        anonymous: true,
+        github_id: None,
+        github_login: None,
+        session_hash: Some(hash),
+        session_id: None,
+    };
+    Ok(principal.row_ctx())
+}
+
+/// The context the same session token resolves to once a merge re-pointed it.
+fn merged_ctx(real_id: &str) -> PrincipalCtx {
+    PrincipalCtx {
+        user_id: Some(real_id.to_string()),
+        ..Default::default()
+    }
+}
+
+async fn keyed(
+    state: &Arc<AppState>,
+    db: &str,
+    ctx: PrincipalCtx,
+    key: &str,
+    title: &str,
+) -> Result<rtdb_server::txn::TxnOutcome, rtdb_server::error::RtDbError> {
+    let txn = insert_doc("docs", json!({ "title": title, "editors": [] }));
+    state
+        .realtime
+        .committers
+        .mutate(db, Some(key.to_string()), txn, ctx)
+        .await
+}
+
+/// r3-new-code-02: a guest write that commits after its database was
+/// re-stamped is re-stamped by the second pass, and one still waiting after
+/// the session re-point is refused.
+#[tokio::test]
+async fn merge_users_takes_in_guest_writes_made_while_it_runs() -> anyhow::Result<()> {
+    // The merge blocks while holding a connection, so the writes made
+    // meanwhile need more than the test pool's one.
+    let config = crate::common::test_config();
+    let pool = crate::common::connect_and_bootstrap_pooled(&config.database_url, 8).await?;
+    let state = AppState::new(pool, config, crate::common::test_hot());
+    let db = owned_db(&state, false).await?;
+    let (anon_id, real_id) = merge_pair(&state.pool).await?;
+    let guest = guest_ctx(&state.pool, &anon_id).await?;
+    keyed(&state, &db, guest.clone(), "before", "before")
+        .await
+        .expect("write before");
+
+    // Holding the session row stops the merge at its re-point, after the first
+    // pass over every database.
+    // The lock and the wait for it run outside the server's pool.
+    let observer = sqlx::PgPool::connect(&crate::common::test_config().database_url).await?;
+    let mut hold = observer.begin().await?;
+    let (holder,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+        .fetch_one(&mut *hold)
+        .await?;
+    sqlx::query("SELECT 1 FROM rtdb_auth.sessions WHERE user_id = $1 FOR UPDATE")
+        .bind(&anon_id)
+        .execute(&mut *hold)
+        .await?;
+    let merge = tokio::spawn({
+        let (state, anon_id, real_id) = (state.clone(), anon_id.clone(), real_id.clone());
+        async move { rtdb_server::merge::merge_users(&state, &anon_id, &real_id).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let (blocked,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&observer)
+            .await?;
+            if blocked {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    keyed(&state, &db, guest.clone(), "during", "during")
+        .await
+        .expect("write during");
+    hold.commit().await?;
+
+    let report = merge.await?.expect("merge");
+    assert!(report.anon_deleted);
+    assert_eq!(
+        report
+            .dbs
+            .get(db.as_str())
+            .and_then(|r| r.tables.get("docs")),
+        Some(&2),
+        "both passes are counted"
+    );
+    assert_eq!(owned_doc_count(&state.pool, &db, &real_id).await, 2);
+
+    let late = keyed(&state, &db, guest.clone(), "late", "late")
+        .await
+        .expect_err("authorized as the guest before the re-point");
+    assert_eq!(late.code, ErrorCode::Overloaded);
+    assert_eq!(owned_doc_count(&state.pool, &db, &anon_id).await, 0);
+    assert_eq!(owned_doc_count(&state.pool, &db, &real_id).await, 2);
+    // A write that already committed still replays for the old context.
+    let replay = keyed(&state, &db, guest, "before", "before").await;
+    assert!(replay.is_ok(), "{replay:?}");
+    Ok(())
+}
