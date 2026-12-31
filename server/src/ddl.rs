@@ -1572,8 +1572,19 @@ async fn create_indexes(
             // CREATE itself remains the authoritative, race-free guarantee).
             if index.unique {
                 let grouped = cols.join(", ");
+                // The index treats NULLs as distinct, GROUP BY does not.
+                let present = cols
+                    .iter()
+                    .map(|col| format!("{col} IS NOT NULL"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let joiner = if where_sql.is_empty() {
+                    " WHERE "
+                } else {
+                    " AND "
+                };
                 let sql = format!(
-                    "SELECT {grouped} FROM \"{pg_schema_name}\".\"{table_ident}\"{where_sql} \
+                    "SELECT {grouped} FROM \"{pg_schema_name}\".\"{table_ident}\"{where_sql}{joiner}{present} \
                      GROUP BY {grouped} HAVING count(*) > 1 LIMIT 5"
                 );
                 match sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut **tx).await {

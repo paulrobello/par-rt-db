@@ -838,3 +838,75 @@ async fn a_partial_index_where_too_large_for_the_catalog_is_a_bad_request() {
     assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
     assert!(err.message.contains("too large"), "{}", err.message);
 }
+
+async fn insert_t(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    schema: &SchemaDef,
+    doc: serde_json::Value,
+) {
+    rtdb_server::txn::test_support::execute_txn(
+        &state.pool,
+        db,
+        schema,
+        &rtdb_server::txn::Transaction {
+            steps: vec![rtdb_server::txn::Step::Insert {
+                table: "t".into(),
+                doc: doc.as_object().expect("object").clone(),
+            }],
+        },
+        &rtdb_server::auth::PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("insert");
+}
+
+fn optional_key_schema(indexes: serde_json::Value, soft_delete: bool) -> serde_json::Value {
+    let optional = serde_json::json!({"type":"optional","inner":{"type":"string"}});
+    serde_json::json!({"tables":{"t":{
+        "fields":{"k":{"type":"string"},"n":optional},
+        "indexes":indexes,
+        "softDelete":soft_delete}}})
+}
+
+// r3-sql-schema-08: rows lacking an indexed field do not duplicate each other.
+#[tokio::test]
+async fn a_unique_index_ignores_rows_that_lack_one_of_its_fields() {
+    let state = test_state().await;
+    let compound = serde_json::json!([{"name":"u","fields":["k","n"],"unique":true}]);
+    let partial = serde_json::json!([{"name":"u","fields":["n"],"unique":true,
+        "where":{"op":"eq","field":"k","value":"x"}}]);
+    for indexes in [compound.clone(), partial] {
+        let db = fresh_empty_db(&state).await;
+        let none = serde_json::json!([]);
+        let schema = push_json(&state, &db, optional_key_schema(none, false))
+            .await
+            .expect("push");
+        for _ in 0..2 {
+            insert_t(&state, &db, &schema, serde_json::json!({"k":"x"})).await;
+        }
+        push_json(&state, &db, optional_key_schema(indexes.clone(), false))
+            .await
+            .expect("add unique index");
+        push_json(&state, &db, optional_key_schema(indexes, true))
+            .await
+            .expect("add softDelete");
+    }
+
+    let db = fresh_empty_db(&state).await;
+    let schema = push_json(
+        &state,
+        &db,
+        optional_key_schema(serde_json::json!([]), false),
+    )
+    .await
+    .expect("push");
+    for _ in 0..2 {
+        insert_t(&state, &db, &schema, serde_json::json!({"k":"x","n":"y"})).await;
+    }
+    let err = push_json(&state, &db, optional_key_schema(compound, false))
+        .await
+        .expect_err("real duplicates");
+    assert_eq!(err.code, ErrorCode::Conflict, "{}", err.message);
+}
