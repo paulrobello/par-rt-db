@@ -679,3 +679,25 @@ def test_adding_on_delete_and_soft_delete_is_non_destructive() -> None:
     assert c._docs[("users", uid)].deleted_at is not None
     # ...and a soft delete never triggers a cascade (onDelete now live or not).
     assert c.get("posts", pid) is not None
+
+
+def test_deleting_the_root_of_a_long_chain_removes_every_level() -> None:
+    """The walk keeps its stack on the heap: 9,900 levels are under the row
+    budget and far over the interpreter's recursion limit."""
+    node = {"type": "optional", "inner": {"type": "id", "table": "nodes", "onDelete": "cascade"}}
+    c = _new_client(_schema({"nodes": {"fields": {"parent": node}, "indexes": []}}))
+    ids: list[str] = []
+    for _ in range(0, 9_900, 495):
+        tx = Mutation.builder()
+        for _ in range(495):
+            tx = tx.insert("nodes", {})
+        ids += [str(res.model_dump()["id"]) for res in c.mutate(tx.build()) if res is not None]
+    for start in range(1, len(ids), 500):
+        tx = Mutation.builder()
+        for i in range(start, min(start + 500, len(ids))):
+            tx = tx.patch("nodes", ids[i], {"parent": ids[i - 1]})
+        c.mutate(tx.build())
+
+    c.mutate(Mutation.builder().delete("nodes", ids[0]).build())
+
+    assert _count(c, "nodes") == 0

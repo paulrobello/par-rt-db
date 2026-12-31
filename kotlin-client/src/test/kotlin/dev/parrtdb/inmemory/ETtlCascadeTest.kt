@@ -43,3 +43,27 @@ class ETtlCascadeTest {
         assertEquals(2, count("zLocks"))
     }
 }
+
+/** The cascade walk keeps its stack on the heap: a chain under the row budget never overflows. */
+class ELongChainCascadeTest {
+    @Test
+    fun deletingTheRootOfALongChainRemovesEveryLevel() {
+        val c = InMemoryClient(InMemoryOptions(now = { 1_000L }))
+        c.pushSchema(
+            j(
+                """{"tables":{"nodes":{"fields":{"parent":{"type":"optional","inner":
+                  {"type":"id","table":"nodes","onDelete":"cascade"}}}}}}""",
+            ),
+        )
+        val ids = (0 until 9_900).chunked(500).flatMap { chunk ->
+            c.mutate(Transaction(chunk.map { Step.Insert("nodes", j("{}")) })).map { it.id!! }
+        }
+        (1 until ids.size).chunked(500).forEach { chunk ->
+            c.mutate(Transaction(chunk.map { Step.Patch("nodes", ids[it], j("""{"parent":"${ids[it - 1]}"}""")) }))
+        }
+
+        c.mutate(Transaction(listOf(Step.Delete("nodes", ids[0]))))
+
+        assertEquals(0, (c.query(Query(table = "nodes")) as JsonArray).size)
+    }
+}

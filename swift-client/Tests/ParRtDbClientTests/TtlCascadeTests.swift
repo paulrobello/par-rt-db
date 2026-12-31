@@ -156,3 +156,37 @@ extension TtlCascadeTests {
         #expect(client.listSchedules().map(\.dueAt) == [Int64.max])
     }
 }
+
+extension TtlCascadeTests {
+    /// The cascade walk keeps its stack on the heap: a chain under the row
+    /// budget never overflows the thread stack.
+    @Test
+    func deletingTheRootOfALongChainRemovesEveryLevel() throws {
+        let client = InMemoryRtDbClient(options: InMemoryRtDbClientOptions(now: { 1000 }))
+        try client.pushSchema(
+            SchemaBuilder()
+                .table("nodes") { $0.field("parent", .optional(.id("nodes").onDelete(.cascade))) }
+                .build()
+        )
+        var ids: [String] = []
+        let total = 9900
+        for start in stride(from: 0, to: total, by: 500) {
+            let results = try client.mutate(Transaction(steps: (start ..< min(start + 500, total)).map { _ in
+                .insert(table: "nodes", doc: [:])
+            }))
+            for result in results {
+                if case let .insert(id) = result { ids.append(id) }
+            }
+        }
+        #expect(ids.count == total)
+        for start in stride(from: 1, to: total, by: 500) {
+            _ = try client.mutate(Transaction(steps: (start ..< min(start + 500, total)).map { index in
+                .patch(table: "nodes", id: ids[index], fields: ["parent": .string(ids[index - 1])])
+            }))
+        }
+
+        _ = try client.mutate(Transaction(steps: [.delete(table: "nodes", id: ids[0])]))
+
+        #expect(try rows(client, "nodes") == 0)
+    }
+}
