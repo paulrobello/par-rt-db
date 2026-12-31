@@ -140,6 +140,7 @@ extension WsClientTests {
         #expect(sent.first?.contains(#""state":null"#) == true)
         #expect(sent.first?.contains("ttlMs") == false)
         await harness.client.close()
+        _ = subscriptions // held until here, so that their slots stay taken
     }
 
     @Test(.timeLimit(.minutes(1)))
