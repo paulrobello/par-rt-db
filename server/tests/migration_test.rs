@@ -3148,3 +3148,23 @@ async fn eval_expr_concat_takes_more_than_a_hundred_parts() {
     let text = eval_expr_text(serde_json::json!({"op":"concat","parts":parts})).await;
     assert_eq!(text, "a".repeat(100));
 }
+
+// r3-sql-schema-01
+#[tokio::test]
+async fn eval_expr_keeps_every_digit_of_a_number_literal() {
+    for number in [
+        serde_json::json!(9007199254740991_i64),
+        serde_json::json!(0.30000000000000004_f64),
+        serde_json::json!(16777217.123456789_f64),
+    ] {
+        let want: f64 = number.as_f64().expect("number");
+        let alone = eval_expr_text(lit(number.clone())).await;
+        let added = eval_expr_text(serde_json::json!({
+            "op":"add","left":lit(number.clone()),"right":lit(serde_json::json!(0))
+        }))
+        .await;
+        for text in [alone, added] {
+            assert_eq!(text.parse::<f64>().expect("numeric text"), want, "{text}");
+        }
+    }
+}

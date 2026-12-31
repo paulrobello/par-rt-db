@@ -52,8 +52,10 @@ pub(crate) fn compile_value_expr(
                     format!("${ph}::text")
                 }
                 serde_json::Value::Number(n) => {
-                    binds.push(MigrateBind::Num(n.as_f64().unwrap_or(0.0)));
-                    format!("${ph}::numeric")
+                    // Bound as text: float8 to numeric keeps only 15 digits.
+                    let stored = par_rt_db_core::engine::stored_number(n);
+                    binds.push(MigrateBind::Text(stored.to_string()));
+                    format!("(${ph}::text)::numeric")
                 }
                 serde_json::Value::Bool(b) => {
                     binds.push(MigrateBind::Bool(*b));
