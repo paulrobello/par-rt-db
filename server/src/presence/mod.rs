@@ -56,6 +56,10 @@ pub struct PresenceManager {
     instance_id: String,
     /// Numbers this process's split gossip payloads.
     next_message_id: AtomicU64,
+    /// Numbers this process's room snapshots. Starts at the epoch time in
+    /// microseconds: `instance_id` can be fixed, and a restarted replica
+    /// counting from 0 would be ignored until its old entries expired.
+    next_snapshot_seq: AtomicU64,
     /// Cloned `PgPool` used for best-effort `pg_notify` publishes from the
     /// mutation ops and the beat task. Held on the manager so every op
     /// site can publish without threading the pool through each call.
@@ -89,6 +93,11 @@ impl PresenceManager {
             multi_instance,
             instance_id,
             next_message_id: AtomicU64::new(0),
+            next_snapshot_seq: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as u64),
+            ),
             pool,
         })
     }
@@ -356,23 +365,17 @@ impl PresenceManager {
     }
 }
 
-/// ENH-022 Stage 3 — cross-instance gossip. Everything in this block is gated
-/// on `multi_instance` (single-instance deploys never enter these paths) and
-/// performs NO document write and NO committer interaction: gossip adds only
-/// `pg_notify('rtdb_presence', …)` publishes, in-memory shadow-map writes on
-/// the receive side, and the local++peer union the multi-instance broadcast
-/// consumes.
+/// Cross-replica gossip: publishing, peer snapshots, union and beat.
 impl PresenceManager {
-    /// ENH-022 Stage 3: snapshot the LOCAL members of `(db, room)` for a
-    /// gossip publish. This is the same projection `flush_once` uses for the
-    /// local half of the union — factored out so the publish and the broadcast
-    /// never drift apart. Returns `None` when the room does not exist or has
-    /// no local members (a peer would store an empty snapshot and there would
-    /// be nothing to merge, so the caller skips the NOTIFY).
-    async fn local_snapshot(&self, db: &str, room: &str) -> Option<Vec<PresenceMember>> {
+    /// This replica's members of `(db, room)` and the sequence number of that
+    /// view, taken under one shard lock so a later view has a higher number.
+    /// A room that does not exist locally (e.g. `leave` pruned it) is an empty
+    /// snapshot, so peers see the room emptied.
+    async fn local_snapshot(&self, db: &str, room: &str) -> (u64, Vec<PresenceMember>) {
         let shard = self.shard(db).await;
         let p = shard.lock().await;
-        p.rooms.get(room).map(|m| {
+        let seq = self.next_snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        let members = p.rooms.get(room).map(|m| {
             m.iter()
                 .map(|(conn, s)| PresenceMember {
                     connection_id: conn.to_string(),
@@ -380,7 +383,8 @@ impl PresenceManager {
                     state: s.state.clone(),
                 })
                 .collect()
-        })
+        });
+        (seq, members.unwrap_or_default())
     }
 
     /// ENH-022 Stage 3: publish this instance's local snapshot for `(db, room)`
@@ -399,11 +403,7 @@ impl PresenceManager {
         if !self.multi_instance {
             return;
         }
-        // local_snapshot returns None when the room does not exist locally
-        // (e.g. after `leave` pruned an empty room). Publish an empty snapshot
-        // in that case so peers see the room emptied — otherwise a stale peer
-        // entry would linger until beat_timeout.
-        let members = self.local_snapshot(db, room).await.unwrap_or_default();
+        let (seq, members) = self.local_snapshot(db, room).await;
         let Some(pool) = self.pool.as_ref() else {
             // multi_instance on without a pool is a wiring bug — surface it.
             tracing::error!(
@@ -418,6 +418,7 @@ impl PresenceManager {
             db: db.to_string(),
             room: room.to_string(),
             members,
+            seq,
         };
         let payload_json = match serde_json::to_string(&payload) {
             Ok(s) => s,
@@ -456,6 +457,7 @@ impl PresenceManager {
         instance_id: &str,
         db: &str,
         room: &str,
+        seq: u64,
         members: Vec<PresenceMember>,
     ) {
         debug_assert!(
@@ -464,16 +466,24 @@ impl PresenceManager {
         );
         let now = crate::db::now_ms();
         let mut peers = self.peers.lock().await;
-        peers
-            .entry((db.to_string(), room.to_string()))
-            .or_default()
-            .insert(
-                instance_id.to_string(),
-                PeerSnapshot {
-                    members,
-                    last_beat: now,
-                },
-            );
+        let by_instance = peers.entry((db.to_string(), room.to_string())).or_default();
+        // An older snapshot delivered late would bring back members that have
+        // left. An unnumbered one (0) is always taken.
+        if seq != 0
+            && by_instance
+                .get(instance_id)
+                .is_some_and(|held| seq < held.seq)
+        {
+            return;
+        }
+        by_instance.insert(
+            instance_id.to_string(),
+            PeerSnapshot {
+                members,
+                seq,
+                last_beat: now,
+            },
+        );
         drop(peers);
         // Mark dirty so the next flush broadcasts the union including this
         // peer's members to LOCAL subscribers. mark_dirty takes only the

@@ -179,7 +179,7 @@ async fn inspect_merges_gossiped_peer_membership_in_multi_instance_mode() {
         user: user("peer@remote.example"),
         state: serde_json::json!({"k": "v"}), // 9 bytes serialized
     };
-    m.ingest_peer_snapshot("replica-b", "db", "lobby", vec![peer_member])
+    m.ingest_peer_snapshot("replica-b", "db", "lobby", 1, vec![peer_member])
         .await;
 
     let rooms = m.inspect().await;
@@ -206,6 +206,7 @@ async fn inspect_merges_gossiped_peer_membership_in_multi_instance_mode() {
         "replica-b",
         "db",
         "peer-only-room",
+        1,
         vec![PresenceMember {
             connection_id: "1".to_string(),
             user: user("solo@remote.example"),
@@ -704,4 +705,33 @@ async fn multi_instance_flush_task_delivers_each_state_change_without_beat_starv
         .map(|(_, v)| v.as_ref().and_then(|x| x.as_u64()).map(|x| x as u32))
         .collect();
     assert_eq!(versions, vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
+}
+
+/// Publishes of one room run concurrently, so an older snapshot can arrive
+/// after a newer one; an unnumbered one is from an older replica.
+#[tokio::test]
+async fn a_late_older_peer_snapshot_is_ignored() {
+    let m = PresenceManager::new(None, cfg(), true, "local".to_string(), None);
+    let member = || {
+        vec![PresenceMember {
+            connection_id: "1".to_string(),
+            user: user("peer@remote.example"),
+            state: serde_json::Value::Null,
+        }]
+    };
+    let members = async || {
+        m.inspect()
+            .await
+            .iter()
+            .map(|room| room.member_count)
+            .sum::<u64>()
+    };
+    m.ingest_peer_snapshot("b", "db", "lobby", 2, Vec::new())
+        .await;
+    m.ingest_peer_snapshot("b", "db", "lobby", 1, member())
+        .await;
+    assert_eq!(members().await, 0, "the older snapshot replaced the newer");
+    m.ingest_peer_snapshot("b", "db", "lobby", 0, member())
+        .await;
+    assert_eq!(members().await, 1, "an unnumbered snapshot is accepted");
 }

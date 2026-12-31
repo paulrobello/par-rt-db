@@ -19,6 +19,11 @@ pub struct PresenceNotifyPayload {
     pub db: String,
     pub room: String,
     pub members: Vec<PresenceMember>,
+    /// Orders this instance's snapshots of a room: publishes run concurrently
+    /// and can be delivered oldest last. 0 = a replica that does not number
+    /// them.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// A gossip payload of this many bytes or more is split: Postgres refuses a
@@ -213,6 +218,8 @@ impl DbPresence {
 #[derive(Clone, Debug)]
 pub(super) struct PeerSnapshot {
     pub(super) members: Vec<PresenceMember>,
+    /// The origin's `seq`; an empty snapshot is kept to hold it.
+    pub(super) seq: u64,
     pub(super) last_beat: i64,
 }
 

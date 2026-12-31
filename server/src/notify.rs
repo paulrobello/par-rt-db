@@ -1210,6 +1210,7 @@ impl ListenerHandler for PresenceHandler {
                 &payload.instance_id,
                 &payload.db,
                 &payload.room,
+                payload.seq,
                 payload.members,
             )
             .await;
