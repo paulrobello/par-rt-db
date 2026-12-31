@@ -53,10 +53,10 @@ function queryReadSetClass(q: QueryJson): string {
   const hasIndex =
     q.index !== undefined ||
     (q.eq?.length ?? 0) > 0 ||
-    q.gt !== undefined ||
-    q.gte !== undefined ||
-    q.lt !== undefined ||
-    q.lte !== undefined;
+    q.gt != null ||
+    q.gte != null ||
+    q.lt != null ||
+    q.lte != null;
   if (q.order !== undefined || q.first || q.take !== undefined) return "ordered";
   if (hasIndex) return "indexed";
   return "table";

@@ -1,0 +1,11 @@
+{
+  "name": "range-null-gt-bound-is-absent",
+  "$comment": "A null gt bound decodes as absent on the server, so it neither is a range nor collides with gte.",
+  "schema": {"tables": {"t": {"fields": {"n": {"type": "number"}, "v": {"type": "number"}}, "indexes": [{"name": "by_n", "fields": ["n", "v"]}]}}},
+  "seed": [
+    { "n": 1, "v": 1 },
+    { "n": 2, "v": 2 }
+  ],
+  "op": { "query": {"table": "t", "index": "by_n", "gt": null, "gte": 2, "distinct": true} },
+  "expect": [2]
+}

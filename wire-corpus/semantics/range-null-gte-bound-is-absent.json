@@ -1,0 +1,11 @@
+{
+  "name": "range-null-gte-bound-is-absent",
+  "$comment": "A null gte bound decodes as absent on the server, so the query is not a range query.",
+  "schema": {"tables": {"t": {"fields": {"n": {"type": "number"}, "v": {"type": "number"}}, "indexes": [{"name": "by_n", "fields": ["n", "v"]}]}}},
+  "seed": [
+    { "n": 1, "v": 1 },
+    { "n": 2, "v": 2 }
+  ],
+  "op": { "query": {"table": "t", "index": "by_n", "gte": null, "distinct": true} },
+  "expect": [1, 2]
+}

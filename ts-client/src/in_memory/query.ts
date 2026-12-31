@@ -587,7 +587,7 @@ function executeUnprojected(
 ): unknown {
   const eq = q.eq ?? [];
   const hasRange =
-    q.gt !== undefined || q.gte !== undefined || q.lt !== undefined || q.lte !== undefined;
+    q.gt != null || q.gte != null || q.lt != null || q.lte != null;
 
   if (q.get !== undefined) {
     return executeGetTerminal(q, eq, hasRange, rowsFor);
@@ -643,10 +643,10 @@ function presentQueryCombos(q: QueryJson): Set<QueryComboClause> {
   if (q.get !== undefined) present.add("get");
   if (q.index !== undefined) present.add("index");
   if ((q.eq?.length ?? 0) > 0) present.add("eq");
-  if (q.gt !== undefined) present.add("gt");
-  if (q.gte !== undefined) present.add("gte");
-  if (q.lt !== undefined) present.add("lt");
-  if (q.lte !== undefined) present.add("lte");
+  if (q.gt != null) present.add("gt");
+  if (q.gte != null) present.add("gte");
+  if (q.lt != null) present.add("lt");
+  if (q.lte != null) present.add("lte");
   if (q.order !== undefined) present.add("order");
   if (q.take !== undefined) present.add("take");
   if (q.unique) present.add("unique");
@@ -741,12 +741,12 @@ function prepareScan(
     rangeFieldPg = indexColumnType(tableDef.fields[rangeField]).pg;
   }
 
-  const gt = q.gt !== undefined && rangeField ? coerceIndexValue(tableDef, rangeField, q.gt) : null;
+  const gt = q.gt != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.gt) : null;
   const gte =
-    q.gte !== undefined && rangeField ? coerceIndexValue(tableDef, rangeField, q.gte) : null;
-  const lt = q.lt !== undefined && rangeField ? coerceIndexValue(tableDef, rangeField, q.lt) : null;
+    q.gte != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.gte) : null;
+  const lt = q.lt != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.lt) : null;
   const lte =
-    q.lte !== undefined && rangeField ? coerceIndexValue(tableDef, rangeField, q.lte) : null;
+    q.lte != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.lte) : null;
 
   // Validate the filter against the table def once (mirrors server compile_filter).
   if (q.filter) {

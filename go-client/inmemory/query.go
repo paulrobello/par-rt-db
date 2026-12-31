@@ -28,6 +28,15 @@ func evalQueryLocked(s *Store, q wire.Query) (wire.JSONValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The server decodes a null range bound as absent. q is this call's copy,
+	// so the caller's query still encodes as it came.
+	for _, bound := range []**wire.JSONValue{&q.Gt, &q.Gte, &q.Lt, &q.Lte} {
+		if *bound != nil {
+			if _, null := (**bound).(wire.Null); null {
+				*bound = nil
+			}
+		}
+	}
 	// Lookup validation runs before every early return (the same compile-time
 	// gate the server runs in compile_query); the aliases it returns admit the
 	// projection gate. Expansion runs on the executed result, immediately
