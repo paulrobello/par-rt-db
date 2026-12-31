@@ -18,6 +18,11 @@ use crate::schema::{
     validate_filter_expr_fields, validate_value,
 };
 
+/// The text-search configuration of a search index that declares no
+/// `language`. The generated column and every query over it must name the same
+/// one, never the cluster's `default_text_search_config`.
+pub(crate) const DEFAULT_SEARCH_LANGUAGE: &str = "english";
+
 pub fn pg_table(user_table: &str) -> String {
     format!("t_{}", user_table.to_lowercase())
 }
@@ -1478,7 +1483,7 @@ async fn create_indexes(
             // `schema::validate_structure` and existence-checked in
             // `validate_search_languages`, so it is safe to interpolate.
             let sv_col = pg_search_col(&index.name);
-            let regconfig = index.language.as_deref().unwrap_or("english");
+            let regconfig = index.language.as_deref().unwrap_or(DEFAULT_SEARCH_LANGUAGE);
             let terms: Vec<String> = index
                 .fields
                 .iter()
