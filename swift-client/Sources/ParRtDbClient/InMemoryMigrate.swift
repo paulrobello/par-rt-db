@@ -1348,11 +1348,7 @@ private func applyChangeTypeDirective(
         }
         source = inner
     }
-    guard castValidFor(cast, source) else {
-        throw RtDbError(
-            code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
-        )
-    }
+    try requireValidCast(cast, source, table, field)
     try rejectComputedDefault(planned.tables[table], table, field, defaultValue)
     func coerceToTarget(_ value: JSONValue) -> JSONValue? {
         coerceValue(cast, value).flatMap { validateValue(to, $0) ? $0 : nil }
@@ -1396,6 +1392,16 @@ private func applyChangeTypeDirective(
 }
 
 // swiftlint:enable function_parameter_count function_body_length
+
+private func requireValidCast(
+    _ cast: Cast, _ source: FieldType, _ table: String, _ field: String
+) throws {
+    guard castValidFor(cast, source) else {
+        throw RtDbError(
+            code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
+        )
+    }
+}
 
 private func rejectComputedDefault(
     _ def: TableDef?, _ table: String, _ field: String, _ defaultValue: JSONValue?
