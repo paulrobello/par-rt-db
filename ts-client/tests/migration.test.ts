@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { Migration } from "../src/migration.js";
+import { mutation } from "../src/mutation.js";
+import type { SchemaJson } from "../src/protocol.js";
 import { defineSchema, defineTable, t } from "../src/schema.js";
 
 describe("Migration builder", () => {
@@ -133,4 +135,82 @@ describe("InMemoryRtDbClient migrate — setDefault counter with no successor", 
     const docs = (await client.query({ json: { table: "docs" } })) as Record<string, unknown>[];
     expect(docs[0]).not.toHaveProperty("no");
   });
+});
+
+describe("push authorize check across index changes (r3-sql-schema-04)", () => {
+  const plain = {
+    tables: {
+      items: {
+        fields: {
+          k: {
+            type: "union",
+            variants: [
+              { type: "literal", value: "a" },
+              { type: "literal", value: "b" },
+            ],
+          },
+        },
+        indexes: [],
+        authorize: { op: "eq", field: "k", value: 5 },
+      },
+    },
+  } as unknown as SchemaJson;
+  const indexed = {
+    tables: {
+      items: {
+        fields: {
+          k: {
+            type: "union",
+            variants: [
+              { type: "literal", value: "a" },
+              { type: "literal", value: "b" },
+            ],
+          },
+        },
+        indexes: [{ name: "by_k", fields: ["k"] }],
+        authorize: { op: "eq", field: "k", value: 5 },
+      },
+    },
+  } as unknown as SchemaJson;
+
+  it("checks an unchanged rule again when an index is added", () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(plain);
+    expect(() => c.pushSchema(indexed)).toThrow(/does not fit its fields/);
+  });
+
+  it("keeps accepting a database that already holds the broken rule", () => {
+    const c = new InMemoryRtDbClient();
+    (c as unknown as { schema: SchemaJson }).schema = structuredClone(indexed);
+    const more = structuredClone(indexed);
+    more.tables.items?.indexes?.push({ name: "by_k2", fields: ["k"] });
+    c.pushSchema(indexed);
+    c.pushSchema(more);
+  });
+});
+
+describe("InMemoryRtDbClient — long onDelete cascade chain (r3-lifecycle-01)", () => {
+  it("removes every level when the root of a 9,900-level chain is deleted", async () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(
+      defineSchema({
+        nodes: defineTable({
+          parent: t.optional(t.id("nodes", { onDelete: "cascade" })),
+        }).index("by_parent", ["parent"]),
+      }),
+    );
+    // Planted directly: each insert through the client snapshots the table.
+    const rows = (
+      c as unknown as { rowsFor(table: string): Map<string, Record<string, unknown>> }
+    ).rowsFor("nodes");
+    for (let level = 0; level < 9_900; level++) {
+      const id = `n${level}`;
+      const doc = level > 0 ? { parent: `n${level - 1}` } : {};
+      rows.set(id, { id, doc, version: 1, createdAt: level });
+    }
+
+    await c.mutate(mutation().delete("nodes", "n0").build());
+
+    expect(rows.size).toBe(0);
+  }, 600_000);
 });

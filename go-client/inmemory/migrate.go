@@ -604,6 +604,11 @@ func coerceValue(cast wire.Cast, value wire.JSONValue) wire.JSONValue {
 				if i, ok := parseI64(string(t)); ok {
 					return wire.String(formatI64(i)), nil
 				}
+				// A whole number coerces however it is spelled (7.0, 1e3).
+				const limit = 1 << 63
+				if f := jsonNumberF64(t); f == math.Trunc(f) && f >= -limit && f < limit {
+					return wire.String(formatI64(int64(f))), nil
+				}
 			}
 			return nil, rtdberrors.New(rtdberrors.CodeInternal, "not coercible")
 		case wire.CastToBoolean:
@@ -671,6 +676,12 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cast "+string(t.Cast)+" is not valid for "+t.Table+"."+t.Field)
 	}
+	// A computed field holds what its expression gives, never a supplied value.
+	expr, computed := td.Computed[t.Field]
+	if _, null := t.Default.(wire.Null); computed && t.Default != nil && !null {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+			"changeType default target '"+t.Table+"."+t.Field+"' is a computed field")
+	}
 	coerceToTarget := func(v wire.JSONValue) wire.JSONValue {
 		if out := coerceValue(t.Cast, v); out != nil && validateValue(*newTy, out) {
 			return out
@@ -722,6 +733,21 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 			return admin.DirectiveReport{}, "", err
 		}
 		row.Doc[t.Field] = next
+		if computed {
+			only := *td
+			only.Computed = map[string]wire.ValueExpr{t.Field: expr}
+			stamped, err := stampComputed(&only, row.Doc, s.now())
+			if err != nil {
+				return admin.DirectiveReport{}, "", err
+			}
+			row.Doc = stamped
+			value, present := stamped[t.Field]
+			if fits := present && validateValue(*newTy, value) || !present && newTy.Kind == "optional"; !fits {
+				return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+					"changeType of computed field '"+t.Table+"."+t.Field+
+						"': its expression does not give the new type (doc "+row.ID+")")
+			}
+		}
 	}
 	return admin.DirectiveReport{Op: "changeType", AffectedRows: affected}, t.Table, nil
 }

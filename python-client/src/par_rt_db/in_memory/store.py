@@ -646,26 +646,64 @@ def _with_sample_principal(node: Any) -> Any:
 
 def _reject_unfit_authorize(previous: SchemaDef | None, schema: SchemaDef) -> None:
     """Refuses an ``authorize`` rule that does not fit its field types, which
-    would fail every user's scan. A table whose rule and field types are
-    unchanged is skipped, so a schema already holding such a rule can re-push."""
-    # Imported here: ``validate`` imports this module.
-    from .validate import _validate_filter
-
-    adapter: TypeAdapter[FilterExpr] = TypeAdapter(FilterExpr)
+    would fail every user's scan. An index changes how a value is typed, so a
+    table is skipped only when its rule and field types are unchanged and either
+    its indexes are too or the rule already failed, so a schema already holding
+    such a rule can re-push and add indexes."""
     for name, table in schema.tables.items():
+        if table.authorize is None:
+            continue
         old = previous.tables.get(name) if previous is not None else None
-        if table.authorize is None or (
-            old is not None and old.authorize == table.authorize and old.fields == table.fields
+        if (
+            old is not None
+            and old.authorize == table.authorize
+            and old.fields == table.fields
+            and (old.indexes == table.indexes or _authorize_error(table.authorize, old) is not None)
         ):
             continue
-        raw = adapter.dump_python(table.authorize, mode="json", by_alias=True)
-        try:
-            _validate_filter(adapter.validate_python(_with_sample_principal(raw)), table)
-        except RtDbError as err:
+        err = _authorize_error(table.authorize, table)
+        if err is not None:
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"authorize on table '{name}' does not fit its fields: {err.message}",
             ) from err
+
+
+def _authorize_error(rule: FilterExpr, table: TableDef) -> RtDbError | None:
+    """Why ``rule`` does not fit ``table``, with a sample string for each principal."""
+    # Imported here: ``validate`` imports this module.
+    from .validate import _validate_filter
+
+    adapter: TypeAdapter[FilterExpr] = TypeAdapter(FilterExpr)
+    raw = adapter.dump_python(rule, mode="json", by_alias=True)
+    try:
+        _validate_filter(adapter.validate_python(_with_sample_principal(raw)), table)
+    except RtDbError as err:
+        return err
+    return None
+
+
+def _reject_unfit_index_where(previous: SchemaDef | None, schema: SchemaDef) -> None:
+    """Refuses a new index whose ``where`` does not fit its field types. An
+    index the previous schema already has under that name is skipped, so a
+    database holding such an index can re-push."""
+    # Imported here: ``validate`` imports this module.
+    from .validate import _validate_filter
+
+    for name, table in schema.tables.items():
+        old = previous.tables.get(name) if previous is not None else None
+        known = {index.name for index in old.indexes} if old is not None else set()
+        for index in table.indexes:
+            if index.where is None or index.name in known:
+                continue
+            try:
+                _validate_filter(index.where, table)
+            except RtDbError as err:
+                raise RtDbError(
+                    ErrorCode.BAD_REQUEST,
+                    f"where of index '{index.name}' on table '{name}' does not fit its"
+                    f" fields: {err.message}",
+                ) from err
 
 
 @dataclass
@@ -1293,6 +1331,31 @@ MAX_VECTOR_INDEX_DIMENSIONS = 2000
 MAX_INDEX_COLUMNS = 32
 
 
+def _validate_field_structure(ty: Any) -> None:
+    """The structure rules of server ``schema::validate_field_type``: no
+    ``optional`` directly in ``optional`` and no ``union`` without variants, at
+    any depth."""
+    children: list[Any] = []
+    if isinstance(ty, _FOptional):
+        if isinstance(ty.inner, _FOptional):
+            raise RtDbError(
+                ErrorCode.SCHEMA_VIOLATION, "optional cannot directly wrap another optional"
+            )
+        children = [ty.inner]
+    elif isinstance(ty, _FUnion):
+        if not ty.variants:
+            raise RtDbError(ErrorCode.SCHEMA_VIOLATION, "union must have at least one variant")
+        children = ty.variants
+    elif isinstance(ty, _FArray):
+        children = [ty.element]
+    elif isinstance(ty, _FObject):
+        children = list(ty.fields.values())
+    elif isinstance(ty, _FRecord):
+        children = [ty.value]
+    for child in children:
+        _validate_field_structure(child)
+
+
 def _validate_schema(schema: SchemaDef) -> None:
     """Push-time schema validation — the TTL, ``updatedAtField``, and
     index-field rules of server ``schema.rs::validate`` (``validate_indexes`` +
@@ -1315,7 +1378,17 @@ def _validate_schema(schema: SchemaDef) -> None:
         # reads/writes with no execution-clock cutoff).
         if table.authorize is not None:
             _reject_relative_time(table.authorize)
+        for field_ty in table.fields.values():
+            _validate_field_structure(field_ty)
+        index_names: set[str] = set()
         for index in table.indexes:
+            if index.name.lower() in index_names:
+                raise RtDbError(
+                    ErrorCode.SCHEMA_VIOLATION,
+                    f"table '{table_name}' has duplicate index name '{index.name}'"
+                    " (case-insensitive)",
+                )
+            index_names.add(index.name.lower())
             if not index.fields:
                 raise RtDbError(
                     ErrorCode.SCHEMA_VIOLATION,
@@ -1364,7 +1437,15 @@ def _validate_schema(schema: SchemaDef) -> None:
             # branch and skips the per-field loop below.
             if index.vector is not None:
                 continue
+            seen_fields: set[str] = set()
             for field_name in index.fields:
+                if field_name in seen_fields:
+                    raise RtDbError(
+                        ErrorCode.SCHEMA_VIOLATION,
+                        f"index '{index.name}' on table '{table_name}' has duplicate"
+                        f" field '{field_name}'",
+                    )
+                seen_fields.add(field_name)
                 field_type = table.fields.get(field_name)
                 if field_type is None:
                     raise RtDbError(
@@ -1782,6 +1863,7 @@ class _InMemoryStoreCore:
         # rules as the server's push path.
         _validate_computed(schema)
         _reject_unfit_authorize(self._schema, schema)
+        _reject_unfit_index_where(self._schema, schema)
         # FM-37: mirror `ddl::apply_sequence` — when a table's declaration is
         # newly added or changed, reposition its counter so the next stamp is
         # strictly past every stored value of the new field AND strictly past

@@ -20,7 +20,8 @@ use crate::schema::{SchemaDef, SchemaDefExt};
 /// validation rule family needs an entry here (a compile error until the
 /// list names it), a `rule` spelling in the input matrix, and rows whose
 /// outcomes the server computes.
-const RULE_FAMILIES: [&str; 8] = [
+const RULE_FAMILIES: [&str; 9] = [
+    "field-type",
     "index",
     "ttl",
     "updated-at",
@@ -105,7 +106,7 @@ pub fn render_validation_spec() -> Result<String, serde_json::Error> {
                      'make gen-spec-validation'. One row per representative per rule \
                      the wire outcome distinguishes; each reject row violates exactly \
                      one rule, so cascade ordering never changes the outcome. \
-                     Index/ttl/updatedAtField/autoIncrementField/onDelete/constraints \
+                     Field-type/index/ttl/updatedAtField/autoIncrementField/onDelete/constraints \
                      rules reject as SCHEMA_VIOLATION; computed rules reject as \
                      BAD_REQUEST; the accept rows pin the inclusive boundary cases \
                      (ttl with its required index, int64 autoIncrement, optional-id \

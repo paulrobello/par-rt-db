@@ -258,6 +258,14 @@ impl InMemoryRtDbClient {
                 format!("cast {cast:?} is not valid for {table}.{field}"),
             ));
         }
+        // A computed field holds what its expression gives, never a supplied value.
+        let computed = t.computed.contains_key(field);
+        if computed && default.is_some_and(|d| !d.is_null()) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("changeType default target '{table}.{field}' is a computed field"),
+            ));
+        }
         let fallback = match default.filter(|d| !d.is_null()) {
             None => None,
             Some(d) => match coerce_value(*cast, d).filter(|v| validate_value(to, v)) {
@@ -279,6 +287,12 @@ impl InMemoryRtDbClient {
         check_authorize_fits(t, table, field)?;
         let field_owned = field.to_string();
         let mut affected = 0i64;
+        let now = (self.now)();
+        let restamp = computed.then(|| {
+            let mut only = t.clone();
+            only.computed.retain(|name, _| name == field);
+            only
+        });
         for ((tname, _), row) in self.docs.iter_mut() {
             if tname != table {
                 continue;
@@ -302,6 +316,22 @@ impl InMemoryRtDbClient {
             };
             super::validate::check_constraints_for_field(t, field, &new_val)?;
             obj.insert(field_owned.clone(), new_val);
+            if let Some(only) = &restamp {
+                *obj = stamp_computed(only, std::mem::take(obj), now)?;
+                let fits = match obj.get(&field_owned) {
+                    Some(v) => validate_value(to, v),
+                    None => matches!(to, FieldType::Optional { .. }),
+                };
+                if !fits {
+                    return Err(RtDbError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "changeType of computed field '{table}.{field}': its expression does not give the new type (doc {})",
+                            row.id
+                        ),
+                    ));
+                }
+            }
         }
         Ok((
             DirectiveReport {
@@ -682,6 +712,14 @@ fn cast_valid_for(cast: crate::wire::admin::Cast, old: &FieldType) -> bool {
     )
 }
 
+/// The int64 a whole float names, or `None` for a fraction or a value outside
+/// `[-2^63, 2^63)`.
+#[cfg(feature = "admin")]
+fn whole_f64_to_i64(f: f64) -> Option<i64> {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    (f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f)).then_some(f as i64)
+}
+
 /// Pure Rust coercion mirroring server `migrate::coerce_value` and ts-client
 /// `coerceValue`. Returns `None` if the value cannot be coerced under this cast;
 /// the caller then substitutes `default` if supplied or raises a row-named
@@ -706,7 +744,10 @@ fn coerce_value(cast: crate::wire::admin::Cast, v: &Value) -> Option<Value> {
         (Cast::ToNumber, Value::Bool(b)) => Some(json!(if *b { 1.0 } else { 0.0 })),
         (Cast::ToNumber, _) => None,
         (Cast::ToInt64, Value::String(s)) => parse_canonical_i64(s).map(|i| json!(i.to_string())),
-        (Cast::ToInt64, Value::Number(n)) => n.as_i64().map(|i| json!(i.to_string())),
+        (Cast::ToInt64, Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().and_then(whole_f64_to_i64))
+            .map(|i| json!(i.to_string())),
         (Cast::ToInt64, _) => None,
         (Cast::ToBoolean, Value::String(s)) => match s.as_str() {
             "true" | "1" => Some(Value::Bool(true)),
@@ -1072,6 +1113,9 @@ impl InMemorySchemaValidateExt for SchemaDef {
             // first on the table — matching the ts-client's
             // `validateConstraints` call order in `pushSchema`.
             super::validate::validate_constraints(table_name, table)?;
+            for field_type in table.fields.values() {
+                validate_field_type(field_type)?;
+            }
             // `olderThan` context gate for `authorize` (server
             // `validate_structure`'s `validate_filter_expr_fields(authorize,
             // _, true, false)` call): an authorize predicate is evaluated per
@@ -1086,7 +1130,17 @@ impl InMemorySchemaValidateExt for SchemaDef {
                     "olderThan filter is only allowed in patchByQuery/deleteByQuery filters",
                 ));
             }
+            let mut index_names = HashSet::new();
             for index in table.indexes.iter() {
+                if !index_names.insert(index.name.to_lowercase()) {
+                    return Err(RtDbError::new(
+                        ErrorCode::SchemaViolation,
+                        format!(
+                            "table '{table_name}' has duplicate index name '{}' (case-insensitive)",
+                            index.name
+                        ),
+                    ));
+                }
                 // A partial-index `where` predicate is baked into DDL as a
                 // literal — an execution-time-relative cutoff has no static
                 // meaning there (the server rejects it in
@@ -1154,7 +1208,17 @@ impl InMemorySchemaValidateExt for SchemaDef {
                         format!("index '{}': at most {limit} fields", index.name),
                     ));
                 }
+                let mut seen_fields = HashSet::new();
                 for field_name in &index.fields {
+                    if !seen_fields.insert(field_name.as_str()) {
+                        return Err(RtDbError::new(
+                            ErrorCode::SchemaViolation,
+                            format!(
+                                "index '{}' on table '{table_name}' has duplicate field '{field_name}'",
+                                index.name
+                            ),
+                        ));
+                    }
                     let field_type = table.fields.get(field_name).ok_or_else(|| {
                         RtDbError::new(
                             ErrorCode::SchemaViolation,
@@ -1288,6 +1352,26 @@ impl InMemorySchemaValidateExt for SchemaDef {
             validate_computed(table_name, table)?;
         }
         Ok(())
+    }
+}
+
+/// The structure rules of server `schema::validate_field_type`: no `optional`
+/// directly in `optional` and no `union` without variants, at any depth.
+fn validate_field_type(ty: &FieldType) -> Result<(), RtDbError> {
+    let violation = |message: &str| Err(RtDbError::new(ErrorCode::SchemaViolation, message));
+    match ty {
+        FieldType::Optional { inner } if matches!(**inner, FieldType::Optional { .. }) => {
+            violation("optional cannot directly wrap another optional")
+        }
+        FieldType::Optional { inner } => validate_field_type(inner),
+        FieldType::Union { variants } if variants.is_empty() => {
+            violation("union must have at least one variant")
+        }
+        FieldType::Union { variants } => variants.iter().try_for_each(validate_field_type),
+        FieldType::Array { element } => validate_field_type(element),
+        FieldType::Object { fields } => fields.values().try_for_each(validate_field_type),
+        FieldType::Record { value } => validate_field_type(value),
+        _ => Ok(()),
     }
 }
 

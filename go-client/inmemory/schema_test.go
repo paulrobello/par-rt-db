@@ -628,3 +628,38 @@ func TestPushSchemaRejectsMisTypedDescriptions(t *testing.T) {
 		t.Fatal("non-string fieldDescriptions entry must be rejected")
 	}
 }
+
+// r3-sql-schema-04: an index changes how the rule's value is typed, so adding
+// one checks an unchanged rule again, unless the rule was already broken.
+func TestPushSchemaRechecksAuthorizeWhenIndexesChange(t *testing.T) {
+	const plain = `{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}}`
+	const indexed = `{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}`
+	const more = `{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]},{"name":"by_k2","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}`
+	decode := func(raw string) wire.JSONValue {
+		v, err := wire.UnmarshalJSON([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	s := NewStore()
+	if err := s.PushSchema(decode(plain)); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	err := s.PushSchema(decode(indexed))
+	re, ok := err.(*rtdberrors.RtDbError)
+	if !ok || re.Code != rtdberrors.CodeBadRequest {
+		t.Fatalf("adding the index: %v", err)
+	}
+	// A database that already holds the broken rule keeps pushing.
+	held, err := parseSchema(decode(indexed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.schema = held
+	for _, raw := range []string{indexed, more} {
+		if err := s.PushSchema(decode(raw)); err != nil {
+			t.Fatalf("re-push: %v", err)
+		}
+	}
+}

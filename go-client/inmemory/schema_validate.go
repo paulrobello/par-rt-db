@@ -9,6 +9,7 @@ import (
 	"errors"
 	"reflect"
 	"regexp"
+	"strings"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
@@ -229,8 +230,10 @@ func withSamplePrincipals(exprs []wire.FilterExpr) []wire.FilterExpr {
 }
 
 // rejectUnfitAuthorize refuses an authorize rule that does not fit its field
-// types, which would fail every user's scan. A table whose rule and field types
-// are unchanged is skipped, so a schema already holding such a rule can re-push.
+// types, which would fail every user's scan. An index changes how a value is
+// typed, so a table is skipped only when its rule and field types are unchanged
+// and either its indexes are too or the rule already failed, so a schema already
+// holding such a rule can re-push and add indexes.
 func rejectUnfitAuthorize(old, next *SchemaDef) error {
 	for name, table := range next.Tables {
 		if table.Authorize == nil {
@@ -238,7 +241,9 @@ func rejectUnfitAuthorize(old, next *SchemaDef) error {
 		}
 		if old != nil {
 			if prev, ok := old.Tables[name]; ok && reflect.DeepEqual(prev.Authorize, table.Authorize) &&
-				reflect.DeepEqual(prev.Fields, table.Fields) {
+				reflect.DeepEqual(prev.Fields, table.Fields) &&
+				(reflect.DeepEqual(prev.Indexes, table.Indexes) ||
+					validateFilterExpr(withSamplePrincipal(prev.Authorize), prev) != nil) {
 				continue
 			}
 		}
@@ -250,6 +255,37 @@ func rejectUnfitAuthorize(old, next *SchemaDef) error {
 			}
 			return rtdberrors.New(rtdberrors.CodeBadRequest,
 				"authorize on table '"+name+"' does not fit its fields: "+message)
+		}
+	}
+	return nil
+}
+
+// rejectUnfitIndexWhere refuses a new index whose where does not fit its field
+// types. An index the previous schema already has under that name is skipped, so
+// a database holding such an index can re-push.
+func rejectUnfitIndexWhere(old, next *SchemaDef) error {
+	for name, table := range next.Tables {
+		known := map[string]bool{}
+		if old != nil {
+			if prev, ok := old.Tables[name]; ok {
+				for _, index := range prev.Indexes {
+					known[index.Name] = true
+				}
+			}
+		}
+		for _, index := range table.Indexes {
+			if index.WhereClause == nil || known[index.Name] {
+				continue
+			}
+			if err := validateFilterExpr(index.WhereClause, table); err != nil {
+				message := err.Error()
+				var rtErr *rtdberrors.RtDbError
+				if errors.As(err, &rtErr) {
+					message = rtErr.Message
+				}
+				return rtdberrors.New(rtdberrors.CodeBadRequest,
+					"where of index '"+index.Name+"' on table '"+name+"' does not fit its fields: "+message)
+			}
 		}
 	}
 	return nil
@@ -377,6 +413,41 @@ func valueExprToJSONValue(v wire.ValueExpr) (wire.JSONValue, error) {
 	return wire.UnmarshalJSON(b)
 }
 
+// validateFieldStructure holds the structure rules of server
+// schema::validate_field_type: no optional directly in optional and no union
+// without variants, at any depth.
+func validateFieldStructure(ty FieldType) error {
+	switch ty.Kind {
+	case "optional":
+		if ty.Inner != nil && ty.Inner.Kind == "optional" {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+				"optional cannot directly wrap another optional")
+		}
+	case "union":
+		if len(ty.Variants) == 0 {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+				"union must have at least one variant")
+		}
+	}
+	// Inner also carries an array's element and a record's value.
+	if ty.Inner != nil {
+		if err := validateFieldStructure(*ty.Inner); err != nil {
+			return err
+		}
+	}
+	for _, v := range ty.Variants {
+		if err := validateFieldStructure(v); err != nil {
+			return err
+		}
+	}
+	for _, v := range ty.Fields {
+		if err := validateFieldStructure(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateSchema is the push-time schema validation — the TTL,
 // updatedAtField, autoIncrementField, and index-field rules of server
 // schema::validate. Deliberately a subset (identifier formats,
@@ -390,7 +461,18 @@ func validateSchema(schema *SchemaDef) error {
 				return err
 			}
 		}
+		for _, fty := range table.Fields {
+			if err := validateFieldStructure(fty); err != nil {
+				return err
+			}
+		}
+		indexNames := map[string]bool{}
 		for _, index := range table.Indexes {
+			if indexNames[strings.ToLower(index.Name)] {
+				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+					"table '"+tableName+"' has duplicate index name '"+index.Name+"' (case-insensitive)")
+			}
+			indexNames[strings.ToLower(index.Name)] = true
 			if len(index.Fields) == 0 {
 				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
 					"index '"+index.Name+"' on table '"+tableName+"' has no fields")
@@ -430,7 +512,13 @@ func validateSchema(schema *SchemaDef) error {
 				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
 					"index '"+index.Name+"': at most "+formatI64(int64(limit))+" fields")
 			}
+			seenFields := map[string]bool{}
 			for _, fieldName := range index.Fields {
+				if seenFields[fieldName] {
+					return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+						"index '"+index.Name+"' on table '"+tableName+"' has duplicate field '"+fieldName+"'")
+				}
+				seenFields[fieldName] = true
 				fty, declared := table.Fields[fieldName]
 				if !declared {
 					return rtdberrors.New(rtdberrors.CodeSchemaViolation,

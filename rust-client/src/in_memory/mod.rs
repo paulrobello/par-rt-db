@@ -176,6 +176,16 @@ fn over_budget(cascade_rows: &mut usize) -> RtDbError {
     )
 }
 
+/// One row of a cascade walk: the referencing fields still to visit and the
+/// rows of the current `cascade` field still to enter.
+struct CascadeFrame {
+    table: String,
+    id: String,
+    plan: std::vec::IntoIter<(String, TableDef, String, OnDeleteAction)>,
+    child_table: String,
+    child_ids: std::vec::IntoIter<String>,
+}
+
 /// Approximate cron re-fire interval for the in-memory stub. Real 5-field cron
 /// parsing is deferred to the server; the harness only needs crons to re-arm.
 pub const CRON_STEP_MS: i64 = 60_000;
@@ -431,8 +441,10 @@ fn with_sample_principal(node: Value) -> Value {
 }
 
 /// Refuses an `authorize` rule that does not fit its field types, which would
-/// fail every user's scan. A table whose rule and field types are unchanged is
-/// skipped, so a schema already holding such a rule can re-push.
+/// fail every user's scan. An index changes how a value is typed, so a table is
+/// skipped only when its rule and field types are unchanged and either its
+/// indexes are too or the rule already failed, so a schema already holding such
+/// a rule can re-push and add indexes.
 fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Result<(), RtDbError> {
     for (name, table) in &next.tables {
         let Some(rule) = &table.authorize else {
@@ -440,14 +452,13 @@ fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Res
         };
         let unchanged = previous
             .and_then(|schema| schema.tables.get(name))
-            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
-        if unchanged {
+            .filter(|old| old.authorize == table.authorize && old.fields == table.fields);
+        if let Some(old) = unchanged
+            && (old.indexes == table.indexes || check_authorize(rule, old).is_err())
+        {
             continue;
         }
-        let sampled = serde_json::to_value(rule)
-            .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
-            .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
-        validate::validate_filter(&sampled, table).map_err(|e| {
+        check_authorize(rule, table).map_err(|e| {
             RtDbError::new(
                 ErrorCode::BadRequest,
                 format!(
@@ -456,6 +467,44 @@ fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Res
                 ),
             )
         })?;
+    }
+    Ok(())
+}
+
+/// Validates `rule` against `table` with a sample string for each principal.
+fn check_authorize(rule: &FilterExpr, table: &TableDef) -> Result<(), RtDbError> {
+    let sampled = serde_json::to_value(rule)
+        .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
+        .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
+    validate::validate_filter(&sampled, table)
+}
+
+/// Refuses a new index whose `where` does not fit its field types. An index
+/// the previous schema already has under that name is skipped, so a database
+/// holding such an index can re-push.
+fn reject_unfit_index_where(
+    previous: Option<&SchemaDef>,
+    next: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (name, table) in &next.tables {
+        let old = previous.and_then(|schema| schema.tables.get(name));
+        for index in &table.indexes {
+            let Some(predicate) = &index.r#where else {
+                continue;
+            };
+            if old.is_some_and(|o| o.indexes.iter().any(|i| i.name == index.name)) {
+                continue;
+            }
+            validate::validate_filter(predicate, table).map_err(|e| {
+                RtDbError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "where of index '{}' on table '{name}' does not fit its fields: {}",
+                        index.name, e.message
+                    ),
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -616,6 +665,7 @@ impl InMemoryRtDbClient {
             self.reject_revealing_deleted_rows(prev, &schema)?;
         }
         reject_unfit_authorize(self.schema.as_ref(), &schema)?;
+        reject_unfit_index_where(self.schema.as_ref(), &schema)?;
         self.schema = Some(schema.clone());
         for (name, def) in &schema.tables {
             self.tables.insert(name.clone(), def.clone());
@@ -1728,7 +1778,7 @@ impl InMemoryRtDbClient {
     /// - Children first, parent last, walking every schema table field
     ///   declaring an `onDelete` action referencing this table (deterministic
     ///   BTreeMap order): `restrict` conflicts on the first live child
-    ///   (naming `table.field`); `cascade` recurses per live child; `setNull`
+    ///   (naming `table.field`); `cascade` descends into each live child; `setNull`
     ///   patches `{field: null}` per live child (the key is REMOVED from the
     ///   doc body — `apply_patch`'s unset semantics — and `_version` bumps).
     /// - `visited` guards cycles (self- and mutual-reference) and lets a
@@ -1741,8 +1791,11 @@ impl InMemoryRtDbClient {
     ///   `cascade_rows` past the budget, which tells the TTL reaper to keep
     ///   the progress.
     /// - `force_hard` (reaper) physically removes rows even on `softDelete`
-    ///   tables and propagates through the recursion.
+    ///   tables and propagates down the walk.
     /// - `touched` accumulates every table written, for the notify fan-out.
+    ///
+    /// The walk keeps its frames on the heap: the row budget bounds rows, not
+    /// native stack, so a long chain must not recurse.
     fn delete_row_cascade(
         &mut self,
         table_name: &str,
@@ -1752,30 +1805,104 @@ impl InMemoryRtDbClient {
         force_hard: bool,
         touched: &mut Vec<String>,
     ) -> Result<(), RtDbError> {
-        let table_def = self.require_table(table_name)?.clone();
+        let mut stack: Vec<CascadeFrame> = self
+            .enter_cascade_row(table_name, id, visited, cascade_rows, force_hard, touched)?
+            .into_iter()
+            .collect();
+        while let Some(frame) = stack.last_mut() {
+            if let Some(child_id) = frame.child_ids.next() {
+                let child_table = frame.child_table.clone();
+                let child = self.enter_cascade_row(
+                    &child_table,
+                    &child_id,
+                    visited,
+                    cascade_rows,
+                    force_hard,
+                    touched,
+                )?;
+                stack.extend(child);
+                continue;
+            }
+            let Some((child_table, child_def, field, action)) = frame.plan.next() else {
+                self.do_delete(&frame.table, &frame.id)?;
+                touched.push(frame.table.clone());
+                stack.pop();
+                continue;
+            };
+            match action {
+                OnDeleteAction::Restrict => {
+                    let hits = self.visible_child_ids(&child_table, &field, &frame.id, true);
+                    if let Some(child_id) = hits.first() {
+                        return Err(RtDbError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "cannot delete '{}': '{child_table}.{field}' is referenced by document '{child_id}'",
+                                frame.table
+                            ),
+                        ));
+                    }
+                }
+                OnDeleteAction::Cascade => {
+                    frame.child_ids = self
+                        .visible_child_ids(&child_table, &field, &frame.id, false)
+                        .into_iter();
+                    frame.child_table = child_table;
+                }
+                OnDeleteAction::SetNull => {
+                    for child_id in self.visible_child_ids(&child_table, &field, &frame.id, false) {
+                        if *cascade_rows >= MAX_CASCADE_ROWS {
+                            return Err(over_budget(cascade_rows));
+                        }
+                        *cascade_rows += 1;
+                        // `{field: null}` on the optional-id REMOVES the key
+                        // (apply_patch's unset semantics) and bumps `_version`.
+                        let mut fields = Map::new();
+                        fields.insert(field.clone(), Value::Null);
+                        self.do_patch(&child_def, &child_table, &child_id, &fields)?;
+                        touched.push(child_table.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits one row of a cascade: guards cycles, counts it against the
+    /// budget, and either stamps it (soft delete, `None`) or returns the frame
+    /// that walks its referencing rows before deleting it.
+    fn enter_cascade_row(
+        &mut self,
+        table_name: &str,
+        id: &str,
+        visited: &mut HashSet<(String, String)>,
+        cascade_rows: &mut usize,
+        force_hard: bool,
+        touched: &mut Vec<String>,
+    ) -> Result<Option<CascadeFrame>, RtDbError> {
+        let soft_delete = self.require_table(table_name)?.soft_delete;
         if !visited.insert((table_name.to_string(), id.to_string())) {
-            return Ok(());
+            return Ok(None);
         }
         if *cascade_rows >= MAX_CASCADE_ROWS {
             return Err(over_budget(cascade_rows));
         }
         *cascade_rows += 1;
 
-        if table_def.soft_delete && !force_hard {
+        if soft_delete && !force_hard {
             self.do_soft_delete(table_name, id)?;
             touched.push(table_name.to_string());
-            return Ok(());
+            return Ok(None);
         }
 
         // Collect the child-walk plan from the schema's BTreeMap (deterministic
         // order) BEFORE mutating: iterating the schema while calling `&mut
         // self` helpers would conflict borrows. Each entry carries the child
-        // table def so the loop body never re-looks it up.
+        // table def so the walk never re-looks it up.
         let schema = self
             .schema
-            .clone()
+            .as_ref()
             .ok_or_else(|| RtDbError::internal("schema not pushed"))?;
-        let mut plan: Vec<(String, TableDef, String, OnDeleteAction)> = Vec::new();
+        let mut plan = Vec::new();
         for (child_table_name, child_table_def) in &schema.tables {
             for (field_name, field_type) in &child_table_def.fields {
                 if let Some(action) = on_delete_ref(field_type, table_name) {
@@ -1788,55 +1915,13 @@ impl InMemoryRtDbClient {
                 }
             }
         }
-        for (child_table_name, child_table_def, field_name, action) in plan {
-            match action {
-                OnDeleteAction::Restrict => {
-                    let hits = self.visible_child_ids(&child_table_name, &field_name, id, true);
-                    if let Some(child_id) = hits.first() {
-                        return Err(RtDbError::new(
-                            ErrorCode::Conflict,
-                            format!(
-                                "cannot delete '{table_name}': '{child_table_name}.{field_name}' is referenced by document '{child_id}'"
-                            ),
-                        ));
-                    }
-                }
-                OnDeleteAction::Cascade => {
-                    let child_ids =
-                        self.visible_child_ids(&child_table_name, &field_name, id, false);
-                    for child_id in child_ids {
-                        self.delete_row_cascade(
-                            &child_table_name,
-                            &child_id,
-                            visited,
-                            cascade_rows,
-                            force_hard,
-                            touched,
-                        )?;
-                    }
-                }
-                OnDeleteAction::SetNull => {
-                    let child_ids =
-                        self.visible_child_ids(&child_table_name, &field_name, id, false);
-                    for child_id in child_ids {
-                        if *cascade_rows >= MAX_CASCADE_ROWS {
-                            return Err(over_budget(cascade_rows));
-                        }
-                        *cascade_rows += 1;
-                        // `{field: null}` on the optional-id REMOVES the key
-                        // (apply_patch's unset semantics) and bumps `_version`.
-                        let mut fields = Map::new();
-                        fields.insert(field_name.clone(), Value::Null);
-                        self.do_patch(&child_table_def, &child_table_name, &child_id, &fields)?;
-                        touched.push(child_table_name.clone());
-                    }
-                }
-            }
-        }
-
-        self.do_delete(table_name, id)?;
-        touched.push(table_name.to_string());
-        Ok(())
+        Ok(Some(CascadeFrame {
+            table: table_name.to_string(),
+            id: id.to_string(),
+            plan: plan.into_iter(),
+            child_table: String::new(),
+            child_ids: Vec::new().into_iter(),
+        }))
     }
 
     /// Ids of live (non-soft-deleted) rows in `child_table` whose `field_name`

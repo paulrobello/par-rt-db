@@ -27,6 +27,18 @@ class DSchemaValidationTest {
 
     private fun code(j: String): ErrorCode = violation(j).code
 
+    @Test
+    fun addingAnIndexRechecksAnUnchangedAuthorizeRule() {
+        val plain = """{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}}"""
+        val indexed = """{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}"""
+        rejectUnfitAuthorize(null, parse(plain))
+        val e = assertFailsWith<RtDbException> { rejectUnfitAuthorize(parse(plain), parse(indexed)) }
+        assertEquals(ErrorCode.BAD_REQUEST, e.code)
+        // A schema that already holds the broken rule keeps pushing.
+        val more = """{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]},{"name":"by_k2","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}"""
+        rejectUnfitAuthorize(parse(indexed), parse(more))
+    }
+
     // --- ttl rules ---
 
     @Test

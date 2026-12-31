@@ -99,16 +99,42 @@ internal fun withSamplePrincipal(expr: FilterExpr): FilterExpr =
 
 /**
  * Refuses an `authorize` rule that does not fit its field types, which would fail every user's
- * scan. A table whose rule and field types are unchanged is skipped, so a schema already holding
- * such a rule can re-push.
+ * scan. An index changes how a value is typed, so a table is skipped only when its rule and field
+ * types are unchanged and either its indexes are too or the rule already failed, so a schema
+ * already holding such a rule can re-push and add indexes.
  */
 internal fun rejectUnfitAuthorize(old: SchemaDef?, next: SchemaDef) {
     for ((name, table) in next.tables) {
         val rule = table.authorize ?: continue
         val previous = old?.tables?.get(name)
-        if (previous != null && previous.authorize == table.authorize && previous.fields == table.fields) continue
-        runCatching { validateFilterExpr(withSamplePrincipal(rule), table) }.onFailure {
+        if (previous != null && previous.authorize == table.authorize && previous.fields == table.fields &&
+            (previous.indexes == table.indexes || authorizeError(rule, previous) != null)
+        ) {
+            continue
+        }
+        authorizeError(rule, table)?.let {
             throw badRequest("authorize on table '$name' does not fit its fields: ${it.message}")
+        }
+    }
+}
+
+/** Why [rule] does not fit [table], with a sample string for each principal. */
+private fun authorizeError(rule: FilterExpr, table: TableDef): Throwable? =
+    runCatching { validateFilterExpr(withSamplePrincipal(rule), table) }.exceptionOrNull()
+
+/**
+ * Refuses a new index whose `where` does not fit its field types. An index the previous schema
+ * already has under that name is skipped, so a database holding such an index can re-push.
+ */
+internal fun rejectUnfitIndexWhere(old: SchemaDef?, next: SchemaDef) {
+    for ((name, table) in next.tables) {
+        val known = old?.tables?.get(name)?.indexes?.map { it.name }?.toSet() ?: emptySet()
+        for (index in table.indexes) {
+            val predicate = index.whereClause ?: continue
+            if (index.name in known) continue
+            runCatching { validateFilterExpr(predicate, table) }.onFailure {
+                throw badRequest("where of index '${index.name}' on table '$name' does not fit its fields: ${it.message}")
+            }
         }
     }
 }
@@ -164,6 +190,7 @@ fun Store.pushSchema(schema: JsonElement) {
         validateOnDelete(parsed)
         val adjusted = grandfatherTrgm(this.schema, parsed)
         rejectUnfitAuthorize(this.schema, adjusted)
+        rejectUnfitIndexWhere(this.schema, adjusted)
         this.schema?.let {
             detectDestructiveChanges(it, adjusted)
             rejectRevealingDeletedRows(it, adjusted)

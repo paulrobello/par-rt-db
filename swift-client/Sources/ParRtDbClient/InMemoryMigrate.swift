@@ -202,6 +202,10 @@ public func validateSchema(_ schema: SchemaDef) throws {
                 "olderThan filter is only allowed in patchByQuery/deleteByQuery filters"
             )
         }
+        for fieldType in table.fields.values {
+            try validateFieldStructure(fieldType)
+        }
+        try rejectDuplicateIndexNames(table, tableName)
         for index in table.indexes ?? [] {
             if index.fields.isEmpty {
                 throw RtDbError(
@@ -252,6 +256,7 @@ public func validateSchema(_ schema: SchemaDef) throws {
                     message: "index '\(index.name)': at most \(limit) fields"
                 )
             }
+            try rejectDuplicateIndexFields(index, tableName)
             for fieldName in index.fields {
                 guard let fieldType = table.fields[fieldName] else {
                     throw RtDbError(
@@ -370,6 +375,55 @@ public func validateSchema(_ schema: SchemaDef) throws {
         // on string, bounds don't cross, and `pattern` compiles. Violations
         // are SCHEMA_VIOLATION naming the field.
         try validateConstraintsTable(table, tableName)
+    }
+}
+
+/// The structure rules of server `schema::validate_field_type`: no `optional`
+/// directly in `optional` and no `union` without variants, at any depth.
+private func validateFieldStructure(_ ty: FieldType) throws {
+    var children: [FieldType] = []
+    switch ty {
+    case let .optional(inner):
+        if case .optional = inner {
+            throw RtDbError(
+                code: .schemaViolation, message: "optional cannot directly wrap another optional"
+            )
+        }
+        children = [inner]
+    case let .union(variants):
+        if variants.isEmpty {
+            throw RtDbError(code: .schemaViolation, message: "union must have at least one variant")
+        }
+        children = variants
+    case let .array(element):
+        children = [element]
+    case let .object(fields):
+        children = Array(fields.values)
+    case let .record(value):
+        children = [value]
+    default:
+        break
+    }
+    try children.forEach(validateFieldStructure)
+}
+
+private func rejectDuplicateIndexNames(_ table: TableDef, _ tableName: String) throws {
+    var seen: Set<String> = []
+    for index in table.indexes ?? [] where !seen.insert(index.name.lowercased()).inserted {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "table '\(tableName)' has duplicate index name '\(index.name)' (case-insensitive)"
+        )
+    }
+}
+
+private func rejectDuplicateIndexFields(_ index: IndexDef, _ tableName: String) throws {
+    var seen: Set<String> = []
+    for fieldName in index.fields where !seen.insert(fieldName).inserted {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "index '\(index.name)' on table '\(tableName)' has duplicate field '\(fieldName)'"
+        )
     }
 }
 
@@ -994,6 +1048,8 @@ func coerceValue(_ cast: Cast, _ value: JSONValue) -> JSONValue? {
 /// handle speaks in operations instead.
 protocol MigrationStore: AnyObject {
     func rowsFor(_ table: String) -> [String: StoredRow]
+    /// The engine clock, for a computed field stamped again.
+    var nowFn: @Sendable () -> Int64 { get }
     /// Move one table's rows to a new key (renameTable).
     func moveTableRows(from: String, to: String)
     /// Drop one table's rows entirely (dropTable).
@@ -1292,11 +1348,8 @@ private func applyChangeTypeDirective(
         }
         source = inner
     }
-    guard castValidFor(cast, source) else {
-        throw RtDbError(
-            code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
-        )
-    }
+    try requireValidCast(cast, source, table, field)
+    try rejectComputedDefault(planned.tables[table], table, field, defaultValue)
     func coerceToTarget(_ value: JSONValue) -> JSONValue? {
         coerceValue(cast, value).flatMap { validateValue(to, $0) ? $0 : nil }
     }
@@ -1331,11 +1384,60 @@ private func applyChangeTypeDirective(
             try checkConstraintsForField(def, field, next)
         }
         row.doc[field] = next
+        if let def = planned.tables[table] {
+            row.doc = try restampComputed(def, table, field, row, store.nowFn())
+        }
     }
     return (DirectiveReport(op: "changeType", affectedRows: affected), table)
 }
 
 // swiftlint:enable function_parameter_count function_body_length
+
+private func requireValidCast(
+    _ cast: Cast, _ source: FieldType, _ table: String, _ field: String
+) throws {
+    guard castValidFor(cast, source) else {
+        throw RtDbError(
+            code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
+        )
+    }
+}
+
+private func rejectComputedDefault(
+    _ def: TableDef?, _ table: String, _ field: String, _ defaultValue: JSONValue?
+) throws {
+    // A computed field holds what its expression gives, never a supplied value.
+    guard def?.computed[field] != nil, let defaultValue, defaultValue != .null else { return }
+    throw RtDbError(
+        code: .badRequest,
+        message: "changeType default target '\(table).\(field)' is a computed field"
+    )
+}
+
+/// `row.doc` with a computed `field` stamped again, which must fit its type.
+private func restampComputed(
+    _ def: TableDef, _ table: String, _ field: String, _ row: StoredRow, _ now: Int64
+) throws -> [String: JSONValue] {
+    guard let expr = def.computed[field], let type = def.fields[field] else { return row.doc }
+    var only = def
+    only.computed = [field: expr]
+    let doc = try stampComputed(only, row.doc, now)
+    let fits: Bool = if let value = doc[field] {
+        validateValue(type, value)
+    } else if case .optional = type {
+        true
+    } else {
+        false
+    }
+    guard fits else {
+        throw RtDbError(
+            code: .badRequest,
+            message: "changeType of computed field '\(table).\(field)': its expression does not "
+                + "give the new type (doc \(row.id))"
+        )
+    }
+    return doc
+}
 
 private func checkRetypedFieldFits(_ def: TableDef?, _ table: String, _ field: String) throws {
     guard let def else { return }

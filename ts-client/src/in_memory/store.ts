@@ -285,6 +285,18 @@ interface CascadeCtx {
   overBudget?: boolean;
 }
 
+/** One row of a cascade walk: the referencing fields still to visit and the
+ * rows of the current `cascade` field still to enter. */
+interface CascadeFrame {
+  table: string;
+  id: string;
+  plan: { childTable: string; childDef: TableJson; field: string; action: string }[];
+  nextField: number;
+  childTable: string;
+  childIds: string[];
+  nextChild: number;
+}
+
 /** The canonical a subscription diffs against for push decisions (a port of
  *  server `diff_canonical`). For an UNPROJECTED query this is the plain
  *  `canonical` — byte-identical push semantics to pre-projection behavior. For
@@ -326,27 +338,62 @@ function withSamplePrincipal(node: unknown): unknown {
 }
 
 /** Refuses an `authorize` rule that does not fit its field types, which would
- * fail every user's scan. A table whose rule and field types are unchanged is
- * skipped, so a schema already holding such a rule can re-push. */
+ * fail every user's scan. An index changes how a value is typed, so a table is
+ * skipped only when its rule and field types are unchanged and either its
+ * indexes are too or the rule already failed, so a schema already holding such
+ * a rule can re-push and add indexes. */
 function rejectUnfitAuthorize(previous: SchemaJson | undefined, next: SchemaJson): void {
   for (const [name, table] of Object.entries(next.tables)) {
+    const rule = table.authorize;
+    if (!rule) continue;
     const old = previous?.tables[name];
     if (
-      !table.authorize ||
-      (old &&
-        canonical(old.authorize ?? null) === canonical(table.authorize) &&
-        canonical(old.fields) === canonical(table.fields))
+      old &&
+      canonical(old.authorize ?? null) === canonical(rule) &&
+      canonical(old.fields) === canonical(table.fields) &&
+      (canonical(old.indexes ?? []) === canonical(table.indexes ?? []) ||
+        authorizeError(rule, old) !== undefined)
     ) {
       continue;
     }
-    try {
-      validateFilter(withSamplePrincipal(table.authorize) as FilterExpr, table);
-    } catch (e) {
-      if (!(e instanceof RtDbError)) throw e;
+    const error = authorizeError(rule, table);
+    if (error) {
       throw new RtDbError(
         "BAD_REQUEST",
-        `authorize on table '${name}' does not fit its fields: ${e.message}`,
+        `authorize on table '${name}' does not fit its fields: ${error.message}`,
       );
+    }
+  }
+}
+
+/** Why `rule` does not fit `table`, with a sample string for each principal. */
+function authorizeError(rule: FilterExpr, table: TableJson): RtDbError | undefined {
+  try {
+    validateFilter(withSamplePrincipal(rule) as FilterExpr, table);
+  } catch (e) {
+    if (e instanceof RtDbError) return e;
+    throw e;
+  }
+  return undefined;
+}
+
+/** Refuses a new index whose `where` does not fit its field types. An index
+ * the previous schema already has under that name is skipped, so a database
+ * holding such an index can re-push. */
+function rejectUnfitIndexWhere(previous: SchemaJson | undefined, next: SchemaJson): void {
+  for (const [name, table] of Object.entries(next.tables)) {
+    const known = new Set((previous?.tables[name]?.indexes ?? []).map((index) => index.name));
+    for (const index of table.indexes ?? []) {
+      if (index.where === undefined || known.has(index.name)) continue;
+      try {
+        validateFilter(index.where, table);
+      } catch (e) {
+        if (!(e instanceof RtDbError)) throw e;
+        throw new RtDbError(
+          "BAD_REQUEST",
+          `where of index '${index.name}' on table '${name}' does not fit its fields: ${e.message}`,
+        );
+      }
     }
   }
 }
@@ -442,6 +489,7 @@ export class InMemoryRtDbClient {
     // before the (deliberately trgm-blind) destructive-change check.
     grandfatherTrgm(this.schema ?? undefined, next);
     rejectUnfitAuthorize(this.schema ?? undefined, next);
+    rejectUnfitIndexWhere(this.schema ?? undefined, next);
     if (this.schema) {
       detectDestructiveChanges(this.schema, next);
       this.rejectRevealingDeletedRows(this.schema, next);
@@ -506,6 +554,7 @@ export class InMemoryRtDbClient {
         const { report, table } = applyMigrationDirective(planned, d, {
           tables: this.tables,
           rowsFor: (t) => this.rowsFor(t),
+          now: () => this.now(),
         });
         reports.push(report);
         if (table) touched.add(table);
@@ -1564,32 +1613,75 @@ export class InMemoryRtDbClient {
    * `txn::delete_row_cascade` (FM-33). Children-first-parent-last: for each
    * child-table field declaring an action against `tableName`, restrict throws
    * a Conflict naming `table.field` while a LIVE child references the row,
-   * cascade recurses (stamping instead of deleting when the CHILD table is
-   * softDelete — recursion stops there), and setNull removes the child's field
-   * key (+version bump, patch-shaped). A softDelete PARENT row stamps instead
-   * of deleting unless `forceHard` (the TTL reaper always hard-deletes). The
-   * `ctx` visited set guards self-reference cycles and lets a `deleteByQuery`
-   * step skip rows an earlier row's cascade already removed; its shared budget
-   * guards runaway cascades (over-budget → Conflict, the txn rolls back). */
+   * cascade descends into each live child (stamping instead of deleting when
+   * the CHILD table is softDelete — the walk goes no further there), and
+   * setNull removes the child's field key (+version bump, patch-shaped). A
+   * softDelete PARENT row stamps instead of deleting unless `forceHard` (the
+   * TTL reaper always hard-deletes). The `ctx` visited set guards
+   * self-reference cycles and lets a `deleteByQuery` step skip rows an earlier
+   * row's cascade already removed; its shared budget guards runaway cascades
+   * (over-budget → Conflict, the txn rolls back). The walk keeps its frames on
+   * the heap: the budget bounds rows, not the call stack. */
   private deleteRowCascade(
     tableName: string,
     id: string,
     ctx: CascadeCtx,
     forceHard: boolean,
   ): void {
+    const stack: CascadeFrame[] = [];
+    const enter = (table: string, rowId: string) => {
+      const frame = this.enterCascadeRow(table, rowId, ctx, forceHard);
+      if (frame) stack.push(frame);
+    };
+    enter(tableName, id);
+    for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+      const childId = frame.childIds[frame.nextChild];
+      if (childId !== undefined) {
+        frame.nextChild++;
+        enter(frame.childTable, childId);
+        continue;
+      }
+      const planned = frame.plan[frame.nextField++];
+      if (!planned) {
+        // Parent last.
+        this.rowsFor(frame.table).delete(frame.id);
+        stack.pop();
+        continue;
+      }
+      const { childTable, childDef, field, action } = planned;
+      const childIds = this.visibleChildIds(childTable, field, frame.id);
+      if (action === "restrict") {
+        if (childIds.length > 0) {
+          throw new RtDbError(
+            "CONFLICT",
+            `cannot delete '${frame.table}': '${childTable}.${field}' is referenced by document '${childIds[0]}'`,
+          );
+        }
+      } else if (action === "cascade") {
+        frame.childTable = childTable;
+        frame.childIds = childIds;
+        frame.nextChild = 0;
+      } else {
+        this.setNullChildren(childTable, childDef, field, childIds, ctx);
+      }
+    }
+  }
+
+  /** Visits one row of a cascade: guards cycles, counts it against the budget,
+   * and either stamps it (soft delete, no frame) or returns the frame that
+   * walks its referencing rows before deleting it. */
+  private enterCascadeRow(
+    tableName: string,
+    id: string,
+    ctx: CascadeCtx,
+    forceHard: boolean,
+  ): CascadeFrame | undefined {
     const key = `${tableName} ${id}`;
     if (ctx.visited.has(key)) {
-      return;
+      return undefined;
     }
     ctx.visited.add(key);
-    if (ctx.rows >= MAX_CASCADE_ROWS) {
-      ctx.overBudget = true;
-      throw new RtDbError(
-        "CONFLICT",
-        `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
-      );
-    }
-    ctx.rows++;
+    this.chargeCascadeRow(ctx);
     ctx.touched.add(tableName);
 
     const schema = this.requireSchema();
@@ -1604,56 +1696,54 @@ export class InMemoryRtDbClient {
     if (tableDef.softDelete && !forceHard) {
       row.deletedAt = this.now();
       row.version += 1;
-      return;
+      return undefined;
     }
 
-    for (const [childTableName, childTableDef] of Object.entries(schema.tables)) {
-      for (const [fieldName, fieldTy] of Object.entries(childTableDef.fields)) {
+    const plan: CascadeFrame["plan"] = [];
+    for (const [childTable, childDef] of Object.entries(schema.tables)) {
+      for (const [field, fieldTy] of Object.entries(childDef.fields)) {
         const action = onDeleteRef(fieldTy, tableName);
-        if (!action) continue;
-        const childIds = this.visibleChildIds(childTableName, fieldName, id);
-        if (action === "restrict") {
-          if (childIds.length > 0) {
-            throw new RtDbError(
-              "CONFLICT",
-              `cannot delete '${tableName}': '${childTableName}.${fieldName}' is referenced by document '${childIds[0]}'`,
-            );
-          }
-        } else if (action === "cascade") {
-          for (const childId of childIds) {
-            this.deleteRowCascade(childTableName, childId, ctx, forceHard);
-          }
-        } else {
-          // setNull: remove the child's field key (a null-on-optional patch)
-          // and bump its version — one budget slot per child, like the server.
-          for (const childId of childIds) {
-            if (ctx.rows >= MAX_CASCADE_ROWS) {
-              ctx.overBudget = true;
-              throw new RtDbError(
-                "CONFLICT",
-                `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
-              );
-            }
-            ctx.rows++;
-            const childRow = this.rowsFor(childTableName).get(childId);
-            if (!childRow) continue; // visibleChildIds returns only live rows
-            // FM-36: the setNull patch carries the CHILD table's updatedAt
-            // stamp (server `delete_row_cascade`).
-            const merged = applyPatch(
-              childTableDef,
-              childRow.doc,
-              stampUpdatedAt(childTableDef, { [fieldName]: null }, this.now()),
-              this.now(),
-            );
-            this.doUpdate(childTableName, childTableDef, childRow, merged);
-            ctx.touched.add(childTableName);
-          }
-        }
+        if (action) plan.push({ childTable, childDef, field, action });
       }
     }
+    return { table: tableName, id, plan, nextField: 0, childTable: "", childIds: [], nextChild: 0 };
+  }
 
-    // Parent last.
-    this.rowsFor(tableName).delete(id);
+  /** setNull: remove each child's field key (a null-on-optional patch) and bump
+   * its version — one budget slot per child, like the server. */
+  private setNullChildren(
+    childTableName: string,
+    childTableDef: TableJson,
+    fieldName: string,
+    childIds: string[],
+    ctx: CascadeCtx,
+  ): void {
+    for (const childId of childIds) {
+      this.chargeCascadeRow(ctx);
+      const childRow = this.rowsFor(childTableName).get(childId);
+      if (!childRow) continue; // visibleChildIds returns only live rows
+      // FM-36: the setNull patch carries the CHILD table's updatedAt stamp
+      // (server `delete_row_cascade`).
+      const merged = applyPatch(
+        childTableDef,
+        childRow.doc,
+        stampUpdatedAt(childTableDef, { [fieldName]: null }, this.now()),
+        this.now(),
+      );
+      this.doUpdate(childTableName, childTableDef, childRow, merged);
+      ctx.touched.add(childTableName);
+    }
+  }
+
+  private chargeCascadeRow(ctx: CascadeCtx): void {
+    if (ctx.rows >= MAX_CASCADE_ROWS) {
+      ctx.overBudget = true;
+      throw new RtDbError(
+        "CONFLICT",
+        `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
+      );
+    }
+    ctx.rows++;
   }
 
   /** LIVE child rows whose `fieldName` references `parentId` — port of server

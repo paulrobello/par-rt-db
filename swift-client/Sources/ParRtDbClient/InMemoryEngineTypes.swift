@@ -163,8 +163,8 @@ public struct InMemoryRtDbClientOptions {
 
 /// Per-initiating-delete cascade context (FM-33; store.ts `CascadeCtx`),
 /// mirroring the `visited` set and `rows` counter server
-/// `txn::delete_row_cascade` threads through one step. A class so recursion
-/// shares the budget (Swift has no inout forwarding through methods).
+/// `txn::delete_row_cascade` threads through one step. A class so the walk's
+/// helpers share the budget.
 final class CascadeContext {
     var visited: Set<String> = []
     var rows = 0
@@ -217,26 +217,66 @@ private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
 }
 
 /// Refuses an `authorize` rule that does not fit its field types, which would
-/// fail every user's scan. A table whose rule and field types are unchanged is
-/// skipped, so a schema already holding such a rule can re-push.
+/// fail every user's scan. An index changes how a value is typed, so a table is
+/// skipped only when its rule and field types are unchanged and either its
+/// indexes are too or the rule already failed, so a schema already holding such
+/// a rule can re-push and add indexes.
 func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
+    try rejectUnfitIndexWhere(previous, next)
     for (name, table) in next.tables {
         guard let rule = table.authorize else { continue }
-        let old = previous?.tables[name]
-        if old?.authorize == rule, old?.fields == table.fields {
+        if try keepsStoredRule(rule, previous?.tables[name], table) {
             continue
         }
-        let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
-        let sampled = try JSONDecoder().decode(
-            FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
-        )
-        do {
-            try validateFilter(sampled, table)
-        } catch let error as RtDbError {
+        if let error = try authorizeError(rule, table) {
             throw RtDbError(
                 code: .badRequest,
                 message: "authorize on table '\(name)' does not fit its fields: \(error.message)"
             )
+        }
+    }
+}
+
+/// Whether the rule of `table` needs no new check against its stored form.
+private func keepsStoredRule(_ rule: FilterExpr, _ old: TableDef?, _ table: TableDef) throws -> Bool {
+    guard let old, old.authorize == rule, old.fields == table.fields else { return false }
+    if old.indexes == table.indexes {
+        return true
+    }
+    return try authorizeError(rule, old) != nil
+}
+
+/// Why `rule` does not fit `table`, with a sample string for each principal.
+private func authorizeError(_ rule: FilterExpr, _ table: TableDef) throws -> RtDbError? {
+    let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
+    let sampled = try JSONDecoder().decode(
+        FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
+    )
+    do {
+        try validateFilter(sampled, table)
+    } catch let error as RtDbError {
+        return error
+    }
+    return nil
+}
+
+/// Refuses a new index whose `where` does not fit its field types. An index
+/// the previous schema already has under that name is skipped, so a database
+/// holding such an index can re-push.
+private func rejectUnfitIndexWhere(_ previous: SchemaDef?, _ next: SchemaDef) throws {
+    for (name, table) in next.tables {
+        let known = Set((previous?.tables[name]?.indexes ?? []).map(\.name))
+        for index in table.indexes ?? [] where !known.contains(index.name) {
+            guard let predicate = index.whereClause else { continue }
+            do {
+                try validateFilter(predicate, table)
+            } catch let error as RtDbError {
+                throw RtDbError(
+                    code: .badRequest,
+                    message: "where of index '\(index.name)' on table '\(name)' does not fit "
+                        + "its fields: \(error.message)"
+                )
+            }
         }
     }
 }

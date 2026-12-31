@@ -1,5 +1,5 @@
 {
-  "$comment": "ENH-052 family 5 input matrix — the push-schema validation rule rows the generator (server/src/spec_corpus_validation.rs) runs through the server's own SchemaDef::validate to compute wire-corpus/spec/validation.json. Hand-maintained, one row per representative per rule the wire outcome distinguishes; each reject row violates exactly one rule so cascade ordering never changes the outcome. Reject codes: index/ttl/updated-at/auto-increment/on-delete/constraints rules reject as SCHEMA_VIOLATION, computed rules as BAD_REQUEST. Deliberately EXCLUDED (see wire-corpus/README.md 'Spec-table corpus'): rules the existing semantics corpus already pins (authorize olderThan, partial-index where olderThan, computed undeclared-reference, computed static-kind string-to-number, computed case-when principal markers, constraints invalid-regex, constraints min-on-string-field) and rules that stay server-side (identifier formats, case-collision, owner/collaborators field type rules, defaults validation, vector-spec deep rules, search-language placement/format, trgm placement — the in-memory engines deliberately mirror a subset).",
+  "$comment": "ENH-052 family 5 input matrix — the push-schema validation rule rows the generator (server/src/spec_corpus_validation.rs) runs through the server's own SchemaDef::validate to compute wire-corpus/spec/validation.json. Hand-maintained, one row per representative per rule the wire outcome distinguishes; each reject row violates exactly one rule so cascade ordering never changes the outcome. Reject codes: index/ttl/updated-at/auto-increment/on-delete/constraints rules reject as SCHEMA_VIOLATION, computed rules as BAD_REQUEST. Deliberately EXCLUDED (see wire-corpus/README.md 'Spec-table corpus'): rules the existing semantics corpus already pins (authorize olderThan, partial-index where olderThan, computed undeclared-reference, computed static-kind string-to-number, computed case-when principal markers, constraints invalid-regex, constraints min-on-string-field) and rules that stay server-side (identifier formats, table and field name case-collision, owner/collaborators field type rules, defaults validation, vector-spec deep rules, search-language placement/format, trgm placement — the in-memory engines deliberately mirror a subset).",
   "rows": [
     {
       "id": "index-empty-fields",
@@ -51,6 +51,75 @@
           "items": {
             "fields": { "s": { "type": "string" }, "n": { "type": "number" } },
             "indexes": [{ "name": "by_text", "fields": ["n"], "search": true }]
+          }
+        }
+      }
+    },
+    {
+      "id": "index-duplicate-name",
+      "rule": "index",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": { "s": { "type": "string" }, "t": { "type": "string" } },
+            "indexes": [
+              { "name": "by_s", "fields": ["s"] },
+              { "name": "BY_S", "fields": ["t"] }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "index-duplicate-field",
+      "rule": "index",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": { "s": { "type": "string" } },
+            "indexes": [{ "name": "by_s", "fields": ["s", "s"] }]
+          }
+        }
+      }
+    },
+    {
+      "id": "field-type-optional-of-optional",
+      "rule": "field-type",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "s": {
+                "type": "optional",
+                "inner": { "type": "optional", "inner": { "type": "string" } }
+              }
+            },
+            "indexes": []
+          }
+        }
+      }
+    },
+    {
+      "id": "field-type-empty-union",
+      "rule": "field-type",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "o": {
+                "type": "object",
+                "fields": {
+                  "a": {
+                    "type": "array",
+                    "element": {
+                      "type": "record",
+                      "value": { "type": "union", "variants": [] }
+                    }
+                  }
+                }
+              }
+            },
+            "indexes": []
           }
         }
       }

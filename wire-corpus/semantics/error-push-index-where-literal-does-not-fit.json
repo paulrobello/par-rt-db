@@ -1,0 +1,31 @@
+{
+  "name": "error-push-index-where-literal-does-not-fit",
+  "$comment": "r3-sql-schema-02: a partial index predicate must fit its field types.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "n": {
+            "type": "number"
+          }
+        },
+        "indexes": [
+          {
+            "name": "u",
+            "fields": [
+              "n"
+            ],
+            "where": {
+              "op": "eq",
+              "field": "n",
+              "value": "on"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pushError": {
+    "code": "BAD_REQUEST"
+  }
+}

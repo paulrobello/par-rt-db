@@ -228,8 +228,11 @@ minted, _ := adm.MintToken(ctx, "mydb", "app")
 
 ## In-memory engine (tests)
 
-A similar surface with no network (method names may differ from the HTTP/WS clients; there is no shared interface): schema-push validation that matches
-the server's `SCHEMA_VIOLATION`/`BAD_REQUEST` codes, the full query DSL,
+A similar surface with no network (method names may differ from the HTTP/WS clients; there is no shared interface): schema-push validation with the server's
+`SCHEMA_VIOLATION`/`BAD_REQUEST` codes for a subset of its rules (identifier
+formats, table and field name case collisions, `ownerField`/`collaboratorsField`
+types, `defaults` and the deeper vector, search-language and `trgm` rules are
+left to the server), the full query DSL,
 atomic transactions, migrations, a deterministic `Tick`, presence, and
 subscriptions. The wire-corpus semantics runner drives exactly this engine
 (every semantics case, zero Go skips; see

@@ -24,7 +24,7 @@ import type {
   TableJson,
   ValueExprJson,
 } from "../protocol.js";
-import { checkConstraintsForField, validateValue } from "./doc_stamp.js";
+import { checkConstraintsForField, stampComputed, validateValue } from "./doc_stamp.js";
 import type { StoredRow } from "./store.js";
 import {
   clone,
@@ -267,6 +267,36 @@ export function validateFieldTypeKeys(schema: SchemaJson): void {
   }
 }
 
+/** The structure rules of server `schema::validate_field_type`: no `optional`
+ *  directly in `optional` and no `union` without variants, at any depth. */
+function validateFieldStructure(ty: FieldTypeJson): void {
+  switch (ty.type) {
+    case "optional":
+      if (ty.inner.type === "optional") {
+        throw new RtDbError("SCHEMA_VIOLATION", "optional cannot directly wrap another optional");
+      }
+      validateFieldStructure(ty.inner);
+      break;
+    case "union":
+      if (ty.variants.length === 0) {
+        throw new RtDbError("SCHEMA_VIOLATION", "union must have at least one variant");
+      }
+      ty.variants.forEach(validateFieldStructure);
+      break;
+    case "array":
+      validateFieldStructure(ty.element);
+      break;
+    case "object":
+      Object.values(ty.fields).forEach(validateFieldStructure);
+      break;
+    case "record":
+      validateFieldStructure(ty.value);
+      break;
+    default:
+      break;
+  }
+}
+
 /** Push-time schema validation — the TTL, updatedAtField, autoIncrementField,
  *  and index-field rules of server `schema::validate` (`schema::validate_indexes`
  *  + `validate_ttl` + `validate_updated_at` + `validate_auto_increment`),
@@ -289,7 +319,16 @@ export function validateSchema(schema: SchemaJson): void {
         "olderThan filter is only allowed in patchByQuery/deleteByQuery filters",
       );
     }
+    Object.values(table.fields).forEach(validateFieldStructure);
+    const indexNames = new Set<string>();
     for (const index of table.indexes ?? []) {
+      if (indexNames.has(index.name.toLowerCase())) {
+        throw new RtDbError(
+          "SCHEMA_VIOLATION",
+          `table '${tableName}' has duplicate index name '${index.name}' (case-insensitive)`,
+        );
+      }
+      indexNames.add(index.name.toLowerCase());
       if (index.where !== undefined && filterContainsOlderThan(index.where)) {
         throw new RtDbError(
           "BAD_REQUEST",
@@ -327,7 +366,15 @@ export function validateSchema(schema: SchemaJson): void {
       if (index.fields.length > limit) {
         throw new RtDbError("SCHEMA_VIOLATION", `index '${index.name}': at most ${limit} fields`);
       }
+      const seenFields = new Set<string>();
       for (const fieldName of index.fields) {
+        if (seenFields.has(fieldName)) {
+          throw new RtDbError(
+            "SCHEMA_VIOLATION",
+            `index '${index.name}' on table '${tableName}' has duplicate field '${fieldName}'`,
+          );
+        }
+        seenFields.add(fieldName);
         const fieldType = table.fields[fieldName];
         if (!fieldType) {
           throw new RtDbError(
@@ -737,6 +784,7 @@ function valueExprReferencesField(expr: ValueExprJson, field: string): boolean {
 export interface MigrationStore {
   tables: Map<string, Map<string, StoredRow>>;
   rowsFor(table: string): Map<string, StoredRow>;
+  now(): number;
 }
 
 type RenameFieldDirective = Extract<DirectiveJson, { op: "renameField" }>;
@@ -1008,6 +1056,14 @@ function applyChangeTypeDirective(
   if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
     throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
   }
+  // A computed field holds what its expression gives, never a supplied value.
+  const expr = Object.hasOwn(t.computed ?? {}, d.field) ? t.computed?.[d.field] : undefined;
+  if (expr !== undefined && d.default != null) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `changeType default target '${d.table}.${d.field}' is a computed field`,
+    );
+  }
   const coerceToTarget = (v: unknown): unknown => {
     const out = coerceValue(d.cast, v);
     return out !== undefined && validateValue(d.to, out) ? out : undefined;
@@ -1039,6 +1095,18 @@ function applyChangeTypeDirective(
     }
     checkConstraintsForField(t, d.field, next);
     row.doc[d.field] = next;
+    if (expr !== undefined) {
+      row.doc = stampComputed({ ...t, computed: { [d.field]: expr } }, row.doc, store.now());
+      const fits = Object.hasOwn(row.doc, d.field)
+        ? validateValue(d.to, row.doc[d.field])
+        : d.to.type === "optional";
+      if (!fits) {
+        throw new RtDbError(
+          "BAD_REQUEST",
+          `changeType of computed field '${d.table}.${d.field}': its expression does not give the new type (doc ${row.id})`,
+        );
+      }
+    }
   }
   return { report: { op: "changeType", affectedRows: affected }, table: d.table };
 }

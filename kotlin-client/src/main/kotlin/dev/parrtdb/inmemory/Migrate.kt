@@ -261,6 +261,10 @@ private fun castValidFor(cast: Cast, old: FieldType): Boolean {
 /** The finite decimal texts the server's str::parse::<f64> reads: ASCII digits, no blanks or hex. */
 private val DECIMAL_TEXT = Regex("""[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?""")
 
+/** The int64 a whole double names, or null for a fraction or a value outside [-2^63, 2^63). */
+private fun wholeToI64(f: Double): Long? =
+    if (f % 1.0 == 0.0 && f >= Long.MIN_VALUE.toDouble() && f < Long.MAX_VALUE.toDouble()) f.toLong() else null
+
 /** Pure coercion (server migrate::coerce_value): null when [value] cannot coerce under [cast]. */
 internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
     val prim = value as? JsonPrimitive
@@ -282,7 +286,7 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
             when {
                 prim == null -> null
                 prim.isString -> if (isInt64String(prim)) value else null
-                isJsonNumber(prim) -> parseI64(prim.content)?.let { jsonStr(formatI64(it)) }
+                isJsonNumber(prim) -> (parseI64(prim.content) ?: wholeToI64(jsonNumberF64(prim)))?.let { jsonStr(formatI64(it)) }
                 else -> null
             }
         Cast.ToBoolean ->
@@ -309,6 +313,11 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
     }
     val source = if (oldTy.kind == "optional") oldTy.inner ?: oldTy else oldTy
     if (!castValidFor(t.cast, source)) throw badRequest("cast ${t.cast.wire} is not valid for ${t.table}.${t.field}")
+    // A computed field holds what its expression gives, never a supplied value.
+    val expr = td.computed[t.field]
+    if (expr != null && t.default != null && t.default !is JsonNull) {
+        throw badRequest("changeType default target '${t.table}.${t.field}' is a computed field")
+    }
     fun coerceToTarget(v: JsonElement): JsonElement? = coerceValue(t.cast, v)?.takeIf { validateValue(newTy, it) }
     val fallback =
         t.default?.takeUnless { it is JsonNull }?.let {
@@ -327,6 +336,14 @@ private fun applyChangeType(s: Store, planned: SchemaDef, t: Directive.ChangeTyp
                 ?: throw badRequest("changeType cannot coerce value in ${t.table}.${row.id} (${canonical(original)}) and no default given")
         checkConstraintsForField(updated, t.field, next)
         row.doc = row.doc.withField(t.field, next)
+        if (expr != null) {
+            row.doc = stampComputed(updated.copy(computed = mapOf(t.field to expr)), row.doc, s.now())
+            val value = row.doc[t.field]
+            val fits = if (value == null) newTy.kind == "optional" else validateValue(newTy, value)
+            if (!fits) {
+                throw badRequest("changeType of computed field '${t.table}.${t.field}': its expression does not give the new type (doc ${row.id})")
+            }
+        }
     }
     return Applied(planned.withTable(t.table, updated), DirectiveReport("changeType", affected), t.table)
 }

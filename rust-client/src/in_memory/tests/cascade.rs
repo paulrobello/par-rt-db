@@ -983,3 +983,33 @@ async fn an_over_budget_ttl_expiry_keeps_its_progress_and_converges() {
     assert_eq!(c.tick(Some(1_000)), 1);
     assert!(c.docs.is_empty());
 }
+
+/// r3-lifecycle-01: a chain far below the row budget must not use one native
+/// stack frame per level. The rows are planted directly, since each insert
+/// through the client scans the table.
+#[tokio::test]
+async fn cascade_delete_of_a_long_chain_does_not_recurse() {
+    const LEVELS: usize = 9_900;
+    let mut c = fm33_client(&self_ref_schema());
+    for level in 0..LEVELS {
+        let mut doc = json!({"name": "n"});
+        if level > 0 {
+            doc["parentId"] = json!(format!("n{}", level - 1));
+        }
+        let id = format!("n{level}");
+        c.docs.insert(
+            ("nodes".to_string(), id.clone()),
+            StoredRow {
+                id,
+                doc,
+                version: 1,
+                created_at: level as i64,
+                deleted_at: None,
+            },
+        );
+    }
+    c.mutate(&Mutation::new().delete("nodes", "n0").build(), None)
+        .await
+        .expect("delete the root");
+    assert!(c.docs.is_empty(), "{} rows left", c.docs.len());
+}

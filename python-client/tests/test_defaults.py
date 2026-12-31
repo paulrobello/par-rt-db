@@ -318,3 +318,55 @@ def test_change_type_to_string_writes_a_small_fraction_as_the_server_does() -> N
     )
     c.migrate_schema(list(request.directives))
     assert [doc["n"] for doc in c.run_query(Query.model_validate({"table": "docs"}))] == ["0.00001"]
+
+
+_PLAIN_RULE: dict[str, Any] = {
+    "tables": {
+        "items": {
+            "fields": {
+                "k": {
+                    "type": "union",
+                    "variants": [
+                        {"type": "literal", "value": "a"},
+                        {"type": "literal", "value": "b"},
+                    ],
+                }
+            },
+            "indexes": [],
+            "authorize": {"op": "eq", "field": "k", "value": 5},
+        }
+    }
+}
+_INDEXED_RULE: dict[str, Any] = {
+    "tables": {
+        "items": {
+            "fields": {
+                "k": {
+                    "type": "union",
+                    "variants": [
+                        {"type": "literal", "value": "a"},
+                        {"type": "literal", "value": "b"},
+                    ],
+                }
+            },
+            "indexes": [{"name": "by_k", "fields": ["k"]}],
+            "authorize": {"op": "eq", "field": "k", "value": 5},
+        }
+    }
+}
+
+
+def test_push_rechecks_authorize_when_indexes_change() -> None:
+    """r3-sql-schema-04: an index changes how the rule's value is typed."""
+    client = _new_client(Schema.model_validate(_PLAIN_RULE))
+    with pytest.raises(RtDbError, match="does not fit its fields"):
+        client.push_schema(Schema.model_validate(_INDEXED_RULE))
+
+
+def test_push_keeps_accepting_an_already_broken_rule() -> None:
+    client = InMemoryRtDbClient()
+    client._schema = Schema.model_validate(_INDEXED_RULE)
+    more = json.loads(json.dumps(_INDEXED_RULE))
+    more["tables"]["items"]["indexes"].append({"name": "by_k2", "fields": ["k"]})
+    client.push_schema(Schema.model_validate(_INDEXED_RULE))
+    client.push_schema(Schema.model_validate(more))

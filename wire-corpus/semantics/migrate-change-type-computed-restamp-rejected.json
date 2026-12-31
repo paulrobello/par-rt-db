@@ -1,0 +1,51 @@
+{
+  "name": "migrate-change-type-computed-restamp-rejected",
+  "$comment": "r3-sql-schema-13: a computed field is stamped again and must fit its new type.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "c": {
+            "type": "number"
+          }
+        },
+        "indexes": [],
+        "computed": {
+          "c": {
+            "op": "coalesce",
+            "parts": [
+              {
+                "op": "literal",
+                "value": 5
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {}
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "c",
+          "to": {
+            "type": "string"
+          },
+          "cast": "toString"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}
