@@ -20,6 +20,7 @@ use rtdb_server::error::ErrorCode;
 use rtdb_server::protocol::{ClientMessage, ScheduleWhen, ServerMessage};
 use rtdb_server::query::Query;
 use rtdb_server::schema::SchemaDef;
+use rtdb_server::txn::WriteSet;
 use sqlx::PgPool;
 
 /// Bounded wait for the first subscription snapshot. Generous relative to the
@@ -714,6 +715,95 @@ async fn owner_pushed_owner_field_change_reruns_b_subscription() -> anyhow::Resu
         .await
         .expect("B re-ran the live query for the pushed rule");
     assert_eq!(docs_len(&pushed), 1, "B applies the new ownerField");
+    cluster.shutdown().await;
+    Ok(())
+}
+
+/// A second database on the cluster, owned by A, with the items schema.
+async fn second_db(cluster: &Cluster) -> (crate::common::TestDb, String) {
+    let a = cluster.replica(ReplicaId::A);
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&a.state.pool, &name)
+        .await
+        .expect("create second database");
+    let db = crate::common::wrap_test_db(name.clone());
+    a.state
+        .realtime
+        .committers
+        .push_schema(&name, items_schema())
+        .await
+        .expect("push second schema");
+    let resp = crate::common::admin_post(
+        a.addr,
+        "/admin/mint-token",
+        serde_json::json!({ "db": name, "name": "second" }),
+    )
+    .await;
+    let body: serde_json::Value = resp.json().await.expect("mint-token body");
+    let token = body["token"].as_str().expect("token").to_string();
+    (db, token)
+}
+
+/// A shadow's re-run of one database that cannot finish must not hold back the
+/// live queries of another one.
+#[tokio::test]
+async fn a_held_fan_out_of_one_database_does_not_delay_another() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(items_schema()).await;
+    let (other, other_token) = second_db(&cluster).await;
+    let a = cluster.replica(ReplicaId::A);
+    let b = cluster.replica(ReplicaId::B);
+    let pool = a.state.pool.clone();
+    let busy = cluster.db.0.clone();
+
+    let mut ws_busy = cluster.ws(ReplicaId::B).await;
+    subscribe_and_snapshot(&mut ws_busy, "q-busy", 0).await;
+    let mut ws_other = WsClient::connect(b.addr, &other, &other_token).await;
+    subscribe_and_snapshot(&mut ws_other, "q-other", 0).await;
+
+    let table = format!("\"db_{busy}\".\"t_items\"");
+    let mut held = pool.begin().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *held)
+    .await?;
+    let write_set = WriteSet {
+        tables: ["items".to_string()].into(),
+        ..WriteSet::default()
+    };
+    rtdb_server::notify::publish_write_set(&pool, "a-third-replica", &busy, &write_set).await;
+    assert!(
+        crate::common::wait_until(HANG_WAIT, || async {
+            let (waiting,): (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = $1::regclass",
+            )
+            .bind(&table)
+            .fetch_one(&pool)
+            .await
+            .expect("read pg_locks");
+            waiting > 0
+        })
+        .await,
+        "B's re-run never reached the held table"
+    );
+
+    a.state
+        .realtime
+        .committers
+        .mutate_with_admission(
+            &other,
+            None,
+            insert_item("elsewhere"),
+            rtdb_server::auth::PrincipalCtx::bypass(),
+            None,
+        )
+        .await?;
+    let pushed = ws_query_update(&mut ws_other, "q-other", HANG_WAIT)
+        .await
+        .expect("push for the other database while one re-run is held");
+    assert_eq!(docs_len(&pushed), 1);
+
+    held.rollback().await?;
     cluster.shutdown().await;
     Ok(())
 }

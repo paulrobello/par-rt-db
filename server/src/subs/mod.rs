@@ -511,29 +511,14 @@ impl SubscriptionManager {
         self.shard_get(db).await.is_some()
     }
 
-    /// Names of databases holding at least one live subscription, sorted for
-    /// stable iteration. Used by the write-set listener's reconnect path
-    /// (ARC-205) to bound its re-fan-out to dbs that actually have subscribers.
-    /// Lock discipline matches `shard_get`/`register`: shard Arcs clone out
-    /// under the outer lock, which is dropped before any inner shard lock is
-    /// taken (a `fan_out` can hold a shard lock across re-run round-trips).
+    /// Names of the databases with a subscription shard, which includes those
+    /// whose subscriptions have all ended. Used by the write-set listener's
+    /// reconnect path (ARC-205) to bound its re-fan-out. Reads the outer map
+    /// only: a `fan_out` can hold a shard lock across re-run round-trips, and
+    /// the listener must not wait for it.
     pub(crate) async fn dbs_with_subs(&self) -> Vec<String> {
         self.sweeps.fetch_add(1, Ordering::SeqCst);
-        let shards: Vec<(String, Arc<Mutex<DbSubs>>)> = {
-            let guard = self.subs.lock().await;
-            guard
-                .iter()
-                .map(|(db, shard)| (db.clone(), shard.clone()))
-                .collect()
-        };
-        let mut out = Vec::new();
-        for (db, shard) in shards {
-            if !shard.lock().await.is_empty() {
-                out.push(db);
-            }
-        }
-        out.sort();
-        out
+        self.subs.lock().await.keys().cloned().collect()
     }
 
     /// Reserves `size` bytes of `tx`'s live-result budget for the subscription
