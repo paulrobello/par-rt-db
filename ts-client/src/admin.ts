@@ -1048,10 +1048,14 @@ export class RtDbAdminClient {
    *  on non-OK still surface as `RtDbError` via `throwFromResponse`. */
   async downloadBackup(name: string): Promise<Response> {
     const init: RequestInit = { method: "GET", headers: this.authHeaders(), ...this.creds };
-    return this.doFetch(`${this.url}/admin/backups/${encodeURIComponent(name)}`, init, async (r) => {
-      await this.requireOk(r);
-      return r;
-    });
+    return this.doFetch(
+      `${this.url}/admin/backups/${encodeURIComponent(name)}`,
+      init,
+      async (r) => {
+        await this.requireOk(r);
+        return r;
+      },
+    );
   }
 
   /** Delete a backup file (DELETE /admin/backups/{name}, 204 No Content). */
