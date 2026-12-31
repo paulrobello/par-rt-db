@@ -32,7 +32,7 @@ fn transform(bytes: &[u8], w: Option<u32>) -> Result<Vec<u8>, TransformError> {
         q: Some(90),
         format: OutFormat::Auto,
     };
-    apply(bytes, None, &params, &cfg).map(|(out, _)| out)
+    apply(bytes, &params, &cfg).map(|(out, _)| out)
 }
 
 #[test]

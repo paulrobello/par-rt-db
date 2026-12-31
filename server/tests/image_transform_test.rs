@@ -288,6 +288,19 @@ async fn transform_params_on_a_chunked_non_image_stream_it() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn transform_params_on_a_chunked_non_image_typed_as_one_stream_it() -> anyhow::Result<()> {
+    assert_streamed_original(
+        "image/png",
+        b"not an image\n",
+        "image/png",
+        "inline",
+        "?w=1",
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn transform_params_on_a_chunked_corrupt_png_stream_it() -> anyhow::Result<()> {
     assert_streamed_original(
         "image/png",
