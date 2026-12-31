@@ -940,9 +940,8 @@ sound:
   backend — contention there deadlocks a `max_connections(1)` pool and blocks
   failover. The pollers (scheduler, mutation-log cleanup, reaper, quota
   warmer) likewise run on the main pool, never the lease pool, for the same
-  reason; a poller connection that reconnects and wins the advisory lock back
-  through the `after_connect` hook would otherwise permanently block
-  failover.
+  reason: on the lease pool they would compete with the committer for its one
+  connection.
 
 #### Shutdown after a lease loss
 
