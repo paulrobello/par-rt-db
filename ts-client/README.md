@@ -778,7 +778,8 @@ callback subscription is kept and resumes after the next `connect()`.
 ## File storage
 
 Both the one-shot `RtDbHttpClient` and the reactive `RtDbClient` (delegating to
-HTTP) expose file storage; `InMemoryRtDbClient` mirrors it in memory:
+HTTP) expose file storage; `InMemoryRtDbClient` mirrors it in memory. A
+`RtDbClient` with a `ws` or `wss` url uses `http` or `https` for these calls:
 
 ```ts
 const { id } = await db.upload(bytes, "image/png");   // → { id, sha256, size, contentType }

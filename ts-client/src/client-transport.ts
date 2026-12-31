@@ -56,3 +56,8 @@ export function isThenable(value: unknown): value is Promise<unknown> {
 export function httpToWs(url: string): string {
   return url.replace(/^http/, "ws").replace(/\/+$/, "");
 }
+
+/** The HTTP form of a `ws://`/`wss://` URL; any other URL is returned as is. */
+export function wsToHttp(url: string): string {
+  return url.replace(/^ws(s?):\/\//, "http$1://");
+}

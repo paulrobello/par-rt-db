@@ -16,6 +16,7 @@ import {
   REPLAY_BURST,
   REPLAY_WINDOW_MS,
   STABLE_SESSION_MS,
+  wsToHttp,
 } from "./client-transport.js";
 import { RtDbError, type RtDbErrorCode } from "./errors.js";
 import type { TransformOpts, UploadInput } from "./http.js";
@@ -788,7 +789,7 @@ export class RtDbClient {
 
   private httpForStorage(): RtDbHttpClient {
     return new RtDbHttpClient({
-      url: this.options.url,
+      url: wsToHttp(this.options.url),
       db: this.options.db,
       token: this.token ?? "",
     });
