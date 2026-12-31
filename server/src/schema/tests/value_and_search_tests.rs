@@ -623,3 +623,19 @@ fn accepts_search_index_over_optional_text_field() {
     };
     assert!(schema.validate().is_ok());
 }
+
+// r3-sql-schema-06: a numeric literal matches by value, not by spelling.
+#[test]
+fn numeric_literal_matches_by_value() {
+    let literal = |value| FieldType::Literal { value };
+    let big = literal(serde_json::json!(100_000_000_000_000_000_i64));
+    assert!(validate_value(&big, &serde_json::json!(1e17)));
+    let five = literal(serde_json::json!(5));
+    assert!(validate_value(&five, &serde_json::json!(5.0)));
+    assert!(!validate_value(&five, &serde_json::json!(2)));
+    assert!(!validate_value(&five, &serde_json::json!("5")));
+    assert!(!validate_value(
+        &literal(serde_json::json!(true)),
+        &serde_json::json!(1)
+    ));
+}

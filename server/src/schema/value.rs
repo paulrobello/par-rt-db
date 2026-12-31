@@ -137,6 +137,17 @@ pub(crate) fn admits_string(ty: &FieldType) -> bool {
     }
 }
 
+/// Numbers match by value: the stored schema holds `1e17` as an integer, and a
+/// client may send it either way.
+fn literal_matches(expected: &serde_json::Value, value: &serde_json::Value) -> bool {
+    match (expected, value) {
+        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => {
+            par_rt_db_core::engine::cmp_numbers(a, b) == Some(std::cmp::Ordering::Equal)
+        }
+        _ => expected == value,
+    }
+}
+
 /// Validate a single value against a type (recursive; used by validate_doc and patch).
 pub fn validate_value(ty: &FieldType, value: &serde_json::Value) -> bool {
     match ty {
@@ -145,7 +156,7 @@ pub fn validate_value(ty: &FieldType, value: &serde_json::Value) -> bool {
         FieldType::Boolean => value.is_boolean(),
         FieldType::Null => value.is_null(),
         FieldType::Id { .. } => is_valid_id(value),
-        FieldType::Literal { value: expected } => value == expected,
+        FieldType::Literal { value: expected } => literal_matches(expected, value),
         FieldType::Optional { inner } => value.is_null() || validate_value(inner, value),
         FieldType::Union { variants } => variants
             .iter()
