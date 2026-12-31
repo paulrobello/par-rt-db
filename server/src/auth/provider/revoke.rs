@@ -93,10 +93,18 @@ pub(super) async fn auth_state(
         crate::auth::cookie::oauth_poll_value(&state.limits.signed_url_key, &params.state);
     let cookie_ok = crate::auth::cookie::oauth_state_cookie(&headers)
         .is_some_and(|c| bool::from(c.as_bytes().ct_eq(expected.as_bytes())));
-    if !cookie_ok && !authorize_secret_poll(state.as_ref(), &headers, &params.state).await {
-        return Json(StateResponse::Expired).into_response();
+    if !cookie_ok {
+        match authorize_secret_poll(state.as_ref(), &headers, &params.state).await {
+            Ok(true) => {}
+            Ok(false) => return Json(StateResponse::Expired).into_response(),
+            Err(err) => return err.into_response(),
+        }
     }
-    match poll_login(&state, &params.state).await {
+    let polled = match poll_login(&state, &params.state).await {
+        Ok(polled) => polled,
+        Err(err) => return err.into_response(),
+    };
+    match polled {
         PollResult::Pending => Json(StateResponse::Pending).into_response(),
         PollResult::Complete {
             token,
@@ -144,12 +152,16 @@ pub(super) async fn auth_state(
 /// One-shot semantics are untouched: a second secret-authorized poll of an
 /// already-consumed row re-authorizes but finds nothing terminal-unconsumed,
 /// answering `expired` like any other second poll.
-async fn authorize_secret_poll(state: &AppState, headers: &HeaderMap, state_token: &str) -> bool {
+async fn authorize_secret_poll(
+    state: &AppState,
+    headers: &HeaderMap,
+    state_token: &str,
+) -> Result<bool, RtDbError> {
     let Some(presented) = headers
         .get("x-rtdb-oauth-revoke-secret")
         .and_then(|v| v.to_str().ok())
     else {
-        return false;
+        return Ok(false);
     };
     let verifier: Option<Option<String>> = sqlx::query_scalar(
         "SELECT revoke_secret_verifier FROM rtdb_auth.oauth_states \
@@ -159,11 +171,13 @@ async fn authorize_secret_poll(state: &AppState, headers: &HeaderMap, state_toke
     .bind(now_ms())
     .fetch_optional(&state.pool)
     .await
-    .ok();
+    .map_err(super::poll_failed)?;
     let Some(Some(verifier)) = verifier else {
-        return false;
+        return Ok(false);
     };
-    bool::from(sha256_hex(presented).as_bytes().ct_eq(verifier.as_bytes()))
+    Ok(bool::from(
+        sha256_hex(presented).as_bytes().ct_eq(verifier.as_bytes()),
+    ))
 }
 
 /// Body of `POST /auth/state/revoke`. `revokeSecret` is required: `state`
