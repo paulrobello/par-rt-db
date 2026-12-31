@@ -1961,3 +1961,57 @@ async fn wide_plain_search_index_survives_later_pushes() {
             .unwrap_or_else(|e| panic!("{label} push: {}", e.message));
     }
 }
+
+// r3-sql-schema-05: concat_ws takes at most 100 arguments.
+#[tokio::test]
+async fn snippet_over_more_than_a_hundred_fields_is_returned() {
+    let state = test_state().await;
+    let names: Vec<String> = (0..105).map(|i| format!("f{i:03}")).collect();
+    let fields: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|n| (n.clone(), serde_json::json!({"type":"string"})))
+        .collect();
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({"tables":{"notes":{
+        "fields":fields,
+        "indexes":[{"name":"s","fields":names,"search":true}]}}}))
+    .expect("schema");
+    let (db, schema) = fresh_db_with(&state, schema).await;
+    let note: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|n| (n.clone(), serde_json::json!("kestrel")))
+        .collect();
+    execute_txn(
+        &state.pool,
+        &db,
+        &schema,
+        &Transaction {
+            steps: vec![Step::Insert {
+                table: "notes".to_string(),
+                doc: note,
+            }],
+        },
+        &PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("insert");
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table":"notes","search":{"index":"s","query":"kestrel","snippet":true}
+    }))
+    .expect("query");
+    let res = execute_query(
+        &state.pool,
+        &db,
+        &schema,
+        &q,
+        &PrincipalCtx::bypass(),
+        false,
+    )
+    .await
+    .expect("snippet search");
+    let QueryResult::Docs(docs) = res else {
+        panic!("expected docs");
+    };
+    let snippet = docs[0]["_searchSnippet"].as_str().expect("snippet");
+    assert!(snippet.contains("<mark>kestrel</mark>"), "{snippet}");
+}

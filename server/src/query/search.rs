@@ -405,7 +405,7 @@ fn snippet_column(index_def: &IndexDef, tsq: &str) -> String {
         .as_deref()
         .unwrap_or(DEFAULT_SEARCH_LANGUAGE);
     format!(
-        ", ts_headline('{lang}'::regconfig, concat_ws(' ', {src}), {tsq}, '{SNIPPET_HEADLINE_OPTS}')"
+        ", ts_headline('{lang}'::regconfig, concat_ws(' ', VARIADIC ARRAY[{src}]::text[]), {tsq}, '{SNIPPET_HEADLINE_OPTS}')"
     )
 }
 

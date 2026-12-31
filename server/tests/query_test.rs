@@ -6447,3 +6447,32 @@ async fn ordering_a_string_literal_union_with_another_kind_is_a_bad_request() ->
     assert!(docs_ids(&none).is_empty());
     Ok(())
 }
+
+// r3-sql-schema-05
+#[tokio::test]
+async fn more_than_fifty_aggregates_return_every_alias() -> anyhow::Result<()> {
+    let (pool, db, schema) = adv_db(serde_json::json!({"tables":{"a":{
+        "fields":{"g":{"type":"string"},"n":{"type":"number"}},
+        "indexes":[{"name":"by_g_n","fields":["g","n"]}]}}}))
+    .await;
+    adv_insert(&pool, &db, &schema, serde_json::json!({"g":"x","n":2})).await?;
+    let aggregates: serde_json::Map<String, serde_json::Value> = (0..51)
+        .map(|i| (format!("a{i:02}"), serde_json::json!("max")))
+        .collect();
+    for (eq, grouped) in [(vec!["x"], false), (vec![], true)] {
+        let res = adv_query(
+            &pool,
+            &db,
+            &schema,
+            serde_json::json!({"table":"a","index":"by_g_n","eq":eq,
+                "aggregate":{"aggregates":aggregates,"groupBy":grouped}}),
+        )
+        .await?;
+        let res = serde_json::to_value(&res)?;
+        let values = if grouped { &res[0]["values"] } else { &res };
+        let values = values.as_object().expect("alias map");
+        assert_eq!(values.len(), 51, "grouped={grouped}: {res}");
+        assert!(values.values().all(|v| v.as_f64() == Some(2.0)), "{res}");
+    }
+    Ok(())
+}

@@ -69,9 +69,15 @@ pub(crate) fn compile_value_expr(
         ValueExpr::Concat { parts } => {
             let compiled: Vec<String> = parts
                 .iter()
-                .map(|p| compile_value_expr(p, table, start_pos, binds))
+                .map(|p| {
+                    // `::text` writes a boolean as `eval_concat` does;
+                    // `concat` alone would write `t`/`f`.
+                    compile_value_expr(p, table, start_pos, binds)
+                        .map(|sql| format!("({sql})::text"))
+                })
                 .collect::<Result<_, _>>()?;
-            format!("concat({})", compiled.join(", "))
+            // VARIADIC: a function takes at most 100 arguments.
+            format!("concat(VARIADIC ARRAY[{}]::text[])", compiled.join(", "))
         }
         ValueExpr::Add { left, right }
         | ValueExpr::Sub { left, right }
