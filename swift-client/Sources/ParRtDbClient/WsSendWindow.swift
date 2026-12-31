@@ -118,7 +118,7 @@ extension RtDbClient {
             room.map { name in (order(Self.roomKey(name)), { self.nextPresenceFrame() }) },
             feed.map { id in (order(id), { self.nextFeedFrame(id) }) },
             deferredFrames.first.map { head in (head.order, {
-                // A ttl state that ran out while it waited is skipped.
+                // The state of a room left meanwhile is skipped.
                 self.retimed(self.deferredFrames.removeFirst().message) ?? self.nextSessionFrame(before: call)
             }) }
         ].compactMap(\.self)

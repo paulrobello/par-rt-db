@@ -241,6 +241,10 @@ state unless given one; earlier handles share it and receive its snapshots.
 Dropping a handle releases nothing, so `leave_presence` still leaves the room
 once, for every handle. `Config::heartbeat` of zero disables the heartbeat.
 
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
+
 When the server rejects the credential (a `4401` close, or an `authErr` with
 `UNAUTHORIZED` or `FORBIDDEN`), the waiting calls fail with that code (a bare
 `4401` is `UNAUTHORIZED`) and the message `authentication failed`; a call

@@ -468,6 +468,7 @@ func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) e
 	clear(c.presenceConfirmed)
 	c.presenceMu.Unlock()
 	for _, room := range rooms {
+		owed := false
 		err := c.replayWrite(ctx, s, tr, func() []byte {
 			c.presenceMu.Lock()
 			defer c.presenceMu.Unlock()
@@ -480,12 +481,13 @@ func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) e
 			if err != nil {
 				return nil
 			}
+			_, owed = c.presenceExpiry[room]
 			return frame
 		})
 		if err != nil {
 			return err
 		}
-		if c.expiring(room) {
+		if owed {
 			if err := c.replayWrite(ctx, s, tr, c.ttlFrame(room)); err != nil {
 				return err
 			}
@@ -508,15 +510,6 @@ func (c *Client) joinFrameLocked(room string, state wire.JSONValue) ([]byte, err
 		state = nil
 	}
 	return json.Marshal(wire.ClientPresence{Room: room, State: state})
-}
-
-// expiring reports a cached state with a ttl, so that a room without one takes
-// no send slot for a second frame.
-func (c *Client) expiring(room string) bool {
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	_, ok := c.presenceExpiry[room]
-	return ok
 }
 
 // ttlFrame builds what follows a join: the cached state with the time it has
@@ -621,6 +614,8 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 	if _, live := c.presenceExpiry[room]; !explicit && expiring && !live {
 		state = nil // it ran out
 	}
+	// only a join built from a state with a ttl owes a second frame
+	_, owed := c.presenceExpiry[room]
 	if err != nil {
 		c.presenceMu.Unlock()
 		return 0, err
@@ -639,7 +634,7 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 	c.presenceMu.Unlock()
 	err = c.sendFrame(ctx, frame)
 	if err == nil {
-		if c.expiring(room) {
+		if owed {
 			if err := c.sendDeferred(ctx, c.ttlFrame(room)); err != nil {
 				slog.Debug("wsclient: frame send failed", "frame", "presenceState", "err", err)
 			}
@@ -732,6 +727,7 @@ func (c *Client) releaseRoom(room string) {
 
 // resyncRoom re-sends a room's join with its current state, unless it was left.
 func (c *Client) resyncRoom(room string) {
+	owed := false
 	err := c.sendDeferred(c.ctx, func() []byte {
 		c.presenceMu.Lock()
 		defer c.presenceMu.Unlock()
@@ -743,9 +739,10 @@ func (c *Client) resyncRoom(room string) {
 		if err != nil {
 			return nil
 		}
+		_, owed = c.presenceExpiry[room]
 		return frame
 	})
-	if err == nil && c.expiring(room) {
+	if err == nil && owed {
 		err = c.sendDeferred(c.ctx, c.ttlFrame(room))
 	}
 	if err != nil {

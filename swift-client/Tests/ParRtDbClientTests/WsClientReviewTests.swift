@@ -80,7 +80,8 @@ extension WsClientTests {
             }
         } else {
             await harness.fake.enqueueClose(1001)
-            try await waitUntil("backoff") { await harness.client.status().state == .reconnecting }
+            // The state turns .reconnecting before the backoff sleep parks.
+            try await waitUntil("backoff") { harness.scheduler.parkedSleeps.contains { $0 <= 1000 } }
             harness.scheduler.advance(1000)
             try await waitUntil("redial") {
                 await frames(ofType: "auth", in: harness.fake.sent).count == 2
@@ -114,6 +115,31 @@ extension WsClientTests {
         #expect(sent.first?.contains("typing") == false)
         #expect(sent.last?.contains(#""type":"presenceState""#) == true)
         #expect(sent.last?.contains("typing") == true)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aStateThatRanOutWhileQueuedGoesAsNull() async throws {
+        var config = RtDbClientConfig()
+        config.heartbeatMs = 0
+        let harness = try await connectedClient(config: config)
+        _ = await harness.client.presence(room: "r", state: .string("start"))
+        // The auth and join frames hold two slots; the subscribes take the rest.
+        var subscriptions: [Subscription<[JSONValue]>] = []
+        for number in 1 ..< replayFramesPerWindow - 1 {
+            try await subscriptions.append(harness.client.subscribe(TableQuery("t\(number)").build()))
+        }
+        await harness.client.updatePresence(room: "r", state: .string("typing"), ttlMs: 2000)
+        #expect(await frames(ofType: "presenceState", in: harness.fake.sent).isEmpty)
+        try await waitUntil("the window wait") { harness.scheduler.parkedSleeps.contains(replayWindowMs) }
+        harness.scheduler.advance(replayWindowMs)
+        try await waitUntil("the state") {
+            await frames(ofType: "presenceState", in: harness.fake.sent).isEmpty == false
+        }
+        let sent = await harness.fake.sent.filter { $0.contains(#""type":"presenceState""#) }
+        #expect(sent.count == 1)
+        #expect(sent.first?.contains(#""state":null"#) == true)
+        #expect(sent.first?.contains("ttlMs") == false)
+        await harness.client.close()
     }
 
     @Test(.timeLimit(.minutes(1)))

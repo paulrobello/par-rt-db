@@ -464,8 +464,9 @@ class RtDbWsClient(
             }
             for (s in subList) write { subscribeFrame(s, c) }
             for (r in roomList) {
-                write { joinFrame(r, c) }
-                write { ttlFrame(r) }
+                var owed = false
+                write { joinFrame(r, c).also { owed = it != null && r.expiresAt != null } }
+                if (owed) write { ttlFrame(r) }
             }
         } catch (e: CancellationException) {
             throw e
@@ -618,7 +619,10 @@ class RtDbWsClient(
         members?.let { m -> targets.forEach { it.trySend(m) } }
         if (resync) {
             // Re-joining is idempotent server-side and makes the next broadcast a full snapshot.
-            sendLater("presence", then = { rooms[name]?.let(::ttlFrame) }) { rooms[name]?.let(::join) }
+            var owed = false
+            sendLater("presence", then = { if (owed) rooms[name]?.let(::ttlFrame) else null }) {
+                rooms[name]?.let { r -> join(r).also { owed = r.expiresAt != null } }
+            }
         }
     }
 
@@ -958,8 +962,10 @@ class RtDbWsClient(
             try {
                 // As in subscribe: a failed join send is fine while reconnecting, the replay re-sends it.
                 if (first) try {
-                    transmit { joinFrame(joined, it) }
-                    transmit { ttlFrame(joined) }
+                    // Only a join built from a state with a ttl owes a second frame.
+                    var owed = false
+                    transmit { c -> joinFrame(joined, c).also { owed = it != null && joined.expiresAt != null } }
+                    if (owed) transmit { ttlFrame(joined) }
                 } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in ch) emit(v)
             } finally {
@@ -975,9 +981,9 @@ class RtDbWsClient(
                         sendLater("leavePresence") { if (room in rooms) null else ClientMessage.LeavePresence(room) }
                     } else {
                         // This collector may have been the one still waiting to send the room's join.
-                        var rejoined = false
-                        sendLater("presence", then = { if (rejoined) ttlFrame(joined) else null }) { c ->
-                            joinFrame(joined, c).also { rejoined = it != null }
+                        var owed = false
+                        sendLater("presence", then = { if (owed) ttlFrame(joined) else null }) { c ->
+                            joinFrame(joined, c).also { owed = it != null && joined.expiresAt != null }
                         }
                     }
                 }

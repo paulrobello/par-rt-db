@@ -344,12 +344,14 @@ extension RtDbClient {
     }
 
     /// A queued ttl state has waited for the window, so its time left is read
-    /// as it goes out; nil when the room has no live one by then.
+    /// as it goes out. One that ran out still goes, as null: the server holds
+    /// the state from before it. nil when the room is gone.
     func retimed(_ message: ClientMessage) -> ClientMessage? {
-        if case let .presenceState(room, _, ttlMs) = message, ttlMs != nil {
-            return ttlFrame(room: room)
-        }
-        return message
+        guard case let .presenceState(room, _, ttlMs) = message, ttlMs != nil else { return message }
+        guard let entry = presenceRooms[room] else { return nil }
+        if let live = ttlFrame(room: room) { return live }
+        let state = entry.expiresAt == nil ? entry.state ?? .null : .null
+        return .presenceState(room: room, state: state, ttlMs: nil)
     }
 
     /// What follows a join: the cached state with the time it has left.
@@ -364,14 +366,17 @@ extension RtDbClient {
     /// `sendJoin` for a join whose slot `liveTransport` already took.
     private func sendReservedJoin(room: String, on transport: CountedTransport) async {
         guard let join = joinFrame(room: room) else { return }
+        // Only a join built from a state with a ttl owes a second frame.
+        let owed = presenceRooms[room]?.expiresAt != nil
         await sendReservedBestEffort("presence", join, on: transport)
-        await sendTtl(room: room)
+        if owed { await sendTtl(room: room) }
     }
 
     private func sendJoin(room: String) async {
         guard let join = joinFrame(room: room) else { return }
+        let owed = presenceRooms[room]?.expiresAt != nil
         await sendControl("presence", join)
-        await sendTtl(room: room)
+        if owed { await sendTtl(room: room) }
     }
 
     private func sendTtl(room: String) async {

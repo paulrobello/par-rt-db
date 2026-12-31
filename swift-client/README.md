@@ -235,6 +235,10 @@ Joined rooms replay with their freshest state on every reconnect;
 `PresenceHandle.leave()` releases only that join, and the room is left when no
 other join holds it. Stopping a handle's stream only stops listening.
 
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
+
 ```swift
 let room = await client.presence(room: "doc:1", state: .object(["mode": .string("edit")]))
 if case .members(let members) = room.current { print(members.map(\.connectionId)) }

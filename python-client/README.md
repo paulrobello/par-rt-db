@@ -294,6 +294,10 @@ that handle's join, once, and leaves the room when no other live handle holds it
 `leave_presence(room)` names only the room and releases every handle on it,
 including a join made after yours was refused.
 
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
+
 A `presenceErr` before a room's first snapshot may mean the join was refused, or
 only that an update sent right behind it was. It shows in `.error()`, the room is
 not replayed on reconnect, the next `presence()` call for it sends a new join,
