@@ -273,6 +273,45 @@ async fn quiet_table_feed_survives_a_trim_past_its_last_op() {
     assert_eq!(seqs, vec![7]);
 }
 
+/// The next frame as `(seqs, head)`.
+async fn frame(ws: &mut WsClient) -> (Vec<i64>, i64) {
+    match ws.recv_timeout(WAIT).await {
+        Some(ServerMessage::FeedEvents { ops, head, .. }) => {
+            (ops.iter().map(|o| o.seq).collect(), head)
+        }
+        other => panic!("expected feedEvents, got {other:?}"),
+    }
+}
+
+// r3-clients-12: a quiet consumer's resume cursor is the last position it was
+// told, so it must be told a newer one before the log trims past it.
+#[tokio::test]
+async fn quiet_feed_is_told_its_position_once_500_behind_the_head() {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let addr = spawn_app(state.clone()).await;
+    let _guard = crate::common::background_guard(&state);
+    let token = mint(addr, &db.0, None).await;
+    let pid = project(&state.pool, &db.0, "p1").await; // seq 1
+
+    let mut ws = WsClient::connect(addr, &db.0, &token).await;
+    ws.send(&subscribe(None, None, &["projects"])).await;
+    assert_eq!(frame(&mut ws).await, (vec![], 1), "confirmation");
+
+    // 499 behind: nothing is sent, so the next frame is the marker's.
+    items(&state.pool, &db.0, &pid, 499).await; // seq 2..=500
+    project(&state.pool, &db.0, "p2").await; // seq 501
+    assert_eq!(frame(&mut ws).await, (vec![501], 501));
+
+    items(&state.pool, &db.0, &pid, 500).await; // seq 502..=1001
+    assert_eq!(frame(&mut ws).await, (vec![], 1001));
+
+    // The position counts from the empty frame's head.
+    items(&state.pool, &db.0, &pid, 499).await; // seq 1002..=1500
+    project(&state.pool, &db.0, "p3").await; // seq 1501
+    assert_eq!(frame(&mut ws).await, (vec![1501], 1501));
+}
+
 #[tokio::test]
 async fn scope_widening_on_an_open_feed_loses_no_op() {
     let state = test_state().await;

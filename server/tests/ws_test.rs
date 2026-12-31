@@ -791,10 +791,11 @@ async fn malformed_post_auth_frame_answers_protocol_err_naming_the_field() -> an
     let mut ws = ws_connect(addr).await;
     auth(&mut ws, &token, &db).await;
 
-    // `limit` is not a query field.
+    // `limit` is not a query field. The frame names no `queryId`, so there is
+    // no one subscription to answer.
     send_json(
         &mut ws,
-        json!({"type": "subscribe", "queryId": "q", "query": {"table": "workItems", "limit": 1}}),
+        json!({"type": "subscribe", "query": {"table": "workItems", "limit": 1}}),
     )
     .await;
     let msg = recv_json(&mut ws).await;
@@ -806,6 +807,97 @@ async fn malformed_post_auth_frame_answers_protocol_err_naming_the_field() -> an
         "the message must name the frame, the field and its path, got: {message}"
     );
     expect_close_with_code(&mut ws, 4400).await;
+    Ok(())
+}
+
+/// Sends `frame` verbatim and returns the reply, then proves the same socket
+/// still answers a ping.
+async fn answered_in_place(ws: &mut WsStream, frame: &str) -> Value {
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .expect("send frame");
+    let reply = recv_json(ws).await;
+    send_json(ws, json!({"type": "ping"})).await;
+    assert_eq!(recv_json(ws).await["type"], json!("pong"), "after {frame}");
+    reply
+}
+
+// r3-clients-01: the clients resend live registrations on every session, so an
+// undecodable one that closes the socket closes every later socket too.
+#[tokio::test]
+async fn undecodable_registration_is_refused_on_its_own_id() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    for (frame, kind, id_key, reply_type) in [
+        (
+            r#"{"type":"subscribe","queryId":"a","query":{"table":"workItems","take":-1}}"#,
+            "subscribe",
+            "queryId",
+            "subscribeErr",
+        ),
+        (
+            r#"{"type":"subscribe","queryId":"b","query":{"table":"workItems","search":{"index":"i","query":"party \ud83c"}}}"#,
+            "subscribe",
+            "queryId",
+            "subscribeErr",
+        ),
+        (
+            r#"{"type":"presence","room":"r","state":{"name":"\ud83c"}}"#,
+            "presence",
+            "room",
+            "presenceErr",
+        ),
+        (
+            r#"{"type":"presenceState","room":"r","state":{"name":"\ud83c"}}"#,
+            "presenceState",
+            "room",
+            "presenceErr",
+        ),
+        (
+            r#"{"type":"feedSubscribe","feedId":"f","since":1.5}"#,
+            "feedSubscribe",
+            "feedId",
+            "feedErr",
+        ),
+    ] {
+        let msg = answered_in_place(&mut ws, frame).await;
+        assert_eq!(msg["type"], json!(reply_type), "{frame}: {msg}");
+        let sent: Value = serde_json::from_str(&frame.replace("\\ud83c", "x"))?;
+        assert_eq!(msg[id_key], sent[id_key], "{frame}");
+        assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"), "{frame}");
+        let message = msg["error"]["message"].as_str().expect("message");
+        assert!(
+            message.starts_with(&format!("malformed {kind} frame: ")),
+            "{frame}: {message}"
+        );
+    }
+    Ok(())
+}
+
+// r3-clients-02: a mutation closed with 4400 goes back to the head of the
+// client's offline queue and is replayed for ever.
+#[tokio::test]
+async fn mutate_with_a_lone_surrogate_answers_mutate_err() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+    let mut ws = ws_connect(addr).await;
+    auth(&mut ws, &token, &db).await;
+
+    let msg = answered_in_place(
+        &mut ws,
+        r#"{"type":"mutate","mutId":"m","txn":{"steps":[{"op":"insert","table":"workItems","doc":{"title":"party \ud83c"}}]}}"#,
+    )
+    .await;
+    assert_eq!(msg["type"], json!("mutateErr"), "{msg}");
+    assert_eq!(msg["mutId"], json!("m"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
     Ok(())
 }
 
@@ -1071,7 +1163,7 @@ async fn queued_replies_are_delivered_before_the_closing_error() -> anyhow::Resu
     }
     send_json(
         &mut ws,
-        json!({"type": "subscribe", "queryId": "q", "query": {"table": "workItems", "limit": 1}}),
+        json!({"type": "subscribe", "query": {"table": "workItems", "limit": 1}}),
     )
     .await;
 
@@ -2028,9 +2120,9 @@ async fn admin_stream_rejects_disallowed_origin() -> anyhow::Result<()> {
 }
 
 // Reactive aggregates over /sync: scalar and grouped subscriptions push on an
-// in-window change, stay silent on a change that doesn't move the result, a
-// bad spec is a subscribeErr that keeps the connection open, and an unknown
-// aggregate op is a malformed frame that closes the socket with 4400.
+// in-window change, stay silent on a change that doesn't move the result, and
+// a bad spec and an unknown aggregate op are both a subscribeErr that keeps
+// the connection open.
 #[tokio::test]
 async fn subscribe_aggregate_pushes_on_change_over_sync() -> anyhow::Result<()> {
     let state = test_state().await;
@@ -2161,7 +2253,7 @@ async fn subscribe_aggregate_pushes_on_change_over_sync() -> anyhow::Result<()> 
     send_json(&mut ws, json!({"type": "ping"})).await;
     assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
 
-    // (f) unknown aggregate op is a malformed frame: the socket closes with 4400.
+    // (f) unknown aggregate op fails to decode -> subscribeErr, socket stays open.
     send_json(
         &mut ws,
         json!({"type": "subscribe", "queryId": "median", "query": {
@@ -2169,16 +2261,12 @@ async fn subscribe_aggregate_pushes_on_change_over_sync() -> anyhow::Result<()> 
             "eq": [proj, "backlog"], "aggregate": {"op": "median"}}}),
     )
     .await;
-    loop {
-        match ws.next().await {
-            Some(Ok(Message::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), 4400);
-                break;
-            }
-            Some(Ok(Message::Text(_))) => continue,
-            other => panic!("expected a close frame with code 4400, got {other:?}"),
-        }
-    }
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["type"], json!("subscribeErr"), "{msg}");
+    assert_eq!(msg["queryId"], json!("median"));
+    assert_eq!(msg["error"]["code"], json!("BAD_REQUEST"));
+    send_json(&mut ws, json!({"type": "ping"})).await;
+    assert_eq!(recv_json(&mut ws).await["type"], json!("pong"));
     Ok(())
 }
 
