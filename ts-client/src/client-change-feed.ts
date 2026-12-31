@@ -132,10 +132,10 @@ export function onFeedFrame(
   const lastSeq = sameEpoch ? (sub.since ?? Number.NEGATIVE_INFINITY) : Number.NEGATIVE_INFINITY;
   const fresh = msg.ops.filter((op) => op.seq > lastSeq);
   sub.feedEpoch = msg.feedEpoch;
-  if (sub.since === undefined && msg.ops.length === 0) {
-    // Started at the head: pin the cursor so a reconnect resumes from here
-    // instead of skipping whatever committed while disconnected.
-    sub.since = msg.head;
+  if (msg.ops.length === 0) {
+    // Nothing for this feed up to `head`, so a reconnect resumes from there and
+    // a quiet feed's cursor does not fall out of the retention window.
+    sub.since = sameEpoch && sub.since !== undefined ? Math.max(sub.since, msg.head) : msg.head;
   }
   if (fresh.length > 0) {
     // A batch whose callback throws counts as delivered: the next one would move
