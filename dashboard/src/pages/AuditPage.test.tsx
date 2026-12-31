@@ -186,4 +186,39 @@ describe("AuditPage", () => {
       });
     });
   });
+
+  it("offers every op and source the server audits with", async () => {
+    render(<AuditPage />);
+    await screen.findByText("no audit entries.", {}, { timeout: 60_000 });
+    const options = (label: string) =>
+      [...(screen.getByLabelText(label) as HTMLSelectElement).options].map((o) => o.value);
+
+    expect(options("op filter")).toEqual([
+      "",
+      "insert",
+      "patch",
+      "replace",
+      "delete",
+      "upsert",
+      "purge",
+      "config",
+      "verified-email-access",
+      "anonymous-access",
+      "allowlist-add",
+      "allowlist-remove",
+      "revoke-token",
+    ]);
+    expect(options("source filter")).toEqual([
+      "",
+      "mutate",
+      "scheduled",
+      "workflow",
+      "ttl",
+      "migrate",
+      "merge",
+      "bulk",
+      "purge",
+      "admin",
+    ]);
+  }, 120_000);
 });
