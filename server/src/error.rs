@@ -318,6 +318,25 @@ fn is_index_size_limit(code: &str, routine: Option<&str>) -> bool {
         )
 }
 
+impl RtDbError {
+    /// The error of a btree `CREATE INDEX`. A `where` whose catalog row does
+    /// not fit a page is the caller's; the same SQLSTATE and routine on any
+    /// other statement is not about an index.
+    pub(crate) fn from_create_index(err: sqlx::Error, index: &str) -> Self {
+        let too_large = err
+            .as_database_error()
+            .and_then(|db| db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+            .is_some_and(|pg| {
+                pg.code() == "54000" && pg.routine() == Some("RelationGetBufferForTuple")
+            });
+        if too_large {
+            tracing::debug!(error = %err, "index predicate too large for the catalog");
+            return Self::bad_request(format!("where of index '{index}' is too large"));
+        }
+        err.into()
+    }
+}
+
 /// SQLSTATE raised when a bound string contains U+0000, which Postgres cannot
 /// store: `22021` character_not_in_repertoire (a `text` bind) and `22P05`
 /// untranslatable_character (a `jsonb` `\u0000` escape). Only client input

@@ -14,8 +14,14 @@ use crate::db::{database_exists, load_schema, validate_db_name};
 use crate::error::RtDbError;
 use crate::query::compile_filter_literal;
 use crate::schema::{
-    FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, indexed_column_type, validate_value,
+    FieldType, IndexDef, SchemaDef, SchemaDefExt, TableDef, indexed_column_type,
+    validate_filter_expr_fields, validate_value,
 };
+
+/// The text-search configuration of a search index that declares no
+/// `language`. The generated column and every query over it must name the same
+/// one, never the cluster's `default_text_search_config`.
+pub(crate) const DEFAULT_SEARCH_LANGUAGE: &str = "english";
 
 pub fn pg_table(user_table: &str) -> String {
     format!("t_{}", user_table.to_lowercase())
@@ -633,9 +639,40 @@ pub(crate) struct PushOutcome {
     pub ddl_executed: bool,
 }
 
+/// Refuses a new partial index whose `where` does not fit its fields, which
+/// would fail valid writes. An index the database already holds is skipped, so
+/// it can still re-push.
+fn reject_unfit_index_where(
+    previous: Option<&SchemaDef>,
+    schema: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (table_name, table) in &schema.tables {
+        let old = previous.and_then(|s| s.tables.get(table_name));
+        for index in &table.indexes {
+            let Some(pred) = &index.r#where else {
+                continue;
+            };
+            if old.is_some_and(|t| t.indexes.iter().any(|i| i.name == index.name)) {
+                continue;
+            }
+            compile_filter_literal(pred, table)
+                .and_then(|_| validate_filter_expr_fields(pred, table, false, false))
+                .map_err(|e| {
+                    RtDbError::bad_request(format!(
+                        "where of index '{}' on table '{table_name}' does not fit its fields: {}",
+                        index.name, e.message
+                    ))
+                })?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses an `authorize` rule that does not compile against its field types,
-/// which would fail every user's scan. A table whose rule and field types are
-/// unchanged is skipped, so a database already holding such a rule can re-push.
+/// which would fail every user's scan. An index changes how a rule compiles, so
+/// a table is skipped when its rule and fields are unchanged and either its
+/// indexes are too or the rule already failed against the previous schema: a
+/// database already holding such a rule can still re-push and add indexes.
 fn reject_unfit_authorize(
     db: &str,
     previous: Option<&SchemaDef>,
@@ -646,18 +683,28 @@ fn reject_unfit_authorize(
         email: Some("sample@example.com".to_string()),
         ..Default::default()
     };
-    for (name, table) in &schema.tables {
-        let unchanged = previous
-            .and_then(|s| s.tables.get(name))
-            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
-        if table.authorize.is_none() || unchanged {
-            continue;
-        }
+    let compile_scan = |schema: &SchemaDef, table: &str| {
         let scan = crate::query::Query {
-            table: name.clone(),
+            table: table.to_string(),
             ..Default::default()
         };
-        if let Err(e) = crate::query::compile_query(db, schema, &scan, &sample, false) {
+        crate::query::compile_query(db, schema, &scan, &sample, false).map(drop)
+    };
+    for (name, table) in &schema.tables {
+        if table.authorize.is_none() {
+            continue;
+        }
+        let skip = previous.is_some_and(|previous| {
+            previous.tables.get(name).is_some_and(|old| {
+                old.authorize == table.authorize
+                    && old.fields == table.fields
+                    && (old.indexes == table.indexes || compile_scan(previous, name).is_err())
+            })
+        });
+        if skip {
+            continue;
+        }
+        if let Err(e) = compile_scan(schema, name) {
             return Err(RtDbError::bad_request(format!(
                 "authorize on table '{name}' does not fit its fields: {}",
                 e.message
@@ -727,6 +774,7 @@ async fn prepare_push(
     if let Some(old_schema) = &previous {
         detect_destructive_changes(old_schema, &schema)?;
     }
+    reject_unfit_index_where(previous.as_ref(), &schema)?;
     reject_unfit_authorize(db, previous.as_ref(), &schema)?;
     let repaired = match &previous {
         Some(old) => number_in_int64_ttl_tables(pool, &pg_schema(db), old, &schema).await?,
@@ -1435,7 +1483,7 @@ async fn create_indexes(
             // `schema::validate_structure` and existence-checked in
             // `validate_search_languages`, so it is safe to interpolate.
             let sv_col = pg_search_col(&index.name);
-            let regconfig = index.language.as_deref().unwrap_or("english");
+            let regconfig = index.language.as_deref().unwrap_or(DEFAULT_SEARCH_LANGUAGE);
             let terms: Vec<String> = index
                 .fields
                 .iter()
@@ -1529,8 +1577,19 @@ async fn create_indexes(
             // CREATE itself remains the authoritative, race-free guarantee).
             if index.unique {
                 let grouped = cols.join(", ");
+                // The index treats NULLs as distinct, GROUP BY does not.
+                let present = cols
+                    .iter()
+                    .map(|col| format!("{col} IS NOT NULL"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let joiner = if where_sql.is_empty() {
+                    " WHERE "
+                } else {
+                    " AND "
+                };
                 let sql = format!(
-                    "SELECT {grouped} FROM \"{pg_schema_name}\".\"{table_ident}\"{where_sql} \
+                    "SELECT {grouped} FROM \"{pg_schema_name}\".\"{table_ident}\"{where_sql}{joiner}{present} \
                      GROUP BY {grouped} HAVING count(*) > 1 LIMIT 5"
                 );
                 match sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut **tx).await {
@@ -1568,7 +1627,8 @@ async fn create_indexes(
                 "CREATE {unique_kw}INDEX \"{index_ident}\" ON \"{pg_schema_name}\".\"{table_ident}\" ({index_cols}){where_sql}"
             )))
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(|e| RtDbError::from_create_index(e, &index.name))?;
         }
     }
     Ok(())

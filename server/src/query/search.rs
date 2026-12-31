@@ -12,7 +12,9 @@ use super::filter::compile_filter;
 use super::row_auth::{authorize_predicate_body, row_auth_enforced_uid, row_auth_predicate_body};
 use super::terminals::{CompiledQuery, SortCol, build_cursor_conditions, merge_doc};
 use crate::auth::PrincipalCtx;
-use crate::ddl::{pg_col, pg_schema, pg_search_col, pg_table, pg_vector_col};
+use crate::ddl::{
+    DEFAULT_SEARCH_LANGUAGE, pg_col, pg_schema, pg_search_col, pg_table, pg_vector_col,
+};
 use crate::dsl::{
     EqBind, HybridSearchQuery, Paginate, PaginatedResult, QueryResult, SearchMode, SearchQuery,
     SearchRankMode, VectorSearchQuery,
@@ -53,8 +55,8 @@ const SNIPPET_HEADLINE_OPTS: &str = "StartSel=<mark>, StopSel=</mark>, MaxWords=
 // Behavior-preserving: same peers checked, same messages emitted, same
 // first-match-wins ordering as the pre-refactor inline cascade.
 
-/// `websearch_to_tsquery` SQL fragment honoring an optional search-index
-/// `language` (a `schema::validate_structure`-checked regconfig name
+/// `websearch_to_tsquery` SQL fragment in the search index's `language`, or
+/// [`DEFAULT_SEARCH_LANGUAGE`] (a `schema::validate_structure`-checked regconfig name
 /// interpolated as a literal). The query text stays a `$ph` bind, so user
 /// input can never inject tsquery syntax or escape the regconfig literal;
 /// `websearch_to_tsquery` additionally honors quoted phrases, the bare word
@@ -63,10 +65,8 @@ const SNIPPET_HEADLINE_OPTS: &str = "StartSel=<mark>, StopSel=</mark>, MaxWords=
 /// tsquery must share a regconfig for `@@` to match correctly, so every search
 /// path builds both from the same index `language`.
 fn websearch_tsquery_sql(language: Option<&str>, ph: usize) -> String {
-    match language {
-        Some(lang) => format!("websearch_to_tsquery('{lang}'::regconfig, ${ph})"),
-        None => format!("websearch_to_tsquery(${ph})"),
-    }
+    let lang = language.unwrap_or(DEFAULT_SEARCH_LANGUAGE);
+    format!("websearch_to_tsquery('{lang}'::regconfig, ${ph})")
 }
 
 /// Full-text search terminal: matches a search index's generated tsvector
@@ -400,11 +400,13 @@ fn snippet_column(index_def: &IndexDef, tsq: &str) -> String {
         .map(|field_name| format!("\"{}\"", pg_col(field_name)))
         .collect::<Vec<_>>()
         .join(", ");
-    let cfg = match index_def.language.as_deref() {
-        Some(lang) => format!("'{lang}'::regconfig, "),
-        None => String::new(),
-    };
-    format!(", ts_headline({cfg}concat_ws(' ', {src}), {tsq}, '{SNIPPET_HEADLINE_OPTS}')")
+    let lang = index_def
+        .language
+        .as_deref()
+        .unwrap_or(DEFAULT_SEARCH_LANGUAGE);
+    format!(
+        ", ts_headline('{lang}'::regconfig, concat_ws(' ', VARIADIC ARRAY[{src}]::text[]), {tsq}, '{SNIPPET_HEADLINE_OPTS}')"
+    )
 }
 
 /// The optional client `filter`, then the per-row owner/collaborator,
@@ -1268,4 +1270,54 @@ pub(crate) async fn execute_ranked_paginated(
         docs,
         next_cursor,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // r3-sql-schema-11: the tsvector column defaults to 'english', so every
+    // query function must name it rather than follow the cluster default.
+    #[test]
+    fn an_index_without_language_queries_in_english() {
+        let table: TableDef = serde_json::from_value(serde_json::json!({
+            "fields":{"title":{"type":"string"},"e":{"type":"vector","dimensions":2}},
+            "indexes":[
+                {"name":"s","fields":["title"],"search":true},
+                {"name":"v","fields":["e"],"vector":{"dimensions":2}}]
+        }))
+        .expect("table");
+        let ctx = PrincipalCtx::bypass();
+        let sctx = CompileSearchCtx {
+            db: "d",
+            table_def: &table,
+            table_name: "a",
+            owner_field: None,
+            collaborators_field: None,
+            ctx: &ctx,
+            include_deleted: false,
+        };
+        let search: SearchQuery =
+            serde_json::from_value(serde_json::json!({"index":"s","query":"cat","snippet":true}))
+                .expect("search");
+        let sql = compile_search(&sctx, &search, None, None)
+            .expect("compile search")
+            .sql;
+        assert!(
+            sql.contains("websearch_to_tsquery('english'::regconfig, $1)"),
+            "{sql}"
+        );
+        assert!(sql.contains("ts_headline('english'::regconfig, "), "{sql}");
+        let hybrid: HybridSearchQuery =
+            serde_json::from_value(serde_json::json!({"query":"cat","vector":[1.0,0.0],"limit":5}))
+                .expect("hybrid");
+        let sql = compile_hybrid_search(&sctx, &hybrid, None)
+            .expect("compile hybrid")
+            .sql;
+        assert!(
+            sql.contains("websearch_to_tsquery('english'::regconfig, $"),
+            "{sql}"
+        );
+        assert!(!sql.contains("websearch_to_tsquery($"), "{sql}");
+    }
 }

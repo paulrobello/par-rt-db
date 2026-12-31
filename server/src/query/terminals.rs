@@ -819,7 +819,12 @@ fn compile_aggregate_terminal(
                 expr_for(*op)
             ));
         }
-        format!("jsonb_build_object({})", parts.join(", "))
+        // A function takes at most 100 arguments, and each alias is two.
+        let objects: Vec<String> = parts
+            .chunks(50)
+            .map(|chunk| format!("jsonb_build_object({})", chunk.join(", ")))
+            .collect();
+        format!("({})", objects.join(" || "))
     };
     if group_fields.is_empty() {
         return compile_aggregate_multi(values_json, filter, &pg_schema_name, &table_ident);

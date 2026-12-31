@@ -742,3 +742,171 @@ async fn re_push_of_a_schema_holding_a_large_float_is_a_no_op() {
         .expect_err("a changed literal is destructive");
     assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
 }
+
+async fn push_json(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    schema: serde_json::Value,
+) -> Result<SchemaDef, rtdb_server::error::RtDbError> {
+    let schema: SchemaDef = serde_json::from_value(schema).expect("parse schema");
+    push_schema(&state.pool, db, schema).await.map(|(s, _)| s)
+}
+
+fn partial_index_schema(field: serde_json::Value, pred: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"tables":{"t":{
+        "fields":{"k":{"type":"string"},"a":field},
+        "indexes":[{"name":"by_k","fields":["k"],"unique":true,"where":pred}]}}})
+}
+
+// r3-sql-schema-02
+#[tokio::test]
+async fn a_partial_index_where_that_does_not_fit_its_field_is_refused() {
+    let state = test_state().await;
+    let gt = serde_json::json!({"op":"gt","field":"a","value":5});
+    for field in [
+        serde_json::json!({"type":"any"}),
+        serde_json::json!({"type":"array","element":{"type":"string"}}),
+        serde_json::json!({"type":"union","variants":[
+            {"type":"literal","value":"p"},{"type":"literal","value":"q"}]}),
+    ] {
+        let db = fresh_empty_db(&state).await;
+        let err = push_json(&state, &db, partial_index_schema(field.clone(), gt.clone()))
+            .await
+            .expect_err("unfit where");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{field}: {}", err.message);
+        assert!(err.message.contains("by_k"), "{}", err.message);
+    }
+    for (field, pred) in [
+        (serde_json::json!({"type":"number"}), gt.clone()),
+        (
+            serde_json::json!({"type":"any"}),
+            serde_json::json!({"op":"eq","field":"a","value":5}),
+        ),
+    ] {
+        let db = fresh_empty_db(&state).await;
+        push_json(&state, &db, partial_index_schema(field, pred))
+            .await
+            .expect("fitting where");
+    }
+}
+
+// r3-sql-schema-02: the where is checked only when the index is new.
+#[tokio::test]
+async fn re_pushing_a_stored_unfit_partial_index_where_is_accepted() {
+    let state = test_state().await;
+    let db = fresh_empty_db(&state).await;
+    let any = serde_json::json!({"type":"any"});
+    let fit = serde_json::json!({"op":"eq","field":"a","value":5});
+    let stored = push_json(&state, &db, partial_index_schema(any, fit))
+        .await
+        .expect("push");
+    let mut stored = serde_json::to_value(&stored).expect("schema json");
+    stored["tables"]["t"]["indexes"][0]["where"]["op"] = serde_json::json!("gt");
+    store_schema(&state, &db, &stored).await;
+    push_json(&state, &db, stored).await.expect("re-push");
+}
+
+/// Plants a stored schema that a current push would refuse.
+async fn store_schema(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    schema: &serde_json::Value,
+) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{db}\".meta SET value = $1 WHERE key = 'schema'"
+    )))
+    .bind(schema)
+    .execute(&state.pool)
+    .await
+    .expect("store schema");
+}
+
+// r3-sql-schema-02: the `in` limit does not bound the catalog row.
+#[tokio::test]
+async fn a_partial_index_where_too_large_for_the_catalog_is_a_bad_request() {
+    let state = test_state().await;
+    let db = fresh_empty_db(&state).await;
+    // Random, so the catalog row stays too large after compression.
+    let values: Vec<String> = (0..1000)
+        .map(|_| format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()))
+        .collect();
+    let pred = serde_json::json!({"op":"in","field":"a","values":values});
+    let schema = partial_index_schema(serde_json::json!({"type":"string"}), pred);
+    let err = push_json(&state, &db, schema)
+        .await
+        .expect_err("oversized where");
+    assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+    assert!(err.message.contains("too large"), "{}", err.message);
+}
+
+async fn insert_t(
+    state: &std::sync::Arc<rtdb_server::AppState>,
+    db: &str,
+    schema: &SchemaDef,
+    doc: serde_json::Value,
+) {
+    rtdb_server::txn::test_support::execute_txn(
+        &state.pool,
+        db,
+        schema,
+        &rtdb_server::txn::Transaction {
+            steps: vec![rtdb_server::txn::Step::Insert {
+                table: "t".into(),
+                doc: doc.as_object().expect("object").clone(),
+            }],
+        },
+        &rtdb_server::auth::PrincipalCtx::bypass(),
+        None,
+    )
+    .await
+    .expect("insert");
+}
+
+fn optional_key_schema(indexes: serde_json::Value, soft_delete: bool) -> serde_json::Value {
+    let optional = serde_json::json!({"type":"optional","inner":{"type":"string"}});
+    serde_json::json!({"tables":{"t":{
+        "fields":{"k":{"type":"string"},"n":optional},
+        "indexes":indexes,
+        "softDelete":soft_delete}}})
+}
+
+// r3-sql-schema-08: rows lacking an indexed field do not duplicate each other.
+#[tokio::test]
+async fn a_unique_index_ignores_rows_that_lack_one_of_its_fields() {
+    let state = test_state().await;
+    let compound = serde_json::json!([{"name":"u","fields":["k","n"],"unique":true}]);
+    let partial = serde_json::json!([{"name":"u","fields":["n"],"unique":true,
+        "where":{"op":"eq","field":"k","value":"x"}}]);
+    for indexes in [compound.clone(), partial] {
+        let db = fresh_empty_db(&state).await;
+        let none = serde_json::json!([]);
+        let schema = push_json(&state, &db, optional_key_schema(none, false))
+            .await
+            .expect("push");
+        for _ in 0..2 {
+            insert_t(&state, &db, &schema, serde_json::json!({"k":"x"})).await;
+        }
+        push_json(&state, &db, optional_key_schema(indexes.clone(), false))
+            .await
+            .expect("add unique index");
+        push_json(&state, &db, optional_key_schema(indexes, true))
+            .await
+            .expect("add softDelete");
+    }
+
+    let db = fresh_empty_db(&state).await;
+    let schema = push_json(
+        &state,
+        &db,
+        optional_key_schema(serde_json::json!([]), false),
+    )
+    .await
+    .expect("push");
+    for _ in 0..2 {
+        insert_t(&state, &db, &schema, serde_json::json!({"k":"x","n":"y"})).await;
+    }
+    let err = push_json(&state, &db, optional_key_schema(compound, false))
+        .await
+        .expect_err("real duplicates");
+    assert_eq!(err.code, ErrorCode::Conflict, "{}", err.message);
+}

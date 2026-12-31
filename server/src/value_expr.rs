@@ -52,8 +52,10 @@ pub(crate) fn compile_value_expr(
                     format!("${ph}::text")
                 }
                 serde_json::Value::Number(n) => {
-                    binds.push(MigrateBind::Num(n.as_f64().unwrap_or(0.0)));
-                    format!("${ph}::numeric")
+                    // Bound as text: float8 to numeric keeps only 15 digits.
+                    let stored = par_rt_db_core::engine::stored_number(n);
+                    binds.push(MigrateBind::Text(stored.to_string()));
+                    format!("(${ph}::text)::numeric")
                 }
                 serde_json::Value::Bool(b) => {
                     binds.push(MigrateBind::Bool(*b));
@@ -69,9 +71,15 @@ pub(crate) fn compile_value_expr(
         ValueExpr::Concat { parts } => {
             let compiled: Vec<String> = parts
                 .iter()
-                .map(|p| compile_value_expr(p, table, start_pos, binds))
+                .map(|p| {
+                    // `::text` writes a boolean as `eval_concat` does;
+                    // `concat` alone would write `t`/`f`.
+                    compile_value_expr(p, table, start_pos, binds)
+                        .map(|sql| format!("({sql})::text"))
+                })
                 .collect::<Result<_, _>>()?;
-            format!("concat({})", compiled.join(", "))
+            // VARIADIC: a function takes at most 100 arguments.
+            format!("concat(VARIADIC ARRAY[{}]::text[])", compiled.join(", "))
         }
         ValueExpr::Add { left, right }
         | ValueExpr::Sub { left, right }

@@ -3091,3 +3091,80 @@ async fn change_type_refuses_to_leave_authorize_unable_to_compile() {
         drop_db(&db).await;
     }
 }
+
+/// Runs a typed `evalExpr` over one row and returns the text of what it stored.
+async fn eval_expr_text(expr: serde_json::Value) -> String {
+    let db = setup_db_with_schema(
+        r#"{"tables":{"u":{"fields":{"name":{"type":"string"},"out":{"type":"optional","inner":{"type":"any"}}},"indexes":[]}}}"#,
+    )
+    .await;
+    let id = insert_doc(&db, "u", r#"{"name":"ada"}"#).await;
+    let request: MigrateRequest = serde_json::from_value(serde_json::json!({
+        "directives":[{"op":"evalExpr","table":"u","set":"out","expr":expr}]
+    }))
+    .expect("parse migrate request");
+    let derived = plan_migration(&db.schema, &request.directives).expect("plan migration");
+    let mut tx = db.state.pool.begin().await.expect("begin tx");
+    apply_migration(&mut tx, &db.name, &request.directives, &derived, false)
+        .await
+        .expect("apply migration");
+    tx.commit().await.expect("commit");
+    let (text,): (String,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT doc->>'out' FROM \"db_{}\".\"t_u\" WHERE id = $1",
+        db.name.as_str()
+    )))
+    .bind(&id)
+    .fetch_one(&db.state.pool)
+    .await
+    .expect("stored value");
+    drop_db(&db).await;
+    text
+}
+
+fn lit(value: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"op":"literal","value":value})
+}
+
+// r3-sql-schema-07
+#[tokio::test]
+async fn eval_expr_concat_writes_booleans_as_words() {
+    let text = eval_expr_text(serde_json::json!({"op":"concat","parts":[
+        lit(serde_json::json!(true)),
+        lit(serde_json::json!("-")),
+        lit(serde_json::json!(false)),
+        lit(serde_json::json!("-")),
+        {"op":"cast","value":lit(serde_json::json!("yes")),"to":"toBoolean"},
+        lit(serde_json::json!(null)),
+    ]}))
+    .await;
+    assert_eq!(text, "true-false-true");
+}
+
+// r3-sql-schema-05: concat() takes at most 100 arguments.
+#[tokio::test]
+async fn eval_expr_concat_takes_more_than_a_hundred_parts() {
+    let mut parts = vec![lit(serde_json::json!("a")); 100];
+    parts.insert(50, lit(serde_json::json!(null)));
+    let text = eval_expr_text(serde_json::json!({"op":"concat","parts":parts})).await;
+    assert_eq!(text, "a".repeat(100));
+}
+
+// r3-sql-schema-01
+#[tokio::test]
+async fn eval_expr_keeps_every_digit_of_a_number_literal() {
+    for number in [
+        serde_json::json!(9007199254740991_i64),
+        serde_json::json!(0.30000000000000004_f64),
+        serde_json::json!(16777217.123456789_f64),
+    ] {
+        let want: f64 = number.as_f64().expect("number");
+        let alone = eval_expr_text(lit(number.clone())).await;
+        let added = eval_expr_text(serde_json::json!({
+            "op":"add","left":lit(number.clone()),"right":lit(serde_json::json!(0))
+        }))
+        .await;
+        for text in [alone, added] {
+            assert_eq!(text.parse::<f64>().expect("numeric text"), want, "{text}");
+        }
+    }
+}
