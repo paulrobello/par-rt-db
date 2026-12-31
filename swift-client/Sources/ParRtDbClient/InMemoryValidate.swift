@@ -417,17 +417,31 @@ private func validateFilterAt(
     case let .eq(field, value), let .neq(field, value):
         try checkLeafValue(field, value, table)
     case let .gt(field, value), let .gte(field, value), let .lt(field, value), let .lte(field, value):
-        guard let ty = table.fields[field], (try? indexColumnType(ty)) != nil else {
-            throw RtDbError(
-                code: .badRequest,
-                message: "field '\(field)' must be a scalar indexable type for comparison"
-            )
-        }
-        try checkLeafValue(field, value, table)
+        try checkOrderingLeaf(field, value, table)
     }
 }
 
 // swiftlint:enable cyclomatic_complexity function_body_length
+
+/// `checkLeafValue` for gt/gte/lt/lte, which also need an orderable column of
+/// the value's kind.
+private func checkOrderingLeaf(_ field: String, _ value: JSONValue, _ table: TableDef) throws {
+    guard let ty = table.fields[field], let column = try? indexColumnType(ty) else {
+        throw RtDbError(
+            code: .badRequest,
+            message: "field '\(field)' must be a scalar indexable type for comparison"
+        )
+    }
+    try checkLeafValue(field, value, table)
+    // A string literal or a union of them is a text column, which only a
+    // string can be ordered against.
+    if column.pg == .text, value.stringValue == nil {
+        throw RtDbError(
+            code: .badRequest,
+            message: "filter on field '\(field)' value kind does not match declared field type"
+        )
+    }
+}
 
 private func checkLeafValue(_ field: String, _ value: JSONValue, _ table: TableDef) throws {
     guard table.fields[field] != nil else {

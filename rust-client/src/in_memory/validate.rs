@@ -85,7 +85,13 @@ pub fn validate_value(ty: &FieldType, value: &Value) -> bool {
         FieldType::Boolean => value.is_boolean(),
         FieldType::Null => value.is_null(),
         FieldType::Id { .. } => is_hex_id(value),
-        FieldType::Literal { value: lit } => value == lit,
+        // Numbers compare by value: literal 5 accepts 5.0, as on the server.
+        FieldType::Literal { value: lit } => match (value, lit) {
+            (Value::Number(a), Value::Number(b)) => {
+                par_rt_db_core::engine::cmp_numbers(a, b) == Some(std::cmp::Ordering::Equal)
+            }
+            _ => value == lit,
+        },
         FieldType::Optional { inner } => value.is_null() || validate_value(inner, value),
         FieldType::Union { variants } => variants.iter().any(|v| validate_value(v, value)),
         FieldType::Array { element } => value
@@ -833,21 +839,34 @@ fn validate_filter_expr_fields_at(
         | FilterExpr::Gte { field, value }
         | FilterExpr::Lt { field, value }
         | FilterExpr::Lte { field, value } => {
-            if matches!(
+            let ordering = matches!(
                 expr,
                 FilterExpr::Gt { .. }
                     | FilterExpr::Gte { .. }
                     | FilterExpr::Lt { .. }
                     | FilterExpr::Lte { .. }
-            ) {
-                index_column_type(leaf_field_type(field, table)?).map_err(|_| {
-                    RtDbError::new(
-                        ErrorCode::BadRequest,
-                        format!("field '{field}' must be a scalar indexable type for comparison"),
-                    )
-                })?;
+            );
+            if !ordering {
+                return check_leaf(field, value, table);
             }
-            check_leaf(field, value, table)
+            let column = index_column_type(leaf_field_type(field, table)?).map_err(|_| {
+                RtDbError::new(
+                    ErrorCode::BadRequest,
+                    format!("field '{field}' must be a scalar indexable type for comparison"),
+                )
+            })?;
+            check_leaf(field, value, table)?;
+            // A string literal or a union of them is a text column, which
+            // only a string can be ordered against.
+            if column.pg == query::PgType::Text && !value.is_string() {
+                return Err(RtDbError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "filter on field '{field}' value kind does not match declared field type"
+                    ),
+                ));
+            }
+            Ok(())
         }
         FilterExpr::Contains { field, value } => {
             let ty = leaf_field_type(field, table)?;

@@ -88,12 +88,10 @@ private fun validateFilterExprAt(expr: FilterExpr, table: TableDef, allowRelativ
         is FilterExpr.Eq, is FilterExpr.Neq, is FilterExpr.Gt, is FilterExpr.Gte, is FilterExpr.Lt, is FilterExpr.Lte -> {
             val (field, value) = requireNotNull(leafOf(expr)) { "leafOf returned null for " + expr::class.simpleName }
             if (expr is FilterExpr.Gt || expr is FilterExpr.Gte || expr is FilterExpr.Lt || expr is FilterExpr.Lte) {
-                val ty = leafFieldType(field, table)
-                try { indexColumnType(ty) } catch (_: RtDbException) {
-                    throw badRequest("field '$field' must be a scalar indexable type for comparison")
-                }
+                checkOrderingLeaf(field, value, table)
+            } else {
+                checkLeaf(field, value, table)
             }
-            checkLeaf(field, value, table)
         }
         is FilterExpr.Contains -> {
             val ty = leafFieldType(expr.field, table)
@@ -130,6 +128,19 @@ private fun checkLeafValue(field: String, value: JsonElement, table: TableDef) {
 private fun checkLeaf(field: String, value: JsonElement, table: TableDef) {
     checkLeafValue(field, value, table)
     checkLeafKind(field, value, table)
+}
+
+/** [checkLeaf] for gt/gte/lt/lte, which also need an orderable column of the value's kind. */
+private fun checkOrderingLeaf(field: String, value: JsonElement, table: TableDef) {
+    val ty = leafFieldType(field, table)
+    val column = try { indexColumnType(ty) } catch (_: RtDbException) {
+        throw badRequest("field '$field' must be a scalar indexable type for comparison")
+    }
+    checkLeaf(field, value, table)
+    // A string literal or a union of them is a text column, which only a string can be ordered against.
+    if (column.pg == PgType.Text && strOf(value) == null) {
+        throw badRequest("filter on field '$field' value kind does not match declared field type")
+    }
 }
 
 /**

@@ -8,7 +8,9 @@ verbatim onto ``_InMemoryStoreCore`` via mixin assembly in
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any
 
 from ..errors import ErrorCode, RtDbError
@@ -136,6 +138,28 @@ else:
 class _CascadeOverBudget(RtDbError):
     """The ``CONFLICT`` of a walk that stopped at ``MAX_CASCADE_ROWS``: the one
     failure whose partial work the TTL reaper keeps."""
+
+
+def _charge_cascade_row(cascade_rows: list[int]) -> None:
+    """Count one cascaded row against :data:`MAX_CASCADE_ROWS`."""
+    if cascade_rows[0] >= _store.MAX_CASCADE_ROWS:
+        raise _CascadeOverBudget(
+            ErrorCode.CONFLICT,
+            f"onDelete cascade exceeds the limit of {_store.MAX_CASCADE_ROWS} rows",
+        )
+    cascade_rows[0] += 1
+
+
+@dataclass
+class _CascadeFrame:
+    """One row of the cascade walk: the referencing fields still to apply and the
+    children of the current ``cascade`` field still to enter."""
+
+    table: str
+    row_id: str
+    refs: Iterator[tuple[str, TableDef, str, str]]
+    child_table: str = ""
+    child_ids: Iterator[str] = dc_field(default_factory=lambda: iter(()))
 
 
 class _WritesEngine(_Core):
@@ -729,15 +753,15 @@ class _WritesEngine(_Core):
         """Delete row ``sid`` of ``table_name`` expanding the app-level
         ``onDelete`` rules (FM-33) — the port of server
         ``txn.rs::delete_row_cascade``. Not a SQL FK: the graph is declared in
-        the pushed schema and walked here, children first (recursively — a
-        child's own delete re-enters this walk), parent last.
+        the pushed schema and walked here, children first (depth first on a heap
+        stack, so a long chain never meets the recursion limit), parent last.
 
         * ``softDelete`` table (unless ``force_hard``): the row is STAMPED, not
-          removed, and the recursion stops — nothing past a stamped row is
+          removed, and the walk stops — nothing past a stamped row is
           touched, and a soft delete is never itself a cascade trigger.
         * ``restrict``: the first live child (a ``LIMIT 1`` probe server-side)
           aborts with ``CONFLICT`` naming ``child_table.field`` and the child.
-        * ``cascade``: recurse per live child; a ``softDelete`` child table
+        * ``cascade``: walk into each live child; a ``softDelete`` child table
           gets its stamp (its own delete semantics apply to every delete that
           reaches it).
         * ``setNull``: per live child, patch ``{field: None}`` — which REMOVES
@@ -747,20 +771,50 @@ class _WritesEngine(_Core):
           ``cascade_rows`` (one shared cell) is the
           :data:`MAX_CASCADE_ROWS` budget; over-budget aborts with ``CONFLICT``.
         * ``force_hard`` (the TTL reaper) physically removes rows even on
-          ``softDelete`` tables and propagates through the recursion.
+          ``softDelete`` tables and propagates through the walk.
         * ``touched`` accumulates every table written, for subscriber fan-out
           (the server's ``WriteSet.tables``).
         """
+        root = self._enter_cascade_row(table_name, sid, visited, cascade_rows, force_hard, touched)
+        stack = [] if root is None else [root]
+        while stack:
+            frame = stack[-1]
+            child_id = next(frame.child_ids, None)
+            if child_id is not None:
+                child = self._enter_cascade_row(
+                    frame.child_table, child_id, visited, cascade_rows, force_hard, touched
+                )
+                if child is not None:
+                    stack.append(child)
+                continue
+            ref = next(frame.refs, None)
+            if ref is not None:
+                self._apply_on_delete(frame, ref, cascade_rows, touched)
+                continue
+            # Parent last. A soft-deleted row only reaches here under force_hard —
+            # the stamp branch returns no frame — so this is a physical remove.
+            stack.pop()
+            if self._docs.pop((frame.table, frame.row_id), None) is None:
+                raise RtDbError(ErrorCode.NOT_FOUND, f"document '{frame.row_id}' not found")
+            touched.add(frame.table)
+
+    def _enter_cascade_row(
+        self,
+        table_name: str,
+        sid: str,
+        visited: set[tuple[str, str]],
+        cascade_rows: list[int],
+        force_hard: bool,
+        touched: set[str],
+    ) -> _CascadeFrame | None:
+        """Charge row ``sid`` against the budget and return the frame that walks
+        its references, or ``None`` when there is nothing to walk (already
+        visited, or stamped as a soft delete)."""
         table_def = self._require_table(table_name)
         if (table_name, sid) in visited:
-            return
+            return None
         visited.add((table_name, sid))
-        if cascade_rows[0] >= _store.MAX_CASCADE_ROWS:
-            raise _CascadeOverBudget(
-                ErrorCode.CONFLICT,
-                f"onDelete cascade exceeds the limit of {_store.MAX_CASCADE_ROWS} rows",
-            )
-        cascade_rows[0] += 1
+        _charge_cascade_row(cascade_rows)
 
         if table_def.soft_delete and not force_hard:
             row = self._docs.get((table_name, sid))
@@ -770,71 +824,70 @@ class _WritesEngine(_Core):
                 row, deleted_at=self._now(), version=row.version + 1
             )
             touched.add(table_name)
-            return
+            return None
 
-        # Children first: every schema table field declaring an onDelete action
-        # referencing this table (the server's deterministic BTreeMap order is
-        # not correctness-relevant; insertion order here).
-        for child_table_name, child_table_def in self._tables.items():
-            for field_name, field_type in child_table_def.fields.items():
-                action = _on_delete_ref(field_type, table_name)
-                if action is None:
-                    continue
-                if action == "restrict":
-                    hits = self._visible_child_ids(
-                        child_table_def, child_table_name, field_name, sid, limit_one=True
-                    )
-                    if hits:
-                        raise RtDbError(
-                            ErrorCode.CONFLICT,
-                            f"cannot delete '{table_name}': "
-                            f"'{child_table_name}.{field_name}' is referenced "
-                            f"by document '{hits[0]}'",
-                        )
-                elif action == "cascade":
-                    for child_id in self._visible_child_ids(
-                        child_table_def, child_table_name, field_name, sid, limit_one=False
-                    ):
-                        self._delete_row_cascade(
-                            child_table_name, child_id, visited, cascade_rows, force_hard, touched
-                        )
-                else:  # setNull
-                    for child_id in self._visible_child_ids(
-                        child_table_def, child_table_name, field_name, sid, limit_one=False
-                    ):
-                        if cascade_rows[0] >= _store.MAX_CASCADE_ROWS:
-                            raise _CascadeOverBudget(
-                                ErrorCode.CONFLICT,
-                                f"onDelete cascade exceeds the limit of "
-                                f"{_store.MAX_CASCADE_ROWS} rows",
-                            )
-                        cascade_rows[0] += 1
-                        # `{field: None}` on the optional id REMOVES the key
-                        # (apply_patch's unset semantics) and bumps version.
-                        # Written as a fresh row (not _do_patch/_do_update, which
-                        # mutate in place) so a later cascade failure rolls the
-                        # null back with the txn snapshot — every cascade write
-                        # is snapshot-rollback-safe. FM-36: the CHILD table's
-                        # updatedAtField joins the null patch (server
-                        # `delete_row_cascade`) — setNull is a version-bumping
-                        # write, so the child restamps.
-                        child_row = self._docs[(child_table_name, child_id)]
-                        merged = apply_patch(
-                            child_table_def,
-                            child_row.doc,
-                            _stamp_updated_at(child_table_def, {field_name: None}, self._now()),
-                            now=self._now(),
-                        )
-                        self._docs[(child_table_name, child_id)] = replace(
-                            child_row, doc=merged, version=child_row.version + 1
-                        )
-                        touched.add(child_table_name)
+        # Every schema table field declaring an onDelete action referencing this
+        # table (the server's deterministic BTreeMap order is not
+        # correctness-relevant; insertion order here).
+        refs = [
+            (child_table_name, child_table_def, field_name, action)
+            for child_table_name, child_table_def in self._tables.items()
+            for field_name, field_type in child_table_def.fields.items()
+            if (action := _on_delete_ref(field_type, table_name)) is not None
+        ]
+        return _CascadeFrame(table_name, sid, iter(refs))
 
-        # Parent last. A soft-deleted row only reaches here under force_hard —
-        # the stamp branch above returns first — so this is a physical remove.
-        if self._docs.pop((table_name, sid), None) is None:
-            raise RtDbError(ErrorCode.NOT_FOUND, f"document '{sid}' not found")
-        touched.add(table_name)
+    def _apply_on_delete(
+        self,
+        frame: _CascadeFrame,
+        ref: tuple[str, TableDef, str, str],
+        cascade_rows: list[int],
+        touched: set[str],
+    ) -> None:
+        """Apply one referencing field's ``onDelete`` action to ``frame``'s row.
+        ``cascade`` only queues the children; the caller walks them."""
+        child_table_name, child_table_def, field_name, action = ref
+        hits = self._visible_child_ids(
+            child_table_def,
+            child_table_name,
+            field_name,
+            frame.row_id,
+            limit_one=action == "restrict",
+        )
+        if action == "restrict":
+            if hits:
+                raise RtDbError(
+                    ErrorCode.CONFLICT,
+                    f"cannot delete '{frame.table}': "
+                    f"'{child_table_name}.{field_name}' is referenced "
+                    f"by document '{hits[0]}'",
+                )
+        elif action == "cascade":
+            frame.child_table = child_table_name
+            frame.child_ids = iter(hits)
+        else:  # setNull
+            for child_id in hits:
+                _charge_cascade_row(cascade_rows)
+                # `{field: None}` on the optional id REMOVES the key
+                # (apply_patch's unset semantics) and bumps version.
+                # Written as a fresh row (not _do_patch/_do_update, which
+                # mutate in place) so a later cascade failure rolls the
+                # null back with the txn snapshot — every cascade write
+                # is snapshot-rollback-safe. FM-36: the CHILD table's
+                # updatedAtField joins the null patch (server
+                # `delete_row_cascade`) — setNull is a version-bumping
+                # write, so the child restamps.
+                child_row = self._docs[(child_table_name, child_id)]
+                merged = apply_patch(
+                    child_table_def,
+                    child_row.doc,
+                    _stamp_updated_at(child_table_def, {field_name: None}, self._now()),
+                    now=self._now(),
+                )
+                self._docs[(child_table_name, child_id)] = replace(
+                    child_row, doc=merged, version=child_row.version + 1
+                )
+                touched.add(child_table_name)
 
     def _visible_child_ids(
         self,

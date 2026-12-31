@@ -167,7 +167,7 @@ private fun aggregateGrouped(ap: AggregatePlan, filtered: List<StoredRow>, evalu
         val keys = ap.groupFields.mapIndexed { i, f ->
             normalizeGroupKey(ap.groupPgs[i], row.doc[f] ?: JsonNull)
         }
-        val key = keys.joinToString("\u001f", postfix = "\u001f") { canonical(it) }
+        val key = keys.indices.joinToString("\u001f", postfix = "\u001f") { valueKey(ap.groupPgs[it], keys[it]) }
         val g = index.getOrPut(key) { GroupEntry(keys).also { groups += it } }
         g.rows += row
     }

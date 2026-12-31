@@ -638,6 +638,15 @@ def _dedupe_key(v: Any) -> str:
     return json.dumps(v, sort_keys=True, separators=(",", ":"))
 
 
+def _number_key(pg: _PgType, value: Any) -> Any:
+    """The distinct/group key form of a value: a number column is ``float8`` on
+    the server, where ``2`` and ``2.0`` (and ``-0`` and ``0``) are one value.
+    Only the key is normalized; the emitted value stays the first one seen."""
+    if pg == _NUMBER and isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value) + 0.0
+    return value
+
+
 def _int64_group_key(pg: _PgType, value: Any) -> Any:
     """RT-105: a grouped key over an int64 index column is a decimal STRING on
     the wire (the server projects the group column through ``::text``), in both
@@ -1616,7 +1625,7 @@ class _QueryEngine(_Core):
             # DISTINCT.
             if field_pg == _INT64 and v is not None and not isinstance(v, str):
                 v = str(v)
-            key = _dedupe_key(v)
+            key = _dedupe_key(_number_key(field_pg, v))
             if key not in seen:
                 seen.add(key)
                 distinct_values.append(v)
@@ -1731,7 +1740,9 @@ class _QueryEngine(_Core):
                         _int64_group_key(p, row.doc.get(f))
                         for f, p in zip(group_fields, group_pgs, strict=True)
                     ]
-                    key = _dedupe_key(keys)
+                    key = _dedupe_key(
+                        [_number_key(p, k) for p, k in zip(group_pgs, keys, strict=True)]
+                    )
                     if key not in grouped:
                         grouped[key] = (keys, [])
                     grouped[key][1].append(row)
@@ -1812,7 +1823,7 @@ class _QueryEngine(_Core):
                 # server's GROUP BY includes the SQL NULL group; the sort
                 # below places it last, matching Postgres NULLS LAST).
                 k = _int64_group_key(group_pg, row.doc.get(group_field))
-                key = _dedupe_key(k)
+                key = _dedupe_key(_number_key(group_pg, k))
                 i = group_index.get(key)
                 if i is None:
                     i = len(groups)

@@ -1327,8 +1327,7 @@ private func executeDistinctTerminal(
         if fieldIsInt64 {
             value = int64DistinctValue(value)
         }
-        if !seen.contains(value) {
-            seen.insert(value)
+        if seen.insert(numberKey(fieldPg, value)).inserted {
             values.append(value)
         }
     }
@@ -1510,7 +1509,7 @@ private func executeAggregateTerminal(
             let keys = zip(groupFields, groupPgs).map { field, pg in
                 normalizeGroupKey(pg, row.doc[field] ?? .null)
             }
-            let key = keys.map(String.init(describing:)).joined(separator: "\u{1f}")
+            let key = zip(groupPgs, keys).map { String(describing: numberKey($0, $1)) }.joined(separator: "\u{1f}")
             if let index = groupIndex[key] {
                 groups[index].rows.append(row)
             } else {
@@ -1551,6 +1550,22 @@ private func executeAggregateTerminal(
 }
 
 // swiftlint:enable cyclomatic_complexity function_body_length
+
+/// The distinct/group key form of a value: a number column is float8 on the
+/// server, where 2 and 2.0 (and -0 and 0) are one value. Only the key is
+/// normalized; the emitted value stays the first one seen.
+func numberKey(_ pg: PgType, _ value: JSONValue) -> JSONValue {
+    guard pg == .number else {
+        return value
+    }
+    if case let .int(number) = value {
+        return .double(Double(number))
+    }
+    if case let .double(number) = value {
+        return .double(number + 0.0)
+    }
+    return value
+}
 
 /// RT-105: a grouped key over an int64 index column is a decimal STRING on the wire
 /// (the server projects the group column through `::text`), in both the legacy

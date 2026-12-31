@@ -734,3 +734,35 @@ func TestScheduleAfterMsSaturatesInsteadOfWrapping(t *testing.T) {
 		t.Fatalf("dueAt: %d", due)
 	}
 }
+
+// A chain under the cascade row budget deletes from its root, however deep.
+func TestDeletingTheRootOfALongChainRemovesEveryLevel(t *testing.T) {
+	s := NewStore()
+	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
+		b.Table("nodes", func(tb *dsl.TableBuilder) {
+			tb.Field("parent", dsl.Optional(dsl.IdRefWithOnDelete("nodes", dsl.OnDeleteCascade))).
+				Index("by_parent", "parent")
+		})
+	})); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	table := s.SchemaSnapshot().Tables["nodes"]
+	ids := make([]string, 9900)
+	for i := range ids {
+		var kv []any
+		if i > 0 {
+			kv = []any{"parent", ids[i-1]}
+		}
+		id, err := doInsert(s, "nodes", table, docObj(kv...))
+		if err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+		ids[i] = id
+	}
+	if _, err := ApplyTxn(s, wire.Transaction{Steps: []wire.Step{wire.StepDelete{Table: "nodes", ID: ids[0]}}}, "chain"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if left := len(s.docs); left != 0 {
+		t.Fatalf("rows left: %d", left)
+	}
+}

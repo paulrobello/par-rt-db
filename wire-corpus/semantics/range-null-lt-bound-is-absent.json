@@ -1,0 +1,11 @@
+{
+  "name": "range-null-lt-bound-is-absent",
+  "$comment": "A null lt bound decodes as absent on the server, so it neither is a range nor collides with lte.",
+  "schema": {"tables": {"t": {"fields": {"n": {"type": "number"}, "v": {"type": "number"}}, "indexes": [{"name": "by_n", "fields": ["n", "v"]}]}}},
+  "seed": [
+    { "n": 1, "v": 1 },
+    { "n": 2, "v": 2 }
+  ],
+  "op": { "query": {"table": "t", "index": "by_n", "lt": null, "lte": 1, "distinct": true} },
+  "expect": [1]
+}

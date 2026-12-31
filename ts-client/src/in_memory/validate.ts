@@ -304,14 +304,25 @@ function validateFilterAt(
       return;
     default:
       if (["gt", "gte", "lt", "lte"].includes(node.op)) {
+        let column: IndexedType;
         try {
-          indexColumnType(table.fields[node.field]);
+          column = indexColumnType(table.fields[node.field]);
         } catch {
           throw new RtDbError(
             "BAD_REQUEST",
             `field '${node.field}' must be a scalar indexable type for comparison`,
           );
         }
+        checkLeafValue(node.field, node.value, table);
+        // A string literal or a union of them is a text column, which only a
+        // string can be ordered against.
+        if (column.pg === "text" && typeof node.value !== "string") {
+          throw new RtDbError(
+            "BAD_REQUEST",
+            `filter on field '${node.field}' value kind does not match declared field type`,
+          );
+        }
+        return;
       }
       checkLeafValue(node.field, node.value, table);
   }

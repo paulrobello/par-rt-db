@@ -537,3 +537,23 @@ func TestFilterHoldsAtMost60000ValuesInTotal(t *testing.T) {
 		t.Fatalf("over the cap: %v", err)
 	}
 }
+
+// An int64 field's two spellings, 42 and "42", make one group. Inserts refuse
+// the number spelling, so the rows are built directly.
+func TestAggregateGroupedKeysInt64ByValue(t *testing.T) {
+	ap := &aggregatePlan{groupFields: []string{"n"}, groupPgs: []PgType{PgInt64}, ops: []aggregateOpAlias{{alias: "count", op: wire.AggCount}}}
+	rows := []*StoredRow{
+		{Doc: wire.Object{"n": wire.Number("42")}},
+		{Doc: wire.Object{"n": wire.String("42")}},
+	}
+	got, err := aggregateGrouped(ap, rows, func(group []*StoredRow, _ wire.AggregateOp) (wire.JSONValue, error) {
+		return wire.Number(formatI64(int64(len(group)))), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"keys":["42"],"values":{"count":2}}]`
+	if canonical(got) != want {
+		t.Fatalf("got %s, want %s", canonical(got), want)
+	}
+}

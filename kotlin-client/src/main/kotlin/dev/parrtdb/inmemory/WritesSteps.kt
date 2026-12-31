@@ -110,10 +110,29 @@ internal fun executeUpsert(s: Store, t: Step.Upsert): StepOut {
     return StepOut(StepResult(id = id, inserted = true), listOf(t.table))
 }
 
+/** One referencing field of the table being deleted from. */
+private class OnDeleteRef(val childTable: String, val childDef: TableDef, val fieldName: String, val action: OnDeleteAction)
+
+/** One row of the cascade walk: the references still to apply and the current reference's children still to enter. */
+private class CascadeFrame(val key: RowKey, val refs: Iterator<OnDeleteRef>) {
+    var childTable: String = ""
+    var childIds: Iterator<String> = emptyList<String>().iterator()
+}
+
+/** The state one cascade walk shares between its rows. */
+private class CascadeWalk(
+    val s: Store,
+    val visited: MutableSet<RowKey>,
+    val budget: CascadeBudget,
+    val forceHard: Boolean,
+    val touched: MutableList<String>,
+)
+
 /**
  * Deletes one row expanding the app-level onDelete rules: children first (restrict conflicts,
- * cascade recurses, setNull patches), parent last. SoftDelete tables stamp and stop unless
- * [forceHard]; [visited] guards cycles and [budget] is the shared row budget.
+ * cascade walks, setNull patches), parent last. SoftDelete tables stamp and stop unless
+ * [forceHard]; [visited] guards cycles and [budget] is the shared row budget. The walk keeps its
+ * stack on the heap, so a long chain never overflows the thread stack.
  */
 internal fun deleteRowCascade(
     s: Store,
@@ -124,54 +143,74 @@ internal fun deleteRowCascade(
     forceHard: Boolean,
     touched: MutableList<String>,
 ) {
-    val tableDef = requireTable(s, tableName)
-    val key = RowKey(tableName, id)
-    if (!visited.add(key)) return
+    val walk = CascadeWalk(s, visited, budget, forceHard, touched)
+    val stack = ArrayDeque<CascadeFrame>()
+    enterCascadeRow(walk, tableName, id)?.let(stack::addLast)
+    while (stack.isNotEmpty()) {
+        val frame = stack.last()
+        if (frame.childIds.hasNext()) {
+            enterCascadeRow(walk, frame.childTable, frame.childIds.next())?.let(stack::addLast)
+        } else if (frame.refs.hasNext()) {
+            applyOnDelete(walk, frame, frame.refs.next())
+        } else {
+            stack.removeLast()
+            if (s.docs.remove(frame.key) == null) throw notFound("document '${frame.key.id}' not found")
+            touched += frame.key.table
+        }
+    }
+}
+
+private fun chargeCascadeRow(budget: CascadeBudget) {
     if (budget.rows >= MAX_CASCADE_ROWS) throw CascadeBudgetExceeded()
     budget.rows++
-    if (tableDef.softDelete && !forceHard) {
-        doSoftDelete(s, tableName, id)
-        touched += tableName
-        return
+}
+
+/** Charges one row and returns the frame walking its references; null when visited or soft-deleted. */
+private fun enterCascadeRow(walk: CascadeWalk, tableName: String, id: String): CascadeFrame? {
+    val tableDef = requireTable(walk.s, tableName)
+    val key = RowKey(tableName, id)
+    if (!walk.visited.add(key)) return null
+    chargeCascadeRow(walk.budget)
+    if (tableDef.softDelete && !walk.forceHard) {
+        doSoftDelete(walk.s, tableName, id)
+        walk.touched += tableName
+        return null
     }
-    val schema = s.schema ?: throw RtDbException(ErrorCode.INTERNAL, "schema not pushed")
-    class Plan(val childTable: String, val childDef: TableDef, val fieldName: String, val action: OnDeleteAction)
-    val plan = ArrayList<Plan>()
+    val schema = walk.s.schema ?: throw RtDbException(ErrorCode.INTERNAL, "schema not pushed")
+    val refs = ArrayList<OnDeleteRef>()
     for (childTable in schema.tables.keys.sorted()) {
         val childDef = schema.tables.getValue(childTable)
         for ((fieldName, fieldTy) in childDef.fields) {
             val action = onDeleteRef(fieldTy, tableName) ?: continue
-            plan += Plan(childTable, childDef, fieldName, action)
+            refs += OnDeleteRef(childTable, childDef, fieldName, action)
         }
     }
-    for (p in plan) {
-        when (p.action) {
-            OnDeleteAction.Restrict -> {
-                val hits = visibleChildIds(s, p.childTable, p.fieldName, id, true)
-                if (hits.isNotEmpty()) {
-                    throw RtDbException(
-                        ErrorCode.CONFLICT,
-                        "cannot delete '$tableName': '${p.childTable}.${p.fieldName}' is referenced by document '${hits[0]}'",
-                    )
-                }
+    return CascadeFrame(key, refs.iterator())
+}
+
+/** Applies one reference's action to the frame's row; a cascade only queues the children. */
+private fun applyOnDelete(walk: CascadeWalk, frame: CascadeFrame, ref: OnDeleteRef) {
+    val limitOne = ref.action == OnDeleteAction.Restrict
+    val hits = visibleChildIds(walk.s, ref.childTable, ref.fieldName, frame.key.id, limitOne)
+    when (ref.action) {
+        OnDeleteAction.Restrict ->
+            if (hits.isNotEmpty()) {
+                throw RtDbException(
+                    ErrorCode.CONFLICT,
+                    "cannot delete '${frame.key.table}': '${ref.childTable}.${ref.fieldName}' is referenced by document '${hits[0]}'",
+                )
             }
-            OnDeleteAction.Cascade ->
-                for (childId in visibleChildIds(s, p.childTable, p.fieldName, id, false)) {
-                    deleteRowCascade(s, p.childTable, childId, visited, budget, forceHard, touched)
-                }
-            OnDeleteAction.SetNull ->
-                for (childId in visibleChildIds(s, p.childTable, p.fieldName, id, false)) {
-                    if (budget.rows >= MAX_CASCADE_ROWS) {
-                        throw CascadeBudgetExceeded()
-                    }
-                    budget.rows++
-                    doPatch(s, p.childDef, p.childTable, childId, JsonObject(mapOf(p.fieldName to JsonNull)))
-                    touched += p.childTable
-                }
+        OnDeleteAction.Cascade -> {
+            frame.childTable = ref.childTable
+            frame.childIds = hits.iterator()
         }
+        OnDeleteAction.SetNull ->
+            for (childId in hits) {
+                chargeCascadeRow(walk.budget)
+                doPatch(walk.s, ref.childDef, ref.childTable, childId, JsonObject(mapOf(ref.fieldName to JsonNull)))
+                walk.touched += ref.childTable
+            }
     }
-    if (s.docs.remove(key) == null) throw notFound("document '$id' not found")
-    touched += tableName
 }
 
 /** Live child rows referencing [parentId], ids ascending; [limitOne] probes a single hit, otherwise capped at the cascade budget plus one. */

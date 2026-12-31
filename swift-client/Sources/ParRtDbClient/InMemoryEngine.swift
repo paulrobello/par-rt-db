@@ -140,12 +140,36 @@ private final class EngineSubscription {
     }
 }
 
+/// One referencing field of the table being deleted from.
+private struct OnDeleteReference {
+    let childTable: String
+    let childDef: TableDef
+    let field: String
+    let action: OnDeleteAction
+}
+
+/// One row of the cascade walk: the references still to apply and the current
+/// reference's children still to enter, both consumed with `popLast()`.
+private final class CascadeFrame {
+    let table: String
+    let id: String
+    var references: [OnDeleteReference]
+    var childTable = ""
+    var childIds: [String] = []
+
+    init(table: String, id: String, references: [OnDeleteReference]) {
+        self.table = table
+        self.id = id
+        self.references = references
+    }
+}
+
 /// In-memory par-rt-db engine for tests (store.ts `InMemoryRtDbClient`). No
 /// network, no Postgres; mirrors server DSL/step-result/system-field
 /// semantics. Not Sendable — synchronous test infrastructure driven from one
 /// context, exactly like the TS original.
 public final class InMemoryRtDbClient: MigrationStore {
-    private let nowFn: @Sendable () -> Int64
+    let nowFn: @Sendable () -> Int64
     private let randomFn: @Sendable () -> Double
     var schema: SchemaDef?
     var tables: [String: RowStore] = [:]
@@ -1549,22 +1573,38 @@ public final class InMemoryRtDbClient: MigrationStore {
         row.version += 1
     }
 
-    // swiftlint:disable cyclomatic_complexity function_body_length
     /// Hard delete with `onDelete` expansion — a port of server
     /// `txn::delete_row_cascade` (store.ts `deleteRowCascade`).
     /// Children-first-parent-last: `restrict` throws a Conflict naming
     /// `table.field` while a LIVE child references the row, `cascade`
-    /// recurses (stamping when the CHILD table is softDelete), and `setNull`
-    /// removes the child's field key. A softDelete PARENT row stamps instead
-    /// of deleting unless `forceHard` (the TTL reaper always hard-deletes).
+    /// walks the children (stamping when the CHILD table is softDelete), and
+    /// `setNull` removes the child's field key. A softDelete PARENT row stamps
+    /// instead of deleting unless `forceHard` (the TTL reaper always
+    /// hard-deletes). The walk keeps its stack on the heap, so a long chain
+    /// never overflows the thread stack.
     private func deleteRowCascade(
         _ tableName: String, _ id: String, _ context: CascadeContext, forceHard: Bool
     ) throws {
-        let key = "\(tableName) \(id)"
-        if context.visited.contains(key) {
-            return
+        var stack: [CascadeFrame] = []
+        if let root = try enterCascadeRow(tableName, id, context, forceHard: forceHard) {
+            stack.append(root)
         }
-        context.visited.insert(key)
+        while let frame = stack.last {
+            if let childId = frame.childIds.popLast() {
+                if let child = try enterCascadeRow(frame.childTable, childId, context, forceHard: forceHard) {
+                    stack.append(child)
+                }
+            } else if let reference = frame.references.popLast() {
+                try applyOnDelete(reference, frame, context)
+            } else {
+                // Parent last.
+                stack.removeLast()
+                rowStore(frame.table).rows.removeValue(forKey: frame.id)
+            }
+        }
+    }
+
+    private func chargeCascadeRow(_ context: CascadeContext) throws {
         if context.rows >= InMemoryLimits.maxCascadeRows {
             context.overBudget = true
             throw RtDbError(
@@ -1573,6 +1613,19 @@ public final class InMemoryRtDbClient: MigrationStore {
             )
         }
         context.rows += 1
+    }
+
+    /// Charges one row and returns the frame walking its references, or nil when
+    /// it was already visited or is stamped as a soft delete.
+    private func enterCascadeRow(
+        _ tableName: String, _ id: String, _ context: CascadeContext, forceHard: Bool
+    ) throws -> CascadeFrame? {
+        let key = "\(tableName) \(id)"
+        if context.visited.contains(key) {
+            return nil
+        }
+        context.visited.insert(key)
+        try chargeCascadeRow(context)
         context.touched.insert(tableName)
 
         let schema = try requireSchema()
@@ -1588,62 +1641,63 @@ public final class InMemoryRtDbClient: MigrationStore {
         if tableDef.softDelete, !forceHard {
             row.deletedAt = nowFn()
             row.version += 1
-            return
+            return nil
         }
 
+        var references: [OnDeleteReference] = []
         for childTableName in schema.tables.keys.sorted() {
             let childTableDef = schema.tables[childTableName]!
             for (fieldName, fieldTy) in childTableDef.fields {
                 guard let action = onDeleteRef(fieldTy, tableName) else { continue }
-                let childIds = visibleChildIds(childTableName, fieldName, id)
-                if action == .restrict {
-                    if let first = childIds.first {
-                        throw RtDbError(
-                            code: .conflict,
-                            message: "cannot delete '\(tableName)': '\(childTableName)."
-                                + "\(fieldName)' is referenced by document '\(first)'"
-                        )
-                    }
-                } else if action == .cascade {
-                    for childId in childIds {
-                        try deleteRowCascade(childTableName, childId, context, forceHard: forceHard)
-                    }
-                } else {
-                    // setNull: remove the child's field key (a null-on-optional
-                    // patch) and bump its version — one budget slot per child.
-                    // The patch payload carries the CHILD table's updatedAt
-                    // stamp when it declares one.
-                    for childId in childIds {
-                        if context.rows >= InMemoryLimits.maxCascadeRows {
-                            context.overBudget = true
-                            throw RtDbError(
-                                code: .conflict,
-                                message: "onDelete cascade exceeds the limit of "
-                                    + "\(InMemoryLimits.maxCascadeRows) rows"
-                            )
-                        }
-                        context.rows += 1
-                        guard let childRow = rowStore(childTableName).rows[childId] else {
-                            continue // visibleChildIds returns only live rows
-                        }
-                        let stamped = stampUpdatedAt(
-                            childTableDef, [fieldName: .null], nowFn()
-                        )
-                        let merged = try applyPatch(
-                            childTableDef, childRow.doc, stamped, now: nowFn()
-                        )
-                        try doUpdate(childTableName, childTableDef, childRow, merged)
-                        context.touched.insert(childTableName)
-                    }
-                }
+                references.append(OnDeleteReference(
+                    childTable: childTableName, childDef: childTableDef, field: fieldName, action: action
+                ))
             }
         }
-
-        // Parent last.
-        rowStore(tableName).rows.removeValue(forKey: id)
+        // Reversed so that popLast() yields them in declaration order.
+        return CascadeFrame(table: tableName, id: id, references: references.reversed())
     }
 
-    // swiftlint:enable cyclomatic_complexity function_body_length
+    /// Applies one reference's action to the frame's row; a cascade only queues
+    /// the children.
+    private func applyOnDelete(
+        _ reference: OnDeleteReference, _ frame: CascadeFrame, _ context: CascadeContext
+    ) throws {
+        let childIds = visibleChildIds(reference.childTable, reference.field, frame.id)
+        if reference.action == .restrict {
+            if let first = childIds.first {
+                throw RtDbError(
+                    code: .conflict,
+                    message: "cannot delete '\(frame.table)': '\(reference.childTable)."
+                        + "\(reference.field)' is referenced by document '\(first)'"
+                )
+            }
+        } else if reference.action == .cascade {
+            frame.childTable = reference.childTable
+            // Reversed so that popLast() yields them in visibleChildIds order.
+            frame.childIds = childIds.reversed()
+        } else {
+            for childId in childIds {
+                try setNullChild(reference, childId, context)
+            }
+        }
+    }
+
+    /// setNull: remove the child's field key (a null-on-optional patch) and bump
+    /// its version — one budget slot per child. The patch payload carries the
+    /// CHILD table's updatedAt stamp when it declares one.
+    private func setNullChild(
+        _ reference: OnDeleteReference, _ childId: String, _ context: CascadeContext
+    ) throws {
+        try chargeCascadeRow(context)
+        guard let childRow = rowStore(reference.childTable).rows[childId] else {
+            return // visibleChildIds returns only live rows
+        }
+        let stamped = stampUpdatedAt(reference.childDef, [reference.field: .null], nowFn())
+        let merged = try applyPatch(reference.childDef, childRow.doc, stamped, now: nowFn())
+        try doUpdate(reference.childTable, reference.childDef, childRow, merged)
+        context.touched.insert(reference.childTable)
+    }
 
     /// LIVE child rows whose `fieldName` references `parentId` (store.ts
     /// `visibleChildIds`): a soft-deleted child is invisible to every action.

@@ -434,3 +434,12 @@ fn validate_doc_accepts_vector_component_at_3e38() {
     let good = json!({"s": "ok", "v": [1.0, 2.0, 3.0e38]});
     validate_doc(d_table(&schema), &good).expect("3.0e38 is inside the float4 range");
 }
+
+#[test]
+fn a_number_literal_compares_by_value() {
+    let literal = FieldType::Literal { value: json!(5) };
+    assert!(validate_value(&literal, &json!(5.0)));
+    assert!(!validate_value(&literal, &json!(2)));
+    let one = FieldType::Literal { value: json!(1) };
+    assert!(!validate_value(&one, &json!(true)));
+}
