@@ -727,12 +727,7 @@ async fn second_db(cluster: &Cluster) -> (crate::common::TestDb, String) {
         .await
         .expect("create second database");
     let db = crate::common::wrap_test_db(name.clone());
-    a.state
-        .realtime
-        .committers
-        .push_schema(&name, items_schema())
-        .await
-        .expect("push second schema");
+    crate::common::cluster::push_schema(a, &name, items_schema()).await;
     let resp = crate::common::admin_post(
         a.addr,
         "/admin/mint-token",

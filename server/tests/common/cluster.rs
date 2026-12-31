@@ -109,16 +109,7 @@ impl Cluster {
         let cluster = Self::two_bare(a_opts, b_opts).await;
 
         // A's push takes the lease (A becomes owner).
-        cluster
-            .a
-            .as_ref()
-            .unwrap()
-            .state
-            .realtime
-            .committers
-            .push_schema(&cluster.db, schema)
-            .await
-            .expect("cluster push_schema failed");
+        push_schema(cluster.replica(ReplicaId::A), &cluster.db, schema).await;
 
         #[cfg(feature = "test-support")]
         assert!(
@@ -571,6 +562,31 @@ pub async fn shared_pool() -> PgPool {
         .await
         .expect("bootstrap shared cluster test postgres");
     pool
+}
+
+/// Pushes `schema` to `db` through `replica`'s committers, repeating the push
+/// only while the server cannot open its ownership lease connection, whose 5 s
+/// acquire limit a loaded machine can miss. Repeating hides no race: the server
+/// refused before it took the lease or wrote anything. Every other error
+/// panics at once.
+pub async fn push_schema(replica: &Replica, db: &str, schema: SchemaDef) {
+    let deadline = tokio::time::Instant::now() + HANG_DEADLINE;
+    loop {
+        let pushed = replica
+            .state
+            .realtime
+            .committers
+            .push_schema(db, schema.clone())
+            .await;
+        match pushed {
+            Ok(_) => return,
+            Err(e)
+                if e.code == ErrorCode::Internal
+                    && e.message == "failed to establish ownership lease connection"
+                    && tokio::time::Instant::now() < deadline => {}
+            Err(e) => panic!("cluster push_schema failed: {e:?}"),
+        }
+    }
 }
 
 pub fn insert_item(title: &str) -> Transaction {

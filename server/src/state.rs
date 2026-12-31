@@ -190,7 +190,7 @@ pub(super) fn build_realtime(
     //
     // ENH-022 Stage 3: in multi-instance mode the manager carries the
     // instance id + pool so it can `pg_notify` per-room snapshots to peer
-    // replicas, and the flush task also fires a liveness beat every
+    // replicas, and the beat task (`run_beat_task`) republishes them every
     // `RTDB_PRESENCE_BEAT_INTERVAL_MS` (default 5s). Single-instance mode
     // passes `multi_instance=false, pool=None` — the manager never touches
     // NOTIFY, and every wire byte is unchanged.
