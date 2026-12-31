@@ -8,6 +8,7 @@
 //! 429 `RATE_LIMITED` + `Retry-After`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
@@ -667,14 +668,22 @@ pub(crate) async fn stamp_admission_epoch(
 /// `lib.rs`: range requests and the `Accept-Ranges`/`Content-Length` contract
 /// must survive content negotiation, and blob bodies are usually
 /// already-compressed media. `host_surface_guard` still applies. The DELETE
-/// twin of the authed path stays inside the compressed API router.
-pub fn storage_serve_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+/// twin of the authed path stays inside the compressed API router. A download
+/// whose write stalls for `write_stall` is cut off ([`crate::serve::bound_writes`]).
+pub fn storage_serve_routes(
+    state: Arc<AppState>,
+    write_stall: Duration,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/storage/{db}/{id}", get(serve_authed_handler))
         // Public, unauthenticated serve — the one unauthenticated route in the
         // server, by design. The opaque id resolves to its owning db via the
         // global index.
         .route("/storage/{id}", get(serve_public_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            write_stall,
+            crate::serve::bound_writes,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             host_surface_guard,

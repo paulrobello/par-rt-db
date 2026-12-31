@@ -356,6 +356,119 @@ async fn rt615_a_chunk_is_read_only_when_the_stream_is_polled() -> anyhow::Resul
     Ok(())
 }
 
+/// Only catches a hang.
+const CEILING: Duration = Duration::from_secs(60);
+const STALL_BOUND: Duration = Duration::from_secs(3);
+const DOWNLOAD: usize = 24 * MIB;
+
+/// A server whose download write-stall bound is [`STALL_BOUND`], with one blob.
+/// Sending on the channel starts a graceful shutdown; the task ends only once
+/// every connection has closed.
+struct StallApp {
+    addr: SocketAddr,
+    id: String,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    served: tokio::task::JoinHandle<std::io::Result<()>>,
+    _db: TestDb,
+}
+
+async fn stall_app() -> anyhow::Result<StallApp> {
+    let state = test_state().await;
+    let db = fresh_db(&state).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown, closing) = tokio::sync::oneshot::channel::<()>();
+    let router = rtdb_server::build_router_with_timeouts(
+        state.clone(),
+        rtdb_server::serve::BODY_IDLE_TIMEOUT,
+        STALL_BOUND,
+    );
+    let served = tokio::spawn(rtdb_server::serve::serve(
+        listener,
+        router,
+        rtdb_server::serve::HEADER_READ_TIMEOUT,
+        async move {
+            let _ = closing.await;
+        },
+    ));
+    let token = mint_token(addr, db.as_str()).await;
+    let resp = upload(addr, db.as_str(), &token, vec![9u8; DOWNLOAD]).await;
+    let id = resp.json::<Value>().await?["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    Ok(StallApp {
+        addr,
+        id,
+        shutdown,
+        served,
+        _db: db,
+    })
+}
+
+/// HTTP/1.0, so a whole download is the raw bytes up to the close, unframed.
+async fn start_download(addr: SocketAddr, id: &str, extra: &str) -> anyhow::Result<TcpStream> {
+    let mut socket = TcpStream::connect(addr).await?;
+    let head = format!("GET /storage/{id} HTTP/1.0\r\nHost: localhost\r\n{extra}\r\n");
+    socket.write_all(head.as_bytes()).await?;
+    Ok(socket)
+}
+
+async fn stopped_download_is_closed(range: &str) -> anyhow::Result<()> {
+    let app = stall_app().await?;
+    let mut socket = start_download(app.addr, &app.id, range).await?;
+    // Wait for the response to start, without consuming any of it.
+    tokio::time::timeout(CEILING, socket.peek(&mut [0u8; 1])).await??;
+    app.shutdown.send(()).expect("server is running");
+    tokio::time::timeout(CEILING, app.served)
+        .await
+        .map_err(|_| anyhow::anyhow!("the server still holds the stopped download"))???;
+    let mut received = Vec::new();
+    // A reset is as good as a clean close here.
+    let _ = tokio::time::timeout(CEILING, socket.read_to_end(&mut received)).await?;
+    assert!(received.len() < DOWNLOAD - MIB, "got {}", received.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_download_is_closed() -> anyhow::Result<()> {
+    stopped_download_is_closed("").await
+}
+
+#[tokio::test]
+async fn a_stopped_range_download_is_closed() -> anyhow::Result<()> {
+    stopped_download_is_closed("Range: bytes=1-\r\n").await
+}
+
+#[tokio::test]
+async fn a_slow_download_that_keeps_reading_completes() -> anyhow::Result<()> {
+    let app = stall_app().await?;
+    let mut socket = start_download(app.addr, &app.id, "").await?;
+    let mut received = Vec::with_capacity(DOWNLOAD + 1024);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut next_pause = 256 * 1024;
+    loop {
+        let n = tokio::time::timeout(CEILING, socket.read(&mut buf)).await??;
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+        // About 2.5 MiB/s, so the whole download outlasts the bound.
+        if received.len() >= next_pause {
+            next_pause += 256 * 1024;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let body = received
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response head")
+        + 4;
+    assert_eq!(received.len() - body, DOWNLOAD);
+    assert!(received[body..].iter().all(|&b| b == 9));
+    Ok(())
+}
+
 #[tokio::test]
 async fn rt619_upload_works_without_the_dedup_index() -> anyhow::Result<()> {
     let state = test_state().await;

@@ -786,6 +786,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// [`build_router`] with a chosen request-body idle bound
 /// ([`serve::BODY_IDLE_TIMEOUT`] in production).
 pub fn build_router_with_body_timeout(state: Arc<AppState>, body_idle: Duration) -> Router {
+    build_router_with_timeouts(state, body_idle, serve::WRITE_STALL_TIMEOUT)
+}
+
+/// [`build_router_with_body_timeout`] with a chosen write-stall bound for blob
+/// downloads ([`serve::WRITE_STALL_TIMEOUT`] in production).
+pub fn build_router_with_timeouts(
+    state: Arc<AppState>,
+    body_idle: Duration,
+    write_stall: Duration,
+) -> Router {
     let cors = cors_layer(state.runtime.hot.clone());
 
     let mut router = Router::new()
@@ -810,7 +820,7 @@ pub fn build_router_with_body_timeout(state: Arc<AppState>, body_idle: Duration)
         // Blob byte-serving merges after the gzip layer: range requests and
         // the Accept-Ranges/Content-Length contract must survive content
         // negotiation, and blob bodies are usually already-compressed media.
-        .merge(http_api::storage_serve_routes(state.clone()));
+        .merge(http_api::storage_serve_routes(state.clone(), write_stall));
 
     // Static SPA hosting, mounted LAST as the fallback so it can never shadow a
     // real route. Only when RTDB_STATIC_DIR names an existing directory;
