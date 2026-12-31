@@ -1699,7 +1699,6 @@ public final class InMemoryRtDbClient: MigrationStore {
         context.touched.insert(reference.childTable)
     }
 
-
     /// LIVE child rows whose `fieldName` references `parentId` (store.ts
     /// `visibleChildIds`): a soft-deleted child is invisible to every action.
     private func visibleChildIds(_ childTableName: String, _ fieldName: String, _ parentId: String) -> [String] {
