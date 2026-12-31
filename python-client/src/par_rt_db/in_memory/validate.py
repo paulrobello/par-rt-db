@@ -120,6 +120,7 @@ def _validate_filter_at(
             | _FilterLt(field=fld, value=val)
             | _FilterLte(field=fld, value=val)
         ):
+            column = None
             if isinstance(expr, _FilterGt | _FilterGte | _FilterLt | _FilterLte):
                 from .store import _index_column_type
 
@@ -128,13 +129,20 @@ def _validate_filter_at(
                         ErrorCode.BAD_REQUEST, f"filter references unknown field '{fld}'"
                     )
                 try:
-                    _index_column_type(table_def.fields[fld])
+                    column = _index_column_type(table_def.fields[fld])
                 except RtDbError as error:
                     raise RtDbError(
                         ErrorCode.BAD_REQUEST,
                         f"field '{fld}' must be a scalar indexable type for comparison",
                     ) from error
             _check_leaf_value(fld, val, table_def)
+            # A string literal or a union of them is a text column, which only
+            # a string can be ordered against.
+            if column is not None and column.pg == "text" and not isinstance(val, str):
+                raise RtDbError(
+                    ErrorCode.BAD_REQUEST,
+                    f"filter on field '{fld}' value kind does not match declared field type",
+                )
         case _FilterOlderThan(field=fld, ms=ms):
             # Server validation order (schema.rs validate_filter_expr_fields):
             # context, then ms, then declared field, then numeric type.

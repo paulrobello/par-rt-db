@@ -132,13 +132,7 @@ func validateFilterExprAt(expr wire.FilterExpr, table *TableDef, allowRelativeTi
 		field, value := leafField(expr)
 		switch expr.(type) {
 		case wire.FilterGt, wire.FilterGte, wire.FilterLt, wire.FilterLte:
-			ty, err := leafFieldType(field, table)
-			if err != nil {
-				return err
-			}
-			if _, err := indexColumnType(*ty); err != nil {
-				return rtdberrors.New(rtdberrors.CodeBadRequest, "field '"+field+"' must be a scalar indexable type for comparison")
-			}
+			return checkOrderingLeaf(field, value, table)
 		}
 		return checkLeaf(field, value, table)
 	case wire.FilterContains:
@@ -234,6 +228,29 @@ func checkLeaf(field string, value wire.JSONValue, table *TableDef) error {
 		return err
 	}
 	return checkLeafKind(field, value, table)
+}
+
+// checkOrderingLeaf is checkLeaf for gt/gte/lt/lte, which also need an
+// orderable column of the value's kind.
+func checkOrderingLeaf(field string, value wire.JSONValue, table *TableDef) error {
+	ty, err := leafFieldType(field, table)
+	if err != nil {
+		return err
+	}
+	column, err := indexColumnType(*ty)
+	if err != nil {
+		return rtdberrors.New(rtdberrors.CodeBadRequest, "field '"+field+"' must be a scalar indexable type for comparison")
+	}
+	if err := checkLeaf(field, value, table); err != nil {
+		return err
+	}
+	// A string literal or a union of them is a text column, which only a
+	// string can be ordered against.
+	if _, isString := value.(wire.String); column.Pg == PgText && !isString {
+		return rtdberrors.New(rtdberrors.CodeBadRequest,
+			"filter on field '"+field+"' value kind does not match declared field type")
+	}
+	return nil
 }
 
 // checkLeafKind is the SEC-126 type check: an indexed field types the value

@@ -833,21 +833,32 @@ fn validate_filter_expr_fields_at(
         | FilterExpr::Gte { field, value }
         | FilterExpr::Lt { field, value }
         | FilterExpr::Lte { field, value } => {
-            if matches!(
+            let ordering = matches!(
                 expr,
                 FilterExpr::Gt { .. }
                     | FilterExpr::Gte { .. }
                     | FilterExpr::Lt { .. }
                     | FilterExpr::Lte { .. }
-            ) {
-                index_column_type(leaf_field_type(field, table)?).map_err(|_| {
-                    RtDbError::new(
-                        ErrorCode::BadRequest,
-                        format!("field '{field}' must be a scalar indexable type for comparison"),
-                    )
-                })?;
+            );
+            if !ordering {
+                return check_leaf(field, value, table);
             }
-            check_leaf(field, value, table)
+            let column = index_column_type(leaf_field_type(field, table)?).map_err(|_| {
+                RtDbError::new(
+                    ErrorCode::BadRequest,
+                    format!("field '{field}' must be a scalar indexable type for comparison"),
+                )
+            })?;
+            check_leaf(field, value, table)?;
+            // A string literal or a union of them is a text column, which
+            // only a string can be ordered against.
+            if column.pg == query::PgType::Text && !value.is_string() {
+                return Err(RtDbError::new(
+                    ErrorCode::BadRequest,
+                    format!("filter on field '{field}' value kind does not match declared field type"),
+                ));
+            }
+            Ok(())
         }
         FilterExpr::Contains { field, value } => {
             let ty = leaf_field_type(field, table)?;
