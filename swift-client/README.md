@@ -129,7 +129,9 @@ A rejected credential is terminal: after a `4401` close, or a handshake
 `authErr` with code `UNAUTHORIZED` or `FORBIDDEN`, the client moves to `.closed`
 and never redials. An `authErr` with any other code (rate limit, unknown
 database, unsupported protocol version, and so on) is transient: the client
-moves to `.reconnecting` and redials on the normal backoff.
+moves to `.reconnecting` and redials on the normal backoff. Calls that a
+rejection fails carry `UNAUTHORIZED` or `FORBIDDEN` (a bare `4401` is
+`UNAUTHORIZED`); a call already sent may still have been applied.
 
 The reconnect backoff restarts from its base only after a session has stayed
 authenticated for 5 seconds, so a server that accepts and then drops is redialed

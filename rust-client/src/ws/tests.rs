@@ -2067,3 +2067,44 @@ async fn a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscription
     timeout(WAIT, sub.changed()).await.unwrap().unwrap();
     assert!(matches!(sub.snapshot(), Snapshot::Error(e) if e.message == "BRAND_NEW_CODE: why"));
 }
+
+#[tokio::test]
+async fn a_refused_call_names_the_rejection_code() {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    // (answered the auth frame with authOk, authErr code, close code, expected)
+    for (authed, frame, close, want) in [
+        (true, Some("FORBIDDEN"), Some(4401), ErrorCode::Forbidden),
+        (true, Some("UNAUTHORIZED"), Some(4401), ErrorCode::Unauthorized),
+        (true, None, Some(4401), ErrorCode::Unauthorized),
+        (true, None, Some(1000), ErrorCode::Internal),
+        (false, Some("FORBIDDEN"), None, ErrorCode::Forbidden),
+        (false, None, Some(4401), ErrorCode::Unauthorized),
+    ] {
+        let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+        let mut ws = accept_dial(&listener).await;
+        if authed {
+            auth_ok(&mut ws).await;
+        }
+        let call = spawn_mutate(&client, "k");
+        if authed {
+            assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "mutate");
+        } else {
+            // Current-thread runtime: the spawned call enqueues before we resume.
+            tokio::task::yield_now().await;
+        }
+        if let Some(code) = frame {
+            let error = json!({"code":code,"message":"no"});
+            send_json(&mut ws, json!({"type":"authErr","error":error})).await;
+        }
+        if let Some(code) = close {
+            let frame = CloseFrame {
+                code: u16::into(code),
+                reason: "".into(),
+            };
+            ws.close(Some(frame)).await.unwrap();
+        }
+        let refused = timeout(WAIT, call).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(refused.code, want, "{authed} {frame:?} {close:?}");
+        client.close();
+    }
+}

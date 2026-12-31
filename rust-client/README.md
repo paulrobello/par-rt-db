@@ -241,6 +241,12 @@ state unless given one; earlier handles share it and receive its snapshots.
 Dropping a handle releases nothing, so `leave_presence` still leaves the room
 once, for every handle. `Config::heartbeat` of zero disables the heartbeat.
 
+When the server rejects the credential (a `4401` close, or an `authErr` with
+`UNAUTHORIZED` or `FORBIDDEN`), the waiting calls fail with that code (a bare
+`4401` is `UNAUTHORIZED`) and the message `authentication failed`; a call
+already sent may still have been applied. An ordinary drop fails sent calls with
+`INTERNAL`.
+
 A `subscribeErr` with `RATE_LIMITED`, `INTERNAL` or `OVERLOADED` is retried on
 the same connection with the reconnect backoff: the subscription stays
 registered and its snapshot does not change. Any other code arrives as

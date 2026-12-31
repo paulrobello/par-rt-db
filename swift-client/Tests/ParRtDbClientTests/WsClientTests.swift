@@ -862,6 +862,31 @@ struct WsClientTests {
         #expect(await fake.connectedUrls.count == 1)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [
+        ("FORBIDDEN", 4401, ErrorCode.forbidden),
+        (nil, 4401, ErrorCode.unauthorized),
+        (nil, 4000, ErrorCode.internal)
+    ] as [(String?, UInt16, ErrorCode)])
+    func refusedSentCallNamesTheRejectionCode(frame: String?, close: UInt16, expected: ErrorCode) async throws {
+        let harness = try await connectedClient()
+        let txn = try MutationBuilder().delete("t", "a").build()
+        let call = Task { try await harness.client.mutate(txn) }
+        try await waitUntil("mutate frame") {
+            await frames(ofType: "mutate", in: harness.fake.sent).isEmpty == false
+        }
+        if let frame {
+            await harness.fake.release(#"{"type":"authErr","error":{"code":"\#(frame)","message":"no"}}"#)
+        }
+        await harness.fake.enqueueClose(close)
+        do {
+            _ = try await call.value
+            Issue.record("the refused call should throw")
+        } catch let error as RtDbError {
+            #expect(error.code == expected)
+        }
+        await harness.client.close()
+    }
+
     @Test(.timeLimit(.minutes(1)), arguments: ["UNAUTHORIZED", "FORBIDDEN"])
     func credentialAuthErrIsTerminal(code: String) async throws {
         let fake = FakeTransport()
