@@ -222,12 +222,17 @@ export class RtDbAdminClient {
    *  appended when `connectionClose` is set, and the request runs under
    *  `requestTimeoutMs` via {@link fetchWithDeadline}. Every outgoing call
    *  site routes through here. */
-  private doFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  private doFetch<T>(
+    url: string,
+    init: RequestInit,
+    read: (response: Response) => Promise<T>,
+  ): Promise<T> {
     const headers: HeadersInit = {
       ...(init.headers as Record<string, string>),
       ...(this.connectionClose ? { Connection: "close" } : {}),
     };
-    return fetchWithDeadline(this.fetchImpl, url, { ...init, headers }, this.requestTimeoutMs);
+    const sent = { ...init, headers };
+    return fetchWithDeadline(this.fetchImpl, url, sent, this.requestTimeoutMs, read);
   }
 
   /** Auth + CSRF headers for the current mode. Bearer mode sets
@@ -373,7 +378,7 @@ export class RtDbAdminClient {
    *  grant surfaces as the standard `RtDbError` UNAUTHORIZED envelope. */
   async enroll(grant: string): Promise<EnrollResult> {
     return (await enrollRequest(
-      (url, init) => this.doFetch(url as string, init),
+      (url, init, read) => this.doFetch(url, init, read),
       this.url,
       grant,
     )) as EnrollResult;
@@ -496,23 +501,23 @@ export class RtDbAdminClient {
 
   /** Fetches `db`'s schema and every document as JSONL text (see server `snapshot::export_database`). */
   async exportDb(db: string): Promise<string> {
-    const response = await this.doFetch(
+    return this.doFetch(
       `${this.url}/admin/export-db?db=${encodeURIComponent(db)}`,
       {
         method: "GET",
         headers: this.authHeaders(),
         ...this.creds,
       },
+      async (r) => {
+        await this.requireOk(r);
+        return r.text();
+      },
     );
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
-    return await response.text();
   }
 
   /** Loads a JSONL snapshot from `exportDb` into `db` (see server `snapshot::import_database`). */
   async importDb(db: string, jsonl: string): Promise<void> {
-    const response = await this.doFetch(
+    await this.doFetch(
       `${this.url}/admin/import-db?db=${encodeURIComponent(db)}`,
       {
         method: "POST",
@@ -520,10 +525,8 @@ export class RtDbAdminClient {
         ...this.creds,
         body: jsonl,
       },
+      (r) => this.requireOk(r),
     );
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
   }
 
   /**
@@ -541,10 +544,11 @@ export class RtDbAdminClient {
         headers: this.authHeaders(),
         ...this.creds,
       },
+      async (r) => {
+        await this.requireOk(r);
+        return r;
+      },
     );
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
     if (!response.body) {
       throw new RtDbError("INTERNAL", "export-db returned an empty body stream");
     }
@@ -565,7 +569,7 @@ export class RtDbAdminClient {
   ): Promise<void> {
     const stream =
       "getReader" in body ? (body as ReadableStream<Uint8Array>) : readableStreamFrom(body);
-    const response = await this.doFetch(
+    await this.doFetch(
       `${this.url}/admin/import-db?db=${encodeURIComponent(db)}`,
       {
         method: "POST",
@@ -574,25 +578,21 @@ export class RtDbAdminClient {
         body: stream,
         duplex: "half",
       } as RequestInit,
+      (r) => this.requireOk(r),
     );
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
   }
 
   /** Clones `from` (schema + documents) into a freshly created `to` (see server `admin::dbs::clone_db`, ENH-009). */
   async cloneDb(from: string, to: string): Promise<void> {
-    const response = await this.doFetch(
+    await this.doFetch(
       `${this.url}/admin/clone-db?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
       {
         method: "POST",
         headers: this.authHeaders(),
         ...this.creds,
       },
+      (r) => this.requireOk(r),
     );
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
   }
 
   /** Read a database's pushed schema (GET /admin/dbs/{db}/schema). */
@@ -1047,15 +1047,15 @@ export class RtDbAdminClient {
    *  JSON `request` helper because the body is `application/octet-stream`. Error envelopes
    *  on non-OK still surface as `RtDbError` via `throwFromResponse`. */
   async downloadBackup(name: string): Promise<Response> {
-    const response = await this.doFetch(`${this.url}/admin/backups/${encodeURIComponent(name)}`, {
-      method: "GET",
-      headers: this.authHeaders(),
-      ...this.creds,
-    });
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
-    return response;
+    const init: RequestInit = { method: "GET", headers: this.authHeaders(), ...this.creds };
+    return this.doFetch(
+      `${this.url}/admin/backups/${encodeURIComponent(name)}`,
+      init,
+      async (r) => {
+        await this.requireOk(r);
+        return r;
+      },
+    );
   }
 
   /** Delete a backup file (DELETE /admin/backups/{name}, 204 No Content). */
@@ -1085,16 +1085,17 @@ export class RtDbAdminClient {
    *  back. The server enforces `maxFileSize` (413). Returns the new blob id. */
   async uploadFile(db: string, body: Blob | ArrayBuffer): Promise<{ id: string }> {
     const blob = body instanceof Blob ? body : new Blob([body]);
-    const response = await this.doFetch(`${this.url}/admin/db/${encodeURIComponent(db)}/storage`, {
+    const init: RequestInit = {
       method: "POST",
       headers: { ...this.authHeaders(), "content-type": blob.type || "application/octet-stream" },
       ...this.creds,
       body: blob,
+    };
+    const url = `${this.url}/admin/db/${encodeURIComponent(db)}/storage`;
+    return this.doFetch(url, init, async (r) => {
+      await this.requireOk(r);
+      return (await r.json()) as { id: string };
     });
-    if (!response.ok) {
-      await this.throwFromResponse(response);
-    }
-    return (await response.json()) as { id: string };
   }
 
   /** Delete a storage blob (DELETE /admin/db/{db}/storage/{id}). */
@@ -1290,6 +1291,13 @@ export class RtDbAdminClient {
     }
   }
 
+  /** Resolves for a 2xx; otherwise throws the reply's error. */
+  private async requireOk(response: Response): Promise<void> {
+    if (!response.ok) {
+      await this.throwFromResponse(response);
+    }
+  }
+
   private async throwFromResponse(response: Response): Promise<never> {
     const parsed: unknown = await response.json().catch(() => null);
     if (RtDbError.isEnvelope(parsed)) {
@@ -1309,7 +1317,7 @@ export class RtDbAdminClient {
     payload?: unknown,
     headers?: Record<string, string>,
   ): Promise<unknown> {
-    const response = await this.doFetch(`${this.url}${path}`, {
+    const init: RequestInit = {
       method,
       headers: {
         ...this.authHeaders(),
@@ -1318,8 +1326,11 @@ export class RtDbAdminClient {
       },
       ...this.creds,
       ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-    });
-    const parsed: unknown = await response.json().catch(() => null);
+    };
+    const { response, parsed } = await this.doFetch(`${this.url}${path}`, init, async (r) => ({
+      response: r,
+      parsed: (await r.json().catch(() => null)) as unknown,
+    }));
     if (!response.ok) {
       if (RtDbError.isEnvelope(parsed)) {
         throw RtDbError.fromEnvelope(parsed, response.status);

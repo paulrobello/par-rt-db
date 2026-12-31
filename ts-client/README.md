@@ -773,12 +773,14 @@ then stream from `since: head`. Stop by breaking out of the
 
 Over the WebSocket, `subscribeChanges(opts, onBatch, onError)` pushes the same
 feed. `changes(opts)` is its async-iterator form, which ends on `close()`. A
-callback subscription is kept and resumes after the next `connect()`.
+callback subscription is kept and resumes after the next `connect()`. A batch
+whose callback threw counts as delivered: it is acked and not sent again.
 
 ## File storage
 
 Both the one-shot `RtDbHttpClient` and the reactive `RtDbClient` (delegating to
-HTTP) expose file storage; `InMemoryRtDbClient` mirrors it in memory:
+HTTP) expose file storage; `InMemoryRtDbClient` mirrors it in memory. A
+`RtDbClient` with a `ws` or `wss` url uses `http` or `https` for these calls:
 
 ```ts
 const { id } = await db.upload(bytes, "image/png");   // → { id, sha256, size, contentType }
@@ -825,7 +827,14 @@ Codes: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `SCHEMA_VIOLATION`,
 `OVERLOADED`. `retryOnPrecondition` is a bounded helper for read-modify-write
 loops and the SDK's only automatic retry. A request that exceeds
 `requestTimeoutMs` throws `RtDbDeadlineError`, a separate client-local class
-that does not extend `RtDbError`.
+that does not extend `RtDbError`. The deadline covers the
+response body, except that a successful `exportDbStream` or `downloadBackup`
+reply is under it only until its headers arrive.
+
+When the server rejects the credential of a `RtDbClient`, its waiting
+mutation, schedule and workflow calls fail with `UNAUTHORIZED` or `FORBIDDEN`.
+A call that was already sent may still have been applied. `close()`,
+`setToken()` and a dropped connection fail calls with `INTERNAL`.
 
 ## In-memory test client
 

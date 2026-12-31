@@ -2,7 +2,7 @@
  * WS change-feed push channel: wire shapes, resume-on-reconnect, dedupe,
  * table filter, and terminal `feedErr` handling.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
 import { RtDbError } from "../src/errors.js";
 import type { ChangeOp, ClientMessage, ServerMessage } from "../src/protocol.js";
@@ -101,9 +101,9 @@ describe("subscribeChanges", () => {
     const batches: number[][] = [];
     client.subscribeChanges({ since: 0 }, (ops) => batches.push(ops.map((o) => o.seq)));
     s.deliver(events([], 4));
-    s.deliver(events([op(1), op(2), op(3)], 4));
-    expect(batches).toEqual([[1, 2, 3]]);
-    expect(feedFrames(s).slice(-1)).toEqual([{ type: "feedAck", feedId: "feed-1", seq: 3 }]);
+    s.deliver(events([op(5), op(6), op(7)], 7));
+    expect(batches).toEqual([[5, 6, 7]]);
+    expect(feedFrames(s).slice(-1)).toEqual([{ type: "feedAck", feedId: "feed-1", seq: 7 }]);
   });
 
   it("resumes with the last processed seq and epoch after a reconnect, and dedupes replays", async () => {
@@ -199,5 +199,88 @@ describe("subscribeChanges", () => {
       error: { code: "CURSOR_EXPIRED", message: "x" },
     });
     await expect(it.next()).rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
+  });
+});
+
+describe("throwing callbacks (r3-clients-08)", () => {
+  it("logs a throwing onBatch, acks, keeps delivering and resumes after it", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client, connect, sockets, runTimers } = setup();
+    const s = await connect();
+    const seen: number[] = [];
+    client.subscribeChanges({}, (ops) => {
+      seen.push(...ops.map((o) => o.seq));
+      throw new Error("app bug");
+    });
+    s.deliver(events([op(1)], 1));
+    s.deliver(events([op(2)], 2));
+    expect(seen).toEqual([1, 2]);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(feedFrames(s).filter((f) => f.type === "feedAck")).toMatchObject([
+      { seq: 1 },
+      { seq: 2 },
+    ]);
+    sockets[0]?.close(1006);
+    runTimers();
+    const s2 = await connect();
+    expect(feedFrames(s2)).toMatchObject([{ type: "feedSubscribe", since: 2 }]);
+    log.mockRestore();
+  });
+
+  it("logs a throwing onError", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client, connect } = setup();
+    const s = await connect();
+    client.subscribeChanges(
+      {},
+      () => {},
+      () => {
+        throw new Error("app bug");
+      },
+    );
+    s.deliver({
+      type: "feedErr",
+      feedId: "feed-1",
+      error: { code: "CURSOR_EXPIRED", message: "x" },
+    });
+    expect(log).toHaveBeenCalledTimes(1);
+    log.mockRestore();
+  });
+});
+
+describe("empty feedEvents frames (r3-clients-12)", () => {
+  async function resumeCursor(frames: ServerMessage[], since?: number) {
+    const { client, connect, sockets, runTimers } = setup();
+    const s = await connect();
+    const batches: number[] = [];
+    client.subscribeChanges(since === undefined ? {} : { since, feedEpoch: EPOCH }, (ops) =>
+      batches.push(ops.length),
+    );
+    for (const frame of frames) s.deliver(frame);
+    sockets[0]?.close(1006);
+    runTimers();
+    const s2 = await connect();
+    const sub = feedFrames(s2)[0] as { since?: number; feedEpoch?: string };
+    return { batches, since: sub.since, feedEpoch: sub.feedEpoch };
+  }
+
+  it("moves the resume cursor to the head without calling the consumer", async () => {
+    expect(await resumeCursor([events([op(1)], 1), events([], 700)])).toMatchObject({
+      batches: [1],
+      since: 700,
+    });
+    expect(await resumeCursor([events([], 700)], 3)).toMatchObject({ batches: [], since: 700 });
+  });
+
+  it("never moves the cursor back within an epoch", async () => {
+    expect(await resumeCursor([events([], 2)], 9)).toMatchObject({ since: 9 });
+  });
+
+  it("takes the head after an epoch change", async () => {
+    const other = { ...events([], 4), feedEpoch: "ffffffffffffffff" } as ServerMessage;
+    expect(await resumeCursor([other], 900)).toMatchObject({
+      since: 4,
+      feedEpoch: "ffffffffffffffff",
+    });
   });
 });

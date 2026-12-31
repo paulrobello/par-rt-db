@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { RtDbClient } from "../src/client.js";
 import { RtDbHttpClient } from "../src/http.js";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { PROTOCOL_VERSION } from "../src/protocol.js";
@@ -288,5 +289,28 @@ describe("in-memory storage", () => {
     expect(http.transformUrl("abc", { w: 100, fit: "contain" })).toBe(
       "https://rtdb.example.com/storage/abc?w=100&fit=contain",
     );
+  });
+});
+
+describe("reactive client storage urls (r3-clients-04)", () => {
+  it.each([
+    ["ws://h:8300", "http://h:8300"],
+    ["wss://h.example/", "https://h.example"],
+    ["http://h:8300", "http://h:8300"],
+    ["https://h.example", "https://h.example"],
+  ])("maps %s to %s for getUrl and upload", async (url, base) => {
+    const fetchMock = vi.fn(
+      async (_url: string) =>
+        new Response(JSON.stringify({ id: "f1", sha256: "x", size: 1 }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new RtDbClient({ url, db: "kanban", getToken: () => "tok" });
+      expect(client.getUrl("f1")).toBe(`${base}/storage/f1`);
+      await client.upload(new Uint8Array([1]));
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(`${base}/api/storage/kanban`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

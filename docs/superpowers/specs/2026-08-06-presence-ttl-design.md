@@ -79,12 +79,17 @@ round-trips identically across all four implementations.
 | `presence`      | `room: String`, `state?: Value` | Join/re-join (**unchanged**). |
 | `presenceState` | `room: String`, `state: Value`, **`ttlMs?: u64`** | State update. If `ttlMs` is present, arm an expiry for this session's state `ttlMs` after `now`; if absent, clear any existing expiry (state permanent). |
 
-**Why not the join frame too:** the reactive clients cache join state for
-reconnect replay (rust `PresenceRoomState`, python `_PresenceRoom.join_state`, ts
-`joinedRooms`). Putting ttl on `presenceState` (which is **not** replayed) means
-zero replay-cache changes across all three clients, and avoids churn in the
-join methods' signatures. The join→update sequence covers every use case (join
-to appear online, then refresh the transient typing/cursor state with a ttl).
+**Why not the join frame too:** a ttl belongs to a refresh, and the sequence
+join then update covers every use case (join to appear online, then refresh the
+transient typing or cursor state with a ttl). `presenceState` is not replayed by
+itself, but the reactive clients write its state into the join state they cache
+for reconnect replay. Replaying that state on a bare `presence` frame would make
+it permanent. So each client stores the expiry (monotonic now + `ttlMs`) beside
+the cached state, and builds every later join (reconnect replay, `seq`-gap
+resync, a second join call without state) from it: an expired state joins as
+`null` and is dropped, and a live one joins as `null` followed by
+`presenceState` with the remaining `ttlMs`. The wire and the server are
+unchanged.
 
 `leavePresence` is unchanged. No new server→client frame: the observable
 effect of an expiry is the next coalesced `presenceSnapshot` showing the

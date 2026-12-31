@@ -29,11 +29,11 @@ import type { RtQuery } from "./query.js";
  * `/auth/enroll` route never sees one. Envelope-aware on errors.
  */
 export async function enrollRequest(
-  fetchImpl: typeof fetch,
+  send: <T>(url: string, init: RequestInit, read: (response: Response) => Promise<T>) => Promise<T>,
   baseUrl: string,
   grant: string,
 ): Promise<unknown> {
-  const response = await fetchImpl(`${baseUrl}/auth/enroll`, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -42,8 +42,11 @@ export async function enrollRequest(
       "X-Rtdb-Protocol": String(PROTOCOL_VERSION),
     },
     body: JSON.stringify({ grant }),
-  });
-  const parsed: unknown = await response.json().catch(() => null);
+  };
+  const { response, parsed } = await send(`${baseUrl}/auth/enroll`, init, async (response) => ({
+    response,
+    parsed: (await response.json().catch(() => null)) as unknown,
+  }));
   if (!response.ok) {
     if (RtDbError.isEnvelope(parsed)) {
       throw RtDbError.fromEnvelope(parsed, response.status);
@@ -66,7 +69,10 @@ export interface RtDbHttpTransportOptions {
    * Opt-in per-request deadline in milliseconds. When set, every HTTP request
    * races against a single timer that aborts the fetch and rejects with
    * {@link RtDbDeadlineError} once the deadline fires; the timer is cleared
-   * when the fetch settles first. Client-originated: a deadline failure never
+   * once the reply has been read. The deadline covers the response body. The
+   * exception is a successful reply handed to the caller unread
+   * (`exportDbStream`, `downloadBackup`), where only the headers are under it.
+   * Client-originated: a deadline failure never
    * crosses the wire, and `DEADLINE_EXCEEDED` is deliberately absent from the
    * wire error corpus.
    */
@@ -175,16 +181,35 @@ export function appendImageParams(url: string, opts: TransformOpts): string {
  * timer is cleared. An existing `init.signal` from caller code is composed
  * (never clobbered): its aborts are forwarded to the internal controller, so
  * a caller abort still rejects the fetch with the caller's own reason while
- * the deadline remains armed.
+ * the deadline remains armed. `read`, when given, runs under the same deadline
+ * and its result is returned; without it the deadline ends at the headers.
  */
 export async function fetchWithDeadline(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
   timeoutMs: number | undefined,
-): Promise<Response> {
+): Promise<Response>;
+export async function fetchWithDeadline<T>(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number | undefined,
+  read: (response: Response) => Promise<T>,
+): Promise<T>;
+export async function fetchWithDeadline(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number | undefined,
+  read?: (response: Response) => Promise<unknown>,
+): Promise<unknown> {
+  const run = async (sent: RequestInit) => {
+    const response = await fetchImpl(url, sent);
+    return read ? read(response) : response;
+  };
   if (timeoutMs === undefined) {
-    return fetchImpl(url, init);
+    return run(init);
   }
   const controller = new AbortController();
   const callerSignal = init.signal;
@@ -203,12 +228,13 @@ export async function fetchWithDeadline(
         `request exceeded its ${timeoutMs}ms deadline`,
         timeoutMs,
       );
-      controller.abort(error);
+      // Rejected first: aborting fails a body read, whose error must not win.
       reject(error);
+      controller.abort(error);
     }, timeoutMs);
   });
   try {
-    return await Promise.race([fetchImpl(url, { ...init, signal: controller.signal }), deadline]);
+    return await Promise.race([run({ ...init, signal: controller.signal }), deadline]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     callerSignal?.removeEventListener("abort", forwardCallerAbort);
@@ -239,12 +265,17 @@ export class RtDbHttpClient {
    *  options: `Connection: close` is appended when `connectionClose` is set,
    *  and the request runs under `requestTimeoutMs` via
    *  {@link fetchWithDeadline}. Every outgoing call site routes through here. */
-  private doFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  private doFetch<T>(
+    url: string,
+    init: RequestInit,
+    read: (response: Response) => Promise<T>,
+  ): Promise<T> {
     const headers: HeadersInit = {
       ...(init.headers as Record<string, string>),
       ...(this.connectionClose ? { Connection: "close" } : {}),
     };
-    return fetchWithDeadline(this.fetchImpl, url, { ...init, headers }, this.requestTimeoutMs);
+    const sent = { ...init, headers };
+    return fetchWithDeadline(this.fetchImpl, url, sent, this.requestTimeoutMs, read);
   }
   /**
    * Redeems a one-time enrollment grant for a machine token
@@ -258,7 +289,7 @@ export class RtDbHttpClient {
    */
   async enroll(grant: string): Promise<EnrollResult> {
     return (await enrollRequest(
-      (url, init) => this.doFetch(url as string, init),
+      (url, init, read) => this.doFetch(url, init, read),
       this.url,
       grant,
     )) as EnrollResult;
@@ -625,12 +656,10 @@ export class RtDbHttpClient {
       headers["content-type"] = contentType;
     }
     const path = `/api/storage/${encodeURIComponent(this.db)}`;
-    const response = await this.doFetch(`${this.url}${path}`, {
-      method: "POST",
-      headers,
-      body: body as BodyInit,
-    });
-    return (await this.parse(response, path)) as UploadResult;
+    const init: RequestInit = { method: "POST", headers, body: body as BodyInit };
+    return (await this.doFetch(`${this.url}${path}`, init, (r) =>
+      this.parse(r, path),
+    )) as UploadResult;
   }
 
   /** Read the pushed schema using the database credential. */
@@ -656,7 +685,7 @@ export class RtDbHttpClient {
 
   /** Revoke a grant in the configured database. */
   async revokeShareGrant(token: string): Promise<void> {
-    const response = await this.doFetch(
+    await this.doFetch(
       `${this.url}/api/db/${encodeURIComponent(this.db)}/share-grants/${grantSegment(token)}`,
       {
         method: "DELETE",
@@ -665,8 +694,8 @@ export class RtDbHttpClient {
           "X-Rtdb-Protocol": String(PROTOCOL_VERSION),
         },
       },
+      (r) => this.requireOk(r),
     );
-    await this.requireOk(response);
   }
 
   /** Read the granted document without sending the machine credential. */
@@ -681,11 +710,11 @@ export class RtDbHttpClient {
   }
 
   private async publicShare(token: string, suffix: string): Promise<unknown> {
-    const response = await this.doFetch(`${this.url}/share/${grantSegment(token)}${suffix}`, {
-      method: "GET",
-      credentials: "omit",
-    });
-    return this.parse(response, "/share/{token}");
+    return this.doFetch(
+      `${this.url}/share/${grantSegment(token)}${suffix}`,
+      { method: "GET", credentials: "omit" },
+      (r) => this.parse(r, "/share/{token}"),
+    );
   }
 
   /**
@@ -703,7 +732,8 @@ export class RtDbHttpClient {
           "X-Rtdb-Protocol": String(PROTOCOL_VERSION),
         },
       },
-    ).then((r) => this.requireOk(r));
+      (r) => this.requireOk(r),
+    );
   }
 
   /**
@@ -753,7 +783,7 @@ export class RtDbHttpClient {
   }
 
   private async post(path: string, payload: unknown): Promise<unknown> {
-    const response = await this.doFetch(`${this.url}${path}`, {
+    const init: RequestInit = {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -763,12 +793,12 @@ export class RtDbHttpClient {
         "X-Rtdb-Protocol": String(PROTOCOL_VERSION),
       },
       body: JSON.stringify(payload),
-    });
-    return this.parse(response, path);
+    };
+    return this.doFetch(`${this.url}${path}`, init, (r) => this.parse(r, path));
   }
 
   private async get(path: string, bearer: string): Promise<unknown> {
-    const response = await this.doFetch(`${this.url}${path}`, {
+    const init: RequestInit = {
       method: "GET",
       headers: {
         Authorization: `Bearer ${bearer}`,
@@ -776,8 +806,8 @@ export class RtDbHttpClient {
         // of a generic 400 from `deny_unknown_fields`.
         "X-Rtdb-Protocol": String(PROTOCOL_VERSION),
       },
-    });
-    return this.parse(response, path);
+    };
+    return this.doFetch(`${this.url}${path}`, init, (r) => this.parse(r, path));
   }
 
   /** Throws on a non-2xx `response` (envelope-aware); resolves nothing on success. */

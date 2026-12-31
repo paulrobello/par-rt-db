@@ -1,3 +1,4 @@
+import { isolate } from "./client-transport.js";
 import { RtDbError } from "./errors.js";
 import type { ChangeOp, ClientMessage, ServerMessage } from "./protocol.js";
 
@@ -121,7 +122,8 @@ export function onFeedFrame(
   }
   if (msg.type === "feedErr") {
     changeFeeds.delete(msg.feedId);
-    sub.onError?.(RtDbError.fromEnvelope(msg.error));
+    const error = RtDbError.fromEnvelope(msg.error);
+    isolate(() => sub.onError?.(error));
     return;
   }
   // An epoch change means the log was recreated: seqs restart, so the old
@@ -130,13 +132,15 @@ export function onFeedFrame(
   const lastSeq = sameEpoch ? (sub.since ?? Number.NEGATIVE_INFINITY) : Number.NEGATIVE_INFINITY;
   const fresh = msg.ops.filter((op) => op.seq > lastSeq);
   sub.feedEpoch = msg.feedEpoch;
-  if (sub.since === undefined && msg.ops.length === 0) {
-    // Started at the head: pin the cursor so a reconnect resumes from here
-    // instead of skipping whatever committed while disconnected.
-    sub.since = msg.head;
+  if (msg.ops.length === 0) {
+    // Nothing for this feed up to `head`, so a reconnect resumes from there and
+    // a quiet feed's cursor does not fall out of the retention window.
+    sub.since = sameEpoch && sub.since !== undefined ? Math.max(sub.since, msg.head) : msg.head;
   }
   if (fresh.length > 0) {
-    sub.onBatch(fresh, { feedEpoch: msg.feedEpoch, head: msg.head });
+    // A batch whose callback throws counts as delivered: the next one would move
+    // the cursor past it anyway, and unacked it would stall the feed.
+    isolate(() => sub.onBatch(fresh, { feedEpoch: msg.feedEpoch, head: msg.head }));
     sub.since = Math.max(...fresh.map((o) => o.seq));
   }
   if (msg.ops.length > 0 && changeFeeds.get(msg.feedId) === sub) {

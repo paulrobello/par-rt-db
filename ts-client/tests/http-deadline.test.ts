@@ -207,3 +207,72 @@ describe("RtDbAdminClient request deadline", () => {
     expect(captured[0].Connection).toBeUndefined();
   });
 });
+
+/** Replies with headers at once and a body that stalls; like real fetch, the
+ *  body errors when the request signal aborts. */
+function stalledBody(status: number) {
+  const signals: AbortSignal[] = [];
+  let body!: ReadableStreamDefaultController<Uint8Array>;
+  const fetchMock = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+    const signal = init?.signal;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        body = controller;
+        signal?.addEventListener("abort", () => controller.error(signal.reason));
+      },
+    });
+    if (signal) signals.push(signal);
+    return new Response(stream, { status });
+  });
+  return { fetch: fetchMock as unknown as typeof fetch, signals, body: () => body };
+}
+
+describe("request deadline covers the response body (r3-clients-05)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const http = (fetch: typeof globalThis.fetch) =>
+    new RtDbHttpClient({
+      url: "http://h:8300",
+      db: "kanban",
+      token: "tok",
+      fetch,
+      requestTimeoutMs: 500,
+    });
+  const admin = (fetch: typeof globalThis.fetch) =>
+    new RtDbAdminClient({ url: "http://h:8300", adminKey: "key", fetch, requestTimeoutMs: 500 });
+
+  it.each<[string, number, (f: typeof fetch) => Promise<unknown>]>([
+    ["http query 2xx", 200, (f) => http(f).query({ json: { table: "items" } })],
+    ["http query error", 500, (f) => http(f).query({ json: { table: "items" } })],
+    ["http deleteFile error", 500, (f) => http(f).deleteFile("x")],
+    ["http enroll 2xx", 200, (f) => http(f).enroll("g")],
+    ["admin listBackups 2xx", 200, (f) => admin(f).listBackups()],
+    ["admin listBackups error", 500, (f) => admin(f).listBackups()],
+    ["admin exportDb 2xx", 200, (f) => admin(f).exportDb("d")],
+    ["admin exportDbStream error", 500, (f) => admin(f).exportDbStream("d")],
+    ["admin downloadBackup error", 500, (f) => admin(f).downloadBackup("b")],
+    ["admin uploadFile 2xx", 200, (f) => admin(f).uploadFile("d", new ArrayBuffer(1))],
+  ])("rejects a stalled body: %s", async (_name, status, call) => {
+    vi.useFakeTimers();
+    const stalled = stalledBody(status);
+    const assertion = expect(call(stalled.fetch)).rejects.toSatisfy((e: unknown) =>
+      RtDbDeadlineError.is(e),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    await assertion;
+    expect(stalled.signals[0]?.aborted).toBe(true);
+  });
+
+  it("does not cut a slow exportDbStream body", async () => {
+    vi.useFakeTimers();
+    const stalled = stalledBody(200);
+    const stream = await admin(stalled.fetch).exportDbStream("d");
+    await vi.advanceTimersByTimeAsync(5_000);
+    stalled.body().enqueue(new TextEncoder().encode("line"));
+    stalled.body().close();
+    await expect(new Response(stream).text()).resolves.toBe("line");
+    expect(stalled.signals[0]?.aborted).toBe(false);
+  });
+});

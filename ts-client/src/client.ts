@@ -12,12 +12,14 @@ import {
   DEFAULT_HEARTBEAT_MS,
   frameSizeError,
   httpToWs,
+  isolate,
   isThenable,
   REPLAY_BURST,
   REPLAY_WINDOW_MS,
   STABLE_SESSION_MS,
+  wsToHttp,
 } from "./client-transport.js";
-import { RtDbError } from "./errors.js";
+import { RtDbError, type RtDbErrorCode } from "./errors.js";
 import type { TransformOpts, UploadInput } from "./http.js";
 import { RtDbHttpClient } from "./http.js";
 import { parseStepResults, type StepResult } from "./mutation.js";
@@ -270,6 +272,9 @@ export class RtDbClient {
    * frames. A `leavePresence` removes the entry; an `updatePresence` updates
    * the cached state so a reconnect re-joins with the latest, not the original. */
   private readonly joinedRooms = new Map<string, unknown>();
+  /** Monotonic time at which the cached state of a joined room runs out. */
+  private readonly presenceExpiry = new Map<string, number>();
+  private readonly monotonicNow: () => number;
   private readonly presenceErrorListeners = new Map<string, Holders<(err: RtDbError) => void>>();
   /** Rooms this session has had a snapshot for, so their join is known good. */
   private readonly confirmedRooms = new Set<string>();
@@ -360,6 +365,7 @@ export class RtDbClient {
     this.factory =
       options.webSocketFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
     this.now = options.now ?? (() => Date.now());
+    this.monotonicNow = options.now ?? (() => performance.now());
     this.random = options.random ?? Math.random;
     this.setTimeoutImpl = options.setTimeoutImpl ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimeoutImpl = options.clearTimeoutImpl ?? ((h) => clearTimeout(h));
@@ -440,6 +446,7 @@ export class RtDbClient {
     this.token = token;
     this.hasToken = true;
     if (this.stopped) {
+      this.forgetValues();
       return;
     }
     // A fresh credential invalidates every in-flight mutation and any pending
@@ -447,6 +454,7 @@ export class RtDbClient {
     this.rejectAllMutates("connection reset for re-authentication");
     this.rejectAllSchedules("connection reset for re-authentication");
     this.rejectAllWorkflows("connection reset for re-authentication");
+    this.forgetValues();
     this.reconnectAttempt = 0;
     this.preAuthFailures = 0;
     this.setAuthState("authenticating");
@@ -782,7 +790,7 @@ export class RtDbClient {
 
   private httpForStorage(): RtDbHttpClient {
     return new RtDbHttpClient({
-      url: this.options.url,
+      url: wsToHttp(this.options.url),
       db: this.options.db,
       token: this.token ?? "",
     });
@@ -824,6 +832,9 @@ export class RtDbClient {
     assertFrameFits({ type: "presence", room, state: published });
     this.refusedRooms.delete(room);
     this.joinedRooms.set(room, published);
+    if (state !== undefined) {
+      this.presenceExpiry.delete(room);
+    }
     this.presenceRefcounts.set(room, (this.presenceRefcounts.get(room) ?? 0) + 1);
     if (onUpdate) {
       hold(this.presenceListeners, room, onUpdate);
@@ -835,7 +846,7 @@ export class RtDbClient {
     // holds nothing.
     const epoch = this.roomDrops.get(room) ?? 0;
     if (this.authState === "authenticated") {
-      this.send({ type: "presence", room, state: published });
+      this.sendJoin(room);
     }
     let stopped = false;
     const off = () => {
@@ -865,6 +876,8 @@ export class RtDbClient {
   /** Broadcasts updated `state` for the current connection in `room`. The
    * server fans out a fresh `presenceSnapshot` to every member of the room.
    * Also updates the cached join state so a reconnect re-joins with the latest.
+   * After `ttlMs` the state becomes `null` and the member stays; a re-join
+   * sends only what is left of it.
    * No-op on the wire when not authenticated — without a join the server has
    * no member to update — but still updates `joinedRooms` so the buffered join
    * (if any) replays with the latest state on authOk. */
@@ -876,6 +889,11 @@ export class RtDbClient {
     assertFrameFits(frame);
     if (this.joinedRooms.has(room)) {
       this.joinedRooms.set(room, state);
+      if (ttlMs == null) {
+        this.presenceExpiry.delete(room);
+      } else {
+        this.presenceExpiry.set(room, this.monotonicNow() + ttlMs);
+      }
     }
     if (this.authState === "authenticated") {
       this.send(frame);
@@ -919,7 +937,8 @@ export class RtDbClient {
    * ops in `seq` order, deduplicated by `(feedEpoch, seq)` (delivery is
    * at-least-once, so replays after a reconnect are dropped), then the client
    * acks the batch. The first frame after subscribing may carry no ops; it is
-   * not delivered. On every (re)connect the feed re-subscribes from the last
+   * not delivered. A callback that throws is logged, and its batch still counts
+   * as delivered and is acked. On every (re)connect the feed re-subscribes from the last
    * processed seq. A `feedErr` (e.g. `CURSOR_EXPIRED`, meaning resync over the
    * HTTP changes path) is passed to `onError` as an {@link RtDbError} and the
    * feed is torn down with no automatic retry. Returns an unsubscribe.
@@ -1105,6 +1124,18 @@ export class RtDbClient {
     }
   }
 
+  /** Drops every cached result, so that a new listener is never handed rows read
+   * under an earlier credential. Listeners are not told; they keep what they
+   * have until the next `queryUpdate`. */
+  private forgetValues(): void {
+    for (const sub of this.subsByKey.values()) {
+      sub.hasValue = false;
+      sub.last = undefined;
+      sub.serverLast = undefined;
+      sub.optimistic = false;
+    }
+  }
+
   private dispatchMutate(entry: QueuedMutate): void {
     this.pendingMutates.set(entry.mutId, entry);
     this.send(mutateFrame(entry));
@@ -1167,6 +1198,9 @@ export class RtDbClient {
   private openWithToken(token: string | null): void {
     // `hasToken` stays false: only setToken() pins a credential, so every
     // later dial asks getToken() again.
+    if (token !== this.token) {
+      this.forgetValues();
+    }
     this.token = token;
     if (this.stopped) {
       return;
@@ -1273,7 +1307,7 @@ export class RtDbClient {
         // these two codes condemn the credential (its 4401 close set).
         if (msg.error.code === "UNAUTHORIZED" || msg.error.code === "FORBIDDEN") {
           // Terminal from the frame on: the close code can be lost (1006).
-          this.rejectCredential();
+          this.rejectCredential(msg.error.code);
         } else {
           this.socket?.close(CLOSE_APP_DROP, "authErr");
         }
@@ -1507,11 +1541,47 @@ export class RtDbClient {
     this.roomDrops.set(room, (this.roomDrops.get(room) ?? 0) + 1);
     this.presenceRefcounts.delete(room);
     this.joinedRooms.delete(room);
+    this.presenceExpiry.delete(room);
     this.presenceListeners.delete(room);
     this.presenceErrorListeners.delete(room);
     this.presenceFold.delete(room);
     this.confirmedRooms.delete(room);
     this.refusedRooms.delete(room);
+  }
+
+  /** Sends the join of a joined room from its cached state. A join frame carries
+   * no ttl, so a state that has one is joined as `null` and set again with what
+   * is left of it: losing the second frame leaves `null`, not a lasting state. */
+  private sendJoin(room: string): void {
+    const state = this.joinedRooms.get(room);
+    const expiresAt = this.presenceExpiry.get(room);
+    if (expiresAt === undefined) {
+      this.send({ type: "presence", room, state });
+      return;
+    }
+    this.send({ type: "presence", room, state: null });
+    // A newer update or a leave replaces the expiry and sends its own frame.
+    const again = () => {
+      if (this.presenceExpiry.get(room) !== expiresAt) {
+        return;
+      }
+      const left = expiresAt - this.monotonicNow();
+      if (left <= 0) {
+        this.joinedRooms.set(room, null);
+        this.presenceExpiry.delete(room);
+        return;
+      }
+      const ttlMs = Math.max(1, Math.round(left));
+      this.send({ type: "presenceState", room, state, ttlMs });
+    };
+    // A second frame takes its own turn under the rate limit.
+    if (this.draining) {
+      this.replay?.unshift(again);
+    } else if (this.replay || this.windowFull()) {
+      this.enqueue(again);
+    } else {
+      again();
+    }
   }
 
   /** Fold one `presenceDelta` into the room's fold state and fan out the
@@ -1546,7 +1616,7 @@ export class RtDbClient {
     if (state.lastSeq !== null && seq > state.lastSeq + 1) {
       // Gap: a delta was missed. Applying it would corrupt the member list.
       this.presenceFold.delete(room);
-      this.send({ type: "presence", room, state: this.joinedRooms.get(room) });
+      this.sendJoin(room);
       return;
     }
     let members = state.members;
@@ -1603,7 +1673,7 @@ export class RtDbClient {
     for (const room of this.joinedRooms.keys()) {
       jobs.push(() => {
         if (this.joinedRooms.has(room) && !this.refusedRooms.has(room)) {
-          this.send({ type: "presence", room, state: this.joinedRooms.get(room) });
+          this.sendJoin(room);
         }
       });
     }
@@ -1751,7 +1821,7 @@ export class RtDbClient {
 
   /** The server condemned the credential: drop the socket and land idle. Only an
    * explicit connect() or setToken() dials again. */
-  private rejectCredential(): void {
+  private rejectCredential(code: "UNAUTHORIZED" | "FORBIDDEN" = "UNAUTHORIZED"): void {
     this.clearTimers();
     this.detachSocket(4401, "authErr");
     const gen = ++this.generation;
@@ -1761,9 +1831,10 @@ export class RtDbClient {
     this.reconnectAttempt = 0;
     // Queued calls too: sent after the next dial, they would run under a
     // credential they were not made with.
-    this.rejectAllMutates("the server rejected the credential");
-    this.rejectAllSchedules("the server rejected the credential");
-    this.rejectAllWorkflows("the server rejected the credential");
+    this.rejectAllMutates("the server rejected the credential", code);
+    this.rejectAllSchedules("the server rejected the credential", code);
+    this.rejectAllWorkflows("the server rejected the credential", code);
+    this.forgetValues();
     if (gen !== this.generation) {
       return;
     }
@@ -1774,11 +1845,11 @@ export class RtDbClient {
   }
 
   /** Rejects only in-flight (sent, unacked) mutations; never-sent ones stay queued. */
-  private rejectPendingMutates(reason: string): void {
+  private rejectPendingMutates(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
     if (this.pendingMutates.size === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const [mutId, pending] of this.pendingMutates) {
       this.revertOptimistic(mutId);
       pending.reject(error);
@@ -1788,9 +1859,9 @@ export class RtDbClient {
 
   /** Rejects every mutation — in-flight, unsent and offline-queued. Used on terminal
    * teardown (close(), setToken(), a rejected credential): none may replay. */
-  private rejectAllMutates(reason: string): void {
-    this.rejectPendingMutates(reason);
-    const error = new RtDbError("INTERNAL", reason);
+  private rejectAllMutates(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
+    this.rejectPendingMutates(reason, code);
+    const error = new RtDbError(code, reason);
     for (const entry of [...this.unsentMutates.splice(0), ...this.offlineQueue.splice(0)]) {
       this.revertOptimistic(entry.mutId);
       entry.reject(error);
@@ -1811,11 +1882,11 @@ export class RtDbClient {
   }
 
   /** Rejects only in-flight (sent, unacked) schedule requests; never-sent ones stay queued. */
-  private rejectPendingSchedules(reason: string): void {
+  private rejectPendingSchedules(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
     if (this.pendingSchedules.size === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.pendingSchedules.values()) {
       entry.reject(error);
     }
@@ -1823,23 +1894,23 @@ export class RtDbClient {
   }
 
   /** Rejects every schedule request — in-flight and never-sent. Used on terminal teardown. */
-  private rejectAllSchedules(reason: string): void {
-    this.rejectPendingSchedules(reason);
+  private rejectAllSchedules(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
+    this.rejectPendingSchedules(reason, code);
     if (this.unsentSchedules.length === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.unsentSchedules.splice(0)) {
       entry.reject(error);
     }
   }
 
   /** Rejects only in-flight (sent, unacked) workflow requests; never-sent ones stay queued. */
-  private rejectPendingWorkflows(reason: string): void {
+  private rejectPendingWorkflows(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
     if (this.pendingWorkflows.size === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.pendingWorkflows.values()) {
       entry.reject(error);
     }
@@ -1847,12 +1918,12 @@ export class RtDbClient {
   }
 
   /** Rejects every workflow request — in-flight and never-sent. Used on terminal teardown. */
-  private rejectAllWorkflows(reason: string): void {
-    this.rejectPendingWorkflows(reason);
+  private rejectAllWorkflows(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
+    this.rejectPendingWorkflows(reason, code);
     if (this.unsentWorkflows.length === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.unsentWorkflows.splice(0)) {
       entry.reject(error);
     }
@@ -2058,16 +2129,6 @@ function release<F>(rooms: Map<string, Holders<F>>, room: string, callback: F): 
     holders.set(callback, count - 1);
   } else if (holders.delete(callback) && holders.size === 0) {
     rooms.delete(room);
-  }
-}
-
-/** Runs an application callback, so that its throw cannot abort the client's own
- * bookkeeping (a reconnect, above all). */
-function isolate(callback: () => void): void {
-  try {
-    callback();
-  } catch (error) {
-    console.error("RtDbClient listener threw", error);
   }
 }
 

@@ -823,3 +823,138 @@ describe("RtDbClient handshake authErr", () => {
     expect(client.getConnectionState()).toBe("idle");
   });
 });
+
+describe("cached values across credentials (r3-clients-03)", () => {
+  const authOk = { type: "authOk", user: { kind: "machine" } };
+  const items: RtQuery<unknown> = { json: { table: "items" } };
+
+  function session() {
+    const sockets: FakeSocket[] = [];
+    const timers: Array<() => void> = [];
+    const credential = { token: "alice" };
+    const client = new RtDbClient({
+      url: "ws://h:8300",
+      db: "kanban",
+      getToken: () => credential.token,
+      webSocketFactory: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+      heartbeatMs: 0,
+      setTimeoutImpl: (fn) => {
+        timers.push(fn);
+        return timers.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutImpl: () => {},
+    });
+    const authenticate = () => {
+      const s = sockets.at(-1) as FakeSocket;
+      s.open();
+      s.deliver(authOk);
+      return s;
+    };
+    const push = (s: FakeSocket, result: unknown) => {
+      const sub = frames(s).find((m) => m.type === "subscribe");
+      s.deliver({ type: "queryUpdate", queryId: sub?.queryId, result });
+    };
+    const kept: unknown[] = [];
+    client.connect();
+    const first = authenticate();
+    client.subscribe(items, (v) => kept.push(v));
+    push(first, ["alice row"]);
+    const late = () => {
+      const got: unknown[] = [];
+      client.subscribe(items, (v) => got.push(v));
+      return got;
+    };
+    const runTimers = () => {
+      for (const fn of timers.splice(0)) fn();
+    };
+    return { client, credential, sockets, authenticate, push, kept, late, runTimers };
+  }
+
+  it.each([
+    ["setToken(null)", (c: RtDbClient) => c.setToken(null)],
+    ["setToken(bob)", (c: RtDbClient) => c.setToken("bob")],
+    [
+      "setToken on a closed client",
+      (c: RtDbClient) => {
+        c.close();
+        c.setToken(null);
+      },
+    ],
+  ])("hands a new subscriber nothing after %s", (_name, change) => {
+    const s = session();
+    change(s.client);
+    expect(s.late()).toEqual([]);
+    // Existing listeners were not told anything.
+    expect(s.kept).toEqual([["alice row"]]);
+  });
+
+  it("hands a new subscriber nothing after authErr UNAUTHORIZED", () => {
+    const s = session();
+    s.sockets[0].deliver({ type: "authErr", error: { code: "UNAUTHORIZED", message: "no" } });
+    expect(s.late()).toEqual([]);
+  });
+
+  it("drops the cache on a redial with another getToken value, until the new queryUpdate", () => {
+    const s = session();
+    s.credential.token = "bob";
+    s.sockets[0].close(1006);
+    s.runTimers();
+    const got = s.late();
+    expect(got).toEqual([]);
+    s.push(s.authenticate(), ["bob row"]);
+    expect(got).toEqual([["bob row"]]);
+  });
+
+  it("still replays the cached value after a reconnect with the same token", () => {
+    const s = session();
+    s.sockets[0].close(1006);
+    s.runTimers();
+    expect(s.late()).toEqual([["alice row"]]);
+  });
+});
+
+describe("error code of a rejected credential (r3-clients-18)", () => {
+  const calls = (client: RtDbClient) => [
+    client.mutate({ steps: [] }),
+    client.listSchedules(),
+    client.listWorkflows(),
+  ];
+  function authed() {
+    const h = newClient();
+    h.client.connect();
+    h.sockets[0].open();
+    h.sockets[0].deliver({ type: "authOk", user: { kind: "machine" } });
+    return h;
+  }
+  const expectCode = async (promises: Array<Promise<unknown>>, code: string) => {
+    const settled = await Promise.allSettled(promises);
+    expect(settled.map((s) => (s.status === "rejected" ? s.reason.code : s.status))).toEqual(
+      promises.map(() => code),
+    );
+  };
+
+  it.each(["UNAUTHORIZED", "FORBIDDEN"])("rejects waiting calls with %s", async (code) => {
+    const { client, sockets } = authed();
+    const waiting = calls(client);
+    sockets[0].deliver({ type: "authErr", error: { code, message: "no" } });
+    await expectCode(waiting, code);
+  });
+
+  it("uses UNAUTHORIZED for a bare 4401 close", async () => {
+    const { client, sockets } = authed();
+    const waiting = calls(client);
+    sockets[0].close(4401);
+    await expectCode(waiting, "UNAUTHORIZED");
+  });
+
+  it("keeps INTERNAL for a plain drop", async () => {
+    const { client, sockets } = authed();
+    const waiting = calls(client);
+    sockets[0].close(1006);
+    await expectCode(waiting, "INTERNAL");
+  });
+});

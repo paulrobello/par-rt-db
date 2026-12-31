@@ -542,3 +542,22 @@ describe("declined query shapes", () => {
     expect(projectOptimisticUpdate(query, [{ _id: "a" }], insert).overlaid).toBe(false);
   });
 });
+
+describe("insert position follows the query order (r3-clients-06)", () => {
+  const last = [doc({ _id: "a", n: 1 })];
+  const two = txn([
+    { op: "insert", table: "items", doc: { n: 2 } },
+    { op: "insert", table: "items", doc: { n: 3 } },
+  ]);
+  const order = (query: QueryJson) =>
+    (projectOptimisticUpdate(query, last, two).value as Doc[]).map((d) => d.n);
+
+  it("puts inserts in front of an order desc list, newest first", () => {
+    expect(order({ table: "items", order: "desc" })).toEqual([3, 2, 1]);
+  });
+
+  it("appends for asc and for no order", () => {
+    expect(order({ table: "items", order: "asc" })).toEqual([1, 2, 3]);
+    expect(order({ table: "items" })).toEqual([1, 2, 3]);
+  });
+});
