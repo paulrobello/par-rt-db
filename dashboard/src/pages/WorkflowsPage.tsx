@@ -14,9 +14,10 @@ import s from "./WorkflowsPage.module.css";
  * admin GET) to keep countdowns and statuses current without a manual click. */
 const REFRESH_MS = 3000;
 
-/** `stuck` spans two server statuses (terminal `failed`, or a non-terminal run
- * that has burned attempts of its current step), so it is filtered here, not
- * server-side. A retrying run sits in `pending`/`running` with attempts > 0. */
+/** `stuck` is a terminal `failed` run, or a non-terminal one that has burned
+ * attempts of its current step (`pending`/`running` with attempts > 0). The
+ * server filters by one status, so the preset asks for each of the three and
+ * narrows the retrying ones here. */
 const STATUS_FILTERS = [
   "all",
   "stuck",
@@ -47,6 +48,25 @@ function isStuck(w: WorkflowInfo): boolean {
   return (
     w.status === "failed" || ((w.status === "pending" || w.status === "running") && w.attempts > 0)
   );
+}
+
+// The server's largest workflow list.
+const STUCK_LIMIT = 500;
+const STUCK_STATUSES = ["failed", "pending", "running"] as const;
+
+async function fetchStuck(
+  client: ReturnType<typeof useAdmin>["client"],
+  db: string,
+): Promise<{ runs: WorkflowInfo[]; truncated: boolean }> {
+  const lists = await Promise.all(
+    STUCK_STATUSES.map((status) => client.adminListWorkflows(db, { status, limit: STUCK_LIMIT })),
+  );
+  // A run can change status between the calls and show up in two answers.
+  const byId = new Map(lists.flat().map((w) => [w.id, w]));
+  return {
+    runs: [...byId.values()].filter(isStuck).sort((a, b) => b.createdAt - a.createdAt),
+    truncated: lists.some((list) => list.length >= STUCK_LIMIT),
+  };
 }
 
 function isTerminal(w: WorkflowInfo): boolean {
@@ -137,19 +157,18 @@ export function WorkflowsPage() {
   }, [db, databases]);
 
   const {
-    data: runs,
+    data: { runs, truncated },
     loading,
     error: listError,
     refresh,
   } = useAsync(
     async () => {
-      const opts = filter === "all" || filter === "stuck" ? {} : { status: filter };
-      let list = await client.adminListWorkflows(db, opts);
-      if (filter === "stuck") list = list.filter(isStuck);
-      return list;
+      if (filter === "stuck") return fetchStuck(client, db);
+      const opts = filter === "all" ? {} : { status: filter };
+      return { runs: await client.adminListWorkflows(db, opts), truncated: false };
     },
     [client, db, filter],
-    [] as WorkflowInfo[],
+    { runs: [] as WorkflowInfo[], truncated: false },
     {
       enabled: !!db,
       // Switching databases or the status filter should not show the previous
@@ -331,6 +350,11 @@ export function WorkflowsPage() {
 
       {listError && <p className={s.error}>{listError}</p>}
       {actionError && <p className={s.error}>{actionError}</p>}
+      {truncated && (
+        <p className={s.warn}>
+          a status list is full at {STUCK_LIMIT} runs — older runs may be missing.
+        </p>
+      )}
 
       {!db ? (
         <p className={s.muted}>select a database.</p>
