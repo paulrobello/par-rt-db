@@ -169,7 +169,7 @@ private final class CascadeFrame {
 /// semantics. Not Sendable — synchronous test infrastructure driven from one
 /// context, exactly like the TS original.
 public final class InMemoryRtDbClient: MigrationStore {
-    private let nowFn: @Sendable () -> Int64
+    let nowFn: @Sendable () -> Int64
     private let randomFn: @Sendable () -> Double
     var schema: SchemaDef?
     var tables: [String: RowStore] = [:]
