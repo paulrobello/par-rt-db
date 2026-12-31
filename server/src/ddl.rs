@@ -664,8 +664,10 @@ fn reject_unfit_index_where(
 }
 
 /// Refuses an `authorize` rule that does not compile against its field types,
-/// which would fail every user's scan. A table whose rule and field types are
-/// unchanged is skipped, so a database already holding such a rule can re-push.
+/// which would fail every user's scan. An index changes how a rule compiles, so
+/// a table is skipped when its rule and fields are unchanged and either its
+/// indexes are too or the rule already failed against the previous schema: a
+/// database already holding such a rule can still re-push and add indexes.
 fn reject_unfit_authorize(
     db: &str,
     previous: Option<&SchemaDef>,
@@ -676,18 +678,28 @@ fn reject_unfit_authorize(
         email: Some("sample@example.com".to_string()),
         ..Default::default()
     };
-    for (name, table) in &schema.tables {
-        let unchanged = previous
-            .and_then(|s| s.tables.get(name))
-            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
-        if table.authorize.is_none() || unchanged {
-            continue;
-        }
+    let compile_scan = |schema: &SchemaDef, table: &str| {
         let scan = crate::query::Query {
-            table: name.clone(),
+            table: table.to_string(),
             ..Default::default()
         };
-        if let Err(e) = crate::query::compile_query(db, schema, &scan, &sample, false) {
+        crate::query::compile_query(db, schema, &scan, &sample, false).map(drop)
+    };
+    for (name, table) in &schema.tables {
+        if table.authorize.is_none() {
+            continue;
+        }
+        let skip = previous.is_some_and(|previous| {
+            previous.tables.get(name).is_some_and(|old| {
+                old.authorize == table.authorize
+                    && old.fields == table.fields
+                    && (old.indexes == table.indexes || compile_scan(previous, name).is_err())
+            })
+        });
+        if skip {
+            continue;
+        }
+        if let Err(e) = compile_scan(schema, name) {
             return Err(RtDbError::bad_request(format!(
                 "authorize on table '{name}' does not fit its fields: {}",
                 e.message

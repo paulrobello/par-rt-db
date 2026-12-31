@@ -5605,3 +5605,46 @@ async fn push_refuses_an_authorize_rule_that_does_not_fit_its_field() {
         );
     }
 }
+
+fn union_rule_schema(op: &str, indexed: &[&str]) -> serde_json::Value {
+    let indexes: Vec<serde_json::Value> = indexed
+        .iter()
+        .map(|f| json!({"name":format!("by_{f}"),"fields":[f]}))
+        .collect();
+    json!({"tables":{"t":{
+        "fields":{"s":{"type":"string"},"r":{"type":"union","variants":[
+            {"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},
+        "indexes":indexes,
+        "authorize":{"op":op,"field":"r","value":5}}}})
+}
+
+// r3-sql-schema-04
+#[tokio::test]
+async fn adding_an_index_that_breaks_an_authorize_rule_is_refused() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name).await?;
+    let fresh = crate::common::wrap_test_db(name);
+    let schema =
+        |op: &str, idx: &[&str]| serde_json::from_value::<SchemaDef>(union_rule_schema(op, idx));
+    push_schema(&state.pool, &fresh, schema("eq", &[])?).await?;
+    let err = push_schema(&state.pool, &fresh, schema("eq", &["r"])?)
+        .await
+        .expect_err("the index makes the rule stop compiling");
+    assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+
+    // A stored rule that is already broken blocks neither push.
+    let (stored, _) = push_schema(&state.pool, &fresh, schema("eq", &[])?).await?;
+    let mut stored = serde_json::to_value(&stored)?;
+    stored["tables"]["t"]["authorize"]["op"] = json!("gt");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"db_{}\".meta SET value = $1 WHERE key = 'schema'",
+        fresh.as_str()
+    )))
+    .bind(&stored)
+    .execute(&state.pool)
+    .await?;
+    push_schema(&state.pool, &fresh, schema("gt", &[])?).await?;
+    push_schema(&state.pool, &fresh, schema("gt", &["s"])?).await?;
+    Ok(())
+}
