@@ -495,6 +495,9 @@ pub async fn merge_users(
     // guest row, so the merge can be run again.
     for db in &dbs {
         merge.run(db, &mut report).await?;
+        // `run` looks for jobs before the committer turn, so a guest write
+        // that was in flight at the re-point can enqueue one behind that look.
+        merge.repoint_jobs(db).await?;
     }
 
     let deleted = sqlx::query("DELETE FROM rtdb_auth.users WHERE id = $1 AND anonymous = TRUE")
@@ -516,6 +519,24 @@ struct DbMerge<'a> {
 }
 
 impl DbMerge<'_> {
+    /// Hands the guest's jobs and workflow runs in `db` to the target. `false`
+    /// when the database was dropped meanwhile.
+    async fn repoint_jobs(&self, db: &str) -> Result<bool, RtDbError> {
+        let pool = &self.state.pool;
+        match repoint_enqueuers(pool, db, self.anon_id, self.enqueuer).await {
+            Ok(0) => Ok(true),
+            Ok(rows) => {
+                tracing::info!(db = %db, rows, "merge: re-homed jobs and workflow runs");
+                Ok(true)
+            }
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => Err(err),
+            Err(err) => match crate::db::database_exists(pool, db).await {
+                Ok(false) => Ok(false),
+                Ok(true) | Err(_) => Err(err),
+            },
+        }
+    }
+
     /// Adds what moved to `report`. `READ_ONLY` means a quiesced database
     /// refused its part.
     async fn run(&self, db: &str, report: &mut MergeReport) -> Result<(), RtDbError> {
@@ -523,16 +544,10 @@ impl DbMerge<'_> {
             state,
             anon_id,
             real_id,
-            enqueuer,
+            ..
         } = *self;
-        match repoint_enqueuers(&state.pool, db, anon_id, enqueuer).await {
-            Ok(0) => {}
-            Ok(rows) => tracing::info!(db = %db, rows, "merge: re-homed jobs and workflow runs"),
-            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => return Err(err),
-            Err(err) => match crate::db::database_exists(&state.pool, db).await {
-                Ok(false) => return Ok(()),
-                Ok(true) | Err(_) => return Err(err),
-            },
+        if !self.repoint_jobs(db).await? {
+            return Ok(());
         }
         let restamp = match restamp_needed(state, db, anon_id).await {
             Ok(Restamp::Committer) => {
