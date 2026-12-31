@@ -106,29 +106,53 @@ describe("WorkflowsPage", () => {
     });
   });
 
-  it("filters the stuck preset client-side to failed or retrying runs", async () => {
-    adminClientMock.adminListWorkflows.mockResolvedValue([
-      failedRun,
-      retryingRun,
-      run({
-        id: "run00004-dddd",
-        name: "fine",
-        status: "success",
-        currentStep: 3,
-        finishedAt: now,
-      }),
-    ]);
+  it("builds the stuck preset from the failed, pending and running lists", async () => {
+    const olderFailed = { ...failedRun, createdAt: now - 60_000 };
+    const answers: Record<string, WorkflowInfo[]> = {
+      // `notify` changed status between the calls, so two answers hold it.
+      failed: [olderFailed],
+      pending: [retryingRun, run({ id: "run00006-ffff", name: "queued", status: "pending" })],
+      running: [retryingRun],
+    };
+    adminClientMock.adminListWorkflows.mockImplementation(
+      async (_db: string, opts: { status?: string }) => answers[opts.status ?? ""] ?? [],
+    );
     const user = userEvent.setup();
     render(<WorkflowsPage />);
 
     await user.selectOptions(await screen.findByLabelText("status"), "stuck");
-    await screen.findByText("backfill");
+    await screen.findByText("backfill", {}, { timeout: 60_000 });
 
-    // Fetched unfiltered (stuck spans two server statuses), then narrowed here.
-    expect(adminClientMock.adminListWorkflows).toHaveBeenLastCalledWith("db1", {});
-    expect(screen.getByText("notify")).toBeInTheDocument();
-    expect(screen.queryByText("fine")).not.toBeInTheDocument();
-  });
+    for (const status of ["failed", "pending", "running"]) {
+      expect(adminClientMock.adminListWorkflows).toHaveBeenCalledWith("db1", {
+        status,
+        limit: 500,
+      });
+    }
+    // Newest first, each run once, and no healthy run.
+    const names = screen
+      .getAllByRole("button", { name: "steps" })
+      .map((b) => b.closest("tr")?.querySelector("span")?.textContent);
+    expect(names).toEqual(["notify", "backfill"]);
+    expect(screen.queryByText(/older runs may be missing/)).not.toBeInTheDocument();
+  }, 120_000);
+
+  it("says that older runs may be missing when a stuck list is full", async () => {
+    const full = Array.from({ length: 500 }, (_, i) =>
+      run({ id: `full${String(i).padStart(4, "0")}`, name: `r${i}`, status: "running" }),
+    );
+    adminClientMock.adminListWorkflows.mockImplementation(
+      async (_db: string, opts: { status?: string }) => (opts.status === "running" ? full : []),
+    );
+    const user = userEvent.setup();
+    render(<WorkflowsPage />);
+
+    await user.selectOptions(await screen.findByLabelText("status"), "stuck");
+
+    expect(
+      await screen.findByText(/older runs may be missing/, {}, { timeout: 60_000 }),
+    ).toBeInTheDocument();
+  }, 120_000);
 
   it("expands a run into its per-step timeline", async () => {
     adminClientMock.adminListWorkflows.mockResolvedValue([runningRun]);

@@ -245,17 +245,28 @@ fn resume_command(
     start_line: usize,
 ) -> String {
     let mut cmd = format!(
-        "rtdb import {table} {} --start-line {start_line}",
-        file.display()
+        "rtdb import {} {} --start-line {start_line}",
+        shell_arg(table),
+        shell_arg(&file.display().to_string())
     );
     if let Some(on_conflict) = on_conflict {
-        cmd.push_str(&format!(" --on-conflict {on_conflict}"));
+        cmd.push_str(&format!(" --on-conflict {}", shell_arg(on_conflict)));
     }
     if let Some(key) = key {
-        cmd.push_str(&format!(" --key {key}"));
+        cmd.push_str(&format!(" --key {}", shell_arg(key)));
     }
     cmd.push_str(&format!(" --batch {batch}"));
     cmd
+}
+
+/// `arg` as one word of a POSIX shell command line, quoted only if it has to be.
+fn shell_arg(arg: &str) -> Cow<'_, str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        Cow::Borrowed(arg)
+    } else {
+        Cow::Owned(format!("'{}'", arg.replace('\'', r"'\''")))
+    }
 }
 
 /// Resolve `--on-conflict` / `--key` into a [`Mode`], rejecting the invalid
@@ -445,6 +456,26 @@ mod tests {
         assert_eq!(
             resume_command("items", path, Some("update"), Some("slug"), 250, 751),
             "rtdb import items seed.jsonl --start-line 751 --on-conflict update --key slug --batch 250"
+        );
+    }
+
+    #[test]
+    fn resume_command_quotes_what_a_shell_would_split_or_run() {
+        for (file, quoted) in [
+            ("my data/seed.jsonl", "'my data/seed.jsonl'"),
+            ("o'brien.jsonl", r"'o'\''brien.jsonl'"),
+            ("a;b.jsonl", "'a;b.jsonl'"),
+            ("$(id).jsonl", "'$(id).jsonl'"),
+            ("", "''"),
+        ] {
+            assert_eq!(
+                resume_command("items", Path::new(file), None, None, 500, 501),
+                format!("rtdb import items {quoted} --start-line 501 --batch 500")
+            );
+        }
+        assert_eq!(
+            resume_command("a b", Path::new("s"), Some("u p"), Some("k;"), 1, 2),
+            "rtdb import 'a b' s --start-line 2 --on-conflict 'u p' --key 'k;' --batch 1"
         );
     }
 

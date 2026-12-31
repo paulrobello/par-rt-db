@@ -15,6 +15,8 @@ const OP_FILTERS = [
   "patch",
   "replace",
   "delete",
+  "upsert",
+  "purge",
   "config",
   "verified-email-access",
   "anonymous-access",
@@ -23,10 +25,18 @@ const OP_FILTERS = [
   "revoke-token",
 ] as const;
 
-// Known write sources (CLAUDE.md op-feed tap sites). The server may emit others
-// — the select covers the documented set; fall back to leaving it at "any" and
-// the row's literal source still renders in the table.
-const SOURCE_FILTERS = ["mutate", "scheduled", "ttl", "migrate", "admin"] as const;
+// Every source the server writes audit rows with.
+const SOURCE_FILTERS = [
+  "mutate",
+  "scheduled",
+  "workflow",
+  "ttl",
+  "migrate",
+  "merge",
+  "bulk",
+  "purge",
+  "admin",
+] as const;
 
 const DEFAULT_LIMIT = 100;
 
