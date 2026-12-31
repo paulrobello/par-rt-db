@@ -199,10 +199,12 @@ class _Sub:
     # with ``optimistic_updates=True``). ``query`` is the wire dict (the
     # projection input); ``server_last`` is the raw authoritative result (the
     # projection base, updated on each ``queryUpdate``); ``optimistic_active`` is
-    # true while an overlay is currently covering ``value``.
+    # true while an overlay is currently covering ``value``, and ``overlaid`` is
+    # then that overlay's raw result, which the next one projects onto.
     query: dict[str, Any] = field(default_factory=dict)
     server_last: Any = None
     optimistic_active: bool = False
+    overlaid: Any = None
 
 
 @dataclass
@@ -904,6 +906,7 @@ class RtDbClient:
         # Reconcile: the authoritative result supersedes any in-flight overlay;
         # record it as the new projection base (raw — pre-model-validation).
         sub.optimistic_active = False
+        sub.overlaid = None
         # No mutation may roll this subscription back past this value.
         for qids in self._overlays.values():
             qids.discard(sub.query_id)
@@ -1567,20 +1570,25 @@ class RtDbClient:
 
     def _apply_optimistic(self, mut_id: str, txn_dict: dict[str, Any]) -> None:
         """For each live subscription whose projection base is known, project
-        ``txn_dict`` onto it; for each non-decline projection, push the overlaid
+        ``txn_dict`` onto the result it shows; for each non-decline projection, push the overlaid
         value through the sub immediately and record its ``query_id`` under
         ``mut_id`` in ``_overlays`` so a later rollback can find it."""
         now_ms = int(time.time() * 1000)
         steps = txn_dict.get("steps") or []
         touched: set[str] = set()
         for sub in self._subs_by_id.values():
-            base = sub.server_last
-            if base is None:
+            # By the flag: an overlay on a point read can itself be null.
+            if sub.optimistic_active:
+                base = sub.overlaid
+            elif sub.server_last is not None:
+                base = sub.server_last
+            else:
                 continue
             overlaid, did = _project_optimistic(sub.query, base, steps, now_ms)
             if not did:
                 continue
             sub.optimistic_active = True
+            sub.overlaid = overlaid
             sub.value = _reproject(sub, overlaid)
             sub.version += 1
             self._notify(sub)
@@ -1597,6 +1605,7 @@ class RtDbClient:
             return
         if sub.optimistic_active and sub.server_last is not None:
             sub.optimistic_active = False
+            sub.overlaid = None
             sub.value = _reproject(sub, sub.server_last)
             sub.version += 1
             self._notify(sub)

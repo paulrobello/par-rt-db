@@ -766,6 +766,52 @@ fn apply_optimistic_pushes_overlay_when_enabled() {
     assert!(opt.active, "overlay marked active");
 }
 
+/// A second overlay adds to the first, and one `MutateErr` or `QueryUpdate`
+/// drops both.
+#[tokio::test]
+async fn a_second_overlay_adds_to_the_first() {
+    for by_error in [true, false] {
+        let (inner, rx) = rig_with_sub_and_config(Config {
+            optimistic_updates: true,
+            ..Config::default()
+        });
+        let server = json!([{"_id":"a","n":1}]);
+        let mut queues = PendingQueues::default();
+        let update = || ServerMessage::QueryUpdate {
+            query_id: "sub-1".into(),
+            result: server.clone(),
+        };
+        apply_server_message(&inner, update(), &mut queues);
+        for (mut_id, n) in [("mut-1", 2), ("mut-2", 3)] {
+            let txn = crate::mutation::Mutation::new()
+                .insert("items", json!({ "n": n }))
+                .build();
+            apply_optimistic(&inner, mut_id, &txn);
+        }
+        let shown = |snapshot: Snapshot| match snapshot {
+            Snapshot::Value(v) => v
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|d| d["n"].as_i64())
+                .collect::<Vec<_>>(),
+            other => panic!("expected Value, got {other:?}"),
+        };
+        assert_eq!(shown(rx.borrow().clone()), [Some(1), Some(2), Some(3)]);
+
+        let end = if by_error {
+            ServerMessage::MutateErr {
+                mut_id: "mut-1".into(),
+                error: RtDbError::new(ErrorCode::Internal, "boom"),
+            }
+        } else {
+            update()
+        };
+        apply_server_message(&inner, end, &mut queues);
+        assert_eq!(shown(rx.borrow().clone()), [Some(1)], "by_error={by_error}");
+    }
+}
+
 /// Reconcile hook: a `QueryUpdate` clears an active overlay, pushes the
 /// authoritative value, and records it as the new projection base.
 #[test]

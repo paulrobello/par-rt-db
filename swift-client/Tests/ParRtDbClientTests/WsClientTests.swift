@@ -2301,6 +2301,32 @@ struct WsClientTests {
         await harness.client.close()
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func optimisticSecondOverlayAddsToTheFirst(endByError: Bool) async throws {
+        let (harness, sub) = try await optimisticHarness()
+        var tasks: [Task<Void, Never>] = []
+        for num in 2 ... 3 {
+            let txn = try MutationBuilder().insert("t", ["n": .int(Int64(num))]).build()
+            tasks.append(Task { _ = try? await harness.client.mutate(txn) })
+            try await waitUntil("overlay \(num)") {
+                if case let .value(docs) = sub.current {
+                    return docs.map(\.num) == Array(1 ... num)
+                }
+                return false
+            }
+        }
+        await harness.fake.release(
+            endByError
+                ? #"{"type":"mutateErr","mutId":"mut-1","error":{"code":"INTERNAL","message":"boom"}}"#
+                : #"{"type":"queryUpdate","queryId":"sub-1","result":[{"_id":"a","n":1}]}"#
+        )
+        try await waitUntil("server value") { sub.current == .value([Task14Doc(id: "a", num: 1)]) }
+        await harness.client.close()
+        for task in tasks {
+            await task.value
+        }
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func optimisticDisabledByDefaultLeavesSnapshotsAlone() async throws {
         // Default config: optimisticUpdates off ⇒ pre-optimistic behavior.

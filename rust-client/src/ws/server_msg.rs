@@ -87,6 +87,7 @@ fn on_query_update(
                 {
                     let mut opt = sub.optimistic.lock().unwrap_or_else(|p| p.into_inner());
                     opt.active = false;
+                    opt.overlaid = None;
                     opt.server_last = Some(result.clone());
                 }
                 let _ = sub.tx.send(Snapshot::Value(Box::new(result)));
@@ -432,12 +433,18 @@ pub(super) fn apply_optimistic(inner: &ClientInner, mut_id: &str, txn: &Transact
     let mut touched: Vec<String> = Vec::new();
     for sub in maps.by_key.values() {
         let mut opt = sub.optimistic.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(base) = opt.server_last.clone() else {
+        let base = if opt.active {
+            &opt.overlaid
+        } else {
+            &opt.server_last
+        };
+        let Some(base) = base.clone() else {
             continue;
         };
         match project_optimistic_update(&sub.query, &base, txn, now) {
             OptimisticProjection::Overlaid(v) => {
                 opt.active = true;
+                opt.overlaid = Some(v.clone());
                 let _ = sub.tx.send(Snapshot::Value(Box::new(v)));
                 touched.push(sub.query_id.clone());
             }
@@ -464,6 +471,7 @@ fn revert_overlay(maps: &SubMaps, query_id: &str) {
             && let Some(base) = opt.server_last.clone()
         {
             opt.active = false;
+            opt.overlaid = None;
             let _ = sub.tx.send(Snapshot::Value(Box::new(base)));
         }
     }

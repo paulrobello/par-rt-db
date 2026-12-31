@@ -157,6 +157,8 @@ impl Default for Tuning {
 pub(super) struct OptimisticState {
     pub(super) active: bool,
     pub(super) server_last: Option<serde_json::Value>,
+    /// The overlaid result while `active`: the next overlay projects onto it.
+    pub(super) overlaid: Option<serde_json::Value>,
 }
 
 /// One server subscription, shared by every caller subscribed to the same query

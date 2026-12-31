@@ -148,7 +148,8 @@ extension RtDbClient {
     /// fields are rust's per-sub `OptimisticState`: `serverLast` is the
     /// projection base (most recent authoritative result, set on each
     /// `queryUpdate`); `optimisticActive` is true while an overlay is
-    /// covering the sinks (set on apply, cleared on reconcile/rollback).
+    /// covering the sinks (set on apply, cleared on reconcile/rollback), and
+    /// `latest` is then the overlaid result the next overlay projects onto.
     struct SubscriptionEntry {
         let queryId: String
         let query: Query
@@ -375,7 +376,12 @@ extension RtDbClient {
         var touched: Set<String> = []
         var projections: [(key: String, value: JSONValue)] = []
         for (key, entry) in subscriptionsByKey {
-            guard let base = entry.serverLast else { continue }
+            var base = entry.serverLast
+            // By the flag: an overlay on a point read can itself be null.
+            if entry.optimisticActive, case let .value(shown) = entry.latest {
+                base = shown
+            }
+            guard let base else { continue }
             if case let .overlaid(value) = projectOptimisticUpdate(
                 query: entry.query, last: base, txn: txn, now: now
             ) {
