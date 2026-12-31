@@ -388,6 +388,7 @@ fn rig_with_presence(room: &str) -> (Arc<ClientInner>, watch::Receiver<PresenceS
     let state = Arc::new(PresenceRoomState {
         room: room.to_string(),
         state: Mutex::new(None),
+        expires_at: Mutex::new(None),
         last_seq: Mutex::new(None),
         tx,
         confirmed: AtomicBool::new(false),
@@ -438,6 +439,7 @@ fn rig_with_presence_and_cmds(
     let state = Arc::new(PresenceRoomState {
         room: room.to_string(),
         state: Mutex::new(None),
+        expires_at: Mutex::new(None),
         last_seq: Mutex::new(None),
         tx,
         confirmed: AtomicBool::new(false),
@@ -2107,4 +2109,63 @@ async fn a_refused_call_names_the_rejection_code() {
         assert_eq!(refused.code, want, "{authed} {frame:?} {close:?}");
         client.close();
     }
+}
+
+/// The `(type, state)` pairs a re-join sends, and the ttl of its state frame.
+async fn rejoin_frames(ttl_ms: Option<u64>, expire: bool, gap: bool) -> Vec<Value> {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let _room = client.presence("r", Some(json!("start")));
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "start");
+    send_json(&mut ws, json!({"type":"presenceSnapshot","room":"r","members":[]})).await;
+    client.update_presence("r", json!("typing"), ttl_ms);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
+    if expire {
+        // Longer than the ttl; a slow machine only makes it longer.
+        tokio::time::sleep(Duration::from_millis(ttl_ms.unwrap_or(0) + 20)).await;
+    }
+    if gap {
+        for seq in [1, 3] {
+            let delta = json!({"type":"presenceDelta","room":"r","seq":seq,
+                "joined":[],"left":[],"stateChanged":[]});
+            send_json(&mut ws, delta).await;
+        }
+    } else {
+        ws.close(None).await.unwrap();
+        ws = accept_dial(&listener).await;
+        auth_ok(&mut ws).await;
+    }
+    let mut frames = vec![next_frame(&mut ws).await.unwrap()];
+    // A later call marks the end of the re-join.
+    client.leave_presence("r");
+    loop {
+        let frame = next_frame(&mut ws).await.unwrap();
+        if frame["type"] == "leavePresence" {
+            break;
+        }
+        frames.push(frame);
+    }
+    client.close();
+    frames
+}
+
+#[tokio::test]
+async fn a_rejoin_keeps_what_is_left_of_a_ttl() {
+    for gap in [false, true] {
+        let frames = rejoin_frames(Some(600_000), false, gap).await;
+        assert_eq!(frames.len(), 2, "gap={gap}: {frames:?}");
+        assert_eq!(frames[0]["type"], "presence");
+        assert_eq!(frames[0]["state"], Value::Null);
+        assert_eq!(frames[1]["type"], "presenceState");
+        assert_eq!(frames[1]["state"], "typing");
+        let left = frames[1]["ttlMs"].as_u64().unwrap();
+        assert!((1..=600_000).contains(&left), "{left}");
+    }
+    let expired = rejoin_frames(Some(50), true, false).await;
+    assert_eq!(expired.len(), 1, "{expired:?}");
+    assert_eq!(expired[0]["state"], Value::Null);
+    let kept = rejoin_frames(None, false, false).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["state"], "typing");
 }

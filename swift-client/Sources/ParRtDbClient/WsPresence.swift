@@ -114,6 +114,8 @@ extension RtDbClient {
     struct PresenceRoom {
         let room: String
         var state: JSONValue?
+        /// When `state` runs out (scheduler milliseconds), if set with a ttl.
+        var expiresAt: UInt64?
         var latest: PresenceSnapshot
         var sinks: [PresenceSink]
         /// The last applied `presenceDelta`'s per-room `seq` (nil until the
@@ -168,6 +170,7 @@ extension RtDbClient {
             // latest value (mirrors the TS client's joinedRooms.set on join).
             if let state {
                 entry.state = state
+                entry.expiresAt = nil
             }
             seeded = entry.latest
             entry.sinks.append(sink)
@@ -187,16 +190,17 @@ extension RtDbClient {
         if !sentPresenceRooms.contains(room) {
             if let transport = liveTransport() {
                 sentPresenceRooms.insert(room)
-                await sendReservedBestEffort(
-                    "presence", .presence(room: room, state: presenceRooms[room]?.state), on: transport
-                )
+                if let join = joinFrame(room: room) {
+                    await sendReservedBestEffort("presence", join, on: transport)
+                    await sendTtl(room: room)
+                }
             } else if isNew || rejoin {
                 queueRegistration(Self.roomKey(room))
             }
         } else if rejoin {
             // The room stays marked as sent, so a leave made while this join
             // waits still goes out, behind it.
-            await sendControl("presence", .presence(room: room, state: presenceRooms[room]?.state))
+            await sendJoin(room: room)
         }
         // Watch-channel parity: a late joiner's `current` (and stream) start
         // at the room's LATEST snapshot — never re-deliver `.pending`.
@@ -260,6 +264,8 @@ extension RtDbClient {
             return
         }
         entry.state = state
+        // Clamped so the sum cannot overflow.
+        entry.expiresAt = ttlMs.map { scheduler.now() + min($0, 1 << 53) }
         presenceRooms[room] = entry
         // Relay only while joined on this session (rust's Cmd::PresenceUpdate
         // arm checks `sent_rooms`).
@@ -318,8 +324,46 @@ extension RtDbClient {
     func resendPresenceJoin(room: String) async {
         // A leave may have landed before this task ran, and a join sent after
         // it leaves a ghost member. No suspension between check and send.
-        guard let entry = presenceRooms[room], sentPresenceRooms.contains(room) else { return }
-        await sendControl("presence", .presence(room: room, state: entry.state))
+        guard sentPresenceRooms.contains(room) else { return }
+        await sendJoin(room: room)
+    }
+
+    // A join frame carries no ttl, so a cached state that has one is joined
+    // as null and set again: losing the second frame leaves null, not a stuck
+    // state.
+
+    /// The join of a room, from its cached state.
+    private func joinFrame(room: String) -> ClientMessage? {
+        guard var entry = presenceRooms[room] else { return nil }
+        guard let expiresAt = entry.expiresAt else {
+            return .presence(room: room, state: entry.state)
+        }
+        if expiresAt <= scheduler.now() {
+            entry.state = nil
+            entry.expiresAt = nil
+            presenceRooms[room] = entry
+        }
+        return .presence(room: room, state: nil)
+    }
+
+    /// What follows a join: the cached state with the time it has left.
+    private func ttlFrame(room: String) -> ClientMessage? {
+        let now = scheduler.now()
+        guard let entry = presenceRooms[room], let expiresAt = entry.expiresAt,
+              let state = entry.state, expiresAt > now
+        else { return nil }
+        return .presenceState(room: room, state: state, ttlMs: expiresAt - now)
+    }
+
+    private func sendJoin(room: String) async {
+        guard let join = joinFrame(room: room) else { return }
+        await sendControl("presence", join)
+        await sendTtl(room: room)
+    }
+
+    private func sendTtl(room: String) async {
+        guard sentPresenceRooms.contains(room), let update = ttlFrame(room: room) else { return }
+        await sendControl("presenceState", update)
     }
 
     /// The next joined room, in join order, without a join frame on this
@@ -327,10 +371,15 @@ extension RtDbClient {
     /// its latest cached state; it is marked sent.
     func nextPresenceFrame() -> ClientMessage? {
         for room in presenceOrder {
-            guard let entry = presenceRooms[room], !entry.refused,
+            guard presenceRooms[room]?.refused == false,
                   sentPresenceRooms.insert(room).inserted
             else { continue }
-            return .presence(room: room, state: entry.state)
+            let join = joinFrame(room: room)
+            if let update = ttlFrame(room: room) {
+                // Order 0 puts it next, behind the join.
+                deferredFrames.insert((0, update), at: 0)
+            }
+            return join
         }
         return nil
     }

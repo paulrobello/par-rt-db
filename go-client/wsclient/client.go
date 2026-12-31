@@ -125,6 +125,8 @@ type Client struct {
 	presenceMu    sync.Mutex
 	presenceJoins map[string]wire.JSONValue
 	presenceFolds map[string]*presenceFold
+	// presenceExpiry is when a cached state set with a ttl runs out.
+	presenceExpiry map[string]time.Time
 	// presenceHolders lists who keeps each room joined (nameHolder or a
 	// PresenceJoin's token); presenceWriter is who set its current state.
 	presenceHolders map[string]map[uint64]bool

@@ -256,6 +256,8 @@ class _PresenceRoom:
 
     room: str
     join_state: Any | None = None
+    #: When ``join_state`` runs out (the client's monotonic clock), if it has a ttl.
+    expires_at: float | None = None
     members: list[PresenceMember] | None = None
     error: RtDbError | None = None
     version: int = 0
@@ -781,8 +783,40 @@ class RtDbClient:
         if current is not room or room.joined or room.failed:
             return None
         room.joined = True
-        # The latest join_state: a pre-auth update_presence advances it.
-        return _presence_join_frame(room.room, room.join_state)
+        frame = self._join_frame(room)
+        if room.expires_at is not None and self._replay is not None:
+            # Next in line, and timed when it goes out.
+            self._replay.appendleft(functools.partial(self._ttl_frame, room))
+        return frame
+
+    # A join frame carries no ttl, so a cached state that has one is joined as
+    # null and set again: losing the second frame leaves null, not a stuck state.
+
+    def _join_frame(self, rm: _PresenceRoom) -> str:
+        """The join of a room, from its cached state."""
+        if rm.expires_at is None:
+            return _presence_join_frame(rm.room, rm.join_state)
+        if rm.expires_at <= self._now():
+            rm.join_state = rm.expires_at = None
+        return _presence_join_frame(rm.room, None)
+
+    def _ttl_frame(self, rm: _PresenceRoom) -> str | None:
+        """What follows a join: the cached state with the time it has left."""
+        if self._presence_by_room.get(rm.room) is not rm or rm.expires_at is None:
+            return None
+        left = rm.expires_at - self._now()
+        if left <= 0:
+            return None
+        ttl_ms = max(1, round(left * 1000))
+        return _ClientPresenceState(
+            room=rm.room, state=rm.join_state, ttl_ms=ttl_ms
+        ).model_dump_json(by_alias=True)
+
+    def _post_join(self, rm: _PresenceRoom) -> None:
+        self._post_membership(rm.room, self._join_frame(rm))
+        frame = self._ttl_frame(rm)
+        if frame is not None:
+            self._post_state(rm.room, frame)
 
     def _replay_feed(self, feed: _Feed) -> str | None:
         if self._feeds.get(feed.feed_id) is not feed or feed.joined:
@@ -1281,13 +1315,14 @@ class RtDbClient:
             # Refresh the cached join state so a reconnect replays the freshest
             # value (parity with rust-client/ts-client on re-join).
             rm.join_state = state
+            rm.expires_at = None
         if join:
             # A marked room keeps its entry: earlier handles share the new join.
             rm.failed = rm.joined = False
             rm.error = None
             if self._state is ConnectionState.CONNECTED:
                 rm.joined = True
-                self._post_membership(room, _presence_join_frame(room, rm.join_state))
+                self._post_join(rm)
         rm.handle_count += 1
         return Presence(self, rm)
 
@@ -1300,8 +1335,7 @@ class RtDbClient:
         ``ttl_ms`` (ENH-015 follow-up) arms a per-state expiry on the server
         (forwarded as ``ttlMs``; omitted when ``None``); the server clears this
         connection's ``state`` to ``null`` ``ttl_ms`` after the last refresh and
-        the member stays listed. ttl rides on ``update_presence`` only — the join
-        frame is unchanged."""
+        the member stays listed. A later re-join keeps what is left of it."""
         rm = self._presence_by_room.get(room)
         if rm is None:
             return  # not joined — mirrors the live server ignoring a non-member
@@ -1310,6 +1344,7 @@ class RtDbClient:
         )
         _check_frame_size(frame)
         rm.join_state = state
+        rm.expires_at = None if ttl_ms is None else self._now() + ttl_ms / 1000
         # The server rejects a non-member's update; an unsent join carries the state.
         if rm.joined and self._state is ConnectionState.CONNECTED:
             self._post_state(room, frame)
@@ -1362,8 +1397,7 @@ class RtDbClient:
                 rm.members = None
                 rm.last_seq = None
                 if self._state is ConnectionState.CONNECTED:
-                    frame = _presence_join_frame(msg.room, rm.join_state)
-                    self._post_membership(msg.room, frame)
+                    self._post_join(rm)
                 return
         members = {m.connection_id: m for m in rm.members}
         for member in msg.joined:

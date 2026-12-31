@@ -4,6 +4,7 @@ use super::server_msg::{
 };
 use super::state::{
     ClientInner, Cmd, Config, ConnectionState, Liveness, MutReply, Pacer, PendingQueues,
+    PresenceRoomState,
     QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
 };
 use crate::error::{ErrorCode, RtDbError};
@@ -444,10 +445,8 @@ async fn run_session(
             *st.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
             st.confirmed.store(false, Ordering::SeqCst);
             *st.update_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            replay.push_back(ClientMessage::Presence {
-                room: st.room.clone(),
-                state: st.state.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            });
+            replay.push_back(st.join_frame());
+            replay.extend(st.ttl_frame());
         }
     }
 
@@ -575,14 +574,19 @@ async fn run_session(
                         return SessionOutcome::Reconnect;
                     }
                 }
-                Some(Cmd::PresenceJoin { room, state, again }) => {
+                Some(Cmd::PresenceJoin { room, again }) => {
                     // Dedup within the session: the replay-at-session-start loop
-                    // may have already sent this room's join.
-                    if sent_rooms.insert(room.clone()) || again {
-                        let frame = ClientMessage::Presence { room, state };
-                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                    // may have already sent this room's join. A room left since
+                    // is not joined.
+                    if (!sent_rooms.contains(&room) || again)
+                        && let Some(st) = presence_room(&driver.inner, &room)
+                    {
+                        sent_rooms.insert(room);
+                        if send_text(&driver.inner, &mut sink, &st.join_frame()).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
+                        // Through the replay arm, so it obeys the pacer.
+                        replay.extend(st.ttl_frame());
                     }
                 }
                 Some(Cmd::PresenceUpdate { room, state, ttl_ms, .. }) => {
@@ -616,30 +620,14 @@ async fn run_session(
                     // flush delivers a full snapshot. Deliberately NOT gated
                     // on `sent_rooms` — the room IS in the set; replacing the
                     // join is the resync.
-                    let cached = {
-                        let maps = driver
-                            .inner
-                            .presence
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        maps.by_room.get(&room).map(|s| {
-                            s.state
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone()
-                        })
-                    };
                     // A room left since the resync was queued must stay left.
-                    let Some(cached) = cached else {
+                    let Some(st) = presence_room(&driver.inner, &room) else {
                         continue;
                     };
-                    let frame = ClientMessage::Presence {
-                        room,
-                        state: cached,
-                    };
-                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                    if send_text(&driver.inner, &mut sink, &st.join_frame()).await.is_err() {
                         return SessionOutcome::Reconnect;
                     }
+                    replay.extend(st.ttl_frame());
                 }
                 }
             },
@@ -655,7 +643,9 @@ async fn run_session(
                     continue;
                 }
                 if let Some(frame) = replay.pop_front() {
-                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                    if let Some(frame) = retimed(&driver.inner, frame)
+                        && send_text(&driver.inner, &mut sink, &frame).await.is_err()
+                    {
                         return SessionOutcome::Reconnect;
                     }
                 } else if let Some(call) = queues.unsent.pop_front()
@@ -748,6 +738,20 @@ impl<S: Sink<WsMessage> + Unpin> Sink<WsMessage> for Counted<S> {
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
         self.sink.poll_close_unpin(cx)
     }
+}
+
+fn presence_room(inner: &ClientInner, room: &str) -> Option<Arc<PresenceRoomState>> {
+    let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
+    maps.by_room.get(room).cloned()
+}
+
+/// A queued ttl state waits for the pacer, so its time left is read as it goes
+/// out; `None` when the room has no live one by then.
+fn retimed(inner: &ClientInner, frame: ClientMessage) -> Option<ClientMessage> {
+    let ClientMessage::PresenceState { room, .. } = &frame else {
+        return Some(frame);
+    };
+    presence_room(inner, room)?.ttl_frame()
 }
 
 /// A presence update that a later one has already replaced. A held session

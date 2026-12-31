@@ -2352,6 +2352,65 @@ struct WsClientTests {
         }
     }
 
+    /// The presence frames a re-join sends `wait` ms after a state update.
+    private func rejoinFrames(ttlMs: UInt64?, wait: UInt64, gap: Bool) async throws -> [String] {
+        let harness = try await connectedClient()
+        _ = await harness.client.presence(room: "r", state: .string("start"))
+        await harness.fake.release(#"{"type":"presenceSnapshot","room":"r","members":[]}"#)
+        await harness.client.updatePresence(room: "r", state: .string("typing"), ttlMs: ttlMs)
+        try await waitUntil("state frame") {
+            await frames(ofType: "presenceState", in: harness.fake.sent).count == 1
+        }
+        let before = await harness.fake.sent.count
+        harness.scheduler.advance(wait)
+        if gap {
+            for seq in [1, 3] {
+                await harness.fake.release(
+                    #"{"type":"presenceDelta","room":"r","seq":\#(seq),"joined":[],"left":[],"stateChanged":[]}"#
+                )
+            }
+        } else {
+            await harness.fake.enqueueClose(1001)
+            try await waitUntil("backoff") { await harness.client.status().state == .reconnecting }
+            harness.scheduler.advance(1000)
+            try await waitUntil("redial") {
+                await frames(ofType: "auth", in: harness.fake.sent).count == 2
+            }
+            await harness.fake.release(authOkFrame)
+        }
+        try await waitUntil("re-join") {
+            await harness.fake.sent.dropFirst(before).contains { $0.contains(#""type":"presence""#) }
+        }
+        // A later frame marks the end of the re-join.
+        await harness.client.leavePresence(room: "r")
+        try await waitUntil("leave") {
+            await frames(ofType: "leavePresence", in: harness.fake.sent).isEmpty == false
+        }
+        let sent = await harness.fake.sent.dropFirst(before)
+            .filter { $0.contains(#""type":"presence"#) }
+        await harness.client.close()
+        return Array(sent)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func rejoinKeepsWhatIsLeftOfATtl(gap: Bool) async throws {
+        let sent = try await rejoinFrames(ttlMs: 600_000, wait: 4000, gap: gap)
+        #expect(sent.count == 2)
+        #expect(sent.first?.contains("typing") == false)
+        #expect(sent.last?.contains(#""type":"presenceState""#) == true)
+        #expect(sent.last?.contains("typing") == true)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rejoinDropsAnExpiredStateAndKeepsOneWithoutTtl() async throws {
+        let expired = try await rejoinFrames(ttlMs: 2000, wait: 4000, gap: false)
+        #expect(expired.count == 1)
+        #expect(expired.first?.contains("typing") == false)
+        let kept = try await rejoinFrames(ttlMs: nil, wait: 4000, gap: false)
+        #expect(kept.count == 1)
+        #expect(kept.first?.contains("typing") == true)
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func optimisticDisabledByDefaultLeavesSnapshotsAlone() async throws {
         // Default config: optimisticUpdates off ⇒ pre-optimistic behavior.
