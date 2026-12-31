@@ -2492,6 +2492,39 @@ async fn cascade_over_budget_conflicts_and_rolls_back() {
     let _ = db::drop_database(&pool, &db).await;
 }
 
+// The walk keeps its levels on the heap: the row budget, not the native
+// stack, is what bounds a self-referencing chain (r3-lifecycle-01). The chain
+// is seeded with one raw INSERT, root `chain-1`, each row the child of the one
+// before it.
+#[tokio::test]
+async fn cascade_delete_of_a_9900_level_chain_removes_every_row() {
+    let state = crate::common::test_state().await;
+    let pool = state.pool.clone();
+    let schema = parse_schema(self_ref_schema());
+    let db = setup_db(&pool, schema.clone()).await;
+
+    let schema_name = ddl::pg_schema(&db);
+    let table_ident = ddl::pg_table("nodes");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"{schema_name}\".\"{table_ident}\" (\"id\", \"doc\", \"created_at\", \"f_parentid\") \
+         SELECT 'chain-' || g, \
+                jsonb_strip_nulls(jsonb_build_object('name', 'n', 'parentId', p)), 1, p \
+         FROM generate_series(1, 9900) g, \
+              LATERAL (SELECT CASE WHEN g > 1 THEN 'chain-' || (g - 1) END AS p) parent"
+    )))
+    .execute(&pool)
+    .await
+    .expect("seed chain");
+
+    let outcome = delete(&pool, &db, &schema, "nodes", "chain-1")
+        .await
+        .expect("a chain inside the budget deletes");
+    assert_eq!(outcome.write_set.ops.len(), 9900);
+    assert_eq!(table_count(&pool, &db, "nodes").await, 0);
+
+    let _ = db::drop_database(&pool, &db).await;
+}
+
 // ===========================================================================
 // Turning softDelete OFF must not bring deleted rows back.
 // ===========================================================================

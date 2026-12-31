@@ -185,8 +185,8 @@ async fn visible_child_ids(
 /// walk), the accumulating write set, the cycle/batch guard, and the reaper
 /// override travel together from every initiating caller (the `Delete` /
 /// `DeleteByQuery` steps, the purge arm, the TTL reaper) through the
-/// recursion — the list `delete_row_cascade` used to re-declare at every
-/// hop. Borrow-bundle precedent: `StepCtx` (`steps.rs`), `CommitterCtx`.
+/// walk — the list `delete_row_cascade` used to re-declare at every
+/// step. Borrow-bundle precedent: `StepCtx` (`steps.rs`), `CommitterCtx`.
 /// The per-initiating-row budget and the row identity stay parameters: the
 /// purge and reaper loops reset `cascade_rows` per initiating row while
 /// sharing one context, and `table_name`/`id` name the row being deleted.
@@ -219,7 +219,7 @@ pub(crate) struct CascadeCtx<'a> {
 ///   an `onDelete` action referencing this table (deterministic BTreeMap
 ///   order): `restrict` conflicts on the first live child (naming
 ///   `table.field`, and the child id only when the caller can see it —
-///   RT-150); `cascade` recurses per live child the caller can see (RT-151);
+///   RT-150); `cascade` walks each live child the caller can see (RT-151);
 ///   `setNull` patches `{field: null}` per live visible child (the key is
 ///   REMOVED from the doc body — `apply_patch`'s unset semantics — the typed
 ///   column goes NULL, and `version` bumps; a patch-shaped `DocOp`).
@@ -231,10 +231,9 @@ pub(crate) struct CascadeCtx<'a> {
 ///   atomically.
 /// - `force_hard` (reaper) physically removes rows even on `softDelete`
 ///   tables and propagates through the recursion.
-// Boxed-return future: the recursion (a cascade child is itself deleted via
-// `delete_row_cascade`) is illegal in a bare `async fn` (E0733) — the future's
-// size is unbounded. `Box::pin` per level is the standard fix; depth is capped
-// by MAX_CASCADE_ROWS, so the allocation chain is bounded by the same budget.
+// The walk keeps its levels on a heap stack: MAX_CASCADE_ROWS bounds rows, and
+// a self-referencing chain makes one level per row, far more than a thread's
+// stack holds. The boxed return type is what the callers are written against.
 pub(crate) fn delete_row_cascade<'a>(
     ctx: &'a mut CascadeCtx<'_>,
     table_name: &'a str,
@@ -242,180 +241,230 @@ pub(crate) fn delete_row_cascade<'a>(
     cascade_rows: &'a mut usize,
 ) -> Pin<Box<dyn Future<Output = Result<(), RtDbError>> + Send + 'a>> {
     Box::pin(async move {
-        let pg_schema_name = ctx.pg_schema_name;
-        let table_def = ctx.schema.table(table_name)?;
-        if !ctx.visited.insert((table_name.to_string(), id.to_string())) {
-            return Ok(());
-        }
-        if *cascade_rows >= MAX_CASCADE_ROWS {
-            ctx.over_budget = true;
-            return Err(RtDbError::conflict(format!(
-                "onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"
-            )));
-        }
-        *cascade_rows += 1;
-
-        if table_def.soft_delete && !ctx.force_hard {
-            let owner = do_soft_delete(
-                ctx.conn,
-                ctx.pg_schema_name,
-                table_name,
-                id,
-                table_def.owner_field.as_deref(),
-            )
-            .await?;
-            ctx.write_set.touch(table_name, id, OpKind::Delete);
-            // Stamped = deleted as far as every consumer is concerned: `after =
-            // None` ⇒ `fan_out` always re-runs.
-            ctx.write_set.capture_delete(table_name, id, owner);
-            return Ok(());
-        }
-
-        for (child_table_name, child_table_def) in &ctx.schema.tables {
-            for (field_name, field_type) in &child_table_def.fields {
-                let Some(action) = on_delete_ref(field_type, table_name) else {
-                    continue;
-                };
-                match action {
-                    OnDeleteAction::Restrict => {
-                        let hits = visible_child_ids(
-                            ctx.conn,
-                            ctx.pg_schema_name,
-                            child_table_def,
-                            child_table_name,
-                            field_name,
-                            id,
-                            &ctx.caller,
-                            true,
-                        )
-                        .await?;
-                        if let Some((child_id, child_doc)) = hits.first() {
-                            // RT-150: the probe stays schema-deterministic (an
-                            // invisible child still blocks the delete), but the
-                            // message names the child id only when the caller can
-                            // see it (IMP-008) — a hidden cross-owner child reads
-                            // as existence-only.
-                            if ctx.caller.child_visible(
-                                child_doc,
-                                child_table_def,
-                                child_table_name,
-                            ) {
-                                return Err(RtDbError::conflict(format!(
-                                    "cannot delete '{table_name}': '{child_table_name}.{field_name}' \
-                                    is referenced by document '{child_id}'"
-                                )));
-                            }
-                            return Err(RtDbError::conflict(format!(
-                                "cannot delete '{table_name}': '{child_table_name}.{field_name}' \
-                                is referenced by a document you cannot see"
-                            )));
-                        }
-                    }
-                    OnDeleteAction::Cascade => {
-                        let children = visible_child_ids(
-                            ctx.conn,
-                            ctx.pg_schema_name,
-                            child_table_def,
-                            child_table_name,
-                            field_name,
-                            id,
-                            &ctx.caller,
-                            false,
-                        )
-                        .await?;
-                        for (child_id, child_doc) in children {
-                            // RT-151: a user-initiated cascade never destroys a
-                            // row its caller cannot see — invisible children are
-                            // skipped (left as dangling references, a state the
-                            // read path already renders as null).
-                            if !ctx.caller.child_visible(
-                                &child_doc,
-                                child_table_def,
-                                child_table_name,
-                            ) {
-                                continue;
-                            }
-                            delete_row_cascade(
-                                &mut *ctx,
-                                child_table_name,
-                                &child_id,
-                                cascade_rows,
-                            )
-                            .await?;
-                        }
-                    }
-                    OnDeleteAction::SetNull => {
-                        let children = visible_child_ids(
-                            ctx.conn,
-                            ctx.pg_schema_name,
-                            child_table_def,
-                            child_table_name,
-                            field_name,
-                            id,
-                            &ctx.caller,
-                            false,
-                        )
-                        .await?;
-                        for (child_id, child_doc) in children {
-                            // RT-151: same visibility composition as cascade —
-                            // an invisible child is never patched either.
-                            if !ctx.caller.child_visible(
-                                &child_doc,
-                                child_table_def,
-                                child_table_name,
-                            ) {
-                                continue;
-                            }
-                            if *cascade_rows >= MAX_CASCADE_ROWS {
-                                ctx.over_budget = true;
-                                return Err(RtDbError::conflict(format!(
-                                    "onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"
-                                )));
-                            }
-                            *cascade_rows += 1;
-                            // `{field: null}` on the optional-id REMOVES the key
-                            // (apply_patch's unset semantics), so the typed column
-                            // recomputes to NULL and `version` bumps.
-                            let mut fields = serde_json::Map::new();
-                            fields.insert(field_name.clone(), serde_json::Value::Null);
-                            let fields = stamp_updated_at(child_table_def, fields, now_ms());
-                            let (pre_doc, merged, created_at) = do_patch(
-                                ctx.conn,
-                                ctx.pg_schema_name,
-                                child_table_def,
-                                child_table_name,
-                                &child_id,
-                                &fields,
-                            )
-                            .await?;
-                            ctx.write_set
-                                .touch(child_table_name, &child_id, OpKind::Patch);
-                            ctx.write_set.capture_doc(
-                                child_table_name,
-                                &child_id,
-                                Some(Some(&pre_doc)),
-                                Some(Some(&merged)),
-                                Some(created_at),
-                            );
-                        }
-                    }
-                }
+        let schema: &SchemaDef = ctx.schema;
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        stack.extend(enter_row(ctx, schema, table_name, id.to_string(), cascade_rows).await?);
+        while let Some(frame) = stack.last_mut() {
+            if let Some(child_id) = frame.children.next() {
+                let child_table_name = frame.child_table;
+                let child =
+                    enter_row(ctx, schema, child_table_name, child_id, cascade_rows).await?;
+                stack.extend(child);
+            } else if let Some(reference) = frame.refs.next() {
+                frame.child_table = reference.child_table_name;
+                frame.children =
+                    apply_reference(ctx, frame.table_name, &frame.id, reference, cascade_rows)
+                        .await?
+                        .into_iter();
+            } else {
+                delete_row(ctx, frame.table_name, frame.table_def, &frame.id).await?;
+                stack.pop();
             }
         }
-
-        let table_ident = pg_table(table_name);
-        let owner: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE \"id\" = $1 \
-             RETURNING \"doc\"->>$2::text"
-        )))
-        .bind(id)
-        .bind(table_def.owner_field.as_deref())
-        .fetch_optional(&mut *ctx.conn)
-        .await?;
-        let owner =
-            owner.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))?;
-        ctx.write_set.touch(table_name, id, OpKind::Delete);
-        ctx.write_set.capture_delete(table_name, id, owner);
         Ok(())
     })
+}
+
+/// One `onDelete` field referencing the row a [`Frame`] is deleting.
+struct Reference<'s> {
+    child_table_name: &'s str,
+    child_table_def: &'s TableDef,
+    field_name: &'s str,
+    action: OnDeleteAction,
+}
+
+/// A row whose children are being walked; it is deleted when both iterators
+/// are exhausted.
+struct Frame<'s> {
+    table_name: &'s str,
+    table_def: &'s TableDef,
+    id: String,
+    /// Referencing fields not yet applied, in schema (BTreeMap) order.
+    refs: std::vec::IntoIter<Reference<'s>>,
+    /// The table of `children`.
+    child_table: &'s str,
+    /// Visible `cascade` children of the current field still to be entered.
+    children: std::vec::IntoIter<String>,
+}
+
+/// Counts a row against the budget and returns its frame, or `None` when
+/// there is nothing to walk: the row was already visited, or it was stamped.
+async fn enter_row<'s>(
+    ctx: &mut CascadeCtx<'_>,
+    schema: &'s SchemaDef,
+    table_name: &'s str,
+    id: String,
+    cascade_rows: &mut usize,
+) -> Result<Option<Frame<'s>>, RtDbError> {
+    let table_def = schema.table(table_name)?;
+    if !ctx.visited.insert((table_name.to_string(), id.clone())) {
+        return Ok(None);
+    }
+    count_row(ctx, cascade_rows)?;
+
+    if table_def.soft_delete && !ctx.force_hard {
+        let owner = do_soft_delete(
+            ctx.conn,
+            ctx.pg_schema_name,
+            table_name,
+            &id,
+            table_def.owner_field.as_deref(),
+        )
+        .await?;
+        ctx.write_set.touch(table_name, &id, OpKind::Delete);
+        // Stamped = deleted as far as every consumer is concerned: `after =
+        // None` ⇒ `fan_out` always re-runs.
+        ctx.write_set.capture_delete(table_name, &id, owner);
+        return Ok(None);
+    }
+
+    let mut refs = Vec::new();
+    for (child_table_name, child_table_def) in &schema.tables {
+        for (field_name, field_type) in &child_table_def.fields {
+            if let Some(action) = on_delete_ref(field_type, table_name) {
+                refs.push(Reference {
+                    child_table_name,
+                    child_table_def,
+                    field_name,
+                    action,
+                });
+            }
+        }
+    }
+    Ok(Some(Frame {
+        table_name,
+        table_def,
+        id,
+        refs: refs.into_iter(),
+        child_table: table_name,
+        children: Vec::new().into_iter(),
+    }))
+}
+
+fn count_row(ctx: &mut CascadeCtx<'_>, cascade_rows: &mut usize) -> Result<(), RtDbError> {
+    if *cascade_rows >= MAX_CASCADE_ROWS {
+        ctx.over_budget = true;
+        return Err(RtDbError::conflict(format!(
+            "onDelete cascade exceeds the limit of {MAX_CASCADE_ROWS} rows"
+        )));
+    }
+    *cascade_rows += 1;
+    Ok(())
+}
+
+/// Applies one referencing field to the row `id` of `table_name`: `restrict`
+/// and `setNull` are done here, `cascade` returns the children to walk.
+async fn apply_reference(
+    ctx: &mut CascadeCtx<'_>,
+    table_name: &str,
+    id: &str,
+    reference: Reference<'_>,
+    cascade_rows: &mut usize,
+) -> Result<Vec<String>, RtDbError> {
+    let Reference {
+        child_table_name,
+        child_table_def,
+        field_name,
+        action,
+    } = reference;
+    let hits = visible_child_ids(
+        ctx.conn,
+        ctx.pg_schema_name,
+        child_table_def,
+        child_table_name,
+        field_name,
+        id,
+        &ctx.caller,
+        action == OnDeleteAction::Restrict,
+    )
+    .await?;
+    // RT-151: a user-initiated cascade or setNull never destroys or modifies a
+    // row its caller cannot see — invisible children are skipped (left as
+    // dangling references, a state the read path already renders as null).
+    let caller = ctx.caller;
+    let visible =
+        |doc: &serde_json::Value| caller.child_visible(doc, child_table_def, child_table_name);
+    match action {
+        OnDeleteAction::Restrict => {
+            if let Some((child_id, child_doc)) = hits.first() {
+                // RT-150: the probe stays schema-deterministic (an invisible
+                // child still blocks the delete), but the message names the
+                // child id only when the caller can see it (IMP-008) — a
+                // hidden cross-owner child reads as existence-only.
+                if visible(child_doc) {
+                    return Err(RtDbError::conflict(format!(
+                        "cannot delete '{table_name}': '{child_table_name}.{field_name}' \
+                        is referenced by document '{child_id}'"
+                    )));
+                }
+                return Err(RtDbError::conflict(format!(
+                    "cannot delete '{table_name}': '{child_table_name}.{field_name}' \
+                    is referenced by a document you cannot see"
+                )));
+            }
+        }
+        OnDeleteAction::Cascade => {
+            return Ok(hits
+                .into_iter()
+                .filter(|(_, doc)| visible(doc))
+                .map(|(child_id, _)| child_id)
+                .collect());
+        }
+        OnDeleteAction::SetNull => {
+            for (child_id, child_doc) in hits {
+                if !visible(&child_doc) {
+                    continue;
+                }
+                count_row(ctx, cascade_rows)?;
+                // `{field: null}` on the optional-id REMOVES the key
+                // (apply_patch's unset semantics), so the typed column
+                // recomputes to NULL and `version` bumps.
+                let mut fields = serde_json::Map::new();
+                fields.insert(field_name.to_string(), serde_json::Value::Null);
+                let fields = stamp_updated_at(child_table_def, fields, now_ms());
+                let (pre_doc, merged, created_at) = do_patch(
+                    ctx.conn,
+                    ctx.pg_schema_name,
+                    child_table_def,
+                    child_table_name,
+                    &child_id,
+                    &fields,
+                )
+                .await?;
+                ctx.write_set
+                    .touch(child_table_name, &child_id, OpKind::Patch);
+                ctx.write_set.capture_doc(
+                    child_table_name,
+                    &child_id,
+                    Some(Some(&pre_doc)),
+                    Some(Some(&merged)),
+                    Some(created_at),
+                );
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The last step of a frame: the row itself, after all of its children.
+async fn delete_row(
+    ctx: &mut CascadeCtx<'_>,
+    table_name: &str,
+    table_def: &TableDef,
+    id: &str,
+) -> Result<(), RtDbError> {
+    let pg_schema_name = ctx.pg_schema_name;
+    let table_ident = pg_table(table_name);
+    let owner: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM \"{pg_schema_name}\".\"{table_ident}\" WHERE \"id\" = $1 \
+         RETURNING \"doc\"->>$2::text"
+    )))
+    .bind(id)
+    .bind(table_def.owner_field.as_deref())
+    .fetch_optional(&mut *ctx.conn)
+    .await?;
+    let owner = owner.ok_or_else(|| RtDbError::not_found(format!("document '{id}' not found")))?;
+    ctx.write_set.touch(table_name, id, OpKind::Delete);
+    ctx.write_set.capture_delete(table_name, id, owner);
+    Ok(())
 }
