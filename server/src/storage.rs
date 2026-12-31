@@ -876,6 +876,20 @@ pub async fn probe_layout(
     }))
 }
 
+/// The longest `Content-Type` an upload may store: list and metadata return it
+/// whole, and the storage cap counts only blob bytes.
+const MAX_CONTENT_TYPE_BYTES: usize = 1024;
+
+/// Refuses an over-long `Content-Type`; a cut one would name a wrong type.
+pub(crate) fn check_content_type(content_type: Option<&str>) -> Result<(), RtDbError> {
+    if content_type.is_some_and(|value| value.len() > MAX_CONTENT_TYPE_BYTES) {
+        return Err(RtDbError::bad_request(format!(
+            "Content-Type exceeds {MAX_CONTENT_TYPE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Streams the bytes `span` of a chunked blob. A chunk is read only when the
 /// stream is polled for it, by one statement whose pool connection is returned
 /// before the chunk is yielded: a download holds no connection while the client
