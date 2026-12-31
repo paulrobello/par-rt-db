@@ -1,0 +1,12 @@
+{
+  "name": "int64-spelling-groupby-list",
+  "$comment": "An int64 column is bigint on the server, so 42 and \"42\" are one group, keyed by the decimal string.",
+  "schema": {"tables": {"t": {"fields": {"n": {"type": "int64"}, "v": {"type": "number"}}, "indexes": [{"name": "by_n", "fields": ["n", "v"]}]}}},
+  "seed": [
+    { "n": 42, "v": 1 },
+    { "n": "42", "v": 2 },
+    { "n": "43", "v": 4 }
+  ],
+  "op": { "query": {"table": "t", "index": "by_n", "aggregate": {"op": "sum", "groupBy": ["n"]}} },
+  "expect": [{"keys": ["42"], "values": {"sum": 3}}, {"keys": ["43"], "values": {"sum": 4}}]
+}

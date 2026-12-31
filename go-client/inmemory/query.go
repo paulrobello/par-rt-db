@@ -641,7 +641,7 @@ func executeDistinctTerminal(table *TableDef, plan *scanPlan, filtered []*Stored
 		if fieldIsInt64 {
 			v = int64DistinctValue(v)
 		}
-		key := canonical(v)
+		key := canonical(numberKey(fieldPg, v))
 		if !seen[key] {
 			seen[key] = true
 			values = append(values, v)
@@ -935,6 +935,24 @@ func normalizeGroupKey(pg PgType, v wire.JSONValue) wire.JSONValue {
 	return v
 }
 
+// numberKey is the distinct/group key form of a value: a number column is
+// float8 on the server, where 2 and 2.0 (and -0 and 0) are one value. Only the
+// key is normalized; the emitted value stays the first one seen.
+func numberKey(pg PgType, v wire.JSONValue) wire.JSONValue {
+	num, ok := v.(wire.Number)
+	if !ok || pg != PgNumber {
+		return v
+	}
+	f, err := strconv.ParseFloat(string(num), 64)
+	if err != nil {
+		return v
+	}
+	if f == 0 {
+		f = 0
+	}
+	return wire.Number(strconv.FormatFloat(f, 'g', -1, 64))
+}
+
 func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]*StoredRow, wire.AggregateOp) (wire.JSONValue, error)) (wire.JSONValue, error) {
 	type groupEntry struct {
 		keys []wire.JSONValue
@@ -951,7 +969,7 @@ func aggregateGrouped(ap *aggregatePlan, filtered []*StoredRow, evaluate func([]
 				v = wire.Null{}
 			}
 			keys[i] = normalizeGroupKey(ap.groupPgs[i], v)
-			keyParts = append(keyParts, canonical(v)...)
+			keyParts = append(keyParts, canonical(numberKey(ap.groupPgs[i], keys[i]))...)
 			keyParts = append(keyParts, 0x1f)
 		}
 		key := string(keyParts)

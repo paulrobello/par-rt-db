@@ -1,0 +1,12 @@
+{
+  "name": "number-spelling-distinct",
+  "$comment": "A number column is float8 on the server, so 2 and 2.0 are one value in distinct.",
+  "schema": {"tables": {"t": {"fields": {"n": {"type": "number"}, "v": {"type": "number"}}, "indexes": [{"name": "by_n", "fields": ["n", "v"]}]}}},
+  "seed": [
+    { "n": 2, "v": 1 },
+    { "n": 2.0, "v": 2 },
+    { "n": 3, "v": 4 }
+  ],
+  "op": { "query": {"table": "t", "index": "by_n", "distinct": true} },
+  "expect": [2, 3]
+}

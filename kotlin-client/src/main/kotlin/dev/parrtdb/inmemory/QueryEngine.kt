@@ -291,10 +291,19 @@ internal fun executeDistinctTerminal(table: TableDef, plan: ScanPlan, filtered: 
     for (row in filtered) {
         var v = row.doc[field] ?: JsonNull
         if (fieldIsInt64) v = int64DistinctValue(v)
-        if (seen.add(canonical(v))) values += v
+        if (seen.add(valueKey(pg, v))) values += v
     }
     val sorted = values.sortedWith { x, y -> compareIndexValues(x, y, pg) }
     return JsonArray(sorted.take(maxTake))
+}
+
+/**
+ * The distinct/group key of a value: a number column is float8 on the server, where 2 and 2.0
+ * (and -0 and 0) are one value. Only the key is normalized; the emitted value stays the first seen.
+ */
+internal fun valueKey(pg: PgType, v: JsonElement): String {
+    val number = (v as? JsonPrimitive)?.takeIf { pg == PgType.Number && !it.isString }?.content?.toDoubleOrNull()
+    return if (number == null) canonical(v) else (number + 0.0).toString()
 }
 
 /**
