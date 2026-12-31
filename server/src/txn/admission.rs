@@ -41,6 +41,9 @@ pub(crate) enum TxnAdmission {
     /// Fenced off: read-only freeze, quiesce, or a quiesce-generation change
     /// behind the admission's back. Surface `READ_ONLY`.
     ReadOnly,
+    /// The guest's session now names another user. Surface `OVERLOADED`, so
+    /// the client retries under the account it has now.
+    SessionMoved,
     /// Every admission check passed; the transaction is live and the step
     /// loop may execute. Carries no payload: the quiesce generation the
     /// write was admitted under is consumed *inside*
@@ -263,7 +266,8 @@ pub(crate) async fn run_mutate_preamble(
          (SELECT result FROM \"{pg_schema_name}\".mutation_cache_v2 \
           WHERE mut_id = $3 AND expires_at > $4), \
          (SELECT payload_hash FROM \"{pg_schema_name}\".mutation_cache_v2 \
-          WHERE mut_id = $3 AND expires_at > $4)"
+          WHERE mut_id = $3 AND expires_at > $4), \
+         (SELECT user_id FROM rtdb_auth.sessions WHERE token_hash = $5)"
     );
     let row: (
         String,
@@ -272,11 +276,13 @@ pub(crate) async fn run_mutate_preamble(
         i64,
         Option<serde_json::Value>,
         Option<String>,
+        Option<String>,
     ) = sqlx::query_as(sqlx::AssertSqlSafe(combined))
         .bind(STATEMENT_TIMEOUT_MS.to_string())
         .bind(db)
         .bind(preamble.idem_key)
         .bind(now_ms())
+        .bind(preamble.guest.map(|guest| guest.session_hash))
         .fetch_one(&mut *tx)
         .await?;
     if let Some(value) = row.4 {
@@ -295,6 +301,14 @@ pub(crate) async fn run_mutate_preamble(
             RtDbError::internal("failed to read cached mutation result")
         })?;
         return Ok(TxnAdmission::Replay(results));
+    }
+    // A missing session row is left to the transport's own liveness check.
+    let session_moved = preamble
+        .guest
+        .zip(row.6)
+        .is_some_and(|(guest, user_id)| user_id != guest.user_id);
+    if session_moved {
+        return Ok(TxnAdmission::SessionMoved);
     }
     // The freeze exemption is client-plane only (ENH-048): system
     // arms (`check_freeze = false`) ignore `read_only` exactly as

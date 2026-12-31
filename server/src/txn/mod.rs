@@ -460,6 +460,8 @@ pub(crate) fn idempotency_mismatch_error(raw_key: Option<&str>) -> RtDbError {
 
 const MISMATCH_KEY_DISPLAY_CHARS: usize = 64;
 
+const SESSION_MOVED_MSG: &str = "the account changed while this write was waiting; retry";
+
 /// ENH-047: which post-commit taps `execute_txn_with_side` has already
 /// satisfied IN the write's transaction. When `audit`/`webhooks` are set, the
 /// audit-log and webhook-delivery INSERTs run on the open transaction before
@@ -500,6 +502,16 @@ pub struct MutatePreamble<'a> {
     /// The scheduled job this write fires. It runs only while the job is still
     /// claimed, checked inside the transaction.
     pub claim: Option<JobClaim<'a>>,
+    /// Set for a write authorized as an anonymous user: it is refused when the
+    /// session no longer names that user (a merge re-pointed it).
+    pub guest: Option<GuestSession<'a>>,
+}
+
+/// The session an anonymous user's write was authorized under.
+#[derive(Debug, Clone, Copy)]
+pub struct GuestSession<'a> {
+    pub session_hash: &'a str,
+    pub user_id: &'a str,
 }
 
 /// A claimed `scheduled_txns` row.
@@ -519,6 +531,7 @@ impl Default for MutatePreamble<'_> {
             check_quiesce: true,
             admission_epoch: None,
             claim: None,
+            guest: None,
         }
     }
 }
@@ -621,6 +634,10 @@ pub(crate) async fn execute_txn_with_side(
                 TxnAdmission::ReadOnly => {
                     tx.rollback().await?;
                     return Err(RtDbError::read_only());
+                }
+                TxnAdmission::SessionMoved => {
+                    tx.rollback().await?;
+                    return Err(RtDbError::new(ErrorCode::Overloaded, SESSION_MOVED_MSG));
                 }
                 TxnAdmission::Admitted => {}
             }

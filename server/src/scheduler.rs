@@ -14,6 +14,7 @@ use crate::protocol::{ScheduleKind, ScheduleStatus, ScheduleWhen};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
 
 /// Parses a cron expression with a superset of the grammar croner 2.x accepted
 /// by default: exactly 5 fields (croner 4's default would also accept 6-field
@@ -1776,15 +1777,17 @@ fn log_claim_error(db: &str, table: &str, err: &RtDbError) {
 /// channel closes (its task died) — the next request to this db respawns
 /// both.
 ///
+/// A fire re-arms its row only when the committer's arm runs, so each request
+/// carries a `Notify` that ends the current sleep once the arm has returned.
+///
 /// ARC-102: when a table's `next_due` reports nothing due (either `None` =
 /// no rows, or a future due time), the loop skips THAT table's `claim_due`
 /// query entirely — there is nothing to claim. This removes the heavier
 /// `UPDATE … FOR UPDATE SKIP LOCKED` write from every poll on a db whose
 /// nearest job is not yet due (the idle write-every-2s the audit flagged).
 /// The `next_due` reads still run at the `MAX_SLEEP` cadence so a
-/// newly-inserted due job is caught promptly; reducing that read frequency
-/// further would require a notify-on-insert so an idle loop wakes
-/// immediately when `scheduler::insert` adds a row.
+/// newly-inserted due job is caught; that cadence bounds how late a new row is
+/// seen, not how often a known one fires.
 pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<CommitterRequest>) {
     if let Err(err) = ensure_table(&pool, &db).await {
         tracing::error!(db = %db, error = %err, "scheduler: ensure_table failed");
@@ -1800,6 +1803,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
     }
     #[cfg(any(test, feature = "test-support"))]
     mark_scheduler_ready(&db);
+    let wake = Arc::new(Notify::new());
     loop {
         // `claim_sched`/`claim_wf` are true only when THAT table actually has
         // something due; in all other cases its claim_due query is skipped
@@ -1855,6 +1859,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
             // task is gone and this scheduler is useless.
             tokio::select! {
                 _ = tokio::time::sleep(sleep) => {}
+                _ = wake.notified() => {}
                 _ = committer_tx.closed() => {
                     tracing::debug!(db = %db, "scheduler: committer channel closed, exiting");
                     return;
@@ -1912,6 +1917,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                     enqueuer: job.enqueuer,
                     enqueuer_token: job.enqueuer_token,
                     admission_epoch,
+                    wake: wake.clone(),
                 };
                 if let Err(unsent) = committer_tx.send(req).await {
                     // Committer task is gone; this scheduler is now useless.
@@ -1960,6 +1966,7 @@ pub async fn run_scheduler(pool: PgPool, db: String, committer_tx: Sender<Commit
                 let req = CommitterRequest::RunWorkflowAdvance {
                     row: Box::new(row),
                     admission_epoch,
+                    wake: wake.clone(),
                 };
                 if let Err(unsent) = committer_tx.send(req).await {
                     tracing::warn!(db = %db, "scheduler: committer channel closed, exiting");

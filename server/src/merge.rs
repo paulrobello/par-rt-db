@@ -371,7 +371,9 @@ impl MergeScope {
 ///    committer by design);
 /// 3. session re-point (`UPDATE ... SET user_id`, NOT delete — an open WS or
 ///    stored SDK token promotes to the real principal on its next op);
-/// 4. guarded anon-row delete (`AND anonymous = TRUE` makes re-runs inert).
+/// 4. steps 0 to 2 again, for what a guest write committed before the
+///    re-point ([`DbMerge`] also copies the guest's idempotency keys);
+/// 5. guarded anon-row delete (`AND anonymous = TRUE` makes re-runs inert).
 ///
 /// Any interruption is recovered by signing in again: every step is
 /// idempotent and `/begin` re-records the binding while the anon row exists.
@@ -462,53 +464,117 @@ pub async fn merge_users(
     // RT-618: a quiesced database refuses its part. The others still merge,
     // and the session re-point and anon delete wait for a retry.
     let mut refused: Option<RtDbError> = None;
-    for db in dbs {
-        if !live_schemas.contains(&crate::ddl::pg_schema(&db)) {
-            continue;
+    dbs.retain(|db| live_schemas.contains(&crate::ddl::pg_schema(db)));
+    let merge = DbMerge {
+        state,
+        anon_id,
+        real_id,
+        enqueuer: &enqueuer,
+    };
+    for db in &dbs {
+        match merge.run(db, &mut report).await {
+            Ok(()) => {}
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => refused = Some(err),
+            Err(err) => return Err(err),
         }
-        match repoint_enqueuers(&state.pool, &db, anon_id, &enqueuer).await {
-            Ok(0) => {}
-            Ok(rows) => tracing::info!(db = %db, rows, "merge: re-homed jobs and workflow runs"),
-            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => {
-                refused = Some(err);
-                continue;
+    }
+    if let Some(err) = refused {
+        return Err(err);
+    }
+
+    let repointed = sqlx::query("UPDATE rtdb_auth.sessions SET user_id = $1 WHERE user_id = $2")
+        .bind(real_id)
+        .bind(anon_id)
+        .execute(&state.pool)
+        .await?;
+    report.sessions_repointed = repointed.rows_affected();
+
+    // A guest write can commit between a database's first pass and the
+    // re-point. From the re-point on the committer refuses a write authorized
+    // as the guest, so this pass finds the last of them. Any failure keeps the
+    // guest row, so the merge can be run again.
+    for db in &dbs {
+        merge.run(db, &mut report).await?;
+        // `run` looks for jobs before the committer turn, so a guest write
+        // that was in flight at the re-point can enqueue one behind that look.
+        merge.repoint_jobs(db).await?;
+    }
+
+    let deleted = sqlx::query("DELETE FROM rtdb_auth.users WHERE id = $1 AND anonymous = TRUE")
+        .bind(anon_id)
+        .execute(&state.pool)
+        .await?;
+    report.anon_deleted = deleted.rows_affected() == 1;
+
+    Ok(report)
+}
+
+/// One database's part of a merge. [`merge_users`] runs it before and again
+/// after the session re-point, so every step must be idempotent.
+struct DbMerge<'a> {
+    state: &'a Arc<crate::AppState>,
+    anon_id: &'a str,
+    real_id: &'a str,
+    enqueuer: &'a crate::auth::EnqueuerIdentity,
+}
+
+impl DbMerge<'_> {
+    /// Hands the guest's jobs and workflow runs in `db` to the target. `false`
+    /// when the database was dropped meanwhile.
+    async fn repoint_jobs(&self, db: &str) -> Result<bool, RtDbError> {
+        let pool = &self.state.pool;
+        match repoint_enqueuers(pool, db, self.anon_id, self.enqueuer).await {
+            Ok(0) => Ok(true),
+            Ok(rows) => {
+                tracing::info!(db = %db, rows, "merge: re-homed jobs and workflow runs");
+                Ok(true)
             }
-            Err(err) => match crate::db::database_exists(&state.pool, &db).await {
-                Ok(false) => continue,
-                Ok(true) | Err(_) => return Err(err),
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => Err(err),
+            Err(err) => match crate::db::database_exists(pool, db).await {
+                Ok(false) => Ok(false),
+                Ok(true) | Err(_) => Err(err),
             },
         }
-        let restamp = match restamp_needed(state, &db, anon_id).await {
+    }
+
+    /// Adds what moved to `report`. `READ_ONLY` means a quiesced database
+    /// refused its part.
+    async fn run(&self, db: &str, report: &mut MergeReport) -> Result<(), RtDbError> {
+        let Self {
+            state,
+            anon_id,
+            real_id,
+            ..
+        } = *self;
+        if !self.repoint_jobs(db).await? {
+            return Ok(());
+        }
+        let restamp = match restamp_needed(state, db, anon_id).await {
             Ok(Restamp::Committer) => {
                 state
                     .realtime
                     .committers
-                    .merge_users(&db, anon_id, real_id)
+                    .merge_users(db, anon_id, real_id)
                     .await
             }
             Ok(Restamp::Nothing) => Ok(MergeDbResult::default()),
             // Falls through to the owner swap, as the committer's answer does.
             Ok(Restamp::NoSchema) => Err(RtDbError::not_found("no schema pushed")),
             // A failed check aborts like a failed scan, whatever its code.
-            Err(err) => match crate::db::database_exists(&state.pool, &db).await {
-                Ok(false) => continue,
+            Err(err) => match crate::db::database_exists(&state.pool, db).await {
+                Ok(false) => return Ok(()),
                 Ok(true) | Err(_) => return Err(err),
             },
         };
         match restamp {
-            Ok(res) => {
-                report.dbs.insert(db.clone(), res);
-            }
+            Ok(res) => add_result(report, db, res),
             // A registered db with no pushed schema (`NotFound` from the
             // committer arm's schema load) has no doc restamp to run — but it
             // can still hold storage blobs (uploads need no schema), so fall
             // through to the owner swap below.
             Err(err) if err.code == crate::error::ErrorCode::NotFound => {}
-            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => {
-                refused = Some(err);
-                continue;
-            }
-            Err(err) => match crate::db::database_exists(&state.pool, &db).await {
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => return Err(err),
+            Err(err) => match crate::db::database_exists(&state.pool, db).await {
                 // Db still there: a real merge failure — propagate.
                 Ok(true) => return Err(err),
                 // Db gone mid-flight: not a merge failure; fall through to
@@ -528,12 +594,23 @@ pub async fn merge_users(
             },
         }
 
+        // A quiesced database takes no retry and the keys live for minutes, so
+        // its refusal here does not hold the merge back.
+        match copy_idempotency_keys(&state.pool, db, anon_id, real_id).await {
+            Ok(_) => {}
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => {}
+            Err(err) => match crate::db::database_exists(&state.pool, db).await {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return Err(err),
+            },
+        }
+
         // Storage owner swap. The table is lazy-created; a db with no uploads
         // yet has no relation — treat undefined_table (42P01) as zero rows.
-        match repoint_blobs(&state.pool, &db, anon_id, real_id).await {
+        match repoint_blobs(&state.pool, db, anon_id, real_id).await {
             Ok(rows) => report.storage_repointed += rows,
-            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => refused = Some(err),
-            Err(err) => match crate::db::database_exists(&state.pool, &db).await {
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => return Err(err),
+            Err(err) => match crate::db::database_exists(&state.pool, db).await {
                 Ok(true) => return Err(err),
                 Ok(false) => tracing::warn!(
                     db = %db,
@@ -548,25 +625,81 @@ pub async fn merge_users(
                 }
             },
         }
+        Ok(())
     }
-    if let Some(err) = refused {
-        return Err(err);
+}
+
+/// Adds one pass's restamp counts for `db`, listing each conflict once.
+fn add_result(report: &mut MergeReport, db: &str, result: MergeDbResult) {
+    let total = report.dbs.entry(db.to_string()).or_default();
+    for (table, rows) in result.tables {
+        *total.tables.entry(table).or_default() += rows;
     }
+    for conflict in result.conflicts {
+        let listed = total
+            .conflicts
+            .iter()
+            .any(|c| c.table == conflict.table && c.id == conflict.id);
+        if !listed {
+            total.conflicts.push(conflict);
+        }
+    }
+}
 
-    let repointed = sqlx::query("UPDATE rtdb_auth.sessions SET user_id = $1 WHERE user_id = $2")
-        .bind(real_id)
-        .bind(anon_id)
-        .execute(&state.pool)
-        .await?;
-    report.sessions_repointed = repointed.rows_affected();
-
-    let deleted = sqlx::query("DELETE FROM rtdb_auth.users WHERE id = $1 AND anonymous = TRUE")
-        .bind(anon_id)
-        .execute(&state.pool)
-        .await?;
-    report.anon_deleted = deleted.rows_affected() == 1;
-
-    Ok(report)
+/// Copies `anon_id`'s live idempotency keys in `db` to `real_id`, so a keyed
+/// retry under the re-pointed session replays instead of running again. The
+/// originals stay for a retry that arrives first and go with the TTL sweep. A
+/// live key of the real user wins a clash.
+async fn copy_idempotency_keys(
+    pool: &sqlx::PgPool,
+    db: &str,
+    anon_id: &str,
+    real_id: &str,
+) -> Result<u64, RtDbError> {
+    // The committer's key is the JSON text `[null, user_id, key]`.
+    let prefix = |user: &str| format!("[null,{},", serde_json::Value::from(user));
+    let (from, to) = (prefix(anon_id), prefix(real_id));
+    let table = format!("\"{}\".mutation_cache_v2", crate::ddl::pg_schema(db));
+    let (_, generation) = crate::db::quiesce_admission(pool, db).await?;
+    let now = crate::db::now_ms();
+    let absent = |err: &sqlx::Error| is_undefined_table(err) || has_sql_state(err, "42703");
+    let holds: Result<bool, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} \
+         WHERE starts_with(mut_id, $1) AND expires_at > $2)"
+    )))
+    .bind(&from)
+    .bind(now)
+    .fetch_one(pool)
+    .await;
+    match holds {
+        Ok(true) => {}
+        Ok(false) => return Ok(0),
+        Err(err) if absent(&err) => return Ok(0),
+        Err(err) => return Err(err.into()),
+    }
+    let mut tx = pool.begin().await?;
+    crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
+    let copied = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} AS kept (mut_id, result, expires_at, payload_hash) \
+         SELECT $2::text || substr(mut_id, length($1::text) + 1), result, expires_at, payload_hash \
+         FROM {table} WHERE starts_with(mut_id, $1) AND expires_at > $3 \
+         ON CONFLICT (mut_id) DO UPDATE SET result = excluded.result, \
+         expires_at = excluded.expires_at, payload_hash = excluded.payload_hash \
+         WHERE kept.expires_at <= $3"
+    )))
+    .bind(&from)
+    .bind(&to)
+    .bind(now)
+    .execute(&mut *tx)
+    .await;
+    match copied {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done.rows_affected())
+        }
+        Err(err) if absent(&err) => Ok(0),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Hands the scheduled jobs and workflow runs `anon_id` enqueued in `db` to

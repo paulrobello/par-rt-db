@@ -1,7 +1,12 @@
 //! The `RunReaper` arm: TTL expiry sweeps, which are durable writes.
 
 use crate::committer::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Per table, the last row `(ttl value as text, id)` of the previous full batch
+/// of the cascade branch. The next sweep selects after it, so rows a `restrict`
+/// child holds cannot keep the rest of the table from expiring.
+pub(in crate::committer) type ReaperCursors = HashMap<String, (String, String)>;
 
 /// Runs one TTL reaper sweep. For each table with `ttl`, batch-deletes expired
 /// rows and publishes through the four tap sites with `source = "ttl"`. TTL
@@ -18,6 +23,7 @@ use std::collections::HashSet;
 pub(in crate::committer) async fn handle_reaper(
     ctx: &CommitterCtx,
     admission_epoch: i64,
+    cursors: &mut ReaperCursors,
 ) -> Result<(), RtDbError> {
     let (quiesced_at_admission, admission_generation) =
         crate::db::quiesce_admission(&ctx.read_pool, &ctx.db).await?;
@@ -43,16 +49,29 @@ pub(in crate::committer) async fn handle_reaper(
         // cascade with `force_hard = true` — TTL expiry is a real delete even
         // on a softDelete table; the reaper is the collector of last resort.
         if crate::txn::has_on_delete_children(&schema, table_name) {
-            let ids: Vec<(String,)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM \"{pg_schema_name}\".\"{table_ident}\" \
-                 WHERE \"{col}\" IS NOT NULL AND \"{col}\" < $1 \
-                 ORDER BY \"{col}\" LIMIT $2"
-            )))
-            .bind(now)
-            .bind(ctx.ttl_batch)
-            .fetch_all(&ctx.pool)
-            .await
-            {
+            // The column is bigint or double precision; the cursor carries its
+            // value as text and casts it back.
+            let col_type = match table_def.fields.get(&ttl.field) {
+                Some(ty) => match crate::schema::indexed_column_type(ty) {
+                    Ok((col_type, _)) => col_type,
+                    Err(e) => {
+                        tracing::warn!(db = %ctx.db, table = %table_name, error = %e,
+                            "ttl reaper select failed");
+                        continue;
+                    }
+                },
+                None => continue,
+            };
+            let batch = select_expired(
+                ctx,
+                &format!("\"{pg_schema_name}\".\"{table_ident}\""),
+                &col,
+                col_type,
+                now,
+                cursors.get(table_name),
+            )
+            .await;
+            let ids = match batch {
                 Ok(rows) => rows,
                 Err(e) => {
                     if matches!(
@@ -65,10 +84,18 @@ pub(in crate::committer) async fn handle_reaper(
                         db = %ctx.db, table = %table_name, error = %e,
                         "ttl reaper select failed"
                     );
+                    // A cursor taken before the column changed type may no
+                    // longer cast, so the next sweep starts from the oldest.
+                    cursors.remove(table_name);
                     continue;
                 }
             };
+            let next_cursor = ids
+                .last()
+                .filter(|_| i64::try_from(ids.len()).is_ok_and(|n| n >= ctx.ttl_batch))
+                .cloned();
             if ids.is_empty() {
+                cursors.remove(table_name);
                 continue;
             }
             let Ok(mut conn) = ctx.pool.acquire().await else {
@@ -80,7 +107,8 @@ pub(in crate::committer) async fn handle_reaper(
             // per initiating delete).
             let mut visited: HashSet<(String, String)> = HashSet::new();
             let mut reclaimed: u64 = 0;
-            for (id,) in ids {
+            let mut blocked: u64 = 0;
+            for (_, id) in ids {
                 // One transaction per initiating row, so its deletes and their
                 // change-log rows commit together (RT-421).
                 let Ok(mut tx) = sqlx::Connection::begin(&mut *conn).await else {
@@ -120,10 +148,13 @@ pub(in crate::committer) async fn handle_reaper(
                     crate::txn::delete_row_cascade(&mut cctx, table_name, &id, &mut cascade_rows)
                         .await;
                 // An over-budget cascade commits the work before the limit, so
-                // it converges over several sweeps. Any other failure drops
+                // it converges over several sweeps, except that a single chain
+                // deeper than the limit deletes nothing and never expires: the
+                // budget ends before its first row. Any other failure drops
                 // the transaction: a `restrict` child never goes away by
                 // itself, so its siblings must not be deleted (RT-624).
-                let keep = outcome.is_ok() || cctx.over_budget;
+                let over_budget = cctx.over_budget;
+                let keep = outcome.is_ok() || over_budget;
                 if keep {
                     let committed =
                         match crate::change_log::append(&mut tx, &pg_schema_name, &schema, &row_ws)
@@ -160,15 +191,29 @@ pub(in crate::committer) async fn handle_reaper(
                     ) {
                         return Ok(());
                     }
-                    // The failed row remains expired and retries on the next
-                    // sweep (at-least-once).
-                    tracing::warn!(
-                        db = %ctx.db, table = %table_name, doc_id = %id, error = %e,
-                        "ttl reaper cascade failed"
-                    );
+                    // The failed row remains expired and is retried
+                    // (at-least-once).
+                    if e.code == crate::error::ErrorCode::Conflict && !over_budget {
+                        blocked += 1;
+                    } else {
+                        tracing::warn!(
+                            db = %ctx.db, table = %table_name, doc_id = %id, error = %e,
+                            "ttl reaper cascade failed"
+                        );
+                    }
                 } else {
                     reclaimed += 1;
                 }
+            }
+            match next_cursor {
+                Some(last) => cursors.insert(table_name.clone(), last),
+                None => cursors.remove(table_name),
+            };
+            if blocked > 0 {
+                tracing::warn!(
+                    db = %ctx.db, table = %table_name, blocked,
+                    "ttl reaper left expired rows that a child document holds"
+                );
             }
             if reclaimed > 0 {
                 // Per-pass observability (card 01a192a72c): one line per
@@ -288,4 +333,41 @@ pub(in crate::committer) async fn handle_reaper(
         ctx.metrics.record_ttl_expired();
     }
     interrupted
+}
+
+/// The next `ttl_batch` expired rows of `table` in `(ttl value, id)` order, as
+/// `(value as text, id)`: those after `cursor`, or the oldest ones when there
+/// is no cursor or nothing is left after it.
+async fn select_expired(
+    ctx: &CommitterCtx,
+    table: &str,
+    col: &str,
+    col_type: &str,
+    now: i64,
+    cursor: Option<&(String, String)>,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let expired = format!(
+        "SELECT \"{col}\"::text AS ttl_value, id FROM {table} \
+         WHERE \"{col}\" IS NOT NULL AND \"{col}\" < $1"
+    );
+    let order = format!("ORDER BY \"{col}\", id LIMIT $2");
+    if let Some((value, id)) = cursor {
+        let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{expired} AND (\"{col}\", id) > ($3::{col_type}, $4) {order}"
+        )))
+        .bind(now)
+        .bind(ctx.ttl_batch)
+        .bind(value)
+        .bind(id)
+        .fetch_all(&ctx.pool)
+        .await?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{expired} {order}")))
+        .bind(now)
+        .bind(ctx.ttl_batch)
+        .fetch_all(&ctx.pool)
+        .await
 }

@@ -1924,6 +1924,7 @@ fn run_request(job: scheduler::ClaimedJob, admission_epoch: i64) -> CommitterReq
         enqueuer: job.enqueuer,
         enqueuer_token: job.enqueuer_token,
         admission_epoch,
+        wake: Default::default(),
     }
 }
 
@@ -2089,6 +2090,7 @@ async fn a_committer_without_the_lease_releases_claimed_work() {
             CommitterRequest::RunWorkflowAdvance {
                 row: Box::new(row),
                 admission_epoch: epoch,
+                wake: Default::default(),
             },
         )
         .await
@@ -2371,4 +2373,78 @@ async fn a_workflow_step_past_the_write_bound_spends_its_attempts() {
         .unwrap();
     let row = wait_row(&pool, &db, "workflows", &id, |r| r["status"] == "failed").await;
     assert_eq!(row["step_outcomes"][0]["attempts"], 2, "{row}");
+}
+
+// r3-lifecycle-2-03: an interval job that is its database's only work fires at
+// its own cadence, not once per scheduler poll. Fires one poll apart are at
+// least 2 s apart, so two fires seen inside 1.5 s of each other prove it; the
+// long ceiling only catches a hang.
+#[tokio::test]
+async fn lone_short_interval_job_fires_faster_than_the_scheduler_poll() {
+    let pool = test_pool().await;
+    let db = unique_db(&pool).await;
+    let _schema = push_simple_schema(&pool, &db).await;
+    let committers = Committers::new(
+        pool.clone(),
+        SubscriptionManager::new(),
+        SchemaCache::new(),
+        OpFeed::new(64, 32),
+        Arc::new(ArcSwap::from_pointee(crate::common::test_hot())),
+        Metrics::new(),
+        CommitterConfig {
+            quotas: Arc::new(quota::UsageCache::new()),
+            audit_log_enabled: false,
+            webhooks_enabled: false,
+            ttl_sweep_interval_secs: 60,
+            ttl_batch: 5000,
+            quota_cache_ttl_secs: 60,
+            idle_reclaim_secs: 0,
+            instance_id: String::new(),
+            multi_instance: false,
+            forwarder: None,
+            schema_gate: std::sync::Arc::new(rtdb_server::schema_gate::SchemaGate::new()),
+        },
+    );
+    let txn = empty_txn();
+    scheduler::insert(
+        &pool,
+        &db,
+        "interval",
+        1,
+        &txn,
+        None,
+        Some(200),
+        None,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    warm_up_committer(&committers, &db).await;
+
+    // `(seen at, fired_count)` of the last change, and how many changes came
+    // within 1.5 s of the one before.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut last: Option<(std::time::Instant, i64)> = None;
+    let mut quick = 0;
+    while quick < 5 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a 200 ms interval job fired at the poll cadence: {quick} quick fires, last {last:?}"
+        );
+        let fired = scheduler::list(&pool, &db).await.unwrap()[0].fired_count;
+        let now = std::time::Instant::now();
+        match last {
+            Some((at, count)) if fired > count => {
+                if now - at < Duration::from_millis(1500) {
+                    quick += 1;
+                }
+                last = Some((now, fired));
+            }
+            None if fired > 0 => last = Some((now, fired)),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
