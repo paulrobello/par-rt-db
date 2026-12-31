@@ -239,6 +239,7 @@ impl SchemaGate {
                 return None;
             }
         };
+        crate::db::bound_dead_peer(&mut conn).await;
         if let Err(e) = lock_replica_window(&mut conn).await {
             tracing::error!(error = %e, "backup window: cross-replica drain failed; proceeding");
         }
@@ -285,6 +286,19 @@ impl Drop for BackupHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_backup_window_session_bounds_a_vanished_peer() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".into());
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let gate = SchemaGate::for_replicas(&pool);
+        let mut conn = gate.open_replica_window().await.unwrap();
+        assert_eq!(
+            crate::db::dead_peer_settings(&mut conn).await,
+            crate::db::BOUNDED_DEAD_PEER_SETTINGS
+        );
+    }
 
     #[tokio::test]
     async fn begin_ddl_admits_up_to_cap_then_waits() {

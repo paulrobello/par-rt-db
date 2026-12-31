@@ -47,11 +47,11 @@ pub(super) struct ChannelEntry {
     /// upgrade first (`submit`'s needs-write path) — which is the failover
     /// path when the owner dies and its backend releases the lock.
     pub(super) lease: Option<PgPool>,
-    /// ARC-001: flipped by the lease pool's `after_connect` hook when a
-    /// reconnected backend fails to re-acquire the advisory lock (the old
-    /// backend died and released it). `run_committer` checks it at the start
-    /// of every write turn and demotes to a shadow instead of writing
-    /// unlocked. `None` on shadows and single-instance committers.
+    /// ARC-001: flipped when a write turn finds that the lease backend no
+    /// longer holds the advisory lock (the old backend died and released it).
+    /// `run_committer` checks it at the start of every write turn and demotes
+    /// to a shadow instead of writing unlocked. `None` on shadows and
+    /// single-instance committers.
     pub(super) lease_lost: Option<Arc<AtomicBool>>,
 }
 
@@ -449,12 +449,9 @@ impl Committers {
     /// ARC-005 (prereq for ARC-001): pollers (scheduler, mutation-log
     /// cleanup, reaper, quota warmer) run on the MAIN pool, not the lease
     /// pool. The lease pool is a single-connection pool whose backend holds
-    /// the advisory lock; letting pollers share it means a poller connection
-    /// that reconnects after a backend replacement can win the lock back
-    /// through the after_connect hook, deadlocking the pool
-    /// (max_connections=1) and leaving a lock held by a non-committer backend
-    /// — permanently blocking failover. The committer and its document writes
-    /// stay on the lease pool.
+    /// the advisory lock; letting pollers share it would have them compete
+    /// with the committer for that one connection. The committer and its
+    /// document writes stay on the lease pool.
     async fn plan_spawn(&self, db: &str) -> Result<SpawnPlan, RtDbError> {
         if !self.multi_instance {
             return Ok(SpawnPlan {
