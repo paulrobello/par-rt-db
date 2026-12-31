@@ -220,6 +220,7 @@ private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
 /// fail every user's scan. A table whose rule and field types are unchanged is
 /// skipped, so a schema already holding such a rule can re-push.
 func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
+    try rejectUnfitIndexWhere(previous, next)
     for (name, table) in next.tables {
         guard let rule = table.authorize else { continue }
         let old = previous?.tables[name]
@@ -237,6 +238,27 @@ func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
                 code: .badRequest,
                 message: "authorize on table '\(name)' does not fit its fields: \(error.message)"
             )
+        }
+    }
+}
+
+/// Refuses a new index whose `where` does not fit its field types. An index
+/// the previous schema already has under that name is skipped, so a database
+/// holding such an index can re-push.
+private func rejectUnfitIndexWhere(_ previous: SchemaDef?, _ next: SchemaDef) throws {
+    for (name, table) in next.tables {
+        let known = Set((previous?.tables[name]?.indexes ?? []).map(\.name))
+        for index in table.indexes ?? [] where !known.contains(index.name) {
+            guard let predicate = index.whereClause else { continue }
+            do {
+                try validateFilter(predicate, table)
+            } catch let error as RtDbError {
+                throw RtDbError(
+                    code: .badRequest,
+                    message: "where of index '\(index.name)' on table '\(name)' does not fit "
+                        + "its fields: \(error.message)"
+                )
+            }
         }
     }
 }

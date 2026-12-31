@@ -668,6 +668,29 @@ def _reject_unfit_authorize(previous: SchemaDef | None, schema: SchemaDef) -> No
             ) from err
 
 
+def _reject_unfit_index_where(previous: SchemaDef | None, schema: SchemaDef) -> None:
+    """Refuses a new index whose ``where`` does not fit its field types. An
+    index the previous schema already has under that name is skipped, so a
+    database holding such an index can re-push."""
+    # Imported here: ``validate`` imports this module.
+    from .validate import _validate_filter
+
+    for name, table in schema.tables.items():
+        old = previous.tables.get(name) if previous is not None else None
+        known = {index.name for index in old.indexes} if old is not None else set()
+        for index in table.indexes:
+            if index.where is None or index.name in known:
+                continue
+            try:
+                _validate_filter(index.where, table)
+            except RtDbError as err:
+                raise RtDbError(
+                    ErrorCode.BAD_REQUEST,
+                    f"where of index '{index.name}' on table '{name}' does not fit its"
+                    f" fields: {err.message}",
+                ) from err
+
+
 @dataclass
 class InMemoryRtDbClientOptions:
     """Injectable clock and RNG for deterministic id minting and
@@ -1825,6 +1848,7 @@ class _InMemoryStoreCore:
         # rules as the server's push path.
         _validate_computed(schema)
         _reject_unfit_authorize(self._schema, schema)
+        _reject_unfit_index_where(self._schema, schema)
         # FM-37: mirror `ddl::apply_sequence` — when a table's declaration is
         # newly added or changed, reposition its counter so the next stamp is
         # strictly past every stored value of the new field AND strictly past

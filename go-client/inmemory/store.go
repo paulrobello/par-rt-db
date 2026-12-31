@@ -233,6 +233,9 @@ func (s *Store) PushSchema(schema wire.JSONValue) error {
 	if err := rejectUnfitAuthorize(s.schema, parsed); err != nil {
 		return err
 	}
+	if err := rejectUnfitIndexWhere(s.schema, parsed); err != nil {
+		return err
+	}
 	if s.schema != nil {
 		if err := detectDestructiveChanges(s.schema, parsed); err != nil {
 			return err

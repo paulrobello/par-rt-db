@@ -113,6 +113,23 @@ internal fun rejectUnfitAuthorize(old: SchemaDef?, next: SchemaDef) {
     }
 }
 
+/**
+ * Refuses a new index whose `where` does not fit its field types. An index the previous schema
+ * already has under that name is skipped, so a database holding such an index can re-push.
+ */
+internal fun rejectUnfitIndexWhere(old: SchemaDef?, next: SchemaDef) {
+    for ((name, table) in next.tables) {
+        val known = old?.tables?.get(name)?.indexes?.map { it.name }?.toSet() ?: emptySet()
+        for (index in table.indexes) {
+            val predicate = index.whereClause ?: continue
+            if (index.name in known) continue
+            runCatching { validateFilterExpr(predicate, table) }.onFailure {
+                throw badRequest("where of index '${index.name}' on table '$name' does not fit its fields: ${it.message}")
+            }
+        }
+    }
+}
+
 private fun equalVectorSpec(a: VectorIndexSpec?, b: VectorIndexSpec?): Boolean =
     if (a == null || b == null) a == null && b == null else a.dimensions == b.dimensions && a.metric == b.metric && a.filterFields == b.filterFields
 
@@ -164,6 +181,7 @@ fun Store.pushSchema(schema: JsonElement) {
         validateOnDelete(parsed)
         val adjusted = grandfatherTrgm(this.schema, parsed)
         rejectUnfitAuthorize(this.schema, adjusted)
+        rejectUnfitIndexWhere(this.schema, adjusted)
         this.schema?.let {
             detectDestructiveChanges(it, adjusted)
             rejectRevealingDeletedRows(it, adjusted)

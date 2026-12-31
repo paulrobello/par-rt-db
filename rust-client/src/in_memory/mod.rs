@@ -470,6 +470,36 @@ fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Res
     Ok(())
 }
 
+/// Refuses a new index whose `where` does not fit its field types. An index
+/// the previous schema already has under that name is skipped, so a database
+/// holding such an index can re-push.
+fn reject_unfit_index_where(
+    previous: Option<&SchemaDef>,
+    next: &SchemaDef,
+) -> Result<(), RtDbError> {
+    for (name, table) in &next.tables {
+        let old = previous.and_then(|schema| schema.tables.get(name));
+        for index in &table.indexes {
+            let Some(predicate) = &index.r#where else {
+                continue;
+            };
+            if old.is_some_and(|o| o.indexes.iter().any(|i| i.name == index.name)) {
+                continue;
+            }
+            validate::validate_filter(predicate, table).map_err(|e| {
+                RtDbError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "where of index '{}' on table '{name}' does not fit its fields: {}",
+                        index.name, e.message
+                    ),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Adds the whole interval windows between `prev_due_at` and `now` to the job's
 /// missed count. Exact for intervals; cron stays 0 in this harness.
 fn count_missed_intervals(job: &mut ScheduledJob, prev_due_at: i64, every_ms: i64, now: i64) {
@@ -626,6 +656,7 @@ impl InMemoryRtDbClient {
             self.reject_revealing_deleted_rows(prev, &schema)?;
         }
         reject_unfit_authorize(self.schema.as_ref(), &schema)?;
+        reject_unfit_index_where(self.schema.as_ref(), &schema)?;
         self.schema = Some(schema.clone());
         for (name, def) in &schema.tables {
             self.tables.insert(name.clone(), def.clone());

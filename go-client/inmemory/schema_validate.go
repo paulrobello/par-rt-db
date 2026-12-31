@@ -256,6 +256,37 @@ func rejectUnfitAuthorize(old, next *SchemaDef) error {
 	return nil
 }
 
+// rejectUnfitIndexWhere refuses a new index whose where does not fit its field
+// types. An index the previous schema already has under that name is skipped, so
+// a database holding such an index can re-push.
+func rejectUnfitIndexWhere(old, next *SchemaDef) error {
+	for name, table := range next.Tables {
+		known := map[string]bool{}
+		if old != nil {
+			if prev, ok := old.Tables[name]; ok {
+				for _, index := range prev.Indexes {
+					known[index.Name] = true
+				}
+			}
+		}
+		for _, index := range table.Indexes {
+			if index.WhereClause == nil || known[index.Name] {
+				continue
+			}
+			if err := validateFilterExpr(index.WhereClause, table); err != nil {
+				message := err.Error()
+				var rtErr *rtdberrors.RtDbError
+				if errors.As(err, &rtErr) {
+					message = rtErr.Message
+				}
+				return rtdberrors.New(rtdberrors.CodeBadRequest,
+					"where of index '"+index.Name+"' on table '"+name+"' does not fit its fields: "+message)
+			}
+		}
+	}
+	return nil
+}
+
 // detectDestructiveChanges rejects a second push that removes or retypes any
 // existing table/field/index (server ddl.rs::detect_destructive_changes).
 // Field types compare after stripping onDelete; a change is accepted only as

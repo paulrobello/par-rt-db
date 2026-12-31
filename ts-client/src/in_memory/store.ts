@@ -351,6 +351,27 @@ function rejectUnfitAuthorize(previous: SchemaJson | undefined, next: SchemaJson
   }
 }
 
+/** Refuses a new index whose `where` does not fit its field types. An index
+ * the previous schema already has under that name is skipped, so a database
+ * holding such an index can re-push. */
+function rejectUnfitIndexWhere(previous: SchemaJson | undefined, next: SchemaJson): void {
+  for (const [name, table] of Object.entries(next.tables)) {
+    const known = new Set((previous?.tables[name]?.indexes ?? []).map((index) => index.name));
+    for (const index of table.indexes ?? []) {
+      if (index.where === undefined || known.has(index.name)) continue;
+      try {
+        validateFilter(index.where, table);
+      } catch (e) {
+        if (!(e instanceof RtDbError)) throw e;
+        throw new RtDbError(
+          "BAD_REQUEST",
+          `where of index '${index.name}' on table '${name}' does not fit its fields: ${e.message}`,
+        );
+      }
+    }
+  }
+}
+
 /**
  * In-memory par-rt-db client for unit tests. No network, no Postgres; mirrors
  * server DSL/step-result/system-field semantics. See the file-level doc for the
@@ -442,6 +463,7 @@ export class InMemoryRtDbClient {
     // before the (deliberately trgm-blind) destructive-change check.
     grandfatherTrgm(this.schema ?? undefined, next);
     rejectUnfitAuthorize(this.schema ?? undefined, next);
+    rejectUnfitIndexWhere(this.schema ?? undefined, next);
     if (this.schema) {
       detectDestructiveChanges(this.schema, next);
       this.rejectRevealingDeletedRows(this.schema, next);
