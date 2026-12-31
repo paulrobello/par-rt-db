@@ -22,6 +22,7 @@ use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use serde_json::value::RawValue;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, interval};
 
@@ -1101,23 +1102,19 @@ async fn handle_text_frame(
         match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) {
             Ok(msg) => msg,
             Err(err) => {
-                // IMP-049: a step-level DSL failure inside a mutate frame is
-                // that mutation's parse failure, not a connection-wide
-                // protocol violation — the frame can still be attributed to
-                // its `mutId`, so it answers the documented `mutateErr` shape
-                // and every other subscription on the connection survives.
-                if let Some(mut_id) = attributable_mutate(text) {
-                    let _ = fctx.out_tx.send(ServerMessage::MutateErr {
-                        mut_id,
-                        error: RtDbError::bad_request(decode_failure(text, err)),
-                    });
-                    return false;
-                }
-                terminate(
-                    fctx.out_tx,
-                    RtDbError::bad_request(decode_failure(text, err)),
-                );
-                return true;
+                // A frame that still names what it was for is refused on that
+                // id alone, so every other subscription survives.
+                let host_bound = fctx.principal.row_ctx().host_capability.is_some();
+                let target = attributable_frame(text)
+                    .filter(|(kind, _)| !host_bound || matches!(*kind, "mutate" | "subscribe"));
+                let kind = target.as_ref().map(|(kind, _)| *kind);
+                let error = RtDbError::bad_request(decode_failure(text, kind, err));
+                let Some((kind, id)) = target else {
+                    terminate(fctx.out_tx, error);
+                    return true;
+                };
+                refuse_attributable(fctx, kind, id, error).await;
+                return false;
             }
         };
 
@@ -1910,21 +1907,68 @@ async fn handle_presence_state(
     false
 }
 
-/// IMP-049: whether a frame that failed to decode is still attributable to
-/// one mutation — a `mutate` frame carrying a string `mutId` and a `txn`
-/// that parses as an object. Those answer `mutateErr` and keep the socket;
-/// anything else (no usable `mutId`, no object `txn`, any other frame type)
-/// stays a `protocolErr` + `4400` protocol violation.
-fn attributable_mutate(text: &str) -> Option<String> {
-    let frame = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    if frame.get("type").and_then(|t| t.as_str()) != Some("mutate") {
+/// The parts of a frame that say what it was for. Every value stays unparsed:
+/// a `RawValue` accepts a lone surrogate, which decoding the frame refuses.
+#[derive(serde::Deserialize)]
+struct FrameProbe<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: &'a RawValue,
+    #[serde(rename = "mutId", borrow)]
+    mut_id: Option<&'a RawValue>,
+    #[serde(rename = "queryId", borrow)]
+    query_id: Option<&'a RawValue>,
+    #[serde(rename = "feedId", borrow)]
+    feed_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    room: Option<&'a RawValue>,
+    #[serde(borrow)]
+    query: Option<&'a RawValue>,
+    #[serde(borrow)]
+    txn: Option<&'a RawValue>,
+}
+
+/// IMP-049: the frame type and correlation id of a frame that failed to
+/// decode, when it can be refused on that id: a `mutate` with a string `mutId`
+/// and an object `txn`, a `subscribe` with a string `queryId` and an object
+/// `query`, a `presence`/`presenceState` with a string `room`, or a
+/// `feedSubscribe` with a string `feedId`. Clients resend the last three kinds
+/// of registration on every session, so closing the socket would close every
+/// later one too. Anything else is a `protocolErr` + `4400` violation.
+fn attributable_frame(text: &str) -> Option<(&'static str, String)> {
+    // A derived struct also decodes from an array.
+    if !text.trim_start().starts_with('{') {
         return None;
     }
-    let mut_id = frame.get("mutId").and_then(|m| m.as_str())?;
-    if !frame.get("txn").is_some_and(serde_json::Value::is_object) {
-        return None;
-    }
-    Some(mut_id.to_string())
+    let frame = serde_json::from_str::<FrameProbe>(text).ok()?;
+    let string = |raw: Option<&RawValue>| serde_json::from_str::<String>(raw?.get()).ok();
+    let object = |raw: Option<&RawValue>| raw.is_some_and(|raw| raw.get().starts_with('{'));
+    let (kind, id) = match string(Some(frame.kind))?.as_str() {
+        "mutate" if object(frame.txn) => ("mutate", frame.mut_id),
+        "subscribe" if object(frame.query) => ("subscribe", frame.query_id),
+        "presence" => ("presence", frame.room),
+        "presenceState" => ("presenceState", frame.room),
+        "feedSubscribe" => ("feedSubscribe", frame.feed_id),
+        _ => return None,
+    };
+    Some((kind, string(id)?))
+}
+
+/// Answers a frame [`attributable_frame`] named with that operation's own
+/// error, ending the registration it would have replaced.
+async fn refuse_attributable(fctx: &FrameCtx<'_>, kind: &str, id: String, error: RtDbError) {
+    let reply = match kind {
+        "subscribe" => return refuse_subscribe(fctx, id, error).await,
+        "mutate" => ServerMessage::MutateErr { mut_id: id, error },
+        "feedSubscribe" => {
+            ws_feed::unsubscribe(fctx.feeds, &id).await;
+            ServerMessage::FeedErr { feed_id: id, error }
+        }
+        _ => ServerMessage::PresenceErr {
+            room: fctx.state.realtime.presence.clip_room(&id),
+            error,
+        },
+    };
+    let _ = fctx.out_tx.send(reply);
 }
 
 /// Client-facing text for a frame that failed to decode: serde's own
@@ -1937,7 +1981,13 @@ fn attributable_mutate(text: &str) -> Option<String> {
 /// visiting its fields, which hides them from the path tracker. The two
 /// payloads that carry nested DSL (`subscribe`'s `query`, `mutate`'s `txn`)
 /// are therefore decoded once more on their own to recover it.
-fn decode_failure(text: &str, err: serde_path_to_error::Error<serde_json::Error>) -> String {
+///
+/// `kind` names the frame when the text does not parse as a JSON value.
+fn decode_failure(
+    text: &str,
+    kind: Option<&str>,
+    err: serde_path_to_error::Error<serde_json::Error>,
+) -> String {
     let mut detail = err.to_string();
     let frame = serde_json::from_str::<serde_json::Value>(text).ok();
     if unlocated(&err)
@@ -1950,7 +2000,7 @@ fn decode_failure(text: &str, err: serde_path_to_error::Error<serde_json::Error>
             format!("{label}.{inner}")
         };
     }
-    match frame.as_ref().and_then(|frame| frame["type"].as_str()) {
+    match kind.or_else(|| frame.as_ref().and_then(|frame| frame["type"].as_str())) {
         Some(kind) => format!("malformed {kind} frame: {detail}"),
         None => format!("malformed message: {detail}"),
     }
