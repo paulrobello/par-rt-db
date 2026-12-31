@@ -807,3 +807,60 @@ async fn a_held_fan_out_of_one_database_does_not_delay_another() -> anyhow::Resu
     cluster.shutdown().await;
     Ok(())
 }
+
+/// Subscribing a query id again with another query: a pass that runs while the
+/// new one registers must not push the old query's result after the new one.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn resubscribing_a_query_id_on_a_shadow_never_ends_on_the_old_query() {
+    let only_b: Query = serde_json::from_value(serde_json::json!({
+        "table": "items",
+        "index": "by_title",
+        "eq": ["only-b"]
+    }))
+    .expect("parse query");
+    let cluster = Cluster::two(items_schema()).await;
+    let subs = cluster.replica(ReplicaId::B).state.realtime.subs.clone();
+
+    // Its push marks the end of the pass: a paused socket writes nothing.
+    let mut witness = cluster.ws(ReplicaId::B).await;
+    subscribe_and_snapshot(&mut witness, "witness", 0).await;
+    let mut ws = cluster.ws(ReplicaId::B).await;
+    subscribe_and_snapshot(&mut ws, "k", 0).await;
+
+    let (reached, release) = subs.pause_next_register();
+    ws.send(&ClientMessage::Subscribe {
+        query_id: "k".to_string(),
+        query: Box::new(only_b),
+    })
+    .await;
+    tokio::time::timeout(HANG_WAIT, reached)
+        .await
+        .expect("subscribe reached the pause")
+        .expect("pause sender alive");
+    cluster
+        .mutate_http(ReplicaId::A, insert_item("in-the-gap"))
+        .await;
+    ws_query_update(&mut witness, "witness", HANG_WAIT)
+        .await
+        .expect("B handled the write");
+    release.send(()).expect("release the paused subscribe");
+
+    let first = ws_query_update(&mut ws, "k", HANG_WAIT)
+        .await
+        .expect("first result of the new query");
+    assert_eq!(docs_len(&first), 0);
+    cluster
+        .mutate_http(ReplicaId::A, insert_item("only-b"))
+        .await;
+    let result = ws_query_update(&mut ws, "k", HANG_WAIT)
+        .await
+        .expect("push of the new query");
+    let titles: Vec<&str> = result
+        .as_array()
+        .expect("docs array")
+        .iter()
+        .filter_map(|doc| doc["title"].as_str())
+        .collect();
+    assert_eq!(titles, ["only-b"], "a result of the old query followed");
+}
