@@ -261,7 +261,9 @@ with `UNAUTHORIZED` or `FORBIDDEN`) stops reconnecting until you call
 calls yourself instead of letting them run under the new credential. Any other
 `authErr` code (rate limit, unknown database, unsupported protocol version, ...)
 is transient and is retried with backoff, as is a handshake the server never
-answers. `get_token` is an async callable (it may refresh an OAuth token);
+answers. Calls that a rejection fails carry `UNAUTHORIZED` or `FORBIDDEN` (a
+bare `4401` is `UNAUTHORIZED`); such a call may still have been applied if it
+was already sent. `get_token` is an async callable (it may refresh an OAuth token);
 return `None` to pause reconnects. Each `subscribe()` returns a `Subscription`
 that is both an async iterator (yields each new value) and exposes the latest
 value via `.current()`. Install with the `[ws]` extra (see Install above).
@@ -291,6 +293,10 @@ been applied.
 that handle's join, once, and leaves the room when no other live handle holds it.
 `leave_presence(room)` names only the room and releases every handle on it,
 including a join made after yours was refused.
+
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
 
 A `presenceErr` before a room's first snapshot may mean the join was refused, or
 only that an update sent right behind it was. It shows in `.error()`, the room is

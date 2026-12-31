@@ -21,7 +21,7 @@ from par_rt_db.optimistic import project
 from par_rt_db.query import _dump_query
 from par_rt_db.ws_client import RtDbClient, RtDbError
 
-from .test_ws_routing import FakeConn, _drain, _id, _qid, make_client
+from .test_ws_routing import FakeConn, _drain, _id, _qid, _wait_until, make_client
 
 # --- pure-projection helpers ------------------------------------------------
 
@@ -473,6 +473,35 @@ async def test_reconciled_mutate_ok_keeps_a_later_overlay():
     await asyncio.gather(second, return_exceptions=True)
 
 
+@pytest.mark.parametrize("end", ["mutateErr", "queryUpdate"])
+async def test_a_second_overlay_adds_to_the_first(end: str):
+    conn = FakeConn()
+    client, sub, qid = await _seeded(conn)
+    server = [{"_id": "a", "_creationTime": 1}]
+    tasks = []
+    try:
+        for n in (2, 3):
+            txn = Mutation.builder().insert("items", {"n": n}).build()
+            tasks.append(asyncio.create_task(client.mutate(txn)))
+            await _drain()
+        assert [d.get("n") for d in sub.current()] == [None, 2, 3]
+        if end == "mutateErr":
+            mid = _id(conn, "mutate")
+            await conn.deliver(
+                '{"type":"mutateErr","mutId":"'
+                + mid
+                + '","error":{"code":"INTERNAL","message":"boom"}}'
+            )
+        else:
+            await conn.deliver(
+                '{"type":"queryUpdate","queryId":"' + qid + '","result":' + json.dumps(server) + "}"
+            )
+        await _wait_until(lambda: sub.current() == server, 30)
+    finally:
+        await client.close()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def test_overlay_rolled_back_on_mutate_err():
     conn = FakeConn()
     client = await _connected_optimistic(conn)
@@ -617,6 +646,15 @@ async def test_optimistic_off_does_not_overlay():
         await asyncio.wait_for(task, 1.0)
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(("order", "expected"), [("desc", [3, 2, 1]), ("asc", [1, 2, 3])])
+def test_inserts_take_their_place_by_query_order(order: str, expected: list[int]) -> None:
+    last = [{"_id": "a", "_creationTime": 1, "_version": 1, "n": 1}]
+    steps = _steps(Mutation.builder().insert("items", {"n": 2}).insert("items", {"n": 3}))
+    value, did = project({"table": "items", "order": order}, last, steps, 99)
+    assert did
+    assert [d["n"] for d in value] == expected
 
 
 # The same table of declined shapes runs in all six clients.

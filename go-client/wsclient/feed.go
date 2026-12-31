@@ -209,8 +209,8 @@ func (f *Feed) onEvents(m wire.ServerFeedEvents) {
 		ops = append(ops, op)
 		f.cursor, f.hasCursor = op.Seq, true
 	}
-	if len(m.Ops) == 0 && !f.hasCursor {
-		// Confirming frame with no cursor yet: head is a safe resume point.
+	if len(m.Ops) == 0 && (!f.hasCursor || m.Head > f.cursor) {
+		// Nothing up to head is for this feed, so head is a safe resume point.
 		f.cursor, f.hasCursor = m.Head, true
 	}
 	if len(ops) > 0 {

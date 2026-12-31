@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"time"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
@@ -409,6 +410,7 @@ func (c *Client) recordJoinLocked(room string, state wire.JSONValue) {
 		c.presenceHolders = map[string]map[uint64]bool{}
 		c.presenceWriter = map[string]uint64{}
 		c.presenceRefused = map[string]bool{}
+		c.presenceExpiry = map[string]time.Time{}
 	}
 	c.presenceJoins[room] = state
 	c.presenceFolds[room] = &presenceFold{}
@@ -466,6 +468,7 @@ func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) e
 	clear(c.presenceConfirmed)
 	c.presenceMu.Unlock()
 	for _, room := range rooms {
+		owed := false
 		err := c.replayWrite(ctx, s, tr, func() []byte {
 			c.presenceMu.Lock()
 			defer c.presenceMu.Unlock()
@@ -474,17 +477,59 @@ func (c *Client) replayPresence(ctx context.Context, s *session, tr transport) e
 				return nil
 			}
 			c.presenceFolds[room] = &presenceFold{}
-			frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+			frame, err := c.joinFrameLocked(room, state)
 			if err != nil {
 				return nil
 			}
+			_, owed = c.presenceExpiry[room]
 			return frame
 		})
 		if err != nil {
 			return err
 		}
+		if owed {
+			if err := c.replayWrite(ctx, s, tr, c.ttlFrame(room)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// A join frame carries no ttl, so a cached state that has one is joined as
+// null and set again: losing the second frame leaves null, not a stuck state.
+
+// joinFrameLocked is the join of a room with the given cached state.
+// presenceMu is held.
+func (c *Client) joinFrameLocked(room string, state wire.JSONValue) ([]byte, error) {
+	if expires, ok := c.presenceExpiry[room]; ok {
+		if !time.Now().Before(expires) {
+			delete(c.presenceExpiry, room)
+			c.presenceJoins[room] = nil
+		}
+		state = nil
+	}
+	return json.Marshal(wire.ClientPresence{Room: room, State: state})
+}
+
+// ttlFrame builds what follows a join: the cached state with the time it has
+// left, or nil when the room has no live one.
+func (c *Client) ttlFrame(room string) func() []byte {
+	return func() []byte {
+		c.presenceMu.Lock()
+		defer c.presenceMu.Unlock()
+		expires, ok := c.presenceExpiry[room]
+		left := time.Until(expires)
+		if !ok || left <= 0 || c.presenceRefused[room] {
+			return nil
+		}
+		ttlMs := uint64(max(left.Milliseconds(), 1))
+		frame, err := json.Marshal(wire.ClientPresenceState{Room: room, State: c.presenceJoins[room], TtlMs: &ttlMs})
+		if err != nil {
+			return nil
+		}
+		return frame
+	}
 }
 
 // nameHolder is the claim of every join made through JoinPresence.
@@ -558,10 +603,19 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 	c.presenceMu.Lock()
 	previous, rejoin := c.presenceJoins[room]
 	fold, writer := c.presenceFolds[room], c.presenceWriter[room]
-	if state == nil {
+	expires, expiring := c.presenceExpiry[room]
+	explicit := state != nil
+	if explicit {
+		delete(c.presenceExpiry, room)
+	} else {
 		state = previous
 	}
-	frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+	frame, err := c.joinFrameLocked(room, state)
+	if _, live := c.presenceExpiry[room]; !explicit && expiring && !live {
+		state = nil // it ran out
+	}
+	// only a join built from a state with a ttl owes a second frame
+	_, owed := c.presenceExpiry[room]
 	if err != nil {
 		c.presenceMu.Unlock()
 		return 0, err
@@ -580,6 +634,11 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 	c.presenceMu.Unlock()
 	err = c.sendFrame(ctx, frame)
 	if err == nil {
+		if owed {
+			if err := c.sendDeferred(ctx, c.ttlFrame(room)); err != nil {
+				slog.Debug("wsclient: frame send failed", "frame", "presenceState", "err", err)
+			}
+		}
 		return token, nil
 	}
 	c.presenceMu.Lock()
@@ -594,6 +653,9 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 			// the server never saw this join, so later deltas still apply to
 			// the old member list
 			c.presenceJoins[room], c.presenceWriter[room] = previous, writer
+			if expiring {
+				c.presenceExpiry[room] = expires
+			}
 			if fold != nil {
 				c.presenceFolds[room] = fold
 			}
@@ -616,6 +678,7 @@ func (c *Client) joinRoom(ctx context.Context, room string, state wire.JSONValue
 func (c *Client) forgetRoomLocked(room string) {
 	delete(c.presenceJoins, room)
 	delete(c.presenceFolds, room)
+	delete(c.presenceExpiry, room)
 	delete(c.presenceConfirmed, room)
 	delete(c.presenceHolders, room)
 	delete(c.presenceWriter, room)
@@ -664,6 +727,7 @@ func (c *Client) releaseRoom(room string) {
 
 // resyncRoom re-sends a room's join with its current state, unless it was left.
 func (c *Client) resyncRoom(room string) {
+	owed := false
 	err := c.sendDeferred(c.ctx, func() []byte {
 		c.presenceMu.Lock()
 		defer c.presenceMu.Unlock()
@@ -671,12 +735,16 @@ func (c *Client) resyncRoom(room string) {
 		if !joined {
 			return nil
 		}
-		frame, err := json.Marshal(wire.ClientPresence{Room: room, State: state})
+		frame, err := c.joinFrameLocked(room, state)
 		if err != nil {
 			return nil
 		}
+		_, owed = c.presenceExpiry[room]
 		return frame
 	})
+	if err == nil && owed {
+		err = c.sendDeferred(c.ctx, c.ttlFrame(room))
+	}
 	if err != nil {
 		slog.Debug("wsclient: frame send failed", "frame", "presence", "err", err)
 	}
@@ -700,6 +768,11 @@ func (c *Client) UpdatePresence(ctx context.Context, room string, state wire.JSO
 	c.presenceMu.Lock()
 	if _, joined := c.presenceJoins[room]; joined {
 		c.presenceJoins[room] = state
+		if ttlMs == nil {
+			delete(c.presenceExpiry, room)
+		} else {
+			c.presenceExpiry[room] = time.Now().Add(time.Duration(min(*ttlMs, 1<<40)) * time.Millisecond)
+		}
 	}
 	c.presenceMu.Unlock()
 	return c.sendFrame(ctx, frame)

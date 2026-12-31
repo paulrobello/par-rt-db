@@ -87,6 +87,7 @@ fn on_query_update(
                 {
                     let mut opt = sub.optimistic.lock().unwrap_or_else(|p| p.into_inner());
                     opt.active = false;
+                    opt.overlaid = None;
                     opt.server_last = Some(result.clone());
                 }
                 let _ = sub.tx.send(Snapshot::Value(Box::new(result)));
@@ -432,12 +433,18 @@ pub(super) fn apply_optimistic(inner: &ClientInner, mut_id: &str, txn: &Transact
     let mut touched: Vec<String> = Vec::new();
     for sub in maps.by_key.values() {
         let mut opt = sub.optimistic.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(base) = opt.server_last.clone() else {
+        let base = if opt.active {
+            &opt.overlaid
+        } else {
+            &opt.server_last
+        };
+        let Some(base) = base.clone() else {
             continue;
         };
         match project_optimistic_update(&sub.query, &base, txn, now) {
             OptimisticProjection::Overlaid(v) => {
                 opt.active = true;
+                opt.overlaid = Some(v.clone());
                 let _ = sub.tx.send(Snapshot::Value(Box::new(v)));
                 touched.push(sub.query_id.clone());
             }
@@ -464,6 +471,7 @@ fn revert_overlay(maps: &SubMaps, query_id: &str) {
             && let Some(base) = opt.server_last.clone()
         {
             opt.active = false;
+            opt.overlaid = None;
             let _ = sub.tx.send(Snapshot::Value(Box::new(base)));
         }
     }
@@ -484,8 +492,13 @@ fn revert_overlays_for(maps: &mut SubMaps, mut_id: &str) {
 /// left intact so they survive the reconnect — see [`reject_all`]. Each
 /// rejected mutation's overlays are reverted (a sent-but-unacked mutate never
 /// gets a `MutateOk`/`MutateErr`, so the rollback must happen here).
-pub(super) fn reject_inflight(inner: &Arc<ClientInner>, queues: &mut PendingQueues, reason: &str) {
-    let err = RtDbError::new(ErrorCode::Internal, reason);
+pub(super) fn reject_inflight(
+    inner: &Arc<ClientInner>,
+    queues: &mut PendingQueues,
+    code: ErrorCode,
+    reason: &str,
+) {
+    let err = RtDbError::new(code, reason);
     let mut maps = inner.subs.lock().unwrap_or_else(|p| p.into_inner());
     for (mut_id, reply) in queues.mutate.drain() {
         revert_overlays_for(&mut maps, &mut_id);
@@ -501,9 +514,14 @@ pub(super) fn reject_inflight(inner: &Arc<ClientInner>, queues: &mut PendingQueu
 
 /// Reject every call, in-flight and queued. Used when the queue cannot be sent:
 /// a rejected credential or driver teardown.
-pub(super) fn reject_all(inner: &Arc<ClientInner>, queues: &mut PendingQueues, reason: &str) {
-    reject_inflight(inner, queues, reason);
-    let err = RtDbError::new(ErrorCode::Internal, reason);
+pub(super) fn reject_all(
+    inner: &Arc<ClientInner>,
+    queues: &mut PendingQueues,
+    code: ErrorCode,
+    reason: &str,
+) {
+    reject_inflight(inner, queues, code, reason);
+    let err = RtDbError::new(code, reason);
     // Queued mutates also had overlays applied (the apply hook runs in
     // `RtDbClient::mutate` before the driver even receives the command), so
     // revert them too.

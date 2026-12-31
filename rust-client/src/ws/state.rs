@@ -9,8 +9,8 @@ use crate::mutation::Transaction;
 use crate::optimistic::project_optimistic_update;
 use crate::query::Query;
 use crate::wire::{
-    AuthedUser, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec,
-    WorkflowStatus,
+    AuthedUser, ClientMessage, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo,
+    WorkflowSpec, WorkflowStatus,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -157,6 +157,8 @@ impl Default for Tuning {
 pub(super) struct OptimisticState {
     pub(super) active: bool,
     pub(super) server_last: Option<serde_json::Value>,
+    /// The overlaid result while `active`: the next overlay projects onto it.
+    pub(super) overlaid: Option<serde_json::Value>,
 }
 
 /// One server subscription, shared by every caller subscribed to the same query
@@ -195,6 +197,8 @@ pub(super) struct SubMaps {
 pub(super) struct PresenceRoomState {
     pub(super) room: String,
     pub(super) state: Mutex<Option<serde_json::Value>>,
+    /// When `state` runs out, if it was set with a ttl. Taken after `state`.
+    pub(super) expires_at: Mutex<Option<Instant>>,
     /// Last applied `presenceDelta` `seq` for this room: `None` until the
     /// first delta after the latest `PresenceSnapshot` (snapshots carry no
     /// `seq`, so any delta value may follow one). Drives the gap detector in
@@ -214,6 +218,42 @@ pub(super) struct PresenceRoomState {
     pub(super) updates: AtomicU64,
     /// The latest such refusal, shared with the room's [`Presence`] handles.
     pub(super) update_error: UpdateError,
+}
+
+// A join frame carries no ttl, so a cached state that has one is joined as
+// null and set again: losing the second frame leaves null, not a stuck state.
+impl PresenceRoomState {
+    /// The join of this room, from its cached state.
+    pub(super) fn join_frame(&self) -> ClientMessage {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut expires_at = self.expires_at.lock().unwrap_or_else(|p| p.into_inner());
+        let joined = match *expires_at {
+            None => state.clone(),
+            Some(at) => {
+                if at <= Instant::now() {
+                    *state = None;
+                    *expires_at = None;
+                }
+                None
+            }
+        };
+        ClientMessage::Presence {
+            room: self.room.clone(),
+            state: joined,
+        }
+    }
+
+    /// What follows a join: the cached state with the time it has left.
+    pub(super) fn ttl_frame(&self) -> Option<ClientMessage> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let expires_at = self.expires_at.lock().unwrap_or_else(|p| p.into_inner());
+        let left = (*expires_at)?.checked_duration_since(Instant::now())?;
+        Some(ClientMessage::PresenceState {
+            room: self.room.clone(),
+            state: state.clone()?,
+            ttl_ms: Some((left.as_millis() as u64).max(1)),
+        })
+    }
 }
 
 /// See [`PresenceRoomState::update_error`]. Separate from the room state so a
@@ -376,7 +416,9 @@ pub(super) enum Cmd {
     /// after a refusal.
     PresenceJoin {
         room: String,
-        state: Option<serde_json::Value>,
+        /// The frames as of the call: a later update sends its own.
+        join: Box<ClientMessage>,
+        ttl: Option<Box<ClientMessage>>,
         /// Send even if the session already sent this room: it was refused.
         again: bool,
     },

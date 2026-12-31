@@ -28,6 +28,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -171,6 +172,8 @@ class RtDbWsClient(
     }
 
     private class Room(val name: String, var state: JsonElement?) {
+        /** When [state] runs out, if it was set with a ttl. */
+        var expiresAt: TimeSource.Monotonic.ValueTimeMark? = null
         val fold = PresenceFold()
         val collectors = LinkedHashSet<Channel<List<PresenceMember>>>()
         var last: List<PresenceMember>? = null
@@ -460,7 +463,11 @@ class RtDbWsClient(
                 }
             }
             for (s in subList) write { subscribeFrame(s, c) }
-            for (r in roomList) write { joinFrame(r, c) }
+            for (r in roomList) {
+                var owed = false
+                write { joinFrame(r, c).also { owed = it != null && r.expiresAt != null } }
+                if (owed) write { ttlFrame(r) }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -559,8 +566,8 @@ class RtDbWsClient(
                 f.batches.trySend(ChangeFeedBatch(msg.feedEpoch, fresh, msg.head))
             } else {
                 if (msg.ops.isNotEmpty()) ackSeq = msg.ops.maxOf { it.seq }
-                // Confirmation frame of a live-tail subscribe: pin the cursor so a reconnect resumes here.
-                if (msg.ops.isEmpty() && f.lastSeq == null) f.lastSeq = msg.head
+                // An empty frame: nothing up to head is for this feed, so a reconnect may resume there.
+                if (msg.ops.isEmpty()) f.lastSeq = maxOf(f.lastSeq ?: msg.head, msg.head)
             }
         }
         // Fully duplicate frames never reach the collector, so release the server's window here.
@@ -612,7 +619,10 @@ class RtDbWsClient(
         members?.let { m -> targets.forEach { it.trySend(m) } }
         if (resync) {
             // Re-joining is idempotent server-side and makes the next broadcast a full snapshot.
-            sendLater("presence") { rooms[name]?.let { ClientMessage.Presence(name, it.state) } }
+            var owed = false
+            sendLater("presence", then = { if (owed) rooms[name]?.let(::ttlFrame) else null }) {
+                rooms[name]?.let { r -> join(r).also { owed = r.expiresAt != null } }
+            }
         }
     }
 
@@ -638,7 +648,27 @@ class RtDbWsClient(
         if (rooms[r.name] !== r || r.sentOn === c) return null
         r.sentOn = c
         r.confirmed = false
-        return ClientMessage.Presence(r.name, r.state)
+        return join(r)
+    }
+
+    // A join frame carries no ttl, so a cached state that has one is joined as null and set again:
+    // losing the second frame leaves null, not a stuck state.
+    private fun join(r: Room): ClientMessage {
+        val expires = r.expiresAt ?: return ClientMessage.Presence(r.name, r.state)
+        if (expires.hasPassedNow()) {
+            r.state = null
+            r.expiresAt = null
+        }
+        return ClientMessage.Presence(r.name, null)
+    }
+
+    /** What follows a join: the cached state with the time it has left. */
+    private fun ttlFrame(r: Room): ClientMessage? {
+        if (rooms[r.name] !== r) return null
+        val left = -(r.expiresAt ?: return null).elapsedNow()
+        val state = r.state ?: return null
+        if (!left.isPositive()) return null
+        return ClientMessage.PresenceState(r.name, state, left.inWholeMilliseconds.coerceAtLeast(1))
     }
 
     /**
@@ -673,10 +703,15 @@ class RtDbWsClient(
      * which may be the reader: it goes out at once when nothing is queued and the window has room, and
      * otherwise follows the queue. Its builder re-checks the state, so sending it late is safe.
      */
-    private suspend fun sendLater(kind: String, build: (WsSession) -> ClientMessage?) {
+    private suspend fun sendLater(
+        kind: String,
+        then: ((WsSession) -> ClientMessage?)? = null,
+        build: (WsSession) -> ClientMessage?,
+    ) {
         fun failed(e: Throwable) = logger.log(System.Logger.Level.DEBUG, "best-effort $kind send failed", e)
         val (c, pace) = synchronized(lock) { conn to pacer }
         if (c == null || pace == null) return
+        var sent = false
         if (gate.tryLock()) {
             try {
                 if (pace.hasRoom()) {
@@ -687,13 +722,23 @@ class RtDbWsClient(
                             c.send(encode(it))
                         }
                     }.onFailure(::failed)
-                    return
+                    sent = true
                 }
             } finally {
                 gate.unlock()
             }
         }
-        scope.launch { runCatching { transmit(build) }.onFailure(::failed) }
+        if (sent) {
+            then?.let { sendLater(kind, build = it) }
+            return
+        }
+        // One coroutine for both, so that [then] stays behind [build].
+        scope.launch {
+            runCatching {
+                transmit(build)
+                then?.let { transmit(it) }
+            }.onFailure(::failed)
+        }
     }
 
     private suspend fun request(corr: String, frame: ClientMessage): ServerMessage {
@@ -916,7 +961,12 @@ class RtDbWsClient(
             replay?.let { ch.trySend(it) }
             try {
                 // As in subscribe: a failed join send is fine while reconnecting, the replay re-sends it.
-                if (first) try { transmit { joinFrame(joined, it) } } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
+                if (first) try {
+                    // Only a join built from a state with a ttl owes a second frame.
+                    var owed = false
+                    transmit { c -> joinFrame(joined, c).also { owed = it != null && joined.expiresAt != null } }
+                    if (owed) transmit { ttlFrame(joined) }
+                } catch (e: IOException) { if (synchronized(lock) { closed }) throw e }
                 for (v in ch) emit(v)
             } finally {
                 val lastOut = synchronized(lock) {
@@ -931,7 +981,10 @@ class RtDbWsClient(
                         sendLater("leavePresence") { if (room in rooms) null else ClientMessage.LeavePresence(room) }
                     } else {
                         // This collector may have been the one still waiting to send the room's join.
-                        sendLater("presence") { joinFrame(joined, it) }
+                        var owed = false
+                        sendLater("presence", then = { if (owed) ttlFrame(joined) else null }) { c ->
+                            joinFrame(joined, c).also { owed = it != null && joined.expiresAt != null }
+                        }
                     }
                 }
             }
@@ -940,7 +993,12 @@ class RtDbWsClient(
     /** Updates this connection's state in a joined room; [ttlMs] makes it expire server-side. */
     suspend fun setPresenceState(room: String, state: JsonElement, ttlMs: Long? = null) {
         encode(ClientMessage.PresenceState(room, state, ttlMs))
-        synchronized(lock) { rooms[room]?.state = state }
+        synchronized(lock) {
+            rooms[room]?.let {
+                it.state = state
+                it.expiresAt = ttlMs?.let { ms -> TimeSource.Monotonic.markNow() + ms.milliseconds }
+            }
+        }
         send(ClientMessage.PresenceState(room, state, ttlMs))
     }
 }

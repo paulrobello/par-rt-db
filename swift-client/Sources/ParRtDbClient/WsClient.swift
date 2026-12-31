@@ -482,14 +482,15 @@ public actor RtDbClient {
         /// Transient disconnect: reconnect after backoff.
         case reconnect
         /// Credential rejected (4401 close, or `authErr` with
-        /// `UNAUTHORIZED`/`FORBIDDEN`): terminal.
-        case authFailed
+        /// `UNAUTHORIZED`/`FORBIDDEN`): terminal. Carries the code the refused
+        /// calls report.
+        case authFailed(ErrorCode)
     }
 
     /// How a handshake attempt resolved.
     private enum HandshakeResult: Sendable {
         case ok(AuthedUser)
-        case authFailed
+        case authFailed(ErrorCode)
         case reconnect
     }
 
@@ -557,11 +558,11 @@ public actor RtDbClient {
         switch outcome {
         case .shutdown:
             return false
-        case .authFailed:
+        case let .authFailed(code):
             // A rejected credential is terminal: no reconnect, ever.
             terminal = true
             // Task 14 (rust AuthFailed arm): nothing survives terminal.
-            rejectAllOperations(reason: "authentication failed")
+            rejectAllOperations(reason: "authentication failed", code: code)
             setState(.closed)
             return false
         case .reconnect:
@@ -630,7 +631,7 @@ public actor RtDbClient {
         }
         // No redial can deliver an oversize credential.
         if (try? Self.checkedFrame(Self.authMessage(token: token, db: db))) == nil {
-            return .authFailed
+            return .authFailed(.unauthorized)
         }
         let transport = CountedTransport(transportFactory(url), scheduler: scheduler)
         currentTransport = transport
@@ -650,9 +651,9 @@ public actor RtDbClient {
         }
 
         switch await authenticate(on: transport, token: token) {
-        case .authFailed:
+        case let .authFailed(code)?:
             await transport.close(code: authFailedCloseCode)
-            return .authFailed
+            return .authFailed(code)
         case .reconnect, nil:
             return .reconnect
         case let .ok(user)?:
@@ -760,7 +761,7 @@ public actor RtDbClient {
             do {
                 frame = try await transport.receive()
             } catch let error as TransportCloseError {
-                return error.code == authFailedCloseCode ? .authFailed : .reconnect
+                return error.code == authFailedCloseCode ? .authFailed(.unauthorized) : .reconnect
             } catch {
                 // Includes CancellationError after losing the deadline race.
                 return .reconnect
@@ -773,7 +774,7 @@ public actor RtDbClient {
                 // The server sends `authErr` for every pre-auth rejection;
                 // only its 4401 close set condemns the credential.
                 if error.code == .unauthorized || error.code == .forbidden {
-                    return .authFailed
+                    return .authFailed(error.code)
                 }
                 await transport.close(code: 1000)
                 return .reconnect
@@ -784,15 +785,17 @@ public actor RtDbClient {
     }
 
     /// Inbound frames for the authenticated session (rust session loop):
-    /// pong feeds liveness; authOk/authErr arrive only at the handshake and
-    /// are ignored mid-session; everything else goes to the Task 14 hooks.
+    /// pong feeds liveness; a mid-session authErr names the code of the 4401
+    /// close that follows; everything else goes to the Task 14 hooks.
     private func receiveLoop(transport: any WebSocketTransport) async -> SessionOutcome {
+        // What a bare 4401 means, until an `authErr` says otherwise.
+        var rejection = ErrorCode.unauthorized
         while true {
             let frame: String
             do {
                 frame = try await transport.receive()
             } catch let error as TransportCloseError {
-                return error.code == authFailedCloseCode ? .authFailed : .reconnect
+                return error.code == authFailedCloseCode ? .authFailed(rejection) : .reconnect
             } catch {
                 return .reconnect
             }
@@ -803,7 +806,11 @@ public actor RtDbClient {
             switch message {
             case .pong:
                 lastPongMs = scheduler.now()
-            case .authOk, .authErr, .protocolErr:
+            case let .authErr(error):
+                if error.code == .unauthorized || error.code == .forbidden {
+                    rejection = error.code
+                }
+            case .authOk, .protocolErr:
                 break
             default:
                 for hook in messageHooks.values {
@@ -1269,8 +1276,8 @@ public actor RtDbClient {
     /// Queued (never-sent) calls survive for the next session. A rejected
     /// mutation never gets its `mutateOk`/`mutateErr`, so its overlays are
     /// rolled back here.
-    private func rejectInflightOperations(reason: String) {
-        let error = RtDbError(code: .internal, message: reason)
+    private func rejectInflightOperations(reason: String, code: ErrorCode = .internal) {
+        let error = RtDbError(code: code, message: reason)
         for call in mutations.pending.values {
             revertOverlays(forMutId: call.id)
             call.fail(error)
@@ -1285,9 +1292,9 @@ public actor RtDbClient {
     /// Reject every op, in-flight AND queued, and finish every subscription
     /// and presence stream (rust `reject_all` at terminal teardown; rust
     /// drops the presence watch senders with the driver). Idempotent.
-    private func rejectAllOperations(reason: String) {
-        rejectInflightOperations(reason: reason)
-        let error = RtDbError(code: .internal, message: reason)
+    private func rejectAllOperations(reason: String, code: ErrorCode = .internal) {
+        rejectInflightOperations(reason: reason, code: code)
+        let error = RtDbError(code: code, message: reason)
         // Queued mutations also had overlays applied (the apply hook runs in
         // submitMutation before the send), so revert them too.
         for call in mutations.queued {

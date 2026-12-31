@@ -396,3 +396,32 @@ type recordingApplier struct{ results []wire.StepResult }
 func (r recordingApplier) Mutate(ctx context.Context, txn wire.Transaction, idem string) ([]wire.StepResult, error) {
 	return r.results, nil
 }
+
+func TestInsertsTakeTheirPlaceByQueryOrder(t *testing.T) {
+	cached := wire.Array{obj("_id", wire.String("a"), "n", wire.Number("1"))}
+	txn := wire.Transaction{Steps: []wire.Step{
+		wire.StepInsert{Table: "items", Doc: obj("n", wire.Number("2"))},
+		wire.StepInsert{Table: "items", Doc: obj("n", wire.Number("3"))},
+	}}
+	desc, asc := wire.OrderDesc, wire.OrderAsc
+	cases := []struct {
+		order *wire.Order
+		want  []wire.Number
+	}{
+		{&desc, []wire.Number{"3", "2", "1"}},
+		{&asc, []wire.Number{"1", "2", "3"}},
+		{nil, []wire.Number{"1", "2", "3"}},
+	}
+	for _, c := range cases {
+		proj := Project(wire.Query{Table: "items", Order: c.order}, cached, txn, 1000)
+		if proj.Kind != ProjectionOverlaid {
+			t.Fatalf("kind %v", proj.Kind)
+		}
+		got := proj.Value.(wire.Array)
+		for i, want := range c.want {
+			if n := got[i].(wire.Object)["n"]; n != want {
+				t.Fatalf("order %v: row %d is %v, want %v", c.order, i, n, want)
+			}
+		}
+	}
+}

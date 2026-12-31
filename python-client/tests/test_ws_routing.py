@@ -1013,3 +1013,41 @@ async def test_a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscr
         assert client.status().state is ConnectionState.CONNECTED
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(
+    ("authed", "frame", "close", "code"),
+    [
+        (True, "FORBIDDEN", 4401, "FORBIDDEN"),
+        (True, "UNAUTHORIZED", 4401, "UNAUTHORIZED"),
+        (True, None, 4401, "UNAUTHORIZED"),
+        (True, None, 4000, "INTERNAL"),
+        (False, "FORBIDDEN", None, "FORBIDDEN"),
+        (False, None, 4401, "UNAUTHORIZED"),
+    ],
+)
+async def test_a_refused_call_names_the_rejection_code(
+    authed: bool, frame: str | None, close: int | None, code: str
+):
+    conn = FakeConn()
+    client, _ = make_client(conn)
+    try:
+        await client.connect()
+        if authed:
+            await conn.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+            await _wait_until(lambda: client.status().state is ConnectionState.CONNECTED, 30)
+        task = asyncio.create_task(client.mutate(Mutation.builder().delete("items", "a").build()))
+        await _wait_until(lambda: client._pending_mut, 30)
+        if authed:
+            await _wait_until(lambda: any('"type":"mutate"' in f for f in conn.sent), 30)
+        if frame is not None:
+            error = '{"code":"' + frame + '","message":"no"}'
+            await conn.deliver('{"type":"authErr","error":' + error + "}")
+        if close is not None:
+            conn.close_code = close
+            await conn._inbox.put(None)
+        with pytest.raises(RtDbError) as refused:
+            await asyncio.wait_for(task, 30)
+        assert refused.value.code == code
+    finally:
+        await client.close()

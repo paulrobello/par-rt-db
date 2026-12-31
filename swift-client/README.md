@@ -129,7 +129,9 @@ A rejected credential is terminal: after a `4401` close, or a handshake
 `authErr` with code `UNAUTHORIZED` or `FORBIDDEN`, the client moves to `.closed`
 and never redials. An `authErr` with any other code (rate limit, unknown
 database, unsupported protocol version, and so on) is transient: the client
-moves to `.reconnecting` and redials on the normal backoff.
+moves to `.reconnecting` and redials on the normal backoff. Calls that a
+rejection fails carry `UNAUTHORIZED` or `FORBIDDEN` (a bare `4401` is
+`UNAUTHORIZED`); a call already sent may still have been applied.
 
 The reconnect backoff restarts from its base only after a session has stayed
 authenticated for 5 seconds, so a server that accepts and then drops is redialed
@@ -232,6 +234,10 @@ Joined rooms replay with their freshest state on every reconnect;
 `leavePresence(room:)` leaves the room by name, whoever joined it.
 `PresenceHandle.leave()` releases only that join, and the room is left when no
 other join holds it. Stopping a handle's stream only stops listening.
+
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
 
 ```swift
 let room = await client.presence(room: "doc:1", state: .object(["mode": .string("edit")]))

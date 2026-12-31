@@ -100,8 +100,9 @@ extension RtDbClient {
         let fresh = ops.filter { $0.seq > floor }
         if let top = fresh.map(\.seq).max() {
             feed.lastSeq = top
-        } else if ops.isEmpty, feed.lastSeq == nil {
-            feed.lastSeq = head
+        } else if ops.isEmpty {
+            // Nothing up to head is for this feed, so it is a safe resume point.
+            feed.lastSeq = max(feed.lastSeq ?? head, head)
         }
         feedStates[feedId] = feed
         if !fresh.isEmpty {

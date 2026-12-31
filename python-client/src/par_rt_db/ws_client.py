@@ -97,6 +97,8 @@ _SERVER = TypeAdapter[Any](ServerMessage)
 _STEP_RESULT_ADAPTER = TypeAdapter(StepResult)
 
 _AUTH_FAILED_CODE = 4401
+#: The ``authErr`` codes that condemn the credential (the server's 4401 set).
+_CREDENTIAL_CODES = (ErrorCode.UNAUTHORIZED, ErrorCode.FORBIDDEN)
 #: The server closes a connection that sends a larger text frame.
 _MAX_FRAME_BYTES = 64 * 1024
 _AUTH_DEADLINE = 15.0
@@ -199,10 +201,12 @@ class _Sub:
     # with ``optimistic_updates=True``). ``query`` is the wire dict (the
     # projection input); ``server_last`` is the raw authoritative result (the
     # projection base, updated on each ``queryUpdate``); ``optimistic_active`` is
-    # true while an overlay is currently covering ``value``.
+    # true while an overlay is currently covering ``value``, and ``overlaid`` is
+    # then that overlay's raw result, which the next one projects onto.
     query: dict[str, Any] = field(default_factory=dict)
     server_last: Any = None
     optimistic_active: bool = False
+    overlaid: Any = None
 
 
 @dataclass
@@ -252,6 +256,8 @@ class _PresenceRoom:
 
     room: str
     join_state: Any | None = None
+    #: When ``join_state`` runs out (the client's monotonic clock), if it has a ttl.
+    expires_at: float | None = None
     members: list[PresenceMember] | None = None
     error: RtDbError | None = None
     version: int = 0
@@ -350,6 +356,8 @@ class RtDbClient:
         self._send_lock = asyncio.Lock()
         self._ws: Connection | None = None
         self._last_pong = 0.0
+        #: The code calls fail with when the server rejects the credential.
+        self._rejection = ErrorCode.UNAUTHORIZED
         #: Jobs waiting for the rate window: the post-auth replay, or live
         #: frames once the window filled, plus everything asked for behind
         #: them; ``None`` once drained. A job returns its frame, or ``None``
@@ -496,6 +504,7 @@ class RtDbClient:
     async def _serve(self, ws: Connection, token: str, gen: int) -> None:
         """Handshake on an open socket, then run the session until it drops."""
         self._replay = None
+        self._rejection = ErrorCode.UNAUTHORIZED  # what a bare 4401 means
         self._waiting_state.clear()
         self._sent_at.clear()
         auth = _auth_frame(token, self._db)
@@ -512,7 +521,7 @@ class RtDbClient:
             await _safe_close(ws)
             if outcome == "terminal":
                 self._set_state(ConnectionState.IDLE)
-                self._reject_all_pending("authentication failed")
+                self._reject_all_pending("authentication failed", self._rejection)
                 self._closed = True  # terminal: stop the loop
             else:
                 await self._schedule_reconnect(gen)
@@ -546,7 +555,8 @@ class RtDbClient:
             if tag == "authErr":
                 # The server answers every pre-auth rejection with ``authErr``;
                 # only these codes condemn the credential (its 4401 close set).
-                if msg.error.code in (ErrorCode.UNAUTHORIZED, ErrorCode.FORBIDDEN):
+                if msg.error.code in _CREDENTIAL_CODES:
+                    self._rejection = ErrorCode(msg.error.code)
                     return "terminal"
                 _logger.info("ws handshake rejected with %s; will retry", msg.error.code)
                 return "reconnect"
@@ -627,8 +637,12 @@ class RtDbClient:
 
     async def _on_peer_closed(self, code: int, gen: int) -> None:
         self._ws = None
-        self._reject_inflight("connection closed before acknowledgment")
-        if code == _AUTH_FAILED_CODE:
+        rejected = code == _AUTH_FAILED_CODE
+        self._reject_inflight(
+            "connection closed before acknowledgment",
+            self._rejection if rejected else ErrorCode.INTERNAL,
+        )
+        if rejected:
             self._set_state(ConnectionState.IDLE)
             self._closed = True  # terminal
         else:
@@ -770,8 +784,46 @@ class RtDbClient:
         if current is not room or room.joined or room.failed:
             return None
         room.joined = True
-        # The latest join_state: a pre-auth update_presence advances it.
-        return _presence_join_frame(room.room, room.join_state)
+        frame = self._join_frame(room)
+        if room.expires_at is not None and self._replay is not None:
+            # Next in line, and timed when it goes out.
+            self._replay.appendleft(functools.partial(self._ttl_frame, room))
+        return frame
+
+    # A join frame carries no ttl, so a cached state that has one is joined as
+    # null and set again: losing the second frame leaves null, not a stuck state.
+
+    def _join_frame(self, rm: _PresenceRoom) -> str:
+        """The join of a room, from its cached state."""
+        if rm.expires_at is None:
+            return _presence_join_frame(rm.room, rm.join_state)
+        if rm.expires_at <= self._now():
+            rm.join_state = rm.expires_at = None
+        return _presence_join_frame(rm.room, None)
+
+    def _ttl_frame(self, rm: _PresenceRoom) -> str | None:
+        """What follows a join: the cached state with the time it has left."""
+        if self._presence_by_room.get(rm.room) is not rm or rm.expires_at is None:
+            return None
+        left = rm.expires_at - self._now()
+        if left <= 0:
+            return None
+        ttl_ms = max(1, round(left * 1000))
+        return _ClientPresenceState(
+            room=rm.room, state=rm.join_state, ttl_ms=ttl_ms
+        ).model_dump_json(by_alias=True)
+
+    def _post_join(self, rm: _PresenceRoom) -> None:
+        self._post_membership(rm.room, self._join_frame(rm))
+        if rm.expires_at is None:
+            return
+        if not self._window_open():
+            # Built when it goes out, so the time left is current.
+            self._hold(functools.partial(self._ttl_frame, rm))
+            return
+        frame = self._ttl_frame(rm)
+        if frame is not None:
+            self._post(frame)
 
     def _replay_feed(self, feed: _Feed) -> str | None:
         if self._feeds.get(feed.feed_id) is not feed or feed.joined:
@@ -831,7 +883,10 @@ class RtDbClient:
             self._on_feed_events(msg)
         elif tag == "feedErr":
             self._on_feed_err(msg)
-        # authOk/authErr are handled in _await_auth; unknown tags ignored.
+        elif tag == "authErr" and msg.error.code in _CREDENTIAL_CODES:
+            # Mid-session: the 4401 close that follows rejects the calls.
+            self._rejection = ErrorCode(msg.error.code)
+        # authOk and the handshake's authErr are handled in _await_auth; unknown tags ignored.
 
     # --- subscriptions (Task 3) ----------------------------------------
 
@@ -904,6 +959,7 @@ class RtDbClient:
         # Reconcile: the authoritative result supersedes any in-flight overlay;
         # record it as the new projection base (raw — pre-model-validation).
         sub.optimistic_active = False
+        sub.overlaid = None
         # No mutation may roll this subscription back past this value.
         for qids in self._overlays.values():
             qids.discard(sub.query_id)
@@ -1265,13 +1321,14 @@ class RtDbClient:
             # Refresh the cached join state so a reconnect replays the freshest
             # value (parity with rust-client/ts-client on re-join).
             rm.join_state = state
+            rm.expires_at = None
         if join:
             # A marked room keeps its entry: earlier handles share the new join.
             rm.failed = rm.joined = False
             rm.error = None
             if self._state is ConnectionState.CONNECTED:
                 rm.joined = True
-                self._post_membership(room, _presence_join_frame(room, rm.join_state))
+                self._post_join(rm)
         rm.handle_count += 1
         return Presence(self, rm)
 
@@ -1284,8 +1341,7 @@ class RtDbClient:
         ``ttl_ms`` (ENH-015 follow-up) arms a per-state expiry on the server
         (forwarded as ``ttlMs``; omitted when ``None``); the server clears this
         connection's ``state`` to ``null`` ``ttl_ms`` after the last refresh and
-        the member stays listed. ttl rides on ``update_presence`` only — the join
-        frame is unchanged."""
+        the member stays listed. A later re-join keeps what is left of it."""
         rm = self._presence_by_room.get(room)
         if rm is None:
             return  # not joined — mirrors the live server ignoring a non-member
@@ -1294,6 +1350,7 @@ class RtDbClient:
         )
         _check_frame_size(frame)
         rm.join_state = state
+        rm.expires_at = None if ttl_ms is None else self._now() + ttl_ms / 1000
         # The server rejects a non-member's update; an unsent join carries the state.
         if rm.joined and self._state is ConnectionState.CONNECTED:
             self._post_state(room, frame)
@@ -1346,8 +1403,7 @@ class RtDbClient:
                 rm.members = None
                 rm.last_seq = None
                 if self._state is ConnectionState.CONNECTED:
-                    frame = _presence_join_frame(msg.room, rm.join_state)
-                    self._post_membership(msg.room, frame)
+                    self._post_join(rm)
                 return
         members = {m.connection_id: m for m in rm.members}
         for member in msg.joined:
@@ -1514,7 +1570,7 @@ class RtDbClient:
         if pending is not None and not pending.future.done():
             pending.future.set_exception(error)
 
-    def _reject_inflight(self, reason: str) -> None:
+    def _reject_inflight(self, reason: str, code: ErrorCode = ErrorCode.INTERNAL) -> None:
         # Only in-flight (sent) entries die on a reconnectable drop; queued
         # entries survive so ``_flush_on_auth`` can resend them on reconnect.
         # Each rejected mutation's overlays are reverted too (a sent-but-unacked
@@ -1525,33 +1581,33 @@ class RtDbClient:
                 self._pending_mut.pop(mp.id, None)
                 self._revert_overlays_for(mp.id)
                 if not mp.future.done():
-                    mp.future.set_exception(RtDbError(ErrorCode.INTERNAL, reason))
+                    mp.future.set_exception(RtDbError(code, reason))
         for sp in list(self._pending_sched.values()):
             if sp.sent:
                 self._pending_sched.pop(sp.id, None)
                 if not sp.future.done():
-                    sp.future.set_exception(RtDbError(ErrorCode.INTERNAL, reason))
+                    sp.future.set_exception(RtDbError(code, reason))
         for wp in list(self._pending_wf.values()):
             if wp.sent:
                 self._pending_wf.pop(wp.id, None)
                 if not wp.future.done():
-                    wp.future.set_exception(RtDbError(ErrorCode.INTERNAL, reason))
+                    wp.future.set_exception(RtDbError(code, reason))
 
-    def _reject_all_pending(self, reason: str) -> None:
+    def _reject_all_pending(self, reason: str, code: ErrorCode = ErrorCode.INTERNAL) -> None:
         for mp in list(self._pending_mut.values()):
             if not mp.future.done():
                 # Queued mutates also had overlays applied (the apply hook runs
                 # in ``mutate`` before the entry is dispatched), so revert them.
                 self._revert_overlays_for(mp.id)
-                mp.future.set_exception(RtDbError(ErrorCode.INTERNAL, reason))
+                mp.future.set_exception(RtDbError(code, reason))
         self._pending_mut.clear()
         for sp in list(self._pending_sched.values()):
             if not sp.future.done():
-                sp.future.set_exception(RtDbError(ErrorCode.INTERNAL, reason))
+                sp.future.set_exception(RtDbError(code, reason))
         self._pending_sched.clear()
         for wp in list(self._pending_wf.values()):
             if not wp.future.done():
-                wp.future.set_exception(RtDbError(ErrorCode.INTERNAL, reason))
+                wp.future.set_exception(RtDbError(code, reason))
         self._pending_wf.clear()
 
     # --- optimistic updates -------------------------------------------
@@ -1567,20 +1623,25 @@ class RtDbClient:
 
     def _apply_optimistic(self, mut_id: str, txn_dict: dict[str, Any]) -> None:
         """For each live subscription whose projection base is known, project
-        ``txn_dict`` onto it; for each non-decline projection, push the overlaid
+        ``txn_dict`` onto the result it shows; for each non-decline projection, push the overlaid
         value through the sub immediately and record its ``query_id`` under
         ``mut_id`` in ``_overlays`` so a later rollback can find it."""
         now_ms = int(time.time() * 1000)
         steps = txn_dict.get("steps") or []
         touched: set[str] = set()
         for sub in self._subs_by_id.values():
-            base = sub.server_last
-            if base is None:
+            # By the flag: an overlay on a point read can itself be null.
+            if sub.optimistic_active:
+                base = sub.overlaid
+            elif sub.server_last is not None:
+                base = sub.server_last
+            else:
                 continue
             overlaid, did = _project_optimistic(sub.query, base, steps, now_ms)
             if not did:
                 continue
             sub.optimistic_active = True
+            sub.overlaid = overlaid
             sub.value = _reproject(sub, overlaid)
             sub.version += 1
             self._notify(sub)
@@ -1597,6 +1658,7 @@ class RtDbClient:
             return
         if sub.optimistic_active and sub.server_last is not None:
             sub.optimistic_active = False
+            sub.overlaid = None
             sub.value = _reproject(sub, sub.server_last)
             sub.version += 1
             self._notify(sub)

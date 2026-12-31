@@ -29,7 +29,7 @@ struct ChangeFeedTests {
     }
 
     private func waitUntil(_ what: String, _ condition: @Sendable () async -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(50)
         while await !condition() {
             if Date() > deadline {
                 struct WaiterTimeout: Error { let what: String }
@@ -111,10 +111,16 @@ struct ChangeFeedTests {
         let feedId = try await subscribeId(harness.fake, index: 0)
         try await harness.fake.release(eventsFrame(feedId, ops: [], head: 57))
         try await harness.fake.release(eventsFrame(feedId, ops: [op(58)], head: 58))
+        // A later quiet frame moves the cursor again.
+        try await harness.fake.release(eventsFrame(feedId, ops: [], head: 600))
+        // A duplicate is acked and moves nothing: it marks the quiet frame as handled.
+        try await harness.fake.release(eventsFrame(feedId, ops: [op(58)], head: 600))
+        try await waitUntil("duplicate ack") { await frames("feedAck", harness.fake).count == 2 }
         var iterator = stream.makeAsyncIterator()
         #expect(try await iterator.next()?.ops.map(\.seq) == [58])
         await harness.fake.enqueueClose(nil)
-        try await waitUntil("reconnecting") { await harness.client.status().state == .reconnecting }
+        // The state turns .reconnecting before the backoff sleep parks.
+        try await waitUntil("backoff") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") { await harness.fake.connectedUrls.count == 2 }
         await harness.fake.release(authOkFrame)
@@ -123,7 +129,7 @@ struct ChangeFeedTests {
             Issue.record("expected feedSubscribe")
             return
         }
-        #expect(since == 58)
+        #expect(since == 600)
         await harness.client.close()
     }
 

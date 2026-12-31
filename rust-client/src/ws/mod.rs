@@ -42,7 +42,7 @@
 //!
 //! Queued calls are sent after the next successful handshake, in call order.
 //! They are rejected instead if the server rejects the credential
-//! (`authentication failed`) or the client is closed first. A call that was
+//! (`authentication failed`, code `UNAUTHORIZED` or `FORBIDDEN`) or the client is closed first. A call that was
 //! sent but not yet acknowledged when the connection drops is rejected and
 //! never resent. The queue has no size limit or expiry, and dropping the
 //! future does not withdraw a queued call, so a caller that times out should

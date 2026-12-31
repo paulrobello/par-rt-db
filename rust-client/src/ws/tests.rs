@@ -388,6 +388,7 @@ fn rig_with_presence(room: &str) -> (Arc<ClientInner>, watch::Receiver<PresenceS
     let state = Arc::new(PresenceRoomState {
         room: room.to_string(),
         state: Mutex::new(None),
+        expires_at: Mutex::new(None),
         last_seq: Mutex::new(None),
         tx,
         confirmed: AtomicBool::new(false),
@@ -438,6 +439,7 @@ fn rig_with_presence_and_cmds(
     let state = Arc::new(PresenceRoomState {
         room: room.to_string(),
         state: Mutex::new(None),
+        expires_at: Mutex::new(None),
         last_seq: Mutex::new(None),
         tx,
         confirmed: AtomicBool::new(false),
@@ -764,6 +766,52 @@ fn apply_optimistic_pushes_overlay_when_enabled() {
     let sub = only_sub(&maps);
     let opt = sub.optimistic.lock().unwrap();
     assert!(opt.active, "overlay marked active");
+}
+
+/// A second overlay adds to the first, and one `MutateErr` or `QueryUpdate`
+/// drops both.
+#[tokio::test]
+async fn a_second_overlay_adds_to_the_first() {
+    for by_error in [true, false] {
+        let (inner, rx) = rig_with_sub_and_config(Config {
+            optimistic_updates: true,
+            ..Config::default()
+        });
+        let server = json!([{"_id":"a","n":1}]);
+        let mut queues = PendingQueues::default();
+        let update = || ServerMessage::QueryUpdate {
+            query_id: "sub-1".into(),
+            result: server.clone(),
+        };
+        apply_server_message(&inner, update(), &mut queues);
+        for (mut_id, n) in [("mut-1", 2), ("mut-2", 3)] {
+            let txn = crate::mutation::Mutation::new()
+                .insert("items", json!({ "n": n }))
+                .build();
+            apply_optimistic(&inner, mut_id, &txn);
+        }
+        let shown = |snapshot: Snapshot| match snapshot {
+            Snapshot::Value(v) => v
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|d| d["n"].as_i64())
+                .collect::<Vec<_>>(),
+            other => panic!("expected Value, got {other:?}"),
+        };
+        assert_eq!(shown(rx.borrow().clone()), [Some(1), Some(2), Some(3)]);
+
+        let end = if by_error {
+            ServerMessage::MutateErr {
+                mut_id: "mut-1".into(),
+                error: RtDbError::new(ErrorCode::Internal, "boom"),
+            }
+        } else {
+            update()
+        };
+        apply_server_message(&inner, end, &mut queues);
+        assert_eq!(shown(rx.borrow().clone()), [Some(1)], "by_error={by_error}");
+    }
 }
 
 /// Reconcile hook: a `QueryUpdate` clears an active overlay, pushes the
@@ -2020,4 +2068,117 @@ async fn a_reply_that_cannot_be_decoded_fails_its_call_and_ends_its_subscription
     .await;
     timeout(WAIT, sub.changed()).await.unwrap().unwrap();
     assert!(matches!(sub.snapshot(), Snapshot::Error(e) if e.message == "BRAND_NEW_CODE: why"));
+}
+
+#[tokio::test]
+async fn a_refused_call_names_the_rejection_code() {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    // (answered the auth frame with authOk, authErr code, close code, expected)
+    for (authed, frame, close, want) in [
+        (true, Some("FORBIDDEN"), Some(4401), ErrorCode::Forbidden),
+        (
+            true,
+            Some("UNAUTHORIZED"),
+            Some(4401),
+            ErrorCode::Unauthorized,
+        ),
+        (true, None, Some(4401), ErrorCode::Unauthorized),
+        (true, None, Some(1000), ErrorCode::Internal),
+        (false, Some("FORBIDDEN"), None, ErrorCode::Forbidden),
+        (false, None, Some(4401), ErrorCode::Unauthorized),
+    ] {
+        let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+        let mut ws = accept_dial(&listener).await;
+        if authed {
+            auth_ok(&mut ws).await;
+        }
+        let call = spawn_mutate(&client, "k");
+        if authed {
+            assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "mutate");
+        } else {
+            // Current-thread runtime: the spawned call enqueues before we resume.
+            tokio::task::yield_now().await;
+        }
+        if let Some(code) = frame {
+            let error = json!({"code":code,"message":"no"});
+            send_json(&mut ws, json!({"type":"authErr","error":error})).await;
+        }
+        if let Some(code) = close {
+            let frame = CloseFrame {
+                code: u16::into(code),
+                reason: "".into(),
+            };
+            ws.close(Some(frame)).await.unwrap();
+        }
+        let refused = timeout(WAIT, call).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(refused.code, want, "{authed} {frame:?} {close:?}");
+        client.close();
+    }
+}
+
+/// The `(type, state)` pairs a re-join sends, and the ttl of its state frame.
+async fn rejoin_frames(ttl_ms: Option<u64>, expire: bool, gap: bool) -> Vec<Value> {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let _room = client.presence("r", Some(json!("start")));
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "start");
+    send_json(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"r","members":[]}),
+    )
+    .await;
+    client.update_presence("r", json!("typing"), ttl_ms);
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
+    if expire {
+        // Longer than the ttl; a slow machine only makes it longer.
+        tokio::time::sleep(Duration::from_millis(ttl_ms.unwrap_or(0) + 20)).await;
+    }
+    if gap {
+        for seq in [1, 3] {
+            let delta = json!({"type":"presenceDelta","room":"r","seq":seq,
+                "joined":[],"left":[],"stateChanged":[]});
+            send_json(&mut ws, delta).await;
+        }
+    } else {
+        ws.close(None).await.unwrap();
+        ws = accept_dial(&listener).await;
+        auth_ok(&mut ws).await;
+    }
+    let mut frames = vec![next_frame(&mut ws).await.unwrap()];
+    // Leaving drops a state frame that is still queued, so take it first.
+    if ttl_ms.is_some() && !expire {
+        frames.push(next_frame(&mut ws).await.unwrap());
+    }
+    // A later call marks the end of the re-join.
+    client.leave_presence("r");
+    loop {
+        let frame = next_frame(&mut ws).await.unwrap();
+        if frame["type"] == "leavePresence" {
+            break;
+        }
+        frames.push(frame);
+    }
+    client.close();
+    frames
+}
+
+#[tokio::test]
+async fn a_rejoin_keeps_what_is_left_of_a_ttl() {
+    for gap in [false, true] {
+        let frames = rejoin_frames(Some(600_000), false, gap).await;
+        assert_eq!(frames.len(), 2, "gap={gap}: {frames:?}");
+        assert_eq!(frames[0]["type"], "presence");
+        assert_eq!(frames[0]["state"], Value::Null);
+        assert_eq!(frames[1]["type"], "presenceState");
+        assert_eq!(frames[1]["state"], "typing");
+        let left = frames[1]["ttlMs"].as_u64().unwrap();
+        assert!((1..=600_000).contains(&left), "{left}");
+    }
+    let expired = rejoin_frames(Some(50), true, false).await;
+    assert_eq!(expired.len(), 1, "{expired:?}");
+    assert_eq!(expired[0]["state"], Value::Null);
+    let kept = rejoin_frames(None, false, false).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["state"], "typing");
 }

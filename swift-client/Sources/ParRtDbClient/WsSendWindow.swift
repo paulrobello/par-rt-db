@@ -117,7 +117,10 @@ extension RtDbClient {
             subscription.map { id in (order(id), { self.nextSubscribeFrame() }) },
             room.map { name in (order(Self.roomKey(name)), { self.nextPresenceFrame() }) },
             feed.map { id in (order(id), { self.nextFeedFrame(id) }) },
-            deferredFrames.first.map { head in (head.order, { self.deferredFrames.removeFirst().message }) }
+            deferredFrames.first.map { head in (head.order, {
+                // The state of a room left meanwhile is skipped.
+                self.retimed(self.deferredFrames.removeFirst().message) ?? self.nextSessionFrame(before: call)
+            }) }
         ].compactMap(\.self)
         guard let oldest = candidates.min(by: { $0.0 < $1.0 }), oldest.0 < call else { return nil }
         return oldest.1()

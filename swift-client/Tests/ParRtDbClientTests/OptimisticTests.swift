@@ -51,6 +51,24 @@ struct OptimisticTests {
         #expect(field("title", at: 1, of: value) == .string("y"))
     }
 
+    @Test(arguments: [(Order.desc, ["c", "b", "a"]), (Order.asc, ["a", "b", "c"])] as [(Order, [String])])
+    func insertsTakeTheirPlaceByQueryOrder(order: Order, expected: [String]) throws {
+        let query = try TableQuery("items").order(order).collect().build()
+        let last = JSONValue.array([.object(["_id": .string("a"), "n": .string("a")])])
+        let txn = try MutationBuilder()
+            .insert("items", ["n": .string("b")])
+            .insert("items", ["n": .string("c")])
+            .build()
+        guard case let .overlaid(value) = projectOptimisticUpdate(
+            query: query, last: last, txn: txn, now: 99
+        ) else {
+            Issue.record("expected overlay")
+            return
+        }
+        let names = (0 ..< 3).map { field("n", at: $0, of: value) }
+        #expect(names == expected.map { .string($0) })
+    }
+
     @Test func patchOverlaysById() throws {
         let query = try collectQuery()
         let last = JSONValue.array([

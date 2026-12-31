@@ -4,7 +4,8 @@ use super::server_msg::{
 };
 use super::state::{
     ClientInner, Cmd, Config, ConnectionState, Liveness, MutReply, Pacer, PendingQueues,
-    QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
+    PresenceRoomState, QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg,
+    WfReply, WorkflowMsg,
 };
 use crate::error::{ErrorCode, RtDbError};
 use crate::query::Query;
@@ -58,8 +59,9 @@ pub(super) struct Driver {
 /// Why a session ended, and what the reconnect loop should do next.
 enum SessionOutcome {
     /// Server rejected the credential (close `4401`, or `authErr` with
-    /// `UNAUTHORIZED`/`FORBIDDEN`): no auto-reconnect.
-    AuthFailed,
+    /// `UNAUTHORIZED`/`FORBIDDEN`): no auto-reconnect. Carries the code the
+    /// refused calls report.
+    AuthFailed(ErrorCode),
     /// Transient disconnect: reconnect after backoff.
     Reconnect,
     /// `close()` was called or the handle dropped.
@@ -98,13 +100,13 @@ pub(super) async fn drive(mut driver: Driver) {
             attempt = 0;
         }
         match outcome {
-            SessionOutcome::AuthFailed => {
+            SessionOutcome::AuthFailed(code) => {
                 // Calls made during the handshake are still in the channel.
                 // They share the rejection; only an explicit `connect()` among
                 // them redials. Drain before publishing `Idle`, so a call made
                 // by someone who has seen that state is never counted here.
                 let drained = drain_offline(&mut driver, &mut queues);
-                reject_all(&driver.inner, &mut queues, "authentication failed");
+                reject_all(&driver.inner, &mut queues, code, "authentication failed");
                 if drained.shutdown {
                     break;
                 }
@@ -125,6 +127,7 @@ pub(super) async fn drive(mut driver: Driver) {
                 reject_inflight(
                     &driver.inner,
                     &mut queues,
+                    ErrorCode::Internal,
                     "connection closed before acknowledgment",
                 );
                 if drained.woken {
@@ -146,7 +149,12 @@ pub(super) async fn drive(mut driver: Driver) {
     // Calls still on the channel hold overlays too.
     driver.cmd_rx.close();
     drain_offline(&mut driver, &mut queues);
-    reject_all(&driver.inner, &mut queues, "client is closed");
+    reject_all(
+        &driver.inner,
+        &mut queues,
+        ErrorCode::Internal,
+        "client is closed",
+    );
     end_streams(&driver.inner);
     driver.set_state(ConnectionState::Closed);
 }
@@ -249,7 +257,12 @@ async fn wait_while_rejected(driver: &mut Driver, queues: &mut PendingQueues) ->
             Some(Cmd::Wake) => return true,
             Some(cmd) => {
                 poked |= apply_offline(&driver.inner, cmd, queues);
-                reject_all(&driver.inner, queues, "client is closed");
+                reject_all(
+                    &driver.inner,
+                    queues,
+                    ErrorCode::Internal,
+                    "client is closed",
+                );
             }
         }
         next = if poked {
@@ -330,7 +343,7 @@ async fn run_session(
     };
     // No redial can deliver it, so treat it as a rejected credential.
     if check_frame_size(&auth).is_err() {
-        return SessionOutcome::AuthFailed;
+        return SessionOutcome::AuthFailed(ErrorCode::Unauthorized);
     }
 
     let url = format!("{}/sync", driver.inner.url);
@@ -360,7 +373,9 @@ async fn run_session(
                         // credential (its `close_code_for` 4401 set).
                         Ok(ServerMessage::AuthErr { error }) => {
                             return Err(match error.code {
-                                ErrorCode::Unauthorized | ErrorCode::Forbidden => AuthFail::Failed,
+                                code @ (ErrorCode::Unauthorized | ErrorCode::Forbidden) => {
+                                    AuthFail::Failed(code)
+                                }
                                 _ => AuthFail::Reconnect,
                             });
                         }
@@ -378,7 +393,7 @@ async fn run_session(
                 }
                 Some(Ok(WsMessage::Close(f))) => {
                     return Err(if f.map(|c| u16::from(c.code)) == Some(CLOSE_AUTH_FAILED) {
-                        AuthFail::Failed
+                        AuthFail::Failed(ErrorCode::Unauthorized)
                     } else {
                         AuthFail::Reconnect
                     });
@@ -390,7 +405,7 @@ async fn run_session(
     .await;
     let user = match handshake {
         Ok(Ok(user)) => user,
-        Ok(Err(AuthFail::Failed)) => return SessionOutcome::AuthFailed,
+        Ok(Err(AuthFail::Failed(code))) => return SessionOutcome::AuthFailed(code),
         Ok(Err(AuthFail::Reconnect)) | Err(_) => return SessionOutcome::Reconnect,
     };
 
@@ -440,10 +455,8 @@ async fn run_session(
             *st.last_seq.lock().unwrap_or_else(|p| p.into_inner()) = None;
             st.confirmed.store(false, Ordering::SeqCst);
             *st.update_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            replay.push_back(ClientMessage::Presence {
-                room: st.room.clone(),
-                state: st.state.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            });
+            replay.push_back(st.join_frame());
+            replay.extend(st.ttl_frame());
         }
     }
 
@@ -478,6 +491,8 @@ async fn run_session(
     let mut liveness = Liveness::new(driver.inner.config.heartbeat);
     let mut ticker = heartbeat_ticker(driver.inner.config.heartbeat);
 
+    // What a bare 4401 means, until an `authErr` says otherwise.
+    let mut rejection = ErrorCode::Unauthorized;
     loop {
         let replaying = !replay.is_empty() || !queues.unsent.is_empty();
         let now = Instant::now();
@@ -569,14 +584,15 @@ async fn run_session(
                         return SessionOutcome::Reconnect;
                     }
                 }
-                Some(Cmd::PresenceJoin { room, state, again }) => {
+                Some(Cmd::PresenceJoin { room, join, ttl, again }) => {
                     // Dedup within the session: the replay-at-session-start loop
                     // may have already sent this room's join.
-                    if sent_rooms.insert(room.clone()) || again {
-                        let frame = ClientMessage::Presence { room, state };
-                        if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                    if sent_rooms.insert(room) || again {
+                        if send_text(&driver.inner, &mut sink, &join).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
+                        // Through the replay arm, so it obeys the pacer.
+                        replay.extend(ttl.map(|frame| *frame));
                     }
                 }
                 Some(Cmd::PresenceUpdate { room, state, ttl_ms, .. }) => {
@@ -610,30 +626,14 @@ async fn run_session(
                     // flush delivers a full snapshot. Deliberately NOT gated
                     // on `sent_rooms` — the room IS in the set; replacing the
                     // join is the resync.
-                    let cached = {
-                        let maps = driver
-                            .inner
-                            .presence
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        maps.by_room.get(&room).map(|s| {
-                            s.state
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone()
-                        })
-                    };
                     // A room left since the resync was queued must stay left.
-                    let Some(cached) = cached else {
+                    let Some(st) = presence_room(&driver.inner, &room) else {
                         continue;
                     };
-                    let frame = ClientMessage::Presence {
-                        room,
-                        state: cached,
-                    };
-                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                    if send_text(&driver.inner, &mut sink, &st.join_frame()).await.is_err() {
                         return SessionOutcome::Reconnect;
                     }
+                    replay.extend(st.ttl_frame());
                 }
                 }
             },
@@ -649,7 +649,9 @@ async fn run_session(
                     continue;
                 }
                 if let Some(frame) = replay.pop_front() {
-                    if send_text(&driver.inner, &mut sink, &frame).await.is_err() {
+                    if let Some(frame) = retimed(&driver.inner, frame)
+                        && send_text(&driver.inner, &mut sink, &frame).await.is_err()
+                    {
                         return SessionOutcome::Reconnect;
                     }
                 } else if let Some(call) = queues.unsent.pop_front()
@@ -668,6 +670,15 @@ async fn run_session(
                             // sends protocol-level pings, so this is the only
                             // path that refreshes `Liveness` on a healthy link.
                             ServerMessage::Pong => liveness.note_pong(),
+                            // The 4401 close that follows rejects the calls.
+                            ServerMessage::AuthErr { error }
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::Unauthorized | ErrorCode::Forbidden
+                                ) =>
+                            {
+                                rejection = error.code;
+                            }
                             msg => apply_server_message(&driver.inner, msg, queues),
                         },
                         Err(_) => apply_undecodable(&driver.inner, t.as_str(), queues),
@@ -684,7 +695,7 @@ async fn run_session(
                 Some(Ok(WsMessage::Pong(_))) => liveness.note_pong(),
                 Some(Ok(WsMessage::Close(f))) => {
                     return if f.map(|c| u16::from(c.code)) == Some(CLOSE_AUTH_FAILED) {
-                        SessionOutcome::AuthFailed
+                        SessionOutcome::AuthFailed(rejection)
                     } else {
                         SessionOutcome::Reconnect
                     };
@@ -735,6 +746,20 @@ impl<S: Sink<WsMessage> + Unpin> Sink<WsMessage> for Counted<S> {
     }
 }
 
+fn presence_room(inner: &ClientInner, room: &str) -> Option<Arc<PresenceRoomState>> {
+    let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
+    maps.by_room.get(room).cloned()
+}
+
+/// A queued ttl state waits for the pacer, so its time left is read as it goes
+/// out; `None` when the room has no live one by then.
+fn retimed(inner: &ClientInner, frame: ClientMessage) -> Option<ClientMessage> {
+    let ClientMessage::PresenceState { room, .. } = &frame else {
+        return Some(frame);
+    };
+    presence_room(inner, room)?.ttl_frame()
+}
+
 /// A presence update that a later one has already replaced. A held session
 /// skips it: sending every one would keep a busy room behind the pace for good.
 /// Counted per update, not compared by state: a repeat join changes the cached
@@ -768,7 +793,7 @@ async fn heartbeat_tick(ticker: &mut Option<Interval>) {
 enum AuthFail {
     /// Server rejected the credential (close `4401`, or `authErr` with
     /// `UNAUTHORIZED`/`FORBIDDEN`): terminal.
-    Failed,
+    Failed(ErrorCode),
     /// Transient: any other `authErr` code, timeout, unexpected frame, or
     /// socket error.
     Reconnect,

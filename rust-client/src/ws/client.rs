@@ -413,6 +413,10 @@ impl RtDbClient {
                 // latest value (mirrors the TS client's joinedRooms.set on join).
                 if let Some(s) = &state {
                     *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
+                    *existing
+                        .expires_at
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = None;
                 }
                 // A refused room sends a new join on the same entry, so the
                 // handles already on it receive the snapshot too.
@@ -424,17 +428,16 @@ impl RtDbClient {
                         false
                     });
                 }
-                let join = again.then(|| {
-                    let published = existing.state.lock();
-                    (published.unwrap_or_else(|p| p.into_inner()).clone(), true)
-                });
+                let join = again.then_some(true);
                 let rx = existing.tx.subscribe();
+                let join = join.map(|again| (existing.join_frame(), existing.ttl_frame(), again));
                 (rx, existing.update_error.clone(), join)
             } else {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
                 let st = Arc::new(PresenceRoomState {
                     room: room.to_string(),
                     state: Mutex::new(state.clone()),
+                    expires_at: Mutex::new(None),
                     last_seq: Mutex::new(None),
                     tx,
                     confirmed: AtomicBool::new(false),
@@ -443,14 +446,16 @@ impl RtDbClient {
                     update_error: UpdateError::default(),
                 });
                 let update_error = st.update_error.clone();
+                let join = (st.join_frame(), st.ttl_frame(), false);
                 maps.by_room.insert(room.to_string(), st);
-                (rx, update_error, Some((state, false)))
+                (rx, update_error, Some(join))
             }
         };
-        if let Some((state, again)) = join {
+        if let Some((frame, ttl, again)) = join {
             let _ = self.inner.cmd_tx.send(Cmd::PresenceJoin {
                 room: room.to_string(),
-                state,
+                join: Box::new(frame),
+                ttl: ttl.map(Box::new),
                 again,
             });
         }
@@ -543,6 +548,12 @@ impl RtDbClient {
                     return;
                 }
                 *existing.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
+                *existing
+                    .expires_at
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = ttl_ms.and_then(|ms| {
+                    tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
+                });
                 Some(existing.updates.fetch_add(1, Ordering::SeqCst) + 1)
             } else {
                 None

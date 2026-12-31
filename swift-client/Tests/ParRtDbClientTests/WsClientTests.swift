@@ -347,6 +347,7 @@ private struct WaiterTimeout: Error, CustomStringConvertible {
 final class ManualScheduler: WScheduler, @unchecked Sendable {
     private struct Sleeper {
         let id: UInt64
+        let duration: UInt64
         let deadline: UInt64
         let continuation: CheckedContinuation<Void, Never>
     }
@@ -361,6 +362,11 @@ final class ManualScheduler: WScheduler, @unchecked Sendable {
     /// were later cancelled).
     var sleepRequests: [UInt64] {
         lock.withLock { requests }
+    }
+
+    /// The durations of the sleeps parked now: only these can `advance` wake.
+    var parkedSleeps: [UInt64] {
+        lock.withLock { sleepers.map(\.duration) }
     }
 
     func now() -> UInt64 {
@@ -385,7 +391,9 @@ final class ManualScheduler: WScheduler, @unchecked Sendable {
                     if Task.isCancelled {
                         return false
                     }
-                    sleepers.append(Sleeper(id: id, deadline: nowMs + ms, continuation: continuation))
+                    sleepers.append(
+                        Sleeper(id: id, duration: ms, deadline: nowMs + ms, continuation: continuation)
+                    )
                     return true
                 }
                 if !parked {
@@ -2205,7 +2213,7 @@ struct WsClientTests {
 
     /// Shared prefix: a connected client with `optimisticUpdates` on, one
     /// collect subscription on `t`, and the server base `[a(1)]` delivered.
-    private func optimisticHarness() async throws -> (
+    func optimisticHarness() async throws -> (
         harness: Task14Harness, sub: Subscription<[Task14Doc]>
     ) {
         var config = RtDbClientConfig()

@@ -472,6 +472,26 @@ class WsClientTest {
     }
 
     @Test
+    fun `an empty feed frame moves the resume cursor`() = run10(300_000) {
+        FakeWsServer().use { srv ->
+            val c = connected(srv, WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, heartbeatMs = 600_000))
+            c.connectAuthed(srv, 60_000)
+            val quiet = async { c.watchChanges(since = 5, feedEpoch = "e1").take(1).toList() }
+            val second = obj(srv.next(60_000))["feedId"]!!.jsonPrimitive.content
+            srv.send(events(second, "e1", emptyList(), 900))
+            // A duplicate of since is acked and moves nothing: it marks the empty frame as handled.
+            srv.send(events(second, "e1", listOf(5), 900))
+            assertEquals("feedAck", type(srv.next(60_000)))
+            srv.dropClient()
+            assertEquals("auth", type(srv.next(60_000)))
+            srv.send(AUTH_OK)
+            assertEquals("900", obj(srv.next(60_000))["since"]!!.jsonPrimitive.content)
+            quiet.cancel()
+            c.close()
+        }
+    }
+
+    @Test
     fun `watchChanges surfaces CURSOR_EXPIRED and does not retry`() = run10 {
         FakeWsServer().use { srv ->
             val c = connected(srv)

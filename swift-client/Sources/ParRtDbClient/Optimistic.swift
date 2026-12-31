@@ -136,7 +136,8 @@ private func projectUnfilteredArray(
             draft["_id"] = .string(SyntheticIdCounter.shared.next())
             draft["_creationTime"] = .int(now)
             draft["_version"] = .int(1)
-            working.append(.object(draft))
+            // An indexless read is ordered by creation, in the query's direction.
+            working.insert(.object(draft), at: query.order == .desc ? 0 : working.count)
         case let .patch(_, id, fields):
             mergeById(&working, id: id, fields: fields)
         case let .replace(_, id, doc):
