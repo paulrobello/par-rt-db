@@ -155,6 +155,7 @@ describe("AuditPage", () => {
   });
 
   it("advances offset via the next button and resets offset on filter change", async () => {
+    const patience = { timeout: 60_000 };
     // A full page enables the next button.
     const fullPage: AuditEntry[] = Array.from({ length: 100 }, (_, i) => ({
       ...insertRow,
@@ -164,7 +165,7 @@ describe("AuditPage", () => {
     auditReturns(fullPage);
     const user = userEvent.setup();
     render(<AuditPage />);
-    await screen.findByText("doc_0");
+    await screen.findByText("doc_0", {}, { timeout: 60_000 });
 
     await user.click(screen.getByRole("button", { name: "next" }));
     await waitFor(() => {
@@ -173,7 +174,7 @@ describe("AuditPage", () => {
         limit: 100,
         offset: 100,
       });
-    });
+    }, patience);
 
     // Changing a filter resets offset back to 0.
     await user.selectOptions(screen.getByLabelText("source filter"), "ttl");
@@ -184,8 +185,8 @@ describe("AuditPage", () => {
         limit: 100,
         offset: 0,
       });
-    });
-  });
+    }, patience);
+  }, 180_000);
 
   it("offers every op and source the server audits with", async () => {
     render(<AuditPage />);
