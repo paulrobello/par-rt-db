@@ -603,33 +603,16 @@ enum PollResult {
     Expired,
 }
 
-/// One-shot retrieval for the `/auth/state` polling endpoint. A row still
-/// pending or claiming answers `Pending`. Otherwise the `UPDATE ... WHERE
-/// status IN ('completed', 'failed') AND consumed_at IS NULL RETURNING` consumes
-/// the terminal row single-use: exactly the first poll after completion matches,
-/// so a second poll for the same token does not re-deliver the session token.
-/// When that matches nothing the answer is `Expired` (consumed, never begun, or
-/// timed out). The order matters: a row never goes back from a terminal status,
-/// so a callback that commits between the two statements is consumed by the
-/// second, where the reverse order would answer `Expired`. A database error is
-/// returned, never answered as `Expired`, which pollers treat as final.
-async fn poll_login(state: &Arc<AppState>, state_token: &str) -> Result<PollResult, RtDbError> {
+/// One-shot retrieval for the `/auth/state` polling endpoint. Consumes a
+/// terminal row single-use: the `UPDATE ... WHERE status IN ('completed',
+/// 'failed') AND consumed_at IS NULL RETURNING` is the one-shot gate — exactly
+/// the first poll after completion matches, so a second poll for the same
+/// token does not re-deliver the session token. When no terminal row matches
+/// (the row is still pending/claiming, already consumed, missing, or expired)
+/// a fallback read distinguishes `Pending` (login still in flight) from
+/// `Expired` (consumed, never begun, or timed out).
+async fn poll_login(state: &Arc<AppState>, state_token: &str) -> PollResult {
     let now = now_ms();
-    let live: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM rtdb_auth.oauth_states \
-         WHERE state = $1 AND status IN ($2, $3) AND expires_at > $4",
-    )
-    .bind(state_token)
-    .bind(STATUS_PENDING)
-    .bind(STATUS_CLAIMING)
-    .bind(now)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(poll_failed)?;
-    if live.is_some() {
-        return Ok(PollResult::Pending);
-    }
-
     // The single-use consume: only an unconsumed, unexpired, terminal row
     // matches, so only the first poll after completion wins it.
     let consumed: Option<(Option<String>, String, String)> = sqlx::query_as(
@@ -647,42 +630,61 @@ async fn poll_login(state: &Arc<AppState>, state_token: &str) -> Result<PollResu
     .bind(STATUS_FAILED)
     .fetch_optional(&state.pool)
     .await
-    .map_err(poll_failed)?;
+    .ok()
+    .flatten();
 
-    let Some((token, status, delivery)) = consumed else {
-        return Ok(PollResult::Expired);
-    };
-    if status != STATUS_COMPLETED {
-        return Ok(PollResult::Failed);
+    if let Some((token, status, delivery)) = consumed {
+        if status == STATUS_COMPLETED {
+            return match token {
+                Some(t) => match resolve_bearer(&state.pool, &t).await {
+                    Ok(principal @ Principal::User { .. }) => {
+                        // The capability identifier rides the same one-shot
+                        // delivery as the token; a session without a stamped
+                        // capability (cookie/default, pre-upgrade) omits both
+                        // halves — `sessionId` and the provable `expiresAt`.
+                        let capability =
+                            session_machinery::lookup_session_capability(&state.pool, &t)
+                                .await
+                                .unwrap_or(None);
+                        let (session_id, expires_at) = capability
+                            .map(|(sid, exp)| (Some(sid), Some(exp)))
+                            .unwrap_or((None, None));
+                        PollResult::Complete {
+                            token: t,
+                            user: authed_user(&principal),
+                            cookie_mode: delivery == DELIVERY_COOKIE,
+                            session_id,
+                            expires_at,
+                        }
+                    }
+                    _ => PollResult::Expired, // token did not resolve — treat as gone
+                },
+                None => PollResult::Expired,
+            };
+        }
+        return PollResult::Failed;
     }
-    let Some(token) = token else {
-        return Ok(PollResult::Expired);
-    };
-    let Ok(principal @ Principal::User { .. }) = resolve_bearer(&state.pool, &token).await else {
-        return Ok(PollResult::Expired); // token did not resolve — treat as gone
-    };
-    // The capability identifier rides the same one-shot delivery as the token;
-    // a session without a stamped capability (cookie/default, pre-upgrade) omits
-    // both halves — `sessionId` and the provable `expiresAt`.
-    let capability = session_machinery::lookup_session_capability(&state.pool, &token)
-        .await
-        .unwrap_or(None);
-    let (session_id, expires_at) = capability
-        .map(|(sid, exp)| (Some(sid), Some(exp)))
-        .unwrap_or((None, None));
-    Ok(PollResult::Complete {
-        user: authed_user(&principal),
-        token,
-        cookie_mode: delivery == DELIVERY_COOKIE,
-        session_id,
-        expires_at,
-    })
-}
 
-/// A poll statement failed: logged here, answered as a retryable 500.
-fn poll_failed(err: sqlx::Error) -> RtDbError {
-    tracing::error!(error = %err, "oauth state poll failed");
-    RtDbError::internal("failed to read the sign-in state")
+    // No terminal row consumed: distinguish pending (login in flight) from
+    // expired (missing / already consumed / timed out).
+    let live: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM rtdb_auth.oauth_states \
+         WHERE state = $1 AND status IN ($2, $3) AND expires_at > $4",
+    )
+    .bind(state_token)
+    .bind(STATUS_PENDING)
+    .bind(STATUS_CLAIMING)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+
+    if live.is_some() {
+        PollResult::Pending
+    } else {
+        PollResult::Expired
+    }
 }
 
 /// Deletes OAuth state rows past their TTL. Called opportunistically from
