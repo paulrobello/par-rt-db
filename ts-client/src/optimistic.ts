@@ -139,7 +139,13 @@ function projectUnfilteredArray(
         if (query.take !== undefined && working.length >= query.take) {
           return SKIP;
         }
-        working.push({ ...step.doc, _id: syntheticId(), _creationTime: now(), _version: 1 });
+        const inserted = { ...step.doc, _id: syntheticId(), _creationTime: now(), _version: 1 };
+        // An indexless read sorts by creation time in the query's direction.
+        if (query.order === "desc") {
+          working.unshift(inserted);
+        } else {
+          working.push(inserted);
+        }
         break;
       }
       case "patch": {
