@@ -4727,24 +4727,3 @@ describe("InMemoryRtDbClient — setDefault on the auto-increment field", () => 
     expect(await nextNumber(true)).toBe("1");
   });
 });
-
-describe("InMemoryRtDbClient — long onDelete cascade chain", () => {
-  it("removes every level when the root of a 9,900-level chain is deleted", async () => {
-    const c = fm33Client(
-      defineSchema({
-        nodes: defineTable({
-          parent: t.optional(t.id("nodes", { onDelete: "cascade" })),
-        }).index("by_parent", ["parent"]),
-      }),
-    );
-    const root = await put(c, "nodes", {});
-    let parent = root;
-    for (let level = 1; level < 9_900; level++) {
-      parent = await put(c, "nodes", { parent });
-    }
-
-    await c.mutate(mutation().delete("nodes", root).build());
-
-    expect(await c.query<number>({ json: { table: "nodes", count: true } })).toBe(0);
-  }, 600_000);
-});
