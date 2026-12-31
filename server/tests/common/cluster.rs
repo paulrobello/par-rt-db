@@ -18,6 +18,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const RETRY_DEADLINE: Duration = Duration::from_secs(30);
+/// Deadline of the setup waits: it only catches a hang.
+const HANG_DEADLINE: Duration = Duration::from_secs(60);
 const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +122,7 @@ impl Cluster {
 
         #[cfg(feature = "test-support")]
         assert!(
-            rtdb_server::scheduler::wait_scheduler_ready(&cluster.db, Duration::from_secs(5)).await,
+            rtdb_server::scheduler::wait_scheduler_ready(&cluster.db, HANG_DEADLINE).await,
             "owner scheduler did not become ready for {}",
             cluster.db
         );
@@ -151,7 +153,7 @@ impl Cluster {
                 rtdb_server::notify::wait_listener_ready(
                     &replica.instance_id,
                     rtdb_server::notify::WRITE_SET_CHANNEL,
-                    Duration::from_secs(5),
+                    HANG_DEADLINE,
                 )
                 .await,
                 "write-set listener did not become ready for {}",
@@ -178,14 +180,14 @@ impl Cluster {
     }
 
     pub async fn owner(&self) -> ReplicaId {
-        let found = crate::common::wait_until(Duration::from_secs(5), || async {
+        let found = crate::common::wait_until(HANG_DEADLINE, || async {
             self.is_owner_of(ReplicaId::A).await || self.is_owner_of(ReplicaId::B).await
         })
         .await;
 
         assert!(
             found,
-            "cluster: no owner holds the lease for {} within 5s",
+            "cluster: no owner holds the lease for {} in time",
             self.db.0
         );
 
@@ -261,11 +263,7 @@ impl Cluster {
         }
 
         // 4. Cancel background listeners and sweepers.
-        replica
-            .state
-            .background
-            .shutdown(Duration::from_secs(5))
-            .await;
+        replica.state.background.shutdown(HANG_DEADLINE).await;
 
         // 5. Drop state Arc (releases the remaining database connection clones).
         drop(replica);

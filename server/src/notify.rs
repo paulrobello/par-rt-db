@@ -840,7 +840,7 @@ pub async fn run_write_set_listener(
 /// write-set invalidation.
 const SCHEMA_FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Docs one pending write set may name before it becomes a full re-run.
+/// Docs or ops one pending write set may hold before it becomes a full re-run.
 const PENDING_DOCS_MAX: usize = 10_000;
 
 /// The invalidations of one database that its worker has not applied yet.
@@ -870,7 +870,9 @@ impl PendingInvalidation {
             || hides_whole_table(&later.write_set, &self.write_set);
         if !self.all {
             self.write_set.absorb(later.write_set);
-            self.all = self.write_set.docs.len() > PENDING_DOCS_MAX;
+            // `ops` grows with every write, also to a doc already listed.
+            self.all = self.write_set.docs.len() > PENDING_DOCS_MAX
+                || self.write_set.ops.len() > PENDING_DOCS_MAX;
         }
         if self.all {
             self.write_set = WriteSet::default();
@@ -1296,6 +1298,22 @@ mod tests {
         merged.merge(pending(&["a"], &docs));
         assert!(merged.all);
         assert!(merged.write_set.docs.is_empty());
+    }
+
+    #[test]
+    fn repeated_writes_of_one_doc_past_the_limit_rerun_everything() {
+        let mut merged = pending(&["a"], &[("a", "1")]);
+        let mut again = pending(&["a"], &[("a", "1")]);
+        again.write_set.ops = vec![
+            DocOp {
+                table: "a".to_string(),
+                id: "1".to_string(),
+                kind: OpKind::Patch,
+            };
+            PENDING_DOCS_MAX + 1
+        ];
+        merged.merge(again);
+        assert!(merged.all);
     }
 
     /// `publish_schema_changed` sends a JSON object. The listener once decoded
