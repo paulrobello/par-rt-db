@@ -12,9 +12,6 @@ mod quiesce;
 
 pub use crate::util::{SchemaCache, new_id, new_random_id, now_ms, random_token, sha256_hex};
 pub use bootstrap::{EXTENSION_LOCK_KEY, bootstrap, ensure_audit_table, ensure_webhooks_tables};
-pub(crate) use connect::bound_dead_peer;
-#[cfg(test)]
-pub(crate) use connect::{BOUNDED_DEAD_PEER_SETTINGS, dead_peer_settings};
 pub use connect::{connect_failure_message, is_auth_failure};
 pub use lifecycle::{
     create_database, creation_id, database_exists, drop_database, drop_database_if, is_read_only,

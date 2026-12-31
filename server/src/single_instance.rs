@@ -160,7 +160,6 @@ async fn try_lock(
     let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(options))
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-    crate::db::bound_dead_peer(&mut conn).await;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(key)
         .fetch_one(&mut conn)
@@ -224,15 +223,6 @@ mod tests {
 
     fn options() -> PgConnectOptions {
         parse_options(&test_url()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn the_guard_session_bounds_a_vanished_peer() {
-        let (mut conn, _) = try_lock(&options(), unique_key()).await.unwrap().unwrap();
-        assert_eq!(
-            crate::db::dead_peer_settings(&mut conn).await,
-            crate::db::BOUNDED_DEAD_PEER_SETTINGS
-        );
     }
 
     fn unique_key() -> i64 {
