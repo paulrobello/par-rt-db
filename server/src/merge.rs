@@ -372,7 +372,7 @@ impl MergeScope {
 /// 3. session re-point (`UPDATE ... SET user_id`, NOT delete — an open WS or
 ///    stored SDK token promotes to the real principal on its next op);
 /// 4. steps 0 to 2 again, for what a guest write committed before the
-///    re-point;
+///    re-point ([`DbMerge`] also copies the guest's idempotency keys);
 /// 5. guarded anon-row delete (`AND anonymous = TRUE` makes re-runs inert).
 ///
 /// Any interruption is recovered by signing in again: every step is
@@ -579,6 +579,17 @@ impl DbMerge<'_> {
             },
         }
 
+        // A quiesced database takes no retry and the keys live for minutes, so
+        // its refusal here does not hold the merge back.
+        match copy_idempotency_keys(&state.pool, db, anon_id, real_id).await {
+            Ok(_) => {}
+            Err(err) if err.code == crate::error::ErrorCode::ReadOnly => {}
+            Err(err) => match crate::db::database_exists(&state.pool, db).await {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return Err(err),
+            },
+        }
+
         // Storage owner swap. The table is lazy-created; a db with no uploads
         // yet has no relation — treat undefined_table (42P01) as zero rows.
         match repoint_blobs(&state.pool, db, anon_id, real_id).await {
@@ -617,6 +628,62 @@ fn add_result(report: &mut MergeReport, db: &str, result: MergeDbResult) {
         if !listed {
             total.conflicts.push(conflict);
         }
+    }
+}
+
+/// Copies `anon_id`'s live idempotency keys in `db` to `real_id`, so a keyed
+/// retry under the re-pointed session replays instead of running again. The
+/// originals stay for a retry that arrives first and go with the TTL sweep. A
+/// live key of the real user wins a clash.
+async fn copy_idempotency_keys(
+    pool: &sqlx::PgPool,
+    db: &str,
+    anon_id: &str,
+    real_id: &str,
+) -> Result<u64, RtDbError> {
+    // The committer's key is the JSON text `[null, user_id, key]`.
+    let prefix = |user: &str| format!("[null,{},", serde_json::Value::from(user));
+    let (from, to) = (prefix(anon_id), prefix(real_id));
+    let table = format!("\"{}\".mutation_cache_v2", crate::ddl::pg_schema(db));
+    let (_, generation) = crate::db::quiesce_admission(pool, db).await?;
+    let now = crate::db::now_ms();
+    let absent = |err: &sqlx::Error| is_undefined_table(err) || has_sql_state(err, "42703");
+    let holds: Result<bool, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} \
+         WHERE starts_with(mut_id, $1) AND expires_at > $2)"
+    )))
+    .bind(&from)
+    .bind(now)
+    .fetch_one(pool)
+    .await;
+    match holds {
+        Ok(true) => {}
+        Ok(false) => return Ok(0),
+        Err(err) if absent(&err) => return Ok(0),
+        Err(err) => return Err(err.into()),
+    }
+    let mut tx = pool.begin().await?;
+    crate::txn::lock_quiesce_fenced(&mut tx, db, generation, false).await?;
+    let copied = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} AS kept (mut_id, result, expires_at, payload_hash) \
+         SELECT $2::text || substr(mut_id, length($1::text) + 1), result, expires_at, payload_hash \
+         FROM {table} WHERE starts_with(mut_id, $1) AND expires_at > $3 \
+         ON CONFLICT (mut_id) DO UPDATE SET result = excluded.result, \
+         expires_at = excluded.expires_at, payload_hash = excluded.payload_hash \
+         WHERE kept.expires_at <= $3"
+    )))
+    .bind(&from)
+    .bind(&to)
+    .bind(now)
+    .execute(&mut *tx)
+    .await;
+    match copied {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done.rows_affected())
+        }
+        Err(err) if absent(&err) => Ok(0),
+        Err(err) => Err(err.into()),
     }
 }
 

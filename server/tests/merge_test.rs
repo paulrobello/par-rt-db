@@ -1753,6 +1753,32 @@ async fn keyed(
         .await
 }
 
+/// r3-new-code-01: the guest's idempotency keys follow it into the account.
+#[tokio::test]
+async fn merge_users_carries_idempotency_keys_to_the_real_user() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let db = owned_db(&state, false).await?;
+    let (anon_id, real_id) = merge_pair(&state.pool).await?;
+    let guest = guest_ctx(&state.pool, &anon_id).await?;
+
+    let first = keyed(&state, &db, guest.clone(), "order-1", "a").await?;
+    let kept = keyed(&state, &db, merged_ctx(&real_id), "shared", "real").await?;
+    keyed(&state, &db, guest.clone(), "shared", "guest").await?;
+
+    rtdb_server::merge::merge_users(&state, &anon_id, &real_id).await?;
+
+    let retry = keyed(&state, &db, merged_ctx(&real_id), "order-1", "a").await?;
+    assert_eq!(retry.results, first.results);
+    let other = keyed(&state, &db, merged_ctx(&real_id), "order-1", "b")
+        .await
+        .expect_err("another payload under the key");
+    assert_eq!(other.code, ErrorCode::IdempotencyMismatch);
+    let clash = keyed(&state, &db, merged_ctx(&real_id), "shared", "real").await?;
+    assert_eq!(clash.results, kept.results);
+    assert_eq!(owned_doc_count(&state.pool, &db, &real_id).await, 3);
+    Ok(())
+}
+
 /// r3-new-code-02: a guest write that commits after its database was
 /// re-stamped is re-stamped by the second pass, and one still waiting after
 /// the session re-point is refused.
@@ -1772,7 +1798,8 @@ async fn merge_users_takes_in_guest_writes_made_while_it_runs() -> anyhow::Resul
 
     // Holding the session row stops the merge at its re-point, after the first
     // pass over every database.
-    // The lock and the wait for it run outside the server's pool.
+    // The lock and the wait for it run outside the server's pool, whose
+    // connections the merge and the guest's writes need.
     let observer = sqlx::PgPool::connect(&crate::common::test_config().database_url).await?;
     let mut hold = observer.begin().await?;
     let (holder,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
@@ -1802,10 +1829,10 @@ async fn merge_users_takes_in_guest_writes_made_while_it_runs() -> anyhow::Resul
         }
     })
     .await??;
-    keyed(&state, &db, guest.clone(), "during", "during")
+    let during = keyed(&state, &db, guest.clone(), "during", "during")
         .await
         .expect("write during");
-    hold.commit().await?;
+    hold.commit().await.expect("release");
 
     let report = merge.await?.expect("merge");
     assert!(report.anon_deleted);
@@ -1818,6 +1845,8 @@ async fn merge_users_takes_in_guest_writes_made_while_it_runs() -> anyhow::Resul
         "both passes are counted"
     );
     assert_eq!(owned_doc_count(&state.pool, &db, &real_id).await, 2);
+    let retry = keyed(&state, &db, merged_ctx(&real_id), "during", "during").await?;
+    assert_eq!(retry.results, during.results);
 
     let late = keyed(&state, &db, guest.clone(), "late", "late")
         .await
