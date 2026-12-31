@@ -84,6 +84,9 @@ pub(in crate::committer) async fn handle_reaper(
                         db = %ctx.db, table = %table_name, error = %e,
                         "ttl reaper select failed"
                     );
+                    // A cursor taken before the column changed type may no
+                    // longer cast, so the next sweep starts from the oldest.
+                    cursors.remove(table_name);
                     continue;
                 }
             };
@@ -145,7 +148,9 @@ pub(in crate::committer) async fn handle_reaper(
                     crate::txn::delete_row_cascade(&mut cctx, table_name, &id, &mut cascade_rows)
                         .await;
                 // An over-budget cascade commits the work before the limit, so
-                // it converges over several sweeps. Any other failure drops
+                // it converges over several sweeps, except that a single chain
+                // deeper than the limit deletes nothing and never expires: the
+                // budget ends before its first row. Any other failure drops
                 // the transaction: a `restrict` child never goes away by
                 // itself, so its siblings must not be deleted (RT-624).
                 let over_budget = cctx.over_budget;
