@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ws::Outbound;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::error::RtDbError;
 use crate::metrics::Metrics;
@@ -34,6 +34,9 @@ use model::{
     DbPresence, PeerSnapshot, Session, diff_members, split_notify_payload, supports_presence_delta,
 };
 
+/// Rooms published by one `pg_notify` statement.
+const PUBLISH_BATCH_ROOMS: usize = 256;
+
 pub struct PresenceManager {
     dbs: Mutex<HashMap<String, Arc<Mutex<DbPresence>>>>,
     /// Rooms that need a broadcast on the next flush.
@@ -56,6 +59,13 @@ pub struct PresenceManager {
     instance_id: String,
     /// Numbers this process's split gossip payloads.
     next_message_id: AtomicU64,
+    /// Numbers this process's room snapshots. Starts at the epoch time in
+    /// microseconds: `instance_id` can be fixed, and a restarted replica
+    /// counting from 0 would be ignored until its old entries expired.
+    next_snapshot_seq: AtomicU64,
+    /// `(db, room)`s the beat task has to publish, and its wakeup.
+    unpublished: Mutex<HashSet<(String, String)>>,
+    unpublished_ready: Notify,
     /// Cloned `PgPool` used for best-effort `pg_notify` publishes from the
     /// mutation ops and the beat task. Held on the manager so every op
     /// site can publish without threading the pool through each call.
@@ -89,6 +99,13 @@ impl PresenceManager {
             multi_instance,
             instance_id,
             next_message_id: AtomicU64::new(0),
+            unpublished: Mutex::new(HashSet::new()),
+            unpublished_ready: Notify::new(),
+            next_snapshot_seq: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as u64),
+            ),
             pool,
         })
     }
@@ -356,23 +373,17 @@ impl PresenceManager {
     }
 }
 
-/// ENH-022 Stage 3 — cross-instance gossip. Everything in this block is gated
-/// on `multi_instance` (single-instance deploys never enter these paths) and
-/// performs NO document write and NO committer interaction: gossip adds only
-/// `pg_notify('rtdb_presence', …)` publishes, in-memory shadow-map writes on
-/// the receive side, and the local++peer union the multi-instance broadcast
-/// consumes.
+/// Cross-replica gossip: publishing, peer snapshots, union and beat.
 impl PresenceManager {
-    /// ENH-022 Stage 3: snapshot the LOCAL members of `(db, room)` for a
-    /// gossip publish. This is the same projection `flush_once` uses for the
-    /// local half of the union — factored out so the publish and the broadcast
-    /// never drift apart. Returns `None` when the room does not exist or has
-    /// no local members (a peer would store an empty snapshot and there would
-    /// be nothing to merge, so the caller skips the NOTIFY).
-    async fn local_snapshot(&self, db: &str, room: &str) -> Option<Vec<PresenceMember>> {
+    /// This replica's members of `(db, room)` and the sequence number of that
+    /// view, taken under one shard lock so a later view has a higher number.
+    /// A room that does not exist locally (e.g. `leave` pruned it) is an empty
+    /// snapshot, so peers see the room emptied.
+    async fn local_snapshot(&self, db: &str, room: &str) -> (u64, Vec<PresenceMember>) {
         let shard = self.shard(db).await;
         let p = shard.lock().await;
-        p.rooms.get(room).map(|m| {
+        let seq = self.next_snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        let members = p.rooms.get(room).map(|m| {
             m.iter()
                 .map(|(conn, s)| PresenceMember {
                     connection_id: conn.to_string(),
@@ -380,14 +391,21 @@ impl PresenceManager {
                     state: s.state.clone(),
                 })
                 .collect()
-        })
+        });
+        (seq, members.unwrap_or_default())
     }
 
     /// ENH-022 Stage 3: publish this instance's local snapshot for `(db, room)`
-    /// to peer replicas via `pg_notify('rtdb_presence', …)`. Called from every
-    /// mutation op (join/update_state/leave/remove_conn) and from the beat task
-    /// — wherever a room goes dirty in multi-instance mode. Best-effort like
-    /// the Stage 2 op-feed NOTIFY: a publish failure logs `warn!` and
+    /// to peer replicas, from the mutation ops (join/update_state/leave/
+    /// remove_conn). See [`Self::publish_rooms`].
+    async fn gossip_publish(&self, db: &str, room: &str) {
+        self.publish_rooms(&[(db.to_string(), room.to_string())])
+            .await;
+    }
+
+    /// Publishes the local snapshots of `rooms` via
+    /// `pg_notify('rtdb_presence', …)`, one statement per batch. Best-effort
+    /// like the Stage 2 op-feed NOTIFY: a publish failure logs `warn!` and
     /// continues, because the next beat resyncs. Self-publish is fine (the
     /// receiver self-dedupes by instance_id). Skipped entirely when
     /// `multi_instance` is off (single-instance byte-identical).
@@ -395,53 +413,58 @@ impl PresenceManager {
     /// Gossip invariant: this method performs NO document write, NO committer
     /// interaction. Presence was never committer-bound; gossip adds only a
     /// NOTIFY publish and (on the receive side) an in-memory shadow write.
-    async fn gossip_publish(&self, db: &str, room: &str) {
+    async fn publish_rooms(&self, rooms: &[(String, String)]) {
         if !self.multi_instance {
             return;
         }
-        // local_snapshot returns None when the room does not exist locally
-        // (e.g. after `leave` pruned an empty room). Publish an empty snapshot
-        // in that case so peers see the room emptied — otherwise a stale peer
-        // entry would linger until beat_timeout.
-        let members = self.local_snapshot(db, room).await.unwrap_or_default();
         let Some(pool) = self.pool.as_ref() else {
             // multi_instance on without a pool is a wiring bug — surface it.
-            tracing::error!(
-                db = %db,
-                room = %room,
-                "presence gossip: multi_instance on but no pool wired; skipping publish"
-            );
+            tracing::error!("presence gossip: multi_instance on but no pool wired; skipping");
             return;
         };
+        for batch in rooms.chunks(PUBLISH_BATCH_ROOMS) {
+            let mut parts = Vec::with_capacity(batch.len());
+            for (db, room) in batch {
+                parts.extend(self.notify_parts(db, room).await);
+            }
+            // One statement, so a room's parts are delivered together and in
+            // order.
+            if let Err(e) = sqlx::query("SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p")
+                .bind(crate::notify::PRESENCE_CHANNEL)
+                .bind(&parts)
+                .execute(pool)
+                .await
+            {
+                tracing::warn!(
+                    rooms = batch.len(), error = %e,
+                    "presence gossip: pg_notify failed (best-effort; next beat resyncs)"
+                );
+            }
+        }
+    }
+
+    /// The notification payloads carrying one room's local snapshot.
+    async fn notify_parts(&self, db: &str, room: &str) -> Vec<String> {
+        let (seq, members) = self.local_snapshot(db, room).await;
         let payload = PresenceNotifyPayload {
             instance_id: self.instance_id.clone(),
             db: db.to_string(),
             room: room.to_string(),
             members,
+            seq,
         };
-        let payload_json = match serde_json::to_string(&payload) {
-            Ok(s) => s,
+        match serde_json::to_string(&payload) {
+            Ok(json) => {
+                let message_id = self.next_message_id.fetch_add(1, Ordering::Relaxed);
+                split_notify_payload(json, &self.instance_id, message_id)
+            }
             Err(e) => {
                 tracing::warn!(
                     db = %db, room = %room, error = %e,
                     "presence gossip: failed to serialize payload; skipping"
                 );
-                return;
+                Vec::new()
             }
-        };
-        let message_id = self.next_message_id.fetch_add(1, Ordering::Relaxed);
-        let parts = split_notify_payload(payload_json, &self.instance_id, message_id);
-        // One statement, so the parts are delivered together and in order.
-        if let Err(e) = sqlx::query("SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p")
-            .bind(crate::notify::PRESENCE_CHANNEL)
-            .bind(&parts)
-            .execute(pool)
-            .await
-        {
-            tracing::warn!(
-                db = %db, room = %room, error = %e,
-                "presence gossip: pg_notify failed (best-effort; next beat resyncs)"
-            );
         }
     }
 
@@ -456,6 +479,7 @@ impl PresenceManager {
         instance_id: &str,
         db: &str,
         room: &str,
+        seq: u64,
         members: Vec<PresenceMember>,
     ) {
         debug_assert!(
@@ -464,16 +488,24 @@ impl PresenceManager {
         );
         let now = crate::db::now_ms();
         let mut peers = self.peers.lock().await;
-        peers
-            .entry((db.to_string(), room.to_string()))
-            .or_default()
-            .insert(
-                instance_id.to_string(),
-                PeerSnapshot {
-                    members,
-                    last_beat: now,
-                },
-            );
+        let by_instance = peers.entry((db.to_string(), room.to_string())).or_default();
+        // An older snapshot delivered late would bring back members that have
+        // left. An unnumbered one (0) is always taken.
+        if seq != 0
+            && by_instance
+                .get(instance_id)
+                .is_some_and(|held| seq < held.seq)
+        {
+            return;
+        }
+        by_instance.insert(
+            instance_id.to_string(),
+            PeerSnapshot {
+                members,
+                seq,
+                last_beat: now,
+            },
+        );
         drop(peers);
         // Mark dirty so the next flush broadcasts the union including this
         // peer's members to LOCAL subscribers. mark_dirty takes only the
@@ -516,14 +548,10 @@ impl PresenceManager {
     }
 
     /// ENH-022 Stage 3: build the union of local members ++ peer members for
-    /// the multi-instance broadcast. Local members always win the cap (a local
-    /// member is never dropped in favor of a remote one — that would make a
-    /// client's own presence invisible to itself). Peer members are
-    /// namespaced (`"{instance_id}:{conn_id}"`) and deduped by that
-    /// namespaced id. The union is capped at `max_room_size` total; peer
-    /// members beyond the cap are dropped (over-approximate freely,
-    /// never under-approximate — a dropped remote member reappears on
-    /// the next beat, which is the resync contract).
+    /// the multi-instance broadcast. Peer members are namespaced
+    /// (`"{instance_id}:{conn_id}"`) and deduped by that namespaced id.
+    /// `join` applies `max_room_size` to this replica's members only, so the
+    /// union is not cut: it holds at most that many per replica.
     ///
     /// Determinism: locals first (in their iteration order), then peers
     /// sorted by (instance_id, connection_id) so two flushes of the
@@ -533,16 +561,12 @@ impl PresenceManager {
         local_members: Vec<PresenceMember>,
         peers_for_room: Vec<(String, Vec<PresenceMember>)>,
     ) -> Vec<PresenceMember> {
-        let cap = self.config.max_room_size;
         let mut seen: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(local_members.len());
         let mut union: Vec<PresenceMember> = Vec::with_capacity(local_members.len());
         for m in local_members.into_iter() {
             if seen.insert(m.connection_id.clone()) {
                 union.push(m);
-            }
-            if union.len() >= cap {
-                return union;
             }
         }
         // Collect + namespace peer members, then sort by namespaced id so the
@@ -559,40 +583,49 @@ impl PresenceManager {
             if seen.insert(m.connection_id.clone()) {
                 union.push(m);
             }
-            if union.len() >= cap {
-                break;
-            }
         }
         union
     }
 
     /// ENH-022 Stage 3: republish every populated room's local snapshot to
-    /// peers. Called by the beat ticker in `run_flush_task`. Gated on
-    /// `multi_instance` at the call site (the beat ticker only exists then),
-    /// but re-checked here for safety. Best-effort: a publish failure is
-    /// logged in `gossip_publish` and the next beat retries.
+    /// peers, so a peer that missed an incremental NOTIFY resyncs. Batched: a
+    /// beat slower than the peers' timeout makes them drop live rooms.
     async fn beat_all_rooms(&self) {
-        if !self.multi_instance {
-            return;
-        }
-        // Collect (db, room) for every populated local room under the brief
-        // outer lock, then publish each outside the lock. A room that becomes
-        // empty between collect and publish publishes an empty snapshot,
-        // which is correct (peers see the room emptied).
-        let rooms: Vec<(String, String)> = {
+        let shards: Vec<(String, Arc<Mutex<DbPresence>>)> = {
             let dbs = self.dbs.lock().await;
-            let mut out = Vec::new();
-            for (db, shard) in dbs.iter() {
-                let p = shard.lock().await;
-                for room in p.rooms.keys() {
-                    out.push((db.clone(), room.clone()));
+            dbs.iter().map(|(db, s)| (db.clone(), s.clone())).collect()
+        };
+        let mut rooms = Vec::new();
+        for (db, shard) in shards {
+            let p = shard.lock().await;
+            rooms.extend(p.rooms.keys().map(|room| (db.clone(), room.clone())));
+        }
+        self.publish_rooms(&rooms).await;
+    }
+
+    /// The gossip task of multi-instance mode: the liveness beat, and the
+    /// rooms whose TTL expiries [`Self::expire_once`] left to publish. A task
+    /// of its own, so a slow publish never holds back the flush task.
+    pub fn run_beat_task(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(
+                this.config.beat_interval_ms,
+            ));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is immediate; there is nothing to beat yet.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => this.beat_all_rooms().await,
+                    () = this.unpublished_ready.notified() => {
+                        let rooms: Vec<(String, String)> =
+                            this.unpublished.lock().await.drain().collect();
+                        this.publish_rooms(&rooms).await;
+                    }
                 }
             }
-            out
-        };
-        for (db, room) in rooms {
-            self.gossip_publish(&db, &room).await;
-        }
+        })
     }
 }
 
@@ -802,7 +835,13 @@ impl PresenceManager {
             // mark_dirty takes only the dirty lock — never hold the shard lock across it.
             for room in &dirty_rooms {
                 self.mark_dirty(&db, room).await;
-                self.gossip_publish(&db, room).await;
+            }
+            // Publishing is the beat task's work: awaiting it here would hold
+            // back the flush loop.
+            if self.multi_instance && !dirty_rooms.is_empty() {
+                let rooms = dirty_rooms.into_iter().map(|room| (db.clone(), room));
+                self.unpublished.lock().await.extend(rooms);
+                self.unpublished_ready.notify_one();
             }
         }
         expired_any
@@ -958,118 +997,29 @@ impl PresenceManager {
     /// yields while there is work to flush and sleeps 1ms when idle so an idle
     /// room does not pin a worker core.
     ///
-    /// ENH-022 Stage 3: in multi-instance mode, the same task also (a) runs
-    /// `expire_peers` on every tick so a dead replica's shadow entries are
-    /// evicted within `beat_timeout_ms`, and (b) fires a liveness beat every
-    /// `beat_interval_ms` that republishes every populated room's local
-    /// snapshot to peers (the resync path for a peer that missed an
-    /// incremental NOTIFY). Both are no-ops in single-instance mode.
+    /// ENH-022 Stage 3: in multi-instance mode each tick also runs
+    /// `expire_peers`, so a dead replica's shadow entries are evicted within
+    /// `beat_timeout_ms`. The beat is [`Self::run_beat_task`].
     pub fn run_flush_task(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let interval_ms = this.config.broadcast_interval_ms;
-        let multi_instance = this.multi_instance;
-        let beat_interval_ms = this.config.beat_interval_ms;
         tokio::spawn(async move {
-            let mut ticker = if interval_ms == 0 {
-                None
-            } else {
-                Some(tokio::time::interval(tokio::time::Duration::from_millis(
-                    interval_ms,
-                )))
-            };
-            // Beat ticker: fires every beat_interval_ms in multi-instance mode.
-            // Missed ticks are coalesced (`MissedTickBehavior::Delay` is the
-            // default and the safe choice — a beat is a resync, not a deadline).
-            let mut beat_ticker = if multi_instance {
-                Some(tokio::time::interval(tokio::time::Duration::from_millis(
-                    beat_interval_ms,
-                )))
-            } else {
-                None
-            };
-            // RT-004: the flush cadence and the ENH-022 liveness beat used to
-            // run sequentially in one loop — every iteration awaited the 50 ms
-            // flush tick and THEN the beat tick, so with RTDB_MULTI_INSTANCE
-            // the flush work only ran once per beat interval (default 5 s):
-            // joins, state changes and leaves coalesced or stalled for
-            // seconds on the same replica and cross-replica. The two tickers
-            // now drive independently through select!, so the flush cadence
-            // is beat-independent and the beat still fires every
-            // beat_interval_ms.
-            let has_ticker = ticker.is_some();
-            let mut beat_started = false;
-            // RT-008: periodic credential-liveness sweep of the WS connection
-            // registry — a revoked connection stops receiving fan-out within
-            // this cadence instead of at its next own op or ping.
-            let mut last_sweep = tokio::time::Instant::now();
+            let mut ticker = (interval_ms != 0)
+                .then(|| tokio::time::interval(tokio::time::Duration::from_millis(interval_ms)));
             loop {
-                // RT-008: periodic credential-liveness sweep of the WS
-                // connection registry — a revoked connection stops receiving
-                // fan-out within this cadence instead of at its next own op
-                // or ping. Checked at the top of every loop iteration so it
-                // runs on the cooperative (interval 0) path too.
-                if last_sweep.elapsed()
-                    >= std::time::Duration::from_millis(crate::ws_liveness::SWEEP_INTERVAL_MS)
-                {
-                    crate::ws_liveness::sweep(&this).await;
-                    last_sweep = tokio::time::Instant::now();
+                if let Some(t) = ticker.as_mut() {
+                    t.tick().await;
                 }
-                let flush = async {
-                    match ticker.as_mut() {
-                        Some(t) => {
-                            t.tick().await;
-                        }
-                        None => {
-                            // interval == 0: cooperative poll — busy when
-                            // there is work, 1ms sleep when idle. Completes
-                            // every cycle so the select keeps arming the beat.
-                            let expired = this.expire_once().await;
-                            if multi_instance {
-                                this.expire_peers().await;
-                            }
-                            let flushed = this.flush_once().await;
-                            if flushed || expired {
-                                tokio::task::yield_now().await;
-                            } else {
-                                tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
-                            }
-                        }
-                    }
-                };
-                let beat = async {
-                    match beat_ticker.as_mut() {
-                        Some(bt) => {
-                            bt.tick().await;
-                        }
-                        // Single-instance: no beat. pending() keeps the arm
-                        // permanently unready without a second task.
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::select! {
-                    _ = flush => {
-                        if has_ticker {
-                            if multi_instance {
-                                this.expire_peers().await;
-                            }
-                            let _ = this.expire_once().await;
-                            let _ = this.flush_once().await;
-                        }
-                    }
-                    _ = beat => {
-                        // ENH-022 Stage 3 liveness beat. Republish every
-                        // populated room's local snapshot so a peer that
-                        // missed incremental NOTIFYs resyncs on the next beat.
-                        // Bounded: snapshot each shard under its lock, release,
-                        // then publish (never hold a shard lock across the
-                        // pg_notify round-trip). The interval's first tick
-                        // fires immediately on construction; skip it so we
-                        // don't beat before any local state exists.
-                        if beat_started {
-                            this.beat_all_rooms().await;
-                        } else {
-                            beat_started = true;
-                        }
+                this.expire_peers().await;
+                let expired = this.expire_once().await;
+                let flushed = this.flush_once().await;
+                // interval == 0: cooperative poll — busy when there is work,
+                // 1ms sleep when idle.
+                if ticker.is_none() {
+                    if flushed || expired {
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
                     }
                 }
             }

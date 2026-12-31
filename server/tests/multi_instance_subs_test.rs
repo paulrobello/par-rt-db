@@ -20,6 +20,7 @@ use rtdb_server::error::ErrorCode;
 use rtdb_server::protocol::{ClientMessage, ScheduleWhen, ServerMessage};
 use rtdb_server::query::Query;
 use rtdb_server::schema::SchemaDef;
+use rtdb_server::txn::WriteSet;
 use sqlx::PgPool;
 
 /// Bounded wait for the first subscription snapshot. Generous relative to the
@@ -716,4 +717,145 @@ async fn owner_pushed_owner_field_change_reruns_b_subscription() -> anyhow::Resu
     assert_eq!(docs_len(&pushed), 1, "B applies the new ownerField");
     cluster.shutdown().await;
     Ok(())
+}
+
+/// A second database on the cluster, owned by A, with the items schema.
+async fn second_db(cluster: &Cluster) -> (crate::common::TestDb, String) {
+    let a = cluster.replica(ReplicaId::A);
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&a.state.pool, &name)
+        .await
+        .expect("create second database");
+    let db = crate::common::wrap_test_db(name.clone());
+    crate::common::cluster::push_schema(a, &name, items_schema()).await;
+    let resp = crate::common::admin_post(
+        a.addr,
+        "/admin/mint-token",
+        serde_json::json!({ "db": name, "name": "second" }),
+    )
+    .await;
+    let body: serde_json::Value = resp.json().await.expect("mint-token body");
+    let token = body["token"].as_str().expect("token").to_string();
+    (db, token)
+}
+
+/// A shadow's re-run of one database that cannot finish must not hold back the
+/// live queries of another one.
+#[tokio::test]
+async fn a_held_fan_out_of_one_database_does_not_delay_another() -> anyhow::Result<()> {
+    let mut cluster = Cluster::two(items_schema()).await;
+    let (other, other_token) = second_db(&cluster).await;
+    let a = cluster.replica(ReplicaId::A);
+    let b = cluster.replica(ReplicaId::B);
+    let pool = a.state.pool.clone();
+    let busy = cluster.db.0.clone();
+
+    let mut ws_busy = cluster.ws(ReplicaId::B).await;
+    subscribe_and_snapshot(&mut ws_busy, "q-busy", 0).await;
+    let mut ws_other = WsClient::connect(b.addr, &other, &other_token).await;
+    subscribe_and_snapshot(&mut ws_other, "q-other", 0).await;
+
+    let table = format!("\"db_{busy}\".\"t_items\"");
+    let mut held = pool.begin().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *held)
+    .await?;
+    let write_set = WriteSet {
+        tables: ["items".to_string()].into(),
+        ..WriteSet::default()
+    };
+    rtdb_server::notify::publish_write_set(&pool, "a-third-replica", &busy, &write_set).await;
+    assert!(
+        crate::common::wait_until(HANG_WAIT, || async {
+            let (waiting,): (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = $1::regclass",
+            )
+            .bind(&table)
+            .fetch_one(&pool)
+            .await
+            .expect("read pg_locks");
+            waiting > 0
+        })
+        .await,
+        "B's re-run never reached the held table"
+    );
+
+    a.state
+        .realtime
+        .committers
+        .mutate_with_admission(
+            &other,
+            None,
+            insert_item("elsewhere"),
+            rtdb_server::auth::PrincipalCtx::bypass(),
+            None,
+        )
+        .await?;
+    let pushed = ws_query_update(&mut ws_other, "q-other", HANG_WAIT)
+        .await
+        .expect("push for the other database while one re-run is held");
+    assert_eq!(docs_len(&pushed), 1);
+
+    held.rollback().await?;
+    cluster.shutdown().await;
+    Ok(())
+}
+
+/// Subscribing a query id again with another query: a pass that runs while the
+/// new one registers must not push the old query's result after the new one.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn resubscribing_a_query_id_on_a_shadow_never_ends_on_the_old_query() {
+    let only_b: Query = serde_json::from_value(serde_json::json!({
+        "table": "items",
+        "index": "by_title",
+        "eq": ["only-b"]
+    }))
+    .expect("parse query");
+    let cluster = Cluster::two(items_schema()).await;
+    let subs = cluster.replica(ReplicaId::B).state.realtime.subs.clone();
+
+    // Its push marks the end of the pass: a paused socket writes nothing.
+    let mut witness = cluster.ws(ReplicaId::B).await;
+    subscribe_and_snapshot(&mut witness, "witness", 0).await;
+    let mut ws = cluster.ws(ReplicaId::B).await;
+    subscribe_and_snapshot(&mut ws, "k", 0).await;
+
+    let (reached, release) = subs.pause_next_register();
+    ws.send(&ClientMessage::Subscribe {
+        query_id: "k".to_string(),
+        query: Box::new(only_b),
+    })
+    .await;
+    tokio::time::timeout(HANG_WAIT, reached)
+        .await
+        .expect("subscribe reached the pause")
+        .expect("pause sender alive");
+    cluster
+        .mutate_http(ReplicaId::A, insert_item("in-the-gap"))
+        .await;
+    ws_query_update(&mut witness, "witness", HANG_WAIT)
+        .await
+        .expect("B handled the write");
+    release.send(()).expect("release the paused subscribe");
+
+    let first = ws_query_update(&mut ws, "k", HANG_WAIT)
+        .await
+        .expect("first result of the new query");
+    assert_eq!(docs_len(&first), 0);
+    cluster
+        .mutate_http(ReplicaId::A, insert_item("only-b"))
+        .await;
+    let result = ws_query_update(&mut ws, "k", HANG_WAIT)
+        .await
+        .expect("push of the new query");
+    let titles: Vec<&str> = result
+        .as_array()
+        .expect("docs array")
+        .iter()
+        .filter_map(|doc| doc["title"].as_str())
+        .collect();
+    assert_eq!(titles, ["only-b"], "a result of the old query followed");
 }

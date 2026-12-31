@@ -112,6 +112,9 @@ pub(in crate::committer) async fn handle_subscribe(
         .subs
         .reserve_live(&ctx.db, conn, &query_id, &tx, text.len())
         .await?;
+    // A re-subscribed query id: end the old query before the new result is
+    // queued. This waits out a running pass, so none of its pushes can follow.
+    ctx.subs.remove(&ctx.db, conn, &query_id).await;
     if !tx.send_text(text) {
         tracing::debug!(
             db = %ctx.db,

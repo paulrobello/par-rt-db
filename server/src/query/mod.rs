@@ -255,21 +255,28 @@ pub fn diff_canonical(result: &QueryResult, q: &Query) -> String {
     if q.fields.is_none() {
         return canonical(result);
     }
-    fn strip_version(doc: &mut serde_json::Value) {
-        if let serde_json::Value::Object(map) = doc {
-            map.remove("_version");
-        }
-        // Lookup-joined docs are nested INSIDE a parent doc, so the strip must
-        // recurse: a projected lookup subscription whose child write bumped
-        // only the joined doc's `_version` would otherwise re-push forever.
-        // User fields can never be `_`-prefixed, so recursion strips nothing
-        // on lookup-free results.
-        if let serde_json::Value::Object(map) = doc {
-            for v in map.values_mut() {
-                strip_version(v);
+    // The document's own `_version` and that of each joined document. Not
+    // deeper: only top-level `_` names are reserved, so a nested value may hold
+    // a user's own `_version` key.
+    let strip_version = |doc: &mut serde_json::Value| {
+        let serde_json::Value::Object(map) = doc else {
+            return;
+        };
+        map.remove("_version");
+        for lookup in &q.lookups {
+            match map.get_mut(&lookup.r#as) {
+                Some(serde_json::Value::Object(joined)) => {
+                    joined.remove("_version");
+                }
+                Some(serde_json::Value::Array(joined)) => {
+                    for child in joined.iter_mut().filter_map(|c| c.as_object_mut()) {
+                        child.remove("_version");
+                    }
+                }
+                _ => {}
             }
         }
-    }
+    };
     let mut stripped = result.clone();
     match &mut stripped {
         QueryResult::Doc(Some(doc)) => strip_version(doc),
@@ -504,7 +511,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{FilterExpr, compile_filter, compile_filter_literal, filter_matches};
+    use super::{
+        FilterExpr, Query, QueryResult, compile_filter, compile_filter_literal, diff_canonical,
+        filter_matches,
+    };
     use crate::auth::PrincipalCtx;
     use crate::schema::{FieldType, IndexDef, TableDef};
 
@@ -1080,5 +1090,38 @@ mod tests {
         let err = compile_filter(&FilterExpr::Or { exprs }, &table, 1, false).unwrap_err();
         assert_eq!(err.code, crate::error::ErrorCode::BadRequest);
         assert_eq!(err.message, "filter: at most 60000 values in total");
+    }
+
+    fn canon(fields_and_lookups: serde_json::Value, doc: serde_json::Value) -> String {
+        let q: Query = serde_json::from_value(fields_and_lookups).expect("query");
+        diff_canonical(&QueryResult::Docs(vec![doc]), &q)
+    }
+
+    #[test]
+    fn diff_canonical_strips_only_the_system_version_of_each_document() {
+        let q = serde_json::json!({
+            "table": "t",
+            "fields": ["meta"],
+            "lookups": [
+                { "field": "one", "table": "u", "as": "one" },
+                { "field": "many", "table": "u", "as": "many" }
+            ]
+        });
+        let doc = |version: u8, user: u8| {
+            serde_json::json!({
+                "_version": version,
+                "meta": { "_version": user },
+                "one": { "_version": version },
+                "many": [{ "_version": version }]
+            })
+        };
+        assert_ne!(canon(q.clone(), doc(1, 1)), canon(q.clone(), doc(1, 2)));
+        assert_eq!(canon(q.clone(), doc(1, 1)), canon(q.clone(), doc(2, 1)));
+        for joined in [
+            |v: u8| serde_json::json!({ "one": { "meta": { "_version": v } } }),
+            |v: u8| serde_json::json!({ "many": [{ "meta": { "_version": v } }] }),
+        ] {
+            assert_ne!(canon(q.clone(), joined(1)), canon(q.clone(), joined(2)));
+        }
     }
 }

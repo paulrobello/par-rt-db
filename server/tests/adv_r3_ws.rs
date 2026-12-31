@@ -209,7 +209,7 @@ async fn rt044_byte_ceiling_drop_sends_protocol_err_and_4400() -> anyhow::Result
 
 // RT-045: a token revoked while its socket holds a live subscription is
 // closed by the liveness sweep with `authErr` and 4401, not a bare drop. The
-// sweep runs on the presence flush task, so presence must be enabled.
+// sweep task is started only when presence is enabled.
 #[tokio::test]
 async fn rt045_revoked_token_with_live_subscription_gets_auth_err_and_4401() -> anyhow::Result<()> {
     let state = test_state_with_presence().await;

@@ -61,11 +61,13 @@
 //! A single-instance deploy is unchanged. `RTDB_INSTANCE_ID` is an optional
 //! stable replica id; when unset, one is generated at boot.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::{PgListener, PgNotification};
+use tokio::task::JoinSet;
 
 use crate::db::now_ms;
 use crate::metrics::{Metrics, NotifyListener};
@@ -784,9 +786,10 @@ async fn reload_with_retry(
 
 /// Long-lived LISTEN loop for the `rtdb_write_sets` channel (ARC-001). Spawned
 /// by `AppState::new` only when `RTDB_MULTI_INSTANCE` is true. For each
-/// non-self notification it loads the write set (inline or from the spool),
-/// resolves the database's schema, and re-runs THIS replica's subscriptions
-/// against it — the same `subs.fan_out` call the committer makes locally.
+/// non-self notification it loads the write set (inline or from the spool) and
+/// merges it into the database's pending slot. One worker per database with
+/// work resolves the schema and re-runs THIS replica's subscriptions against
+/// it — the same `subs.fan_out` call the committer makes locally.
 ///
 /// Performs NO write and NO committer interaction: `fan_out` issues read
 /// queries only, and reads are safe outside the serialized turn under READ
@@ -801,7 +804,7 @@ async fn reload_with_retry(
 /// next write touches their tables. The reconnect path therefore converges
 /// instead of replaying: on the first successful re-LISTEN after a connection
 /// loss it re-runs EVERY subscription on every database that has one
-/// (`refan_all_dbs`, which drives `SubscriptionManager::refan`) — bounded by the
+/// (`queue_all_dbs`, which drives `SubscriptionManager::refan`) — bounded by the
 /// live subscription set, read-only, and idempotent (each re-run pushes only
 /// when the canonical result actually changed). Each reconnect is counted on
 /// the Prometheus scrape (`rtdb_listener_reconnects_total{listener="write_set"}`,
@@ -819,6 +822,8 @@ pub async fn run_write_set_listener(
         schemas,
         own_instance_id: own_instance_id.clone(),
         metrics: metrics.clone(),
+        slots: WriteSetSlots::default(),
+        workers: JoinSet::new(),
     };
     run_pg_listener(
         &pool,
@@ -835,12 +840,165 @@ pub async fn run_write_set_listener(
 /// write-set invalidation.
 const SCHEMA_FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Docs or ops one pending write set may hold before it becomes a full re-run.
+const PENDING_DOCS_MAX: usize = 10_000;
+
+/// The invalidations of one database that its worker has not applied yet.
+#[derive(Default)]
+struct PendingInvalidation {
+    write_set: WriteSet,
+    /// Re-run every subscription; `write_set` is then unused.
+    all: bool,
+    invalidate_schema: bool,
+}
+
+/// Whether `a` names a table as a whole (no docs) for which `b` lists docs.
+fn hides_whole_table(a: &WriteSet, b: &WriteSet) -> bool {
+    let has_docs = |set: &WriteSet, table: &str| set.docs.iter().any(|(t, _)| t == table);
+    a.tables
+        .iter()
+        .any(|table| !has_docs(a, table) && has_docs(b, table))
+}
+
+impl PendingInvalidation {
+    fn merge(&mut self, later: PendingInvalidation) {
+        self.invalidate_schema |= later.invalidate_schema;
+        // A table without docs means all of its rows. A union with another
+        // set's docs for that table would narrow it and lose pushes.
+        self.all |= later.all
+            || hides_whole_table(&self.write_set, &later.write_set)
+            || hides_whole_table(&later.write_set, &self.write_set);
+        if !self.all {
+            self.write_set.absorb(later.write_set);
+            // `ops` grows with every write, also to a doc already listed.
+            self.all = self.write_set.docs.len() > PENDING_DOCS_MAX
+                || self.write_set.ops.len() > PENDING_DOCS_MAX;
+        }
+        if self.all {
+            self.write_set = WriteSet::default();
+        }
+    }
+}
+
+/// One entry per database with a live worker. The entry is `None` while the
+/// worker applies what it took; the worker removes it, under this lock, when
+/// it finds nothing more.
+type WriteSetSlots = Arc<Mutex<HashMap<String, Option<PendingInvalidation>>>>;
+
+fn lock_slots(
+    slots: &WriteSetSlots,
+) -> MutexGuard<'_, HashMap<String, Option<PendingInvalidation>>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a write-set worker needs to re-run one database's subscriptions.
+#[derive(Clone)]
+struct Refanner {
+    pool: PgPool,
+    subs: Arc<crate::subs::SubscriptionManager>,
+    schemas: crate::db::SchemaCache,
+}
+
+impl Refanner {
+    async fn run(self, db: String, slots: WriteSetSlots) {
+        loop {
+            let pending = {
+                let mut slots = lock_slots(&slots);
+                let pending = slots.get_mut(&db).and_then(Option::take);
+                if pending.is_none() {
+                    slots.remove(&db);
+                }
+                pending
+            };
+            let Some(pending) = pending else {
+                return;
+            };
+            self.apply(&db, pending).await;
+        }
+    }
+
+    async fn apply(&self, db: &str, pending: PendingInvalidation) {
+        if pending.invalidate_schema {
+            self.schemas.invalidate(db).await;
+        }
+        let (schema, schema_recovered) = match self.schemas.get(&self.pool, db).await {
+            Ok(schema) => (schema, false),
+            Err(first) => {
+                tokio::time::sleep(SCHEMA_FETCH_RETRY_DELAY).await;
+                match self.schemas.get(&self.pool, db).await {
+                    Ok(schema) => (schema, true),
+                    Err(e) => {
+                        tracing::warn!(
+                            db = %db,
+                            first_error = %first,
+                            error = %e,
+                            "write-set listener: schema fetch failed twice; skipping invalidation"
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+        // A recovered fetch means the first failure may have hidden a schema
+        // change, so converge the db instead of trusting the write set.
+        if pending.all || schema_recovered {
+            self.subs.refan(&self.pool, db, &schema).await;
+        } else {
+            self.subs
+                .fan_out(&self.pool, db, &schema, &pending.write_set)
+                .await;
+        }
+    }
+}
+
+/// Decodes notifications and hands each database's invalidations to a worker
+/// of its own, so one database's re-runs never hold back another's.
 struct WriteSetHandler {
     pool: PgPool,
     subs: Arc<crate::subs::SubscriptionManager>,
     schemas: crate::db::SchemaCache,
     own_instance_id: String,
     metrics: Arc<Metrics>,
+    slots: WriteSetSlots,
+    /// Dropping the handler aborts the workers.
+    workers: JoinSet<()>,
+}
+
+impl WriteSetHandler {
+    fn queue(&mut self, db: String, invalidation: PendingInvalidation) {
+        while self.workers.try_join_next().is_some() {}
+        {
+            let mut slots = lock_slots(&self.slots);
+            if let Some(slot) = slots.get_mut(&db) {
+                match slot {
+                    Some(pending) => pending.merge(invalidation),
+                    None => *slot = Some(invalidation),
+                }
+                return;
+            }
+            slots.insert(db.clone(), Some(invalidation));
+        }
+        let refanner = Refanner {
+            pool: self.pool.clone(),
+            subs: self.subs.clone(),
+            schemas: self.schemas.clone(),
+        };
+        self.workers.spawn(refanner.run(db, self.slots.clone()));
+    }
+
+    /// Queues a full re-run of every database with a subscription shard
+    /// (ARC-205).
+    async fn queue_all_dbs(&mut self) {
+        for db in self.subs.dbs_with_subs().await {
+            self.queue(
+                db,
+                PendingInvalidation {
+                    all: true,
+                    ..PendingInvalidation::default()
+                },
+            );
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -854,7 +1012,7 @@ impl ListenerHandler for WriteSetHandler {
             // notification timestamps, so notifications published between
             // listen_all and here are covered too.
             self.metrics.record_notify_write_set_reconnect();
-            refan_all_dbs(&self.pool, &self.subs, &self.schemas).await;
+            self.queue_all_dbs().await;
         }
     }
 
@@ -877,7 +1035,7 @@ impl ListenerHandler for WriteSetHandler {
                         spool_id = %id,
                         "write-set listener: spooled write set unavailable; re-running every subscription"
                     );
-                    refan_all_dbs(&self.pool, &self.subs, &self.schemas).await;
+                    self.queue_all_dbs().await;
                     return;
                 }
             }
@@ -903,63 +1061,17 @@ impl ListenerHandler for WriteSetHandler {
         }
         // Push, restore and migrate name tables only. Their schema notice
         // arrives on another listener, which may not have run yet.
-        if payload.write_set.docs.is_empty() {
-            self.schemas.invalidate(&payload.db).await;
-        }
-        let (schema, schema_recovered) = match self.schemas.get(&self.pool, &payload.db).await {
-            Ok(schema) => (schema, false),
-            Err(first) => {
-                tokio::time::sleep(SCHEMA_FETCH_RETRY_DELAY).await;
-                match self.schemas.get(&self.pool, &payload.db).await {
-                    Ok(schema) => (schema, true),
-                    Err(e) => {
-                        tracing::warn!(
-                            db = %payload.db,
-                            first_error = %first,
-                            error = %e,
-                            "write-set listener: schema fetch failed twice; skipping invalidation"
-                        );
-                        return;
-                    }
-                }
-            }
+        let invalidate_schema = payload.write_set.docs.is_empty();
+        let mut invalidation = PendingInvalidation {
+            invalidate_schema,
+            ..PendingInvalidation::default()
         };
-        // A recovered fetch means the first failure may have hidden a schema
-        // change, so converge the db instead of trusting the write set.
-        if payload.all || schema_recovered {
-            self.subs.refan(&self.pool, &payload.db, &schema).await;
+        if payload.all {
+            invalidation.all = true;
         } else {
-            self.subs
-                .fan_out(&self.pool, &payload.db, &schema, &payload.write_set)
-                .await;
+            invalidation.write_set = payload.write_set;
         }
-    }
-}
-
-/// Re-run every subscription on every database that has one (ARC-205) — the
-/// write-set listener's reconnect convergence sweep. Bounded by the set of
-/// dbs with live subscriptions; a db whose schema can no longer be resolved
-/// (e.g. it was deleted during the gap) is skipped with a warn, matching the
-/// per-notification schema-fetch failure posture above. Read-only: no write,
-/// no committer interaction.
-async fn refan_all_dbs(
-    pool: &PgPool,
-    subs: &crate::subs::SubscriptionManager,
-    schemas: &crate::db::SchemaCache,
-) {
-    for db in subs.dbs_with_subs().await {
-        let schema = match schemas.get(pool, &db).await {
-            Ok(schema) => schema,
-            Err(e) => {
-                tracing::warn!(
-                    db = %db,
-                    error = %e,
-                    "write-set listener: reconnect re-fan-out schema fetch failed; skipping db"
-                );
-                continue;
-            }
-        };
-        subs.refan(pool, &db, &schema).await;
+        self.queue(payload.db, invalidation);
     }
 }
 
@@ -1100,6 +1212,7 @@ impl ListenerHandler for PresenceHandler {
                 &payload.instance_id,
                 &payload.db,
                 &payload.room,
+                payload.seq,
                 payload.members,
             )
             .await;
@@ -1143,6 +1256,65 @@ pub async fn run_presence_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending(tables: &[&str], docs: &[(&str, &str)]) -> PendingInvalidation {
+        let mut invalidation = PendingInvalidation::default();
+        invalidation.write_set.tables = tables.iter().map(|t| t.to_string()).collect();
+        invalidation.write_set.docs = docs
+            .iter()
+            .map(|(t, id)| (t.to_string(), id.to_string()))
+            .collect();
+        invalidation
+    }
+
+    #[test]
+    fn merged_write_sets_union_their_tables_and_docs() {
+        let mut merged = pending(&["a"], &[("a", "1")]);
+        merged.merge(pending(&["a", "b"], &[("a", "2")]));
+        assert!(!merged.all);
+        assert_eq!(merged.write_set.tables.len(), 2);
+        assert_eq!(merged.write_set.docs.len(), 2);
+    }
+
+    /// A table named without docs means the whole table; a union with docs
+    /// for it would narrow it and lose pushes.
+    #[test]
+    fn a_table_without_docs_merged_with_its_docs_reruns_everything() {
+        for (first, second) in [
+            (pending(&["a"], &[]), pending(&["a"], &[("a", "1")])),
+            (pending(&["a"], &[("a", "1")]), pending(&["a"], &[])),
+        ] {
+            let mut merged = first;
+            merged.merge(second);
+            assert!(merged.all);
+        }
+    }
+
+    #[test]
+    fn a_merged_write_set_past_the_doc_limit_reruns_everything() {
+        let mut merged = pending(&["a"], &[("a", "first")]);
+        let ids: Vec<String> = (0..PENDING_DOCS_MAX).map(|i| i.to_string()).collect();
+        let docs: Vec<(&str, &str)> = ids.iter().map(|id| ("a", id.as_str())).collect();
+        merged.merge(pending(&["a"], &docs));
+        assert!(merged.all);
+        assert!(merged.write_set.docs.is_empty());
+    }
+
+    #[test]
+    fn repeated_writes_of_one_doc_past_the_limit_rerun_everything() {
+        let mut merged = pending(&["a"], &[("a", "1")]);
+        let mut again = pending(&["a"], &[("a", "1")]);
+        again.write_set.ops = vec![
+            DocOp {
+                table: "a".to_string(),
+                id: "1".to_string(),
+                kind: OpKind::Patch,
+            };
+            PENDING_DOCS_MAX + 1
+        ];
+        merged.merge(again);
+        assert!(merged.all);
+    }
 
     /// `publish_schema_changed` sends a JSON object. The listener once decoded
     /// it as a `(String, String)` tuple, which serde_json rejects for a map, so

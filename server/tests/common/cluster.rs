@@ -18,6 +18,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const RETRY_DEADLINE: Duration = Duration::from_secs(30);
+/// Deadline of the setup waits: it only catches a hang.
+const HANG_DEADLINE: Duration = Duration::from_secs(60);
 const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,20 +109,11 @@ impl Cluster {
         let cluster = Self::two_bare(a_opts, b_opts).await;
 
         // A's push takes the lease (A becomes owner).
-        cluster
-            .a
-            .as_ref()
-            .unwrap()
-            .state
-            .realtime
-            .committers
-            .push_schema(&cluster.db, schema)
-            .await
-            .expect("cluster push_schema failed");
+        push_schema(cluster.replica(ReplicaId::A), &cluster.db, schema).await;
 
         #[cfg(feature = "test-support")]
         assert!(
-            rtdb_server::scheduler::wait_scheduler_ready(&cluster.db, Duration::from_secs(5)).await,
+            rtdb_server::scheduler::wait_scheduler_ready(&cluster.db, HANG_DEADLINE).await,
             "owner scheduler did not become ready for {}",
             cluster.db
         );
@@ -151,7 +144,7 @@ impl Cluster {
                 rtdb_server::notify::wait_listener_ready(
                     &replica.instance_id,
                     rtdb_server::notify::WRITE_SET_CHANNEL,
-                    Duration::from_secs(5),
+                    HANG_DEADLINE,
                 )
                 .await,
                 "write-set listener did not become ready for {}",
@@ -178,14 +171,14 @@ impl Cluster {
     }
 
     pub async fn owner(&self) -> ReplicaId {
-        let found = crate::common::wait_until(Duration::from_secs(5), || async {
+        let found = crate::common::wait_until(HANG_DEADLINE, || async {
             self.is_owner_of(ReplicaId::A).await || self.is_owner_of(ReplicaId::B).await
         })
         .await;
 
         assert!(
             found,
-            "cluster: no owner holds the lease for {} within 5s",
+            "cluster: no owner holds the lease for {} in time",
             self.db.0
         );
 
@@ -261,11 +254,7 @@ impl Cluster {
         }
 
         // 4. Cancel background listeners and sweepers.
-        replica
-            .state
-            .background
-            .shutdown(Duration::from_secs(5))
-            .await;
+        replica.state.background.shutdown(HANG_DEADLINE).await;
 
         // 5. Drop state Arc (releases the remaining database connection clones).
         drop(replica);
@@ -573,6 +562,31 @@ pub async fn shared_pool() -> PgPool {
         .await
         .expect("bootstrap shared cluster test postgres");
     pool
+}
+
+/// Pushes `schema` to `db` through `replica`'s committers, repeating the push
+/// only while the server cannot open its ownership lease connection, whose 5 s
+/// acquire limit a loaded machine can miss. Repeating hides no race: the server
+/// refused before it took the lease or wrote anything. Every other error
+/// panics at once.
+pub async fn push_schema(replica: &Replica, db: &str, schema: SchemaDef) {
+    let deadline = tokio::time::Instant::now() + HANG_DEADLINE;
+    loop {
+        let pushed = replica
+            .state
+            .realtime
+            .committers
+            .push_schema(db, schema.clone())
+            .await;
+        match pushed {
+            Ok(_) => return,
+            Err(e)
+                if e.code == ErrorCode::Internal
+                    && e.message == "failed to establish ownership lease connection"
+                    && tokio::time::Instant::now() < deadline => {}
+            Err(e) => panic!("cluster push_schema failed: {e:?}"),
+        }
+    }
 }
 
 pub fn insert_item(title: &str) -> Transaction {

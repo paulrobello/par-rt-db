@@ -268,7 +268,7 @@ async fn expire_peers_evicts_dead_replica_members_from_union() -> anyhow::Result
         user: user("ghost@dead.example"),
         state: json!({"dying": true}),
     };
-    mgr.ingest_peer_snapshot("replica-dead", "db-y", "room-y", vec![peer_member])
+    mgr.ingest_peer_snapshot("replica-dead", "db-y", "room-y", 1, vec![peer_member])
         .await;
 
     // 3. Flush. The union broadcast must include BOTH the local member AND
