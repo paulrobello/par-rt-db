@@ -712,6 +712,14 @@ fn cast_valid_for(cast: crate::wire::admin::Cast, old: &FieldType) -> bool {
     )
 }
 
+/// The int64 a whole float names, or `None` for a fraction or a value outside
+/// `[-2^63, 2^63)`.
+#[cfg(feature = "admin")]
+fn whole_f64_to_i64(f: f64) -> Option<i64> {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    (f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f)).then_some(f as i64)
+}
+
 /// Pure Rust coercion mirroring server `migrate::coerce_value` and ts-client
 /// `coerceValue`. Returns `None` if the value cannot be coerced under this cast;
 /// the caller then substitutes `default` if supplied or raises a row-named
@@ -736,7 +744,10 @@ fn coerce_value(cast: crate::wire::admin::Cast, v: &Value) -> Option<Value> {
         (Cast::ToNumber, Value::Bool(b)) => Some(json!(if *b { 1.0 } else { 0.0 })),
         (Cast::ToNumber, _) => None,
         (Cast::ToInt64, Value::String(s)) => parse_canonical_i64(s).map(|i| json!(i.to_string())),
-        (Cast::ToInt64, Value::Number(n)) => n.as_i64().map(|i| json!(i.to_string())),
+        (Cast::ToInt64, Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().and_then(whole_f64_to_i64))
+            .map(|i| json!(i.to_string())),
         (Cast::ToInt64, _) => None,
         (Cast::ToBoolean, Value::String(s)) => match s.as_str() {
             "true" | "1" => Some(Value::Bool(true)),

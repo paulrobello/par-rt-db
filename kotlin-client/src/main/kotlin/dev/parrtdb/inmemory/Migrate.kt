@@ -262,6 +262,10 @@ private fun castValidFor(cast: Cast, old: FieldType): Boolean {
 private val DECIMAL_TEXT = Regex("""[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?""")
 
 /** Pure coercion (server migrate::coerce_value): null when [value] cannot coerce under [cast]. */
+/** The int64 a whole double names, or null for a fraction or a value outside [-2^63, 2^63). */
+private fun wholeToI64(f: Double): Long? =
+    if (f % 1.0 == 0.0 && f >= Long.MIN_VALUE.toDouble() && f < Long.MAX_VALUE.toDouble()) f.toLong() else null
+
 internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
     val prim = value as? JsonPrimitive
     return when (cast) {
@@ -282,7 +286,7 @@ internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
             when {
                 prim == null -> null
                 prim.isString -> if (isInt64String(prim)) value else null
-                isJsonNumber(prim) -> parseI64(prim.content)?.let { jsonStr(formatI64(it)) }
+                isJsonNumber(prim) -> (parseI64(prim.content) ?: wholeToI64(jsonNumberF64(prim)))?.let { jsonStr(formatI64(it)) }
                 else -> null
             }
         Cast.ToBoolean ->

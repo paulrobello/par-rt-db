@@ -604,6 +604,11 @@ func coerceValue(cast wire.Cast, value wire.JSONValue) wire.JSONValue {
 				if i, ok := parseI64(string(t)); ok {
 					return wire.String(formatI64(i)), nil
 				}
+				// A whole number coerces however it is spelled (7.0, 1e3).
+				const limit = 1 << 63
+				if f := jsonNumberF64(t); f == math.Trunc(f) && f >= -limit && f < limit {
+					return wire.String(formatI64(int64(f))), nil
+				}
 			}
 			return nil, rtdberrors.New(rtdberrors.CodeInternal, "not coercible")
 		case wire.CastToBoolean:

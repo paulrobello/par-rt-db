@@ -1,0 +1,75 @@
+{
+  "name": "migrate-change-type-whole-float-to-int64",
+  "$comment": "r3-sql-schema-09: a whole number coerces to int64 however it is spelled.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "n": {
+            "type": "number"
+          }
+        },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [
+    {
+      "n": 7.0
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "n",
+          "to": {
+            "type": "int64"
+          },
+          "cast": "toInt64"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "applied": true,
+    "schema": {
+      "tables": {
+        "items": {
+          "fields": {
+            "n": {
+              "type": "int64"
+            }
+          },
+          "indexes": []
+        }
+      }
+    },
+    "directives": [
+      {
+        "op": "changeType",
+        "affectedRows": 1
+      }
+    ]
+  },
+  "normalize": [
+    "_id",
+    "_creationTime",
+    "_version",
+    "id"
+  ],
+  "then": {
+    "query": {
+      "table": "items"
+    },
+    "expect": [
+      {
+        "n": "7"
+      }
+    ],
+    "unordered": true
+  }
+}
