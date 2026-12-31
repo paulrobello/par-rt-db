@@ -1,3 +1,4 @@
+import { isolate } from "./client-transport.js";
 import { RtDbError } from "./errors.js";
 import type { ChangeOp, ClientMessage, ServerMessage } from "./protocol.js";
 
@@ -121,7 +122,8 @@ export function onFeedFrame(
   }
   if (msg.type === "feedErr") {
     changeFeeds.delete(msg.feedId);
-    sub.onError?.(RtDbError.fromEnvelope(msg.error));
+    const error = RtDbError.fromEnvelope(msg.error);
+    isolate(() => sub.onError?.(error));
     return;
   }
   // An epoch change means the log was recreated: seqs restart, so the old
@@ -136,7 +138,9 @@ export function onFeedFrame(
     sub.since = msg.head;
   }
   if (fresh.length > 0) {
-    sub.onBatch(fresh, { feedEpoch: msg.feedEpoch, head: msg.head });
+    // A batch whose callback throws counts as delivered: the next one would move
+    // the cursor past it anyway, and unacked it would stall the feed.
+    isolate(() => sub.onBatch(fresh, { feedEpoch: msg.feedEpoch, head: msg.head }));
     sub.since = Math.max(...fresh.map((o) => o.seq));
   }
   if (msg.ops.length > 0 && changeFeeds.get(msg.feedId) === sub) {

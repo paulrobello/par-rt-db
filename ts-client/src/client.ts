@@ -12,6 +12,7 @@ import {
   DEFAULT_HEARTBEAT_MS,
   frameSizeError,
   httpToWs,
+  isolate,
   isThenable,
   REPLAY_BURST,
   REPLAY_WINDOW_MS,
@@ -934,7 +935,8 @@ export class RtDbClient {
    * ops in `seq` order, deduplicated by `(feedEpoch, seq)` (delivery is
    * at-least-once, so replays after a reconnect are dropped), then the client
    * acks the batch. The first frame after subscribing may carry no ops; it is
-   * not delivered. On every (re)connect the feed re-subscribes from the last
+   * not delivered. A callback that throws is logged, and its batch still counts
+   * as delivered and is acked. On every (re)connect the feed re-subscribes from the last
    * processed seq. A `feedErr` (e.g. `CURSOR_EXPIRED`, meaning resync over the
    * HTTP changes path) is passed to `onError` as an {@link RtDbError} and the
    * feed is torn down with no automatic retry. Returns an unsubscribe.
@@ -2125,16 +2127,6 @@ function release<F>(rooms: Map<string, Holders<F>>, room: string, callback: F): 
     holders.set(callback, count - 1);
   } else if (holders.delete(callback) && holders.size === 0) {
     rooms.delete(room);
-  }
-}
-
-/** Runs an application callback, so that its throw cannot abort the client's own
- * bookkeeping (a reconnect, above all). */
-function isolate(callback: () => void): void {
-  try {
-    callback();
-  } catch (error) {
-    console.error("RtDbClient listener threw", error);
   }
 }
 

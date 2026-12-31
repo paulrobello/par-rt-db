@@ -773,7 +773,8 @@ then stream from `since: head`. Stop by breaking out of the
 
 Over the WebSocket, `subscribeChanges(opts, onBatch, onError)` pushes the same
 feed. `changes(opts)` is its async-iterator form, which ends on `close()`. A
-callback subscription is kept and resumes after the next `connect()`.
+callback subscription is kept and resumes after the next `connect()`. A batch
+whose callback threw counts as delivered: it is acked and not sent again.
 
 ## File storage
 

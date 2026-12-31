@@ -2,7 +2,7 @@
  * WS change-feed push channel: wire shapes, resume-on-reconnect, dedupe,
  * table filter, and terminal `feedErr` handling.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { RtDbClient, type WebSocketLike } from "../src/client.js";
 import { RtDbError } from "../src/errors.js";
 import type { ChangeOp, ClientMessage, ServerMessage } from "../src/protocol.js";
@@ -199,5 +199,51 @@ describe("subscribeChanges", () => {
       error: { code: "CURSOR_EXPIRED", message: "x" },
     });
     await expect(it.next()).rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
+  });
+});
+
+describe("throwing callbacks (r3-clients-08)", () => {
+  it("logs a throwing onBatch, acks, keeps delivering and resumes after it", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client, connect, sockets, runTimers } = setup();
+    const s = await connect();
+    const seen: number[] = [];
+    client.subscribeChanges({}, (ops) => {
+      seen.push(...ops.map((o) => o.seq));
+      throw new Error("app bug");
+    });
+    s.deliver(events([op(1)], 1));
+    s.deliver(events([op(2)], 2));
+    expect(seen).toEqual([1, 2]);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(feedFrames(s).filter((f) => f.type === "feedAck")).toMatchObject([
+      { seq: 1 },
+      { seq: 2 },
+    ]);
+    sockets[0]?.close(1006);
+    runTimers();
+    const s2 = await connect();
+    expect(feedFrames(s2)).toMatchObject([{ type: "feedSubscribe", since: 2 }]);
+    log.mockRestore();
+  });
+
+  it("logs a throwing onError", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client, connect } = setup();
+    const s = await connect();
+    client.subscribeChanges(
+      {},
+      () => {},
+      () => {
+        throw new Error("app bug");
+      },
+    );
+    s.deliver({
+      type: "feedErr",
+      feedId: "feed-1",
+      error: { code: "CURSOR_EXPIRED", message: "x" },
+    });
+    expect(log).toHaveBeenCalledTimes(1);
+    log.mockRestore();
   });
 });

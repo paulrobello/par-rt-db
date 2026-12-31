@@ -45,6 +45,16 @@ export function frameSizeError(frame: ClientMessage): RtDbError | null {
     : null;
 }
 
+/** Runs an application callback, so that its throw cannot abort the client's own
+ * bookkeeping (a reconnect, above all). */
+export function isolate(callback: () => void): void {
+  try {
+    callback();
+  } catch (error) {
+    console.error("RtDbClient listener threw", error);
+  }
+}
+
 export function isThenable(value: unknown): value is Promise<unknown> {
   return (
     typeof value === "object" &&
