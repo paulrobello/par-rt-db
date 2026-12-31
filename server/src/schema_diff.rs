@@ -10,7 +10,7 @@
 
 use serde::Serialize;
 
-use crate::schema::{FieldType, SchemaDef, is_type_change_rejected};
+use crate::schema::{FieldType, IndexDef, SchemaDef, is_type_change_rejected};
 
 /// Result of comparing a pending schema against the currently-applied one.
 /// `added` lists every new table/column/index the push will create; `rejected`
@@ -47,7 +47,8 @@ pub struct IndexAdd {
 }
 
 /// A single drop or type-change the additive-only push will refuse. `item` is
-/// the bare column/index name; `reason` is a self-describing sentence naming it.
+/// the bare column/index name, or the table name when the whole table would be
+/// dropped; `reason` is a self-describing sentence naming it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rejection {
@@ -68,11 +69,10 @@ pub struct Rejection {
 ///   change `schema::is_type_change_rejected` rejects is `rejected` — the same
 ///   predicate the push path uses, so a safe widening (a literal-union
 ///   superset) is accepted here exactly as `ddl::push_schema` accepts it. The
-///   same three rules apply to indexes, matched by name. (`FieldType` and
-///   `IndexDef` both derive `PartialEq`, so `!=` is a structural equality.)
-/// - Tables present in `current` but absent from `pending` are out of scope:
-///   `push_schema` iterates the pending schema's tables and ignores others, so
-///   a missing table here is not a drop the DDL layer would reject.
+///   same three rules apply to indexes, matched by name and compared without
+///   `trgm`, which the push ignores.
+/// - A table in `current` but absent from `pending` is `rejected` (cannot
+///   drop).
 pub fn diff(current: Option<&SchemaDef>, pending: &SchemaDef) -> SchemaDiff {
     let mut added: Vec<TableAdd> = Vec::new();
     let mut rejected: Vec<Rejection> = Vec::new();
@@ -140,7 +140,7 @@ pub fn diff(current: Option<&SchemaDef>, pending: &SchemaDef) -> SchemaDiff {
                     name: pending_idx.name.clone(),
                     fields: pending_idx.fields.clone(),
                 }),
-                Some(existing) if existing != pending_idx => {
+                Some(existing) if !same_index(existing, pending_idx) => {
                     rejected.push(Rejection {
                         table: table_name.clone(),
                         item: pending_idx.name.clone(),
@@ -179,7 +179,23 @@ pub fn diff(current: Option<&SchemaDef>, pending: &SchemaDef) -> SchemaDiff {
         }
     }
 
+    for table_name in current.into_iter().flat_map(|c| c.tables.keys()) {
+        if !pending.tables.contains_key(table_name) {
+            rejected.push(Rejection {
+                table: table_name.clone(),
+                item: table_name.clone(),
+                reason: format!("table '{table_name}' cannot be dropped (pushes are additive)"),
+            });
+        }
+    }
+
     SchemaDiff { added, rejected }
+}
+
+fn same_index(current: &IndexDef, pending: &IndexDef) -> bool {
+    let mut pending = pending.clone();
+    pending.trgm = current.trgm;
+    *current == pending
 }
 
 /// Whole-table add: every column and index is new.
@@ -512,6 +528,50 @@ mod tests {
         assert_eq!(diff.added[0].table, "new");
         assert_eq!(diff.added[0].columns.len(), 1);
         assert_eq!(diff.added[0].indexes.len(), 1);
+    }
+
+    #[test]
+    fn removed_table_rejected() {
+        let current = schema(&[("t", table(&[], &[])), ("u", table(&[], &[]))]);
+        let pending = schema(&[("t", table(&[], &[]))]);
+        let diff = diff(Some(&current), &pending);
+        assert!(diff.added.is_empty());
+        assert_eq!(diff.rejected.len(), 1);
+        assert_eq!(diff.rejected[0].table, "u");
+        assert_eq!(diff.rejected[0].item, "u");
+        assert!(diff.rejected[0].reason.contains("cannot be dropped"));
+    }
+
+    fn search_schema(trgm: bool, language: Option<&str>) -> SchemaDef {
+        let index = IndexDef {
+            search: true,
+            trgm,
+            language: language.map(str::to_string),
+            ..idx("ft", &["name"])
+        };
+        schema(&[("items", table(&[("name", FieldType::String)], &[index]))])
+    }
+
+    // The push ignores a change of `trgm`, in either direction.
+    #[test]
+    fn trgm_change_is_not_rejected() {
+        for (before, after) in [(false, true), (true, false)] {
+            let diff = diff(
+                Some(&search_schema(before, None)),
+                &search_schema(after, None),
+            );
+            assert!(diff.rejected.is_empty(), "{before} -> {after}: {diff:?}");
+        }
+    }
+
+    #[test]
+    fn language_change_is_still_rejected() {
+        let diff = diff(
+            Some(&search_schema(false, Some("english"))),
+            &search_schema(true, Some("german")),
+        );
+        assert_eq!(diff.rejected.len(), 1);
+        assert_eq!(diff.rejected[0].item, "ft");
     }
 
     // The `field_type_display` form covers the recursive/nested cases the
