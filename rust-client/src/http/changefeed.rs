@@ -60,8 +60,8 @@ impl RtDbHttpClient {
     /// Opens an auto-resuming stream over the durable per-db change feed
     /// (machine tokens only). Each [`next`](ChangeFeedStream::next) call
     /// yields one committed op and advances the resume cursor
-    /// ([`cursor`](ChangeFeedStream::cursor)) to the last yielded op's seq;
-    /// a failed poll retries from that cursor on a jittered exponential
+    /// ([`cursor`](ChangeFeedStream::cursor)) to that op's seq; an empty page
+    /// advances it to the position up to which nothing matched. A failed poll retries from that cursor on a jittered exponential
     /// backoff, and an empty page waits `poll_interval` before polling
     /// again. `since` (default 0) is the starting cursor — pass the value
     /// persisted by a previous run to resume after a restart. Stop via
@@ -139,9 +139,9 @@ fn jitter_fraction() -> f64 {
 /// Auto-resuming handle over the durable per-db change feed
 /// (`GET /api/db/{db}/changes`, machine tokens only), created by
 /// [`RtDbHttpClient::stream_changes`]. Each [`next`](Self::next) call yields
-/// one committed op in seq order and advances [`cursor`](Self::cursor) to
-/// the last yielded op's seq — persist that value (the caller owns cursor
-/// durability) and pass it back as `since` after a restart. A failed poll
+/// one committed op in seq order. [`cursor`](Self::cursor) is the last yielded
+/// op's seq, or the position up to which nothing matched, and is safe to
+/// persist (the caller owns cursor durability) and pass it back as `since` after a restart. A failed poll
 /// retries from the same cursor on the jittered backoff, so an error never
 /// skips or replays an op; an empty page waits `poll_interval`. The stream
 /// ends (returns `None`) after [`stop`](Self::stop), after a terminal error
@@ -165,7 +165,8 @@ pub struct ChangeFeedStream {
 }
 
 impl ChangeFeedStream {
-    /// The resume cursor: the last op's seq handed to the consumer.
+    /// The resume cursor, safe to persist: the last yielded op's seq, or the
+    /// later position up to which nothing matched.
     pub fn cursor(&self) -> i64 {
         self.cursor
     }
@@ -213,6 +214,9 @@ impl ChangeFeedStream {
                         Some(_) => {}
                     }
                     if page.ops.is_empty() {
+                        // Nothing matched up to `next_seq`: move there, or a
+                        // quiet filtered stream falls behind retention.
+                        self.cursor = self.cursor.max(page.next_seq);
                         if !self.sleep(self.opts.poll_interval).await {
                             return None;
                         }

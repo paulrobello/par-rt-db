@@ -205,6 +205,44 @@ async fn stream_changes_stop_ends_a_caught_up_stream() {
     );
 }
 
+/// A filtered or quiet feed answers empty pages whose `nextSeq` is ahead of
+/// the cursor. Keeping the old `since` lets retention pass it.
+#[tokio::test]
+async fn stream_changes_advances_the_cursor_over_an_empty_page() {
+    let (server, client) = setup().await;
+    let empty = json!({"ops": [], "nextSeq": 10, "head": 10, "logId": "log-1"});
+    Mock::given(method("GET"))
+        .and(query_param("since", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // The terminal answer ends the poll loop after exactly one more request.
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(410)
+                .set_body_json(json!({"code": "CURSOR_EXPIRED", "message": "end of test"})),
+        )
+        .mount(&server)
+        .await;
+
+    let mut stream = client.stream_changes(0, Some("notes"), None, stream_opts());
+    tokio::time::timeout(Duration::from_secs(60), stream.next())
+        .await
+        .expect("stream stalled")
+        .expect("stream should surface the terminal error")
+        .expect_err("expected CursorExpired");
+
+    let requests = server.received_requests().await.unwrap();
+    let since = requests[1]
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "since")
+        .map(|(_, v)| v.into_owned());
+    assert_eq!(since.as_deref(), Some("10"));
+    assert_eq!(stream.cursor(), 10);
+}
+
 #[tokio::test]
 async fn run_collect_posts_query_and_parses_result() {
     let (server, client) = setup().await;
