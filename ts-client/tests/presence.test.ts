@@ -619,3 +619,106 @@ describe("RtDbClient presenceDelta (v3 fold)", () => {
     expect(seen).toHaveLength(1);
   });
 });
+
+describe("RtDbClient presence ttl on re-join (r3-new-code-04)", () => {
+  const authOk = { type: "authOk", user: { kind: "user" } };
+  const typing = { typing: true };
+
+  function joined() {
+    const sockets: FakeSocket[] = [];
+    const timers: Array<() => void> = [];
+    const clock = { t: 1_000 };
+    const client = new RtDbClient({
+      url: "ws://h:8300",
+      db: "kanban",
+      getToken: () => "tok",
+      now: () => clock.t,
+      webSocketFactory: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+      heartbeatMs: 0,
+      setTimeoutImpl: (fn) => {
+        timers.push(fn);
+        return timers.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutImpl: () => {},
+    });
+    client.connect();
+    sockets[0]?.open();
+    sockets[0]?.deliver(authOk);
+    client.presence("r", { typing: false });
+    const reconnect = () => {
+      sockets.at(-1)?.close(1006);
+      for (const fn of timers.splice(0)) fn();
+      const s = sockets.at(-1) as FakeSocket;
+      s.open();
+      s.deliver(authOk);
+      return presenceFrames(s);
+    };
+    return { client, sockets, clock, reconnect };
+  }
+  const presenceFrames = (s: FakeSocket) =>
+    (s.parsed() as ClientMessage[]).filter((m) => m.type.startsWith("presence"));
+  const nullJoin = { type: "presence", room: "r", state: null };
+  const rest = (ttlMs: number) => ({ type: "presenceState", room: "r", state: typing, ttlMs });
+
+  it("drop before the expiry: null join, then the state with the remaining ttl", () => {
+    const h = joined();
+    h.client.updatePresence("r", typing, 5_000);
+    h.clock.t += 2_000;
+    expect(h.reconnect()).toEqual([nullJoin, rest(3_000)]);
+  });
+
+  it("drop after the expiry: null join, and the state stays dropped", () => {
+    const h = joined();
+    h.client.updatePresence("r", typing, 5_000);
+    h.clock.t += 5_000;
+    expect(h.reconnect()).toEqual([nullJoin]);
+    expect(h.reconnect()).toEqual([nullJoin]);
+  });
+
+  it("seq gap with a live ttl re-joins the same way", () => {
+    const h = joined();
+    const s = h.sockets[0] as FakeSocket;
+    s.deliver({ type: "presenceSnapshot", room: "r", members: [] });
+    s.deliver({ type: "presenceDelta", room: "r", seq: 1 });
+    h.client.updatePresence("r", typing, 5_000);
+    h.clock.t += 1_000;
+    s.sent.length = 0;
+    s.deliver({ type: "presenceDelta", room: "r", seq: 3 });
+    expect(presenceFrames(s)).toEqual([nullJoin, rest(4_000)]);
+  });
+
+  it("a second presence() without state keeps the ttl", () => {
+    const h = joined();
+    h.client.updatePresence("r", typing, 5_000);
+    h.clock.t += 1_000;
+    const s = h.sockets[0] as FakeSocket;
+    s.sent.length = 0;
+    h.client.presence("r");
+    expect(presenceFrames(s)).toEqual([nullJoin, rest(4_000)]);
+  });
+
+  it.each([
+    ["an update without ttl", (c: RtDbClient) => c.updatePresence("r", typing)],
+    ["a join with an explicit state", (c: RtDbClient) => void c.presence("r", typing)],
+  ])("replays a state without ttl after %s", (_name, clear) => {
+    const h = joined();
+    h.client.updatePresence("r", typing, 5_000);
+    clear(h.client);
+    h.clock.t += 60_000;
+    expect(h.reconnect()).toEqual([{ type: "presence", room: "r", state: typing }]);
+  });
+
+  it("paces both frames of each ttl re-join", () => {
+    const h = joined();
+    for (let i = 0; i < 80; i++) {
+      h.client.presence(`room-${i}`);
+      h.client.updatePresence(`room-${i}`, typing, 60_000);
+    }
+    // 1 auth, then 150 frames in all until the window frees.
+    expect(h.reconnect()).toHaveLength(149);
+  });
+});

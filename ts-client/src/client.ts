@@ -270,6 +270,9 @@ export class RtDbClient {
    * frames. A `leavePresence` removes the entry; an `updatePresence` updates
    * the cached state so a reconnect re-joins with the latest, not the original. */
   private readonly joinedRooms = new Map<string, unknown>();
+  /** Monotonic time at which the cached state of a joined room runs out. */
+  private readonly presenceExpiry = new Map<string, number>();
+  private readonly monotonicNow: () => number;
   private readonly presenceErrorListeners = new Map<string, Holders<(err: RtDbError) => void>>();
   /** Rooms this session has had a snapshot for, so their join is known good. */
   private readonly confirmedRooms = new Set<string>();
@@ -360,6 +363,7 @@ export class RtDbClient {
     this.factory =
       options.webSocketFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
     this.now = options.now ?? (() => Date.now());
+    this.monotonicNow = options.now ?? (() => performance.now());
     this.random = options.random ?? Math.random;
     this.setTimeoutImpl = options.setTimeoutImpl ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimeoutImpl = options.clearTimeoutImpl ?? ((h) => clearTimeout(h));
@@ -826,6 +830,9 @@ export class RtDbClient {
     assertFrameFits({ type: "presence", room, state: published });
     this.refusedRooms.delete(room);
     this.joinedRooms.set(room, published);
+    if (state !== undefined) {
+      this.presenceExpiry.delete(room);
+    }
     this.presenceRefcounts.set(room, (this.presenceRefcounts.get(room) ?? 0) + 1);
     if (onUpdate) {
       hold(this.presenceListeners, room, onUpdate);
@@ -837,7 +844,7 @@ export class RtDbClient {
     // holds nothing.
     const epoch = this.roomDrops.get(room) ?? 0;
     if (this.authState === "authenticated") {
-      this.send({ type: "presence", room, state: published });
+      this.sendJoin(room);
     }
     let stopped = false;
     const off = () => {
@@ -878,6 +885,11 @@ export class RtDbClient {
     assertFrameFits(frame);
     if (this.joinedRooms.has(room)) {
       this.joinedRooms.set(room, state);
+      if (ttlMs == null) {
+        this.presenceExpiry.delete(room);
+      } else {
+        this.presenceExpiry.set(room, this.monotonicNow() + ttlMs);
+      }
     }
     if (this.authState === "authenticated") {
       this.send(frame);
@@ -1524,11 +1536,47 @@ export class RtDbClient {
     this.roomDrops.set(room, (this.roomDrops.get(room) ?? 0) + 1);
     this.presenceRefcounts.delete(room);
     this.joinedRooms.delete(room);
+    this.presenceExpiry.delete(room);
     this.presenceListeners.delete(room);
     this.presenceErrorListeners.delete(room);
     this.presenceFold.delete(room);
     this.confirmedRooms.delete(room);
     this.refusedRooms.delete(room);
+  }
+
+  /** Sends the join of a joined room from its cached state. A join frame carries
+   * no ttl, so a state that has one is joined as `null` and set again with what
+   * is left of it: losing the second frame leaves `null`, not a lasting state. */
+  private sendJoin(room: string): void {
+    const state = this.joinedRooms.get(room);
+    const expiresAt = this.presenceExpiry.get(room);
+    if (expiresAt === undefined) {
+      this.send({ type: "presence", room, state });
+      return;
+    }
+    this.send({ type: "presence", room, state: null });
+    // A newer update or a leave replaces the expiry and sends its own frame.
+    const again = () => {
+      if (this.presenceExpiry.get(room) !== expiresAt) {
+        return;
+      }
+      const left = expiresAt - this.monotonicNow();
+      if (left <= 0) {
+        this.joinedRooms.set(room, null);
+        this.presenceExpiry.delete(room);
+        return;
+      }
+      const ttlMs = Math.max(1, Math.round(left));
+      this.send({ type: "presenceState", room, state, ttlMs });
+    };
+    // A second frame takes its own turn under the rate limit.
+    if (this.draining) {
+      this.replay?.unshift(again);
+    } else if (this.replay || this.windowFull()) {
+      this.enqueue(again);
+    } else {
+      again();
+    }
   }
 
   /** Fold one `presenceDelta` into the room's fold state and fan out the
@@ -1563,7 +1611,7 @@ export class RtDbClient {
     if (state.lastSeq !== null && seq > state.lastSeq + 1) {
       // Gap: a delta was missed. Applying it would corrupt the member list.
       this.presenceFold.delete(room);
-      this.send({ type: "presence", room, state: this.joinedRooms.get(room) });
+      this.sendJoin(room);
       return;
     }
     let members = state.members;
@@ -1620,7 +1668,7 @@ export class RtDbClient {
     for (const room of this.joinedRooms.keys()) {
       jobs.push(() => {
         if (this.joinedRooms.has(room) && !this.refusedRooms.has(room)) {
-          this.send({ type: "presence", room, state: this.joinedRooms.get(room) });
+          this.sendJoin(room);
         }
       });
     }
