@@ -53,7 +53,7 @@ use arms::mutate::handle_mutate;
 /// phase-shaped reply, and `arms` itself is committer-private.
 pub(crate) use arms::purge::PurgeResult;
 use arms::purge::handle_purge;
-use arms::reaper::handle_reaper;
+use arms::reaper::{ReaperCursors, handle_reaper};
 use arms::scheduled::handle_scheduled;
 use arms::schema::{handle_push_schema, handle_restore_schema};
 use arms::subscribe::handle_subscribe;
@@ -1151,6 +1151,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
         // created before the change feed existed.
         tracing::error!(db = %ctx.db, error = %err, "committer: change_log::ensure_table failed");
     }
+    let mut reaper_cursors = ReaperCursors::new();
     loop {
         // Write-path stall observability: sample the queue depth each
         // iteration, before the blocking `recv` — a scrape during a slowdown
@@ -1287,7 +1288,9 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
             }
             CommitterRequest::RunReaper { admission_epoch } => {
                 let span = tracing::info_span!("committer.reaper", db = %ctx.db);
-                let outcome = handle_reaper(&ctx, admission_epoch).instrument(span).await;
+                let outcome = handle_reaper(&ctx, admission_epoch, &mut reaper_cursors)
+                    .instrument(span)
+                    .await;
                 if let Err(err) = outcome {
                     tracing::error!(db = %ctx.db, error = %err, "ttl reaper handling failed");
                 }

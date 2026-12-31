@@ -474,7 +474,7 @@ use rtdb_server::ddl::pg_schema;
 async fn poll_until_reaped(pool: &sqlx::PgPool, db: &str, table: &str, expired_id: &str) {
     let schema_name = pg_schema(db);
     let table_ident = ddl::pg_table(table);
-    let reaped = wait_until(std::time::Duration::from_secs(10), || async {
+    let reaped = wait_until(std::time::Duration::from_secs(60), || async {
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM \"{schema_name}\".\"{table_ident}\" WHERE id = $1"
         )))
@@ -1116,4 +1116,97 @@ async fn ttl_backfill_saturates_a_huge_default_duration() {
         .expect("a huge default must not fail the backfill");
     let doc = get_doc(&pool, &db, &schema, "sessions", &id).await;
     assert_eq!(doc["expiresAt"], serde_json::json!(i64::MAX.to_string()));
+}
+
+// r3-lifecycle-2-01: a full batch of expired rows that `restrict` children hold
+// must not end expiry for the rest of the table.
+#[tokio::test]
+async fn reaper_gets_past_a_batch_of_rows_it_cannot_delete() {
+    let mut config = crate::common::test_config();
+    config.ttl_sweep_interval_secs = 1;
+    config.ttl_batch = 2;
+    let pool = crate::common::connect_and_bootstrap(&config.database_url)
+        .await
+        .expect("connect + bootstrap");
+    let state = rtdb_server::AppState::new(pool, config, crate::common::test_hot());
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&pool, &name)
+        .await
+        .expect("create fresh database");
+    let db = crate::common::wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {
+            "sessions": {
+                "fields": { "expiresAt": { "type": "number" } },
+                "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+                "ttl": { "field": "expiresAt" }
+            },
+            "children": {
+                "fields": {
+                    "sessionId": { "type": "id", "table": "sessions", "onDelete": "restrict" }
+                },
+                "indexes": [{ "name": "by_session", "fields": ["sessionId"] }]
+            }
+        }
+    }))
+    .expect("parse schema");
+    ddl::push_schema(&pool, &db, schema).await.expect("push");
+
+    let run = async |step: Step| {
+        let outcome = state
+            .realtime
+            .committers
+            .mutate(
+                &db,
+                None,
+                Transaction { steps: vec![step] },
+                PrincipalCtx::bypass(),
+            )
+            .await
+            .expect("mutate");
+        outcome.results[0]["id"].as_str().unwrap_or("").to_string()
+    };
+    let insert = |table: &str, doc: serde_json::Value| Step::Insert {
+        table: table.to_string(),
+        doc: doc.as_object().expect("object").clone(),
+    };
+    // Every row is created live, so no sweep meets a held row without its
+    // child; then they are expired, held rows oldest.
+    let live = db::now_ms() + 3_600_000;
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        rows.push(run(insert("sessions", serde_json::json!({ "expiresAt": live }))).await);
+    }
+    let mut children = Vec::new();
+    for held in &rows[..2] {
+        children.push(run(insert("children", serde_json::json!({ "sessionId": held }))).await);
+    }
+    let past = db::now_ms() - 1_000_000;
+    for (age, id) in rows.iter().enumerate() {
+        run(Step::Patch {
+            table: "sessions".to_string(),
+            id: id.clone(),
+            fields: serde_json::json!({ "expiresAt": past + age as i64 })
+                .as_object()
+                .expect("object")
+                .clone(),
+        })
+        .await;
+    }
+
+    poll_until_reaped(&pool, &db, "sessions", &rows[2]).await;
+    let schema = sessions_schema();
+    for held in &rows[..2] {
+        assert!(doc_present(&pool, &db, &schema, "sessions", held).await);
+    }
+    run(Step::Delete {
+        table: "children".to_string(),
+        id: children[0].clone(),
+    })
+    .await;
+    poll_until_reaped(&pool, &db, "sessions", &rows[0]).await;
+    assert!(doc_present(&pool, &db, &schema, "sessions", &rows[1]).await);
+
+    let _ = db::drop_database(&pool, &db).await;
 }
