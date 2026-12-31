@@ -440,6 +440,7 @@ export class RtDbClient {
     this.token = token;
     this.hasToken = true;
     if (this.stopped) {
+      this.forgetValues();
       return;
     }
     // A fresh credential invalidates every in-flight mutation and any pending
@@ -447,6 +448,7 @@ export class RtDbClient {
     this.rejectAllMutates("connection reset for re-authentication");
     this.rejectAllSchedules("connection reset for re-authentication");
     this.rejectAllWorkflows("connection reset for re-authentication");
+    this.forgetValues();
     this.reconnectAttempt = 0;
     this.preAuthFailures = 0;
     this.setAuthState("authenticating");
@@ -1105,6 +1107,18 @@ export class RtDbClient {
     }
   }
 
+  /** Drops every cached result, so that a new listener is never handed rows read
+   * under an earlier credential. Listeners are not told; they keep what they
+   * have until the next `queryUpdate`. */
+  private forgetValues(): void {
+    for (const sub of this.subsByKey.values()) {
+      sub.hasValue = false;
+      sub.last = undefined;
+      sub.serverLast = undefined;
+      sub.optimistic = false;
+    }
+  }
+
   private dispatchMutate(entry: QueuedMutate): void {
     this.pendingMutates.set(entry.mutId, entry);
     this.send(mutateFrame(entry));
@@ -1167,6 +1181,9 @@ export class RtDbClient {
   private openWithToken(token: string | null): void {
     // `hasToken` stays false: only setToken() pins a credential, so every
     // later dial asks getToken() again.
+    if (token !== this.token) {
+      this.forgetValues();
+    }
     this.token = token;
     if (this.stopped) {
       return;
@@ -1764,6 +1781,7 @@ export class RtDbClient {
     this.rejectAllMutates("the server rejected the credential");
     this.rejectAllSchedules("the server rejected the credential");
     this.rejectAllWorkflows("the server rejected the credential");
+    this.forgetValues();
     if (gen !== this.generation) {
       return;
     }
