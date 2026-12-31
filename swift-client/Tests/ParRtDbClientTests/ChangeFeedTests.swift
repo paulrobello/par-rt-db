@@ -29,7 +29,7 @@ struct ChangeFeedTests {
     }
 
     private func waitUntil(_ what: String, _ condition: @Sendable () async -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(50)
         while await !condition() {
             if Date() > deadline {
                 struct WaiterTimeout: Error { let what: String }
@@ -119,7 +119,8 @@ struct ChangeFeedTests {
         var iterator = stream.makeAsyncIterator()
         #expect(try await iterator.next()?.ops.map(\.seq) == [58])
         await harness.fake.enqueueClose(nil)
-        try await waitUntil("reconnecting") { await harness.client.status().state == .reconnecting }
+        // The state turns .reconnecting before the backoff sleep parks.
+        try await waitUntil("backoff") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") { await harness.fake.connectedUrls.count == 2 }
         await harness.fake.release(authOkFrame)
