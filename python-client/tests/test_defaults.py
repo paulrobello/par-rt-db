@@ -320,8 +320,40 @@ def test_change_type_to_string_writes_a_small_fraction_as_the_server_does() -> N
     assert [doc["n"] for doc in c.run_query(Query.model_validate({"table": "docs"}))] == ["0.00001"]
 
 
-_PLAIN_RULE: dict[str, Any] = {"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}}
-_INDEXED_RULE: dict[str, Any] = {"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}
+_PLAIN_RULE: dict[str, Any] = {
+    "tables": {
+        "items": {
+            "fields": {
+                "k": {
+                    "type": "union",
+                    "variants": [
+                        {"type": "literal", "value": "a"},
+                        {"type": "literal", "value": "b"},
+                    ],
+                }
+            },
+            "indexes": [],
+            "authorize": {"op": "eq", "field": "k", "value": 5},
+        }
+    }
+}
+_INDEXED_RULE: dict[str, Any] = {
+    "tables": {
+        "items": {
+            "fields": {
+                "k": {
+                    "type": "union",
+                    "variants": [
+                        {"type": "literal", "value": "a"},
+                        {"type": "literal", "value": "b"},
+                    ],
+                }
+            },
+            "indexes": [{"name": "by_k", "fields": ["k"]}],
+            "authorize": {"op": "eq", "field": "k", "value": 5},
+        }
+    }
+}
 
 
 def test_push_rechecks_authorize_when_indexes_change() -> None:
