@@ -17,7 +17,7 @@ import {
   REPLAY_WINDOW_MS,
   STABLE_SESSION_MS,
 } from "./client-transport.js";
-import { RtDbError } from "./errors.js";
+import { RtDbError, type RtDbErrorCode } from "./errors.js";
 import type { TransformOpts, UploadInput } from "./http.js";
 import { RtDbHttpClient } from "./http.js";
 import { parseStepResults, type StepResult } from "./mutation.js";
@@ -1290,7 +1290,7 @@ export class RtDbClient {
         // these two codes condemn the credential (its 4401 close set).
         if (msg.error.code === "UNAUTHORIZED" || msg.error.code === "FORBIDDEN") {
           // Terminal from the frame on: the close code can be lost (1006).
-          this.rejectCredential();
+          this.rejectCredential(msg.error.code);
         } else {
           this.socket?.close(CLOSE_APP_DROP, "authErr");
         }
@@ -1768,7 +1768,7 @@ export class RtDbClient {
 
   /** The server condemned the credential: drop the socket and land idle. Only an
    * explicit connect() or setToken() dials again. */
-  private rejectCredential(): void {
+  private rejectCredential(code: "UNAUTHORIZED" | "FORBIDDEN" = "UNAUTHORIZED"): void {
     this.clearTimers();
     this.detachSocket(4401, "authErr");
     const gen = ++this.generation;
@@ -1778,9 +1778,9 @@ export class RtDbClient {
     this.reconnectAttempt = 0;
     // Queued calls too: sent after the next dial, they would run under a
     // credential they were not made with.
-    this.rejectAllMutates("the server rejected the credential");
-    this.rejectAllSchedules("the server rejected the credential");
-    this.rejectAllWorkflows("the server rejected the credential");
+    this.rejectAllMutates("the server rejected the credential", code);
+    this.rejectAllSchedules("the server rejected the credential", code);
+    this.rejectAllWorkflows("the server rejected the credential", code);
     this.forgetValues();
     if (gen !== this.generation) {
       return;
@@ -1792,11 +1792,11 @@ export class RtDbClient {
   }
 
   /** Rejects only in-flight (sent, unacked) mutations; never-sent ones stay queued. */
-  private rejectPendingMutates(reason: string): void {
+  private rejectPendingMutates(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
     if (this.pendingMutates.size === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const [mutId, pending] of this.pendingMutates) {
       this.revertOptimistic(mutId);
       pending.reject(error);
@@ -1806,9 +1806,9 @@ export class RtDbClient {
 
   /** Rejects every mutation — in-flight, unsent and offline-queued. Used on terminal
    * teardown (close(), setToken(), a rejected credential): none may replay. */
-  private rejectAllMutates(reason: string): void {
-    this.rejectPendingMutates(reason);
-    const error = new RtDbError("INTERNAL", reason);
+  private rejectAllMutates(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
+    this.rejectPendingMutates(reason, code);
+    const error = new RtDbError(code, reason);
     for (const entry of [...this.unsentMutates.splice(0), ...this.offlineQueue.splice(0)]) {
       this.revertOptimistic(entry.mutId);
       entry.reject(error);
@@ -1829,11 +1829,11 @@ export class RtDbClient {
   }
 
   /** Rejects only in-flight (sent, unacked) schedule requests; never-sent ones stay queued. */
-  private rejectPendingSchedules(reason: string): void {
+  private rejectPendingSchedules(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
     if (this.pendingSchedules.size === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.pendingSchedules.values()) {
       entry.reject(error);
     }
@@ -1841,23 +1841,23 @@ export class RtDbClient {
   }
 
   /** Rejects every schedule request — in-flight and never-sent. Used on terminal teardown. */
-  private rejectAllSchedules(reason: string): void {
-    this.rejectPendingSchedules(reason);
+  private rejectAllSchedules(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
+    this.rejectPendingSchedules(reason, code);
     if (this.unsentSchedules.length === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.unsentSchedules.splice(0)) {
       entry.reject(error);
     }
   }
 
   /** Rejects only in-flight (sent, unacked) workflow requests; never-sent ones stay queued. */
-  private rejectPendingWorkflows(reason: string): void {
+  private rejectPendingWorkflows(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
     if (this.pendingWorkflows.size === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.pendingWorkflows.values()) {
       entry.reject(error);
     }
@@ -1865,12 +1865,12 @@ export class RtDbClient {
   }
 
   /** Rejects every workflow request — in-flight and never-sent. Used on terminal teardown. */
-  private rejectAllWorkflows(reason: string): void {
-    this.rejectPendingWorkflows(reason);
+  private rejectAllWorkflows(reason: string, code: RtDbErrorCode = "INTERNAL"): void {
+    this.rejectPendingWorkflows(reason, code);
     if (this.unsentWorkflows.length === 0) {
       return;
     }
-    const error = new RtDbError("INTERNAL", reason);
+    const error = new RtDbError(code, reason);
     for (const entry of this.unsentWorkflows.splice(0)) {
       entry.reject(error);
     }

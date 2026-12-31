@@ -827,6 +827,11 @@ loops and the SDK's only automatic retry. A request that exceeds
 `requestTimeoutMs` throws `RtDbDeadlineError`, a separate client-local class
 that does not extend `RtDbError`.
 
+When the server rejects the credential of a `RtDbClient`, its waiting
+mutation, schedule and workflow calls fail with `UNAUTHORIZED` or `FORBIDDEN`.
+A call that was already sent may still have been applied. `close()`,
+`setToken()` and a dropped connection fail calls with `INTERNAL`.
+
 ## In-memory test client
 
 `InMemoryRtDbClient` (`src/in_memory/`) is an in-memory implementation of the

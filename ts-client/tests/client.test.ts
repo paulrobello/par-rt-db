@@ -916,3 +916,45 @@ describe("cached values across credentials (r3-clients-03)", () => {
     expect(s.late()).toEqual([["alice row"]]);
   });
 });
+
+describe("error code of a rejected credential (r3-clients-18)", () => {
+  const calls = (client: RtDbClient) => [
+    client.mutate({ steps: [] }),
+    client.listSchedules(),
+    client.listWorkflows(),
+  ];
+  function authed() {
+    const h = newClient();
+    h.client.connect();
+    h.sockets[0].open();
+    h.sockets[0].deliver({ type: "authOk", user: { kind: "machine" } });
+    return h;
+  }
+  const expectCode = async (promises: Array<Promise<unknown>>, code: string) => {
+    const settled = await Promise.allSettled(promises);
+    expect(settled.map((s) => (s.status === "rejected" ? s.reason.code : s.status))).toEqual(
+      promises.map(() => code),
+    );
+  };
+
+  it.each(["UNAUTHORIZED", "FORBIDDEN"])("rejects waiting calls with %s", async (code) => {
+    const { client, sockets } = authed();
+    const waiting = calls(client);
+    sockets[0].deliver({ type: "authErr", error: { code, message: "no" } });
+    await expectCode(waiting, code);
+  });
+
+  it("uses UNAUTHORIZED for a bare 4401 close", async () => {
+    const { client, sockets } = authed();
+    const waiting = calls(client);
+    sockets[0].close(4401);
+    await expectCode(waiting, "UNAUTHORIZED");
+  });
+
+  it("keeps INTERNAL for a plain drop", async () => {
+    const { client, sockets } = authed();
+    const waiting = calls(client);
+    sockets[0].close(1006);
+    await expectCode(waiting, "INTERNAL");
+  });
+});
