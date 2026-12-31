@@ -805,18 +805,25 @@ async fn apply_change_type(
         }
     }
     // ENH-028 invariant (stored computed value == expr over the doc): the
-    // cast rewrote the stored values of `field`; every computed expression
-    // reading it must re-derive for the affected rows (the carriers captured
+    // cast rewrote the stored values of `field`; `field` itself when computed,
+    // and every computed expression reading it, must re-derive for the affected rows (the carriers captured
     // above — untouched rows keep their stamp), then refresh typed columns.
     // `derived` carries the post-batch computed map, so a directive sequence
     // (rename, then changeType on the renamed field) resolves dependents by
     // the field's current name — the same resolution `apply_eval_expr` uses.
-    let dependents = computed_fields_referencing(table_def(derived, table)?, field);
-    if !dependents.is_empty() {
-        restamp_computed_fields(tx, schema_name, &t, table, derived, &dependents, &ids).await?;
+    let new_table = table_def(derived, table)?;
+    let computed = new_table.computed.contains_key(field);
+    let mut restamped = computed_fields_referencing(new_table, field);
+    if computed {
+        restamped.push(field.to_string());
+    }
+    if !restamped.is_empty() {
+        restamp_computed_fields(tx, schema_name, &t, table, derived, &restamped, &ids).await?;
+        if computed {
+            check_computed_fits(tx, schema_name, table, field, to, &ids).await?;
+        }
         recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
     }
-    let new_table = table_def(derived, table)?;
     for ix in indexes_reading(new_table, &[field]) {
         create_btree_index(tx, schema_name, table, new_table, ix).await?;
     }
@@ -827,6 +834,36 @@ async fn apply_change_type(
         affected_rows: ids.len() as i64,
         ..Default::default()
     })
+}
+
+/// The expression, not the cast, decides what a retyped computed field holds,
+/// so its re-stamped values are checked against the new type.
+async fn check_computed_fits(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table: &str,
+    field: &str,
+    ty: &FieldType,
+    ids: &[String],
+) -> Result<(), RtDbError> {
+    require_field_ident(field)?;
+    let rows: Vec<(String, Option<serde_json::Value>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, doc->'{field}' FROM \"{schema_name}\".\"{}\" WHERE id = ANY($1)",
+            pg_table(table)
+        )))
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    for (id, value) in rows {
+        if !validate_value(ty, &value.unwrap_or(serde_json::Value::Null)) {
+            return Err(RtDbError::bad_request(format!(
+                "changeType of computed field '{table}.{field}': its expression does not give \
+                 the new type (doc {id})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn apply_eval_expr(

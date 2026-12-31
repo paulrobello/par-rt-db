@@ -1414,3 +1414,100 @@ async fn new_ttl_default_restamps_an_unchanged_computed_field() -> anyhow::Resul
     )
     .await
 }
+
+// r3-sql-schema-13: `c` mirrors `a`, so only the expression may give it a value.
+fn mirror_schema_json() -> serde_json::Value {
+    serde_json::json!({"tables":{"t":{
+        "fields":{
+            "a":{"type":"string"},
+            "k":{"type":"string"},
+            "c":{"type":"optional","inner":{"type":"string"}}},
+        "indexes":[{"name":"by_c","fields":["c"]}],
+        "computed":{"c":{"op":"concat","parts":[{"op":"field","field":"a"}]}}
+    }}})
+}
+
+fn retype_c(default: Option<&str>) -> Directive {
+    let mut d = serde_json::json!({
+        "op":"changeType","table":"t","field":"c",
+        "to":{"type":"optional","inner":{"type":"int64"}},"cast":"toInt64"
+    });
+    if let Some(value) = default {
+        d["default"] = serde_json::json!(value);
+    }
+    directive(d)
+}
+
+#[tokio::test]
+async fn change_type_default_on_a_computed_field_is_refused() {
+    let schema: SchemaDef = serde_json::from_value(mirror_schema_json()).expect("parse schema");
+    let err = plan_migration(&schema, &[retype_c(Some("4"))])
+        .expect_err("a computed field takes no supplied value");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(
+        err.message.contains("'t.c' is a computed field"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn change_type_of_a_computed_field_restamps_it() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let (db, schema) = computed_db_with(&state, mirror_schema_json()).await;
+    let id = insert_doc(
+        &pool,
+        &db,
+        &schema,
+        "t",
+        serde_json::json!({"a":"12","k":"x"}),
+    )
+    .await?;
+
+    let (derived, _fx) = apply_directives(&pool, &db, &schema, vec![retype_c(None)]).await?;
+
+    assert_eq!(fetch_doc(&pool, &db, "t", &id).await?["c"], "12");
+    patch_doc(&pool, &db, &derived, "t", &id, serde_json::json!({"k":"y"})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn change_type_of_a_computed_field_refuses_an_unfit_value() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let (db, schema) = computed_db_with(&state, mirror_schema_json()).await;
+    // Unindexed, so the refusal cannot come from the typed column's cast.
+    let mut unindexed = mirror_schema_json();
+    unindexed["tables"]["t"]["indexes"] = serde_json::json!([]);
+    let (plain_db, plain_schema) = computed_db_with(&state, unindexed).await;
+    for (db, schema) in [(&db, &schema), (&plain_db, &plain_schema)] {
+        // A stamp older than its input: "7" casts, the expression gives "012".
+        let id = insert_doc(
+            &pool,
+            db,
+            schema,
+            "t",
+            serde_json::json!({"a":"012","k":"x"}),
+        )
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE \"db_{db}\".\"t_t\" SET doc = jsonb_set(doc, '{{c}}', '\"7\"') WHERE id = $1",
+            db = db.as_str()
+        )))
+        .bind(&id)
+        .execute(&pool)
+        .await?;
+        let directives = vec![retype_c(None)];
+        let derived = plan_migration(schema, &directives).expect("plan migration");
+        let mut tx = pool.begin().await?;
+        let err = apply_migration(&mut tx, db, &directives, &derived, false)
+            .await
+            .expect_err("\"012\" is not a canonical int64");
+        tx.rollback().await?;
+        assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+        assert!(err.message.contains("'t.c'"), "{}", err.message);
+        assert_eq!(fetch_doc(&pool, db, "t", &id).await?["c"], "7");
+    }
+    Ok(())
+}
