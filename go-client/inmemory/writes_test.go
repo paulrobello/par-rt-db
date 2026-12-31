@@ -740,7 +740,8 @@ func TestDeletingTheRootOfALongChainRemovesEveryLevel(t *testing.T) {
 	s := NewStore()
 	if err := s.PushSchema(buildSchema(func(b *dsl.SchemaBuilder) {
 		b.Table("nodes", func(tb *dsl.TableBuilder) {
-			tb.Field("parent", dsl.Optional(dsl.IdRefWithOnDelete("nodes", dsl.OnDeleteCascade)))
+			tb.Field("parent", dsl.Optional(dsl.IdRefWithOnDelete("nodes", dsl.OnDeleteCascade))).
+				Index("by_parent", "parent")
 		})
 	})); err != nil {
 		t.Fatalf("push: %v", err)

@@ -4732,7 +4732,9 @@ describe("InMemoryRtDbClient — long onDelete cascade chain", () => {
   it("removes every level when the root of a 9,900-level chain is deleted", async () => {
     const c = fm33Client(
       defineSchema({
-        nodes: defineTable({ parent: t.optional(t.id("nodes", { onDelete: "cascade" })) }),
+        nodes: defineTable({
+          parent: t.optional(t.id("nodes", { onDelete: "cascade" })),
+        }).index("by_parent", ["parent"]),
       }),
     );
     const root = await put(c, "nodes", {});

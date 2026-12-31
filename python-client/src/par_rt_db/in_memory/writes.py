@@ -775,9 +775,7 @@ class _WritesEngine(_Core):
         * ``touched`` accumulates every table written, for subscriber fan-out
           (the server's ``WriteSet.tables``).
         """
-        root = self._enter_cascade_row(
-            table_name, sid, visited, cascade_rows, force_hard, touched
-        )
+        root = self._enter_cascade_row(table_name, sid, visited, cascade_rows, force_hard, touched)
         stack = [] if root is None else [root]
         while stack:
             frame = stack[-1]

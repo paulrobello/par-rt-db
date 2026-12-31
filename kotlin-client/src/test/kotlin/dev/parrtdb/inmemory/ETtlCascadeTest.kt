@@ -52,7 +52,8 @@ class ELongChainCascadeTest {
         c.pushSchema(
             j(
                 """{"tables":{"nodes":{"fields":{"parent":{"type":"optional","inner":
-                  {"type":"id","table":"nodes","onDelete":"cascade"}}}}}}""",
+                  {"type":"id","table":"nodes","onDelete":"cascade"}}},
+                  "indexes":[{"name":"by_parent","fields":["parent"]}]}}}""",
             ),
         )
         val ids = (0 until 9_900).chunked(500).flatMap { chunk ->

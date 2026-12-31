@@ -861,7 +861,9 @@ fn validate_filter_expr_fields_at(
             if column.pg == query::PgType::Text && !value.is_string() {
                 return Err(RtDbError::new(
                     ErrorCode::BadRequest,
-                    format!("filter on field '{field}' value kind does not match declared field type"),
+                    format!(
+                        "filter on field '{field}' value kind does not match declared field type"
+                    ),
                 ));
             }
             Ok(())

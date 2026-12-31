@@ -685,7 +685,8 @@ def test_deleting_the_root_of_a_long_chain_removes_every_level() -> None:
     """The walk keeps its stack on the heap: 9,900 levels are under the row
     budget and far over the interpreter's recursion limit."""
     node = {"type": "optional", "inner": {"type": "id", "table": "nodes", "onDelete": "cascade"}}
-    c = _new_client(_schema({"nodes": {"fields": {"parent": node}, "indexes": []}}))
+    by_parent = [{"name": "by_parent", "fields": ["parent"]}]
+    c = _new_client(_schema({"nodes": {"fields": {"parent": node}, "indexes": by_parent}}))
     ids: list[str] = []
     for _ in range(0, 9_900, 495):
         tx = Mutation.builder()

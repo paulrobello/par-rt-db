@@ -28478,7 +28478,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-gt-number",
       "query": {
@@ -28505,7 +28507,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-gt-fraction",
       "query": {
@@ -28532,7 +28536,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-gt-boolean",
       "query": {
@@ -28704,7 +28710,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-gte-number",
       "query": {
@@ -28731,7 +28739,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-gte-fraction",
       "query": {
@@ -28758,7 +28768,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-gte-boolean",
       "query": {
@@ -28930,7 +28942,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-lt-number",
       "query": {
@@ -28957,7 +28971,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-lt-fraction",
       "query": {
@@ -28984,7 +29000,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-lt-boolean",
       "query": {
@@ -29156,7 +29174,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-lte-number",
       "query": {
@@ -29183,7 +29203,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-lte-fraction",
       "query": {
@@ -29210,7 +29232,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "literal-unindexed-lte-boolean",
       "query": {
@@ -44499,7 +44523,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-gt-number",
       "query": {
@@ -44535,7 +44561,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-gt-fraction",
       "query": {
@@ -44571,7 +44599,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-gt-boolean",
       "query": {
@@ -44797,7 +44827,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-gte-number",
       "query": {
@@ -44833,7 +44865,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-gte-fraction",
       "query": {
@@ -44869,7 +44903,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-gte-boolean",
       "query": {
@@ -45095,7 +45131,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-lt-number",
       "query": {
@@ -45131,7 +45169,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-lt-fraction",
       "query": {
@@ -45167,7 +45207,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-lt-boolean",
       "query": {
@@ -45393,7 +45435,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-lte-number",
       "query": {
@@ -45429,7 +45473,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-lte-fraction",
       "query": {
@@ -45465,7 +45511,9 @@
     },
     {
       "expect": {
-        "accepted": true
+        "error": {
+          "code": "BAD_REQUEST"
+        }
       },
       "id": "string-union-unindexed-lte-boolean",
       "query": {

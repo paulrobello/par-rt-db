@@ -165,7 +165,9 @@ extension TtlCascadeTests {
         let client = InMemoryRtDbClient(options: InMemoryRtDbClientOptions(now: { 1000 }))
         try client.pushSchema(
             SchemaBuilder()
-                .table("nodes") { $0.field("parent", .optional(.id("nodes").onDelete(.cascade))) }
+                .table("nodes") {
+                    $0.field("parent", .optional(.id("nodes").onDelete(.cascade))).index("by_parent", on: ["parent"])
+                }
                 .build()
         )
         var ids: [String] = []
