@@ -372,7 +372,7 @@ impl MergeScope {
 /// 3. session re-point (`UPDATE ... SET user_id`, NOT delete — an open WS or
 ///    stored SDK token promotes to the real principal on its next op);
 /// 4. steps 0 to 2 again, for what a guest write committed before the
-///    re-point ([`DbMerge`] also copies the guest's idempotency keys);
+///    re-point (`DbMerge` also copies the guest's idempotency keys);
 /// 5. guarded anon-row delete (`AND anonymous = TRUE` makes re-runs inert).
 ///
 /// Any interruption is recovered by signing in again: every step is

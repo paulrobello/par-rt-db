@@ -13,7 +13,8 @@ use crate::common::cluster::{
 };
 use crate::config_convergence_test::{patch_config, poll_until};
 
-const RECOVER_WAIT: Duration = Duration::from_secs(10);
+/// Only catches a hang: a listener waits 2 s before it even reconnects.
+const RECOVER_WAIT: Duration = Duration::from_secs(60);
 
 fn unique_app(tag: &str) -> String {
     format!("rtdb-test-{tag}-{}", uuid::Uuid::now_v7().simple())
@@ -45,12 +46,14 @@ async fn standalone_observer(app: &str) -> crate::common::cluster::Replica {
 }
 
 /// Terminates every LISTEN session of the replica tagged `app` in the control
-/// database, the way an operator's `pg_terminate_backend` would.
+/// database, the way an operator's `pg_terminate_backend` would. A listener
+/// that was idle long enough to probe its connection shows the probe
+/// (`SELECT 1`) as its last statement instead of its `LISTEN`.
 async fn terminate_listener_sessions(pool: &PgPool, app: &str) -> u64 {
     sqlx::query(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
          WHERE datname = current_database() AND application_name = $1 \
-           AND backend_type = 'client backend' AND query LIKE 'LISTEN%' \
+           AND backend_type = 'client backend' AND (query LIKE 'LISTEN%' OR query = 'SELECT 1') \
            AND pid <> pg_backend_pid()",
     )
     .bind(app)

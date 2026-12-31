@@ -40,9 +40,9 @@ pub(super) struct ChannelEntry {
     pub(super) drained: Arc<Notify>,
     /// ENH-022 Stage 4: `Some` on the OWNING replica — the one-connection
     /// lease pool whose backend holds the db's advisory lock; the committer
-    /// and its pollers run on it (writes and lease share one backend, so no
-    /// other replica can ever be mid-write). `None` = a SHADOW committer on a
-    /// non-owner: read arms (Subscribe's initial run) work, every write arm
+    /// runs on it (writes and lease share one backend, so no other replica can
+    /// ever be mid-write), while its pollers run on the main pool. `None` = a
+    /// SHADOW committer on a non-owner: read arms (Subscribe's initial run) work, every write arm
     /// rejects with CONFLICT, and a write submit attempts the ownership
     /// upgrade first (`submit`'s needs-write path) — which is the failover
     /// path when the owner dies and its backend releases the lock.
@@ -440,8 +440,9 @@ impl Committers {
     ///
     /// ENH-022 Stage 4: in multi-instance mode, first writer to a db takes the
     /// ownership lease (advisory lock on a dedicated one-connection pool) and
-    /// runs the committer + pollers ON it — writes and lease share one
-    /// backend, so no replica can be mid-write while another owns. A replica
+    /// runs the committer ON it — writes and lease share one backend, so no
+    /// replica can be mid-write while another owns (the pollers do not run on
+    /// it, see ARC-005 below). A replica
     /// that LOSES the acquire gets a SHADOW committer instead: read arms work,
     /// write arms reject CONFLICT, and a write submit attempts the upgrade
     /// (the failover path once the owner dies).

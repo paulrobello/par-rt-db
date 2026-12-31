@@ -25,7 +25,10 @@ export interface RtDbAdminClientOptions {
   /** Opt-in per-request deadline in milliseconds. When set, every admin
    *  request races against a timer that aborts the fetch and rejects with
    *  `RtDbDeadlineError` (`DEADLINE_EXCEEDED`, client-local — never a server
-   *  envelope code). The timer is cleared when the fetch settles first. */
+   *  envelope code). The deadline covers the response body, except that a
+   *  successful `exportDbStream` or `downloadBackup` reply is under it only
+   *  until its headers arrive. The timer is cleared when the request settles
+   *  first. */
   requestTimeoutMs?: number;
   /** Opt-in keep-alive control: `true` sends `Connection: close` on every
    *  admin request (fresh connection per request). Unset keeps default

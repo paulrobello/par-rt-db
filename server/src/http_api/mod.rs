@@ -669,7 +669,7 @@ pub(crate) async fn stamp_admission_epoch(
 /// must survive content negotiation, and blob bodies are usually
 /// already-compressed media. `host_surface_guard` still applies. The DELETE
 /// twin of the authed path stays inside the compressed API router. A download
-/// whose write stalls for `write_stall` is cut off ([`crate::serve::bound_writes`]).
+/// whose write stalls for `write_stall` is cut off (`serve::bound_writes`).
 pub fn storage_serve_routes(state: Arc<AppState>, write_stall: Duration) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/storage/{db}/{id}", get(serve_authed_handler))

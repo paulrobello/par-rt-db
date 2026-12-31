@@ -296,9 +296,11 @@ async fn large_forwarded_mutate_and_reply_round_trip() -> anyhow::Result<()> {
 
     // Leg 2 — large forwarded REPLY: keep `items` and add 80 more tables;
     // B's push_schema forwards to A, and the owner's full-schema reply
-    // (well past the cap) comes back through the reply spool. Retry on
-    // CONFLICT the same way `mutate_until_landed` does — the owner's
-    // forward listener may still be connecting.
+    // (well past the cap) comes back through the reply spool. Retry while
+    // the lease is contested: CONFLICT (the owner's forward listener may
+    // still be connecting) or the lease OVERLOADED (the forward of a slow push
+    // timed out and B could not take over). The latter leaves the outcome
+    // unknown, and pushing the same schema twice gives the same result.
     let mut tables = serde_json::Map::new();
     tables.insert(
         "items".to_string(),
@@ -330,7 +332,7 @@ async fn large_forwarded_mutate_and_reply_round_trip() -> anyhow::Result<()> {
         "the fixture must exceed the pg_notify cap to be a regression test"
     );
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG_WAIT;
     let pushed = loop {
         match b
             .realtime
@@ -339,10 +341,14 @@ async fn large_forwarded_mutate_and_reply_round_trip() -> anyhow::Result<()> {
             .await
         {
             Ok(schema) => break schema,
-            Err(err) if err.code == ErrorCode::Conflict => {
+            Err(err)
+                if err.code == ErrorCode::Conflict
+                    || (err.code == ErrorCode::Overloaded
+                        && err.message.contains("single-writer lease")) =>
+            {
                 assert!(
                     Instant::now() < deadline,
-                    "forwarded push kept conflicting: {err}"
+                    "forwarded push kept meeting a contested lease: {err}"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
