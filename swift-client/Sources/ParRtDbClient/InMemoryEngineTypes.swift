@@ -163,8 +163,8 @@ public struct InMemoryRtDbClientOptions {
 
 /// Per-initiating-delete cascade context (FM-33; store.ts `CascadeCtx`),
 /// mirroring the `visited` set and `rows` counter server
-/// `txn::delete_row_cascade` threads through one step. A class so recursion
-/// shares the budget (Swift has no inout forwarding through methods).
+/// `txn::delete_row_cascade` threads through one step. A class so the walk's
+/// helpers share the budget.
 final class CascadeContext {
     var visited: Set<String> = []
     var rows = 0

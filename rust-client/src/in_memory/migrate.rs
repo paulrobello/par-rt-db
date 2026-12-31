@@ -1072,6 +1072,9 @@ impl InMemorySchemaValidateExt for SchemaDef {
             // first on the table — matching the ts-client's
             // `validateConstraints` call order in `pushSchema`.
             super::validate::validate_constraints(table_name, table)?;
+            for field_type in table.fields.values() {
+                validate_field_type(field_type)?;
+            }
             // `olderThan` context gate for `authorize` (server
             // `validate_structure`'s `validate_filter_expr_fields(authorize,
             // _, true, false)` call): an authorize predicate is evaluated per
@@ -1086,7 +1089,17 @@ impl InMemorySchemaValidateExt for SchemaDef {
                     "olderThan filter is only allowed in patchByQuery/deleteByQuery filters",
                 ));
             }
+            let mut index_names = HashSet::new();
             for index in table.indexes.iter() {
+                if !index_names.insert(index.name.to_lowercase()) {
+                    return Err(RtDbError::new(
+                        ErrorCode::SchemaViolation,
+                        format!(
+                            "table '{table_name}' has duplicate index name '{}' (case-insensitive)",
+                            index.name
+                        ),
+                    ));
+                }
                 // A partial-index `where` predicate is baked into DDL as a
                 // literal — an execution-time-relative cutoff has no static
                 // meaning there (the server rejects it in
@@ -1154,7 +1167,17 @@ impl InMemorySchemaValidateExt for SchemaDef {
                         format!("index '{}': at most {limit} fields", index.name),
                     ));
                 }
+                let mut seen_fields = HashSet::new();
                 for field_name in &index.fields {
+                    if !seen_fields.insert(field_name.as_str()) {
+                        return Err(RtDbError::new(
+                            ErrorCode::SchemaViolation,
+                            format!(
+                                "index '{}' on table '{table_name}' has duplicate field '{field_name}'",
+                                index.name
+                            ),
+                        ));
+                    }
                     let field_type = table.fields.get(field_name).ok_or_else(|| {
                         RtDbError::new(
                             ErrorCode::SchemaViolation,
@@ -1288,6 +1311,26 @@ impl InMemorySchemaValidateExt for SchemaDef {
             validate_computed(table_name, table)?;
         }
         Ok(())
+    }
+}
+
+/// The structure rules of server `schema::validate_field_type`: no `optional`
+/// directly in `optional` and no `union` without variants, at any depth.
+fn validate_field_type(ty: &FieldType) -> Result<(), RtDbError> {
+    let violation = |message: &str| Err(RtDbError::new(ErrorCode::SchemaViolation, message));
+    match ty {
+        FieldType::Optional { inner } if matches!(**inner, FieldType::Optional { .. }) => {
+            violation("optional cannot directly wrap another optional")
+        }
+        FieldType::Optional { inner } => validate_field_type(inner),
+        FieldType::Union { variants } if variants.is_empty() => {
+            violation("union must have at least one variant")
+        }
+        FieldType::Union { variants } => variants.iter().try_for_each(validate_field_type),
+        FieldType::Array { element } => validate_field_type(element),
+        FieldType::Object { fields } => fields.values().try_for_each(validate_field_type),
+        FieldType::Record { value } => validate_field_type(value),
+        _ => Ok(()),
     }
 }
 

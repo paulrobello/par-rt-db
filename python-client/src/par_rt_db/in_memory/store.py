@@ -1293,6 +1293,31 @@ MAX_VECTOR_INDEX_DIMENSIONS = 2000
 MAX_INDEX_COLUMNS = 32
 
 
+def _validate_field_structure(ty: Any) -> None:
+    """The structure rules of server ``schema::validate_field_type``: no
+    ``optional`` directly in ``optional`` and no ``union`` without variants, at
+    any depth."""
+    children: list[Any] = []
+    if isinstance(ty, _FOptional):
+        if isinstance(ty.inner, _FOptional):
+            raise RtDbError(
+                ErrorCode.SCHEMA_VIOLATION, "optional cannot directly wrap another optional"
+            )
+        children = [ty.inner]
+    elif isinstance(ty, _FUnion):
+        if not ty.variants:
+            raise RtDbError(ErrorCode.SCHEMA_VIOLATION, "union must have at least one variant")
+        children = ty.variants
+    elif isinstance(ty, _FArray):
+        children = [ty.element]
+    elif isinstance(ty, _FObject):
+        children = list(ty.fields.values())
+    elif isinstance(ty, _FRecord):
+        children = [ty.value]
+    for child in children:
+        _validate_field_structure(child)
+
+
 def _validate_schema(schema: SchemaDef) -> None:
     """Push-time schema validation — the TTL, ``updatedAtField``, and
     index-field rules of server ``schema.rs::validate`` (``validate_indexes`` +
@@ -1315,7 +1340,17 @@ def _validate_schema(schema: SchemaDef) -> None:
         # reads/writes with no execution-clock cutoff).
         if table.authorize is not None:
             _reject_relative_time(table.authorize)
+        for field_ty in table.fields.values():
+            _validate_field_structure(field_ty)
+        index_names: set[str] = set()
         for index in table.indexes:
+            if index.name.lower() in index_names:
+                raise RtDbError(
+                    ErrorCode.SCHEMA_VIOLATION,
+                    f"table '{table_name}' has duplicate index name '{index.name}'"
+                    " (case-insensitive)",
+                )
+            index_names.add(index.name.lower())
             if not index.fields:
                 raise RtDbError(
                     ErrorCode.SCHEMA_VIOLATION,
@@ -1364,7 +1399,15 @@ def _validate_schema(schema: SchemaDef) -> None:
             # branch and skips the per-field loop below.
             if index.vector is not None:
                 continue
+            seen_fields: set[str] = set()
             for field_name in index.fields:
+                if field_name in seen_fields:
+                    raise RtDbError(
+                        ErrorCode.SCHEMA_VIOLATION,
+                        f"index '{index.name}' on table '{table_name}' has duplicate"
+                        f" field '{field_name}'",
+                    )
+                seen_fields.add(field_name)
                 field_type = table.fields.get(field_name)
                 if field_type is None:
                     raise RtDbError(

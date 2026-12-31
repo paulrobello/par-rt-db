@@ -13,6 +13,19 @@ import kotlinx.serialization.json.JsonObject
 private fun isPlainBtree(index: IndexDef): Boolean = !index.search && index.vector == null && !index.unique && index.whereClause == null
 
 /**
+ * The structure rules of server schema::validate_field_type: no optional directly in optional and
+ * no union without variants, at any depth.
+ */
+private fun validateFieldStructure(ty: FieldType) {
+    if (ty.kind == "optional" && ty.inner?.kind == "optional") throw schemaViolation("optional cannot directly wrap another optional")
+    if (ty.kind == "union" && ty.variants.isEmpty()) throw schemaViolation("union must have at least one variant")
+    // inner also carries an array's element and a record's value.
+    ty.inner?.let { validateFieldStructure(it) }
+    ty.variants.forEach { validateFieldStructure(it) }
+    ty.fields.values.forEach { validateFieldStructure(it) }
+}
+
+/**
  * Push-time schema validation (server schema::validate subset): authorize/index/TTL/updatedAt/
  * autoIncrement rules, then computed and constraint validation. Throws on the first violation.
  */
@@ -21,7 +34,12 @@ fun validateSchema(schema: SchemaDef) {
         table.authorize?.let {
             rejectRelativeTimeFilter(it, ErrorCode.SCHEMA_VIOLATION, "olderThan filter is only allowed in patchByQuery/deleteByQuery filters")
         }
+        table.fields.values.forEach { validateFieldStructure(it) }
+        val indexNames = mutableSetOf<String>()
         for (index in table.indexes) {
+            if (!indexNames.add(index.name.lowercase())) {
+                throw schemaViolation("table '$tableName' has duplicate index name '${index.name}' (case-insensitive)")
+            }
             if (index.fields.isEmpty()) throw schemaViolation("index '${index.name}' on table '$tableName' has no fields")
             index.whereClause?.let {
                 rejectRelativeTimeFilter(it, ErrorCode.BAD_REQUEST, "olderThan filter is not allowed in a partial-index predicate")
@@ -40,7 +58,11 @@ fun validateSchema(schema: SchemaDef) {
             if ((!index.search || index.trgm) && index.fields.size > limit) {
                 throw schemaViolation("index '${index.name}': at most $limit fields")
             }
+            val seenFields = mutableSetOf<String>()
             for (fieldName in index.fields) {
+                if (!seenFields.add(fieldName)) {
+                    throw schemaViolation("index '${index.name}' on table '$tableName' has duplicate field '$fieldName'")
+                }
                 val fty =
                     table.fields[fieldName]
                         ?: throw schemaViolation("index '${index.name}' on table '$tableName' references unknown field '$fieldName'")

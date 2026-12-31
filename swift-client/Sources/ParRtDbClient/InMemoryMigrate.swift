@@ -202,6 +202,10 @@ public func validateSchema(_ schema: SchemaDef) throws {
                 "olderThan filter is only allowed in patchByQuery/deleteByQuery filters"
             )
         }
+        for fieldType in table.fields.values {
+            try validateFieldStructure(fieldType)
+        }
+        try rejectDuplicateIndexNames(table, tableName)
         for index in table.indexes ?? [] {
             if index.fields.isEmpty {
                 throw RtDbError(
@@ -252,6 +256,7 @@ public func validateSchema(_ schema: SchemaDef) throws {
                     message: "index '\(index.name)': at most \(limit) fields"
                 )
             }
+            try rejectDuplicateIndexFields(index, tableName)
             for fieldName in index.fields {
                 guard let fieldType = table.fields[fieldName] else {
                     throw RtDbError(
@@ -370,6 +375,55 @@ public func validateSchema(_ schema: SchemaDef) throws {
         // on string, bounds don't cross, and `pattern` compiles. Violations
         // are SCHEMA_VIOLATION naming the field.
         try validateConstraintsTable(table, tableName)
+    }
+}
+
+/// The structure rules of server `schema::validate_field_type`: no `optional`
+/// directly in `optional` and no `union` without variants, at any depth.
+private func validateFieldStructure(_ ty: FieldType) throws {
+    var children: [FieldType] = []
+    switch ty {
+    case let .optional(inner):
+        if case .optional = inner {
+            throw RtDbError(
+                code: .schemaViolation, message: "optional cannot directly wrap another optional"
+            )
+        }
+        children = [inner]
+    case let .union(variants):
+        if variants.isEmpty {
+            throw RtDbError(code: .schemaViolation, message: "union must have at least one variant")
+        }
+        children = variants
+    case let .array(element):
+        children = [element]
+    case let .object(fields):
+        children = Array(fields.values)
+    case let .record(value):
+        children = [value]
+    default:
+        break
+    }
+    try children.forEach(validateFieldStructure)
+}
+
+private func rejectDuplicateIndexNames(_ table: TableDef, _ tableName: String) throws {
+    var seen: Set<String> = []
+    for index in table.indexes ?? [] where !seen.insert(index.name.lowercased()).inserted {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "table '\(tableName)' has duplicate index name '\(index.name)' (case-insensitive)"
+        )
+    }
+}
+
+private func rejectDuplicateIndexFields(_ index: IndexDef, _ tableName: String) throws {
+    var seen: Set<String> = []
+    for fieldName in index.fields where !seen.insert(fieldName).inserted {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "index '\(index.name)' on table '\(tableName)' has duplicate field '\(fieldName)'"
+        )
     }
 }
 

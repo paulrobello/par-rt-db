@@ -20,7 +20,8 @@ use crate::schema::{SchemaDef, SchemaDefExt};
 /// validation rule family needs an entry here (a compile error until the
 /// list names it), a `rule` spelling in the input matrix, and rows whose
 /// outcomes the server computes.
-const RULE_FAMILIES: [&str; 8] = [
+const RULE_FAMILIES: [&str; 9] = [
+    "field-type",
     "index",
     "ttl",
     "updated-at",

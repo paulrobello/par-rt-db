@@ -56,6 +56,75 @@
       }
     },
     {
+      "id": "index-duplicate-name",
+      "rule": "index",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": { "s": { "type": "string" }, "t": { "type": "string" } },
+            "indexes": [
+              { "name": "by_s", "fields": ["s"] },
+              { "name": "BY_S", "fields": ["t"] }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "index-duplicate-field",
+      "rule": "index",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": { "s": { "type": "string" } },
+            "indexes": [{ "name": "by_s", "fields": ["s", "s"] }]
+          }
+        }
+      }
+    },
+    {
+      "id": "field-type-optional-of-optional",
+      "rule": "field-type",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "s": {
+                "type": "optional",
+                "inner": { "type": "optional", "inner": { "type": "string" } }
+              }
+            },
+            "indexes": []
+          }
+        }
+      }
+    },
+    {
+      "id": "field-type-empty-union",
+      "rule": "field-type",
+      "schema": {
+        "tables": {
+          "items": {
+            "fields": {
+              "o": {
+                "type": "object",
+                "fields": {
+                  "a": {
+                    "type": "array",
+                    "element": {
+                      "type": "record",
+                      "value": { "type": "union", "variants": [] }
+                    }
+                  }
+                }
+              }
+            },
+            "indexes": []
+          }
+        }
+      }
+    },
+    {
       "id": "ttl-undeclared-field",
       "rule": "ttl",
       "schema": {

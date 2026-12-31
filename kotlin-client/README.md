@@ -71,7 +71,7 @@ library's own dependencies (kotlinx-serialization, OkHttp when you opt in).
 | `transport` | `HttpTransport`/`WsTransport` interfaces, `JdkTransport` (default) and `OkHttpTransport` (Android). |
 | `ws` | Reactive WebSocket client over `/sync`: `Flow` live-query subscriptions, presence, mutate-over-WS. |
 | `admin` | The `/admin/*` control plane: db lifecycle, schema push, tokens, admin query/mutate, workflows, schedules. |
-| `inmemory` | The in-memory engine — server-identical semantics for tests (schema validation, queries, transactions, presence, subscriptions). |
+| `inmemory` | The in-memory engine — server semantics for tests (schema validation, queries, transactions, presence, subscriptions). Schema validation is a subset: identifier formats, table and field name case collisions, `ownerField`/`collaboratorsField` types, `defaults` and the deeper vector, search-language and `trgm` rules are left to the server. |
 | `corpus` | The wire-corpus runner harness: every semantics case, golden-vector case, and wire section, zero skips (see [`wire-corpus/README.md`](../wire-corpus/README.md) for current counts); the corpus test fails the build on any skip. |
 
 ## Examples
@@ -236,8 +236,9 @@ and `logId`, re-read the data you mirror, then resume with `since = head`.
 
 ### In-memory engine (tests)
 
-`InMemoryClient` mirrors the HTTP/WS usage surface with server-identical
-semantics — no server or database needed:
+`InMemoryClient` mirrors the HTTP/WS usage surface with server
+semantics — no server or database needed (schema-push validation leaves the
+rules listed above to the server):
 A TTL expiry blocked by an `onDelete` restrict child deletes nothing, including
 rows its cascade reached first.
 

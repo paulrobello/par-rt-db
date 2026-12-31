@@ -267,6 +267,36 @@ export function validateFieldTypeKeys(schema: SchemaJson): void {
   }
 }
 
+/** The structure rules of server `schema::validate_field_type`: no `optional`
+ *  directly in `optional` and no `union` without variants, at any depth. */
+function validateFieldStructure(ty: FieldTypeJson): void {
+  switch (ty.type) {
+    case "optional":
+      if (ty.inner.type === "optional") {
+        throw new RtDbError("SCHEMA_VIOLATION", "optional cannot directly wrap another optional");
+      }
+      validateFieldStructure(ty.inner);
+      break;
+    case "union":
+      if (ty.variants.length === 0) {
+        throw new RtDbError("SCHEMA_VIOLATION", "union must have at least one variant");
+      }
+      ty.variants.forEach(validateFieldStructure);
+      break;
+    case "array":
+      validateFieldStructure(ty.element);
+      break;
+    case "object":
+      Object.values(ty.fields).forEach(validateFieldStructure);
+      break;
+    case "record":
+      validateFieldStructure(ty.value);
+      break;
+    default:
+      break;
+  }
+}
+
 /** Push-time schema validation — the TTL, updatedAtField, autoIncrementField,
  *  and index-field rules of server `schema::validate` (`schema::validate_indexes`
  *  + `validate_ttl` + `validate_updated_at` + `validate_auto_increment`),
@@ -289,7 +319,16 @@ export function validateSchema(schema: SchemaJson): void {
         "olderThan filter is only allowed in patchByQuery/deleteByQuery filters",
       );
     }
+    Object.values(table.fields).forEach(validateFieldStructure);
+    const indexNames = new Set<string>();
     for (const index of table.indexes ?? []) {
+      if (indexNames.has(index.name.toLowerCase())) {
+        throw new RtDbError(
+          "SCHEMA_VIOLATION",
+          `table '${tableName}' has duplicate index name '${index.name}' (case-insensitive)`,
+        );
+      }
+      indexNames.add(index.name.toLowerCase());
       if (index.where !== undefined && filterContainsOlderThan(index.where)) {
         throw new RtDbError(
           "BAD_REQUEST",
@@ -327,7 +366,15 @@ export function validateSchema(schema: SchemaJson): void {
       if (index.fields.length > limit) {
         throw new RtDbError("SCHEMA_VIOLATION", `index '${index.name}': at most ${limit} fields`);
       }
+      const seenFields = new Set<string>();
       for (const fieldName of index.fields) {
+        if (seenFields.has(fieldName)) {
+          throw new RtDbError(
+            "SCHEMA_VIOLATION",
+            `index '${index.name}' on table '${tableName}' has duplicate field '${fieldName}'`,
+          );
+        }
+        seenFields.add(fieldName);
         const fieldType = table.fields[fieldName];
         if (!fieldType) {
           throw new RtDbError(

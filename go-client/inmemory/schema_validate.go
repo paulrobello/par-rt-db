@@ -9,6 +9,7 @@ import (
 	"errors"
 	"reflect"
 	"regexp"
+	"strings"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
@@ -377,6 +378,41 @@ func valueExprToJSONValue(v wire.ValueExpr) (wire.JSONValue, error) {
 	return wire.UnmarshalJSON(b)
 }
 
+// validateFieldStructure holds the structure rules of server
+// schema::validate_field_type: no optional directly in optional and no union
+// without variants, at any depth.
+func validateFieldStructure(ty FieldType) error {
+	switch ty.Kind {
+	case "optional":
+		if ty.Inner != nil && ty.Inner.Kind == "optional" {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+				"optional cannot directly wrap another optional")
+		}
+	case "union":
+		if len(ty.Variants) == 0 {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+				"union must have at least one variant")
+		}
+	}
+	// Inner also carries an array's element and a record's value.
+	if ty.Inner != nil {
+		if err := validateFieldStructure(*ty.Inner); err != nil {
+			return err
+		}
+	}
+	for _, v := range ty.Variants {
+		if err := validateFieldStructure(v); err != nil {
+			return err
+		}
+	}
+	for _, v := range ty.Fields {
+		if err := validateFieldStructure(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateSchema is the push-time schema validation — the TTL,
 // updatedAtField, autoIncrementField, and index-field rules of server
 // schema::validate. Deliberately a subset (identifier formats,
@@ -390,7 +426,18 @@ func validateSchema(schema *SchemaDef) error {
 				return err
 			}
 		}
+		for _, fty := range table.Fields {
+			if err := validateFieldStructure(fty); err != nil {
+				return err
+			}
+		}
+		indexNames := map[string]bool{}
 		for _, index := range table.Indexes {
+			if indexNames[strings.ToLower(index.Name)] {
+				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+					"table '"+tableName+"' has duplicate index name '"+index.Name+"' (case-insensitive)")
+			}
+			indexNames[strings.ToLower(index.Name)] = true
 			if len(index.Fields) == 0 {
 				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
 					"index '"+index.Name+"' on table '"+tableName+"' has no fields")
@@ -430,7 +477,13 @@ func validateSchema(schema *SchemaDef) error {
 				return rtdberrors.New(rtdberrors.CodeSchemaViolation,
 					"index '"+index.Name+"': at most "+formatI64(int64(limit))+" fields")
 			}
+			seenFields := map[string]bool{}
 			for _, fieldName := range index.Fields {
+				if seenFields[fieldName] {
+					return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+						"index '"+index.Name+"' on table '"+tableName+"' has duplicate field '"+fieldName+"'")
+				}
+				seenFields[fieldName] = true
 				fty, declared := table.Fields[fieldName]
 				if !declared {
 					return rtdberrors.New(rtdberrors.CodeSchemaViolation,
