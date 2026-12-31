@@ -586,8 +586,7 @@ function executeUnprojected(
   rowsFor: (table: string) => Map<string, StoredRow>,
 ): unknown {
   const eq = q.eq ?? [];
-  const hasRange =
-    q.gt != null || q.gte != null || q.lt != null || q.lte != null;
+  const hasRange = q.gt != null || q.gte != null || q.lt != null || q.lte != null;
 
   if (q.get !== undefined) {
     return executeGetTerminal(q, eq, hasRange, rowsFor);
@@ -742,11 +741,9 @@ function prepareScan(
   }
 
   const gt = q.gt != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.gt) : null;
-  const gte =
-    q.gte != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.gte) : null;
+  const gte = q.gte != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.gte) : null;
   const lt = q.lt != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.lt) : null;
-  const lte =
-    q.lte != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.lte) : null;
+  const lte = q.lte != null && rangeField ? coerceIndexValue(tableDef, rangeField, q.lte) : null;
 
   // Validate the filter against the table def once (mirrors server compile_filter).
   if (q.filter) {
