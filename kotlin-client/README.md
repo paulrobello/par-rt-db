@@ -234,6 +234,13 @@ ws.watchChanges(tables = listOf("tasks")).collect { batch -> ingest(batch) }
 To resync after `CURSOR_EXPIRED`, request a page without `since`, keep its `head`
 and `logId`, re-read the data you mirror, then resume with `since = head`.
 
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
+
+A change-feed frame with no ops can arrive at any time; its head is a safe
+resume cursor.
+
 ### In-memory engine (tests)
 
 `InMemoryClient` mirrors the HTTP/WS usage surface with server

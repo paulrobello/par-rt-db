@@ -689,6 +689,10 @@ function Cursors({ roomId }: { roomId: string }) {
 // updatePresence({ x: 120, y: 40, typing: true }) broadcasts on the next flush.
 ```
 
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
+
 Outside React, `presence(room, state, onUpdate, onError)` reports every
 `presenceErr` to `onError`. Before the first snapshot it may mean the join was
 refused, or only that an update sent right behind it was: a snapshot that still

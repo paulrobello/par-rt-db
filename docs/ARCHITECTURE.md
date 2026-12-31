@@ -508,14 +508,18 @@ expired row runs `delete_row_cascade` in its own transaction, with its own
 10,000-row budget. The arm commits on success **and on over-budget**, and rolls
 back on any other error (RT-624). The asymmetry is deliberate. An over-budget
 cascade that rolled back would fail the same way on every sweep, so it keeps its
-progress and converges; a `restrict` child does not go away by itself, so
+progress and converges (except a single chain deeper than the budget, which
+deletes nothing and never expires); a `restrict` child does not go away by itself, so
 keeping progress would delete the siblings of a row that never expires.
 Readers of an over-budget row therefore see it still present, with part of its
 subtree already deleted or nulled, until later sweeps finish; those partial
 writes reach subscriptions and the change feed like any other committed expiry.
 A restricted row and its subtree stay unchanged. See
 [TTL expiry and `onDelete` cascades](../README.md#ttl-expiry-and-ondelete-cascades)
-for the two cases combined and for batch starvation.
+for the two cases combined. A full batch leaves a per-table cursor, so the next
+sweep selects after it and rows held by a `restrict` child cannot starve the
+rest of the table. The cursor lives in committer task state and resets when the
+committer restarts.
 
 ## Data pipeline
 
@@ -816,7 +820,7 @@ credential revoked after the handshake keeps receiving fan-out, because the
 presence `Session` deliberately carries no credential (the wire `AuthedUser`
 strips it) so neither fan-out path can re-validate. The WS handler therefore
 registers every authed connection with a process-wide liveness registry, and
-the presence flush task sweeps it every 5 s: a connection whose
+a task of its own sweeps it every 5 s: a connection whose
 `authorize_op` now fails has its outbound close flag set and is evicted
 (`remove_conn`), which tears down its subscriptions and presence sessions for
 every watcher. The bound on receive-after-revoke is the sweep interval; the
@@ -895,19 +899,24 @@ That single-backend coupling is what makes the guarantee structural rather than
 procedural:
 
 - No other replica can acquire the lock mid-flight. ARC-001 closes the one
-  residual hole — a Postgres session advisory lock does not survive a backend
-  replacement, so the lease pool's `after_connect` hook re-asserts
-  `pg_try_advisory_lock` on every reconnect and flips a `lease_lost` flag when
-  the lock comes back already held by someone else — and the committer
-  re-verifies the lease at the start of every write turn, demoting itself to a
-  shadow instead of writing on a possibly-lost lease. There is no fencing
-  token to get wrong; there is a flag and a per-turn check.
+  residual hole (a Postgres session advisory lock does not survive a backend
+  replacement): the committer re-verifies the lease at the start of every write
+  turn and demotes itself to a shadow instead of writing on a lost lease. There
+  is no fencing token to get wrong; there is a flag and a per-turn check.
 - An owner's death (`kill -9`, container stop, a partition that drops the
   session) ends the backend's session, which releases the advisory lock.
-  Failover is the next replica's ordinary acquire path; there is no separate
-  recovery routine.
+  Every session that holds an advisory lock sets TCP keepalives (idle 10 s,
+  interval 5 s, 3 probes) and `tcp_user_timeout` 25 s, so Postgres ends the
+  session of a lost host after about 25 s. Failover is the next replica's
+  ordinary acquire path; there is no separate recovery routine.
 - A failed acquire holds nothing: the connection returns to its pool and is
   closed with it.
+
+The write-set listener only decodes notifications and merges each write set into
+a pending slot per database; one worker per database with work runs the fan-out,
+so a slow database does not delay another. A merge that would narrow a
+whole-table invalidation, or that passes 10,000 docs or ops, becomes a full
+re-run of that database.
 
 A replica that does not hold the lease runs a **shadow** committer for that
 database. A shadow serves reads, live subscriptions, and presence normally. It
@@ -931,9 +940,8 @@ sound:
   backend — contention there deadlocks a `max_connections(1)` pool and blocks
   failover. The pollers (scheduler, mutation-log cleanup, reaper, quota
   warmer) likewise run on the main pool, never the lease pool, for the same
-  reason; a poller connection that reconnects and wins the advisory lock back
-  through the `after_connect` hook would otherwise permanently block
-  failover.
+  reason: on the lease pool they would compete with the committer for its one
+  connection.
 
 #### Shutdown after a lease loss
 
@@ -1257,6 +1265,11 @@ such a job or run answers `READ_ONLY` and keeps the guest, and a job claimed jus
 before the hand-over may fire once more as the old user. An open `/sync` socket
 re-reads its session before every frame that authorizes and on every ping tick,
 and rebinds its subscriptions and presence members to the new user.
+The per-database pass runs again after the session re-point and before the guest
+delete, and copies the guest's live idempotency keys to the target user. A guest
+write still waiting when its session is re-pointed answers `OVERLOADED` so the
+client retries. A file upload, or a separate schedule or workflow request, in
+flight across the second pass is not covered.
 Soft-deleted rows are restamped but not published or logged (RT-617). `POST /admin/merge-users` (typed
 confirm, 404 on a missing anon row) runs the merge synchronously as the
 operator escape hatch; `rtdb_merge_docs_total` counts restamped docs. The
@@ -1389,8 +1402,9 @@ an upload's first staged chunk) removes the rows a crash left, from uploads whos
 newest chunk is older than 15 minutes (a live upload refreshes its newest chunk
 when 5 minutes pass without staging one). A body that sends nothing for 60 seconds is abandoned. Downloads of
 chunked blobs read one chunk per statement, so a slow client holds no
-connection; a send stalled for 60 seconds, or a blob deleted mid-download,
-aborts the response (RT-615).
+connection. A chunk is read only when the response asks for it; a socket write
+that stalls for 60 seconds closes the connection, and a blob deleted
+mid-download aborts the response (RT-615).
 
 Dedup is a lookup per (sha256, owner) under the exclusive quiesce key, served
 by a non-unique index: an account merge can leave two blobs with the same pair,
@@ -1569,7 +1583,12 @@ membership for a room on `rtdb_presence` at a configured cadence. A full
 snapshot rather than a delta, because a snapshot is idempotent and needs no
 reconciliation, and rooms are capped small enough for it to stay cheap. A
 snapshot of 7500 bytes or more is split into parts sent by one statement, and the
-listener ingests only a complete message.
+listener ingests only a complete message. Each snapshot carries a per-process
+sequence number taken under the room shard lock, and a replica ignores one older
+than what it holds. A separate beat task republishes rooms, up to 256 per
+`pg_notify` statement, and publishes TTL expiries. The members-per-room limit
+counts the members connected to one replica, so a room can hold that many per
+replica and all of them are broadcast.
 
 Client-facing broadcasts are incremental for connections that negotiated
 protocol version 3 or newer: after a connection's first full `PresenceSnapshot`
