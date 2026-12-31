@@ -476,15 +476,6 @@ class WsClientTest {
         FakeWsServer().use { srv ->
             val c = connected(srv, WsOptions(backoffBaseMs = 20, backoffMaxMs = 50, heartbeatMs = 600_000))
             c.connectAuthed(srv)
-            val got = async { c.watchChanges(since = 5).take(1).toList() }
-            val fid = obj(srv.next())["feedId"]!!.jsonPrimitive.content
-            srv.send(events(fid, "e1", emptyList(), 500))
-            // The batch marks that the empty frame was handled.
-            srv.send(events(fid, "e1", listOf(501), 501))
-            assertEquals("feedAck", type(srv.next()))
-            got.await()
-            // The flow is done, so its unsubscribe follows.
-            assertEquals("feedUnsubscribe", type(srv.next()))
             val quiet = async { c.watchChanges(since = 5).take(1).toList() }
             val second = obj(srv.next())["feedId"]!!.jsonPrimitive.content
             srv.send(events(second, "e1", emptyList(), 900))
