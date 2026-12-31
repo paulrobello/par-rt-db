@@ -1,0 +1,58 @@
+{
+  "name": "migrate-change-type-computed-default-rejected",
+  "$comment": "r3-sql-schema-13: a computed field takes no changeType default.",
+  "schema": {
+    "tables": {
+      "items": {
+        "fields": {
+          "a": {
+            "type": "string"
+          },
+          "c": {
+            "type": "optional",
+            "inner": {
+              "type": "string"
+            }
+          }
+        },
+        "indexes": [],
+        "computed": {
+          "c": {
+            "op": "field",
+            "field": "a"
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "a": "4"
+    }
+  ],
+  "op": {
+    "migrate": {
+      "directives": [
+        {
+          "op": "changeType",
+          "table": "items",
+          "field": "c",
+          "to": {
+            "type": "optional",
+            "inner": {
+              "type": "int64"
+            }
+          },
+          "cast": "toInt64",
+          "default": "4"
+        }
+      ],
+      "dryRun": false
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_REQUEST"
+    }
+  }
+}

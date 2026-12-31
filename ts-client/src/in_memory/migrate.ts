@@ -24,7 +24,7 @@ import type {
   TableJson,
   ValueExprJson,
 } from "../protocol.js";
-import { checkConstraintsForField, validateValue } from "./doc_stamp.js";
+import { checkConstraintsForField, stampComputed, validateValue } from "./doc_stamp.js";
 import type { StoredRow } from "./store.js";
 import {
   clone,
@@ -784,6 +784,7 @@ function valueExprReferencesField(expr: ValueExprJson, field: string): boolean {
 export interface MigrationStore {
   tables: Map<string, Map<string, StoredRow>>;
   rowsFor(table: string): Map<string, StoredRow>;
+  now(): number;
 }
 
 type RenameFieldDirective = Extract<DirectiveJson, { op: "renameField" }>;
@@ -1052,6 +1053,14 @@ function applyChangeTypeDirective(
       `changeType for ${d.table}.${d.field} requires an optional target for an optional source`,
     );
   }
+  // A computed field holds what its expression gives, never a supplied value.
+  const expr = Object.hasOwn(t.computed ?? {}, d.field) ? t.computed?.[d.field] : undefined;
+  if (expr !== undefined && d.default != null) {
+    throw new RtDbError(
+      "BAD_REQUEST",
+      `changeType default for computed field '${d.table}.${d.field}' is not allowed`,
+    );
+  }
   if (!castValidFor(d.cast, oldTy.type === "optional" ? oldTy.inner : oldTy)) {
     throw new RtDbError("BAD_REQUEST", `cast ${d.cast} is not valid for ${d.table}.${d.field}`);
   }
@@ -1086,6 +1095,18 @@ function applyChangeTypeDirective(
     }
     checkConstraintsForField(t, d.field, next);
     row.doc[d.field] = next;
+    if (expr !== undefined) {
+      row.doc = stampComputed({ ...t, computed: { [d.field]: expr } }, row.doc, store.now());
+      const fits = Object.hasOwn(row.doc, d.field)
+        ? validateValue(d.to, row.doc[d.field])
+        : d.to.type === "optional";
+      if (!fits) {
+        throw new RtDbError(
+          "BAD_REQUEST",
+          `computed field '${d.table}.${d.field}' does not fit its new type in ${row.id}`,
+        );
+      }
+    }
   }
   return { report: { op: "changeType", affectedRows: affected }, table: d.table };
 }

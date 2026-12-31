@@ -542,6 +542,7 @@ export class InMemoryRtDbClient {
         const { report, table } = applyMigrationDirective(planned, d, {
           tables: this.tables,
           rowsFor: (t) => this.rowsFor(t),
+          now: () => this.now(),
         });
         reports.push(report);
         if (table) touched.add(table);

@@ -1048,6 +1048,8 @@ func coerceValue(_ cast: Cast, _ value: JSONValue) -> JSONValue? {
 /// handle speaks in operations instead.
 protocol MigrationStore: AnyObject {
     func rowsFor(_ table: String) -> [String: StoredRow]
+    /// The engine clock, for a computed field stamped again.
+    var nowFn: @Sendable () -> Int64 { get }
     /// Move one table's rows to a new key (renameTable).
     func moveTableRows(from: String, to: String)
     /// Drop one table's rows entirely (dropTable).
@@ -1346,6 +1348,7 @@ private func applyChangeTypeDirective(
         }
         source = inner
     }
+    try rejectComputedDefault(planned.tables[table], table, field, defaultValue)
     guard castValidFor(cast, source) else {
         throw RtDbError(
             code: .badRequest, message: "cast \(cast.rawValue) is not valid for \(table).\(field)"
@@ -1385,11 +1388,49 @@ private func applyChangeTypeDirective(
             try checkConstraintsForField(def, field, next)
         }
         row.doc[field] = next
+        if let def = planned.tables[table] {
+            row.doc = try restampComputed(def, table, field, row, store.nowFn())
+        }
     }
     return (DirectiveReport(op: "changeType", affectedRows: affected), table)
 }
 
 // swiftlint:enable function_parameter_count function_body_length
+
+private func rejectComputedDefault(
+    _ def: TableDef?, _ table: String, _ field: String, _ defaultValue: JSONValue?
+) throws {
+    // A computed field holds what its expression gives, never a supplied value.
+    guard def?.computed[field] != nil, let defaultValue, defaultValue != .null else { return }
+    throw RtDbError(
+        code: .badRequest,
+        message: "changeType default for computed field '\(table).\(field)' is not allowed"
+    )
+}
+
+/// `row.doc` with a computed `field` stamped again, which must fit its type.
+private func restampComputed(
+    _ def: TableDef, _ table: String, _ field: String, _ row: StoredRow, _ now: Int64
+) throws -> [String: JSONValue] {
+    guard let expr = def.computed[field], let type = def.fields[field] else { return row.doc }
+    var only = def
+    only.computed = [field: expr]
+    let doc = try stampComputed(only, row.doc, now)
+    let fits: Bool = if let value = doc[field] {
+        validateValue(type, value)
+    } else if case .optional = type {
+        true
+    } else {
+        false
+    }
+    guard fits else {
+        throw RtDbError(
+            code: .badRequest,
+            message: "computed field '\(table).\(field)' does not fit its new type in \(row.id)"
+        )
+    }
+    return doc
+}
 
 private func checkRetypedFieldFits(_ def: TableDef?, _ table: String, _ field: String) throws {
     guard let def else { return }

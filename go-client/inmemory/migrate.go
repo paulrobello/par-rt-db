@@ -667,6 +667,12 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 		}
 		source = *oldTy.Inner
 	}
+	// A computed field holds what its expression gives, never a supplied value.
+	expr, computed := td.Computed[t.Field]
+	if _, null := t.Default.(wire.Null); computed && t.Default != nil && !null {
+		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+			"changeType default for computed field '"+t.Table+"."+t.Field+"' is not allowed")
+	}
 	if !castValidFor(t.Cast, source) {
 		return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
 			"cast "+string(t.Cast)+" is not valid for "+t.Table+"."+t.Field)
@@ -722,6 +728,20 @@ func applyChangeType(s *Store, planned **SchemaDef, t admin.DirectiveChangeType)
 			return admin.DirectiveReport{}, "", err
 		}
 		row.Doc[t.Field] = next
+		if computed {
+			only := *td
+			only.Computed = map[string]wire.ValueExpr{t.Field: expr}
+			stamped, err := stampComputed(&only, row.Doc, s.now())
+			if err != nil {
+				return admin.DirectiveReport{}, "", err
+			}
+			row.Doc = stamped
+			value, present := stamped[t.Field]
+			if fits := present && validateValue(*newTy, value) || !present && newTy.Kind == "optional"; !fits {
+				return admin.DirectiveReport{}, "", rtdberrors.New(rtdberrors.CodeBadRequest,
+					"computed field '"+t.Table+"."+t.Field+"' does not fit its new type in "+row.ID)
+			}
+		}
 	}
 	return admin.DirectiveReport{Op: "changeType", AffectedRows: affected}, t.Table, nil
 }

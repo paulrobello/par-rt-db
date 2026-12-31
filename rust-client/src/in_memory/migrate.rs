@@ -252,6 +252,14 @@ impl InMemoryRtDbClient {
                 ),
             ));
         }
+        // A computed field holds what its expression gives, never a supplied value.
+        let computed = t.computed.contains_key(field);
+        if computed && default.is_some_and(|d| !d.is_null()) {
+            return Err(RtDbError::new(
+                ErrorCode::BadRequest,
+                format!("changeType default for computed field '{table}.{field}' is not allowed"),
+            ));
+        }
         if !cast_valid_for(*cast, super::validate::strip_optional(old_ty)) {
             return Err(RtDbError::new(
                 ErrorCode::BadRequest,
@@ -279,6 +287,12 @@ impl InMemoryRtDbClient {
         check_authorize_fits(t, table, field)?;
         let field_owned = field.to_string();
         let mut affected = 0i64;
+        let now = (self.now)();
+        let restamp = computed.then(|| {
+            let mut only = t.clone();
+            only.computed.retain(|name, _| name == field);
+            only
+        });
         for ((tname, _), row) in self.docs.iter_mut() {
             if tname != table {
                 continue;
@@ -302,6 +316,22 @@ impl InMemoryRtDbClient {
             };
             super::validate::check_constraints_for_field(t, field, &new_val)?;
             obj.insert(field_owned.clone(), new_val);
+            if let Some(only) = &restamp {
+                *obj = stamp_computed(only, std::mem::take(obj), now)?;
+                let fits = match obj.get(&field_owned) {
+                    Some(v) => validate_value(to, v),
+                    None => matches!(to, FieldType::Optional { .. }),
+                };
+                if !fits {
+                    return Err(RtDbError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "computed field '{table}.{field}' does not fit its new type in {}",
+                            row.id
+                        ),
+                    ));
+                }
+            }
         }
         Ok((
             DirectiveReport {

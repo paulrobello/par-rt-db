@@ -44,6 +44,7 @@ from ..schema import (
 from ..value_expr import ValueExpr
 from ..wire import FilterExpr
 from .value_expr import (
+    _stamp_computed,
     _validate_computed,
     to_text,
     walk_filter_expr_fields,
@@ -872,6 +873,13 @@ class _MigrateEngine(_Core):
                 f"changeType for {d.table}.{d.field} requires an optional target "
                 "for an optional source",
             )
+        # A computed field holds what its expression gives, never a supplied value.
+        computed = d.field in t.computed
+        if computed and d.default is not None:
+            raise RtDbError(
+                ErrorCode.BAD_REQUEST,
+                f"changeType default for computed field '{d.table}.{d.field}' is not allowed",
+            )
         source_ty = old_ty.inner if isinstance(old_ty, _FOptional) else old_ty
         if not _cast_valid_for(d.cast, source_ty):
             raise RtDbError(
@@ -898,6 +906,9 @@ class _MigrateEngine(_Core):
         _check_predicates_fit(t, d.table, d.field)
         _check_authorize_fits(t, d.table, d.field)
         affected = 0
+        restamp = (
+            t.model_copy(update={"computed": {d.field: t.computed[d.field]}}) if computed else None
+        )
         for (tname, row_id), row in self._docs.items():
             if tname != d.table:
                 continue
@@ -916,6 +927,19 @@ class _MigrateEngine(_Core):
                 )
             _check_constraints_for_field(t, d.field, new_val)
             row.doc[d.field] = new_val
+            if restamp is not None:
+                row.doc = _stamp_computed(restamp, row.doc, self._now())
+                fits = (
+                    validate_value(d.to, row.doc[d.field])
+                    if d.field in row.doc
+                    else isinstance(d.to, _FOptional)
+                )
+                if not fits:
+                    raise RtDbError(
+                        ErrorCode.BAD_REQUEST,
+                        f"computed field '{d.table}.{d.field}' does not fit its new type"
+                        f" in {row_id}",
+                    )
         return DirectiveReport(op="changeType", affected_rows=affected)
 
     def _apply_drop_field_directive(
