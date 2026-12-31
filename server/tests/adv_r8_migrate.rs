@@ -1221,3 +1221,36 @@ async fn restore_dropping_a_table_logs_one_delete_per_live_row() {
         deletes("gone", &[&mine])
     );
 }
+
+// ---- r3-sql-schema-09: changeType to int64 takes a whole float -------------
+
+#[tokio::test]
+async fn change_type_to_int64_keeps_whole_floats() {
+    let h = H::new(json!({ "t": { "fields": {
+        "n": { "type": "number" }, "k": { "type": "string" } } } }))
+    .await;
+    for (k, n) in [
+        ("int", json!(5)),
+        ("float", json!(7.0)),
+        ("exp", json!(1e3)),
+    ] {
+        h.insert("t", json!({ "k": k, "n": n })).await;
+    }
+    h.migrate(json!([{ "op": "changeType", "table": "t", "field": "n",
+        "to": { "type": "int64" }, "cast": "toInt64" }]))
+        .await;
+    let mut got: Vec<(String, String)> = h
+        .query(json!({ "table": "t" }))
+        .await
+        .iter()
+        .map(|d| {
+            (
+                d["k"].as_str().expect("k").to_string(),
+                d["n"].as_str().expect("int64").to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    let want = [("exp", "1000"), ("float", "7"), ("int", "5")];
+    assert_eq!(got, want.map(|(k, n)| (k.to_string(), n.to_string())));
+}

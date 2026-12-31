@@ -908,6 +908,23 @@ fn coerce_value_emits_target_forms() {
     // A float-valued JSON number with a fractional part does not fit i64.
     assert!(coerce_value(Cast::ToInt64, &json!(456.5)).is_none());
     assert!(coerce_value(Cast::ToInt64, &json!("not-an-int")).is_none());
+    // A whole number coerces however it is spelled (r3-sql-schema-09).
+    for (stored, expected) in [
+        (json!(7.0), "7"),
+        (json!(1e3), "1000"),
+        (json!(-0.0), "0"),
+        (json!(9_007_199_254_740_994.0), "9007199254740994"),
+        (json!(-9_223_372_036_854_775_808.0), "-9223372036854775808"),
+    ] {
+        assert_eq!(
+            coerce_value(Cast::ToInt64, &stored),
+            Some(json!(expected)),
+            "{stored}"
+        );
+    }
+    for stored in [json!(2.5), json!(1e19), json!(9_223_372_036_854_775_808.0)] {
+        assert_eq!(coerce_value(Cast::ToInt64, &stored), None, "{stored}");
+    }
     // ToString / ToBoolean round out the matrix.
     assert_eq!(coerce_value(Cast::ToString, &json!(42)), Some(json!("42")));
     assert_eq!(
