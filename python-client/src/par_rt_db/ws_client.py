@@ -356,11 +356,12 @@ class RtDbClient:
         self._send_lock = asyncio.Lock()
         self._ws: Connection | None = None
         self._last_pong = 0.0
+        #: The code calls fail with when the server rejects the credential.
+        self._rejection = ErrorCode.UNAUTHORIZED
         #: Jobs waiting for the rate window: the post-auth replay, or live
         #: frames once the window filled, plus everything asked for behind
         #: them; ``None`` once drained. A job returns its frame, or ``None``
         #: when there is no longer anything to send.
-        self._rejection = ErrorCode.UNAUTHORIZED
         self._replay: collections.deque[Callable[[], str | None]] | None = None
         self._queued = asyncio.Event()  # wakes the drain task
         #: Live frames cleared to send that are not yet stamped in ``_sent_at``.
