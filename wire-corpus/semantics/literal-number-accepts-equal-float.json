@@ -1,0 +1,15 @@
+{
+  "name": "literal-number-accepts-equal-float",
+  "$comment": "Numbers compare by value in a literal field: literal 5 accepts 5.0.",
+  "schema": {
+    "tables": {
+      "tasks": {
+        "fields": { "level": { "type": "literal", "value": 5 } },
+        "indexes": []
+      }
+    }
+  },
+  "seed": [{ "level": 5.0 }],
+  "op": { "query": { "table": "tasks", "count": true } },
+  "expect": 1
+}

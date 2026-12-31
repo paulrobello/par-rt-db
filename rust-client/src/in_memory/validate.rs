@@ -85,7 +85,13 @@ pub fn validate_value(ty: &FieldType, value: &Value) -> bool {
         FieldType::Boolean => value.is_boolean(),
         FieldType::Null => value.is_null(),
         FieldType::Id { .. } => is_hex_id(value),
-        FieldType::Literal { value: lit } => value == lit,
+        // Numbers compare by value: literal 5 accepts 5.0, as on the server.
+        FieldType::Literal { value: lit } => match (value, lit) {
+            (Value::Number(a), Value::Number(b)) => {
+                par_rt_db_core::engine::cmp_numbers(a, b) == Some(std::cmp::Ordering::Equal)
+            }
+            _ => value == lit,
+        },
         FieldType::Optional { inner } => value.is_null() || validate_value(inner, value),
         FieldType::Union { variants } => variants.iter().any(|v| validate_value(v, value)),
         FieldType::Array { element } => value
