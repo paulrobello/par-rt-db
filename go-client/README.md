@@ -37,7 +37,7 @@ way).
 | `httpclient` | One-shot HTTP: typed `Query[T]`/`QueryRaw`, `Mutate` (+ retry helper), `AuthMe`, schedules, storage upload/download/delete, and the exported `Call`/`RawCall` seams. |
 | `wsclient` | Reactive WebSocket client over `/sync`: live-query subscriptions with snapshot channels, presence, mutate-over-WS, reconnect/backoff/dedupe. A redial rejected with `UNAUTHORIZED`/`FORBIDDEN` is terminal: subscriptions and feeds end with that error and you build a new client. Any other `authErr` code is retried with backoff. |
 | `admin` | The `/admin/*` control plane: db lifecycle, schema push/preview, tokens, sessions, webhooks, backups, ops feed, admin query/mutate, workflows, schedules, storage, anonymous access. |
-| `inmemory` | The in-memory engine (`inmemory.Client`) — a similar API to httpclient/wsclient (method names differ; there is no shared interface) with server-identical semantics for tests (schema validation, queries, transactions, migrate, scheduler, presence, subscriptions). |
+| `inmemory` | The in-memory engine (`inmemory.Client`) — a similar API to httpclient/wsclient (method names differ; there is no shared interface) with server semantics for tests (schema validation, queries, transactions, migrate, scheduler, presence, subscriptions). |
 | `optimistic` | Optimistic-update layer: compose over any `MutationApplier` (httpclient or wsclient) with `optimistic.New`; the wsclient composition is manual (no wsclient option yet). `Value(query)` reads the overlaid result while `Apply` is in flight and otherwise the last `Observe`d one; feed `Observe` from every `queryUpdate`. |
 | `internal/corpus` | The wire-corpus semantics runner harness (internal; drives the engine in the repo's corpus tests). |
 
@@ -194,6 +194,13 @@ for snap := range sub.Updates() {
 	fmt.Println(snap.Kind, snap.Value)
 }
 ```
+
+A presence state set with a ttl keeps what is left of it across a re-join: the
+client joins with null and sends the state again with the remaining ttl. After
+the ttl the state becomes null and the member stays.
+
+A change-feed frame with no ops can arrive at any time; its head is a safe
+resume cursor, and it is not passed to the consumer.
 
 Identical queries share one server subscription, but each `Subscribe` returns
 its own handle and channel, starting with the current snapshot. Channels close

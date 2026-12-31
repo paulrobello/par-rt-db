@@ -300,8 +300,8 @@ JSON request bodies over the 2 MiB cap answer `413 PAYLOAD_TOO_LARGE` naming the
 | Method & path | Auth | Description |
 | --- | --- | --- |
 | `GET /api/storage/{db}` | Bearer token | Lists the db's files, newest-first, paged: optional `?limit=N` (default 1000, ceiling 1000) and `?offset=M` (default 0) → `{ files: [{ id, sha256, size, contentType?, creationTime }] }`; invalid values are 400s. Per-file visibility follows the serve/metadata owner semantics (SEC-118): rows the caller could not fetch via `/metadata` are excluded from the listing, not an error, and `ownerId` never appears on the wire. Lets a database-scoped token sweep its own orphans without the instance admin key. An **owner-scoped** token (PA-008) lists only its scope's blobs. Hidden files are skipped before paging, so they neither shorten a page nor shift `offset`. |
-| `POST /api/storage/{db}` | Bearer token | Upload: raw body + `Content-Type` → `{ id, sha256, size, contentType }`, where `contentType` is the stored row's: a same-owner dedup hit returns the first upload's type and stores nothing new, and is never charged against `RTDB_MAX_STORAGE_BYTES_PER_DB`. The blob belongs to the uploader: the user, the machine token (`machine:{token_id}`), or for an owner-scoped token its `owner`, so a re-minted token of the same owner still reaches it. Enforces `RTDB_MAX_FILE_SIZE` (enforced while streaming; a body over the limit is `413 PAYLOAD_TOO_LARGE`). A body that sends nothing for 60 seconds is abandoned (`400`). Quiesce and the storage cap are checked again when the body completes, so an upload that was admitted can still answer `READ_ONLY` or `QUOTA_EXCEEDED`. |
-| `GET /storage/{id}` | **none** | **Unauthenticated public serve** — anyone with the opaque uuid-v7 URL fetches it (Convex parity; revoke by delete). The single unauthenticated route. `Cache-Control: public, max-age=31536000, immutable`; a request under a signature (`?exp=&sig=`) is answered `public, max-age=<seconds left on the signature>`, so a cache drops it at `exp`. |
+| `POST /api/storage/{db}` | Bearer token | Upload: raw body + `Content-Type` → `{ id, sha256, size, contentType }`, where `contentType` is the stored row's: a same-owner dedup hit returns the first upload's type and stores nothing new, and is never charged against `RTDB_MAX_STORAGE_BYTES_PER_DB`. The blob belongs to the uploader: the user, the machine token (`machine:{token_id}`), or for an owner-scoped token its `owner`, so a re-minted token of the same owner still reaches it. Enforces `RTDB_MAX_FILE_SIZE` (enforced while streaming; a body over the limit is `413 PAYLOAD_TOO_LARGE`). A body that sends nothing for 60 seconds is abandoned (`400`). A `Content-Type` longer than 1024 bytes is `400 BAD_REQUEST`. Quiesce and the storage cap are checked again when the body completes, so an upload that was admitted can still answer `READ_ONLY` or `QUOTA_EXCEEDED`. |
+| `GET /storage/{id}` | **none** | **Unauthenticated public serve** — anyone with the opaque uuid-v7 URL fetches it (Convex parity; revoke by delete). `Cache-Control: public, max-age=31536000, immutable`; a request under a signature (`?exp=&sig=`) is answered `public, max-age=<seconds left on the signature>`, so a cache drops it at `exp`. |
 | `GET /api/storage/{db}/{id}` | Bearer token | Authed, caller-db-scoped serve. `Cache-Control: private, max-age=60`: a shared cache never stores it, so a cached copy cannot outlive the token by more than a minute. An owner-scoped token reads only blobs owned by its scope or uploaded under its own token id. Every other blob, unowned ones included, is `403`; the metadata, signed-URL, share-grant and `DELETE` routes apply the same rule. |
 | `DELETE /api/storage/{db}/{id}` | Bearer token | Deletes a blob (idempotent; revokes the public URL). **Principal-scoped**: a machine token deletes only blobs it uploaded (`machine:{token_id}` owner stamp) and an OAuth user only its own; reads stay db-open for machine-owned blobs (consumer references survive token churn), and `None`-owner legacy rows stay deletable by any db-scoped principal. Consumer rule: never split uploader and sweeper across tokens — run uploads and cleanup under one token, or use the admin `DELETE /admin/db/{db}/storage/{id}` route (admin bypasses per-row ownership). |
 | `GET /api/storage/{db}/{id}/metadata` | Bearer token | `{ id, sha256, size, contentType?, creationTime }`. |
@@ -365,7 +365,7 @@ curl -s -X DELETE "$RTDB_URL/api/db/mydb/share-grants/<64-hex>" -H "Authorizatio
 | `POST /admin/create-db` | Bearer admin key | Creates a new database. Returns `{ ok, creationId }` — a stable identity minted at creation and never reused for a recreated name (also exposed as `creationId` on `GET /admin/dbs/{db}/stats`). If the database already exists, returns `409 CONFLICT`. |
 | `POST /admin/delete-db` | Bearer admin key | Deletes a database. Body `{ name, confirm, expectedCreationId? }` where `confirm` must equal the db name (typed guard). When `expectedCreationId` is given and differs from the db's current `creationId` (it was deleted and recreated), fails `CONFLICT` and deletes nothing; the check runs under the same row lock as the drop, so it is race-free. Retires the per-db committer/scheduler/reaper tasks cleanly. |
 | `POST /admin/clone-db` | Bearer admin key | Clones an existing database's schema and documents into a new db name (ids, `createdAt` and `version` preserved; storage blobs and scheduled jobs are not copied). Held to the per-db table and storage caps: a source that would put the clone over either is `507 QUOTA_EXCEEDED`, and the destination is left as an empty database to delete. |
-| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database, unless there is nothing to apply. A push that adds or changes `authorize`, or changes a field type of a table with `authorize`, is refused with `BAD_REQUEST` naming the table when the rule cannot compile against the field types. |
+| `POST /admin/push-schema` | Bearer admin key | Applies additive schema DDL to a database. Unknown keys in any schema container return `400 BAD_REQUEST`. `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database, unless there is nothing to apply. A push that adds or changes `authorize`, or changes a field type or an index of a table with `authorize`, is refused with `BAD_REQUEST` naming the table when the rule cannot compile against the field types. A rule that already failed to compile does not block a push that changes only indexes. |
 | `POST /admin/db/{db}/schema/preview` | Bearer admin key | Previews the DDL a `push-schema` would run, without applying. |
 | `POST /admin/db/{db}/migrate` | Bearer admin key | Runs an ordered `Directive` list (rename/coerce/remove/default-backfill) transactionally inside the committer; live queries, op feed, audit, and webhooks all fire. See [Schema migration](#schema-migration). `409 READ_ONLY` on a [quiesced](#per-database-quiescence-cutover) database (a `dryRun` migrate and a no-op push still answer). |
 | `GET /admin/dbs` | Bearer admin key | Lists all databases. |
@@ -398,7 +398,7 @@ the op feed, audit, and webhooks all fire under the same single-writer
 invariant as `handle_mutate`. `renameTable` rewrites machine-token table allowlists and [insert rules](#insert-rules) from the old name to the new one, and `renameField` carries a rule's `field` along. `dropTable` removes the dropped name and its rule, and revokes tokens whose allowlists become empty; a schema restore that drops a table does the same. `renameTable` also renames the table's indexes, and every migrate, restore and schema-changing push repairs index names left stale by earlier releases, and drops an undeclared `i_`/`tg_` index only if it holds a name a declared index needs, or is a unique index over indexed fields (a constraint the schema no longer has). Other undeclared indexes stay and are logged at warn level. A batch whose intermediate step would give two tables' indexes one physical name is a `400`. A rename onto a name that differs only in case from another table or field is a `400`. `changeType` rebuilds every partial index whose `where` reads the field. It answers `400`, naming the index, when the predicate's literal does not fit the new type (drop the index first), and `400` when the `authorize` predicate would no longer compile against it (amend `authorize` first). Rows that collide under a rebuilt unique index are a `409` and the migrate rolls back. `renameField` and `dropField` move or remove the field's `fieldDescriptions` entry. `changeType` takes a closed `cast`
 (`toString`/`toNumber`/`toInt64`/`toBoolean`); the optional `default`
 substitutes for un-coercible rows (without it one bad value rolls the whole
-migrate back atomically). An optional source requires an optional target, and explicit nulls stay null. The coerced value and the `default` must satisfy the target type. `renameField` is refused with `400` when any document, soft-deleted ones included, still holds a key with the new name (a schema restore keeps undeclared data): declare that field with its old type, drop it with `dropField`, then rename. `dropField` refuses a field that an index names, in its fields, its vector `filterFields` or its `where` predicate, until that index is dropped. A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. Spec:
+migrate back atomically). An optional source requires an optional target, and explicit nulls stay null. The coerced value and the `default` must satisfy the target type. `renameField` is refused with `400` when any document, soft-deleted ones included, still holds a key with the new name (a schema restore keeps undeclared data): declare that field with its old type, drop it with `dropField`, then rename. `dropField` refuses a field that an index names, in its fields, its vector `filterFields` or its `where` predicate, until that index is dropped. A `changeType` `toInt64` coercion of a string accepts only the canonical int64 spelling; a non-canonical string fails the row, so the `default` applies, or the row is named when there is none. `setDefault` values are validated against the field's declared type and constraints at plan time, before any row is touched. Typed `evalExpr` arithmetic rejects a literal zero divisor and non-numeric operands at plan time, and runtime division by zero or an out-of-range result answers `400 BAD_REQUEST` without driver text; the `evalExpr` `toInt64` cast stays lenient and emits a JSON number. A `changeType` coercion of a number to `int64` accepts any whole number in range, however it is spelled (`7`, `7.0`, `7e0`). A computed field takes no supplied value: `setDefault` on it, or a `changeType` `default` for it, is a `400`; a `changeType` of it without a default derives it again from its expression, and is a `400` when a value does not fit the new type. Both `evalExpr` forms check the values they write against the declared type and constraints: a violation is `422 SCHEMA_VIOLATION` and the migrate rolls back. Spec:
 [`docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md`](docs/superpowers/specs/2026-07-31-schema-migration-backfill-design.md).
 
 A field type object with a scalar tag (`string`, `number`, `boolean`, `null`, `int64`, `bytes`, `any`) rejects every key but `type` at push and preview (`BAD_REQUEST` naming the key), so `{"type":"int64","optional":true}` is an error: write `{"type":"optional","inner":{"type":"int64"}}`.
@@ -496,7 +496,7 @@ deleted rows: undelete them, or let the ttl reaper remove them.
 | `GET|PATCH /admin/db/{db}/readonly` | Bearer admin key | Per-database read-only freeze. While frozen, every client-plane document write — WS, HTTP, mutate-batch, admin direct mutate, any principal — is rejected with `409 READ_ONLY`; reads, subscriptions, admin surfaces, and system writes (scheduled fires, workflow advances, TTL reaping) are unaffected. New scheduled jobs, workflow starts, and signal delivery are also rejected (they are future writes); an already-admitted transaction may still finish. An idempotent retry of an already-committed write still replays its cached result. |
 | `GET|POST|DELETE /admin/db/{db}/quiesce` | Bearer admin key | Per-database cutover barrier (see [Per-database quiescence](#per-database-quiescence-cutover)). `GET` reads state `{quiesced, generation}`; `POST` closes client-write admission and drains already-queued committer work; `DELETE` reopens, requiring the `x-rtdb-quiesce-generation` header. Stale generations are `409`; state and generation persist across restart. Multi-instance deployments get `409` until replica coordination exists. |
 | `GET /admin/db/{db}/storage` | Bearer admin key | Lists blobs stored in a database (id, sha256, size, contentType, createdAt). |
-| `POST /admin/db/{db}/storage` | Bearer admin key | Uploads a blob (admin-scoped; same shape as `POST /api/storage/{db}`). |
+| `POST /admin/db/{db}/storage` | Bearer admin key | Uploads a blob (admin-scoped; same shape and `Content-Type` limit as `POST /api/storage/{db}`). |
 | `DELETE /admin/db/{db}/storage/{id}` | Bearer admin key | Deletes a blob (admin-scoped). |
 | `GET /admin/db/{db}/webhooks` | Bearer admin key | Lists webhooks configured for a database. |
 | `POST /admin/db/{db}/webhooks` | Bearer admin key | Creates a webhook (target URL + event filter). Enabled when `RTDB_WEBHOOKS_ENABLED=true`. Unknown body fields and a `table` the schema does not declare are `400`; the stored URL is normalized. Delivery is at-least-once: every POST carries `X-Rtdb-Delivery-Id`, constant across the retries of one delivery; rows of one webhook keep their order while different webhooks drain concurrently; and a request error, any 5xx, 408 or 429 is retried up to 20 attempts over about 64 minutes, any other non-2xx answer up to 6; deliveries connect directly and ignore proxy environment variables; and the URL must still pass the `RTDB_WEBHOOK_ALLOW_HTTP` policy at delivery time, or the attempt fails with `delivery blocked`. The body is `{db, table, docId, kind, ts, owner, source}`: `owner` is the user who made the write (`null` for machine tokens, the admin key and system writes), never the row's `ownerField` value, and `source` is `mutate`, `scheduled`, `workflow`, `ttl`, `migrate`, `merge`, `bulk` or `purge`. An `events` list containing `*` is normalized to `["*"]`. The order also holds across a failed attempt: later rows wait behind a retrying head until its retry lands. With `RTDB_MULTI_INSTANCE=true`, one replica at a time delivers. |
@@ -965,12 +965,12 @@ accompany `search`/`vectorSearch`/`hybridSearch` (see
 
 - `index` prefix binds; range predicates (`gt`/`gte`/`lt`/`lte`) follow the `eq` prefix. Each range bound takes a single value, not the array used by `eq`. Type errors name the offending bound.
 - `order: "asc"|"desc"`; `take` is capped at 4096; `unique` returns the single matching document, or null when none matches, and answers `PRECONDITION_FAILED` (409) when more than one matches.
-- Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`). A vector index takes at most 2000 dimensions, a non-unique btree index 31 fields, and a unique btree index or `trgm` search index 32. An index `where` may name only declared fields. Naming a vector index in `index` is `BAD_REQUEST`.
-- `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL. A filter holds at most 60000 values in total, beside the 1000-value `in` limit. On `any`, `union` and other non-scalar fields `eq`/`neq`/`in` compare by JSON kind.
+- Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`). A vector index takes at most 2000 dimensions, a non-unique btree index 31 fields, and a unique btree index or `trgm` search index 32. An index `where` may name only declared fields. A new index whose `where` does not fit their types (the `filter` rules, without principal markers or `olderThan`), or is too large for Postgres to store, is `400 BAD_REQUEST`; indexes the database already holds are not re-checked. Naming a vector index in `index` is `BAD_REQUEST`.
+- `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL. A filter holds at most 60000 values in total, beside the 1000-value `in` limit. On `any`, `union` and other non-scalar fields `eq`/`neq`/`in` compare by JSON kind. `gt`/`gte`/`lt`/`lte` with a number or boolean on a string literal or a union of string literals is `400 BAD_REQUEST`.
 
 #### Search modes
 
-- **tsquery (the default)** ranks by `ts_rank` over a generated tsvector and accepts an optional `filter` to narrow the `WHERE` in the same SQL pass — the same `FilterExpr` `.filter()` accepts. Query text is parsed as websearch syntax: quoted phrases require adjacency, a bare `or` unions, and `-term` excludes. An optional `snippet: true` attaches a `_searchSnippet` `ts_headline` fragment per hit with matched terms wrapped in `<mark>` (server-fixed word bounds, tsquery mode only). An optional `rankMode: "ts_rank" | "ts_rank_cd"` selects cover-density ranking (`ts_rank_cd` rewards tighter term proximity; `ts_rank` is the default; tsquery mode only).
+- **tsquery (the default)** ranks by `ts_rank` over a generated tsvector and accepts an optional `filter` to narrow the `WHERE` in the same SQL pass — the same `FilterExpr` `.filter()` accepts. Query text is parsed as websearch syntax: quoted phrases require adjacency, a bare `or` unions, and `-term` excludes. An optional `snippet: true` attaches a `_searchSnippet` `ts_headline` fragment per hit with matched terms wrapped in `<mark>` (server-fixed word bounds, tsquery mode only). A search index that declares no `language` uses `english`, not the cluster's `default_text_search_config`. An optional `rankMode: "ts_rank" | "ts_rank_cd"` selects cover-density ranking (`ts_rank_cd` rewards tighter term proximity; `ts_rank` is the default; tsquery mode only).
 - **trgm** — an optional `mode: "trgm"` switches to substring/autocomplete matching: case-insensitive `ILIKE` ranked by `pg_trgm` `similarity()`, backed by a GIN trigram index. The index **must** declare `trgm: true` at push time — a search index without the flag is rejected with `BAD_REQUEST` ("does not declare trgm: true"). An optional `minSimilarity` (a number in `0..=1`) drops hits whose `similarity()` is below it (trgm mode only).
 
 Both ranking knobs (`rankMode`, `minSimilarity`) are omitted from the wire when unset, so existing requests stay byte-identical. A knob used in the wrong mode, or `minSimilarity` outside `0..=1`, is `BAD_REQUEST`.
@@ -1120,7 +1120,7 @@ connection crosses one of these:
 | Frame rate | 200 complete messages or control frames (PING, PONG) per rolling 10 s window | `4400` |
 | Inbound bytes | 256 KiB in total until auth succeeds, then a 25 MiB allowance refilled over 10 s (also on `/admin/stream`) | `4400` (`/admin/stream` drops the connection) |
 | Idle connection | More than 75 s with no message and no answer to a server PING (sent every 30 s, which is also when the limit is checked). Unsolicited PING and PONG frames do not count. | none (the socket is dropped) |
-| Malformed or out-of-order frame | — | `4400`. A malformed `mutate` with a string `mutId` and an object `txn` instead returns `mutateErr` and keeps the connection open. |
+| Malformed or out-of-order frame | — | `4400`. A frame that cannot be decoded but names its operation is refused on that id and the connection stays open: `mutate` (string `mutId`, object `txn`) answers `mutateErr`, `subscribe` (string `queryId`, object `query`) `subscribeErr`, `presence`/`presenceState` (string `room`) `presenceErr`, `feedSubscribe` (string `feedId`) `feedErr`. A host-capability connection gets this for `mutate` and `subscribe` only. |
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
 | `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
 | Auth failure (bad, missing, or expired credentials) | — | `4401` |
@@ -1138,7 +1138,8 @@ client that treats `authErr` as a terminal credential failure does not read
 a bad frame as a rejected token. For a frame that did not decode, the
 `protocolErr` message carries serde's text with the path to the offending
 frame and field, for example `malformed subscribe frame: query.limit:
-unknown field `limit`, expected one of `table`, `get`, ...`. Replies the
+unknown field `limit`, expected one of `table`, `get`, ...` (a `subscribe` with
+a string `queryId` carries the same text in `subscribeErr` instead). Replies the
 connection already owed — the `mutateOk` of a committed write, for instance
 — are sent before that error frame and the close. A frame over 64 KB is
 refused the same way (`BAD_REQUEST` `frame too large`), where before the
@@ -1469,7 +1470,7 @@ server-side code. `when` is one of:
   `BAD_REQUEST`. The server validates `expr`.
 - `{type: "interval", everyMs}` — fire every `everyMs` milliseconds, first fire
   one interval from now (e.g. `300000` = every 5 minutes, no cron expression
-  needed). `everyMs` must be positive and at most 31,536,000,000 (one year).
+  needed). `everyMs` must be positive and at most 31,536,000,000 (one year). Intervals below 2 s are honoured.
 
 A per-database scheduler timer claims due rows and enqueues each through the
 single-writer committer, which executes it via the normal transaction path (so
@@ -1749,6 +1750,8 @@ serves), so a resume cursor is honored across reconnects and server restarts.
 
 // <- one frame per batch (oldest first). The first frame always arrives, with
 //    zero ops if nothing is pending, to confirm the feed and carry feedEpoch/head.
+//    A later frame may also carry zero ops: its head is a safe resume cursor
+//    and it needs no ack.
 {"type": "feedEvents", "feedId": "f1", "feedEpoch": "0a1b2c3d4e5f6071",
  "ops": [{"seq": 42, "table": "tasks", "docId": "d42", "kind": "patch",
           "doc": {"title": "Buy milk"}, "ts": 1758300000001}],
@@ -1934,9 +1937,11 @@ reaches the child rolls back only its own work, so the subtree stays partly
 deleted until the child is removed.
 
 Expiry is not a read filter: an expired row stays readable until a sweep
-deletes it. Each sweep takes the oldest `RTDB_TTL_BATCH` expired rows of a
-table, so that many permanently blocked rows stop newer rows in the same table
-from expiring.
+deletes it. In a table that an `onDelete` field references, each sweep takes up
+to `RTDB_TTL_BATCH` expired rows, continuing after the last full batch and
+wrapping to the oldest, so rows a `restrict` child holds do not stop other rows
+from expiring. A single cascade chain deeper than 10,000 levels never expires,
+because the budget ends before any row is deleted.
 
 ## Field constraints
 
@@ -2107,7 +2112,7 @@ Those SDK method names are not the wire tags. On the wire the client sends:
 | Frame | Fields | Purpose |
 | --- | --- | --- |
 | `presence` | `room`, optional `state` | Join a room, optionally publishing initial state. |
-| `presenceState` | `room`, `state`, optional `ttlMs` | Replace this connection's state in the room. `ttlMs` sets how long the entry survives without a refresh. |
+| `presenceState` | `room`, `state`, optional `ttlMs` | Replace this connection's state in the room. `ttlMs` sets how long the state lives without a refresh; after it the state becomes `null` and the member stays. The bundled clients keep the remaining ttl across a re-join. |
 | `leavePresence` | `room` | Leave the room. |
 
 The server answers with `presenceSnapshot` (`room`, `members`) or
@@ -2124,6 +2129,9 @@ Per-connection safeguards, each a boot knob:
 | Room name | 256 bytes, no C0, DEL, or C1 control characters | `RTDB_PRESENCE_MAX_ROOM_BYTES` (size only) | `BAD_REQUEST` "invalid room name" |
 | State updates | 20 per second | `RTDB_PRESENCE_UPDATE_LIMIT_PER_SEC` | `RATE_LIMITED` |
 | State TTL | 300000 ms | `RTDB_PRESENCE_MAX_TTL_MS` | `BAD_REQUEST` "ttl exceeds maximum" |
+
+The members-per-room limit counts the members connected to one replica: under
+`RTDB_MULTI_INSTANCE` a room can hold that many per replica.
 
 `presenceErr.room` echoes the room name truncated to the room-name cap, so an
 oversize name is never reflected whole.
@@ -2301,7 +2309,12 @@ so the lease and every write share one Postgres backend: no other replica can
 acquire it mid-flight, which makes split-brain impossible by construction
 rather than by fencing. When an owner dies — `kill -9`, container stop, network
 partition that drops the session — Postgres releases the advisory lock and the
-next replica to try acquires it. Failover is just the acquire path.
+next replica to try acquires it. Failover is just the acquire path. A lost host
+(crash, power loss, dropped network path) frees its lease after about 25 seconds:
+the lock session sets its own TCP keepalives, so this also holds against an
+external Postgres. A process that is only stopped (SIGSTOP, a frozen container)
+still has a kernel that answers and keeps its lease: end its session with
+`pg_terminate_backend` on the pid that holds the advisory lock in `pg_locks`.
 
 **A non-owner replica is a full participant.** It serves reads, live
 subscriptions, and presence for the database, and it forwards writes to the

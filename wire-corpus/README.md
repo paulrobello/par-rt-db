@@ -162,7 +162,10 @@ adversarial round 4).** A `mutate` frame whose step DSL fails to decode
 (e.g. `expectFields` without the required `value`) is answered by the
 documented per-mutation `mutateErr` envelope — `BAD_REQUEST` naming the
 failing step (`txn.steps[0]` in the message text) — and the connection stays
-open; a frame with no `mutId` keeps the `protocolErr` + 4400 close. This
+open; the same in-place refusal covers `subscribe`, `presence`,
+`presenceState` and `feedSubscribe` frames that carry their id
+(`subscribeErr`/`presenceErr`/`feedErr`), and a frame with no usable id keeps
+the `protocolErr` + 4400 close. This
 ships without a new corpus fixture: the corpus vocabulary is
 transport-agnostic, the DSL-level outcome (`BAD_REQUEST` for exactly that
 step shape) was already pinned by `semantics/txn-field-guard-missing-value.json`
@@ -652,7 +655,7 @@ fixture can never disagree with the code that owns the semantics.
   (`server/src/spec_corpus/spec_corpus_validation_rows.json`), so a rule change flips the
   pinned row automatically. One row per representative per rule the wire
   outcome distinguishes; each reject row violates exactly one rule, so
-  cascade ordering never changes the outcome. Index/ttl/updatedAtField/
+  cascade ordering never changes the outcome. Field-type/index/ttl/updatedAtField/
   autoIncrementField/onDelete/constraints rules reject as SCHEMA_VIOLATION;
   computed rules reject as BAD_REQUEST; the accept rows pin the inclusive
   boundary cases (ttl with its required index, int64 autoIncrement,
@@ -663,7 +666,7 @@ fixture can never disagree with the code that owns the semantics.
   partial-index where olderThan, computed undeclared-reference, computed
   static-kind string-to-number, computed case-when principal markers,
   constraints invalid-regex, constraints min-on-string-field) and rules that
-  stay server-side (identifier formats, case-collision, owner/collaborator
+  stay server-side (identifier formats, table and field name case-collision, owner/collaborator
   field type rules, defaults validation, vector-spec deep rules,
   search-language placement/format, trgm placement — the in-memory engines
   deliberately mirror a subset). The family's first run caught a real
