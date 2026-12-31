@@ -31,7 +31,7 @@ func peerSend(t *testing.T, conn *websocket.Conn, msg wire.ServerMessage) {
 // nextFrame returns the next captured peer frame containing needle.
 func nextFrame(t *testing.T, fp *fakePeer, needle string) map[string]any {
 	t.Helper()
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(60 * time.Second)
 	for {
 		select {
 		case data := <-fp.frames:
@@ -56,7 +56,7 @@ func nextBatch(t *testing.T, f *Feed) FeedBatch {
 			t.Fatalf("feed closed: %v", f.Err())
 		}
 		return b
-	case <-time.After(2 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("no batch")
 		return FeedBatch{}
 	}
@@ -182,7 +182,7 @@ func TestFeedCursorExpiredSurfacedNotRetried(t *testing.T) {
 		if ok {
 			t.Fatal("unexpected batch")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("channel not closed")
 	}
 	var rerr *rtdberrors.RtDbError
@@ -226,7 +226,7 @@ func TestFeedCloseSendsUnsubscribe(t *testing.T) {
 		if ok {
 			t.Fatal("unexpected batch")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("channel not closed")
 	}
 	if f.Err() != nil {

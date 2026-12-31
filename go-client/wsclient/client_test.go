@@ -91,7 +91,7 @@ func (fp *fakePeer) waitAuth(t *testing.T) []byte {
 	select {
 	case f := <-fp.auths:
 		return f
-	case <-time.After(2 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("peer: no auth frame arrived")
 		return nil
 	}

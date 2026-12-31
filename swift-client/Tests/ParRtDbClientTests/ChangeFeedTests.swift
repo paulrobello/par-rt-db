@@ -113,7 +113,8 @@ struct ChangeFeedTests {
         try await harness.fake.release(eventsFrame(feedId, ops: [op(58)], head: 58))
         // A later quiet frame moves the cursor again.
         try await harness.fake.release(eventsFrame(feedId, ops: [], head: 600))
-        try await harness.fake.release(eventsFrame(feedId, ops: [op(600)], head: 600))
+        // A duplicate is acked and moves nothing: it marks the quiet frame as handled.
+        try await harness.fake.release(eventsFrame(feedId, ops: [op(58)], head: 600))
         try await waitUntil("duplicate ack") { await frames("feedAck", harness.fake).count == 2 }
         var iterator = stream.makeAsyncIterator()
         #expect(try await iterator.next()?.ops.map(\.seq) == [58])

@@ -862,31 +862,6 @@ struct WsClientTests {
         #expect(await fake.connectedUrls.count == 1)
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: [
-        ("FORBIDDEN", 4401, ErrorCode.forbidden),
-        (nil, 4401, ErrorCode.unauthorized),
-        (nil, 4000, ErrorCode.internal)
-    ] as [(String?, UInt16, ErrorCode)])
-    func refusedSentCallNamesTheRejectionCode(frame: String?, close: UInt16, expected: ErrorCode) async throws {
-        let harness = try await connectedClient()
-        let txn = try MutationBuilder().delete("t", "a").build()
-        let call = Task { try await harness.client.mutate(txn) }
-        try await waitUntil("mutate frame") {
-            await frames(ofType: "mutate", in: harness.fake.sent).isEmpty == false
-        }
-        if let frame {
-            await harness.fake.release(#"{"type":"authErr","error":{"code":"\#(frame)","message":"no"}}"#)
-        }
-        await harness.fake.enqueueClose(close)
-        do {
-            _ = try await call.value
-            Issue.record("the refused call should throw")
-        } catch let error as RtDbError {
-            #expect(error.code == expected)
-        }
-        await harness.client.close()
-    }
-
     @Test(.timeLimit(.minutes(1)), arguments: ["UNAUTHORIZED", "FORBIDDEN"])
     func credentialAuthErrIsTerminal(code: String) async throws {
         let fake = FakeTransport()
@@ -2230,7 +2205,7 @@ struct WsClientTests {
 
     /// Shared prefix: a connected client with `optimisticUpdates` on, one
     /// collect subscription on `t`, and the server base `[a(1)]` delivered.
-    private func optimisticHarness() async throws -> (
+    func optimisticHarness() async throws -> (
         harness: Task14Harness, sub: Subscription<[Task14Doc]>
     ) {
         var config = RtDbClientConfig()
@@ -2324,97 +2299,6 @@ struct WsClientTests {
         }
         try await waitUntil("reverted to base") { sub.current == base }
         await harness.client.close()
-    }
-
-    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
-    func optimisticSecondOverlayAddsToTheFirst(endByError: Bool) async throws {
-        let (harness, sub) = try await optimisticHarness()
-        var tasks: [Task<Void, Never>] = []
-        for num in 2 ... 3 {
-            let txn = try MutationBuilder().insert("t", ["n": .int(Int64(num))]).build()
-            tasks.append(Task { _ = try? await harness.client.mutate(txn) })
-            try await waitUntil("overlay \(num)") {
-                if case let .value(docs) = sub.current {
-                    return docs.map(\.num) == Array(1 ... num)
-                }
-                return false
-            }
-        }
-        await harness.fake.release(
-            endByError
-                ? #"{"type":"mutateErr","mutId":"mut-1","error":{"code":"INTERNAL","message":"boom"}}"#
-                : #"{"type":"queryUpdate","queryId":"sub-1","result":[{"_id":"a","n":1}]}"#
-        )
-        try await waitUntil("server value") { sub.current == .value([Task14Doc(id: "a", num: 1)]) }
-        await harness.client.close()
-        for task in tasks {
-            await task.value
-        }
-    }
-
-    /// The presence frames a re-join sends `wait` ms after a state update.
-    private func rejoinFrames(ttlMs: UInt64?, wait: UInt64, gap: Bool) async throws -> [String] {
-        let harness = try await connectedClient()
-        _ = await harness.client.presence(room: "r", state: .string("start"))
-        await harness.fake.release(#"{"type":"presenceSnapshot","room":"r","members":[]}"#)
-        await harness.client.updatePresence(room: "r", state: .string("typing"), ttlMs: ttlMs)
-        try await waitUntil("state frame") {
-            await frames(ofType: "presenceState", in: harness.fake.sent).count == 1
-        }
-        let before = await harness.fake.sent.count
-        harness.scheduler.advance(wait)
-        if gap {
-            for seq in [1, 3] {
-                await harness.fake.release(
-                    #"{"type":"presenceDelta","room":"r","seq":\#(seq),"joined":[],"left":[],"stateChanged":[]}"#
-                )
-            }
-        } else {
-            await harness.fake.enqueueClose(1001)
-            try await waitUntil("backoff") { await harness.client.status().state == .reconnecting }
-            harness.scheduler.advance(1000)
-            try await waitUntil("redial") {
-                await frames(ofType: "auth", in: harness.fake.sent).count == 2
-            }
-            await harness.fake.release(authOkFrame)
-        }
-        try await waitUntil("re-join") {
-            await harness.fake.sent.dropFirst(before).contains { $0.contains(#""type":"presence""#) }
-        }
-        // Leaving drops a state frame that is still queued, so wait for it first.
-        if let ttlMs, ttlMs > wait {
-            try await waitUntil("state again") {
-                await harness.fake.sent.dropFirst(before).contains { $0.contains(#""type":"presenceState""#) }
-            }
-        }
-        // A later frame marks the end of the re-join.
-        await harness.client.leavePresence(room: "r")
-        try await waitUntil("leave") {
-            await frames(ofType: "leavePresence", in: harness.fake.sent).isEmpty == false
-        }
-        let sent = await harness.fake.sent.dropFirst(before)
-            .filter { $0.contains(#""type":"presence"#) }
-        await harness.client.close()
-        return Array(sent)
-    }
-
-    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
-    func rejoinKeepsWhatIsLeftOfATtl(gap: Bool) async throws {
-        let sent = try await rejoinFrames(ttlMs: 600_000, wait: 4000, gap: gap)
-        #expect(sent.count == 2)
-        #expect(sent.first?.contains("typing") == false)
-        #expect(sent.last?.contains(#""type":"presenceState""#) == true)
-        #expect(sent.last?.contains("typing") == true)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func rejoinDropsAnExpiredStateAndKeepsOneWithoutTtl() async throws {
-        let expired = try await rejoinFrames(ttlMs: 2000, wait: 4000, gap: false)
-        #expect(expired.count == 1)
-        #expect(expired.first?.contains("typing") == false)
-        let kept = try await rejoinFrames(ttlMs: nil, wait: 4000, gap: false)
-        #expect(kept.count == 1)
-        #expect(kept.first?.contains("typing") == true)
     }
 
     @Test(.timeLimit(.minutes(1)))

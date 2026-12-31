@@ -190,10 +190,7 @@ extension RtDbClient {
         if !sentPresenceRooms.contains(room) {
             if let transport = liveTransport() {
                 sentPresenceRooms.insert(room)
-                if let join = joinFrame(room: room) {
-                    await sendReservedBestEffort("presence", join, on: transport)
-                    await sendTtl(room: room)
-                }
+                await sendReservedJoin(room: room, on: transport)
             } else if isNew || rejoin {
                 queueRegistration(Self.roomKey(room))
             }
@@ -362,6 +359,13 @@ extension RtDbClient {
               let state = entry.state, expiresAt > now
         else { return nil }
         return .presenceState(room: room, state: state, ttlMs: expiresAt - now)
+    }
+
+    /// `sendJoin` for a join whose slot `liveTransport` already took.
+    private func sendReservedJoin(room: String, on transport: CountedTransport) async {
+        guard let join = joinFrame(room: room) else { return }
+        await sendReservedBestEffort("presence", join, on: transport)
+        await sendTtl(room: room)
     }
 
     private func sendJoin(room: String) async {

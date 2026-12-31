@@ -51,8 +51,9 @@ struct OptimisticTests {
         #expect(field("title", at: 1, of: value) == .string("y"))
     }
 
-    @Test(arguments: [(Order.desc, ["c", "b", "a"]), (Order.asc, ["a", "b", "c"])])
-    func insertsTakeTheirPlaceByQueryOrder(order: Order, expected: [String]) throws {
+    @Test(arguments: [(Order.desc, ["c", "b", "a"]), (Order.asc, ["a", "b", "c"])] as [(Order, [String])])
+    func insertsTakeTheirPlaceByQueryOrder(row: (Order, [String])) throws {
+        let (order, expected) = row
         let query = try TableQuery("items").order(order).collect().build()
         let last = JSONValue.array([.object(["_id": .string("a"), "n": .string("a")])])
         let txn = try MutationBuilder()
