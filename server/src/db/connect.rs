@@ -1,4 +1,7 @@
-//! Operator-facing text for a failed boot-time Postgres connect.
+//! Operator-facing text for a failed boot-time Postgres connect, and the
+//! settings of a session that holds a lock.
+
+use sqlx::PgConnection;
 
 /// SQLSTATEs Postgres answers when the credentials in the connection URL are
 /// refused: `28P01` invalid_password, `28000` invalid_authorization_specification.
@@ -29,6 +32,49 @@ pub fn connect_failure_message(err: &sqlx::Error) -> String {
         format!("failed to connect to database: {err}")
     }
 }
+
+/// Settings that make Postgres give up on a session whose peer vanished after
+/// about 25 s, not the kernel default of about two hours. A process that is only
+/// stopped still has a kernel that answers, so it keeps its session.
+const DEAD_PEER_SETTINGS: [&str; 4] = [
+    "SET tcp_keepalives_idle = 10",
+    "SET tcp_keepalives_interval = 5",
+    "SET tcp_keepalives_count = 3",
+    "SET tcp_user_timeout = '25s'",
+];
+
+/// Applies [`DEAD_PEER_SETTINGS`] to a dedicated session that holds an advisory
+/// lock, so the lock is freed soon after its holder's host is lost. A failed
+/// `SET` is logged and the session is used as it is.
+pub(crate) async fn bound_dead_peer(conn: &mut PgConnection) {
+    for sql in DEAD_PEER_SETTINGS {
+        if let Err(err) = sqlx::query(sql).execute(&mut *conn).await {
+            tracing::warn!(error = %err, sql, "could not bound a lock session's dead peer");
+        }
+    }
+}
+
+/// The four dead-peer settings of `conn`'s session, and what a bounded one
+/// reports. Test support for every holder of a dedicated lock session.
+#[cfg(test)]
+pub(crate) async fn dead_peer_settings(conn: &mut PgConnection) -> [String; 4] {
+    let mut out: [String; 4] = Default::default();
+    for (value, sql) in out.iter_mut().zip([
+        "SHOW tcp_keepalives_idle",
+        "SHOW tcp_keepalives_interval",
+        "SHOW tcp_keepalives_count",
+        "SHOW tcp_user_timeout",
+    ]) {
+        *value = sqlx::query_scalar(sql)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("show setting");
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) const BOUNDED_DEAD_PEER_SETTINGS: [&str; 4] = ["10", "5", "3", "25s"];
 
 #[cfg(test)]
 mod tests {
