@@ -6416,3 +6416,34 @@ async fn query_naming_a_vector_index_is_a_bad_request() {
         );
     }
 }
+
+// r3-sql-schema-03
+#[tokio::test]
+async fn ordering_a_string_literal_union_with_another_kind_is_a_bad_request() -> anyhow::Result<()>
+{
+    let (pool, db, schema) = adv_db(serde_json::json!({"tables":{"a":{
+        "fields":{"r":{"type":"union","variants":[
+            {"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},
+        "indexes":[]}}}))
+    .await;
+    adv_insert(&pool, &db, &schema, serde_json::json!({"r":"a"})).await?;
+    let q = |op: &str, value: serde_json::Value| serde_json::json!({"table":"a","filter":{"op":op,"field":"r","value":value}});
+    for op in ["gt", "gte", "lt", "lte"] {
+        for value in [serde_json::json!(5), serde_json::json!(true)] {
+            let err = adv_query(&pool, &db, &schema, q(op, value.clone()))
+                .await
+                .expect_err("kind mismatch");
+            assert_eq!(
+                err.code,
+                ErrorCode::BadRequest,
+                "{op} {value}: {}",
+                err.message
+            );
+        }
+    }
+    let hit = adv_query(&pool, &db, &schema, q("gt", serde_json::json!("0"))).await?;
+    assert_eq!(docs_ids(&hit).len(), 1);
+    let none = adv_query(&pool, &db, &schema, q("eq", serde_json::json!(5))).await?;
+    assert!(docs_ids(&none).is_empty());
+    Ok(())
+}

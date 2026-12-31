@@ -8,7 +8,9 @@ use crate::auth::PrincipalCtx;
 use crate::ddl::pg_col;
 use crate::dsl::{EqBind, FilterExpr, eq_bind_for};
 use crate::error::RtDbError;
-use crate::schema::{FieldType, MAX_FILTER_BINDS, TableDef, validate_filter_expr_fields};
+use crate::schema::{
+    FieldType, MAX_FILTER_BINDS, TableDef, indexed_column_type, validate_filter_expr_fields,
+};
 
 /// Pushes `bind` onto `binds` and returns its 1-based SQL placeholder (`$N`),
 /// where `N = start_pos + binds.len()` evaluated BEFORE the push. Every
@@ -600,6 +602,11 @@ fn field_lhs_and_bind(
         // stored value — for a subscription re-running on every write, that
         // is a fan_out re-run that fails forever and silently never pushes.
         validate_jsonb_comparison_value(field, field_type, value)?;
+        // A string literal or a union of them is stored as text. Equality
+        // never gets here: `equality_operands` compares it by JSON kind.
+        if !value.is_string() && indexed_column_type(field_type).is_ok_and(|(pg, _)| pg == "text") {
+            return Err(kind_mismatch(field));
+        }
         jsonb_lhs_and_bind(field, value, inner_of(field_type))
     }
 }
@@ -653,10 +660,14 @@ fn validate_jsonb_comparison_value(
     if ok {
         Ok(())
     } else {
-        Err(RtDbError::bad_request(format!(
-            "filter on field '{field}' value kind does not match declared field type"
-        )))
+        Err(kind_mismatch(field))
     }
+}
+
+fn kind_mismatch(field: &str) -> RtDbError {
+    RtDbError::bad_request(format!(
+        "filter on field '{field}' value kind does not match declared field type"
+    ))
 }
 
 /// jsonb-extraction path for a declared-but-not-indexed field: compare
