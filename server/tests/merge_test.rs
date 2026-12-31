@@ -1859,3 +1859,116 @@ async fn merge_users_takes_in_guest_writes_made_while_it_runs() -> anyhow::Resul
     assert!(replay.is_ok(), "{replay:?}");
     Ok(())
 }
+
+/// Waits for a backend that `holder` blocks and whose query is like `query`.
+async fn wait_blocked_by(pool: &sqlx::PgPool, holder: i32, query: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let (blocked,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE $2)",
+            )
+            .bind(holder)
+            .bind(query)
+            .fetch_one(pool)
+            .await?;
+            if blocked {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+/// A transaction holding what `lock` takes, and its backend's pid.
+async fn hold_lock(
+    pool: &sqlx::PgPool,
+    lock: String,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut tx = pool.begin().await?;
+    let (pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(lock))
+        .execute(&mut *tx)
+        .await?;
+    Ok((tx, pid))
+}
+
+/// r3-new-code-02: a guest write in flight at the session re-point commits a
+/// job after the second pass has looked for jobs.
+#[tokio::test]
+async fn merge_users_rehomes_a_job_committed_behind_the_second_look() -> anyhow::Result<()> {
+    // The blocked merge and the blocked write each hold a connection.
+    let config = crate::common::test_config();
+    let pool = crate::common::connect_and_bootstrap_pooled(&config.database_url, 8).await?;
+    let state = AppState::new(pool, config, crate::common::test_hot());
+    let db = owned_db(&state, false).await?;
+    rtdb_server::scheduler::ensure_table(&state.pool, &db).await?;
+    rtdb_server::workflows::ensure_table(&state.pool, &db).await?;
+    let (anon_id, real_id) = merge_pair(&state.pool).await?;
+    let guest = guest_ctx(&state.pool, &anon_id).await?;
+    let schema = rtdb_server::ddl::pg_schema(&db);
+    keyed(&state, &db, guest.clone(), "before", "before")
+        .await
+        .expect("write before");
+
+    // Stop the merge at its session re-point.
+    let observer = sqlx::PgPool::connect(&crate::common::test_config().database_url).await?;
+    let (session, session_pid) = hold_lock(
+        &observer,
+        format!("SELECT 1 FROM rtdb_auth.sessions WHERE user_id = '{anon_id}' FOR UPDATE"),
+    )
+    .await?;
+    let merge = tokio::spawn({
+        let (state, anon_id, real_id) = (state.clone(), anon_id.clone(), real_id.clone());
+        async move { rtdb_server::merge::merge_users(&state, &anon_id, &real_id).await }
+    });
+    wait_blocked_by(&observer, session_pid, "%").await?;
+
+    // A guest write that passes its session check and stops at its insert.
+    let (docs, docs_pid) = hold_lock(
+        &observer,
+        format!("LOCK TABLE \"{schema}\".t_docs IN EXCLUSIVE MODE"),
+    )
+    .await?;
+    let write = tokio::spawn({
+        let (state, db, guest) = (state.clone(), db.to_string(), guest.clone());
+        let txn: Transaction = serde_json::from_value(json!({ "steps": [
+            { "op": "insert", "table": "docs", "doc": { "title": "late", "editors": [] } },
+            { "op": "schedule", "when": { "type": "afterMs", "ms": 3_600_000 },
+              "txn": { "steps": [] } }
+        ] }))?;
+        async move {
+            state
+                .realtime
+                .committers
+                .mutate(&db, None, txn, guest)
+                .await
+        }
+    });
+    wait_blocked_by(&observer, docs_pid, "%").await?;
+
+    // Let the merge go on until its second look, which has read the jobs and
+    // waits on the workflow runs.
+    let (runs, runs_pid) = hold_lock(
+        &observer,
+        format!("LOCK TABLE \"{schema}\".workflows IN ACCESS EXCLUSIVE MODE"),
+    )
+    .await?;
+    session.commit().await?;
+    wait_blocked_by(&observer, runs_pid, "SELECT EXISTS%workflows%enqueuer%").await?;
+    docs.commit().await?;
+    write.await?.expect("the write in flight at the re-point");
+    runs.commit().await?;
+    assert!(merge.await?.expect("merge").anon_deleted);
+
+    let (owners,): (Vec<String>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT array_agg(enqueuer->>'user_id') FROM \"{schema}\".scheduled_txns"
+    )))
+    .fetch_one(&state.pool)
+    .await?;
+    assert_eq!(owners, vec![real_id]);
+    Ok(())
+}
