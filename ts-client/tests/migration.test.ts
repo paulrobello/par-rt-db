@@ -138,8 +138,40 @@ describe("InMemoryRtDbClient migrate — setDefault counter with no successor", 
 });
 
 describe("push authorize check across index changes (r3-sql-schema-04)", () => {
-  const plain = {"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}} as unknown as SchemaJson;
-  const indexed = {"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}} as unknown as SchemaJson;
+  const plain = {
+    tables: {
+      items: {
+        fields: {
+          k: {
+            type: "union",
+            variants: [
+              { type: "literal", value: "a" },
+              { type: "literal", value: "b" },
+            ],
+          },
+        },
+        indexes: [],
+        authorize: { op: "eq", field: "k", value: 5 },
+      },
+    },
+  } as unknown as SchemaJson;
+  const indexed = {
+    tables: {
+      items: {
+        fields: {
+          k: {
+            type: "union",
+            variants: [
+              { type: "literal", value: "a" },
+              { type: "literal", value: "b" },
+            ],
+          },
+        },
+        indexes: [{ name: "by_k", fields: ["k"] }],
+        authorize: { op: "eq", field: "k", value: 5 },
+      },
+    },
+  } as unknown as SchemaJson;
 
   it("checks an unchanged rule again when an index is added", () => {
     const c = new InMemoryRtDbClient();
