@@ -825,7 +825,9 @@ Codes: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `SCHEMA_VIOLATION`,
 `OVERLOADED`. `retryOnPrecondition` is a bounded helper for read-modify-write
 loops and the SDK's only automatic retry. A request that exceeds
 `requestTimeoutMs` throws `RtDbDeadlineError`, a separate client-local class
-that does not extend `RtDbError`.
+that does not extend `RtDbError`. The deadline covers the
+response body, except that a successful `exportDbStream` or `downloadBackup`
+reply is under it only until its headers arrive.
 
 When the server rejects the credential of a `RtDbClient`, its waiting
 mutation, schedule and workflow calls fail with `UNAUTHORIZED` or `FORBIDDEN`.
