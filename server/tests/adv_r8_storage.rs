@@ -441,35 +441,6 @@ async fn a_stopped_range_download_is_closed() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn a_slow_download_that_keeps_reading_completes() -> anyhow::Result<()> {
-    let app = stall_app().await?;
-    let mut socket = start_download(app.addr, &app.id, "").await?;
-    let mut received = Vec::with_capacity(DOWNLOAD + 1024);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut next_pause = 256 * 1024;
-    loop {
-        let n = tokio::time::timeout(CEILING, socket.read(&mut buf)).await??;
-        if n == 0 {
-            break;
-        }
-        received.extend_from_slice(&buf[..n]);
-        // About 2.5 MiB/s, so the whole download outlasts the bound.
-        if received.len() >= next_pause {
-            next_pause += 256 * 1024;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    let body = received
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("response head")
-        + 4;
-    assert_eq!(received.len() - body, DOWNLOAD);
-    assert!(received[body..].iter().all(|&b| b == 9));
-    Ok(())
-}
-
-#[tokio::test]
 async fn rt619_upload_works_without_the_dedup_index() -> anyhow::Result<()> {
     let state = test_state().await;
     let addr = spawn_app(state.clone()).await;

@@ -359,6 +359,72 @@ mod tests {
 
     const WINDOW: Duration = Duration::from_secs(10);
 
+    /// A write half that answers each poll with the next scripted outcome:
+    /// `true` accepts the bytes, `false` is pending.
+    struct Scripted(std::collections::VecDeque<bool>);
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.0.pop_front() {
+                Some(true) => Poll::Ready(Ok(buf.len())),
+                _ => Poll::Pending,
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn scripted(outcomes: &[bool], limit: Option<Duration>) -> Metered<Scripted> {
+        let bound = WriteBound::default();
+        bound.set(limit);
+        Metered {
+            io: Scripted(outcomes.iter().copied().collect()),
+            meter: ByteMeter::default(),
+            bound,
+            stalled: None,
+        }
+    }
+
+    fn write_once(io: &mut Metered<Scripted>) -> Poll<io::Result<usize>> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(io).poll_write(&mut cx, b"x")
+    }
+
+    #[tokio::test]
+    async fn the_stall_timer_runs_only_while_a_bounded_write_is_pending() {
+        let long = Duration::from_secs(3600);
+        let mut io = scripted(&[false, false, true, false], Some(long));
+
+        assert!(write_once(&mut io).is_pending());
+        let started = io.stalled.as_ref().expect("a timer").deadline();
+        assert!(write_once(&mut io).is_pending());
+        let kept = io.stalled.as_ref().expect("a timer").deadline();
+        assert_eq!(kept, started, "a repeated poll must not restart the timer");
+
+        assert!(write_once(&mut io).is_ready());
+        assert!(io.stalled.is_none());
+
+        assert!(write_once(&mut io).is_pending());
+        assert!(io.stalled.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_pending_write_starts_no_timer() {
+        let mut io = scripted(&[false], None);
+        assert!(write_once(&mut io).is_pending());
+        assert!(io.stalled.is_none());
+    }
+
     #[test]
     fn a_spent_bucket_trips_and_stays_tripped() {
         let meter = ByteMeter::default();
