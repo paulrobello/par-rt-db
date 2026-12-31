@@ -321,8 +321,8 @@ def test_push_schema_rejects_widening_to_an_empty_union() -> None:
     c.push_schema(_field_schema(t.literal("a")))
     with pytest.raises(RtDbError) as ei:
         c.push_schema(_field_schema(t.union([])))
-    assert ei.value.code is ErrorCode.BAD_REQUEST
-    assert "changed type of field 'things.val'" in ei.value.message
+    assert ei.value.code is ErrorCode.SCHEMA_VIOLATION
+    assert "union must have at least one variant" in ei.value.message
 
 
 # ---------------------------------------------------------------------------

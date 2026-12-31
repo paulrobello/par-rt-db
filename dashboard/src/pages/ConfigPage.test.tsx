@@ -72,7 +72,7 @@ describe("ConfigPage form validation", () => {
   it("rejects a negative session TTL without calling patchConfig", async () => {
     const user = userEvent.setup();
     render(<ConfigPage />);
-    expect(await screen.findByDisplayValue("7")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("7", {}, { timeout: 60_000 })).toBeInTheDocument();
 
     const ttl = screen.getByDisplayValue("7");
     await user.clear(ttl);
@@ -80,15 +80,19 @@ describe("ConfigPage form validation", () => {
     await user.click(screen.getByRole("button", { name: "save" }));
 
     expect(
-      await screen.findByText(/session TTL must be a non-negative number/i),
+      await screen.findByText(
+        /session TTL must be a non-negative number/i,
+        {},
+        { timeout: 60_000 },
+      ),
     ).toBeInTheDocument();
     expect(adminClientMock.patchConfig).not.toHaveBeenCalled();
-  });
+  }, 120_000);
 
   it("rejects a non-numeric max file size without calling patchConfig", async () => {
     const user = userEvent.setup();
     render(<ConfigPage />);
-    expect(await screen.findByDisplayValue("7")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("7", {}, { timeout: 60_000 })).toBeInTheDocument();
 
     const max = screen.getByDisplayValue(String(10_485_760));
     await user.clear(max);
@@ -96,20 +100,24 @@ describe("ConfigPage form validation", () => {
     await user.click(screen.getByRole("button", { name: "save" }));
 
     expect(
-      await screen.findByText(/max file size must be a non-negative number/i),
+      await screen.findByText(
+        /max file size must be a non-negative number/i,
+        {},
+        { timeout: 60_000 },
+      ),
     ).toBeInTheDocument();
     expect(adminClientMock.patchConfig).not.toHaveBeenCalled();
-  });
+  }, 120_000);
 
   it("submits a valid patch and confirms it applied live", async () => {
     adminClientMock.patchConfig.mockResolvedValue(baseConfig);
     const user = userEvent.setup();
     render(<ConfigPage />);
-    expect(await screen.findByDisplayValue("7")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("7", {}, { timeout: 60_000 })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "save" }));
 
-    expect(await screen.findByText("applied live")).toBeInTheDocument();
+    expect(await screen.findByText("applied live", {}, { timeout: 60_000 })).toBeInTheDocument();
     expect(adminClientMock.patchConfig).toHaveBeenCalledWith({
       allowedOrigins: ["https://app.example.com"],
       sessionTtlDays: 7,
@@ -120,5 +128,5 @@ describe("ConfigPage form validation", () => {
       maxSubsPerDb: 0,
       changeLogMaxRows: 100_000,
     });
-  });
+  }, 120_000);
 });

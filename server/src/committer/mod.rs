@@ -1108,12 +1108,13 @@ struct CommitterCtx {
     /// ownership upgrade (the failover path) happens in `submit` before a
     /// write ever reaches a shadow.
     pub owns_writes: bool,
-    /// ARC-001: shared flag from the lease pool's `after_connect` hook. Set
-    /// when a reconnected lease backend failed to re-acquire the advisory
-    /// lock — the ownership lease is gone and this committer must not write.
-    /// `Some` only on multi-instance owners; checked at the start of every
-    /// write turn (plus the per-turn `verify_lease` backend probe) and
-    /// demoted to shadow behavior, then self-shutdown so the entry respawns.
+    /// ARC-001: set by the lease check at the start of a write turn when the
+    /// lease backend no longer holds the advisory lock (the lease pool's
+    /// `after_connect` hook only sets TCP bounds). The ownership lease is then
+    /// gone and this committer must not write. `Some` only on multi-instance
+    /// owners; checked at the start of every write turn (plus the per-turn
+    /// `verify_lease` backend probe) and demoted to shadow behavior, then
+    /// self-shutdown so the entry respawns.
     lease_lost: Option<Arc<AtomicBool>>,
     /// When true, `publish_taps` also emits one `pg_notify` per DocOp (ENH-022
     /// Stage 2). False on a single-instance deploy — the publish tap is

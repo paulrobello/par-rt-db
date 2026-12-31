@@ -662,7 +662,7 @@ async fn handle_socket(
     state.runtime.metrics.ws_connect();
 
     // RT-008: register the connection with the liveness registry so the
-    // presence flush task's periodic sweep can tear down a connection whose
+    // periodic sweep (`ws_liveness::run_sweep_task`) can tear down a connection whose
     // credentials were revoked since the handshake (the Session deliberately
     // carries no credential, so the manager cannot re-validate on its own).
     {

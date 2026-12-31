@@ -2304,8 +2304,8 @@ the old container before starting its replacement during a deploy.
 **Write ownership is a lease, not a rule.** The first replica to touch a
 database opens a dedicated one-connection pool and takes
 `pg_try_advisory_lock` on a key derived from the database name. That replica
-runs the database's committer and all of its pollers on that same connection,
-so the lease and every write share one Postgres backend: no other replica can
+runs the database's committer on that same connection (its pollers run on the
+main pool), so the lease and every write share one Postgres backend: no other replica can
 acquire it mid-flight, which makes split-brain impossible by construction
 rather than by fencing. When an owner dies — `kill -9`, container stop, network
 partition that drops the session — Postgres releases the advisory lock and the
