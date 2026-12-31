@@ -2492,3 +2492,46 @@ async fn a_retried_step_boundary_keeps_the_next_sleep() -> anyhow::Result<()> {
     assert_eq!(written, 1);
     Ok(())
 }
+
+/// r3-lifecycle-2-03: a step gate shorter than the scheduler's 2 s poll is
+/// honoured. A gate that waits for the poll puts two steps at least 2 s apart,
+/// so several gaps under 1.5 s prove it does not.
+#[tokio::test]
+async fn short_sleep_before_ms_does_not_wait_for_the_scheduler_poll() {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let db = fresh_db(&state).await;
+    workflows::ensure_table(&pool, &db).await.unwrap();
+    let committers = make_committers(&state).await;
+    warm_up(&committers, &db).await;
+
+    let steps: Vec<serde_json::Value> = (0..9)
+        .map(|n| {
+            let mut step = insert_step(&format!("S{n}"));
+            step["sleepBeforeMs"] = serde_json::json!(200);
+            step
+        })
+        .collect();
+    let spec: WorkflowSpec =
+        serde_json::from_value(serde_json::json!({ "name": "short", "steps": steps }))
+            .expect("parse workflow spec");
+    let id = workflows::insert(&pool, &db, &spec, None).await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let outcomes = loop {
+        let full = workflows::get(&pool, &db, &id).await.unwrap().expect("run");
+        if full.info.status == WorkflowStatus::Success {
+            break full.step_outcomes;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workflow never succeeded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let gaps: Vec<i64> = outcomes.windows(2).map(|w| w[1].at - w[0].at).collect();
+    assert!(
+        gaps.iter().filter(|gap| **gap < 1500).count() >= 3,
+        "gaps between 200 ms gated steps: {gaps:?}"
+    );
+}

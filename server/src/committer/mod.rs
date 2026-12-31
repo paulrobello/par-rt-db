@@ -129,6 +129,9 @@ pub enum CommitterRequest {
         /// SEC-001: the enqueuing user, when a `User` enqueued the job.
         /// `None` (system/machine) fires as the bypass principal.
         enqueuer: Option<crate::auth::EnqueuerIdentity>,
+        /// Signalled once the arm returns, so the scheduler reads the row the
+        /// fire re-armed instead of sleeping out `MAX_SLEEP`.
+        wake: Arc<Notify>,
         /// IMP-050: the minting machine token's id, when a machine token
         /// enqueued the job; `None` otherwise. The arm re-checks this token
         /// live at fire time and refuses the run when it is revoked, expired,
@@ -207,6 +210,8 @@ pub enum CommitterRequest {
     RunWorkflowAdvance {
         row: Box<crate::workflows::WorkflowRow>,
         admission_epoch: i64,
+        /// As on `RunScheduled`.
+        wake: Arc<Notify>,
     },
     /// FM-27: re-stamp every principal-bearing field referencing `anon_id` to
     /// `real_id` across this db's tables, inside the serialized committer turn.
@@ -1243,6 +1248,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
                 enqueuer,
                 enqueuer_token,
                 admission_epoch,
+                wake,
             } => {
                 let span = tracing::info_span!(
                     "committer.scheduled",
@@ -1265,6 +1271,7 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
                 )
                 .instrument(span)
                 .await;
+                wake.notify_one();
                 if let Err(err) = outcome {
                     tracing::error!(db = %ctx.db, error = %err, "scheduled job handling failed");
                 }
@@ -1369,12 +1376,14 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
             CommitterRequest::RunWorkflowAdvance {
                 row,
                 admission_epoch,
+                wake,
             } => {
                 let id = row.id.clone();
                 let span = tracing::info_span!("committer.workflow", db = %ctx.db, id);
                 let outcome = handle_workflow_advance(&ctx, *row, admission_epoch)
                     .instrument(span)
                     .await;
+                wake.notify_one();
                 if let Err(err) = outcome {
                     tracing::error!(db = %ctx.db, error = %err, "workflow advance failed");
                 }
