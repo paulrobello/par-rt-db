@@ -876,6 +876,8 @@ export class RtDbClient {
   /** Broadcasts updated `state` for the current connection in `room`. The
    * server fans out a fresh `presenceSnapshot` to every member of the room.
    * Also updates the cached join state so a reconnect re-joins with the latest.
+   * After `ttlMs` the state becomes `null` and the member stays; a re-join
+   * sends only what is left of it.
    * No-op on the wire when not authenticated — without a join the server has
    * no member to update — but still updates `joinedRooms` so the buffered join
    * (if any) replays with the latest state on authOk. */
