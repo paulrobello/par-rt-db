@@ -799,3 +799,41 @@ async fn a_blocked_beat_delays_neither_flush_nor_expiry() {
     .expect("the blocked beat held back the flush");
     drop(held);
 }
+
+/// A join is checked against this replica's members only, so every accepted
+/// member must be visible: the union is not cut at the room limit.
+#[tokio::test]
+async fn a_full_local_room_still_shows_its_peer_members() {
+    let mut c = cfg();
+    c.max_room_size = 2;
+    let m = PresenceManager::new(None, c, true, "local".to_string(), None);
+    let (t, mut rx) = tx();
+    for conn in 1..=2 {
+        m.join(
+            "db",
+            conn,
+            "room",
+            None,
+            user("a@b.example"),
+            t.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let peers = (1..=2)
+        .map(|conn| PresenceMember {
+            connection_id: conn.to_string(),
+            user: user("peer@remote.example"),
+            state: serde_json::Value::Null,
+        })
+        .collect();
+    m.ingest_peer_snapshot("b", "db", "room", 1, peers).await;
+    m.flush_once().await;
+    let ServerMessage::PresenceSnapshot { members, .. } =
+        rx.try_recv_msg().expect("union snapshot")
+    else {
+        panic!("expected PresenceSnapshot")
+    };
+    assert_eq!(members.len(), 4);
+}

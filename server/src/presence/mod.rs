@@ -548,14 +548,10 @@ impl PresenceManager {
     }
 
     /// ENH-022 Stage 3: build the union of local members ++ peer members for
-    /// the multi-instance broadcast. Local members always win the cap (a local
-    /// member is never dropped in favor of a remote one — that would make a
-    /// client's own presence invisible to itself). Peer members are
-    /// namespaced (`"{instance_id}:{conn_id}"`) and deduped by that
-    /// namespaced id. The union is capped at `max_room_size` total; peer
-    /// members beyond the cap are dropped (over-approximate freely,
-    /// never under-approximate — a dropped remote member reappears on
-    /// the next beat, which is the resync contract).
+    /// the multi-instance broadcast. Peer members are namespaced
+    /// (`"{instance_id}:{conn_id}"`) and deduped by that namespaced id.
+    /// `join` applies `max_room_size` to this replica's members only, so the
+    /// union is not cut: it holds at most that many per replica.
     ///
     /// Determinism: locals first (in their iteration order), then peers
     /// sorted by (instance_id, connection_id) so two flushes of the
@@ -565,16 +561,12 @@ impl PresenceManager {
         local_members: Vec<PresenceMember>,
         peers_for_room: Vec<(String, Vec<PresenceMember>)>,
     ) -> Vec<PresenceMember> {
-        let cap = self.config.max_room_size;
         let mut seen: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(local_members.len());
         let mut union: Vec<PresenceMember> = Vec::with_capacity(local_members.len());
         for m in local_members.into_iter() {
             if seen.insert(m.connection_id.clone()) {
                 union.push(m);
-            }
-            if union.len() >= cap {
-                return union;
             }
         }
         // Collect + namespace peer members, then sort by namespaced id so the
@@ -590,9 +582,6 @@ impl PresenceManager {
         for m in peer_members {
             if seen.insert(m.connection_id.clone()) {
                 union.push(m);
-            }
-            if union.len() >= cap {
-                break;
             }
         }
         union
