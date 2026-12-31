@@ -222,11 +222,19 @@ fn decode_error(error: image::ImageError) -> TransformError {
     }
 }
 
-/// The format `apply` decodes a blob as, judged by its magic bytes alone: the
-/// stored content type is whatever the uploader said. `None` ⇒ not a supported
-/// image. A prefix of the blob is enough.
-fn source_format(bytes: &[u8]) -> Option<ImageFormat> {
-    let format = image::guess_format(bytes).ok();
+/// The format `apply` decodes a blob as: magic bytes first, then the stored
+/// content type. `None` ⇒ not a supported image. A prefix of the blob is enough.
+fn source_format(bytes: &[u8], content_type: Option<&str>) -> Option<ImageFormat> {
+    let format = image::guess_format(bytes).ok().or_else(|| {
+        content_type.and_then(|ct| match ct.split(';').next().unwrap_or("").trim() {
+            "image/png" => Some(ImageFormat::Png),
+            "image/jpeg" => Some(ImageFormat::Jpeg),
+            "image/gif" => Some(ImageFormat::Gif),
+            "image/bmp" => Some(ImageFormat::Bmp),
+            "image/webp" => Some(ImageFormat::WebP),
+            _ => None,
+        })
+    });
     format.filter(|f| {
         matches!(
             f,
@@ -246,10 +254,11 @@ const SNIFF_BYTES: u64 = 64;
 /// Decode → resize → re-encode. Pure + sync (run under `spawn_blocking`).
 pub fn apply(
     bytes: &[u8],
+    content_type: Option<&str>,
     params: &TransformParams,
     cfg: &TransformConfig,
 ) -> Result<(Vec<u8>, &'static str), TransformError> {
-    let src_format = source_format(bytes).ok_or(TransformError::NotImage)?;
+    let src_format = source_format(bytes, content_type).ok_or(TransformError::NotImage)?;
 
     // `max_image_width` and `max_image_height` are absolute guards; `max_alloc`
     // is a secondary bound on the decode buffer, sized from the header's color
@@ -485,10 +494,10 @@ impl TransformCache {
         }
         // A non-image is served by streaming, so learn that from its first
         // bytes rather than reading the whole blob.
-        let (head, _) = crate::storage::get_range(pool, db, id, 0, SNIFF_BYTES - 1)
+        let (head, ct) = crate::storage::get_range(pool, db, id, 0, SNIFF_BYTES - 1)
             .await?
             .ok_or_else(|| RtDbError::not_found("unknown file"))?;
-        if source_format(&head).is_none() {
+        if source_format(&head, ct.as_deref()).is_none() {
             return Ok(Resolved::Raw);
         }
         // Bound concurrent decodes; 429 (Retry-After) if the queue stalls.
@@ -502,21 +511,22 @@ impl TransformCache {
             self.metrics.record_image_transform_hit();
             return Ok(Resolved::Transformed(hit));
         }
-        let (bytes, _) = crate::storage::get(pool, db, id)
+        let (bytes, ct) = crate::storage::get(pool, db, id)
             .await?
             .ok_or_else(|| RtDbError::not_found("unknown file"))?;
         let cfg = self.cfg.clone();
-        let result = tokio::task::spawn_blocking(move || apply(&bytes, &params, &cfg))
-            .await
-            .map_err(|e| {
-                // SEC-002 (same class): a `JoinError` from a panicked blocking task
-                // carries the panic payload in its `Display`, which can name a path
-                // or the input that tripped it. Route it through the same choke
-                // point as `TransformError::Internal` so the unauthenticated serve
-                // path returns only the fixed message.
-                self.metrics.record_image_transform_error();
-                internal_transform_error(db, id, &format!("transform join: {e}"))
-            })?;
+        let result =
+            tokio::task::spawn_blocking(move || apply(&bytes, ct.as_deref(), &params, &cfg))
+                .await
+                .map_err(|e| {
+                    // SEC-002 (same class): a `JoinError` from a panicked blocking task
+                    // carries the panic payload in its `Display`, which can name a path
+                    // or the input that tripped it. Route it through the same choke
+                    // point as `TransformError::Internal` so the unauthenticated serve
+                    // path returns only the fixed message.
+                    self.metrics.record_image_transform_error();
+                    internal_transform_error(db, id, &format!("transform join: {e}"))
+                })?;
         drop(permit);
         match result {
             Ok((tbytes, tct)) => {
@@ -625,7 +635,7 @@ mod tests {
             q: None,
             format: OutFormat::Auto,
         };
-        let (out, ct) = apply(&src, &p, &c).unwrap();
+        let (out, ct) = apply(&src, Some("image/png"), &p, &c).unwrap();
         assert_eq!(ct, "image/png");
         let d = image::load_from_memory(&out).unwrap();
         assert_eq!(d.dimensions(), (100, 50)); // 2:1 aspect preserved, width-bound
@@ -642,7 +652,7 @@ mod tests {
             q: None,
             format: OutFormat::Auto,
         };
-        let (out, _) = apply(&src, &p, &c).unwrap();
+        let (out, _) = apply(&src, Some("image/png"), &p, &c).unwrap();
         assert_eq!(
             image::load_from_memory(&out).unwrap().dimensions(),
             (100, 100)
@@ -664,7 +674,7 @@ mod tests {
                 q: None,
                 format: OutFormat::Auto,
             };
-            let (out, _) = apply(&src, &p, &c).unwrap();
+            let (out, _) = apply(&src, Some("image/png"), &p, &c).unwrap();
             assert_eq!(
                 image::load_from_memory(&out).unwrap().dimensions(),
                 (2048, 2048),
@@ -684,7 +694,7 @@ mod tests {
             q: None,
             format: OutFormat::Auto,
         };
-        let (out, _) = apply(&src, &p, &c).unwrap();
+        let (out, _) = apply(&src, Some("image/png"), &p, &c).unwrap();
         assert_eq!(
             image::load_from_memory(&out).unwrap().dimensions(),
             (50, 50)
@@ -702,7 +712,7 @@ mod tests {
             q: Some(40),
             format: OutFormat::Jpeg,
         };
-        let (out, ct) = apply(&src, &p, &c).unwrap();
+        let (out, ct) = apply(&src, Some("image/png"), &p, &c).unwrap();
         assert_eq!(ct, "image/jpeg");
         assert_eq!(image::guess_format(&out).unwrap(), image::ImageFormat::Jpeg);
     }
@@ -718,7 +728,7 @@ mod tests {
             format: OutFormat::Auto,
         };
         assert!(matches!(
-            apply(b"not an image", &p, &c),
+            apply(b"not an image", None, &p, &c),
             Err(TransformError::NotImage)
         ));
     }
@@ -736,14 +746,25 @@ mod tests {
     #[test]
     fn apply_zero_width_or_height_returns_not_image() {
         for (width, height) in [(0, 1), (1, 0)] {
-            let result = apply(&gif_with_screen(width, height), &shrink_to(8), &cfg());
+            let result = apply(
+                &gif_with_screen(width, height),
+                Some("image/gif"),
+                &shrink_to(8),
+                &cfg(),
+            );
             assert!(
                 matches!(result, Err(TransformError::NotImage)),
                 "{width}x{height}: {result:?}"
             );
         }
         // The same bytes with a real screen transform.
-        apply(&gif_with_screen(1, 1), &shrink_to(8), &cfg()).expect("a valid GIF");
+        apply(
+            &gif_with_screen(1, 1),
+            Some("image/gif"),
+            &shrink_to(8),
+            &cfg(),
+        )
+        .expect("a valid GIF");
     }
 
     #[test]
@@ -762,7 +783,10 @@ mod tests {
             q: None,
             format: OutFormat::Auto,
         };
-        assert!(matches!(apply(&src, &p, &c), Err(TransformError::TooLarge)));
+        assert!(matches!(
+            apply(&src, Some("image/png"), &p, &c),
+            Err(TransformError::TooLarge)
+        ));
     }
 
     // RT-027: `max_pixels` is a pixel cap. Only `max_alloc` bounded the decode
@@ -809,7 +833,7 @@ mod tests {
         // 30,000 px = 30,000 decoded bytes.
         let src = gray_png_bytes(200, 150);
         assert!(matches!(
-            apply(&src, &shrink_to(10), &pixel_cap()),
+            apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
             Err(TransformError::TooLarge)
         ));
     }
@@ -819,7 +843,7 @@ mod tests {
         // 22,500 px = 67,500 decoded bytes.
         let src = rgb_png_bytes(150, 150);
         assert!(matches!(
-            apply(&src, &shrink_to(10), &pixel_cap()),
+            apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
             Err(TransformError::TooLarge)
         ));
     }
@@ -842,7 +866,7 @@ mod tests {
     fn apply_accepts_rgba16_source_just_under_the_pixel_cap() {
         // 19,600 px = 156,800 decoded bytes, over the old 80,000-byte budget.
         let src = rgba16_png_bytes(140, 140);
-        let served = apply(&src, &shrink_to(10), &pixel_cap());
+        let served = apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap());
         assert!(
             matches!(&served, Ok((bytes, mime)) if !bytes.is_empty() && mime.starts_with("image/")),
             "16-bit RGBA under the pixel cap must transform, got {:?}",
@@ -855,7 +879,7 @@ mod tests {
         // 22,500 px > the 20,000-pixel cap.
         let src = rgba16_png_bytes(150, 150);
         assert!(matches!(
-            apply(&src, &shrink_to(10), &pixel_cap()),
+            apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()),
             Err(TransformError::TooLarge)
         ));
     }
@@ -864,7 +888,7 @@ mod tests {
     fn apply_keeps_a_grayscale_source_at_or_under_the_pixel_cap() {
         // 19,881 px.
         let src = gray_png_bytes(141, 141);
-        let (out, _) = apply(&src, &shrink_to(10), &pixel_cap()).unwrap();
+        let (out, _) = apply(&src, Some("image/png"), &shrink_to(10), &pixel_cap()).unwrap();
         assert_eq!(
             image::load_from_memory(&out).unwrap().dimensions(),
             (10, 10)
@@ -922,14 +946,20 @@ mod tests {
         let png = png_bytes(32, 32);
         for cut in [1, 8, png.len() / 2] {
             assert!(
-                matches!(apply(&png[..cut], &p, &c), Err(TransformError::NotImage)),
+                matches!(
+                    apply(&png[..cut], Some("image/png"), &p, &c),
+                    Err(TransformError::NotImage)
+                ),
                 "png cut at {cut} must be NotImage"
             );
         }
         let webp: &[u8] = b"RIFF\x1a\x00\x00\x00WEBPVP8L";
         for cut in [1, 8, webp.len()] {
             assert!(
-                matches!(apply(&webp[..cut], &p, &c), Err(TransformError::NotImage)),
+                matches!(
+                    apply(&webp[..cut], Some("image/webp"), &p, &c),
+                    Err(TransformError::NotImage)
+                ),
                 "webp cut at {cut} must be NotImage"
             );
         }
@@ -952,13 +982,11 @@ mod tests {
         let mut corrupt = vec![0xFF, 0xD8, 0xFF, 0xE0];
         corrupt.extend_from_slice(&[0u8; 64]);
         assert!(
-            !matches!(apply(&corrupt, &p, &c), Err(TransformError::Internal(_))),
+            !matches!(
+                apply(&corrupt, Some("image/jpeg"), &p, &c),
+                Err(TransformError::Internal(_))
+            ),
             "a corrupt source must not surface decoder text as Internal"
         );
-    }
-
-    #[test]
-    fn source_format_finds_nothing_in_unsigned_bytes() {
-        assert_eq!(source_format(b"not an image"), None);
     }
 }
