@@ -1064,7 +1064,8 @@ struct FrameCtx<'a> {
 /// Validates and dispatches one post-auth text frame. Returns whether the
 /// connection has been terminated — a terminal frame is queued and no
 /// further frame from this client is handled (frame too large,
-/// connection-level rate limit exceeded, a frame that did not decode, or an
+/// connection-level rate limit exceeded, a frame that did not decode and names
+/// no operation it can be refused on (see [`attributable_frame`]), or an
 /// out-of-order `Auth`); every other message is handled and the connection
 /// stays open.
 ///

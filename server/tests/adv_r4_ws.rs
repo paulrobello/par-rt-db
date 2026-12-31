@@ -387,8 +387,8 @@ async fn rt182_presence_rejects_control_character_room_names() -> anyhow::Result
 // IMP-049: a mutate frame whose step DSL fails at parse time answers the
 // documented per-mutation `mutateErr` shape (BAD_REQUEST, message naming the
 // failing step index) and the connection stays open — the same error family
-// an HTTP client gets for the same body. A frame that cannot be attributed
-// to a `mutId` still closes with protocolErr + 4400.
+// an HTTP client gets for the same body. A mutate frame without a usable
+// `mutId` still closes with protocolErr + 4400.
 #[tokio::test]
 async fn imp049_malformed_step_answers_mutate_err_and_keeps_the_socket() -> anyhow::Result<()> {
     let state = test_state().await;

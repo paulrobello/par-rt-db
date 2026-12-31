@@ -2120,9 +2120,9 @@ async fn admin_stream_rejects_disallowed_origin() -> anyhow::Result<()> {
 }
 
 // Reactive aggregates over /sync: scalar and grouped subscriptions push on an
-// in-window change, stay silent on a change that doesn't move the result, a
-// bad spec is a subscribeErr that keeps the connection open, and an unknown
-// aggregate op is a malformed frame that closes the socket with 4400.
+// in-window change, stay silent on a change that doesn't move the result, and
+// a bad spec and an unknown aggregate op are both a subscribeErr that keeps
+// the connection open.
 #[tokio::test]
 async fn subscribe_aggregate_pushes_on_change_over_sync() -> anyhow::Result<()> {
     let state = test_state().await;
