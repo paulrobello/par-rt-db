@@ -213,7 +213,7 @@ pub(crate) struct CascadeCtx<'a> {
 ///
 /// Semantics (per the FM-33 spec):
 /// - `softDelete` table (unless `force_hard`): the row is STAMPED, not
-///   removed, and the recursion stops — nothing past a stamped row is touched.
+///   removed, and the walk goes no further — nothing past a stamped row is touched.
 ///   Soft delete is never itself a cascade trigger.
 /// - Children first, parent last, walking every schema table field declaring
 ///   an `onDelete` action referencing this table (deterministic BTreeMap
@@ -230,7 +230,7 @@ pub(crate) struct CascadeCtx<'a> {
 ///   initiator counts; over-budget is a `conflict`, so the txn rolls back
 ///   atomically.
 /// - `force_hard` (reaper) physically removes rows even on `softDelete`
-///   tables and propagates through the recursion.
+///   tables, for every row the walk reaches.
 // The walk keeps its levels on a heap stack: MAX_CASCADE_ROWS bounds rows, and
 // a self-referencing chain makes one level per row, far more than a thread's
 // stack holds. The boxed return type is what the callers are written against.
