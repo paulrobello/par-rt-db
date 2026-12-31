@@ -58,8 +58,8 @@ pub(super) fn validate_one(schema: &mut SchemaDef, d: &Directive) -> Result<(), 
             field,
             to: new_ty,
             cast,
-            ..
-        } => plan_change_type(schema, table, field, new_ty, *cast),
+            default,
+        } => plan_change_type(schema, table, field, new_ty, *cast, default.as_ref()),
         Directive::DropField { table, field } => plan_drop_field(schema, table, field),
         Directive::DropTable { name } => plan_drop_table(schema, name),
         Directive::DropIndex { table, name } => plan_drop_index(schema, table, name),
@@ -206,6 +206,7 @@ fn plan_change_type(
     field: &str,
     new_ty: &FieldType,
     cast: Cast,
+    default: Option<&serde_json::Value>,
 ) -> Result<(), RtDbError> {
     let t = table_mut(schema, table)?;
     let old_ty = t.fields.get(field).ok_or_else(|| {
@@ -221,6 +222,11 @@ fn plan_change_type(
         return Err(RtDbError::bad_request(format!(
             "cast {} is not valid for {table}.{field}",
             cast_name(cast)
+        )));
+    }
+    if default.is_some() && t.computed.contains_key(field) {
+        return Err(RtDbError::bad_request(format!(
+            "changeType default target '{table}.{field}' is a computed field"
         )));
     }
     t.fields.insert(field.to_string(), new_ty.clone());

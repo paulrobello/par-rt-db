@@ -434,6 +434,17 @@ pub(super) fn push_ops(ops: &mut Vec<DocOp>, table: &str, ids: &[String], kind: 
     }
 }
 
+/// A whole number in `i64` range, however it is spelled (`7`, `7.0`, `7e0`).
+fn whole_i64(n: &serde_json::Number) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, so the upper bound is exclusive.
+    const RANGE: std::ops::Range<f64> = i64::MIN as f64..i64::MAX as f64;
+    n.as_i64().or_else(|| {
+        n.as_f64()
+            .filter(|f| f.fract() == 0.0 && RANGE.contains(f))
+            .map(|f| f as i64)
+    })
+}
+
 /// Pure Rust coercion mirroring the SQL cast, used to decide default-vs-fail
 /// per row without relying on a Postgres exception. Returns `None` if the
 /// value cannot be coerced under this cast; the caller then substitutes
@@ -460,7 +471,7 @@ pub(super) fn coerce_value(cast: Cast, v: &serde_json::Value) -> Option<serde_js
         (Cast::ToInt64, Value::String(s)) => {
             crate::schema::parse_canonical_int64(s).map(|i| serde_json::json!(i.to_string()))
         }
-        (Cast::ToInt64, Value::Number(n)) => n.as_i64().map(|i| serde_json::json!(i.to_string())),
+        (Cast::ToInt64, Value::Number(n)) => whole_i64(n).map(|i| serde_json::json!(i.to_string())),
         (Cast::ToInt64, _) => None,
         (Cast::ToBoolean, Value::String(s)) => match s.as_str() {
             "true" | "1" => Some(Value::Bool(true)),

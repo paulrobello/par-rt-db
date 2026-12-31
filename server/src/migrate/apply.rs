@@ -805,18 +805,25 @@ async fn apply_change_type(
         }
     }
     // ENH-028 invariant (stored computed value == expr over the doc): the
-    // cast rewrote the stored values of `field`; every computed expression
-    // reading it must re-derive for the affected rows (the carriers captured
+    // cast rewrote the stored values of `field`; `field` itself when computed,
+    // and every computed expression reading it, must re-derive for the affected rows (the carriers captured
     // above — untouched rows keep their stamp), then refresh typed columns.
     // `derived` carries the post-batch computed map, so a directive sequence
     // (rename, then changeType on the renamed field) resolves dependents by
     // the field's current name — the same resolution `apply_eval_expr` uses.
-    let dependents = computed_fields_referencing(table_def(derived, table)?, field);
-    if !dependents.is_empty() {
-        restamp_computed_fields(tx, schema_name, &t, table, derived, &dependents, &ids).await?;
+    let new_table = table_def(derived, table)?;
+    let computed = new_table.computed.contains_key(field);
+    let mut restamped = computed_fields_referencing(new_table, field);
+    if computed {
+        restamped.push(field.to_string());
+    }
+    if !restamped.is_empty() {
+        restamp_computed_fields(tx, schema_name, &t, table, derived, &restamped, &ids).await?;
+        if computed {
+            check_computed_fits(tx, schema_name, table, field, to, &ids).await?;
+        }
         recompute_all_indexed(tx, schema_name, &t, table, derived, &ids).await?;
     }
-    let new_table = table_def(derived, table)?;
     for ix in indexes_reading(new_table, &[field]) {
         create_btree_index(tx, schema_name, table, new_table, ix).await?;
     }
@@ -827,6 +834,36 @@ async fn apply_change_type(
         affected_rows: ids.len() as i64,
         ..Default::default()
     })
+}
+
+/// The expression, not the cast, decides what a retyped computed field holds,
+/// so its re-stamped values are checked against the new type.
+async fn check_computed_fits(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table: &str,
+    field: &str,
+    ty: &FieldType,
+    ids: &[String],
+) -> Result<(), RtDbError> {
+    require_field_ident(field)?;
+    let rows: Vec<(String, Option<serde_json::Value>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, doc->'{field}' FROM \"{schema_name}\".\"{}\" WHERE id = ANY($1)",
+            pg_table(table)
+        )))
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    for (id, value) in rows {
+        if !validate_value(ty, &value.unwrap_or(serde_json::Value::Null)) {
+            return Err(RtDbError::bad_request(format!(
+                "changeType of computed field '{table}.{field}': its expression does not give \
+                 the new type (doc {id})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn apply_eval_expr(
@@ -901,31 +938,10 @@ async fn apply_eval_expr(
                 .await
                 .map_err(|e| typed_expr_rejected(e, table, set))?;
 
-            // RT-011: the UPDATE wrote SQL-evaluated values the Rust side
-            // never saw. Re-read the touched docs and run the same value +
-            // constraint validation the write path enforces on `{set}` — a
-            // violation fails the whole migrate txn (naming the field/doc),
-            // so migrated rows can never sit outside their declared type or
-            // bounds.
-            if let Some(ty) = derived_table.fields.get(set) {
-                let id_list: Vec<String> = ids.clone();
-                let rows = sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(
-                    format!("SELECT id, doc FROM \"{schema_name}\".\"{t}\" WHERE id = ANY($1)"),
-                ))
-                .bind(&id_list)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(|e| typed_expr_rejected(e, table, set))?;
-                for (id, doc) in rows {
-                    let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
-                    if !validate_value(ty, v) {
-                        return Err(RtDbError::schema(format!(
-                            "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
-                        )));
-                    }
-                    check_constraints_for_field(derived_table, set, v)?;
-                }
-            }
+            check_evaluated(tx, schema_name, table, derived_table, set, &ids, |e| {
+                typed_expr_rejected(e, table, set)
+            })
+            .await?;
 
             restamp_computed_fields(
                 tx,
@@ -992,6 +1008,16 @@ async fn apply_eval_expr(
             .execute(&mut **tx)
             .await
             .map_err(raw_sql_rejected)?;
+            check_evaluated(
+                tx,
+                schema_name,
+                table,
+                derived_table,
+                set,
+                &ids,
+                raw_sql_rejected,
+            )
+            .await?;
             // The legacy rewrite feeds the same computed re-stamp: whichever
             // path rewrote the doc, computed values derived from pre-rewrite
             // inputs would be stale until each row's next write.
@@ -1012,6 +1038,42 @@ async fn apply_eval_expr(
             Ok(report(table, ids, fx))
         }
     }
+}
+
+/// RT-011: an `evalExpr` UPDATE writes SQL-evaluated values the Rust side never
+/// saw. Re-reads the touched docs and applies the write path's type and
+/// constraint checks to `set`, so a violation fails the whole migrate txn and
+/// no migrated row sits outside its declared type or bounds.
+async fn check_evaluated(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table: &str,
+    table_def: &TableDef,
+    set: &str,
+    ids: &[String],
+    rejected: impl Fn(sqlx::Error) -> RtDbError,
+) -> Result<(), RtDbError> {
+    let Some(ty) = table_def.fields.get(set) else {
+        return Ok(());
+    };
+    let rows = sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(format!(
+        "SELECT id, doc FROM \"{schema_name}\".\"{}\" WHERE id = ANY($1)",
+        pg_table(table)
+    )))
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(rejected)?;
+    for (id, doc) in rows {
+        let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
+        if !validate_value(ty, v) {
+            return Err(RtDbError::schema(format!(
+                "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
+            )));
+        }
+        check_constraints_for_field(table_def, set, v)?;
+    }
+    Ok(())
 }
 
 /// Moves the table's sequence past the counter values a directive wrote, so
