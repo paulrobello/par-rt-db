@@ -4,8 +4,8 @@ use super::server_msg::{
 };
 use super::state::{
     ClientInner, Cmd, Config, ConnectionState, Liveness, MutReply, Pacer, PendingQueues,
-    PresenceRoomState,
-    QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg, WfReply, WorkflowMsg,
+    PresenceRoomState, QueuedMutate, QueuedSchedule, QueuedWorkflow, SchedReply, ScheduleMsg,
+    WfReply, WorkflowMsg,
 };
 use crate::error::{ErrorCode, RtDbError};
 use crate::query::Query;
@@ -149,7 +149,12 @@ pub(super) async fn drive(mut driver: Driver) {
     // Calls still on the channel hold overlays too.
     driver.cmd_rx.close();
     drain_offline(&mut driver, &mut queues);
-    reject_all(&driver.inner, &mut queues, ErrorCode::Internal, "client is closed");
+    reject_all(
+        &driver.inner,
+        &mut queues,
+        ErrorCode::Internal,
+        "client is closed",
+    );
     end_streams(&driver.inner);
     driver.set_state(ConnectionState::Closed);
 }
@@ -252,7 +257,12 @@ async fn wait_while_rejected(driver: &mut Driver, queues: &mut PendingQueues) ->
             Some(Cmd::Wake) => return true,
             Some(cmd) => {
                 poked |= apply_offline(&driver.inner, cmd, queues);
-                reject_all(&driver.inner, queues, ErrorCode::Internal, "client is closed");
+                reject_all(
+                    &driver.inner,
+                    queues,
+                    ErrorCode::Internal,
+                    "client is closed",
+                );
             }
         }
         next = if poked {
@@ -574,19 +584,15 @@ async fn run_session(
                         return SessionOutcome::Reconnect;
                     }
                 }
-                Some(Cmd::PresenceJoin { room, again }) => {
+                Some(Cmd::PresenceJoin { room, join, ttl, again }) => {
                     // Dedup within the session: the replay-at-session-start loop
-                    // may have already sent this room's join. A room left since
-                    // is not joined.
-                    if (!sent_rooms.contains(&room) || again)
-                        && let Some(st) = presence_room(&driver.inner, &room)
-                    {
-                        sent_rooms.insert(room);
-                        if send_text(&driver.inner, &mut sink, &st.join_frame()).await.is_err() {
+                    // may have already sent this room's join.
+                    if sent_rooms.insert(room) || again {
+                        if send_text(&driver.inner, &mut sink, &join).await.is_err() {
                             return SessionOutcome::Reconnect;
                         }
                         // Through the replay arm, so it obeys the pacer.
-                        replay.extend(st.ttl_frame());
+                        replay.extend(ttl.map(|frame| *frame));
                     }
                 }
                 Some(Cmd::PresenceUpdate { room, state, ttl_ms, .. }) => {

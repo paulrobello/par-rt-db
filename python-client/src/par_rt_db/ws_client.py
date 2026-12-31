@@ -882,10 +882,9 @@ class RtDbClient:
             self._on_feed_events(msg)
         elif tag == "feedErr":
             self._on_feed_err(msg)
-        elif tag == "authErr":
+        elif tag == "authErr" and msg.error.code in _CREDENTIAL_CODES:
             # Mid-session: the 4401 close that follows rejects the calls.
-            if msg.error.code in _CREDENTIAL_CODES:
-                self._rejection = ErrorCode(msg.error.code)
+            self._rejection = ErrorCode(msg.error.code)
         # authOk and the handshake's authErr are handled in _await_auth; unknown tags ignored.
 
     # --- subscriptions (Task 3) ----------------------------------------

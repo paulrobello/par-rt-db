@@ -430,6 +430,7 @@ impl RtDbClient {
                 }
                 let join = again.then_some(true);
                 let rx = existing.tx.subscribe();
+                let join = join.map(|again| (existing.join_frame(), existing.ttl_frame(), again));
                 (rx, existing.update_error.clone(), join)
             } else {
                 let (tx, rx) = watch::channel(PresenceSnapshot::Pending);
@@ -445,13 +446,16 @@ impl RtDbClient {
                     update_error: UpdateError::default(),
                 });
                 let update_error = st.update_error.clone();
+                let join = (st.join_frame(), st.ttl_frame(), false);
                 maps.by_room.insert(room.to_string(), st);
-                (rx, update_error, Some(false))
+                (rx, update_error, Some(join))
             }
         };
-        if let Some(again) = join {
+        if let Some((frame, ttl, again)) = join {
             let _ = self.inner.cmd_tx.send(Cmd::PresenceJoin {
                 room: room.to_string(),
+                join: Box::new(frame),
+                ttl: ttl.map(Box::new),
                 again,
             });
         }

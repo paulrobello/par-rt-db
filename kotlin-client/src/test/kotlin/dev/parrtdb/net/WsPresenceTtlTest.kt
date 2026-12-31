@@ -41,10 +41,11 @@ class WsPresenceTtlTest {
                     peer = second
                     first.drop()
                 }
-                val join = peer.next("presence")
+                val rest = mutableListOf(peer.next("presence"))
+                // Leaving drops a state frame that is still queued, so take it first.
+                if (ttlMs != null && ttlMs > waitMs) rest += peer.next("presenceState")
                 // A later frame marks the end of the re-join.
                 room.cancel()
-                val rest = mutableListOf(join)
                 while (true) {
                     val f = peer.frames.receive()
                     if (type(f) == "leavePresence") break

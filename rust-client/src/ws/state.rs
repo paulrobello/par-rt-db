@@ -9,8 +9,8 @@ use crate::mutation::Transaction;
 use crate::optimistic::project_optimistic_update;
 use crate::query::Query;
 use crate::wire::{
-    AuthedUser, ClientMessage, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec,
-    WorkflowStatus,
+    AuthedUser, ClientMessage, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo,
+    WorkflowSpec, WorkflowStatus,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -416,6 +416,9 @@ pub(super) enum Cmd {
     /// after a refusal.
     PresenceJoin {
         room: String,
+        /// The frames as of the call: a later update sends its own.
+        join: Box<ClientMessage>,
+        ttl: Option<Box<ClientMessage>>,
         /// Send even if the session already sent this room: it was refused.
         again: bool,
     },

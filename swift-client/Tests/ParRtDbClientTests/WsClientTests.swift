@@ -2381,6 +2381,12 @@ struct WsClientTests {
         try await waitUntil("re-join") {
             await harness.fake.sent.dropFirst(before).contains { $0.contains(#""type":"presence""#) }
         }
+        // Leaving drops a state frame that is still queued, so wait for it first.
+        if let ttlMs, ttlMs > wait {
+            try await waitUntil("state again") {
+                await harness.fake.sent.dropFirst(before).contains { $0.contains(#""type":"presenceState""#) }
+            }
+        }
         // A later frame marks the end of the re-join.
         await harness.client.leavePresence(room: "r")
         try await waitUntil("leave") {

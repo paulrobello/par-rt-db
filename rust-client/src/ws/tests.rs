@@ -2076,7 +2076,12 @@ async fn a_refused_call_names_the_rejection_code() {
     // (answered the auth frame with authOk, authErr code, close code, expected)
     for (authed, frame, close, want) in [
         (true, Some("FORBIDDEN"), Some(4401), ErrorCode::Forbidden),
-        (true, Some("UNAUTHORIZED"), Some(4401), ErrorCode::Unauthorized),
+        (
+            true,
+            Some("UNAUTHORIZED"),
+            Some(4401),
+            ErrorCode::Unauthorized,
+        ),
         (true, None, Some(4401), ErrorCode::Unauthorized),
         (true, None, Some(1000), ErrorCode::Internal),
         (false, Some("FORBIDDEN"), None, ErrorCode::Forbidden),
@@ -2118,7 +2123,11 @@ async fn rejoin_frames(ttl_ms: Option<u64>, expire: bool, gap: bool) -> Vec<Valu
     auth_ok(&mut ws).await;
     let _room = client.presence("r", Some(json!("start")));
     assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "start");
-    send_json(&mut ws, json!({"type":"presenceSnapshot","room":"r","members":[]})).await;
+    send_json(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"r","members":[]}),
+    )
+    .await;
     client.update_presence("r", json!("typing"), ttl_ms);
     assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
     if expire {
@@ -2137,6 +2146,10 @@ async fn rejoin_frames(ttl_ms: Option<u64>, expire: bool, gap: bool) -> Vec<Valu
         auth_ok(&mut ws).await;
     }
     let mut frames = vec![next_frame(&mut ws).await.unwrap()];
+    // Leaving drops a state frame that is still queued, so take it first.
+    if ttl_ms.is_some() && !expire {
+        frames.push(next_frame(&mut ws).await.unwrap());
+    }
     // A later call marks the end of the re-join.
     client.leave_presence("r");
     loop {
