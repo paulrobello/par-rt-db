@@ -57,6 +57,18 @@ describe("ConfigPage form validation", () => {
     vi.useRealTimers();
   });
 
+  it("says which origins an empty list admits", async () => {
+    render(<ConfigPage />);
+
+    expect(
+      await screen.findByText(
+        "one origin per line · empty list allows only the public URL",
+        {},
+        { timeout: 60_000 },
+      ),
+    ).toBeInTheDocument();
+  }, 120_000);
+
   it("rejects a negative session TTL without calling patchConfig", async () => {
     const user = userEvent.setup();
     render(<ConfigPage />);

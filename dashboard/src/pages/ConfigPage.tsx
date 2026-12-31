@@ -161,7 +161,9 @@ export function ConfigPage() {
               rows={Math.max(2, origins.split("\n").length)}
               placeholder="https://app.example.com"
             />
-            <span className={s.hint}>one origin per line · empty list allows all</span>
+            <span className={s.hint}>
+              one origin per line · empty list allows only the public URL
+            </span>
           </label>
           <div className={s.row}>
             <label className={s.field}>
