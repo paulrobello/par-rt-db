@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { Migration } from "../src/migration.js";
+import { mutation } from "../src/mutation.js";
 import type { SchemaJson } from "../src/protocol.js";
 import { defineSchema, defineTable, t } from "../src/schema.js";
 
@@ -154,4 +155,30 @@ describe("push authorize check across index changes (r3-sql-schema-04)", () => {
     c.pushSchema(indexed);
     c.pushSchema(more);
   });
+});
+
+describe("InMemoryRtDbClient — long onDelete cascade chain (r3-lifecycle-01)", () => {
+  it("removes every level when the root of a 9,900-level chain is deleted", async () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(
+      defineSchema({
+        nodes: defineTable({
+          parent: t.optional(t.id("nodes", { onDelete: "cascade" })),
+        }).index("by_parent", ["parent"]),
+      }),
+    );
+    // Planted directly: each insert through the client snapshots the table.
+    const rows = (
+      c as unknown as { rowsFor(table: string): Map<string, Record<string, unknown>> }
+    ).rowsFor("nodes");
+    for (let level = 0; level < 9_900; level++) {
+      const id = `n${level}`;
+      const doc = level > 0 ? { parent: `n${level - 1}` } : {};
+      rows.set(id, { id, doc, version: 1, createdAt: level });
+    }
+
+    await c.mutate(mutation().delete("nodes", "n0").build());
+
+    expect(rows.size).toBe(0);
+  }, 600_000);
 });

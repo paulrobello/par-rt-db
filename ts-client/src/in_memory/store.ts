@@ -285,6 +285,18 @@ interface CascadeCtx {
   overBudget?: boolean;
 }
 
+/** One row of a cascade walk: the referencing fields still to visit and the
+ * rows of the current `cascade` field still to enter. */
+interface CascadeFrame {
+  table: string;
+  id: string;
+  plan: { childTable: string; childDef: TableJson; field: string; action: string }[];
+  nextField: number;
+  childTable: string;
+  childIds: string[];
+  nextChild: number;
+}
+
 /** The canonical a subscription diffs against for push decisions (a port of
  *  server `diff_canonical`). For an UNPROJECTED query this is the plain
  *  `canonical` — byte-identical push semantics to pre-projection behavior. For
@@ -1601,32 +1613,75 @@ export class InMemoryRtDbClient {
    * `txn::delete_row_cascade` (FM-33). Children-first-parent-last: for each
    * child-table field declaring an action against `tableName`, restrict throws
    * a Conflict naming `table.field` while a LIVE child references the row,
-   * cascade recurses (stamping instead of deleting when the CHILD table is
-   * softDelete — recursion stops there), and setNull removes the child's field
-   * key (+version bump, patch-shaped). A softDelete PARENT row stamps instead
-   * of deleting unless `forceHard` (the TTL reaper always hard-deletes). The
-   * `ctx` visited set guards self-reference cycles and lets a `deleteByQuery`
-   * step skip rows an earlier row's cascade already removed; its shared budget
-   * guards runaway cascades (over-budget → Conflict, the txn rolls back). */
+   * cascade descends into each live child (stamping instead of deleting when
+   * the CHILD table is softDelete — the walk goes no further there), and
+   * setNull removes the child's field key (+version bump, patch-shaped). A
+   * softDelete PARENT row stamps instead of deleting unless `forceHard` (the
+   * TTL reaper always hard-deletes). The `ctx` visited set guards
+   * self-reference cycles and lets a `deleteByQuery` step skip rows an earlier
+   * row's cascade already removed; its shared budget guards runaway cascades
+   * (over-budget → Conflict, the txn rolls back). The walk keeps its frames on
+   * the heap: the budget bounds rows, not the call stack. */
   private deleteRowCascade(
     tableName: string,
     id: string,
     ctx: CascadeCtx,
     forceHard: boolean,
   ): void {
+    const stack: CascadeFrame[] = [];
+    const enter = (table: string, rowId: string) => {
+      const frame = this.enterCascadeRow(table, rowId, ctx, forceHard);
+      if (frame) stack.push(frame);
+    };
+    enter(tableName, id);
+    for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+      const childId = frame.childIds[frame.nextChild];
+      if (childId !== undefined) {
+        frame.nextChild++;
+        enter(frame.childTable, childId);
+        continue;
+      }
+      const planned = frame.plan[frame.nextField++];
+      if (!planned) {
+        // Parent last.
+        this.rowsFor(frame.table).delete(frame.id);
+        stack.pop();
+        continue;
+      }
+      const { childTable, childDef, field, action } = planned;
+      const childIds = this.visibleChildIds(childTable, field, frame.id);
+      if (action === "restrict") {
+        if (childIds.length > 0) {
+          throw new RtDbError(
+            "CONFLICT",
+            `cannot delete '${frame.table}': '${childTable}.${field}' is referenced by document '${childIds[0]}'`,
+          );
+        }
+      } else if (action === "cascade") {
+        frame.childTable = childTable;
+        frame.childIds = childIds;
+        frame.nextChild = 0;
+      } else {
+        this.setNullChildren(childTable, childDef, field, childIds, ctx);
+      }
+    }
+  }
+
+  /** Visits one row of a cascade: guards cycles, counts it against the budget,
+   * and either stamps it (soft delete, no frame) or returns the frame that
+   * walks its referencing rows before deleting it. */
+  private enterCascadeRow(
+    tableName: string,
+    id: string,
+    ctx: CascadeCtx,
+    forceHard: boolean,
+  ): CascadeFrame | undefined {
     const key = `${tableName} ${id}`;
     if (ctx.visited.has(key)) {
-      return;
+      return undefined;
     }
     ctx.visited.add(key);
-    if (ctx.rows >= MAX_CASCADE_ROWS) {
-      ctx.overBudget = true;
-      throw new RtDbError(
-        "CONFLICT",
-        `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
-      );
-    }
-    ctx.rows++;
+    this.chargeCascadeRow(ctx);
     ctx.touched.add(tableName);
 
     const schema = this.requireSchema();
@@ -1641,56 +1696,54 @@ export class InMemoryRtDbClient {
     if (tableDef.softDelete && !forceHard) {
       row.deletedAt = this.now();
       row.version += 1;
-      return;
+      return undefined;
     }
 
-    for (const [childTableName, childTableDef] of Object.entries(schema.tables)) {
-      for (const [fieldName, fieldTy] of Object.entries(childTableDef.fields)) {
+    const plan: CascadeFrame["plan"] = [];
+    for (const [childTable, childDef] of Object.entries(schema.tables)) {
+      for (const [field, fieldTy] of Object.entries(childDef.fields)) {
         const action = onDeleteRef(fieldTy, tableName);
-        if (!action) continue;
-        const childIds = this.visibleChildIds(childTableName, fieldName, id);
-        if (action === "restrict") {
-          if (childIds.length > 0) {
-            throw new RtDbError(
-              "CONFLICT",
-              `cannot delete '${tableName}': '${childTableName}.${fieldName}' is referenced by document '${childIds[0]}'`,
-            );
-          }
-        } else if (action === "cascade") {
-          for (const childId of childIds) {
-            this.deleteRowCascade(childTableName, childId, ctx, forceHard);
-          }
-        } else {
-          // setNull: remove the child's field key (a null-on-optional patch)
-          // and bump its version — one budget slot per child, like the server.
-          for (const childId of childIds) {
-            if (ctx.rows >= MAX_CASCADE_ROWS) {
-              ctx.overBudget = true;
-              throw new RtDbError(
-                "CONFLICT",
-                `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
-              );
-            }
-            ctx.rows++;
-            const childRow = this.rowsFor(childTableName).get(childId);
-            if (!childRow) continue; // visibleChildIds returns only live rows
-            // FM-36: the setNull patch carries the CHILD table's updatedAt
-            // stamp (server `delete_row_cascade`).
-            const merged = applyPatch(
-              childTableDef,
-              childRow.doc,
-              stampUpdatedAt(childTableDef, { [fieldName]: null }, this.now()),
-              this.now(),
-            );
-            this.doUpdate(childTableName, childTableDef, childRow, merged);
-            ctx.touched.add(childTableName);
-          }
-        }
+        if (action) plan.push({ childTable, childDef, field, action });
       }
     }
+    return { table: tableName, id, plan, nextField: 0, childTable: "", childIds: [], nextChild: 0 };
+  }
 
-    // Parent last.
-    this.rowsFor(tableName).delete(id);
+  /** setNull: remove each child's field key (a null-on-optional patch) and bump
+   * its version — one budget slot per child, like the server. */
+  private setNullChildren(
+    childTableName: string,
+    childTableDef: TableJson,
+    fieldName: string,
+    childIds: string[],
+    ctx: CascadeCtx,
+  ): void {
+    for (const childId of childIds) {
+      this.chargeCascadeRow(ctx);
+      const childRow = this.rowsFor(childTableName).get(childId);
+      if (!childRow) continue; // visibleChildIds returns only live rows
+      // FM-36: the setNull patch carries the CHILD table's updatedAt stamp
+      // (server `delete_row_cascade`).
+      const merged = applyPatch(
+        childTableDef,
+        childRow.doc,
+        stampUpdatedAt(childTableDef, { [fieldName]: null }, this.now()),
+        this.now(),
+      );
+      this.doUpdate(childTableName, childTableDef, childRow, merged);
+      ctx.touched.add(childTableName);
+    }
+  }
+
+  private chargeCascadeRow(ctx: CascadeCtx): void {
+    if (ctx.rows >= MAX_CASCADE_ROWS) {
+      ctx.overBudget = true;
+      throw new RtDbError(
+        "CONFLICT",
+        `onDelete cascade exceeds the limit of ${MAX_CASCADE_ROWS} rows`,
+      );
+    }
+    ctx.rows++;
   }
 
   /** LIVE child rows whose `fieldName` references `parentId` — port of server

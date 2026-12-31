@@ -261,11 +261,11 @@ private fun castValidFor(cast: Cast, old: FieldType): Boolean {
 /** The finite decimal texts the server's str::parse::<f64> reads: ASCII digits, no blanks or hex. */
 private val DECIMAL_TEXT = Regex("""[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?""")
 
-/** Pure coercion (server migrate::coerce_value): null when [value] cannot coerce under [cast]. */
 /** The int64 a whole double names, or null for a fraction or a value outside [-2^63, 2^63). */
 private fun wholeToI64(f: Double): Long? =
     if (f % 1.0 == 0.0 && f >= Long.MIN_VALUE.toDouble() && f < Long.MAX_VALUE.toDouble()) f.toLong() else null
 
+/** Pure coercion (server migrate::coerce_value): null when [value] cannot coerce under [cast]. */
 internal fun coerceValue(cast: Cast, value: JsonElement): JsonElement? {
     val prim = value as? JsonPrimitive
     return when (cast) {

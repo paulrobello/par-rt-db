@@ -225,7 +225,7 @@ func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
     try rejectUnfitIndexWhere(previous, next)
     for (name, table) in next.tables {
         guard let rule = table.authorize else { continue }
-        if let old = previous?.tables[name], old.authorize == rule, old.fields == table.fields, try old.indexes == table.indexes || authorizeError(rule, old) != nil {
+        if try keepsStoredRule(rule, previous?.tables[name], table) {
             continue
         }
         if let error = try authorizeError(rule, table) {
@@ -235,6 +235,15 @@ func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
             )
         }
     }
+}
+
+/// Whether the rule of `table` needs no new check against its stored form.
+private func keepsStoredRule(_ rule: FilterExpr, _ old: TableDef?, _ table: TableDef) throws -> Bool {
+    guard let old, old.authorize == rule, old.fields == table.fields else { return false }
+    if old.indexes == table.indexes {
+        return true
+    }
+    return try authorizeError(rule, old) != nil
 }
 
 /// Why `rule` does not fit `table`, with a sample string for each principal.
