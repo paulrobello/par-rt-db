@@ -233,3 +233,45 @@ func TestFeedCloseSendsUnsubscribe(t *testing.T) {
 		t.Fatalf("clean close should have nil Err, got %v", f.Err())
 	}
 }
+
+func TestQuietFeedFrameMovesTheResumeCursor(t *testing.T) {
+	fp := newFakePeer(t)
+	c := feedClient(t, fp)
+	since := int64(5)
+	f, err := c.WatchChanges(context.Background(), FeedOptions{Since: &since})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	id := nextFrame(t, fp, `"type":"feedSubscribe"`)["feedId"].(string)
+	conn := <-fp.conns
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Head: 500})
+	// A later batch marks that the empty frame was handled.
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Ops: []wire.ChangeOp{feedOp(501)}, Head: 501})
+	if b := nextBatch(t, f); b.Ops[0].Seq != 501 {
+		t.Fatalf("batch: %+v", b)
+	}
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Head: 900})
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Ops: []wire.ChangeOp{feedOp(901)}, Head: 901})
+	nextBatch(t, f)
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Head: 1500})
+	// An ack marks that the frame before it was handled.
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Ops: []wire.ChangeOp{feedOp(1501)}, Head: 1501})
+	nextBatch(t, f)
+	peerSend(t, conn, wire.ServerFeedEvents{FeedID: id, FeedEpoch: "E1", Head: 2000})
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		f.mu.Lock()
+		cursor := f.cursor
+		f.mu.Unlock()
+		if cursor == 2000 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cursor = %d", cursor)
+		}
+	}
+	_ = conn.Close(websocket.StatusInternalError, "boom")
+	if re := nextFrame(t, fp, `"type":"feedSubscribe"`); re["since"] != float64(2000) {
+		t.Fatalf("resubscribe: %v", re)
+	}
+}

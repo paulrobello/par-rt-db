@@ -111,6 +111,10 @@ struct ChangeFeedTests {
         let feedId = try await subscribeId(harness.fake, index: 0)
         try await harness.fake.release(eventsFrame(feedId, ops: [], head: 57))
         try await harness.fake.release(eventsFrame(feedId, ops: [op(58)], head: 58))
+        // A later quiet frame moves the cursor again.
+        try await harness.fake.release(eventsFrame(feedId, ops: [], head: 600))
+        try await harness.fake.release(eventsFrame(feedId, ops: [op(600)], head: 600))
+        try await waitUntil("duplicate ack") { await frames("feedAck", harness.fake).count == 2 }
         var iterator = stream.makeAsyncIterator()
         #expect(try await iterator.next()?.ops.map(\.seq) == [58])
         await harness.fake.enqueueClose(nil)
@@ -123,7 +127,7 @@ struct ChangeFeedTests {
             Issue.record("expected feedSubscribe")
             return
         }
-        #expect(since == 58)
+        #expect(since == 600)
         await harness.client.close()
     }
 

@@ -565,8 +565,8 @@ class RtDbWsClient(
                 f.batches.trySend(ChangeFeedBatch(msg.feedEpoch, fresh, msg.head))
             } else {
                 if (msg.ops.isNotEmpty()) ackSeq = msg.ops.maxOf { it.seq }
-                // Confirmation frame of a live-tail subscribe: pin the cursor so a reconnect resumes here.
-                if (msg.ops.isEmpty() && f.lastSeq == null) f.lastSeq = msg.head
+                // An empty frame: nothing up to head is for this feed, so a reconnect may resume there.
+                if (msg.ops.isEmpty()) f.lastSeq = maxOf(f.lastSeq ?: msg.head, msg.head)
             }
         }
         // Fully duplicate frames never reach the collector, so release the server's window here.
