@@ -346,6 +346,15 @@ extension RtDbClient {
         return .presence(room: room, state: nil)
     }
 
+    /// A queued ttl state has waited for the window, so its time left is read
+    /// as it goes out; nil when the room has no live one by then.
+    func retimed(_ message: ClientMessage) -> ClientMessage? {
+        if case let .presenceState(room, _, ttlMs) = message, ttlMs != nil {
+            return ttlFrame(room: room)
+        }
+        return message
+    }
+
     /// What follows a join: the cached state with the time it has left.
     private func ttlFrame(room: String) -> ClientMessage? {
         let now = scheduler.now()

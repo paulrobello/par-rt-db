@@ -814,9 +814,15 @@ class RtDbClient:
 
     def _post_join(self, rm: _PresenceRoom) -> None:
         self._post_membership(rm.room, self._join_frame(rm))
+        if rm.expires_at is None:
+            return
+        if not self._window_open():
+            # Built when it goes out, so the time left is current.
+            self._hold(functools.partial(self._ttl_frame, rm))
+            return
         frame = self._ttl_frame(rm)
         if frame is not None:
-            self._post_state(rm.room, frame)
+            self._post(frame)
 
     def _replay_feed(self, feed: _Feed) -> str | None:
         if self._feeds.get(feed.feed_id) is not feed or feed.joined:

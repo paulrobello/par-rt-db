@@ -975,7 +975,10 @@ class RtDbWsClient(
                         sendLater("leavePresence") { if (room in rooms) null else ClientMessage.LeavePresence(room) }
                     } else {
                         // This collector may have been the one still waiting to send the room's join.
-                        sendLater("presence", then = { ttlFrame(joined) }) { joinFrame(joined, it) }
+                        var rejoined = false
+                        sendLater("presence", then = { if (rejoined) ttlFrame(joined) else null }) { c ->
+                            joinFrame(joined, c).also { rejoined = it != null }
+                        }
                     }
                 }
             }

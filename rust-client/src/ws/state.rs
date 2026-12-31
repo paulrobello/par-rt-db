@@ -9,7 +9,7 @@ use crate::mutation::Transaction;
 use crate::optimistic::project_optimistic_update;
 use crate::query::Query;
 use crate::wire::{
-    AuthedUser, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec,
+    AuthedUser, ClientMessage, PresenceMember, ScheduleInfo, ScheduleWhen, WorkflowInfo, WorkflowSpec,
     WorkflowStatus,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
