@@ -225,10 +225,8 @@ func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
     try rejectUnfitIndexWhere(previous, next)
     for (name, table) in next.tables {
         guard let rule = table.authorize else { continue }
-        if let old = previous?.tables[name], old.authorize == rule, old.fields == table.fields {
-            if try old.indexes == table.indexes || authorizeError(rule, old) != nil {
-                continue
-            }
+        if let old = previous?.tables[name], old.authorize == rule, old.fields == table.fields, try old.indexes == table.indexes || authorizeError(rule, old) != nil {
+            continue
         }
         if let error = try authorizeError(rule, table) {
             throw RtDbError(
