@@ -326,29 +326,43 @@ function withSamplePrincipal(node: unknown): unknown {
 }
 
 /** Refuses an `authorize` rule that does not fit its field types, which would
- * fail every user's scan. A table whose rule and field types are unchanged is
- * skipped, so a schema already holding such a rule can re-push. */
+ * fail every user's scan. An index changes how a value is typed, so a table is
+ * skipped only when its rule and field types are unchanged and either its
+ * indexes are too or the rule already failed, so a schema already holding such
+ * a rule can re-push and add indexes. */
 function rejectUnfitAuthorize(previous: SchemaJson | undefined, next: SchemaJson): void {
   for (const [name, table] of Object.entries(next.tables)) {
+    const rule = table.authorize;
+    if (!rule) continue;
     const old = previous?.tables[name];
     if (
-      !table.authorize ||
-      (old &&
-        canonical(old.authorize ?? null) === canonical(table.authorize) &&
-        canonical(old.fields) === canonical(table.fields))
+      old &&
+      canonical(old.authorize ?? null) === canonical(rule) &&
+      canonical(old.fields) === canonical(table.fields) &&
+      (canonical(old.indexes ?? []) === canonical(table.indexes ?? []) ||
+        authorizeError(rule, old) !== undefined)
     ) {
       continue;
     }
-    try {
-      validateFilter(withSamplePrincipal(table.authorize) as FilterExpr, table);
-    } catch (e) {
-      if (!(e instanceof RtDbError)) throw e;
+    const error = authorizeError(rule, table);
+    if (error) {
       throw new RtDbError(
         "BAD_REQUEST",
-        `authorize on table '${name}' does not fit its fields: ${e.message}`,
+        `authorize on table '${name}' does not fit its fields: ${error.message}`,
       );
     }
   }
+}
+
+/** Why `rule` does not fit `table`, with a sample string for each principal. */
+function authorizeError(rule: FilterExpr, table: TableJson): RtDbError | undefined {
+  try {
+    validateFilter(withSamplePrincipal(rule) as FilterExpr, table);
+  } catch (e) {
+    if (e instanceof RtDbError) return e;
+    throw e;
+  }
+  return undefined;
 }
 
 /** Refuses a new index whose `where` does not fit its field types. An index

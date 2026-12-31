@@ -441,8 +441,10 @@ fn with_sample_principal(node: Value) -> Value {
 }
 
 /// Refuses an `authorize` rule that does not fit its field types, which would
-/// fail every user's scan. A table whose rule and field types are unchanged is
-/// skipped, so a schema already holding such a rule can re-push.
+/// fail every user's scan. An index changes how a value is typed, so a table is
+/// skipped only when its rule and field types are unchanged and either its
+/// indexes are too or the rule already failed, so a schema already holding such
+/// a rule can re-push and add indexes.
 fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Result<(), RtDbError> {
     for (name, table) in &next.tables {
         let Some(rule) = &table.authorize else {
@@ -450,14 +452,13 @@ fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Res
         };
         let unchanged = previous
             .and_then(|schema| schema.tables.get(name))
-            .is_some_and(|old| old.authorize == table.authorize && old.fields == table.fields);
-        if unchanged {
+            .filter(|old| old.authorize == table.authorize && old.fields == table.fields);
+        if let Some(old) = unchanged
+            && (old.indexes == table.indexes || check_authorize(rule, old).is_err())
+        {
             continue;
         }
-        let sampled = serde_json::to_value(rule)
-            .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
-            .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
-        validate::validate_filter(&sampled, table).map_err(|e| {
+        check_authorize(rule, table).map_err(|e| {
             RtDbError::new(
                 ErrorCode::BadRequest,
                 format!(
@@ -468,6 +469,14 @@ fn reject_unfit_authorize(previous: Option<&SchemaDef>, next: &SchemaDef) -> Res
         })?;
     }
     Ok(())
+}
+
+/// Validates `rule` against `table` with a sample string for each principal.
+fn check_authorize(rule: &FilterExpr, table: &TableDef) -> Result<(), RtDbError> {
+    let sampled = serde_json::to_value(rule)
+        .and_then(|raw| serde_json::from_value(with_sample_principal(raw)))
+        .map_err(|e| RtDbError::new(ErrorCode::Internal, e.to_string()))?;
+    validate::validate_filter(&sampled, table)
 }
 
 /// Refuses a new index whose `where` does not fit its field types. An index

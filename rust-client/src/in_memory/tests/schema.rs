@@ -441,3 +441,30 @@ fn push_schema_refuses_an_authorize_rule_that_does_not_fit() {
         .push_schema(&schema(json!(1)))
         .expect("fitting rule");
 }
+
+/// r3-sql-schema-04: an index changes how the rule's value is typed, so adding
+/// one checks an unchanged rule again, unless the rule was already broken.
+#[test]
+fn push_schema_rechecks_authorize_when_indexes_change() {
+    let schema = |json: &str| serde_json::from_str::<SchemaDef>(json).expect("schema json");
+    let plain = schema(
+        r#"{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}}"#,
+    );
+    let indexed = schema(
+        r#"{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}"#,
+    );
+    let mut c = InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default());
+    c.push_schema(&plain).unwrap();
+    let err = c.push_schema(&indexed).unwrap_err();
+    assert!(matches!(err.code, ErrorCode::BadRequest), "got: {err}");
+
+    // A database that already holds the broken rule keeps pushing.
+    c.schema = Some(indexed.clone());
+    let mut more = indexed.clone();
+    let items = more.tables.get_mut("items").expect("items");
+    let mut twin = items.indexes[0].clone();
+    twin.name = "by_k2".into();
+    items.indexes.push(twin);
+    c.push_schema(&indexed).unwrap();
+    c.push_schema(&more).unwrap();
+}

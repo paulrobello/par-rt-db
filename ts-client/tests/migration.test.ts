@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { Migration } from "../src/migration.js";
+import type { SchemaJson } from "../src/protocol.js";
 import { defineSchema, defineTable, t } from "../src/schema.js";
 
 describe("Migration builder", () => {
@@ -132,5 +133,25 @@ describe("InMemoryRtDbClient migrate — setDefault counter with no successor", 
     );
     const docs = (await client.query({ json: { table: "docs" } })) as Record<string, unknown>[];
     expect(docs[0]).not.toHaveProperty("no");
+  });
+});
+
+describe("push authorize check across index changes (r3-sql-schema-04)", () => {
+  const plain = {"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}} as unknown as SchemaJson;
+  const indexed = {"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}} as unknown as SchemaJson;
+
+  it("checks an unchanged rule again when an index is added", () => {
+    const c = new InMemoryRtDbClient();
+    c.pushSchema(plain);
+    expect(() => c.pushSchema(indexed)).toThrow(/does not fit its fields/);
+  });
+
+  it("keeps accepting a database that already holds the broken rule", () => {
+    const c = new InMemoryRtDbClient();
+    (c as unknown as { schema: SchemaJson }).schema = structuredClone(indexed);
+    const more = structuredClone(indexed);
+    more.tables.items?.indexes?.push({ name: "by_k2", fields: ["k"] });
+    c.pushSchema(indexed);
+    c.pushSchema(more);
   });
 });

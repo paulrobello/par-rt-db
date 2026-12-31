@@ -799,3 +799,18 @@ struct SchemaBuilderTests {
         #expect(try wireValue(table).objectValue?["description"] == nil)
     }
 }
+
+// MARK: - Authorize check across index changes
+
+struct SchemaPushAuthorizeTests {
+    @Test func addingAnIndexRechecksAnUnchangedRule() throws {
+        let plain = try decodeStruct(SchemaDef.self, #"{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[],"authorize":{"op":"eq","field":"k","value":5}}}}"#)
+        let indexed = try decodeStruct(SchemaDef.self, #"{"tables":{"items":{"fields":{"k":{"type":"union","variants":[{"type":"literal","value":"a"},{"type":"literal","value":"b"}]}},"indexes":[{"name":"by_k","fields":["k"]}],"authorize":{"op":"eq","field":"k","value":5}}}}"#)
+        try rejectUnfitAuthorize(nil, plain)
+        #expect(throws: RtDbError.self) { try rejectUnfitAuthorize(plain, indexed) }
+        // A schema that already holds the broken rule keeps pushing.
+        var more = indexed
+        more.tables["items"]?.indexes?.append(IndexDef(name: "by_k2", fields: ["k"]))
+        try rejectUnfitAuthorize(indexed, more)
+    }
+}

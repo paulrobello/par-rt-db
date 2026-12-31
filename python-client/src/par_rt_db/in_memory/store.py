@@ -646,26 +646,41 @@ def _with_sample_principal(node: Any) -> Any:
 
 def _reject_unfit_authorize(previous: SchemaDef | None, schema: SchemaDef) -> None:
     """Refuses an ``authorize`` rule that does not fit its field types, which
-    would fail every user's scan. A table whose rule and field types are
-    unchanged is skipped, so a schema already holding such a rule can re-push."""
-    # Imported here: ``validate`` imports this module.
-    from .validate import _validate_filter
-
-    adapter: TypeAdapter[FilterExpr] = TypeAdapter(FilterExpr)
+    would fail every user's scan. An index changes how a value is typed, so a
+    table is skipped only when its rule and field types are unchanged and either
+    its indexes are too or the rule already failed, so a schema already holding
+    such a rule can re-push and add indexes."""
     for name, table in schema.tables.items():
+        if table.authorize is None:
+            continue
         old = previous.tables.get(name) if previous is not None else None
-        if table.authorize is None or (
-            old is not None and old.authorize == table.authorize and old.fields == table.fields
+        if (
+            old is not None
+            and old.authorize == table.authorize
+            and old.fields == table.fields
+            and (old.indexes == table.indexes or _authorize_error(table.authorize, old) is not None)
         ):
             continue
-        raw = adapter.dump_python(table.authorize, mode="json", by_alias=True)
-        try:
-            _validate_filter(adapter.validate_python(_with_sample_principal(raw)), table)
-        except RtDbError as err:
+        err = _authorize_error(table.authorize, table)
+        if err is not None:
             raise RtDbError(
                 ErrorCode.BAD_REQUEST,
                 f"authorize on table '{name}' does not fit its fields: {err.message}",
             ) from err
+
+
+def _authorize_error(rule: FilterExpr, table: TableDef) -> RtDbError | None:
+    """Why ``rule`` does not fit ``table``, with a sample string for each principal."""
+    # Imported here: ``validate`` imports this module.
+    from .validate import _validate_filter
+
+    adapter: TypeAdapter[FilterExpr] = TypeAdapter(FilterExpr)
+    raw = adapter.dump_python(rule, mode="json", by_alias=True)
+    try:
+        _validate_filter(adapter.validate_python(_with_sample_principal(raw)), table)
+    except RtDbError as err:
+        return err
+    return None
 
 
 def _reject_unfit_index_where(previous: SchemaDef | None, schema: SchemaDef) -> None:

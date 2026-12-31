@@ -217,29 +217,40 @@ private func withSamplePrincipal(_ node: JSONValue) -> JSONValue {
 }
 
 /// Refuses an `authorize` rule that does not fit its field types, which would
-/// fail every user's scan. A table whose rule and field types are unchanged is
-/// skipped, so a schema already holding such a rule can re-push.
+/// fail every user's scan. An index changes how a value is typed, so a table is
+/// skipped only when its rule and field types are unchanged and either its
+/// indexes are too or the rule already failed, so a schema already holding such
+/// a rule can re-push and add indexes.
 func rejectUnfitAuthorize(_ previous: SchemaDef?, _ next: SchemaDef) throws {
     try rejectUnfitIndexWhere(previous, next)
     for (name, table) in next.tables {
         guard let rule = table.authorize else { continue }
-        let old = previous?.tables[name]
-        if old?.authorize == rule, old?.fields == table.fields {
-            continue
+        if let old = previous?.tables[name], old.authorize == rule, old.fields == table.fields {
+            if try old.indexes == table.indexes || authorizeError(rule, old) != nil {
+                continue
+            }
         }
-        let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
-        let sampled = try JSONDecoder().decode(
-            FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
-        )
-        do {
-            try validateFilter(sampled, table)
-        } catch let error as RtDbError {
+        if let error = try authorizeError(rule, table) {
             throw RtDbError(
                 code: .badRequest,
                 message: "authorize on table '\(name)' does not fit its fields: \(error.message)"
             )
         }
     }
+}
+
+/// Why `rule` does not fit `table`, with a sample string for each principal.
+private func authorizeError(_ rule: FilterExpr, _ table: TableDef) throws -> RtDbError? {
+    let raw = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(rule))
+    let sampled = try JSONDecoder().decode(
+        FilterExpr.self, from: JSONEncoder().encode(withSamplePrincipal(raw))
+    )
+    do {
+        try validateFilter(sampled, table)
+    } catch let error as RtDbError {
+        return error
+    }
+    return nil
 }
 
 /// Refuses a new index whose `where` does not fit its field types. An index

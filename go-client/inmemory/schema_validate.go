@@ -230,8 +230,10 @@ func withSamplePrincipals(exprs []wire.FilterExpr) []wire.FilterExpr {
 }
 
 // rejectUnfitAuthorize refuses an authorize rule that does not fit its field
-// types, which would fail every user's scan. A table whose rule and field types
-// are unchanged is skipped, so a schema already holding such a rule can re-push.
+// types, which would fail every user's scan. An index changes how a value is
+// typed, so a table is skipped only when its rule and field types are unchanged
+// and either its indexes are too or the rule already failed, so a schema already
+// holding such a rule can re-push and add indexes.
 func rejectUnfitAuthorize(old, next *SchemaDef) error {
 	for name, table := range next.Tables {
 		if table.Authorize == nil {
@@ -239,7 +241,9 @@ func rejectUnfitAuthorize(old, next *SchemaDef) error {
 		}
 		if old != nil {
 			if prev, ok := old.Tables[name]; ok && reflect.DeepEqual(prev.Authorize, table.Authorize) &&
-				reflect.DeepEqual(prev.Fields, table.Fields) {
+				reflect.DeepEqual(prev.Fields, table.Fields) &&
+				(reflect.DeepEqual(prev.Indexes, table.Indexes) ||
+					validateFilterExpr(withSamplePrincipal(prev.Authorize), prev) != nil) {
 				continue
 			}
 		}
