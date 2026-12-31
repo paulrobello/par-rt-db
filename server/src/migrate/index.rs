@@ -74,6 +74,7 @@ pub(super) async fn create_btree_index(
         "CREATE {unique_kw}INDEX \"{index_ident}\" ON \"{pg_schema_name}\".\"{table_ident}\" ({cols}){where_sql}"
     )))
     .execute(&mut **tx)
-    .await?;
+    .await
+    .map_err(|e| RtDbError::from_create_index(e, &index.name))?;
     Ok(())
 }
