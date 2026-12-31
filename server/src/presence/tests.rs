@@ -639,9 +639,8 @@ async fn expire_once_with_nothing_expired_is_idle() {
 // RT-004 regression (adversarial round 1, high): in multi-instance mode the
 // flush task awaited the beat ticker (default 5 s) AFTER the flush tick in
 // every loop iteration, so the 50 ms flush cadence only ran once per beat —
-// joins, state changes and leaves stalled or coalesced for seconds. The two
-// tickers now drive independently (select!), so each state change lands
-// within the flush cadence even when the beat is far away.
+// joins, state changes and leaves stalled or coalesced for seconds. The beat
+// now has a task of its own.
 #[tokio::test]
 async fn multi_instance_flush_task_delivers_each_state_change_without_beat_starvation() {
     let mut c = cfg();
@@ -649,6 +648,7 @@ async fn multi_instance_flush_task_delivers_each_state_change_without_beat_starv
     c.beat_interval_ms = 5000;
     let mgr = PresenceManager::new(None, c, true, "mi-flush-test".to_string(), None);
     let _task = mgr.run_flush_task();
+    let _beat = mgr.run_beat_task();
 
     let (ta, mut ra) = tx();
     let (tb, _rb) = tx();
@@ -734,4 +734,68 @@ async fn a_late_older_peer_snapshot_is_ignored() {
     m.ingest_peer_snapshot("b", "db", "lobby", 0, member())
         .await;
     assert_eq!(members().await, 1, "an unnumbered snapshot is accepted");
+}
+
+/// A publish that cannot get a connection (the beat's, or a TTL expiry's) must
+/// not hold back this replica's own broadcasts.
+#[tokio::test]
+async fn a_blocked_beat_delays_neither_flush_nor_expiry() {
+    let hang = std::time::Duration::from_secs(60);
+    let url = std::env::var("RTDB_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".to_string());
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(2 * hang)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut c = cfg();
+    c.broadcast_interval_ms = 20;
+    c.beat_interval_ms = 20;
+    let m = PresenceManager::new(None, c, true, "beat-test".to_string(), Some(pool.clone()));
+    let (t, mut rx) = tx();
+    m.join("db", 1, "room", None, user("a@b.example"), t, Some(2))
+        .await
+        .unwrap();
+    m.update_state("db", 1, "room", serde_json::json!(1), Some(1))
+        .await
+        .unwrap();
+
+    let held = pool.acquire().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    tokio::time::timeout(hang, m.expire_once())
+        .await
+        .expect("the expiry waited for its publish");
+
+    let seq = m.next_snapshot_seq.load(Ordering::Relaxed);
+    let _flush = m.run_flush_task();
+    let _beat = m.run_beat_task();
+    tokio::time::timeout(hang, async {
+        while m.next_snapshot_seq.load(Ordering::Relaxed) == seq {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a beat started");
+    let peer = PresenceMember {
+        connection_id: "9".to_string(),
+        user: user("peer@remote.example"),
+        state: serde_json::Value::Null,
+    };
+    m.ingest_peer_snapshot("replica-b", "db", "room", 0, vec![peer])
+        .await;
+    tokio::time::timeout(hang, async {
+        loop {
+            let frame = rx.recv().await.expect("channel open");
+            if let Ok(crate::protocol::ServerMessage::PresenceSnapshot { members, .. }) =
+                frame.into_msg()
+                && members.len() == 2
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the blocked beat held back the flush");
+    drop(held);
 }

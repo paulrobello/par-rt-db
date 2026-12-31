@@ -7,8 +7,8 @@
 //! check of its own, and the presence `Session` deliberately carries no
 //! credential (the wire `AuthedUser` strips it), so the manager cannot
 //! re-validate on its own. This registry closes that window: the WS handler
-//! registers a check closure per connection at auth time, and the presence
-//! flush task sweeps the registry on a slow fixed cadence — a connection whose `authorize_op` now fails has
+//! registers a check closure per connection at auth time, and a task
+//! ([`run_sweep_task`]) sweeps the registry on a slow fixed cadence — a connection whose `authorize_op` now fails has
 //! its outbound close flag set (the writer loop tears it down and the normal
 //! exit path evicts its subscriptions and presence sessions) and is removed
 //! here so later sweeps skip it.
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::presence::PresenceManager;
 use crate::subs::ConnId;
 
-/// How often the flush task sweeps every registered connection. The window a
+/// How often the sweep task checks every registered connection. The window a
 /// revoked credential can keep receiving fan-out is bounded by this — well
 /// under the ping-cycle bound the per-op checks alone provide.
 pub(crate) const SWEEP_INTERVAL_MS: u64 = 5_000;
@@ -76,4 +76,18 @@ pub(crate) async fn sweep(presence: &PresenceManager) {
             presence.remove_conn(&db, conn).await;
         }
     }
+}
+
+/// Sweeps every [`SWEEP_INTERVAL_MS`], in a task of its own: a sweep awaits one
+/// credential check per connection and must not hold back presence broadcasts.
+pub(crate) fn run_sweep_task(presence: Arc<PresenceManager>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let period = std::time::Duration::from_millis(SWEEP_INTERVAL_MS);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            sweep(&presence).await;
+        }
+    })
 }

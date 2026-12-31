@@ -212,6 +212,10 @@ pub(super) fn build_realtime(
         // rather than wrapped in `background.spawn`'s `select!` —
         // cancellation relies on `abort` in `BackgroundTasks::cancel`.
         background.track(presence.clone().run_flush_task());
+        background.track(crate::ws_liveness::run_sweep_task(presence.clone()));
+        if config.multi_instance.enabled {
+            background.track(presence.run_beat_task());
+        }
     }
     spawn_listeners(
         pool,
