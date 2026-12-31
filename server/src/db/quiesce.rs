@@ -96,6 +96,7 @@ pub fn quiesce_key(name: &str) -> i64 {
 /// connection and must pass it to [`release_quiesce_lock`].
 pub async fn acquire_quiesce_lock(pool: &PgPool, name: &str) -> Result<PgConnection, RtDbError> {
     let mut connection = pool.acquire().await?.detach();
+    super::bound_dead_peer(&mut connection).await;
     if let Err(error) = sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(quiesce_key(name))
         .execute(&mut connection)
@@ -129,6 +130,7 @@ pub async fn try_acquire_quiesce_lock(
     name: &str,
 ) -> Result<Option<PgConnection>, RtDbError> {
     let mut connection = pool.acquire().await?.detach();
+    super::bound_dead_peer(&mut connection).await;
     let acquired: (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
         .bind(quiesce_key(name))
         .fetch_one(&mut connection)
@@ -281,4 +283,28 @@ pub async fn ensure_quiesce_generation(
         return Err(RtDbError::read_only());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_quiesce_lock_sessions_bound_a_vanished_peer() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".into());
+        let pool = PgPool::connect(&url).await.unwrap();
+        let name = format!("tkeepalive{}", uuid::Uuid::now_v7().simple());
+        let mut waited = acquire_quiesce_lock(&pool, &name).await.unwrap();
+        let mut tried = try_acquire_quiesce_lock(&pool, &format!("{name}b"))
+            .await
+            .unwrap()
+            .unwrap();
+        for conn in [&mut waited, &mut tried] {
+            assert_eq!(
+                crate::db::dead_peer_settings(conn).await,
+                crate::db::BOUNDED_DEAD_PEER_SETTINGS
+            );
+        }
+    }
 }

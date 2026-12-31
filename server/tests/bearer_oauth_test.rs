@@ -596,6 +596,35 @@ async fn cli_bootstrap_flow_delivers_token_via_secret_header_poll() -> anyhow::R
     Ok(())
 }
 
+/// A poll the database cannot answer is a retryable 500, never `expired`, which
+/// both pollers treat as final.
+#[tokio::test]
+async fn a_poll_with_a_failing_database_is_a_500_not_expired() -> anyhow::Result<()> {
+    let mock = MockServer::start().await;
+    let (state, addr) = bearer_state(&mock).await;
+    let browser = no_redirect_client();
+    let cookie_state = begin_login(&browser, addr, None).await;
+    let (cli_state, secret, _) = begin_bearer_cli(addr).await;
+    state.pool.close().await;
+
+    let cookie_poll = browser
+        .get(format!("http://{addr}/auth/state?state={cookie_state}"))
+        .send()
+        .await?;
+    let secret_poll = reqwest::Client::new()
+        .get(format!("http://{addr}/auth/state?state={cli_state}"))
+        .header("x-rtdb-oauth-revoke-secret", secret)
+        .send()
+        .await?;
+    for (path, resp) in [("cookie", cookie_poll), ("secret", secret_poll)] {
+        let status = resp.status();
+        let body = resp.text().await?;
+        assert_eq!(status, 500, "{path} poll: {body}");
+        assert!(!body.contains("expired"), "{path} poll: {body}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn secret_header_poll_answers_expired_without_verifier() -> anyhow::Result<()> {
     // A default-delivery row carries no revoke verifier: the header path must

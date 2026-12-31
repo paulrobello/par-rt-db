@@ -784,9 +784,8 @@ async fn lease_backend_termination_demotes_owner() -> anyhow::Result<()> {
 
     // Operator-style backend termination: A's process keeps running, but its
     // lease session dies and the advisory lock releases. A's lease pool
-    // reopens a connection on the next acquire — the `after_connect` hook
-    // fails it (another session may own the lock), `lease_lost` flips, and
-    // the per-write-turn verification rejects the write.
+    // reopens a connection on the next acquire, which holds no lock: the
+    // per-write-turn verification rejects the write and flips `lease_lost`.
     sqlx::query("SELECT pg_terminate_backend($1)")
         .bind(lease_pid)
         .execute(&pool)

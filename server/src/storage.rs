@@ -876,17 +876,30 @@ pub async fn probe_layout(
     }))
 }
 
-/// How long a chunk may wait for a client that has stopped reading before the
-/// download is abandoned.
-const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest `Content-Type` an upload may store: list and metadata return it
+/// whole, and the storage cap counts only blob bytes.
+const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 
-/// Streams the bytes `span` of a chunked blob, one chunk per statement, so no
-/// pool connection is held while the client is slow or has stopped reading
-/// (RT-615). Only the chunks covering the span are read. The stream ends in an
-/// `Err` whenever it cannot deliver the whole span (blob deleted mid-download,
-/// read failure, send timeout), so the HTTP response aborts instead of ending
-/// as a clean short body. The caller MUST have already validated `db` (the
-/// serve path does via `resolve_db`).
+/// Refuses an over-long `Content-Type`; a cut one would name a wrong type.
+pub(crate) fn check_content_type(content_type: Option<&str>) -> Result<(), RtDbError> {
+    if content_type.is_some_and(|value| value.len() > MAX_CONTENT_TYPE_BYTES) {
+        return Err(RtDbError::bad_request(format!(
+            "Content-Type exceeds {MAX_CONTENT_TYPE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Streams the bytes `span` of a chunked blob. A chunk is read only when the
+/// stream is polled for it, by one statement whose pool connection is returned
+/// before the chunk is yielded: a download holds no connection while the client
+/// is slow or has stopped reading (RT-615), and buffers no chunk ahead. Only the
+/// chunks covering the span are read. The stream ends in an `Err` whenever it
+/// cannot deliver the whole span (blob deleted mid-download, read failure), so
+/// the HTTP response aborts instead of ending as a clean short body. A client
+/// that stops reading is cut off by the server's write bound
+/// ([`crate::serve::WRITE_STALL_TIMEOUT`]). The caller MUST have already
+/// validated `db` (the serve path does via `resolve_db`).
 ///
 /// This is the chunked-layout counterpart to the legacy inline `get`. For
 /// transforms and other callers that need one contiguous buffer, use `get`.
@@ -896,68 +909,64 @@ pub fn stream_chunks(
     id: String,
     span: std::ops::Range<u64>,
 ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    let size = span.end.saturating_sub(span.start);
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
-    tokio::spawn(async move {
-        if let Err(e) = validate_db_name(&db) {
-            tracing::warn!(error = ?e, "storage stream read failed");
-            return;
-        }
-        let schema = pg_schema(&db);
-        let query = format!(
-            "SELECT bytes FROM \"{schema}\".storage_chunks WHERE blob_id = $1 AND seq = $2"
-        );
-        let chunk_size = STORAGE_CHUNK_BYTES as u64;
-        let mut seq = (span.start / chunk_size) as i32;
-        while (seq as u64) * chunk_size < span.end {
-            let row: Result<Option<(Vec<u8>,)>, sqlx::Error> =
-                sqlx::query_as(AssertSqlSafe(query.as_str()))
-                    .bind(&id)
-                    .bind(seq)
-                    .fetch_optional(&pool)
-                    .await;
-            let bytes = match row {
-                Ok(Some((bytes,))) => bytes,
-                Ok(None) => {
-                    tracing::warn!(db = %db, id = %id, "storage stream: blob vanished mid-download");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(error = ?e, "storage stream read failed");
-                    return;
-                }
+    let chunk_size = STORAGE_CHUNK_BYTES as u64;
+    // `None` once the stream has failed.
+    let next = Some(span.start);
+    futures::stream::unfold((pool, db, id, next), move |(pool, db, id, next)| {
+        let end = span.end;
+        async move {
+            let at = next?;
+            if at >= end {
+                return None;
+            }
+            let seq = (at / chunk_size) as i32;
+            let Some(chunk) = read_chunk(&pool, &db, &id, seq).await else {
+                return Some((Err(read_failed()), (pool, db, id, None)));
             };
             let chunk_start = (seq as u64) * chunk_size;
-            let len = bytes.len() as u64;
-            let from = span.start.saturating_sub(chunk_start).min(len);
-            let to = (span.end - chunk_start).min(len);
-            let bytes = Bytes::from(bytes).slice(from as usize..to as usize);
-            seq += 1;
-            // A dropped receiver (client disconnect) and a stalled one both end
-            // the task.
-            if tx
-                .send_timeout(Ok(bytes), STREAM_SEND_TIMEOUT)
-                .await
-                .is_err()
-            {
-                return;
+            let len = chunk.len() as u64;
+            let from = (at - chunk_start).min(len);
+            let to = (end - chunk_start).min(len);
+            // Only the last chunk is short, so a span that reaches past a short
+            // one cannot be delivered.
+            if from == to {
+                return Some((Err(read_failed()), (pool, db, id, None)));
             }
-        }
-    });
-    // The task cannot push an error through a full channel, so the shortfall is
-    // judged on the receiving side.
-    futures::stream::unfold(Some((rx, 0u64)), move |state| async move {
-        let (mut rx, got) = state?;
-        match rx.recv().await {
-            Some(Ok(bytes)) => {
-                let got = got + bytes.len() as u64;
-                Some((Ok(bytes), Some((rx, got))))
-            }
-            Some(Err(e)) => Some((Err(e), None)),
-            None if got < size => Some((Err(std::io::Error::other("storage read failed")), None)),
-            None => None,
+            let bytes = chunk.slice(from as usize..to as usize);
+            Some((Ok(bytes), (pool, db, id, Some(chunk_start + to))))
         }
     })
+}
+
+fn read_failed() -> std::io::Error {
+    std::io::Error::other("storage read failed")
+}
+
+/// One chunk of a blob. `None`, after a logged warning, when it cannot be read.
+async fn read_chunk(pool: &PgPool, db: &str, id: &str, seq: i32) -> Option<Bytes> {
+    if let Err(e) = validate_db_name(db) {
+        tracing::warn!(error = ?e, "storage stream read failed");
+        return None;
+    }
+    let schema = pg_schema(db);
+    let row: Result<Option<(Vec<u8>,)>, sqlx::Error> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT bytes FROM \"{schema}\".storage_chunks WHERE blob_id = $1 AND seq = $2"
+    )))
+    .bind(id)
+    .bind(seq)
+    .fetch_optional(pool)
+    .await;
+    match row {
+        Ok(Some((bytes,))) => Some(Bytes::from(bytes)),
+        Ok(None) => {
+            tracing::warn!(db = %db, id = %id, "storage stream: blob vanished mid-download");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "storage stream read failed");
+            None
+        }
+    }
 }
 
 /// Reads just a `[start, end]` inclusive byte slice of a blob (SEC-123). For a

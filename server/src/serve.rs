@@ -1,4 +1,5 @@
-//! The HTTP serve loop, with a bound on how long a request head may take.
+//! The HTTP serve loop, with a bound on how long a request head may take and,
+//! for the responses that ask for it, on how long a write may stall.
 //!
 //! `axum::serve` gives hyper no timer, which silently disables hyper's header
 //! read timeout: a connection that sends nothing, or half a header, is then
@@ -14,8 +15,10 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, State};
 use axum::http::Request;
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::serve::Listener;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -23,7 +26,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
@@ -36,6 +39,10 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest gap allowed between two frames of a request body. It does not
 /// bound the total time of an upload.
 pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a blob download may go without the client accepting a byte before
+/// its connection is closed. It does not bound the total time of a download.
+pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Test-only switch (`test-support` feature): while set, no meter refills, so
 /// a test can spend a bucket however slowly the server reads.
@@ -153,10 +160,69 @@ impl ByteMeter {
     }
 }
 
-/// A stream whose reads are charged to a [`ByteMeter`].
+/// The write-stall bound of a connection's current response, shared between its
+/// stream and [`bound_writes`]. Unarmed, a write may wait for ever, as SSE,
+/// WebSockets, exports and backups need.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WriteBound(Arc<Mutex<Option<Duration>>>);
+
+impl WriteBound {
+    fn set(&self, limit: Option<Duration>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = limit;
+    }
+
+    fn limit(&self) -> Option<Duration> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Middleware: closes the connection when a write of this response stalls for
+/// `limit`. A body cannot bound this itself, because hyper does not poll it
+/// while the socket write is blocked. [`serve`] disarms at the next request.
+pub(crate) async fn bound_writes(
+    State(limit): State<Duration>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Some(bound) = request.extensions().get::<WriteBound>() {
+        bound.set(Some(limit));
+    }
+    next.run(request).await
+}
+
+/// A stream whose reads are charged to a [`ByteMeter`] and whose writes are
+/// held to a [`WriteBound`].
 struct Metered<T> {
     io: T,
     meter: ByteMeter,
+    bound: WriteBound,
+    /// Runs while a bounded write is blocked.
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl<T> Metered<T> {
+    /// Passes `written` on, unless writes have now been blocked for the bound.
+    fn bounded<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        let limit = match self.bound.limit() {
+            Some(limit) if written.is_pending() => limit,
+            _ => {
+                self.stalled = None;
+                return written;
+            }
+        };
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        ready!(timer.as_mut().poll(cx));
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "client stopped reading",
+        )))
+    }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
@@ -184,7 +250,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.bounded(cx, written)
     }
 
     fn poll_write_vectored(
@@ -192,7 +259,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        let written = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.bounded(cx, written)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -241,15 +309,22 @@ where
             () = shutdown.as_mut() => break,
         };
         let meter = ByteMeter::default();
+        let bound = WriteBound::default();
         let io = Metered {
             io,
             meter: meter.clone(),
+            bound: bound.clone(),
+            stalled: None,
         };
         let service = router
             .clone()
             .map_request(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(ConnectInfo(peer));
                 request.extensions_mut().insert(meter.clone());
+                // A bound belongs to the response that armed it, not to the
+                // connection.
+                bound.set(None);
+                request.extensions_mut().insert(bound.clone());
                 request
             });
         let connection = builder
@@ -283,6 +358,72 @@ mod tests {
     use super::*;
 
     const WINDOW: Duration = Duration::from_secs(10);
+
+    /// A write half that answers each poll with the next scripted outcome:
+    /// `true` accepts the bytes, `false` is pending.
+    struct Scripted(std::collections::VecDeque<bool>);
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.0.pop_front() {
+                Some(true) => Poll::Ready(Ok(buf.len())),
+                _ => Poll::Pending,
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn scripted(outcomes: &[bool], limit: Option<Duration>) -> Metered<Scripted> {
+        let bound = WriteBound::default();
+        bound.set(limit);
+        Metered {
+            io: Scripted(outcomes.iter().copied().collect()),
+            meter: ByteMeter::default(),
+            bound,
+            stalled: None,
+        }
+    }
+
+    fn write_once(io: &mut Metered<Scripted>) -> Poll<io::Result<usize>> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(io).poll_write(&mut cx, b"x")
+    }
+
+    #[tokio::test]
+    async fn the_stall_timer_runs_only_while_a_bounded_write_is_pending() {
+        let long = Duration::from_secs(3600);
+        let mut io = scripted(&[false, false, true, false], Some(long));
+
+        assert!(write_once(&mut io).is_pending());
+        let started = io.stalled.as_ref().expect("a timer").deadline();
+        assert!(write_once(&mut io).is_pending());
+        let kept = io.stalled.as_ref().expect("a timer").deadline();
+        assert_eq!(kept, started, "a repeated poll must not restart the timer");
+
+        assert!(write_once(&mut io).is_ready());
+        assert!(io.stalled.is_none());
+
+        assert!(write_once(&mut io).is_pending());
+        assert!(io.stalled.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_pending_write_starts_no_timer() {
+        let mut io = scripted(&[false], None);
+        assert!(write_once(&mut io).is_pending());
+        assert!(io.stalled.is_none());
+    }
 
     #[test]
     fn a_spent_bucket_trips_and_stays_tripped() {

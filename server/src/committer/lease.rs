@@ -93,6 +93,13 @@ pub(in crate::committer) async fn acquire_ownership_lease(
         // takeover attempt. A starved lease connection errors immediately
         // and the turn fails closed instead of hanging.
         .acquire_timeout(std::time::Duration::from_secs(5))
+        // Every backend this pool opens may come to hold the lock.
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                crate::db::bound_dead_peer(conn).await;
+                Ok(())
+            })
+        })
         .connect_lazy_with((*pool.connect_options()).clone());
     let mut conn = match lease.acquire().await {
         Ok(conn) => conn,
@@ -284,9 +291,9 @@ pub(in crate::committer) enum LeaseVerification {
 
 /// ARC-001 belt-and-braces per-turn lease verification for a multi-instance
 /// OWNER before any write turn, extracted verbatim from `run_committer`'s
-/// dispatch loop. The `after_connect` hook catches a backend REPLACEMENT;
-/// this covers the remaining gap — a still-alive backend whose lock was taken
-/// away (e.g. `pg_advisory_unlock_all`) — and first-turn detection when the
+/// dispatch loop. It covers both a REPLACED backend, which holds no lock, and
+/// a still-alive backend whose lock was taken away (e.g.
+/// `pg_advisory_unlock_all`), as well as first-turn detection when the
 /// flag was set by a concurrent arm. Fail closed: a verification error counts
 /// as lost. On a lost lease the write replies CONFLICT (shadow behavior),
 /// everything already queued behind it is drained and answered CONFLICT too,
@@ -362,6 +369,20 @@ pub(in crate::committer) async fn verify_write_lease_and_demote(
 mod tests {
     use super::{close_and_drain, db_ownership_key};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn the_lease_session_bounds_a_vanished_peer() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".into());
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let db = format!("tkeepalive{}", uuid::Uuid::now_v7().simple());
+        let (lease, _) = super::acquire_ownership_lease(&pool, &db).await.unwrap();
+        let mut conn = lease.acquire().await.unwrap();
+        assert_eq!(
+            crate::db::dead_peer_settings(&mut conn).await,
+            crate::db::BOUNDED_DEAD_PEER_SETTINGS
+        );
+    }
 
     #[test]
     fn quiesce_and_ownership_keys_use_distinct_namespaces() {

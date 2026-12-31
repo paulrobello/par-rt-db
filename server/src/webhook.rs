@@ -1285,7 +1285,11 @@ impl DeliveryLease {
         }
         let conn = match &mut self.conn {
             Some(conn) => conn,
-            None => self.conn.insert(PgConnection::connect_with(options).await?),
+            None => {
+                let mut conn = PgConnection::connect_with(options).await?;
+                crate::db::bound_dead_peer(&mut conn).await;
+                self.conn.insert(conn)
+            }
         };
         if self.held {
             // The lock lives as long as the session does; never re-take it
@@ -1818,6 +1822,20 @@ pub async fn redeliver_failed_deliveries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_delivery_lease_session_bounds_a_vanished_peer() {
+        let url = std::env::var("RTDB_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://rtdb:rtdb@127.0.0.1:55434/rtdb".into());
+        let options: PgConnectOptions = url.parse().unwrap();
+        let mut lease = DeliveryLease::new(uuid::Uuid::now_v7().as_u128() as i64);
+        assert!(lease.acquire_or_verify(&options).await);
+        let conn = lease.conn.as_mut().unwrap();
+        assert_eq!(
+            crate::db::dead_peer_settings(conn).await,
+            crate::db::BOUNDED_DEAD_PEER_SETTINGS
+        );
+    }
 
     /// SEC-005 denylist additions: CGNAT, benchmarking, NAT64, and 6to4.
     #[test]
