@@ -938,31 +938,10 @@ async fn apply_eval_expr(
                 .await
                 .map_err(|e| typed_expr_rejected(e, table, set))?;
 
-            // RT-011: the UPDATE wrote SQL-evaluated values the Rust side
-            // never saw. Re-read the touched docs and run the same value +
-            // constraint validation the write path enforces on `{set}` — a
-            // violation fails the whole migrate txn (naming the field/doc),
-            // so migrated rows can never sit outside their declared type or
-            // bounds.
-            if let Some(ty) = derived_table.fields.get(set) {
-                let id_list: Vec<String> = ids.clone();
-                let rows = sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(
-                    format!("SELECT id, doc FROM \"{schema_name}\".\"{t}\" WHERE id = ANY($1)"),
-                ))
-                .bind(&id_list)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(|e| typed_expr_rejected(e, table, set))?;
-                for (id, doc) in rows {
-                    let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
-                    if !validate_value(ty, v) {
-                        return Err(RtDbError::schema(format!(
-                            "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
-                        )));
-                    }
-                    check_constraints_for_field(derived_table, set, v)?;
-                }
-            }
+            check_evaluated(tx, schema_name, table, derived_table, set, &ids, |e| {
+                typed_expr_rejected(e, table, set)
+            })
+            .await?;
 
             restamp_computed_fields(
                 tx,
@@ -1029,6 +1008,16 @@ async fn apply_eval_expr(
             .execute(&mut **tx)
             .await
             .map_err(raw_sql_rejected)?;
+            check_evaluated(
+                tx,
+                schema_name,
+                table,
+                derived_table,
+                set,
+                &ids,
+                raw_sql_rejected,
+            )
+            .await?;
             // The legacy rewrite feeds the same computed re-stamp: whichever
             // path rewrote the doc, computed values derived from pre-rewrite
             // inputs would be stale until each row's next write.
@@ -1049,6 +1038,42 @@ async fn apply_eval_expr(
             Ok(report(table, ids, fx))
         }
     }
+}
+
+/// RT-011: an `evalExpr` UPDATE writes SQL-evaluated values the Rust side never
+/// saw. Re-reads the touched docs and applies the write path's type and
+/// constraint checks to `set`, so a violation fails the whole migrate txn and
+/// no migrated row sits outside its declared type or bounds.
+async fn check_evaluated(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema_name: &str,
+    table: &str,
+    table_def: &TableDef,
+    set: &str,
+    ids: &[String],
+    rejected: impl Fn(sqlx::Error) -> RtDbError,
+) -> Result<(), RtDbError> {
+    let Some(ty) = table_def.fields.get(set) else {
+        return Ok(());
+    };
+    let rows = sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(format!(
+        "SELECT id, doc FROM \"{schema_name}\".\"{}\" WHERE id = ANY($1)",
+        pg_table(table)
+    )))
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(rejected)?;
+    for (id, doc) in rows {
+        let v = doc.get(set).unwrap_or(&serde_json::Value::Null);
+        if !validate_value(ty, v) {
+            return Err(RtDbError::schema(format!(
+                "migrate evalExpr produced a value violating the declared type of '{set}' on '{table}' (doc {id})"
+            )));
+        }
+        check_constraints_for_field(table_def, set, v)?;
+    }
+    Ok(())
 }
 
 /// Moves the table's sequence past the counter values a directive wrote, so

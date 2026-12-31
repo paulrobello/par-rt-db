@@ -1254,3 +1254,79 @@ async fn change_type_to_int64_keeps_whole_floats() {
     let want = [("exp", "1000"), ("float", "7"), ("int", "5")];
     assert_eq!(got, want.map(|(k, n)| (k.to_string(), n.to_string())));
 }
+
+// ---- r3-sql-schema-12: legacy evalExpr keeps the declared type -------------
+
+/// Applies a legacy `evalExpr` under a throwaway role confined to the database,
+/// which the raw-SQL arm requires, and returns the rows it left. Everything,
+/// the role included, is rolled back.
+async fn legacy_eval(
+    h: &H,
+    set: &str,
+    expr: &str,
+) -> Result<Vec<Value>, rtdb_server::error::RtDbError> {
+    let directives: Vec<rtdb_server::migrate::Directive> = serde_json::from_value(json!([
+        { "op": "evalExpr", "table": "t", "set": set, "expr": expr }
+    ]))
+    .expect("directives");
+    let schema = rtdb_server::db::load_schema(&h.state.pool, h.name())
+        .await
+        .expect("load schema")
+        .expect("pushed schema");
+    let derived = rtdb_server::migrate::plan_migration(&schema, &directives).expect("plan");
+    let role = format!("rtdb_t{}", uuid::Uuid::now_v7().simple());
+    let schema_name = format!("db_{}", h.name());
+    let mut tx = h.state.pool.begin().await.expect("begin");
+    for sql in [
+        format!("CREATE ROLE \"{role}\" NOLOGIN NOSUPERUSER"),
+        format!("GRANT USAGE ON SCHEMA \"{schema_name}\" TO \"{role}\""),
+        format!("GRANT SELECT, UPDATE ON ALL TABLES IN SCHEMA \"{schema_name}\" TO \"{role}\""),
+        format!("SET LOCAL ROLE \"{role}\""),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .expect("confine the transaction");
+    }
+    let applied =
+        rtdb_server::migrate::apply_migration(&mut tx, h.name(), &directives, &derived, false)
+            .await;
+    let docs = match applied {
+        Ok(_) => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT doc FROM \"{schema_name}\".\"t_t\""
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .expect("docs")),
+        Err(err) => Err(err),
+    };
+    tx.rollback().await.expect("rollback");
+    docs
+}
+
+#[tokio::test]
+async fn legacy_eval_expr_keeps_the_declared_type_and_constraints() {
+    let h = H::new(json!({ "t": {
+        "fields": { "k": { "type": "string" }, "n": { "type": "number" } },
+        "constraints": { "n": { "max": 10 } }
+    } }))
+    .await;
+    h.insert("t", json!({ "k": "a", "n": 1 })).await;
+
+    for (set, expr) in [("k", "doc"), ("k", "5"), ("n", "500")] {
+        let err = legacy_eval(&h, set, expr)
+            .await
+            .expect_err("the value does not fit the field");
+        assert_eq!(
+            err.code,
+            rtdb_server::error::ErrorCode::SchemaViolation,
+            "{set} = {expr}: {}",
+            err.message
+        );
+    }
+
+    let docs = legacy_eval(&h, "k", "upper(doc->>'k')")
+        .await
+        .expect("a fitting value applies");
+    assert_eq!(docs[0]["k"], "A");
+}
