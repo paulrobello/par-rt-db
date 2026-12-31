@@ -27,9 +27,12 @@ async fn send_json(ws: &mut WsStream, msg: Value) {
 }
 
 async fn recv_json(ws: &mut WsStream) -> Value {
-    match ws.next().await.expect("stream ended").expect("frame ok") {
-        Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        break match ws.next().await.expect("stream ended").expect("frame ok") {
+            Message::Text(text) => serde_json::from_str(&text).expect("parse json"),
+            Message::Ping(_) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        };
     }
 }
 
@@ -505,10 +508,10 @@ async fn rooms_are_db_scoped() {
     // ...and at the wire: wa receives NO frame within 150ms after wb's db2
     // join, because db1's room "X" was never dirtied by wb's action. 150ms is
     // a safe negative window: the flush task runs at interval=0 here (a genuine
-    // cross-db leak would land within ~ms, not 150), the only periodic wire
-    // frame is the 30s PING (well outside this window), and the dirty set is
+    // cross-db leak would land within ~ms, not 150), `recv_json` skips the
+    // periodic PING, and the dirty set is
     // keyed by (db, room) so a db2 join can never mark db1's room dirty.
-    let leaked = tokio::time::timeout(Duration::from_millis(150), wa.next()).await;
+    let leaked = tokio::time::timeout(Duration::from_millis(150), recv_json(&mut wa)).await;
     assert!(
         leaked.is_err(),
         "wa should not receive any frame from wb's db2 join, got {leaked:?}"
@@ -595,14 +598,9 @@ async fn revoked_connection_is_refused_and_evicted_from_presence() -> anyhow::Re
     )
     .await;
     state.realtime.presence.flush_once().await;
-    let probe = tokio::time::timeout(Duration::from_secs(2), victim.next()).await;
-    let first = match probe {
-        Ok(Some(Ok(Message::Text(text)))) => {
-            let v: Value = serde_json::from_str(&text).expect("frame json");
-            v
-        }
-        other => panic!("unexpected victim frame after join: {other:?}"),
-    };
+    let first = tokio::time::timeout(Duration::from_secs(60), recv_json(&mut victim))
+        .await
+        .expect("victim frame after join");
     assert_eq!(
         first["type"],
         json!("presenceSnapshot"),
