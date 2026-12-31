@@ -185,6 +185,8 @@ async fn stream(
         )));
     }
     let base = cursor;
+    // The newest position the consumer was told, which is where it resumes.
+    let mut told = cursor;
     let mut confirmed = false;
     // `(last seq, bytes, op count)` of each unacked frame.
     let mut in_flight: VecDeque<(i64, usize, i64)> = VecDeque::new();
@@ -265,11 +267,13 @@ async fn stream(
         // An empty frame lets the consumer resume from `head`, so a full page
         // filtered down to nothing must not stand in as the confirmation.
         if !ops.is_empty() || (!confirmed && !full) {
+            let head = last.map_or(head_now.seq, |seq| head_now.seq.max(seq));
+            told = told.max(ops_last.unwrap_or(head));
             let frame = ServerMessage::FeedEvents {
                 feed_id: req.feed_id.clone(),
                 feed_epoch: head_now.log_id.clone(),
                 ops,
-                head: last.map_or(head_now.seq, |seq| head_now.seq.max(seq)),
+                head,
             };
             if let ServerMessage::FeedEvents { ops, .. } = &frame
                 && let Some(op) = ops_last
@@ -293,6 +297,21 @@ async fn stream(
         // the set changed: a newly added table's ops were not looked for.
         if !page_blocked && !nothing_allowed && page_tables == effective {
             cursor = cursor.max(head_now.seq);
+            // The consumer's own cursor moves only on what it receives, so
+            // tell it this one before a trim can reach the older position.
+            // Carries no ops, so nothing to ack.
+            if cursor - told >= BATCH {
+                let frame = ServerMessage::FeedEvents {
+                    feed_id: req.feed_id.clone(),
+                    feed_epoch: head_now.log_id.clone(),
+                    ops: Vec::new(),
+                    head: cursor,
+                };
+                if !out_tx.send(frame) {
+                    return Ok(());
+                }
+                told = cursor;
+            }
         }
         wait_for_wake(&mut wake, db, POLL).await;
     }
