@@ -1893,6 +1893,76 @@ async fn a_refused_room_is_not_replayed() {
     client.close();
 }
 
+/// The server cuts the room name a `presenceErr` echoes to its cap, so a
+/// join refused for an oversize name is echoed under a shorter one.
+#[tokio::test]
+async fn a_cut_echo_refuses_the_longer_join_and_it_is_not_replayed() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    idle_session(&client, &mut ws).await;
+    let echo = "r".repeat(256);
+    let oversize = "r".repeat(300);
+    // The shorter room joins first, so routing by exact name would refuse it instead.
+    let mut control = client.presence(&echo, None);
+    let mut room = client.presence(&oversize, None);
+    for _ in 0..2 {
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presence");
+    }
+    let error = json!({"code":"BAD_REQUEST","message":"invalid room name"});
+    send_json(
+        &mut ws,
+        json!({"type":"presenceErr","room":echo,"error":error}),
+    )
+    .await;
+    timeout(WAIT, room.changed())
+        .await
+        .expect("the longer join never hears its refusal")
+        .unwrap();
+    let refusal = room.error().expect("the room is not refused");
+    assert_eq!(
+        (refusal.code, refusal.message.as_str()),
+        (ErrorCode::BadRequest, "invalid room name")
+    );
+    assert!(
+        control.error().is_none(),
+        "the shorter room was refused too"
+    );
+    // The shorter room keeps its membership: its snapshot still reaches it.
+    send_json(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":echo,"members":[]}),
+    )
+    .await;
+    timeout(WAIT, control.changed()).await.unwrap().unwrap();
+    assert!(control.members().unwrap().is_some_and(|m| m.is_empty()));
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    // The shorter room is replayed. A refused room is not: nothing follows its
+    // join before the subscribe sent now, which marks the end of the replay.
+    let join = next_frame(&mut ws).await.unwrap();
+    assert_eq!(
+        (join["type"].as_str(), join["room"].as_str()),
+        (Some("presence"), Some(echo.as_str())),
+        "{join}"
+    );
+    let _sub = client.subscribe(TableQuery::new("t").collect());
+    let mut after = Vec::new();
+    loop {
+        let frame = next_frame(&mut ws).await.unwrap();
+        match frame["type"].as_str().unwrap() {
+            "presence" => after.push(frame["room"].as_str().unwrap().to_string()),
+            "subscribe" => break,
+            other => panic!("unexpected {other} frame"),
+        }
+    }
+    assert!(
+        after.is_empty(),
+        "replayed after the shorter room: {after:?}"
+    );
+    client.close();
+}
+
 async fn refuse(ws: &mut ServerWs, room: &mut super::client::Presence) {
     let error = json!({"code":"FORBIDDEN","message":"no"});
     send_json(

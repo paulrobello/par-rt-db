@@ -126,6 +126,53 @@ extension WsClientTests {
         try await waitUntil("rejected snapshot") { handle.current == .rejected(expected) }
         await harness.client.close()
     }
+
+    /// The server cuts the room name a `presenceErr` echoes to its cap, so a
+    /// join refused for an oversize name is echoed under a shorter one.
+    @Test(.timeLimit(.minutes(1)))
+    func presenceErrWithACutRoomNameRejectsTheLongerJoin() async throws {
+        let harness = try await connectedClient()
+        let echo = String(repeating: "r", count: 256)
+        let oversize = String(repeating: "r", count: 300)
+        // The shorter room joins first, so routing by exact name would reject it instead.
+        let control = await harness.client.presence(room: echo)
+        var controlSnapshots = control.stream.makeAsyncIterator()
+        let handle = await harness.client.presence(room: oversize)
+        _ = await harness.client.presence(room: "after")
+        try await waitUntil("join frames") {
+            await frames(ofType: "presence", in: harness.fake.sent).count == 3
+        }
+        await harness.fake.release(
+            #"{"type":"presenceErr","room":"\#(echo)","error":{"code":"BAD_REQUEST","message":"invalid room name"}}"#
+        )
+        let expected = RtDbError(code: .badRequest, message: "invalid room name")
+        try await waitUntil("rejected snapshot") { handle.current == .rejected(expected) }
+        if case .rejected = control.current {
+            Issue.record("the shorter room was rejected too")
+        }
+        // The shorter room keeps its listeners: its snapshot still reaches them.
+        await harness.fake.release(#"{"type":"presenceSnapshot","room":"\#(echo)","members":[]}"#)
+        let controlList = await controlSnapshots.next()
+        #expect(controlList == .members([]))
+        await harness.fake.enqueueClose(nil)
+        try await waitUntil("redial") {
+            if await frames(ofType: "auth", in: harness.fake.sent).count == 2 {
+                return true
+            }
+            harness.scheduler.advance(250)
+            return false
+        }
+        await harness.fake.release(authOkFrame)
+        // The refused room is not replayed: the shorter room is, and the last
+        // room joined marks the end of the replay.
+        try await waitUntil("replayed joins") {
+            await frames(ofType: "presence", in: harness.fake.sent).count == 5
+        }
+        let replayed = await frames(ofType: "presence", in: harness.fake.sent).suffix(2)
+        #expect(replayed.first?.contains("room\":\"\(echo)\"") == true)
+        #expect(replayed.last?.contains("room\":\"after\"") == true)
+        await harness.client.close()
+    }
 }
 
 // MARK: - Oversize frames

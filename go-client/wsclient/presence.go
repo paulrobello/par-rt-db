@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
@@ -433,22 +434,55 @@ func (c *Client) confirmPresence(room string) {
 // presenceError reports a presenceErr. Before the first snapshot it may answer
 // the join or an update sent behind it, so the room is only marked.
 func (c *Client) presenceError(m wire.ServerPresenceErr) {
+	err := envelopeToRtDb(m.Error)
 	c.presenceMu.Lock()
-	if _, joined := c.presenceJoins[m.Room]; joined && !c.presenceConfirmed[m.Room] {
-		c.presenceRefused[m.Room] = true
+	rooms := c.presenceErrRooms(m.Room, err)
+	for _, room := range rooms {
+		if _, joined := c.presenceJoins[room]; joined && !c.presenceConfirmed[room] {
+			c.presenceRefused[room] = true
+		}
 	}
 	fn := c.presenceFailed
 	c.presenceMu.Unlock()
 	if fn != nil {
-		fn(m.Room, envelopeToRtDb(m.Error))
+		for _, room := range rooms {
+			fn(room, err)
+		}
 	}
+}
+
+// presenceErrRooms returns the joined rooms a presenceErr that echoes echoed
+// answers. The server cuts an oversize room name to its cap, so a join refused
+// for its name is echoed under a shorter one. A frame for a room that is not
+// joined, or a name refusal for one that is, answers every joined room without a
+// snapshot on this session whose name is longer and starts with the echo; with
+// none, it answers the room it names. Every other frame answers only that room.
+// presenceMu is held.
+func (c *Client) presenceErrRooms(echoed string, err *rtdberrors.RtDbError) []string {
+	_, named := c.presenceJoins[echoed]
+	nameRefusal := err.Code == rtdberrors.CodeBadRequest && err.Message == "invalid room name"
+	if echoed != "" && (!named || nameRefusal) {
+		var longer []string
+		for room := range c.presenceJoins {
+			if !c.presenceConfirmed[room] && len(room) > len(echoed) && strings.HasPrefix(room, echoed) {
+				longer = append(longer, room)
+			}
+		}
+		if len(longer) > 0 {
+			return longer
+		}
+	}
+	// The connection-wide callback also receives errors for rooms not joined.
+	return []string{echoed}
 }
 
 // OnPresenceError registers a callback for presenceErr frames. The room stays
 // registered and LeavePresence still leaves it. An error before the first member
 // list may mean the join was refused: such a room is not rejoined after a
 // reconnect unless a member list arrives, and joining again sends a new join
-// that earlier claims share. The callback runs on the read goroutine, so it must not call Close or wait for a
+// that earlier claims share. The server cuts the room name an error echoes to
+// its cap, so a join refused for an oversize name is reported on that room, by
+// its start. The callback runs on the read goroutine, so it must not call Close or wait for a
 // reply.
 func (c *Client) OnPresenceError(fn func(room string, err *rtdberrors.RtDbError)) {
 	c.presenceMu.Lock()

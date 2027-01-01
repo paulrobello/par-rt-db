@@ -806,7 +806,9 @@ export class RtDbClient {
    * does NOT leave the room — call its `leave()` for that. Mirrors `subscribe`'s
    * send + register pattern, keyed by `room` instead of `queryId`.
    *
-   * `onError` receives every `presenceErr` for the room. One that arrives
+   * `onError` receives every `presenceErr` for the room. The server cuts the
+   * room name an error echoes to its cap, so a join refused for an oversize
+   * name is reported on this room, by its start. One that arrives
    * before the first snapshot may have refused the join, or only an update sent
    * right behind it: a snapshot that still arrives is delivered as usual,
    * `leavePresence` still leaves, the room is not replayed on reconnect, and the
@@ -1526,15 +1528,38 @@ export class RtDbClient {
       this.onPresenceDelta(msg.room, msg.seq, msg.joined, msg.left, msg.stateChanged);
       return;
     }
-    const listeners = [...(this.presenceErrorListeners.get(msg.room)?.keys() ?? [])];
-    // With a snapshot the membership stands. Without one it may or may not.
-    if (this.joinedRooms.has(msg.room) && !this.confirmedRooms.has(msg.room)) {
-      this.refusedRooms.add(msg.room);
-    }
     const error = RtDbError.fromEnvelope(msg.error);
-    for (const fn of listeners) {
-      isolate(() => fn(error));
+    for (const room of this.presenceErrRooms(msg.room, error)) {
+      const listeners = [...(this.presenceErrorListeners.get(room)?.keys() ?? [])];
+      // With a snapshot the membership stands. Without one it may or may not.
+      if (this.joinedRooms.has(room) && !this.confirmedRooms.has(room)) {
+        this.refusedRooms.add(room);
+      }
+      for (const fn of listeners) {
+        isolate(() => fn(error));
+      }
     }
+  }
+
+  /** The rooms a `presenceErr` that echoes `echoed` answers. The server cuts
+   * an oversize room name to its cap, so a join refused for its name is echoed
+   * under a shorter one. A frame for a room that is not joined, or a name
+   * refusal for one that is, answers every joined room without a snapshot on
+   * this session whose name is longer and starts with the echo; with none, it
+   * answers the room it names. Every other frame answers only that room. */
+  private presenceErrRooms(echoed: string, error: RtDbError): string[] {
+    const named = this.joinedRooms.has(echoed) ? [echoed] : [];
+    const nameRefusal = error.code === "BAD_REQUEST" && error.message === "invalid room name";
+    if (echoed.length > 0 && (named.length === 0 || nameRefusal)) {
+      const longer = [...this.joinedRooms.keys()].filter(
+        (room) =>
+          !this.confirmedRooms.has(room) && room.length > echoed.length && room.startsWith(echoed),
+      );
+      if (longer.length > 0) {
+        return longer;
+      }
+    }
+    return named;
   }
 
   private dropRoom(room: string): void {

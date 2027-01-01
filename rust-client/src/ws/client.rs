@@ -387,7 +387,9 @@ impl RtDbClient {
     /// by room name); each call returns a fresh [`Presence`] handle. After a
     /// `presenceErr` that preceded the first snapshot, the next call sends the
     /// join again (keeping the published state unless given one) and the
-    /// earlier handles share its answer. If the
+    /// earlier handles share its answer. The server cuts the room name an
+    /// error echoes to its cap, so a join refused for an oversize name is
+    /// reported on this room, by its start. If the
     /// connection is down, the join is registered and sent on the next successful
     /// auth — same gate as [`subscribe`](Self::subscribe).
     ///

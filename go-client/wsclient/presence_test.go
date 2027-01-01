@@ -9,12 +9,14 @@ package wsclient
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	rtdberrors "github.com/paulrobello/par-rt-db/go-client/errors"
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
 
@@ -174,5 +176,88 @@ func TestPresenceDeltaUnknownRoomIgnored(t *testing.T) {
 	defer mu.Unlock()
 	if delivered != 0 {
 		t.Fatalf("unknown-room delta must not deliver, got %d callbacks", delivered)
+	}
+}
+
+// The server cuts the room name a presenceErr echoes to its cap, so a join
+// refused for an oversize name is echoed under a shorter one.
+func TestCutEchoReportsTheLongerJoin(t *testing.T) {
+	frames, conns := make(chan map[string]any, 16), make(chan *websocket.Conn, 4)
+	c := r8Connect(t, r8Recorder(t, frames, conns), WithBackoff(10*time.Millisecond, 10*time.Millisecond))
+	conn := r8Next(t, conns)
+	echo, oversize := strings.Repeat("r", 256), strings.Repeat("r", 300)
+	type report struct {
+		room string
+		err  *rtdberrors.RtDbError
+	}
+	errs := make(chan report, 4)
+	lists := make(chan string, 4)
+	c.OnPresenceError(func(room string, err *rtdberrors.RtDbError) { errs <- report{room, err} })
+	c.OnPresence(func(room string, _ []wire.PresenceMember) { lists <- room })
+	ctx := context.Background()
+	// The shorter room joins first, so routing by exact name would report it there.
+	for _, room := range []string{echo, oversize} {
+		if err := c.JoinPresence(ctx, room, wire.String("s")); err != nil {
+			t.Fatal(err)
+		}
+		r8Next(t, frames)
+	}
+	r8Send(conn, wire.ServerPresenceErr{Room: echo, Error: wire.ErrorEnvelope{
+		Code: string(rtdberrors.CodeBadRequest), Message: "invalid room name",
+	}})
+	got := r8Next(t, errs)
+	if got.room != oversize || got.err.Code != rtdberrors.CodeBadRequest || got.err.Message != "invalid room name" {
+		t.Fatalf("error = %+v", got)
+	}
+	// The shorter room keeps its membership: its list still arrives, and once
+	// that later frame is handled no refusal of it has followed.
+	r8Send(conn, wire.ServerPresenceSnapshot{Room: echo, Members: []wire.PresenceMember{r8Member("1")}})
+	if room := r8Next(t, lists); room != echo {
+		t.Fatalf("list for %v", room)
+	}
+	select {
+	case got := <-errs:
+		t.Fatalf("the shorter room was refused too: %+v", got)
+	default:
+	}
+	// The connection-wide callback still sees unassociated errors unchanged.
+	r8Send(conn, wire.ServerPresenceErr{Room: "other", Error: wire.ErrorEnvelope{
+		Code: string(rtdberrors.CodeForbidden), Message: "presence not enabled",
+	}})
+	r8Send(conn, wire.ServerPresenceSnapshot{Room: echo, Members: []wire.PresenceMember{r8Member("1")}})
+	r8Next(t, lists)
+	select {
+	case got := <-errs:
+		if got.room != "other" || got.err.Code != rtdberrors.CodeForbidden {
+			t.Fatalf("unassociated error = %+v", got)
+		}
+	default:
+		t.Fatal("unassociated presence error was dropped")
+	}
+	_ = conn.CloseNow()
+	r8Next(t, conns)
+	// Only the shorter room is replayed. A subscribe made once that replay has
+	// started, so on an up session, marks its end.
+	var replayed []string
+	marked := false
+	for {
+		m := r8Next(t, frames)
+		switch m["type"] {
+		case "presence":
+			replayed = append(replayed, m["room"].(string))
+		case "subscribe":
+			if !slices.Equal(replayed, []string{echo}) {
+				t.Fatalf("replayed %v", replayed)
+			}
+			return
+		default:
+			t.Fatalf("unexpected frame %v", m)
+		}
+		if !marked {
+			marked = true
+			if _, err := c.Subscribe(ctx, wire.Query{Table: "t"}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

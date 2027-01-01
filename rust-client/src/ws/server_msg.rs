@@ -1,6 +1,6 @@
 use super::state::{
-    ClientInner, Cmd, MutReply, PendingQueues, PresenceSnapshot, SchedReply, ScheduleOutcome,
-    Snapshot, SubMaps, WfReply, WorkflowOutcome,
+    ClientInner, Cmd, MutReply, PendingQueues, PresenceMaps, PresenceRoomState, PresenceSnapshot,
+    SchedReply, ScheduleOutcome, Snapshot, SubMaps, WfReply, WorkflowOutcome,
 };
 use crate::error::{ErrorCode, RtDbError};
 use crate::feed;
@@ -373,19 +373,52 @@ fn on_presence(inner: &Arc<ClientInner>, msg: ServerMessage) {
             // sent again. Afterwards it refused one frame (a rate-limited
             // update, say): report it and keep folding the member list.
             let maps = inner.presence.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(state) = maps.by_room.get(&room) {
+            for state in presence_err_rooms(&maps, &room, &error) {
                 if state.confirmed.load(Ordering::SeqCst) {
-                    *state.update_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+                    *state.update_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(error.clone());
                     // Wake `changed()` without touching the member list.
                     state.tx.send_modify(|_| {});
                 } else {
                     state.refused.store(true, Ordering::SeqCst);
-                    state.tx.send_replace(PresenceSnapshot::Error(error));
+                    state
+                        .tx
+                        .send_replace(PresenceSnapshot::Error(error.clone()));
                 }
             }
         }
         _ => unreachable!("on_presence called with a non-presence message"),
     }
+}
+
+/// The rooms a `presenceErr` that echoes `echoed` answers. The server cuts an
+/// oversize room name to its cap, so a join refused for its name is echoed
+/// under a shorter one. A frame for a room that is not joined, or a name
+/// refusal for one that is, answers every joined room without a snapshot on
+/// this session whose name is longer and starts with the echo; with none, it
+/// answers the room it names. Every other frame answers only that room.
+fn presence_err_rooms<'a>(
+    maps: &'a PresenceMaps,
+    echoed: &str,
+    error: &RtDbError,
+) -> Vec<&'a Arc<PresenceRoomState>> {
+    let named = maps.by_room.get(echoed);
+    let name_refusal = error.code == ErrorCode::BadRequest && error.message == "invalid room name";
+    if !echoed.is_empty() && (named.is_none() || name_refusal) {
+        let longer: Vec<_> = maps
+            .by_room
+            .values()
+            .filter(|state| {
+                !state.confirmed.load(Ordering::SeqCst)
+                    && state.room.len() > echoed.len()
+                    && state.room.starts_with(echoed)
+            })
+            .collect();
+        if !longer.is_empty() {
+            return longer;
+        }
+    }
+    named.into_iter().collect()
 }
 
 /// Decrement a shape's refcount, removing it from both maps if it hit zero.
