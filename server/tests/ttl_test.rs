@@ -1210,3 +1210,204 @@ async fn reaper_gets_past_a_batch_of_rows_it_cannot_delete() {
 
     let _ = db::drop_database(&pool, &db).await;
 }
+
+// r4-new-code-01: a table that gains at least `ttl_batch` expired rows per
+// sweep never wraps its cursor, so a row that a sweep could not delete was
+// never selected again once its child was gone. The cursor ages out instead.
+// `clock` has no children and loses exactly `ttl_batch` rows per sweep, so it
+// counts sweeps without timing them.
+#[tokio::test]
+async fn a_held_row_is_retried_while_the_backlog_never_runs_dry() -> anyhow::Result<()> {
+    const TTL_BATCH: i64 = 2;
+    const HELD: usize = 2;
+    const CLOCK_ROWS: i64 = 200;
+    const BACKLOG_ROWS: i64 = 100;
+    /// A row that failed a sweep is selected again this many sweeps later at
+    /// the latest, so it is gone by then once its child is.
+    const RETRY_SWEEPS: i64 = 9;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    let mut config = crate::common::test_config();
+    config.ttl_sweep_interval_secs = 1;
+    config.ttl_batch = TTL_BATCH;
+    let pool = crate::common::connect_and_bootstrap(&config.database_url)
+        .await
+        .expect("connect + bootstrap");
+    let state = rtdb_server::AppState::new(pool, config, crate::common::test_hot());
+    let pool = state.pool.clone();
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    db::create_database(&pool, &name)
+        .await
+        .expect("create fresh database");
+    let db = crate::common::wrap_test_db(name);
+    let schema: SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {
+            "sessions": {
+                "fields": {
+                    "expiresAt": { "type": "number" },
+                    "userId": { "type": "string" }
+                },
+                "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+                "ttl": { "field": "expiresAt" }
+            },
+            "children": {
+                "fields": {
+                    "sessionId": { "type": "id", "table": "sessions", "onDelete": "restrict" }
+                },
+                "indexes": [{ "name": "by_session", "fields": ["sessionId"] }]
+            },
+            "clock": {
+                "fields": { "expiresAt": { "type": "number" } },
+                "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+                "ttl": { "field": "expiresAt" }
+            }
+        }
+    }))
+    .expect("parse schema");
+    ddl::push_schema(&pool, &db, schema).await.expect("push");
+    let relation =
+        |table: &str| format!("\"{}\".\"{}\"", ddl::pg_schema(&db), ddl::pg_table(table));
+    let (sessions, clock) = (relation("sessions"), relation("clock"));
+    let expires = ddl::pg_col("expiresAt");
+    // Rows written straight into the table: the reaper reads no side table.
+    let expired_rows = |table: &str, kind: &str, first: i64, count: i64, expires_at: f64| {
+        sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} (id, doc, created_at, \"{expires}\") \
+             SELECT '{kind}-' || ({first} + g), \
+                    json_build_object('userId', '{kind}', 'expiresAt', {expires_at}), \
+                    0, {expires_at} \
+             FROM generate_series(1, {count}) g"
+        ))
+    };
+    // (rows left on the clock, held rows, free rows) of one statement.
+    let snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(format!(
+            "SELECT (SELECT count(*) FROM {clock}), \
+                    (SELECT count(*) FROM {sessions} WHERE doc->>'userId' = 'held'), \
+                    (SELECT count(*) FROM {sessions} WHERE doc->>'userId' = 'free')"
+        )))
+        .fetch_one(&pool)
+        .await
+        .expect("snapshot")
+    };
+    let run = async |step: Step| {
+        let outcome = state
+            .realtime
+            .committers
+            .mutate(
+                &db,
+                None,
+                Transaction { steps: vec![step] },
+                PrincipalCtx::bypass(),
+            )
+            .await
+            .expect("mutate");
+        outcome.results[0]["id"].as_str().unwrap_or("").to_string()
+    };
+    let object = |value: serde_json::Value| value.as_object().expect("object").clone();
+    // The held rows are created live, so no sweep meets one without its child,
+    // then they expire as the oldest rows of the table.
+    let live = db::now_ms() + 3_600_000;
+    let mut held = Vec::new();
+    for _ in 0..HELD {
+        held.push(
+            run(Step::Insert {
+                table: "sessions".to_string(),
+                doc: object(serde_json::json!({ "userId": "held", "expiresAt": live })),
+            })
+            .await,
+        );
+    }
+    let mut children = Vec::new();
+    for id in &held {
+        children.push(
+            run(Step::Insert {
+                table: "children".to_string(),
+                doc: object(serde_json::json!({ "sessionId": id })),
+            })
+            .await,
+        );
+    }
+    let past = db::now_ms() - 1_000_000;
+    for id in &held {
+        run(Step::Patch {
+            table: "sessions".to_string(),
+            id: id.clone(),
+            fields: object(serde_json::json!({ "expiresAt": past })),
+        })
+        .await;
+    }
+    // Free rows behind them, more than `RETRY_SWEEPS` sweeps delete.
+    sqlx::query(expired_rows(
+        &sessions,
+        "free",
+        0,
+        BACKLOG_ROWS,
+        (past + 100_000) as f64,
+    ))
+    .execute(&pool)
+    .await?;
+    sqlx::query(expired_rows(&clock, "tick", 0, CLOCK_ROWS, 1.0))
+        .execute(&pool)
+        .await?;
+
+    // Two sweeps since the clock exists: the cursor has passed the held rows.
+    let passed = wait_until(WAIT, || async {
+        snapshot().await.0 <= CLOCK_ROWS - TTL_BATCH * 2
+    })
+    .await;
+    assert!(passed, "the reaper did not sweep");
+    let before = snapshot().await.0;
+    for id in &children {
+        run(Step::Delete {
+            table: "children".to_string(),
+            id: id.clone(),
+        })
+        .await;
+    }
+    // Free rows keep arriving while the freed rows wait for a retry.
+    let mut arrived = 0;
+    let deadline = std::time::Instant::now() + WAIT;
+    let retried = loop {
+        let (left, still_held, free) = snapshot().await;
+        if still_held == 0 {
+            break Some(((before - left) / TTL_BATCH, free));
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reaper stopped sweeping: {left} clock rows"
+        );
+        // Far past the bound: the rows are not being retried.
+        if before - left >= TTL_BATCH * (RETRY_SWEEPS + 11) {
+            break None;
+        }
+        arrived += TTL_BATCH;
+        sqlx::query(expired_rows(
+            &sessions,
+            "free",
+            BACKLOG_ROWS + arrived - TTL_BATCH,
+            TTL_BATCH,
+            (db::now_ms() - 60_000) as f64,
+        ))
+        .execute(&pool)
+        .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let Some((sweeps, waiting)) = retried else {
+        panic!(
+            "{HELD} freed rows were still present {} sweeps after their children went",
+            RETRY_SWEEPS + 11
+        );
+    };
+    assert!(
+        sweeps <= RETRY_SWEEPS,
+        "the freed rows were retried {sweeps} sweeps after their children went"
+    );
+    assert!(
+        waiting >= TTL_BATCH,
+        "the backlog ran dry: {waiting} free rows were waiting"
+    );
+
+    let _ = db::drop_database(&pool, &db).await;
+    Ok(())
+}

@@ -8,15 +8,22 @@ use super::*;
 /// [`Committers::reclaim_idle_once`] test seam and the spawned sweep loop share
 /// one implementation. Returns the number of dbs retired this pass.
 ///
-/// Soundness: a db meeting all three gates (stale activity, no live
-/// subscriptions, no pending or running job or run) has no outstanding client demand
-/// and no due background work, so retiring its tasks loses nothing — the next
-/// request respawns them via `channel_for`. The eviction re-checks
-/// `last_activity` under the lock so a request that arrived between snapshot and
-/// evict refreshes the clock and survives. The `Shutdown` is enqueued (not
-/// prepended), so it runs behind any in-flight queued work and the single-writer
-/// invariant holds. `scheduler::next_due` gates pending cron/one-shot jobs so a
-/// db with future due work is never reclaimed.
+/// Soundness: a db meeting all four gates (stale activity, no live
+/// subscriptions, no pending or running job or run, no expired `ttl` row) has
+/// no outstanding client demand and no due background work, so retiring its
+/// tasks loses nothing — the next request respawns them via `channel_for`. The
+/// eviction re-checks `last_activity` under the lock so a request that arrived
+/// between snapshot and evict refreshes the clock and survives. The `Shutdown`
+/// is enqueued (not prepended), so it runs behind any in-flight queued work and
+/// the single-writer invariant holds. `scheduler::next_due` gates pending
+/// cron/one-shot jobs so a db with future due work is never reclaimed.
+///
+/// An expired `ttl` row is due work of the same kind: only the spawned reaper
+/// deletes it, and its first sweep comes one `RTDB_TTL_SWEEP_INTERVAL_SECS`
+/// after the spawn, so an idle threshold shorter than that would retire every
+/// woken database before its first sweep. The row keeps the database spawned
+/// until the reaper deletes it — for a row a `restrict` child holds, as long
+/// as the child exists.
 pub(in crate::committer) async fn reclaim_idle_pass(
     pool: &PgPool,
     subs: &Arc<SubscriptionManager>,
@@ -56,6 +63,12 @@ pub(in crate::committer) async fn reclaim_idle_pass(
         // A `running` job or run is work in progress that neither `next_due`
         // reports.
         if !matches!(has_running_work(pool, &db).await, Ok(false)) {
+            continue;
+        }
+        // An expired `ttl` row is work only the spawned reaper does, so a
+        // failed probe counts as one: a read that failed must not cost the
+        // database its tasks.
+        if !matches!(super::wake::db_has_expired_rows(pool, &db).await, Ok(false)) {
             continue;
         }
         // Enqueue Shutdown + mark the entry draining, but do NOT remove it

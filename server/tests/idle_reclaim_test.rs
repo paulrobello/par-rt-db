@@ -2,8 +2,9 @@
 //!
 //! A database whose committer was spawned is retired by `reclaim_idle_once`
 //! once it has had no client activity for `RTDB_DB_IDLE_RECLAIM_SECS` AND has no
-//! live subscriptions AND no pending or running job or workflow run. These
-//! cover the three gates plus the respawn contract:
+//! live subscriptions AND no pending or running job or workflow run AND no
+//! expired row of a `ttl` table. These cover the gates plus the respawn
+//! contract:
 //!
 //! 1. a genuinely-idle db is reclaimed (its committer exits) and the next
 //!    request respawns a fresh committer cleanly;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::common::{
     connect_and_bootstrap_pooled, fresh_db, test_config, test_hot, test_state_with_idle_reclaim,
-    wait_until,
+    wait_until, wrap_test_db,
 };
 use rtdb_server::auth::PrincipalCtx;
 use rtdb_server::db::now_ms;
@@ -376,5 +377,130 @@ async fn a_running_job_or_workflow_protects_db() -> anyhow::Result<()> {
             "a running row in {table} must keep the db spawned"
         );
     }
+    Ok(())
+}
+
+/// Drives the sweep until `db` is no longer spawned. The server's own sweep
+/// may get there first, so this looks at the outcome.
+async fn await_reclaimed(state: &rtdb_server::AppState, db: &str) {
+    let reclaimed = wait_until(Duration::from_secs(60), || async {
+        state.realtime.committers.reclaim_idle_once().await;
+        !state.realtime.committers.is_spawned(db).await
+    })
+    .await;
+    assert!(reclaimed, "db {db} without work was not reclaimed");
+}
+
+async fn run_step(state: &rtdb_server::AppState, db: &str, step: Step) -> String {
+    let outcome = state
+        .realtime
+        .committers
+        .mutate(
+            db,
+            None,
+            Transaction { steps: vec![step] },
+            PrincipalCtx::bypass(),
+        )
+        .await
+        .expect("mutate");
+    outcome.results[0]["id"].as_str().unwrap_or("").to_string()
+}
+
+/// r4-lifecycle-01: only the spawned reaper deletes an expired row of a `ttl`
+/// table, so idle reclaim leaves that database alone until the row is gone. A
+/// `ttl` table without an expired row does not keep it. The sweep interval of
+/// this state is the default (60s), so no reaper sweep runs here.
+#[tokio::test]
+async fn an_expired_ttl_row_keeps_an_idle_database_spawned() -> anyhow::Result<()> {
+    let state = test_state_with_idle_reclaim(IDLE_SECS).await;
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    rtdb_server::db::create_database(&state.pool, &name).await?;
+    let db = wrap_test_db(name);
+    let schema: rtdb_server::schema::SchemaDef = serde_json::from_value(serde_json::json!({
+        "tables": {
+            "sessions": {
+                "fields": {
+                    "expiresAt": { "type": "number" },
+                    "userId": { "type": "string" }
+                },
+                "indexes": [{ "name": "by_expiresAt", "fields": ["expiresAt"] }],
+                "ttl": { "field": "expiresAt" }
+            }
+        }
+    }))
+    .expect("parse schema");
+    rtdb_server::ddl::push_schema(&state.pool, &db, schema).await?;
+    let committers = &state.realtime.committers;
+    let insert = |expires_at: i64| Step::Insert {
+        table: "sessions".to_string(),
+        doc: serde_json::json!({ "userId": "u1", "expiresAt": expires_at })
+            .as_object()
+            .expect("object")
+            .clone(),
+    };
+    let live = now_ms() + 3_600_000;
+
+    // A `ttl` table whose only row is live is not work.
+    run_step(&state, &db, insert(live)).await;
+    assert!(
+        committers.is_spawned(&db).await,
+        "the insert spawned the db"
+    );
+    idle().await;
+    await_reclaimed(&state, &db).await;
+
+    // A subscription keeps the server's own sweep off the db while the row is
+    // expired and the sweep below is driven by hand.
+    let id = run_step(&state, &db, insert(live)).await;
+    assert!(committers.is_spawned(&db).await, "the db respawned");
+    let conn = next_conn_id();
+    let (tx, _rx) = rtdb_server::ws::Outbound::channel(64);
+    let count: Query =
+        serde_json::from_value(serde_json::json!({ "table": "sessions", "count": true }))
+            .expect("parse query");
+    committers
+        .subscribe(
+            &db,
+            conn,
+            "q".to_string(),
+            count,
+            tx,
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    run_step(
+        &state,
+        &db,
+        Step::Patch {
+            table: "sessions".to_string(),
+            id: id.clone(),
+            fields: serde_json::json!({ "expiresAt": now_ms() - 1_000_000 })
+                .as_object()
+                .expect("object")
+                .clone(),
+        },
+    )
+    .await;
+    idle().await;
+    state.realtime.subs.remove_conn(&db, conn).await;
+    let reclaimed = committers.reclaim_idle_once().await;
+    assert!(
+        reclaimed == 0 && committers.is_spawned(&db).await,
+        "a db with an expired TTL row must not be reclaimed"
+    );
+
+    // Once the row is gone the db is idle again.
+    run_step(
+        &state,
+        &db,
+        Step::Delete {
+            table: "sessions".to_string(),
+            id,
+        },
+    )
+    .await;
+    idle().await;
+    await_reclaimed(&state, &db).await;
+
     Ok(())
 }

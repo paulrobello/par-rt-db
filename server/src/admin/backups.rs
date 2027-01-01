@@ -157,7 +157,8 @@ pub(super) struct RestoreResponse {
 /// DB. `confirm` must equal `name` (typed guard, mirroring `delete_db`). The
 /// live DB is never touched — `restore_to_new_db` creates a fresh target DB
 /// and `pg_restore`s into it, leaving the committer and all live connections
-/// undisturbed. Returns the target DB name and cutover instructions.
+/// undisturbed. Returns the target DB name and cutover instructions. A server
+/// stop drops the target of a restore that has not finished.
 pub(super) async fn restore_backup(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
@@ -168,25 +169,27 @@ pub(super) async fn restore_backup(
             "confirmation does not match backup filename",
         ));
     }
-    // Spawned because a client disconnect drops the handler future: pg_restore
-    // would run on, but the step that carries the live hot config would not.
-    // The task logs the outcome itself, as nobody may be left to read it.
-    let target = tokio::spawn(async move {
-        let result = crate::backup::restore_to_new_db(
-            &state.config.database_url,
-            &state.config.backup.dir,
-            &body.name,
-        )
-        .await;
+    // Spawned because a client disconnect drops the handler future: the
+    // restore goes on in the task and logs its outcome itself, as nobody may
+    // be left to read it. A server stop ends the task with `BackgroundTasks`
+    // and drops the target the restore made; shutdown waits for that.
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let url = state.config.database_url.clone();
+    let dir = state.config.backup.dir.clone();
+    let stopped = state.background.token.clone();
+    let task = tokio::spawn(async move {
+        let result =
+            crate::backup::restore_to_new_db_unless(&url, &dir, &body.name, stopped.cancelled())
+                .await;
         match &result {
             Ok(target) => tracing::info!(%target, name = %body.name, "restore completed"),
             Err(error) => tracing::error!(%error, name = %body.name, "restore failed"),
         }
-        result
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "restore task failed");
+        let _ = done.send(result);
+    });
+    state.background.track_graceful(task);
+    let target = finished.await.map_err(|_| {
+        tracing::error!("restore task ended without a result");
         RtDbError::internal("restore failed; see server logs")
     })??;
     Ok(Json(RestoreResponse {
