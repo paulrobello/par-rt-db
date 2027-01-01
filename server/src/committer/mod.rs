@@ -276,8 +276,9 @@ pub struct Committers {
     /// 0 = idle reclamation off (default, preserves today's behavior — a db's
     /// tasks live for the process once spawned). When non-zero, a background
     /// sweep retires per-db committers whose last client activity is older than
-    /// this and which hold no live subscriptions and no pending or running job
-    /// or workflow run (ARC-102 step 4). See `reclaim_idle_once` / `spawn_idle_reclaimer`.
+    /// this and which hold no live subscriptions, no pending or running job or
+    /// workflow run (ARC-102 step 4), and no expired row of a ttl table. See
+    /// `reclaim_idle_once` / `spawn_idle_reclaimer`.
     idle_threshold: std::time::Duration,
     /// This process's replica id, used to tag cross-instance NOTIFY payloads so
     /// a receiving instance can skip its own notifications (ENH-022 Stage 2).
