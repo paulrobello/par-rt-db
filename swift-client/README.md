@@ -655,10 +655,11 @@ Published reference: https://paulrobello.github.io/par-rt-db/swift/
   `RTDB_TEST_SERVER_URL` + `RTDB_TEST_ADMIN_KEY` environment variables pointing
   at a running dev server (`make dev-db-up` + `cd server && RTDB_WAKE_SWEEP_INTERVAL_SECS=0 cargo run`); unset,
   they are skipped cleanly.
-- From the repo root: `make swift-client-checkall` (fmt-check + fmt + lint +
-  typecheck + test). The root sweeps include the same lines behind a Darwin
-  guard — on Linux they print `Skipping swift-client (non-Darwin host)` and
-  the macOS CI job covers the suite.
+- From the repository root on macOS, run `make swift-client-test` for the full
+  suite or `make swift-client-checkall` for formatting, linting, building, and
+  testing. The root sweeps skip Swift on Linux. The macOS CI job runs only
+  `GoldenVectorTests`, not the WebSocket, change-feed, offline-queue, or
+  schema tests.
 
 ## Coverage: v1 surfaces vs deferred
 

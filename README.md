@@ -2173,12 +2173,12 @@ frames, so the delta rollout never breaks an older SDK.
 
 Every sweep target spans **all ten packages** — `core` (`par-rt-db-core`,
 the shared Rust wire vocabulary), `server`, `ts-client`, `rust-client`,
-`python-client`, `swift-client`, `go-client`, `kotlin-client`, `dashboard`, and `cli`. The swift-client lines
-in every sweep are Darwin-guarded: on Linux they print `Skipping swift-client
-(non-Darwin host)` and a macOS CI job runs `make swift-client-checkall`
-instead. The [`Makefile`](Makefile) holds the canonical commands; this section
-is the canonical *description* of them, and other documents in this repo link
-here rather than restating it.
+`python-client`, `swift-client`, `go-client`, `kotlin-client`, `dashboard`, and `cli`.
+The sweep targets skip the Swift client on Linux. The macOS CI job checks Swift
+formatting, lints and builds the package, and runs only `GoldenVectorTests`.
+Run `make swift-client-test` on macOS for the full Swift suite. The
+[`Makefile`](Makefile) holds the canonical commands. This section is the
+canonical description of those commands.
 
 ### First-time install (per package)
 
