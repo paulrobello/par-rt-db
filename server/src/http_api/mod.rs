@@ -786,7 +786,10 @@ async fn db_schema_handler(
 ///    client IP to whatever chain the caller supplied, so the *leftmost* entry
 ///    is attacker-controlled and the *rightmost* is CF's observation. The prior
 ///    implementation took the leftmost and was therefore trivially bypassable
-///    by varying the XFF header per request (SEC-004 recurrence).
+///    by varying the XFF header per request (SEC-004 recurrence). The rightmost
+///    hop is used only when it is a bare IP address: a proxy that appends
+///    `ip:port`, `[v6]:port` or `unknown` makes every caller behind it share
+///    the connection's peer address, rather than the entry the caller wrote.
 /// 3. The connection's peer IP, for direct (non-tunneled) calls.
 ///
 /// `Forwarded:` (RFC 7239) is intentionally NOT consulted — its `for=` value
@@ -823,10 +826,8 @@ pub(crate) fn client_ip_key(
     }
     if headers_trusted
         && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(last) = xff
-            .split(',')
-            .map(str::trim)
-            .rfind(|s| s.parse::<std::net::IpAddr>().is_ok())
+        && let Some(last) = xff.split(',').map(str::trim).rfind(|s| !s.is_empty())
+        && last.parse::<std::net::IpAddr>().is_ok()
     {
         return last.to_string();
     }
@@ -953,6 +954,28 @@ mod client_ip_tests {
             "198.51.100.20",
             "rightmost XFF hop is Cloudflare's observation"
         );
+    }
+
+    // r4-auth-02: the last hop must be a bare address. A proxy that appends
+    // "ip:port" leaves the rightmost entry unparsable, and the next one to the
+    // left is whatever the caller wrote, so the key is the peer address.
+    #[test]
+    fn xff_last_hop_with_a_port_falls_back_to_the_peer() {
+        let h = headers_with(&[("x-forwarded-for", "1.1.2.3, 1.1.2.4:99")]);
+        assert_eq!(client_ip_key(&h, peer(), true, &[]), peer().to_string());
+    }
+
+    #[test]
+    fn xff_last_bracketed_v6_hop_with_a_port_falls_back_to_the_peer() {
+        let h = headers_with(&[("x-forwarded-for", "1.1.2.5, [::1]:443")]);
+        assert_eq!(client_ip_key(&h, peer(), true, &[]), peer().to_string());
+    }
+
+    // An empty last entry (a trailing comma) is skipped, not read as a hop.
+    #[test]
+    fn xff_ignores_an_empty_last_entry() {
+        let h = headers_with(&[("x-forwarded-for", "198.51.100.60, 198.51.100.61,")]);
+        assert_eq!(client_ip_key(&h, peer(), true, &[]), "198.51.100.61");
     }
 
     // SEC-112: a single-hop XFF (the common case) returns that hop.
