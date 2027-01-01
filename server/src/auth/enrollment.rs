@@ -37,10 +37,13 @@ pub struct CreatedGrant {
     pub expires_at: i64,
 }
 
-/// Validates and persists an enrollment grant. `expires_at` must be in the
-/// future and at most 15 minutes out; `db` must exist; the capability's host
-/// is validated against par-mesh's component grammar (deserialization already
-/// enforces this — re-checked here for direct callers).
+/// Validates and persists an enrollment grant. `name` must satisfy the
+/// machine-token name rule (`tokens::validate_token_restrictions`), since the
+/// grant is fixed to it and redemption stores it on the token; `expires_at`
+/// must be in the future and at most 15 minutes out; `db` must exist; the
+/// capability's host is validated against par-mesh's component grammar
+/// (deserialization already enforces this — re-checked here for direct
+/// callers).
 pub async fn create_grant(
     pool: &PgPool,
     db: &str,
@@ -49,6 +52,10 @@ pub async fn create_grant(
     expires_at: i64,
     token_expires_at: Option<i64>,
 ) -> Result<CreatedGrant, RtDbError> {
+    // The name check reads nothing this path locks, so it runs before the
+    // transaction and answers before any row is written.
+    super::tokens::validate_token_restrictions(pool, db, Some(name), None, None, None, None)
+        .await?;
     let mut tx = pool.begin().await?;
     // Database first, grant second: deletion takes the same lifecycle lock
     // before cleaning tokens, so no authority can be inserted after cleanup.

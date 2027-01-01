@@ -1658,6 +1658,74 @@ async fn grant_create_validates_expiry_db_and_capability() {
     assert_eq!(ok.status(), reqwest::StatusCode::OK);
 }
 
+/// r4-auth-05: a grant is fixed to a token name and redemption copies that
+/// name into `machine_tokens`, so `POST /admin/enrollment-grants` holds the
+/// name to the rule `POST /admin/mint-token` applies (1..=128 characters, no
+/// control characters). It used to issue a grant for any name.
+#[tokio::test]
+async fn grant_create_refuses_the_names_mint_token_refuses() {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let now = now_ms();
+    let refused = [
+        ("empty", String::new()),
+        ("129 characters", "n".repeat(129)),
+        ("control character", "host\u{1}one".to_string()),
+    ];
+    for (label, name) in &refused {
+        let grant = admin_post(
+            addr,
+            "/admin/enrollment-grants",
+            json!({
+                "db": db, "name": name, "capability": host_cap(), "expiresAt": now + 60_000,
+            }),
+        )
+        .await;
+        let status = grant.status();
+        let body: serde_json::Value = grant.json().await.expect("grant body");
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{label}: {body}");
+        let mint = admin_post(addr, "/admin/mint-token", json!({"db": db, "name": name})).await;
+        assert_eq!(
+            mint.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{label}: mint-token"
+        );
+    }
+    let names: Vec<String> = refused.iter().map(|(_, name)| name.clone()).collect();
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rtdb_auth.enrollment_grants WHERE db_name = $1 AND name = ANY($2)",
+    )
+    .bind(db.as_str())
+    .bind(&names)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count grant rows");
+    assert_eq!(rows, 0, "a refused name wrote a grant row");
+
+    // A valid name still issues, and the grant redeems to a token of that name.
+    let created = admin_post(
+        addr,
+        "/admin/enrollment-grants",
+        json!({
+            "db": db, "name": "host-token-ok", "capability": host_cap(), "expiresAt": now + 60_000,
+        }),
+    )
+    .await;
+    assert_eq!(created.status(), reqwest::StatusCode::OK);
+    let created: serde_json::Value = created.json().await.expect("grant body");
+    let redeemed = enroll(addr, json!({"grant": created["grant"]})).await;
+    assert_eq!(redeemed.status(), reqwest::StatusCode::OK);
+    let named: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rtdb_auth.machine_tokens WHERE db_name = $1 AND name = 'host-token-ok'",
+    )
+    .bind(db.as_str())
+    .fetch_one(&state.pool)
+    .await
+    .expect("count tokens");
+    assert_eq!(named, 1, "the redeemed token carries the grant's name");
+}
+
 /// A strict request DTO: unknown fields on the grant-creation body are denied.
 #[tokio::test]
 async fn grant_create_denies_unknown_fields() {
