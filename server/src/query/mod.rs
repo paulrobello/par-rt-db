@@ -23,6 +23,7 @@ mod row_auth;
 mod search;
 mod terminals;
 
+use sqlx::Connection;
 use sqlx::PgPool;
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
@@ -452,19 +453,36 @@ pub async fn execute_query(
 // and fetches — the SQL string itself never varies between the compile and
 // execute paths because there is now only one SQL-builder per terminal.
 
+/// How many abandoned reads may be closing their connection at a time, one
+/// limit for the whole process. A closed backend lives on until it next looks
+/// at its socket (the server's pool sets `client_connection_check_interval`
+/// to 1 s), and the pool has stopped counting it by then. Without this limit
+/// abandoned reads take the server past `RTDB_POOL_MAX_CONNECTIONS`, up to
+/// Postgres `max_connections`; with it the server holds at most the pool limit
+/// plus this many connections (README, "Connection budget").
+const READ_CLOSE_PERMITS: usize = 8;
+static READ_CLOSE_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(READ_CLOSE_PERMITS);
+
+/// How long a close permit is held after the connection went back to sqlx to
+/// be closed: past the second a closed backend needs to notice its socket.
+const READ_CLOSE_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// The pool connection of one read. A caller that goes away drops the request
 /// future mid-statement, and sqlx would hold the pool slot until Postgres
-/// finishes that statement; dropped before [`ReadConn::finish`], the connection
-/// is closed instead, which frees the slot at once.
+/// finishes that statement. Dropped before [`ReadConn::finish`], the connection
+/// goes to [`close_abandoned_read`]: the first [`READ_CLOSE_PERMITS`] are
+/// closed at once, which frees their slot, and the others keep theirs until a
+/// permit frees or the statement ends.
 pub(crate) struct ReadConn {
-    conn: PoolConnection<Postgres>,
+    conn: Option<PoolConnection<Postgres>>,
     finished: bool,
 }
 
 impl ReadConn {
     pub(crate) async fn acquire(pool: &PgPool) -> Result<Self, sqlx::Error> {
         Ok(Self {
-            conn: pool.acquire().await?,
+            conn: Some(pool.acquire().await?),
             finished: false,
         })
     }
@@ -479,21 +497,58 @@ impl Deref for ReadConn {
     type Target = PgConnection;
 
     fn deref(&self) -> &PgConnection {
-        &self.conn
+        match &self.conn {
+            Some(conn) => conn,
+            // Only `Drop` takes the connection, and nothing reads it after.
+            None => unreachable!("an unfinished read's connection was taken twice"),
+        }
     }
 }
 
 impl DerefMut for ReadConn {
     fn deref_mut(&mut self) -> &mut PgConnection {
-        &mut self.conn
+        match &mut self.conn {
+            Some(conn) => conn,
+            None => unreachable!("an unfinished read's connection was taken twice"),
+        }
     }
 }
 
 impl Drop for ReadConn {
     fn drop(&mut self) {
-        if !self.finished {
-            self.conn.close_on_drop();
+        if !self.finished
+            && let Some(conn) = self.conn.take()
+        {
+            tokio::spawn(close_abandoned_read(conn));
         }
+    }
+}
+
+/// Closes the connection of a read whose caller went away, or returns it once
+/// its statement has ended. Until one of the two happens the task keeps the
+/// pool slot, which is what holds the server to its connection budget.
+async fn close_abandoned_read(mut conn: PoolConnection<Postgres>) {
+    let close_permit = {
+        // A ping answers only once the statement still running on the backend
+        // is over. It cannot be cancelled instead: sqlx does not expose the
+        // backend key a cancel request needs.
+        let ping = conn.ping();
+        tokio::pin!(ping);
+        tokio::select! {
+            // `Err` is only for a closed semaphore, and this one never closes.
+            permit = READ_CLOSE_SEMAPHORE.acquire() => Some(permit),
+            _ = &mut ping => None,
+        }
+    };
+    match close_permit {
+        Some(permit) => {
+            let _permit = permit;
+            conn.close_on_drop();
+            drop(conn);
+            tokio::time::sleep(READ_CLOSE_HOLD).await;
+        }
+        // The connection is idle again and goes back to the pool, like a finished read's.
+        None => drop(conn),
     }
 }
 

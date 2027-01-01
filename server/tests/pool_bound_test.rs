@@ -142,3 +142,162 @@ async fn an_abandoned_read_frees_its_pool_slot() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// r3-new-code-03: an abandoned read's backend lives on after its connection
+/// was closed, until it next checks its socket. So that the server never holds
+/// more backends than its pool limit plus eight, at most eight abandoned reads
+/// close at a time. The others keep their pool slot until a close permit frees
+/// or their statement ends, and then go back to the pool.
+#[tokio::test]
+async fn abandoned_reads_beyond_eight_keep_their_pool_slot() -> anyhow::Result<()> {
+    const POOL: u32 = 20;
+    const ABANDONED: u32 = 12;
+    /// The close permits of `query::ReadConn`, one process wide.
+    const CLOSING_AT_ONCE: u32 = 8;
+    /// Only catches a hang: every wait below is for a state the server reaches
+    /// on its own, the slowest a second after a socket was closed.
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// The backends of the pool tagged `app` that wait on a lock.
+    async fn lock_waiters(lock: &mut sqlx::PgConnection, app: &str) -> anyhow::Result<Vec<i32>> {
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut *lock)
+            .await?;
+        let pids: Vec<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(app)
+        .fetch_all(&mut *lock)
+        .await?;
+        Ok(pids)
+    }
+
+    let app = format!("rtdb-test-read-close-{}", uuid::Uuid::now_v7().simple());
+    let options = test_config()
+        .database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("parse test database url")
+        .application_name(&app);
+    // The server's own pool sets the same (main.rs): a busy backend notices a
+    // closed socket within a second.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(POOL)
+        .acquire_timeout(crate::common::TEST_POOL_ACQUIRE_TIMEOUT)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET client_connection_check_interval = '1s'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(options);
+    let name = format!("t{}", uuid::Uuid::now_v7().simple());
+    create_database(&pool, &name).await?;
+    let _db = wrap_test_db(name.clone());
+    let schema: SchemaDef = serde_json::from_value(json!({
+        "tables": { "docs": { "fields": { "body": { "type": "string" } } } }
+    }))?;
+    push_schema(&pool, &name, schema.clone()).await?;
+
+    let admin = test_pool(&test_config().database_url).await?;
+    let mut lock = admin.begin().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE \"db_{name}\".\"t_docs\" IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *lock)
+    .await?;
+
+    // Twelve reads, each on its own pool connection, all blocked by the lock.
+    let ctx = PrincipalCtx::bypass();
+    let query: Query = serde_json::from_value(json!({"table": "docs", "count": true}))?;
+    let mut reads: Vec<_> = (0..ABANDONED)
+        .map(|_| Box::pin(execute_query(&pool, &name, &schema, &query, &ctx, false)))
+        .collect();
+    {
+        let done = futures_util::future::join_all(reads.iter_mut());
+        tokio::pin!(done);
+        let blocked = async {
+            let deadline = tokio::time::Instant::now() + HANG;
+            loop {
+                let waiting = lock_waiters(&mut lock, &app).await?.len();
+                if waiting as u32 == ABANDONED {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "only {waiting} of {ABANDONED} reads wait on the lock"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! {
+            finished = &mut done => panic!("the reads finished behind the lock: {finished:?}"),
+            waited = blocked => waited?,
+        }
+    }
+    assert_eq!(pool.size(), ABANDONED);
+    // Their callers go away while the lock stays.
+    drop(reads);
+
+    // Eight close at once and their backends leave. The pool settles with the
+    // four beyond them still holding their slot, or, if every abandoned read
+    // was closed, with nothing.
+    let kept = ABANDONED - CLOSING_AT_ONCE;
+    let deadline = tokio::time::Instant::now() + HANG;
+    let (mut held, mut waiting);
+    loop {
+        held = pool.size();
+        waiting = lock_waiters(&mut lock, &app).await?.len() as u32;
+        if (held == 0 || held == kept) && waiting <= held {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pool did not settle: it holds {held} connections and {waiting} backends wait on the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    eprintln!(
+        "{ABANDONED} abandoned reads: the pool holds {held} connections and {waiting} backends still wait on the lock"
+    );
+    assert_eq!(
+        held, kept,
+        "every abandoned read was closed at once: the {kept} beyond the {CLOSING_AT_ONCE} close permits must keep their slot"
+    );
+    assert_eq!(
+        waiting, kept,
+        "only the {CLOSING_AT_ONCE} closed backends may be gone"
+    );
+
+    // The statements end: the four go back to the pool, and the pool is full again.
+    let kept_pids = lock_waiters(&mut lock, &app).await?;
+    lock.rollback().await?;
+    assert!(
+        crate::common::wait_until(HANG, || async {
+            pool.size() == kept && pool.num_idle() == kept as usize
+        })
+        .await,
+        "the reads that kept their slot did not go back to the pool: the pool holds {} and has {} idle",
+        pool.size(),
+        pool.num_idle()
+    );
+    let mut all = futures_util::future::join_all((0..POOL).map(|_| pool.acquire()))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let pids = futures_util::future::join_all(all.iter_mut().map(|conn| {
+        sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut **conn)
+    }))
+    .await;
+    for pid in &kept_pids {
+        assert!(
+            pids.iter()
+                .any(|live| live.as_ref().is_ok_and(|live| live == pid)),
+            "backend {pid} kept its slot and must be back in the pool"
+        );
+    }
+    Ok(())
+}
