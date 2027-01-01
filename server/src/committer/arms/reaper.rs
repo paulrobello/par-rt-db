@@ -3,17 +3,31 @@
 use crate::committer::*;
 use std::collections::{HashMap, HashSet};
 
-/// Per table, the last row `(ttl value as text, id)` of the previous full batch
-/// of the cascade branch. The next sweep selects after it, so rows a `restrict`
-/// child holds cannot keep the rest of the table from expiring.
-pub(in crate::committer) type ReaperCursors = HashMap<String, (String, String)>;
+/// Full batches a cursor position is carried through before a sweep selects
+/// from the oldest again.
+const CURSOR_MAX_BATCHES: u8 = 8;
+
+/// Per table, where the previous full batch of the cascade branch ended: its
+/// last row `(ttl value as text, id)`, and the number of full batches that
+/// position has been carried through. The next sweep selects after it, so rows
+/// a `restrict` child holds cannot keep the rest of the table from expiring.
+pub(in crate::committer) type ReaperCursors = HashMap<String, ReaperCursor>;
+
+/// One table's cursor. It ages: a table that gains at least `ttl_batch`
+/// expired rows per sweep always has rows after the position, so the cursor
+/// would never wrap to a row an earlier sweep failed to delete.
+pub(in crate::committer) struct ReaperCursor {
+    position: (String, String),
+    carried: u8,
+}
 
 /// Runs one TTL reaper sweep. For each table with `ttl`, batch-deletes expired
 /// rows and publishes through the four tap sites with `source = "ttl"`. TTL
 /// deletes are system-initiated (`owner = None`), bypassing per-row auth like
 /// scheduled jobs. Fire-and-forget — errors are logged, not surfaced; a failed
-/// delete retries on the next sweep. Each table's delete is an independent
-/// statement so one table's failure does not abort the others.
+/// delete is selected again within `CURSOR_MAX_BATCHES` sweeps. Each table's
+/// delete is an independent statement so one table's failure does not abort
+/// the others.
 ///
 /// Single-writer invariant: this runs inside the committer task's serialized
 /// turn. It issues the DELETE directly (not via `execute_txn`) because TTL
@@ -62,13 +76,24 @@ pub(in crate::committer) async fn handle_reaper(
                 },
                 None => continue,
             };
+            // A position carried through `CURSOR_MAX_BATCHES` full batches is
+            // left out this sweep, which selects from the oldest: every row it
+            // passed has waited that long for a retry. At most one sweep out of
+            // `CURSOR_MAX_BATCHES` reclaims nothing, and only where that many
+            // undeletable rows are the oldest.
+            let carried = cursors.get(table_name).map_or(0, |cursor| cursor.carried);
+            let position = if carried >= CURSOR_MAX_BATCHES {
+                None
+            } else {
+                cursors.get(table_name)
+            };
             let batch = select_expired(
                 ctx,
                 &format!("\"{pg_schema_name}\".\"{table_ident}\""),
                 &col,
                 col_type,
                 now,
-                cursors.get(table_name),
+                position.map(|cursor| &cursor.position),
             )
             .await;
             let ids = match batch {
@@ -93,7 +118,15 @@ pub(in crate::committer) async fn handle_reaper(
             let next_cursor = ids
                 .last()
                 .filter(|_| i64::try_from(ids.len()).is_ok_and(|n| n >= ctx.ttl_batch))
-                .cloned();
+                .map(|last| ReaperCursor {
+                    position: last.clone(),
+                    // A sweep that started from the oldest counts anew.
+                    carried: if carried >= CURSOR_MAX_BATCHES {
+                        1
+                    } else {
+                        carried + 1
+                    },
+                });
             if ids.is_empty() {
                 cursors.remove(table_name);
                 continue;
@@ -206,7 +239,7 @@ pub(in crate::committer) async fn handle_reaper(
                 }
             }
             match next_cursor {
-                Some(last) => cursors.insert(table_name.clone(), last),
+                Some(cursor) => cursors.insert(table_name.clone(), cursor),
                 None => cursors.remove(table_name),
             };
             if blocked > 0 {
