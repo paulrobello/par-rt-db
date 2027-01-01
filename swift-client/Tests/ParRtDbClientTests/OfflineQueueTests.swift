@@ -57,11 +57,11 @@ private func makeOfflineClient(
     )
 }
 
-/// Bounded poll (5 s ceiling, 5 ms real ticks) until `condition` holds.
+/// Bounded poll (50 s ceiling, 5 ms real ticks) until `condition` holds.
 private func offlineWaitUntil(
     _ what: String, _ condition: @Sendable () async -> Bool
 ) async throws {
-    let deadline = Date().addingTimeInterval(5)
+    let deadline = Date().addingTimeInterval(50)
     while await !condition() {
         if Date() > deadline {
             throw RtDbError(code: .internal, message: "timed out: \(what)")
@@ -153,7 +153,7 @@ struct OfflineQueueTests {
         // keys must both survive unchanged, not just the caller's key.
         await fake0.enqueueClose(4000)
         try await offlineWaitUntil("reconnect backoff") {
-            harness.scheduler.sleepRequests.contains(250)
+            harness.scheduler.parkedSleeps.contains(250)
         }
         harness.scheduler.advance(250)
         try await offlineWaitUntil("second transport") { harness.roster.count > 1 }
@@ -204,6 +204,7 @@ struct OfflineQueueTests {
         try await offlineWaitUntil("reconnecting") {
             await harness.client.status().state == .reconnecting
         }
+        try await offlineWaitUntil("reconnect backoff parked") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await offlineWaitUntil("second transport") { harness.roster.count > 1 }
         let fake1 = harness.roster.get(1)

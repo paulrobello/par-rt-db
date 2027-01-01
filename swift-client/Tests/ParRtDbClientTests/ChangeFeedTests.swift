@@ -91,6 +91,7 @@ struct ChangeFeedTests {
         // Drop the session and reconnect.
         await harness.fake.enqueueClose(nil)
         try await waitUntil("reconnecting") { await harness.client.status().state == .reconnecting }
+        try await waitUntil("backoff") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") { await harness.fake.connectedUrls.count == 2 }
         await harness.fake.release(authOkFrame)
@@ -153,6 +154,7 @@ struct ChangeFeedTests {
         // A reconnect must not re-subscribe the dead feed.
         await harness.fake.enqueueClose(nil)
         try await waitUntil("reconnecting") { await harness.client.status().state == .reconnecting }
+        try await waitUntil("backoff") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") { await harness.fake.connectedUrls.count == 2 }
         await harness.fake.release(authOkFrame)

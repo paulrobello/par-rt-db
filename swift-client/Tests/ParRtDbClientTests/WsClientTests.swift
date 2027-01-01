@@ -829,6 +829,7 @@ struct WsClientTests {
         #expect(scheduler.sleepRequests == [connectTimeoutMs, authDeadlineMs])
         // Jump past the deadline: the handshake loses, the transport is torn
         // down, and the client goes to .reconnecting with a backoff pending.
+        try await waitUntil("auth deadline parked") { scheduler.parkedSleeps.contains(authDeadlineMs) }
         scheduler.advance(authDeadlineMs)
         try await waitUntil("backoff sleep") {
             scheduler.sleepRequests.count >= 3
@@ -837,6 +838,7 @@ struct WsClientTests {
         #expect(await fake.closeCode == 1000)
         // Attempt-0 backoff with jitter 0.0 is half of 500 ms; burning it
         // dials again with a fresh getToken and a fresh auth frame.
+        try await waitUntil("backoff parked") { scheduler.parkedSleeps.contains(250) }
         scheduler.advance(250)
         try await waitUntil("second auth deadline sleep") {
             scheduler.sleepRequests.count >= 5
@@ -907,6 +909,7 @@ struct WsClientTests {
         #expect(await client.status().state == .reconnecting)
         #expect(await fake.closeCode == 1000)
 
+        try await waitUntil("backoff parked") { scheduler.parkedSleeps.contains(250) }
         scheduler.advance(250)
         try await waitUntil("second auth frame") {
             await frames(ofType: "auth", in: fake.sent).count == 2
@@ -1177,6 +1180,7 @@ struct WsClientTests {
         try await waitForWaiter(on: fake, count: 1)
         await fake.enqueueClose(nil)
         _ = try await waitUntilState(client, .reconnecting)
+        try await waitUntil("backoff parked") { scheduler.parkedSleeps.contains(250) }
         scheduler.advance(250)
         await fake.release(authOkFrame)
         _ = try await waitUntilState(client, .connected)
@@ -1438,6 +1442,7 @@ struct WsClientTests {
         await harness.fake.enqueueClose(nil)
         _ = try await waitUntilState(harness.client, .reconnecting)
         // Burn the attempt-0 backoff (250 ms at jitter 0.0) to dial again.
+        try await waitUntil("backoff parked") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") {
             await harness.fake.connectedUrls.count == 2
@@ -1696,6 +1701,7 @@ struct WsClientTests {
         let txn2 = try oneInsertTxn(2)
         let queued = Task { try await harness.client.mutate(txn2) }
         try await waitUntilQueuedMutations(harness.client, 1)
+        try await waitUntil("backoff parked") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") {
             await harness.fake.connectedUrls.count == 2
@@ -1738,6 +1744,7 @@ struct WsClientTests {
         try await waitForWaiter(on: fake, count: 1)
         await fake.enqueueClose(nil)
         _ = try await waitUntilState(client, .reconnecting)
+        try await waitUntil("backoff parked") { scheduler.parkedSleeps.contains(250) }
         scheduler.advance(250)
         try await waitUntil("second dial") {
             await fake.connectedUrls.count == 2
@@ -2138,6 +2145,7 @@ struct WsClientTests {
         try await waitForWaiter(on: harness.fake, count: 1)
         await harness.fake.enqueueClose(nil)
         _ = try await waitUntilState(harness.client, .reconnecting)
+        try await waitUntil("backoff parked") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") {
             await harness.fake.connectedUrls.count == 2
@@ -2168,6 +2176,7 @@ struct WsClientTests {
         try await waitForWaiter(on: harness.fake, count: 1)
         await harness.fake.enqueueClose(nil)
         _ = try await waitUntilState(harness.client, .reconnecting)
+        try await waitUntil("backoff parked") { harness.scheduler.parkedSleeps.contains(250) }
         harness.scheduler.advance(250)
         try await waitUntil("second dial") {
             await harness.fake.connectedUrls.count == 2
