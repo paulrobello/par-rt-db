@@ -1307,7 +1307,9 @@ class RtDbClient:
         Identical rooms share one server-side join via handle count. The join is
         sent only when authenticated; otherwise it buffers and ``_flush_on_auth``
         replays it on ``authOk``. Handle ``.unsubscribe()`` only detaches the
-        listener; call :meth:`leave_presence` to actually leave the room.
+        listener; call :meth:`leave_presence` to actually leave the room. The
+        server cuts the room name an error echoes to its cap, so a join refused
+        for an oversize name is reported on this room, by its start.
         """
         if self._state is ConnectionState.CLOSED:
             return Presence(self, _PresenceRoom(room=room, closed=True))
@@ -1341,10 +1343,15 @@ class RtDbClient:
         ``ttl_ms`` (ENH-015 follow-up) arms a per-state expiry on the server
         (forwarded as ``ttlMs``; omitted when ``None``); the server clears this
         connection's ``state`` to ``null`` ``ttl_ms`` after the last refresh and
-        the member stays listed. A later re-join keeps what is left of it."""
+        the member stays listed. A later re-join keeps what is left of it. A
+        ``ttl_ms`` that is not a positive integer is refused before anything is
+        cached or sent, as the server refuses it on every call: it raises
+        ``RtDbError`` and the cached state and its expiry stay as they were."""
         rm = self._presence_by_room.get(room)
         if rm is None:
             return  # not joined — mirrors the live server ignoring a non-member
+        if ttl_ms is not None and not _positive_int(ttl_ms):
+            raise RtDbError(ErrorCode.BAD_REQUEST, "ttl must be positive")
         frame = _ClientPresenceState(room=room, state=state, ttl_ms=ttl_ms).model_dump_json(
             by_alias=True
         )
@@ -1418,18 +1425,39 @@ class RtDbClient:
         self._notify_presence(rm)
 
     def _on_presence_err(self, msg: Any) -> None:
-        rm = self._presence_by_room.get(msg.room)
-        if rm is None:
-            return
-        rm.error = _wire_error(msg.error)
-        if rm.confirmed:
-            # The membership stands (a rate-limited update, say): report only.
-            _logger.warning("ws presence error for room %s: %s", rm.room, rm.error)
-            return
-        rm.failed = True
-        rm.failures += 1
-        rm.failure = rm.error
-        self._notify_presence(rm)
+        error = _wire_error(msg.error)
+        for rm in self._presence_err_rooms(msg.room, error):
+            rm.error = error
+            if rm.confirmed:
+                # The membership stands (a rate-limited update, say): report only.
+                _logger.warning("ws presence error for room %s: %s", rm.room, rm.error)
+                continue
+            rm.failed = True
+            rm.failures += 1
+            rm.failure = rm.error
+            self._notify_presence(rm)
+
+    def _presence_err_rooms(self, echoed: str, error: RtDbError) -> list[_PresenceRoom]:
+        """The joined rooms a ``presenceErr`` that echoes ``echoed`` answers.
+
+        The server cuts an oversize room name to its cap, so a join refused for
+        its name is echoed under a shorter one. A frame for a room that is not
+        joined, or a name refusal for one that is, answers every joined room
+        without a snapshot on this session whose name is longer and starts with
+        the echo; with none, it answers the room it names. Every other frame
+        answers only that room.
+        """
+        named = self._presence_by_room.get(echoed)
+        name_refusal = error.code is ErrorCode.BAD_REQUEST and error.message == "invalid room name"
+        if echoed and (named is None or name_refusal):
+            longer = [
+                room
+                for name, room in self._presence_by_room.items()
+                if not room.confirmed and len(name) > len(echoed) and name.startswith(echoed)
+            ]
+            if longer:
+                return longer
+        return [named] if named is not None else []
 
     def _decref_presence(self, room: _PresenceRoom) -> None:
         """Drop one ``Presence`` handle on a room. Listener-only: the room stays
@@ -1877,6 +1905,11 @@ def _feed_subscribe_frame(feed: _Feed) -> str:
 
 def _tag(msg: Any) -> str:
     return getattr(msg, "type", "")
+
+
+def _positive_int(value: object) -> bool:
+    """Whether ``value`` is an ``int`` above zero (``True`` is an ``int`` too)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _presence_join_frame(room: str, state: Any | None) -> str:

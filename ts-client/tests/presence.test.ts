@@ -279,6 +279,53 @@ describe("RtDbClient presence", () => {
     expect(seen).toHaveLength(1);
   });
 
+  it("a presenceErr whose echoed room name is cut to the cap reports the longer join", () => {
+    const setup = setupClient();
+    const { client, sockets } = setup;
+    client.connect();
+    sockets[0].open();
+    sockets[0].deliver({ type: "authOk", user: { kind: "user" } });
+
+    const echo = "r".repeat(256);
+    const oversize = "r".repeat(300);
+    const list: PresenceMember[] = [{ connectionId: "c", user: { kind: "user" }, state: null }];
+    const controlErrors: unknown[] = [];
+    const controlSeen: PresenceMember[][] = [];
+    // The shorter room joins first, so routing by exact name would report it there.
+    client.presence(
+      echo,
+      undefined,
+      (m) => controlSeen.push(m),
+      (e) => controlErrors.push(e.code),
+    );
+    const errors: string[] = [];
+    client.presence(
+      oversize,
+      undefined,
+      () => {},
+      (e) => errors.push(`${e.code}: ${e.message}`),
+    );
+
+    sockets[0].deliver({
+      type: "presenceErr",
+      room: echo,
+      error: { code: "BAD_REQUEST", message: "invalid room name" },
+    });
+    expect(errors).toEqual(["BAD_REQUEST: invalid room name"]);
+    // The shorter room keeps its listeners: a snapshot still reaches them.
+    sockets[0].deliver({ type: "presenceSnapshot", room: echo, members: list });
+    expect(controlSeen).toEqual([list]);
+    expect(controlErrors).toEqual([]);
+
+    // The refused join is not replayed on the next session; the shorter room is.
+    sockets[0].close(1006, "gone");
+    setup.runTimers();
+    sockets[1].open();
+    sockets[1].deliver({ type: "authOk", user: { kind: "user" } });
+    const joins = sockets[1].parsed().filter((m) => (m as { type: string }).type === "presence");
+    expect(joins.map((j) => (j as { room: string }).room)).toEqual([echo]);
+  });
+
   it("routes snapshots to the right room (per-room keying)", () => {
     const { client, sockets } = setupClient();
     client.connect();
@@ -700,6 +747,24 @@ describe("RtDbClient presence ttl on re-join (r3-new-code-04)", () => {
     h.client.presence("r");
     expect(presenceFrames(s)).toEqual([nullJoin, rest(4_000)]);
   });
+
+  it.each([0, -5, 1500.5, Number.NaN])(
+    "an update with ttlMs %s is refused before the cache, so the re-join keeps the last good state",
+    (ttlMs) => {
+      const h = joined();
+      const errors: string[] = [];
+      h.client.presence("r", undefined, undefined, (e) => errors.push(`${e.code}: ${e.message}`));
+      h.client.updatePresence("r", typing, 5_000);
+      h.clock.t += 1_000;
+      const s = h.sockets[0] as FakeSocket;
+      s.sent.length = 0;
+      h.client.updatePresence("r", { stale: true }, ttlMs);
+      expect(errors).toEqual(["BAD_REQUEST: ttl must be positive"]);
+      expect(presenceFrames(s)).toEqual([]);
+      h.clock.t += 1_000;
+      expect(h.reconnect()).toEqual([nullJoin, rest(3_000)]);
+    },
+  );
 
   it.each([
     ["an update without ttl", (c: RtDbClient) => c.updatePresence("r", typing)],

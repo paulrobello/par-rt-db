@@ -585,23 +585,47 @@ class RtDbWsClient(
      */
     private suspend fun presenceError(msg: ServerMessage.PresenceErr) {
         val e = msg.error.toException()
-        val refused =
-            synchronized(lock) {
-                val room = rooms[msg.room] ?: return
+        val ended = ArrayList<Pair<String, List<Channel<List<PresenceMember>>>>>()
+        var reported = 0
+        synchronized(lock) {
+            for (name in presenceErrRooms(msg.room, e)) {
+                val room = rooms[name] ?: continue
                 if (room.confirmed) {
-                    null
+                    reported++
                 } else {
-                    rooms.remove(msg.room)
-                    room.collectors.toList()
+                    ended += name to room.collectors.toList()
+                    rooms.remove(name)
                 }
             }
-        if (refused != null) {
-            refused.forEach { it.close(e) }
-            sendLater("leavePresence") { if (msg.room in rooms) null else ClientMessage.LeavePresence(msg.room) }
-        } else {
+        }
+        for ((name, collectors) in ended) {
+            collectors.forEach { it.close(e) }
+            sendLater("leavePresence") { if (name in rooms) null else ClientMessage.LeavePresence(name) }
+        }
+        repeat(reported) {
             runCatching { options.onError?.invoke(e) }
                 .onFailure { logger.log(System.Logger.Level.DEBUG, "onError failed", it) }
         }
+    }
+
+    /**
+     * The rooms a `presenceErr` that echoes [echoed] answers. The server cuts an oversize room name to
+     * its cap, so a join refused for its name is echoed under a shorter one. A frame for a room that is
+     * not joined, or a name refusal for one that is, answers every joined room without a snapshot on
+     * this session whose name is longer and starts with the echo; with none, it answers the room it
+     * names. Every other frame answers only that room. Called under the state lock.
+     */
+    private fun presenceErrRooms(echoed: String, e: RtDbException): List<String> {
+        val named = echoed in rooms
+        val nameRefusal = e.code == ErrorCode.BAD_REQUEST && e.message == "invalid room name"
+        if (echoed.isNotEmpty() && (!named || nameRefusal)) {
+            val longer =
+                rooms.keys.filter { name ->
+                    rooms[name]?.confirmed == false && name.length > echoed.length && name.startsWith(echoed)
+                }
+            if (longer.isNotEmpty()) return longer
+        }
+        return if (named) listOf(echoed) else emptyList()
     }
 
     private suspend fun presenceFrame(name: String, fold: (Room) -> PresenceFold.Outcome) {
@@ -941,7 +965,8 @@ class RtDbWsClient(
      * (a snapshot replaces it, a delta is folded in). Leaves the room when the last collector of that
      * room is cancelled. A `presenceErr` before the first member list ends the flow with an
      * [RtDbException] and leaves the room, since the join itself may have been accepted; a later one, such as a rate-limited update, goes to
-     * [WsOptions.onError] and the room stays joined.
+     * [WsOptions.onError] and the room stays joined. The server cuts the room name an error echoes
+     * to its cap, so a join refused for an oversize name is reported on this room, by its start.
      */
     fun presence(room: String, state: JsonElement? = null): Flow<List<PresenceMember>> =
         flow {
@@ -990,8 +1015,18 @@ class RtDbWsClient(
             }
         }
 
-    /** Updates this connection's state in a joined room; [ttlMs] makes it expire server-side. */
+    /**
+     * Updates this connection's state in a joined room; [ttlMs] makes it expire server-side. A ttl
+     * that is not positive is refused before anything is cached or sent, as the server refuses it on
+     * every call: the error goes to [WsOptions.onError] and the cached state and its expiry stay as
+     * they were.
+     */
     suspend fun setPresenceState(room: String, state: JsonElement, ttlMs: Long? = null) {
+        if (ttlMs != null && ttlMs <= 0) {
+            runCatching { options.onError?.invoke(badRequest("ttl must be positive")) }
+                .onFailure { logger.log(System.Logger.Level.DEBUG, "onError failed", it) }
+            return
+        }
         encode(ClientMessage.PresenceState(room, state, ttlMs))
         synchronized(lock) {
             rooms[room]?.let {

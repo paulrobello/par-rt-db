@@ -146,7 +146,9 @@ extension RtDbClient {
     /// the 64 KiB frame limit, is not joined: the returned handle is
     /// `.rejected` and its stream finishes. Joining a room whose join may have
     /// been refused sends a new join that the earlier handles share; without
-    /// `state` it keeps the published one.
+    /// `state` it keeps the published one. The server cuts the room name an
+    /// error echoes to its cap, so a join refused for an oversize name is
+    /// rejected on this room, by its start.
     public func presence(room: String, state: JSONValue? = nil) async -> PresenceHandle {
         let (stream, continuation) = AsyncStream<PresenceSnapshot>.makeStream(
             of: PresenceSnapshot.self, bufferingPolicy: .bufferingNewest(16)
@@ -248,13 +250,19 @@ extension RtDbClient {
     /// replay, which re-joins with the freshest value. A `state` that cannot
     /// be encoded, or whose frame is over 64 KiB, is dropped, keeping the
     /// previous one; the handles' streams yield `.rejected` and `current` is
-    /// unchanged.
+    /// unchanged. A `ttlMs` of zero is refused the same way before anything is
+    /// cached, as the server refuses it on every call, and the cached state and
+    /// its expiry stay as they were.
     public func updatePresence(room: String, state: JSONValue, ttlMs: UInt64? = nil) async {
         guard var entry = presenceRooms[room] else { return }
         let update = ClientMessage.presenceState(room: room, state: state, ttlMs: ttlMs)
-        if let error = Self.presenceRefusal(update) {
-            // Reported without replacing `latest`: the membership still stands,
-            // and deltas fold only onto a `.members` view.
+        // Both are reported without replacing `latest`: the membership still
+        // stands, and deltas fold only onto a `.members` view.
+        let refused: RtDbError? =
+            ttlMs == 0
+                ? RtDbError(code: .badRequest, message: "ttl must be positive")
+                : Self.presenceRefusal(update)
+        if let error = refused {
             for sink in entry.sinks {
                 sink.report(error)
             }
@@ -426,26 +434,58 @@ extension RtDbClient {
             applyPresenceDelta(
                 room: room, seq: seq, joined: joined, left: left, stateChanged: stateChanged
             )
-        case let .presenceErr(room, error):
-            guard var presenceRoom = presenceRooms[room] else { return }
-            // After the join a refusal concerns one frame: replacing `latest`
-            // would stop the delta fold, which only applies to `.members`.
-            if confirmedPresenceRooms.contains(room) {
-                for sink in presenceRoom.sinks {
-                    sink.report(error)
+        case let .presenceErr(echoed, error):
+            for room in presenceErrRooms(echoed, error) {
+                guard let presenceRoom = presenceRooms[room] else { continue }
+                // After the join a refusal concerns one frame: replacing `latest`
+                // would stop the delta fold, which only applies to `.members`.
+                if confirmedPresenceRooms.contains(room) {
+                    for sink in presenceRoom.sinks {
+                        sink.report(error)
+                    }
+                } else {
+                    refusePresenceRoom(presenceRoom, error)
                 }
-                return
-            }
-            // The error may answer the join (presence not enabled) or an
-            // update sent behind it, so a later snapshot clears the mark.
-            presenceRoom.refused = true
-            presenceRoom.latest = .rejected(error)
-            presenceRooms[room] = presenceRoom
-            for sink in presenceRoom.sinks {
-                sink.deliver(.rejected(error))
             }
         default:
             preconditionFailure("onPresence called with a non-presence message")
+        }
+    }
+
+    /// The rooms a `presenceErr` that echoes `echoed` answers. The server cuts
+    /// an oversize room name to its cap, so a join refused for its name is
+    /// echoed under a shorter one. A frame for a room that is not joined, or a
+    /// name refusal for one that is, answers every joined room without a
+    /// snapshot on this session whose name is longer and starts with the echo;
+    /// with none, it answers the room it names. Every other frame answers only
+    /// that room.
+    private func presenceErrRooms(_ echoed: String, _ error: RtDbError) -> [String] {
+        let named = presenceRooms[echoed] != nil
+        let nameRefusal = error.code == .badRequest && error.message == "invalid room name"
+        if !echoed.isEmpty, !named || nameRefusal {
+            let echo = Array(echoed.utf8)
+            let longer = presenceOrder.filter { room in
+                guard presenceRooms[room] != nil, !confirmedPresenceRooms.contains(room) else {
+                    return false
+                }
+                return room.utf8.count > echo.count && room.utf8.starts(with: echo)
+            }
+            if !longer.isEmpty {
+                return longer
+            }
+        }
+        return named ? [echoed] : []
+    }
+
+    /// The error may answer the join (presence not enabled) or an update sent
+    /// behind it, so a later snapshot clears the mark.
+    private func refusePresenceRoom(_ presenceRoom: PresenceRoom, _ error: RtDbError) {
+        var refused = presenceRoom
+        refused.refused = true
+        refused.latest = .rejected(error)
+        presenceRooms[presenceRoom.room] = refused
+        for sink in refused.sinks {
+            sink.deliver(.rejected(error))
         }
     }
 

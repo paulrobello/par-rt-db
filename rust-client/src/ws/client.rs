@@ -8,7 +8,7 @@ use super::state::{
     QueuedWorkflow, ScheduleMsg, ScheduleOutcome, Snapshot, SubMaps, SubState, Tuning, UpdateError,
     WorkflowMsg, WorkflowOutcome,
 };
-use crate::error::RtDbError;
+use crate::error::{ErrorCode, RtDbError};
 use crate::feed::{ChangeFeed, ChangeFeedOptions, FeedMaps, FeedState};
 use crate::mutation::{StepResult, Transaction};
 use crate::query::Query;
@@ -387,7 +387,9 @@ impl RtDbClient {
     /// by room name); each call returns a fresh [`Presence`] handle. After a
     /// `presenceErr` that preceded the first snapshot, the next call sends the
     /// join again (keeping the published state unless given one) and the
-    /// earlier handles share its answer. If the
+    /// earlier handles share its answer. The server cuts the room name an
+    /// error echoes to its cap, so a join refused for an oversize name is
+    /// reported on this room, by its start. If the
     /// connection is down, the join is registered and sent on the next successful
     /// auth — same gate as [`subscribe`](Self::subscribe).
     ///
@@ -525,7 +527,9 @@ impl RtDbClient {
     /// plain update.
     ///
     /// An update too large for one frame is not sent: the room reports
-    /// `BAD_REQUEST` until the automatic re-join delivers a fresh snapshot.
+    /// `BAD_REQUEST` until the automatic re-join delivers a fresh snapshot. A
+    /// zero ttl is refused the same way before anything is cached, as the
+    /// server refuses it on every call ("ttl must be positive").
     pub fn update_presence(&self, room: &str, state: serde_json::Value, ttl_ms: Option<u64>) {
         let update = {
             let maps = self
@@ -534,6 +538,14 @@ impl RtDbClient {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = maps.by_room.get(room) {
+                if ttl_ms == Some(0) {
+                    let error = RtDbError::new(ErrorCode::BadRequest, "ttl must be positive");
+                    existing.tx.send_replace(PresenceSnapshot::Error(error));
+                    let _ = self.inner.cmd_tx.send(Cmd::PresenceResync {
+                        room: room.to_string(),
+                    });
+                    return;
+                }
                 if let Err(error) = check_frame_size(&ClientMessage::PresenceState {
                     room: room.to_string(),
                     state: state.clone(),
