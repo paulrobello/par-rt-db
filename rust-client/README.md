@@ -53,7 +53,7 @@ with `BAD_REQUEST`) — and a
 `snippet: bool` opt, FM-31: the query text honors web-search operator syntax
 server-side (quoted phrases, bare `or`, `-term` exclusion) and `snippet: true`
 asks the server to attach a `<mark>`-highlighted `_searchSnippet` fragment to
-each hit, tsquery mode only), the
+each hit, its document text HTML-escaped, tsquery mode only), the
 `.hybrid_search()` fused full-text+vector terminal (Reciprocal Rank Fusion),
 `.distinct()` (unique values of the index field after the eq prefix, ascending —
 NULLs included once and sorted last), and `.aggregate()` (`sum`/`avg`/`min`/
@@ -234,7 +234,10 @@ call still waiting when the connection drops goes out on the next one, and
 `close()` rejects it. The backoff resets only after a session
 has lasted 5 s. Presence updates never cut a backoff short. A `presenceErr` after
 a room's first snapshot keeps the member list and is reported by
-`Presence::update_error`. One before it is reported by `Presence::error`: the room
+`Presence::update_error`. The server cuts the room name an error
+echoes to its cap, so a join refused for an oversize name is reported on the
+joined room whose name starts with the echoed one. One before it is reported by
+`Presence::error`: the room
 is not replayed on reconnect, and a snapshot that still arrives clears the
 error. The next `presence()` call sends the join again, keeping the published
 state unless given one; earlier handles share it and receive its snapshots.
@@ -244,6 +247,10 @@ once, for every handle. `Config::heartbeat` of zero disables the heartbeat.
 A presence state set with a ttl keeps what is left of it across a re-join: the
 client joins with null and sends the state again with the remaining ttl. After
 the ttl the state becomes null and the member stays.
+ `update_presence` refuses a ttl of zero before it is cached or sent, as it
+refuses an oversize frame: the room reports `BAD_REQUEST` "ttl must be
+positive" until the re-join delivers a fresh snapshot, and the last good state
+and ttl stay.
 
 When the server rejects the credential (a `4401` close, or an `authErr` with
 `UNAUTHORIZED` or `FORBIDDEN`), the waiting calls fail with that code (a bare

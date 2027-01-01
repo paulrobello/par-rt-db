@@ -177,7 +177,7 @@ websearch syntax (FM-31, `websearch_to_tsquery`): quoted phrases require
 adjacency, a bare `or` unions alternatives, `-term` excludes. An optional
 `snippet: true` (FM-31, tsquery mode only) attaches a `_searchSnippet` string
 to each hit — a `ts_headline` fragment with matched terms wrapped in `<mark>`,
-server-fixed word bounds (`MaxWords=35`, `MinWords=15`); `snippet` with
+its document text HTML-escaped, server-fixed word bounds (`MaxWords=35`, `MinWords=15`); `snippet` with
 `mode: "trgm"` is a `BAD_REQUEST`.
 
 ## HTTP surface

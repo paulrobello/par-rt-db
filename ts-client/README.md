@@ -653,7 +653,8 @@ adjacent, a bare `or` unions alternatives, and `-term` excludes — plain terms
 stay AND. An optional `mode: "trgm"` switches to case-insensitive
 substring/autocomplete matching, and `snippet: true` (tsquery mode only —
 rejected with `mode: "trgm"`) adds a `_searchSnippet` string to each hit: a
-server-rendered excerpt with matched terms wrapped in `<mark>…</mark>`.
+server-rendered excerpt with matched terms wrapped in `<mark>…</mark>`, its
+document text HTML-escaped, so it can be rendered as HTML as is.
 
 ```ts
 const hits = await db.query(
@@ -692,9 +693,15 @@ function Cursors({ roomId }: { roomId: string }) {
 A presence state set with a ttl keeps what is left of it across a re-join: the
 client joins with null and sends the state again with the remaining ttl. After
 the ttl the state becomes null and the member stays.
+ `updatePresence` refuses a `ttlMs` that is not a positive integer (zero,
+negative, fractional or `NaN`) before it is cached or sent: the room's `onError`
+listeners get `BAD_REQUEST` "ttl must be positive" and the last good state and
+ttl stay.
 
 Outside React, `presence(room, state, onUpdate, onError)` reports every
-`presenceErr` to `onError`. Before the first snapshot it may mean the join was
+`presenceErr` to `onError`. The server cuts the room name an error
+echoes to its cap, so a join refused for an oversize name is reported on the
+joined room whose name starts with the echoed one. Before the first snapshot it may mean the join was
 refused, or only that an update sent right behind it was: a snapshot that still
 arrives is delivered, `leave()` and `leavePresence(room)` still leave, the room
 is not replayed on reconnect, and the next `presence` call for it sends a new

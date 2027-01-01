@@ -218,8 +218,10 @@ Presence rooms (ENH-015): `presence(room:state:)` joins (or attaches to) a
 room and returns a `PresenceHandle` whose `current`/`stream` carry
 `PresenceSnapshot` — `.pending` until the first `presenceSnapshot`, then
 `.members([PresenceMember])`, or `.rejected` on a `presenceErr` before that.
-Such an error may answer the join or an update sent behind it, so the room is
-kept and can be left: a later snapshot makes the membership normal, a
+The server cuts the room name an error
+echoes to its cap, so a join refused for an oversize name is rejected on the
+joined room whose name starts with the echoed one. Such an error may answer
+the join or an update sent behind it, so the room is kept and can be left: a later snapshot makes the membership normal, a
 reconnect does not replay the room until then. Joining again sends a new join:
 earlier handles return to `.pending`, share it, and each still counts until it
 is released, so a caller that joins again without `leave()` holds two. A join
@@ -238,6 +240,9 @@ other join holds it. Stopping a handle's stream only stops listening.
 A presence state set with a ttl keeps what is left of it across a re-join: the
 client joins with null and sends the state again with the remaining ttl. After
 the ttl the state becomes null and the member stays.
+ `updatePresence(room:state:ttlMs:)` refuses a `ttlMs` of zero before it is
+cached or sent, reported like an `updatePresence` refused locally, and the last
+good state and ttl stay.
 
 ```swift
 let room = await client.presence(room: "doc:1", state: .object(["mode": .string("edit")]))
