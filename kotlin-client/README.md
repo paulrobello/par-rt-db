@@ -180,7 +180,9 @@ the connection drops throws `WsClosedException` without having been sent.
 
 A `presenceErr` before the first member list ends the `presence` flow and sends
 `leavePresence`: the error may answer an update sent behind a join the server
-accepted, so collect the room again to rejoin. A later one, such as a
+accepted, so collect the room again to rejoin. The server cuts the room name an error
+echoes to its cap, so a join refused for an oversize name is reported on the
+joined room whose name starts with the echoed one. A later one, such as a
 rate-limited update, goes to `onError` and the room stays joined.
 
 ### File storage
@@ -237,6 +239,9 @@ and `logId`, re-read the data you mirror, then resume with `since = head`.
 A presence state set with a ttl keeps what is left of it across a re-join: the
 client joins with null and sends the state again with the remaining ttl. After
 the ttl the state becomes null and the member stays.
+ `setPresenceState` refuses a `ttlMs` of zero or less before it is cached or
+sent: the error goes to `onError` (`BAD_REQUEST` "ttl must be positive") and the
+last good state and ttl stay.
 
 A change-feed frame with no ops can arrive at any time; its head is a safe
 resume cursor.

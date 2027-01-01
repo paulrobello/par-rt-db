@@ -56,7 +56,9 @@ subscription or feed with `INTERNAL`. For an error frame the
 message carries the raw code and message; for a success frame the call may have
 been applied.
 
-`OnPresenceError` reports `presenceErr` frames. The room stays registered and
+`OnPresenceError` reports `presenceErr` frames. The server cuts the room name an error
+echoes to its cap, so a join refused for an oversize name is reported on the
+joined room whose name starts with the echoed one. The room stays registered and
 `LeavePresence` still leaves it. An error before the first member list may
 answer the join or an update sent behind it: the room is not rejoined after a
 reconnect unless a member list arrives. Joining again sends a new join, and
@@ -198,6 +200,8 @@ for snap := range sub.Updates() {
 A presence state set with a ttl keeps what is left of it across a re-join: the
 client joins with null and sends the state again with the remaining ttl. After
 the ttl the state becomes null and the member stays.
+ `UpdatePresence` returns `BAD_REQUEST` "ttl must be positive" for a zero
+`ttlMs`, before it is cached or sent, so the last good state and ttl stay.
 
 A change-feed frame with no ops can arrive at any time; its head is a safe
 resume cursor, and it is not passed to the consumer.

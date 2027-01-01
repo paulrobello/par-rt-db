@@ -379,7 +379,7 @@ curl -s -X DELETE "$RTDB_URL/api/db/mydb/share-grants/<64-hex>" -H "Authorizatio
 | `POST /admin/revoke-token` | Bearer admin key | Revokes a machine token by its id. |
 | `PATCH /admin/token/{tokenId}` | Bearer admin key | Edits a machine token's `tables` allowlist, `owner` scope and/or `insertValues` rules in place — `{ "tables": ["t1", "t2"], "owner": "u1" }`. At least one field is required and an absent field is unchanged. For `tables`, `[]` or `null` is the no-restriction form and every name must be declared in the database schema (`400` otherwise; snapshot-time validation, the same concurrent-DDL fails-closed note as mint) — without minting a replacement or rotating the secret. Returns the updated record (the same shape `GET /admin/tokens` lists); unknown id is `404`, unknown fields are a `400` (RT-017 strictness). The change is live: WebSocket principals re-read the allowlist per operation, HTTP resolves fresh per request. Narrowing `tables` also ends the token's live subscriptions on de-scoped tables with `subscribeErr` `FORBIDDEN`, and fan-out re-checks the live allowlist before every push; on a replica other than the one that handled the PATCH, the subscription ends at that replica's next fan-out (a write to that table), not immediately. `expiresAt`/`readOnly`/capability edits are out of scope — rotate those by re-minting. An optional tri-state `owner` edits the PA-008 owner scope in place: absent = unchanged, `null` = clear (back to full-row access), a string = set; a scope change also ends the token's live subscriptions so clients re-subscribe under the new scope. An optional tri-state `insertValues` replaces all [insert rules](#insert-rules): absent = unchanged, `null` or `{}` = clear. The resulting `tables` and `insertValues` are checked together, so removing a ruled table from `tables` alone is a `400`. |
 | `GET /admin/tokens?db=` | Bearer admin key | Lists machine tokens for a database (no secrets); each row carries `hostCapability` when the token has one `owner` when the token is owner-scoped (absent = legacy kind) and `insertValues` when it has insert rules. Optional `&neverExpires=true` lists only never-expiring tokens (`false` only tokens with an expiry) — the rotation audit for credentials minted with `expiresAt` omitted (SEC-003). |
-| `POST /admin/enrollment-grants` | Bearer admin key | Creates a host machine authorization enrollment grant. Body `{db, name, capability, expiresAt, tokenExpiresAt?}` — `expiresAt` must be in the future and at most 15 minutes out. The response `{grantId, grant, db, capability, expiresAt}` returns the plaintext grant **exactly once**; only its SHA-256 digest is stored. Redeemed by the host via the public `POST /auth/enroll`. |
+| `POST /admin/enrollment-grants` | Bearer admin key | Creates a host machine authorization enrollment grant. Body `{db, name, capability, expiresAt, tokenExpiresAt?}` — `expiresAt` must be in the future and at most 15 minutes out, and `name` follows the `POST /admin/mint-token` rule (1 to 128 characters, no control characters); each is a `400`. The response `{grantId, grant, db, capability, expiresAt}` returns the plaintext grant **exactly once**; only its SHA-256 digest is stored. Redeemed by the host via the public `POST /auth/enroll`. |
 | `POST /admin/revoke-enrollment-grant` | Bearer admin key | Revokes a pending enrollment grant by id (`{grantId}`); 404 for an unknown id. |
 | `GET /admin/allowlist?db=` | Bearer admin key | Lists the emails allowlisted for a database. |
 | `POST /admin/allowlist` | Bearer admin key | Adds or removes an email from a database's allowlist. |
@@ -515,7 +515,7 @@ deleted rows: undelete them, or let the ttl reaper remove them.
 | `GET /admin/slow-queries` | Bearer admin key | Bounded in-memory ring of queries slower than `RTDB_SLOW_QUERY_MS` (default 0 = disabled; `RTDB_SLOW_QUERY_CAPACITY` default 200; `RTDB_SLOW_QUERY_LOG_PARAMS=false` keeps doc content out). |
 | `GET /admin/sessions?user=&limit=` | Bearer admin key | Lists active interactive sessions (OAuth/anonymous/admin-key). `?user=` filters by `user_id` or email (omitted ⇒ all, server-wide); `?limit=` clamped to `[1, 1000]`, default 200. `token_hash` is a non-reversible sha256 digest, safe to surface. |
 | `DELETE /admin/sessions/{token_hash}` | Bearer admin key | Revokes a single session by its `token_hash` (takes effect on the next op over an already-open connection — `session_still_valid` re-queries on every interactive Subscribe/Mutate/Presence). |
-| `DELETE /admin/sessions?user=` | Bearer admin key | Revokes every session for a user. Requires exactly one scope — `?user=` or `?expired=true`; a bare `DELETE` (or both params) is a 400 (refuses to revoke every session instance-wide from one unscoped or ambiguous call). |
+| `DELETE /admin/sessions?user=` | Bearer admin key | Revokes every session for a user. `?user=` takes a user id or an email address, the same value the listing filters by. Requires exactly one scope — `?user=` or `?expired=true`; a bare `DELETE` (or both params) is a 400 (refuses to revoke every session instance-wide from one unscoped or ambiguous call). |
 | `DELETE /admin/sessions?expired=true` | Bearer admin key | Revokes every EXPIRED session instance-wide (OAuth/anonymous and admin-key login rows alike — expired rows otherwise linger until each is used or individually revoked). Returns `{ok, revoked}` with the count swept; the dashboard's Sessions page exposes this as "remove all expired". |
 | `WS /admin/stream` | Bearer admin key | Live op-feed stream over WebSocket (subprotocol auth for browsers). If the reader falls behind, the server sends `{"kind":"lagged","missed":n}` before resuming delivery. The stream answers PING and CLOSE and ignores other input; more than 200 inbound frames in 10 s closes it with `4400`. |
 | `GET /admin/config` | Bearer admin key | Hot config, redacted (`admin_key`/OAuth secrets/`database_url` → configured-bools only), plus `hotSources` — per-field provenance for the ten hot knobs: `"env"` when the running value is what env alone would seed, `"persisted"` when the `rtdb_config` row diverges from the env seed (an env edit to that knob is not in effect; change it via `PATCH /admin/config`). |
@@ -524,7 +524,7 @@ deleted rows: undelete them, or let the ttl reaper remove them.
 | `GET /admin/backups` | Bearer admin key | Lists existing dump files. |
 | `GET /admin/backups/{name}` | Bearer admin key | Downloads a dump file (path-traversal-guarded). |
 | `DELETE /admin/backups/{name}` | Bearer admin key | Deletes a dump file. |
-| `POST /admin/restore` | Bearer admin key | Restores a dump into a fresh `rtdb_restored_<stamp>` Postgres DB via `pg_restore --no-owner --no-privileges`. Body `{ name, confirm }`, `confirm` = name. The database the server runs on is never touched: a dump whose target name is that database is refused with `409` and nothing changes. A started restore goes on if the client disconnects. |
+| `POST /admin/restore` | Bearer admin key | Restores a dump into a fresh `rtdb_restored_<stamp>` Postgres DB via `pg_restore --no-owner --no-privileges`. Body `{ name, confirm }`, `confirm` = name. The database the server runs on is never touched: a dump whose target name is that database is refused with `409` and nothing changes. A started restore goes on if the client disconnects; a server stop drops the target of a restore that has not finished. |
 | `GET /admin/export-db?db=` | Bearer admin key | Snapshot export: schema line + one JSONL doc line per document. Streams (per-table server-side cursor; bounded server memory). Pages are independent queries — under concurrent writes the export can mix per-table time points; quiesce the database for a consistent point-in-time copy. |
 | `POST /admin/import-db?db=` | Bearer admin key | Snapshot import: applies the schema line, replays each doc with original id/timestamp/version. The request body is consumed line-by-line — bounded server memory, no request size cap. A transport-interrupted body (declared-length/chunked framing violation) aborts and rolls back; a cleanly terminated body at a record boundary is indistinguishable from a complete snapshot without an out-of-band length/hash contract, so validate against one for authoritative restores. The schema and the documents commit in one transaction, so a failed import leaves the database as it was. The whole body is received before any table is altered or locked; a table the schema line alters is locked while the schema change and the documents are applied. If the schema changes or documents are written while the body streams, the import is `409 CONFLICT`. A body that sends nothing for 60 s is `400 BAD_REQUEST` and rolls back; the import as a whole has no time limit. A [quiesced](#per-database-quiescence-cutover) database is `409 READ_ONLY`, also when the quiesce lands while the body streams. Requires an empty target — importing into a database that already holds documents is `409 CONFLICT` (clone-db and restore always target fresh databases). Held to the per-db table and storage caps: a schema over `maxTablesPerDb` is `507 QUOTA_EXCEEDED` before any table is created, and documents that would take the target to `maxStorageBytesPerDb` or past it are `507` with nothing committed. |
 | `POST /admin/merge-users` | Bearer admin key | Runs the anon→real account merge synchronously and returns the full report. Body `{ anonUserId, realUserId, confirm }`, `confirm` must equal `realUserId`; 404 when the anon row does not exist. Operator escape hatch (crash-window cleanup, manual consolidation) — the OAuth callback merges automatically on sign-in. A quiesced database holding any of the anonymous user's rows or blobs makes the merge answer `READ_ONLY` and keeps the anonymous user; run it again after releasing the quiesce. The merge also hands over the guest's scheduled jobs and workflow runs. A guest is removed 30 days after its session expires; its documents and files stay under the old owner id, and this route then answers 404. |
@@ -744,7 +744,9 @@ capability) keep their exact existing semantics. Spec:
 [`docs/superpowers/specs/2026-10-21-host-machine-auth-design.md`](docs/superpowers/specs/2026-10-21-host-machine-auth-design.md).
 
 **Enrollment.** `POST /admin/enrollment-grants` creates a grant fixed to a database, token
-name, and capability, with an explicit `expiresAt` no more than 15 minutes out; the response
+name, and capability, with an explicit `expiresAt` no more than 15 minutes out. The token name
+follows the `POST /admin/mint-token` rule (1 to 128 characters, no control characters), and a
+bad name is a `400` before any row is written. The response
 returns the plaintext `grant` exactly once and only its SHA-256 digest is stored — the same
 one-time-plaintext contract as machine tokens. The host redeems it with the public,
 unauthenticated `POST /auth/enroll`, whose body accepts **only** `{"grant": "..."}` (no
@@ -855,13 +857,13 @@ behind a proxy or runs as more than one replica.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RTDB_TRUSTED_PROXY` | `false` | When true, the server trusts `CF-Connecting-IP` / `X-Forwarded-For` for per-IP rate-limit keys and `X-Forwarded-Proto` for cookie `Secure` and HSTS. Leave it `false` on a directly reachable deploy, to avoid trusting caller-supplied forwarding headers. With proxy trust enabled, each enabled header-keyed per-IP guard also charges the direct peer at ten times the route limit, bounding requests even when a caller rotates forwarded headers. **Set it `true` behind the Cloudflare tunnel**, where every request arrives from the tunnel's address. |
+| `RTDB_TRUSTED_PROXY` | `false` | When true, the server trusts `CF-Connecting-IP` / `X-Forwarded-For` for per-IP rate-limit keys and `X-Forwarded-Proto` for cookie `Secure` and HSTS. The key is `CF-Connecting-IP`, then the rightmost `X-Forwarded-For` hop when that hop is a bare IP address; when the last hop is not one (a proxy that appends `ip:port`, `[v6]:port` or `unknown`), the key is the connection's peer address. Leave it `false` on a directly reachable deploy, to avoid trusting caller-supplied forwarding headers. With proxy trust enabled, each enabled header-keyed per-IP guard also charges the direct peer at ten times the route limit, bounding requests even when a caller rotates forwarded headers. **Set it `true` behind the Cloudflare tunnel**, where every request arrives from the tunnel's address. |
 | `RTDB_TRUSTED_PROXY_CIDRS` | empty | Comma-separated CIDR ranges allowed to be the TCP peer when `RTDB_TRUSTED_PROXY=true`. Empty trusts the forwarding headers from every peer, so on any directly reachable port the caller's headers choose the per-IP rate-limit key (correct for the Cloudflare-tunnel deploy, where the connection always arrives from the local `cloudflared`); non-empty scopes that trust so a directly reachable port cannot have its per-IP buckets rotated by spoofed headers. The server logs a warning at boot while the list is empty. |
 | `RTDB_COOKIE_SECURE` | `true` | Sets the `Secure` attribute on the session cookie. Only turn it off for plain-HTTP local development. |
 | `RTDB_MULTI_INSTANCE` | `false` | Master switch for cross-replica coordination — see [Multi-instance](#multi-instance). |
 | `RTDB_INSTANCE_ID` | auto-generated | Stable replica id. Set it when you want log lines and notify payloads to name a replica you recognize. |
 | `RTDB_FORWARD_TIMEOUT_MS` | `5000` | How long a non-owner waits for the lease owner's reply before attempting takeover. Clamped to a 100 ms floor. |
-| `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. Under `RTDB_MULTI_INSTANCE`, ownership leases and listeners add to this; see [Connection budget](#connection-budget). Must be `>= 1`; `0` fails boot with a named error. |
+| `RTDB_POOL_MAX_CONNECTIONS` | `75` | Postgres pool ceiling. One committer task plus N subscription re-runs per database, so a many-database instance needs headroom. Under `RTDB_MULTI_INSTANCE`, ownership leases and listeners add to this, and reads abandoned by their client take up to 8 connections more; see [Connection budget](#connection-budget). Must be `>= 1`; `0` fails boot with a named error. |
 | `RTDB_ADMIN_EMAILS` | empty | Comma-separated emails seeded into `rtdb_auth.admins` at startup, so an OAuth login can reach the dashboard before any admin exists. |
 | `RTDB_BACKUP_ENABLED` | `false` | Enables scheduled `pg_dump` backups. Paired with `RTDB_BACKUP_CRON` (default daily at 03:00 UTC), `RTDB_BACKUP_DIR`, and `RTDB_BACKUP_RETENTION` (default `7` dumps kept). The cron is validated at boot while enabled: a malformed expression, or one with no future fire time, fails startup naming the variable. Defaults and semantics live in `server/src/config/`. `RTDB_BACKUP_RETENTION=0` keeps every dump. |
 | `RTDB_SHUTDOWN_DRAIN_MS` | `30000` | Upper bound in milliseconds on the graceful-shutdown drain; `0` waits forever (the behavior before this knob existed). See [Graceful shutdown](#graceful-shutdown). |
@@ -922,8 +924,8 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `FORBIDDEN`           | 403         | TABLE-level denials only — a token not scoped for this table/database, an `insertOnly` violation, schedule/workflow scope; anonymous auth disabled; signed-URL verification failure. A per-row `ownerField`/`authorize` denial on a WRITE is `404 NOT_FOUND` (IMP-008: existence-hiding, matching the read path's filter semantics). |
 | `NOT_FOUND`           | 404         | Unknown document/file/route; a write (patch/replace/delete/upsert-update) on another user's row on an `ownerField`/`authorize`-gated table answers the SAME `404` a missing row answers — existence-hiding, so the caller cannot distinguish existing-but-denied from absent (IMP-008); cross-db storage mismatch is reported as 404 (no existence disclosure). |
 | `METHOD_NOT_ALLOWED`  | 405         | The path matches a route but not with the request's HTTP method (e.g. `PUT /api/query`). HTTP-only. |
-| `PAYLOAD_TOO_LARGE`   | 413         | An upload exceeded `RTDB_MAX_FILE_SIZE`; the message names the limit in bytes (`upload exceeds max file size of 1048576 bytes`). HTTP-only. |
-| `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write, or creation of a database that already exists. |
+| `PAYLOAD_TOO_LARGE`   | 413         | An upload exceeded `RTDB_MAX_FILE_SIZE`, or a JSON request body exceeded the 2 MiB cap; the message names the limit in bytes (`upload exceeds max file size of 1048576 bytes`, `request body exceeds the 2097152-byte limit`). HTTP-only. |
+| `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write, or creation of a database that already exists, or a schema push, migrate, restore or import that waited 30 s for a table or advisory lock (`database is busy; retry`; nothing was applied). |
 | `PRECONDITION_FAILED` | 409         | `expectVersion` / `expectFields` / `expectAbsent` / `expectNoMatch` / `expectBefore` guard failed. |
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |
 | `RATE_LIMITED`        | 429         | Per-token or per-db rate limit hit (HTTP and WS frames). Carries `retryAfter`. The WS connection stays open for this error; the separate per-connection frame-rate limit below closes it instead. |
@@ -933,7 +935,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `READ_ONLY`           | 409         | The database is frozen read-only (`PATCH /admin/db/{db}/readonly`; client-plane document writes are rejected until it is unfrozen) or [quiesced](#per-database-quiescence-cutover) (writes are rejected until `DELETE /admin/db/{db}/quiesce` with the `x-rtdb-quiesce-generation` header). |
 | `IDEMPOTENCY_MISMATCH` | 409        | An `idempotencyKey` was reused with a DIFFERENT payload: the dedup row's request fingerprint does not match this request, so replaying would answer the wrong mutation. The message names the key (escaped, truncated to 64 characters) and carries no token identity. Numerically equal JSON numbers (`1` and `1.0`) count as the same payload. The fix is a NEW key (or re-checking what was sent under the old one), not a retry. |
 | `NOT_CONFIGURED`      | 503         | An optional integration is configured off — today an OAuth provider with no credentials (`GET /auth/{provider}/begin`). A server-state condition, not a fault: configure the provider, or do not offer that login. |
-| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`). Two login answers use it where nothing was written: `GET /auth/{provider}/begin` when the server is at its cap of live pending login states, and the login callback when the identity provider is unreachable, times out, or answers 5xx. The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. A write also answers it with `the outcome is unknown` when the database connection failed during commit, or the commit did not finish within the 75 s write bound. |
+| `OVERLOADED`          | 503         | Server unavailable (HTTP and WS alike): the backing Postgres is unreachable — connection refused or dropped, or it is shutting down (SQLSTATE class `08`, `57P01`–`57P03`) — or a connection-pool acquire timed out (pool saturation, typically a Postgres stall), or a write raced the multi-instance single-writer ownership lease (the lease-contested answer; formerly a misleading `CONFLICT`), or the ownership-lease connection could not be opened while no other replica holds the lease, which is answered like a pool acquire that times out. A WebSocket `subscribe` whose result would take the live results held for every connection together over 128 MiB is refused with it, as a `subscribeErr` that registers nothing. Two login answers use it where nothing was written: `GET /auth/{provider}/begin` when the server is at its cap of live pending login states, and the login callback when the identity provider is unreachable, times out, or answers 5xx. The request was fine — retry with backoff; the envelope carries no `retryAfter`. On a write a 503 does not say whether it committed (the connection can drop after the commit was sent, and the lease race leaves the outcome unknown), so retry with an `idempotencyKey`. A write also answers it with `the outcome is unknown` when the database connection failed during commit, or the commit did not finish within the 75 s write bound. |
 
 ## Wire protocol
 
@@ -965,12 +967,12 @@ accompany `search`/`vectorSearch`/`hybridSearch` (see
 
 - `index` prefix binds; range predicates (`gt`/`gte`/`lt`/`lte`) follow the `eq` prefix. Each range bound takes a single value, not the array used by `eq`. Type errors name the offending bound.
 - `order: "asc"|"desc"`; `take` is capped at 4096; `unique` returns the single matching document, or null when none matches, and answers `PRECONDITION_FAILED` (409) when more than one matches.
-- Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`). A vector index takes at most 2000 dimensions, a non-unique btree index 31 fields, and a unique btree index or `trgm` search index 32. An index `where` may name only declared fields. A new index whose `where` does not fit their types (the `filter` rules, without principal markers or `olderThan`), or is too large for Postgres to store, is `400 BAD_REQUEST`; indexes the database already holds are not re-checked. Naming a vector index in `index` is `BAD_REQUEST`.
+- Size limits come from Postgres: one btree index entry holds about 2700 bytes after compression, and one search index holds 1 MB of tsvector per document. A write, or a push or migrate building an index over rows, that exceeds either answers `400 BAD_REQUEST` (`an indexed value is too large`). A vector index takes at most 2000 dimensions, a non-unique btree index 31 fields, and a unique btree index or `trgm` search index 32. A table takes at most 1600 columns: the four fixed ones (`id`, `doc`, `created_at`, `version`), one per indexed field, one per search or vector index, and `deleted_at` on a `softDelete` table. A push over any of these limits is refused with `SCHEMA_VIOLATION`, naming the index or the table and the limit. An index `where` may name only declared fields. A new index whose `where` does not fit their types (the `filter` rules, without principal markers or `olderThan`), or is too large for Postgres to store, is `400 BAD_REQUEST`; indexes the database already holds are not re-checked. Naming a vector index in `index` is `BAD_REQUEST`.
 - `filter` carries an `eq`/`neq`/`gt`/`gte`/`lt`/`lte`/`in`/`not`/`contains`/`exists` + `and`/`or` predicate compiled to SQL. A filter holds at most 60000 values in total, beside the 1000-value `in` limit. On `any`, `union` and other non-scalar fields `eq`/`neq`/`in` compare by JSON kind. `gt`/`gte`/`lt`/`lte` with a number or boolean on a string literal or a union of string literals is `400 BAD_REQUEST`.
 
 #### Search modes
 
-- **tsquery (the default)** ranks by `ts_rank` over a generated tsvector and accepts an optional `filter` to narrow the `WHERE` in the same SQL pass — the same `FilterExpr` `.filter()` accepts. Query text is parsed as websearch syntax: quoted phrases require adjacency, a bare `or` unions, and `-term` excludes. An optional `snippet: true` attaches a `_searchSnippet` `ts_headline` fragment per hit with matched terms wrapped in `<mark>` (server-fixed word bounds, tsquery mode only). A search index that declares no `language` uses `english`, not the cluster's `default_text_search_config`. An optional `rankMode: "ts_rank" | "ts_rank_cd"` selects cover-density ranking (`ts_rank_cd` rewards tighter term proximity; `ts_rank` is the default; tsquery mode only).
+- **tsquery (the default)** ranks by `ts_rank` over a generated tsvector and accepts an optional `filter` to narrow the `WHERE` in the same SQL pass — the same `FilterExpr` `.filter()` accepts. Query text is parsed as websearch syntax: quoted phrases require adjacency, a bare `or` unions, and `-term` excludes. An optional `snippet: true` attaches a `_searchSnippet` `ts_headline` fragment per hit with matched terms wrapped in `<mark>` (server-fixed word bounds, tsquery mode only). The document text inside the fragment is HTML-escaped (`&`, `<`, `>`), so only the `<mark>` tags are markup; a client that shows the fragment as plain text sees `&amp;`, `&lt;` and `&gt;` instead of those characters. A search index that declares no `language` uses `english`, not the cluster's `default_text_search_config`. An optional `rankMode: "ts_rank" | "ts_rank_cd"` selects cover-density ranking (`ts_rank_cd` rewards tighter term proximity; `ts_rank` is the default; tsquery mode only).
 - **trgm** — an optional `mode: "trgm"` switches to substring/autocomplete matching: case-insensitive `ILIKE` ranked by `pg_trgm` `similarity()`, backed by a GIN trigram index. The index **must** declare `trgm: true` at push time — a search index without the flag is rejected with `BAD_REQUEST` ("does not declare trgm: true"). An optional `minSimilarity` (a number in `0..=1`) drops hits whose `similarity()` is below it (trgm mode only).
 
 Both ranking knobs (`rankMode`, `minSimilarity`) are omitted from the wire when unset, so existing requests stay byte-identical. A knob used in the wrong mode, or `minSimilarity` outside `0..=1`, is `BAD_REQUEST`.
@@ -1123,6 +1125,7 @@ connection crosses one of these:
 | Malformed or out-of-order frame | — | `4400`. A frame that cannot be decoded but names its operation is refused on that id and the connection stays open: `mutate` (string `mutId`, object `txn`) answers `mutateErr`, `subscribe` (string `queryId`, object `query`) `subscribeErr`, `presence`/`presenceState` (string `room`) `presenceErr`, `feedSubscribe` (string `feedId`) `feedErr`. A host-capability connection gets this for `mutate` and `subscribe` only. |
 | Outbound backlog over 16 MB or 1024 unsent frames | — | `4400` |
 | `subscribe` whose result would take the connection's live results over 16 MB | — | none (`subscribeErr` `PAYLOAD_TOO_LARGE`, connection stays open) |
+| `subscribe` whose result would take the live results of every connection together over 128 MiB (per server process) | — | none (`subscribeErr` `OVERLOADED`, connection stays open) |
 | Auth failure (bad, missing, or expired credentials) | — | `4401` |
 | First frame is not `auth` | — | `4401` |
 | No `auth` frame at all | 10 s handshake timeout | `4400` (`authErr` `BAD_REQUEST`; the client redials) |
@@ -1145,6 +1148,17 @@ connection already owed — the `mutateOk` of a committed write, for instance
 refused the same way (`BAD_REQUEST` `frame too large`), where before the
 socket was dropped without a close frame.
 
+After it has sent its error frame and close frame for a close it started, the
+server reads and discards inbound frames for up to 1 s, until the client's close
+frame or the end of the stream. A frame the protocol layer refuses before the
+server reads it (over 64 KB, or after the inbound byte allowance is spent) is
+the exception: on an authenticated connection the server sends its error frame
+and close frame, holds the socket for 250 ms without reading, and drops it.
+Frames the client had already sent behind the one that ended the connection
+would otherwise stay unread, and the connection reset that follows can cost
+the client both frames. `/admin/stream`, which closes a connection the same
+way, drains the same way.
+
 `4400` and `4401` are in the WebSocket private-use range. `4401` is kept
 distinct so a client knows not to blind-retry with the same credentials. A
 connection whose outbound backlog exceeds 1024 unsent frames or 16 MB of
@@ -1155,9 +1169,14 @@ connection. A `subscribe` whose initial result would take that total past
 16 MB is answered with `subscribeErr` (`PAYLOAD_TOO_LARGE`, the message names
 the total and the limit) and nothing is registered: the connection stays open,
 its other subscriptions keep receiving pushes, and the client can retry the
-subscribe with a narrower query or after an `unsubscribe`. A result that grows
-past its size at subscribe time is not re-checked, so a reader holding results
-near the cap can still be closed by a later push. Invalid UTF-8 in a
+subscribe with a narrower query or after an `unsubscribe`. The same sizes are
+summed over every connection on the server: a `subscribe` whose result would
+take that total past 128 MiB is answered with `subscribeErr` (`OVERLOADED`, the
+message names the server total and the limit) and nothing is registered. The
+bundled clients retry it with backoff. The budget is per server process, so
+per replica under `RTDB_MULTI_INSTANCE`. A result that grows past its size at
+subscribe time is not re-checked, so a reader holding results near the cap
+can still be closed by a later push. Invalid UTF-8 in a
 text frame gets a `protocolErr` (`BAD_REQUEST` "invalid UTF-8 in text frame")
 and `4400`. A token revoked while a subscription is live gets an `authErr`
 (`UNAUTHORIZED`) and `4401`. On
@@ -1921,7 +1940,8 @@ differ in what is kept.
 - **A `restrict` child anywhere in the subtree: nothing is deleted.** The whole
   cascade for that row rolls back, including `cascade` deletes and `setNull`
   edits made before the restricting child was found. Readers keep seeing the
-  expired row and its subtree, unchanged, and every sweep retries until the
+  expired row and its subtree, unchanged, and the reaper selects the row again
+  at most eight sweeps after a sweep that could not delete it, until the
   blocking child is gone.
 - **More than 10,000 cascade rows: the partial work is kept.** Rolling it back
   would leave the row too large to ever expire. The sweep commits what it did
@@ -1938,9 +1958,10 @@ deleted until the child is removed.
 
 Expiry is not a read filter: an expired row stays readable until a sweep
 deletes it. In a table that an `onDelete` field references, each sweep takes up
-to `RTDB_TTL_BATCH` expired rows, continuing after the last full batch and
-wrapping to the oldest, so rows a `restrict` child holds do not stop other rows
-from expiring. A single cascade chain deeper than 10,000 levels never expires,
+to `RTDB_TTL_BATCH` expired rows, continuing after the last full batch,
+wrapping to the oldest, and starting from the oldest again after eight full
+batches, so rows a `restrict` child holds do not stop other rows from expiring
+and a row a sweep could not delete is selected again within eight sweeps. A single cascade chain deeper than 10,000 levels never expires,
 because the budget ends before any row is deleted.
 
 ## Field constraints
@@ -2112,7 +2133,7 @@ Those SDK method names are not the wire tags. On the wire the client sends:
 | Frame | Fields | Purpose |
 | --- | --- | --- |
 | `presence` | `room`, optional `state` | Join a room, optionally publishing initial state. |
-| `presenceState` | `room`, `state`, optional `ttlMs` | Replace this connection's state in the room. `ttlMs` sets how long the state lives without a refresh; after it the state becomes `null` and the member stays. The bundled clients keep the remaining ttl across a re-join. |
+| `presenceState` | `room`, `state`, optional `ttlMs` | Replace this connection's state in the room. `ttlMs` sets how long the state lives without a refresh; after it the state becomes `null` and the member stays. The bundled clients keep the remaining ttl across a re-join, and refuse a `ttlMs` that is not a positive integer without sending it. |
 | `leavePresence` | `room` | Leave the room. |
 
 The server answers with `presenceSnapshot` (`room`, `members`) or
@@ -2134,7 +2155,9 @@ The members-per-room limit counts the members connected to one replica: under
 `RTDB_MULTI_INSTANCE` a room can hold that many per replica.
 
 `presenceErr.room` echoes the room name truncated to the room-name cap, so an
-oversize name is never reflected whole.
+oversize name is never reflected whole. The bundled clients therefore report a
+join refused for an oversize name on the joined room whose name starts with
+the echoed one.
 
 A connection that negotiated `protocolVersion` ≥ 3 on its `auth` frame also
 receives `presenceDelta` frames (`room`, `seq`, `joined`, `left`,
@@ -2262,9 +2285,10 @@ The server exits cleanly on `SIGINT` or `SIGTERM`: it stops accepting new connec
 lets in-flight requests finish (via the server's own HTTP/1.1 serve loop, `server/src/serve.rs`) before
 the process stops.
 
-What the drain waits for is any connection whose response is still in flight — most
-realistically a large storage download to a client that has stopped reading, which holds
-its connection open indefinitely. **Open WebSockets are not in that set**: `on_upgrade`
+What the drain waits for is any connection whose response is still in flight, for example
+a large download to a slow client. A client that has stopped reading loses its connection
+after 60 s (see [Request timeouts](#request-timeouts)), so it does not hold the drain open
+indefinitely. **Open WebSockets are not in that set**: `on_upgrade`
 hands the socket to a detached task, so the connection future completes at the handshake
 and an idle subscriber never holds shutdown open.
 
@@ -2282,8 +2306,16 @@ A connection has 120 s to deliver a complete request head. This also closes a
 keep-alive connection that stays idle that long, so keep a proxy's or client's
 idle pool below it (cloudflared and reqwest use 90 s). A request body may pause
 at most 90 s between two chunks; streamed uploads and imports keep their own
-60 s idle bound. Neither limits the total time of a request, and neither applies
-to an open WebSocket or to a response being downloaded. The bounds are not
+60 s idle bound. An answer whose client accepts no byte for 60 s is cut off and
+its connection closed. That covers blob downloads and the JSON answers of the
+data-plane and admin routes, such as a large query result. It limits how long
+one unread answer is held, not how many are held at once: that still follows the
+number of connections and the size of their answers, and there is no cap on
+connections. Memory released by a closed connection stays with the allocator, so
+the server's resident size does not fall at once. Open WebSockets, `/admin/stream`,
+`/admin/export-db`, the backup downloads, uploads, the `/auth/*` routes and the
+static page files are not held to it. No bound limits the total time of a
+request, and none applies to an open WebSocket. The bounds are not
 configurable.
 
 ## Multi-instance
@@ -2372,34 +2404,51 @@ notifications back to it.
 
 ### Connection budget
 
-Each replica consumes Postgres connections from four places, and
+Each replica consumes Postgres connections from five places, and
 `max_connections` on the server has to cover all of them for every replica:
 
 | Source | Connections per replica |
 | --- | --- |
 | The shared pool | up to `RTDB_POOL_MAX_CONNECTIONS` (default 75) |
+| Abandoned reads | up to 8 more, outside the shared pool: the backends of reads abandoned by their client that were just closed (see below) |
 | Ownership leases | one per database this replica currently owns, on its own dedicated one-connection pool outside the shared pool |
 | Backup window | one dedicated connection per running dump, outside the shared pool |
 | Cross-replica listeners | six long-lived `LISTEN` connections (op feed, write sets, schema, config, presence, forward), each taken from the shared pool and held for the process lifetime, so they count against `RTDB_POOL_MAX_CONNECTIONS` rather than adding to it |
 
 A replica therefore needs at most
-`RTDB_POOL_MAX_CONNECTIONS + (databases it owns)`, plus one while a dump runs on
-it. The six listeners leave
+`RTDB_POOL_MAX_CONNECTIONS + (databases it owns) + 8`, plus one while a dump runs
+on it. The six listeners leave
 `RTDB_POOL_MAX_CONNECTIONS - 6` pool connections for request work, so do not
 size the pool below roughly 10 under multi-instance. Set Postgres
 `max_connections` to at least `replicas × (RTDB_POOL_MAX_CONNECTIONS + databases
-owned per replica)`, plus headroom for `psql`, backups, and the dev tooling that
+owned per replica + 8)`, plus headroom for `psql`, backups, and the dev tooling that
 shares the instance. During a failover one replica briefly owns more databases
 than steady state, so size the owned-databases term for the worst case, not the
 average.
 
 Without `RTDB_MULTI_INSTANCE` a process holds no leases and no listeners. It
-needs `RTDB_POOL_MAX_CONNECTIONS` connections for the pool plus one dedicated
-connection, outside the pool, for the single-instance boot lock.
+needs `RTDB_POOL_MAX_CONNECTIONS` connections for the pool, plus 8 for
+abandoned reads, plus one dedicated connection, outside the pool, for the
+single-instance boot lock.
+
+**Abandoned reads.** A search, vector, hybrid, count, distinct, aggregate,
+collect or paginate read whose client goes away does not wait for Postgres to
+finish its statement: its connection is closed, which frees the pool slot at
+once. The backend lives on until it next looks at its socket, within a second
+while a statement runs, and by then the pool has stopped counting it. So that
+abandoned reads cannot take the server past its budget, at most 8 connections
+close at a time, one limit for the whole process. An abandoned read beyond those
+8 keeps its pool slot until its statement ends, and its connection then returns
+to the pool; when a close permit frees first, it is closed like the first 8.
+A burst of abandoned reads therefore costs at most the 8 connections above, and
+the reads beyond the first 8 hold up to `RTDB_POOL_MAX_CONNECTIONS - 8` pool
+slots for as long as their statements run; a request that finds no free slot
+waits for one and answers `OVERLOADED` when the pool's 10 s acquire times out.
 
 A lease is held for as long as its database's committer exists. With
-`RTDB_DB_IDLE_RECLAIM_SECS` set, the idle sweep retires an idle database's
-committer, and the lease connection should close with it (inferred from the
+`RTDB_DB_IDLE_RECLAIM_SECS` set, the idle sweep retires the committer of a
+database that is idle and has no due work (a scheduled job, a workflow run or
+an expired TTL row keeps it), and the lease connection should close with it (inferred from the
 lease pool being dropped when the committer task exits, see
 `committer/lease.rs`, and not covered by a test). Without it, which is the
 default, a replica keeps every lease it has taken until the process exits, so
@@ -2407,8 +2456,9 @@ the owned-databases term only grows.
 
 The wake sweep (`RTDB_WAKE_SWEEP_INTERVAL_SECS`, see [Scheduling](#scheduling))
 takes leases without waiting for traffic. Every database with pending jobs or
-workflows, or expired TTL rows, holds a lease connection from boot, and the
-first replica up may take most of them, so size the owned-databases term of each
+workflows, or expired TTL rows, holds a lease connection from boot until that
+work is gone, whatever `RTDB_DB_IDLE_RECLAIM_SECS` is, and the first replica up
+may take most of them, so size the owned-databases term of each
 replica for all such databases. After an owner dies, a quiet database fails over
 within one sweep interval.
 

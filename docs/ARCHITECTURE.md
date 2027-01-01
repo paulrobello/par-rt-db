@@ -270,10 +270,15 @@ quiesce key shared, so writers that only share the key keep running beside a
 long DDL pass. Writers that take the key exclusively (scheduler and workflow
 claims, upload finalization) wait for that pass, and the bounded ones answer
 `409 CONFLICT` after 10 s. A dry-run migrate takes no key, which a quiesce holds until
-release. A push takes `EXTENSION_LOCK_KEY` before the quiesce key: database
-create takes `EXTENSION_LOCK_KEY` then `BOOTSTRAP_LOCK_KEY`, and drop takes
-`BOOTSTRAP_LOCK_KEY` then the quiesce key, so the reverse order would let the
-three deadlock.
+release. A push takes `EXTENSION_LOCK_KEY` before the quiesce key only when
+`pg_extension` lacks `vector` or `pg_trgm`: it installs what is missing and holds
+the key to commit. A push that finds both installed takes no `EXTENSION_LOCK_KEY`,
+so one that waits for a table lock does not stall database create or the push of
+another database. Database create takes `EXTENSION_LOCK_KEY` then `BOOTSTRAP_LOCK_KEY`,
+and drop takes `BOOTSTRAP_LOCK_KEY` then the quiesce key, so the reverse order
+would let the three deadlock. A gated DDL transaction whose `lock_timeout` (30 s)
+expires waiting for a table or advisory lock answers `409 CONFLICT` (`database is
+busy; retry`) with nothing applied.
 
 Snapshot import (`snapshot::import_lines`, so clone-db too) reads the
 generation at admission, streams the body without the key, and takes it just
@@ -431,12 +436,12 @@ skipped without refreshing its idle clock, so idle reclaim still retires it.
 Spawns are paced in batches because the scheduler's startup DDL and
 `reset_running` run after `channel_for` returns. A probe or spawn failure is
 logged and the pass continues. Each probe runs in one transaction with a 4 s
-`statement_timeout`, so a given-up probe frees its pool connection. With `RTDB_DB_IDLE_RECLAIM_SECS` shorter than the
-TTL sweep interval, a database woken only for expired rows can be reclaimed
-before the reaper first ticks; that interval pairing already stops TTL expiry on
-idle databases. An expired row the reaper cannot delete (a `restrict` child
-blocks it) likewise makes its database spawn and be reclaimed repeatedly while
-idle reclaim is on.
+`statement_timeout`, so a given-up probe frees its pool connection. Idle reclaim counts an expired TTL row as due work, so a
+database woken only for expired rows stays spawned until the reaper has deleted
+them, whatever `RTDB_DB_IDLE_RECLAIM_SECS` is. An expired row the reaper cannot
+delete (a `restrict` child blocks it) keeps its database spawned until the child
+is gone, and the reaper selects the row again within eight sweeps of a failed
+attempt.
 
 **Task lifecycle**: the poller tasks (scheduler, mutation-log cleanup, TTL
 reaper, quota warmer) self-terminate when they detect their database has been
@@ -451,15 +456,17 @@ ARC-102 step 4): when non-zero, a server-wide background sweep retires a
 database's five per-db tasks once it has had no client activity for that long
 AND has no live subscriptions AND no pending or running scheduled jobs or
 workflows (`scheduler::next_due` and `workflows::next_due` are both `None`, and
-no internal job or run is `running`) — reusing the
+no internal job or run is `running`) AND no expired row of a `ttl` table (the
+wake sweep's `has_expired_rows` probe, under the same statement timeout) —
+reusing the
 same evict-channel + `Shutdown` cascade as `delete-db`, so the single-writer
 invariant and the pollers' `committer_tx.closed()` exit all hold. Steps 1–3
 already gate each poller's per-tick work (scheduler skips `claim_due` when
 nothing is due; reaper skips when no table declares a ttl; mutation-log cleanup
 backs off after a zero-row sweep), so reclamation is opt-in task-slot release,
 not a correctness fix; the next request respawns the tasks via `channel_for`.
-A db with a live subscription, a pending or running cron/one-shot, or a pending
-or running workflow is never reclaimed. If the committer queue is full,
+A db with a live subscription, a pending or running cron/one-shot, a pending
+or running workflow, or an expired TTL row is never reclaimed. If the committer queue is full,
 `Shutdown` cannot be delivered and the entry stays live until a later sweep. A
 scheduler that finds its database deleted sends `Shutdown` to its committer.
 
@@ -480,7 +487,13 @@ in-memory op feed misses the event.
 Search, vector, hybrid, count, distinct, aggregate, collect and paginate reads
 close their pool connection when the request is abandoned (`query::ReadConn`),
 and the server's pool sets `client_connection_check_interval = 1s`, so Postgres
-stops the statement.
+stops the statement. A closed backend lives until that check, outside the pool's
+count, so at most 8 abandoned reads close at a time (one semaphore for the
+process, `READ_CLOSE_PERMITS` in `query/mod.rs`). An abandoned read beyond those
+8 keeps its pool slot until its statement ends, and its connection then returns
+to the pool; when a close permit frees first, it is closed like the first 8.
+The server therefore holds at most `RTDB_POOL_MAX_CONNECTIONS + 8` pool
+connections ([README, Connection budget](../README.md#connection-budget)).
 
 A 60 s loop in the server also removes abandoned anonymous users
 (`auth/guest_sweep.rs`, at most 1000 rows per table and pass): guest sessions
@@ -518,8 +531,12 @@ A restricted row and its subtree stay unchanged. See
 [TTL expiry and `onDelete` cascades](../README.md#ttl-expiry-and-ondelete-cascades)
 for the two cases combined. A full batch leaves a per-table cursor, so the next
 sweep selects after it and rows held by a `restrict` child cannot starve the
-rest of the table. The cursor lives in committer task state and resets when the
-committer restarts.
+rest of the table. The cursor also counts the full batches its position has
+been carried through: at eight the next sweep selects from the oldest again and
+the count starts over, so a row an earlier sweep failed to delete is selected
+again within eight sweeps even where enough expired rows keep arriving that
+the cursor never wraps. The cursor lives in committer task state and resets
+when the committer restarts.
 
 ## Data pipeline
 
@@ -784,6 +801,18 @@ the same query id is checked against the total minus the share it replaces.
 Growth after subscribe is not re-checked, so the enqueue-time ceiling above
 stays the backstop for a genuine slow reader.
 
+The connection total bounds one reader only: with nothing summing the
+totals, the memory held for all readers was set by the connection count (100
+connections that each subscribed once to an 8.4 MB result and never read held
+about 1.7 GB). Every `LiveShare` is therefore also counted against a
+process-wide **server live-result budget** (`MAX_SERVER_LIVE_BYTES`, 128 MiB, a
+constant): `Outbound::try_live_share` checks the connection's ceiling, then the
+server's, and a share refused by the second leaves the first as it was. The
+refusal is answered with `subscribeErr` `OVERLOADED`, since a full server is a
+state to retry rather than a query to narrow, and a share returns its bytes to
+both totals when dropped. The budget is per process, so per replica under
+`RTDB_MULTI_INSTANCE`.
+
 The outbound caps bound what a connection may *queue*, not the memory a
 fan-out pass uses, and the latter is the dominant term for a popular query.
 A pass re-runs every affected subscription (`FAN_OUT_CONCURRENCY` at a time)
@@ -894,6 +923,16 @@ caller runs that database's committer and its document writes on this pool, so
 the lease and every write share one Postgres backend. The pollers (scheduler,
 mutation-log cleanup, reaper, quota warmer) run on the main pool instead (see
 the split read pool below and `committer/mod.rs`).
+
+A lease connection that cannot be opened answers `OVERLOADED` (503): the
+lease-contested answer when another replica holds the lease, and the same answer
+when nobody does and the connection itself failed, as for a connection-pool
+acquire that times out on the shared pool. Nothing was written either way. The
+spawn that opens the lease runs under a spawn lock with the registry's lock
+released, so one database's cold start, however long its lease connect takes,
+never delays requests to the other databases on the replica; only another
+database's cold start waits for it, on the same spawn lock
+(`committer/registry.rs`, `channel_for`).
 
 That single-backend coupling is what makes the guarantee structural rather than
 procedural:
@@ -1947,7 +1986,12 @@ running → 409). `POST /admin/restore` restores a dump into a **fresh
 so the single-writer invariant is preserved and there are no locks/races. After a
 cutover the server runs on an `rtdb_restored_` database, so a target equal to the
 database in `RTDB_DATABASE_URL` answers `409` before any subprocess runs. The
-restore runs in its own task, so a client disconnect does not cut it short. Any other existing
+restore runs in its own task, so a client disconnect does not cut it short. A
+server stop does: the restore is cancelled with the other background tasks, its
+`pg_restore` child is killed and the target it made is dropped (`restore
+interrupted by shutdown; target dropped`). Only the `restore completed` log line
+proves a finished restore; a crash or a `kill -9` leaves the target as it was
+until the next restore of the same dump replaces it. Any other existing
 target of the same name is pre-dropped, so retrying the same dump is an idempotent
 drop-and-recreate; when the drop cannot run (a connection still open on the
 target), the route 409s naming the manual recovery step.
@@ -2045,11 +2089,11 @@ server container recreate (CD image deploy, or `make deploy`'s on-host
 a live-mounted volume.
 
 The dashboard build also writes a `version.json` next to `index.html`
-(`dashboard/vite.config.ts`). Its version is `<short sha>-<UTC stamp>`, where
-the sha comes from the `RTDB_BUILD_COMMIT` build arg that the `dashboard` stage
-shares with the `/healthz` commit (a non-hex value such as the `unknown`
-default falls through to `GITHUB_SHA`, then `git`, then a timestamp-only
-version). In production builds the
+(`dashboard/vite.config.ts`). Its version is the UTC build stamp alone (for example
+`20270101T022332Z`). `version.json` and the bundle are served without a
+credential and the exact build commit is admin-only (`/healthz`, `/metrics`), so
+the `dashboard` stage does not receive the `RTDB_BUILD_COMMIT` build arg. The
+stamp only has to change between deploys. In production builds the
 console fetches `/version.json` once at startup and every five minutes, and on
 a mismatch shows a dismissible "New version available · Reload" chip
 (`dashboard/src/lib/versionWatch.ts`). `version.json` is

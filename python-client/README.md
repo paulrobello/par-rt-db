@@ -193,8 +193,8 @@ point = TableQuery("items").get("i1").build()
 # from the wire entirely, so existing requests stay byte-identical. The query
 # text honors web search operators (FM-31): quoted phrases require adjacency
 # (`"exact phrase"`), the bare word `or` unions, `-term` excludes. `snippet=True`
-# adds a server-rendered `_searchSnippet` (`<mark>`-highlighted fragment) to
-# each hit — tsquery mode only.
+# adds a server-rendered `_searchSnippet` (`<mark>`-highlighted fragment, its
+# document text HTML-escaped) to each hit — tsquery mode only.
 search = TableQuery("items").search("by_name", "hello world").take(10).build()
 autocomplete = TableQuery("items").search("by_name", "conv", mode="trgm").take(10).build()
 phrase = TableQuery("items").search("by_name", '"release notes" -draft', snippet=True).build()
@@ -297,9 +297,14 @@ including a join made after yours was refused.
 A presence state set with a ttl keeps what is left of it across a re-join: the
 client joins with null and sends the state again with the remaining ttl. After
 the ttl the state becomes null and the member stays.
+ `update_presence` raises `RtDbError` `BAD_REQUEST` "ttl must be positive" for a
+`ttl_ms` that is not a positive integer, before it is cached or sent, so the
+last good state and ttl stay.
 
 A `presenceErr` before a room's first snapshot may mean the join was refused, or
-only that an update sent right behind it was. It shows in `.error()`, the room is
+only that an update sent right behind it was. The server cuts the room name an error
+echoes to its cap, so a join refused for an oversize name is reported on the
+joined room whose name starts with the echoed one. It shows in `.error()`, the room is
 not replayed on reconnect, the next `presence()` call for it sends a new join,
 and a snapshot that still arrives clears it. Earlier handles stay attached to the
 new join and count until released. A join without `state` keeps the published

@@ -876,8 +876,10 @@ operator-critical subset.
 
 Per-IP rate limiting (admin login, anonymous token mint, OAuth login begin,
 public storage serve)
-keys off `CF-Connecting-IP` / `X-Forwarded-For` **only when
-`RTDB_TRUSTED_PROXY=true`**; otherwise the connection peer address is the key
+keys off `CF-Connecting-IP`, then the rightmost `X-Forwarded-For` hop when
+that hop is a bare IP address, **only when `RTDB_TRUSTED_PROXY=true`**;
+otherwise, and when the last hop is not a bare address (a proxy that appends
+`ip:port`, `[v6]:port` or `unknown`), the connection peer address is the key
 (see the `RTDB_TRUSTED_PROXY` bullet under
 [Secrets](#secrets-dockerpar-rt-dbenv-not-committed)). Two failure modes bound
 this design, and the server logs a `WARN` at boot for either:
@@ -905,8 +907,12 @@ this design, and the server logs a `WARN` at boot for either:
 A connection has 120 s to deliver a complete request head; this also closes a
 keep-alive connection that stays idle that long, so keep a proxy's idle pool
 below it (cloudflared uses 90 s). A request body may pause at most 90 s between
-two chunks. Neither bound applies to an open WebSocket, and neither is
-configurable.
+two chunks. An answer whose client accepts no byte for 60 s is cut off and its
+connection closed, whether it is a blob download or a JSON answer of the
+data-plane or admin routes, such as a large query result. That bound limits how
+long one unread answer is held, not how many are held at once, and released
+memory stays with the allocator, so resident size does not fall at once. None
+of these bounds applies to an open WebSocket, and none is configurable.
 
 ## Dashboard / SPA
 
@@ -1082,8 +1088,11 @@ advisory locks under `RTDB_MULTI_INSTANCE`
    migrate, restore) execute server-wide; a lock wait can therefore pin at
    most 2 of the pool's connections no matter how many databases are
    mid-migration. Passes also run under a transaction-scoped
-   `lock_timeout = 30s`, so a stuck ALTER errors (retryable) instead of
-   holding its connection for minutes. A push/migrate that cannot get a DDL
+   `lock_timeout = 30s`, so a stuck ALTER answers `409 CONFLICT`
+   (`database is busy; retry`; retryable) with nothing applied instead of
+   holding its connection for minutes. A push waiting for a table lock holds no
+   advisory lock meanwhile, so database create and the push of another database
+   are not held behind it. A push/migrate that cannot get a DDL
    slot within 30s fails with `409 CONFLICT` ("schema operations are busy…
    retry") — clients should retry with backoff; the SDK push paths are
    idempotent, so a retry after a 409/lock-timeout is always safe.
@@ -1123,6 +1132,11 @@ never touched, so there are no locks or races with the writer. A dump whose
 target `rtdb_restored_<stamp>` is that database (the state after a cutover to it)
 is refused with `409`. A started restore goes on after the client disconnects;
 the server log line `restore completed` or `restore failed` tells when it ended.
+A server stop during a restore drops the target the restore had made, so no
+half restored database is left to cut over to. Only `restore completed` proves
+a finished restore: after a crash or a `kill -9` no cleanup runs, so check for
+a leftover `rtdb_restored_<stamp>` before cutting over (the next restore of the
+same dump replaces it).
 When a `409` asks you to drop the target by hand, first make sure no server runs
 on it.
 
