@@ -834,7 +834,7 @@ struct SchemaTableColumnLimitTests {
         var fields: [String] = []
         for idx in 0 ..< indexed {
             names.append("f\(idx)")
-            fields.append("{\"f\(idx)\":{\"type\":\"string\"}}")
+            fields.append("\"f\(idx)\":{\"type\":\"string\"}")
         }
         fields.append("\"v\":{\"type\":\"vector\",\"dimensions\":2}")
         var indexes: [String] = []
