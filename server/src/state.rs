@@ -400,13 +400,12 @@ fn spawn_monitors(
 pub(super) fn build_auth() -> Auth {
     // ARC-114: one shared HTTP client for every OAuth provider's outbound
     // calls, so logins reuse a warm connection pool instead of building a
-    // fresh client (and TLS handshake) per login. A build failure is non-fatal — it
-    // falls back to `Client::new()` (the prior per-login behavior) so a
-    // misconfigured system still boots.
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+    // fresh client (and TLS handshake) per login. A failed build ends the
+    // boot: `Client::new()`, which used to stand in, follows redirects, so
+    // it is no fallback for a client that must not.
+    let http = crate::auth::provider::idp_http_client_builder()
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|error| panic!("cannot build the identity-provider HTTP client: {error}"));
     Auth { http }
 }
 

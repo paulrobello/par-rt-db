@@ -299,8 +299,9 @@ pub struct Auth {
     /// timeout matches the in-tree convention Microsoft's provider already used
     /// via its former module-level `HTTP_CLIENT`; for the other providers it is
     /// a sensible upper bound where previously there was none (a hung exchange
-    /// now fails at 10s instead of hanging indefinitely). Redirect policy is
-    /// reqwest's default (follow up to 10), matching `Client::new()`.
+    /// now fails at 10s instead of hanging indefinitely). Redirects are not
+    /// followed: a 3xx from a token or userinfo URL is a failed exchange
+    /// (`auth::provider::idp_http_client_builder`).
     pub http: reqwest::Client,
 }
 

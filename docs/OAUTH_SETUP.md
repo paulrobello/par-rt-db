@@ -647,6 +647,7 @@ or integrate with par-rt-db:
 | `403 "userinfo missing sub"` (OIDC/Google) or `403 "user response missing id"` (GitLab) | The provider returned no stable subject. par-rt-db keys identity on it, so it will not fall back to email. For a generic OIDC IdP this means a non-compliant userinfo endpoint — OIDC Core requires `sub`; fix the IdP. |
 | `503 OVERLOADED` from `/auth/{provider}/begin` | The server is at its cap of 10,000 live pending login states. Retry with backoff; a burst of begins is the usual cause. |
 | `503 OVERLOADED` from `/auth/{provider}/callback` | The IdP was unreachable, timed out, or answered 5xx. Retry the login. An IdP 4xx rejection of the code exchange answers `400`. |
+| `400` from `/auth/{provider}/callback` naming the token exchange (or the user fetch), with a `provider rejected the request` warning that names a 3xx in the server log | The token or userinfo URL answered a redirect. The server does not follow a redirect from an identity provider, so the exchange fails there. Point the provider's token and userinfo URLs at their final addresses; an `http://` URL the host redirects to `https://`, or a trailing slash, is the usual cause. |
 | `400` "sign-in was cancelled or denied by the provider" | The IdP redirected back with `error` and no `code` (the user denied consent, or the provider reported an error). The state settles and `GET /auth/state` reports `{ status: "error" }`. The provider's own error text is never echoed. |
 
 ## Adding a new provider (e.g. a future IdP)
