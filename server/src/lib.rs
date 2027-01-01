@@ -790,7 +790,8 @@ pub fn build_router_with_body_timeout(state: Arc<AppState>, body_idle: Duration)
 }
 
 /// [`build_router_with_body_timeout`] with a chosen write-stall bound for blob
-/// downloads ([`serve::WRITE_STALL_TIMEOUT`] in production).
+/// downloads and for the answers buffered in memory ([`serve::WRITE_STALL_TIMEOUT`]
+/// in production).
 pub fn build_router_with_timeouts(
     state: Arc<AppState>,
     body_idle: Duration,
@@ -805,8 +806,9 @@ pub fn build_router_with_timeouts(
         // OPENAPI: machine-readable description of the HTTP surface; unauthenticated
         // (shapes, not secrets) and present even when RTDB_STATIC_DIR is unset.
         .route("/openapi.json", get(openapi::handler))
-        .merge(admin::admin_routes(state.clone()))
-        .merge(http_api::http_api_routes(state.clone()))
+        .route_layer(from_fn_with_state(write_stall, serve::bound_writes))
+        .merge(admin::admin_routes(state.clone(), write_stall))
+        .merge(http_api::http_api_routes(state.clone(), write_stall))
         // Gzip only on the JSON API + admin surface (including the streaming
         // /admin/export-db JSONL and /admin/backups downloads): SizeAbove(1 KiB)
         // leaves tiny payloads uncompressed, and DefaultPredicate already skips

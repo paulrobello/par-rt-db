@@ -543,8 +543,11 @@ where
 }
 
 /// HTTP one-shot routes, authorized via `Authorization: Bearer <token>`
-/// (machine token or user session) resolved and checked per-request.
-pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+/// (machine token or user session) resolved and checked per-request. Every
+/// answer buffered in memory is held to the write-stall bound `write_stall`
+/// (`serve::bound_writes`); the upload, which takes a body of any length
+/// before it answers, is not.
+pub fn http_api_routes(state: Arc<AppState>, write_stall: Duration) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/query", post(query_handler))
         .route("/api/query-batch", post(batch_query_handler))
@@ -578,16 +581,12 @@ pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         // The durable per-db change feed (seq-cursor polling for HTTP-only
         // clients). Machine tokens only; see the change-feed design spec.
         .route("/api/db/{db}/changes", get(changes_handler))
-        // Upload bypasses axum's 2 MiB default body limit; `to_bytes` inside
-        // the handler enforces `RTDB_MAX_FILE_SIZE` as the sole ceiling. GET
-        // on the same path lists the db's files (bearer-authed like every
-        // sibling here; the disable-limit layer is a POST concern only).
-        .route(
-            "/api/storage/{db}",
-            get(storage_list_handler)
-                .post(upload_handler)
-                .layer(DefaultBodyLimit::disable()),
-        )
+        // GET on this path lists the db's files, bearer-authed like every
+        // sibling here. The upload POST is registered further down, off the
+        // write-stall bound: it bypasses axum's 2 MiB default body limit, and
+        // `to_bytes` inside the handler enforces `RTDB_MAX_FILE_SIZE` as the
+        // sole ceiling (the disable-limit layer is a POST concern only).
+        .route("/api/storage/{db}", get(storage_list_handler))
         // Authed serve lives in `storage_serve_routes` (kept outside the
         // router-wide gzip layer — see that fn's docs); this path stays here
         // for the DELETE twin, which returns JSON.
@@ -613,6 +612,21 @@ pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             state.clone(),
             stamp_admission_epoch,
         ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            write_stall,
+            crate::serve::bound_writes,
+        ))
+        .merge(
+            Router::new()
+                .route(
+                    "/api/storage/{db}",
+                    post(upload_handler).layer(DefaultBodyLimit::disable()),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    stamp_admission_epoch,
+                )),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             host_surface_guard,

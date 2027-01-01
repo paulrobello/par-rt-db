@@ -7,6 +7,7 @@
 //! sessions, merge, workflows).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::rejection::RawPathParamsRejection;
@@ -479,7 +480,10 @@ pub(super) struct OkResponse {
 /// Admin routes, gated at the router layer by `require_admin_mw` (SEC-108) and
 /// the CSRF double-submit guard (SEC-106). `state` is threaded into the
 /// auth middleware via `from_fn_with_state` so it can resolve `State<Arc<AppState>>`.
-pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+/// Every answer buffered in memory is held to the write-stall bound
+/// `write_stall` (`serve::bound_writes`); the routes that stream, and the
+/// upload, are not.
+pub fn admin_routes(state: Arc<AppState>, write_stall: Duration) -> Router<Arc<AppState>> {
     // The four schema-introspection GET routes live on their OWN router, gated
     // by `require_schema_read_mw` (admin credentials unchanged; additionally a
     // machine token with a live `schema_read` grant may read). `route_layer`
@@ -496,7 +500,19 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/db/{db}/schema/history/{version}",
             get(schema_history_get),
         )
-        .route_layer(from_fn_with_state(state.clone(), require_schema_read_mw));
+        .route_layer(from_fn_with_state(state.clone(), require_schema_read_mw))
+        .route_layer(from_fn_with_state(write_stall, crate::serve::bound_writes));
+    // Not held to the write-stall bound: the event WebSocket, the JSONL export
+    // and the backup download stream for as long as the client keeps reading,
+    // and the storage upload takes a body of any length before it answers.
+    let unbounded = Router::new()
+        .route("/admin/stream", get(admin_stream))
+        .route("/admin/export-db", get(export_db))
+        .route("/admin/backups/{name}", get(download_backup))
+        .route(
+            "/admin/db/{db}/storage",
+            post(admin_storage_upload).layer(DefaultBodyLimit::disable()),
+        );
     Router::new()
         .route("/admin/login", post(admin_login))
         .route("/admin/logout", post(admin_logout))
@@ -549,12 +565,7 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/db/{db}/quiesce",
             get(get_quiesce).post(quiesce_db).delete(unquiesce_db),
         )
-        .route(
-            "/admin/db/{db}/storage",
-            get(admin_storage_list)
-                .post(admin_storage_upload)
-                .layer(DefaultBodyLimit::disable()),
-        )
+        .route("/admin/db/{db}/storage", get(admin_storage_list))
         .route("/admin/db/{db}/storage/{id}", delete(admin_storage_delete))
         .route(
             "/admin/db/{db}/webhooks",
@@ -619,15 +630,11 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/config", get(get_config).patch(patch_config))
         .route("/admin/backup", post(create_backup))
         .route("/admin/backups", get(list_backups))
-        .route(
-            "/admin/backups/{name}",
-            get(download_backup).delete(delete_backup),
-        )
+        .route("/admin/backups/{name}", delete(delete_backup))
         .route("/admin/restore", post(restore_backup))
         .route("/admin/ops/recent", get(ops_recent))
         .route("/admin/audit", get(audit_recent))
         .route("/admin/subscriptions", get(list_subscriptions))
-        .route("/admin/stream", get(admin_stream))
         .route("/admin/tokens", get(list_tokens))
         .route(
             "/admin/sessions",
@@ -637,9 +644,10 @@ pub fn admin_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/sessions/{token_hash}",
             delete(revoke_session_handler),
         )
-        .route("/admin/export-db", get(export_db))
         .route("/admin/import-db", post(import_db))
         .route("/admin/clone-db", post(clone_db))
+        .route_layer(from_fn_with_state(write_stall, crate::serve::bound_writes))
+        .merge(unbounded)
         // SEC-108: gate every admin route at the router layer. Login/logout/
         // stream are exempt (see `require_admin_mw`). Runs inside the CSRF
         // guard so a cookie-authenticated CSRF attack is caught first.
