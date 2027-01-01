@@ -56,7 +56,8 @@ pub(super) async fn revoke_session_handler(
 
 #[derive(Deserialize)]
 pub(super) struct RevokeBulkParams {
-    /// Revoke every session for this user id.
+    /// Revoke every session for this user: a user id or an email address, the
+    /// value the listing's `?user=` takes.
     #[serde(default)]
     user: Option<String>,
     /// `true` — revoke every EXPIRED session instance-wide (the dashboard's
@@ -72,7 +73,8 @@ pub(super) struct RevokeBulkResponse {
     revoked: u64,
 }
 
-/// Bulk revoke. Exactly one scope: `?user=` (every session of one user) or
+/// Bulk revoke. Exactly one scope: `?user=` (every session of one user, by
+/// user id or email address) or
 /// `?expired=true` (every expired session, `sessions` + `admin_sessions`). A
 /// bare DELETE — or both params at once — is a 400: refuse to revoke every
 /// session instance-wide from one unscoped or ambiguous call.

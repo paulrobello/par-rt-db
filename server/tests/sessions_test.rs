@@ -369,3 +369,63 @@ async fn old_resolver_sql_resolves_revoked_tombstones_downgrade_hazard() -> anyh
     );
     Ok(())
 }
+
+/// The status `GET /auth/me` gives a session token.
+async fn me_status(addr: std::net::SocketAddr, token: &str) -> reqwest::StatusCode {
+    reqwest::Client::new()
+        .get(format!("http://{addr}/auth/me"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("send /auth/me")
+        .status()
+}
+
+/// r4-auth-03: `DELETE /admin/sessions?user=` takes the same value as the
+/// listing, a user id or an email address. An address used to answer
+/// `{ok: true, revoked: 0}` and leave every session of that user alive.
+#[tokio::test]
+async fn revoke_all_for_user_accepts_the_email_address() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let suffix = uuid::Uuid::now_v7().simple();
+    let by_email = format!("u-mail-{suffix}");
+    let by_id = format!("u-id-{suffix}");
+    let email = format!("mail-{suffix}@example.com");
+    let token_email = mint_user_session(&state.pool, &by_email, &email).await;
+    let token_id =
+        mint_user_session(&state.pool, &by_id, &format!("id-{suffix}@example.com")).await;
+    assert_eq!(me_status(addr, &token_email).await, reqwest::StatusCode::OK);
+    assert_eq!(me_status(addr, &token_id).await, reqwest::StatusCode::OK);
+
+    // Control: the listing takes the address.
+    let resp = admin_get(addr, &format!("/admin/sessions?user={email}")).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await?;
+    assert_eq!(
+        body["sessions"].as_array().expect("sessions array").len(),
+        1
+    );
+
+    let resp = admin_delete(addr, &format!("/admin/sessions?user={email}")).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["revoked"], 1, "revoked by email: {body}");
+    assert_eq!(
+        me_status(addr, &token_email).await,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the session outlived DELETE /admin/sessions?user=<email>"
+    );
+
+    let resp = admin_delete(addr, &format!("/admin/sessions?user={by_id}")).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["revoked"], 1, "revoked by user id: {body}");
+    assert_eq!(
+        me_status(addr, &token_id).await,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the session outlived DELETE /admin/sessions?user=<user id>"
+    );
+    Ok(())
+}

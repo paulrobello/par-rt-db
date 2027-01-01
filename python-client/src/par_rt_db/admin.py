@@ -1283,7 +1283,8 @@ class RtDbAdminClient:
         """``DELETE /admin/sessions?user={userId}`` → count of sessions dropped.
 
         Revokes every session for a user; returns the ``revoked`` count from the
-        server's ``{ok, revoked}`` response.
+        server's ``{ok, revoked}`` response. ``user_id`` is a user id or an email
+        address, the value the session listing takes for ``user``.
         """
         return self._executor.run(_op_revoke_user_sessions(user_id))
 
