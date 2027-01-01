@@ -116,6 +116,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// to reach the socket. The reader may be exactly why the connection is being
 /// dropped, so this is much shorter than `SEND_TIMEOUT`.
 const FINAL_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a socket is held after the server sent its close frame: what
+/// the peer wrote behind the frame that ended the connection is still
+/// arriving, and a socket dropped with unread data is reset by the kernel,
+/// which throws away the frames just sent (see [`drain_after_close`]).
+const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
 /// One queued outbound frame, already serialized: the queue holds wire text
 /// and nothing else, so what the byte ceiling accounts at enqueue time is
@@ -851,6 +856,7 @@ async fn handle_socket(
                      if outbound.close.load(Ordering::Relaxed) {
                          if let Some((text, code)) = outbound.terminal.get() {
                              send_final(&mut socket, text.clone(), *code).await;
+                             drain_after_close(&mut socket).await;
                          }
                          break;
                      }
@@ -873,6 +879,7 @@ async fn handle_socket(
                                  reason: Utf8Bytes::from_static(""),
                              })))
                              .await;
+                        drain_after_close(&mut socket).await;
                          break;
                      }
                  }
@@ -914,6 +921,7 @@ async fn handle_socket(
                              reason: Utf8Bytes::from_static("server shutting down"),
                          })))
                          .await;
+                     drain_after_close(&mut socket).await;
                      break;
                  }
              }
@@ -1004,6 +1012,7 @@ async fn authenticate(
                         reason: Utf8Bytes::from_static("server shutting down"),
                     })))
                     .await;
+                drain_after_close(socket).await;
                 return None;
             }
         }
@@ -2132,6 +2141,7 @@ async fn close_with(socket: &mut WebSocket, frame: ServerMessage, code: u16) {
 async fn reject_handshake(socket: &mut WebSocket, error: RtDbError) {
     let code = close_code_for(&error);
     close_with(socket, ServerMessage::AuthErr { error }, code).await;
+    drain_after_close(socket).await;
 }
 
 /// Ends an authenticated connection with `error`. A credential failure
@@ -2183,6 +2193,23 @@ fn is_invalid_utf8(err: &axum::Error) -> bool {
 /// the socket instead leaves the client with a bare EOF.
 pub(crate) async fn flush_close_reply(socket: &mut WebSocket) {
     let _ = tokio::time::timeout(FINAL_FRAME_TIMEOUT, socket.recv()).await;
+}
+
+/// Holds a socket the server has just closed until the peer closes it too,
+/// reading and discarding what arrives: frames the client wrote behind the
+/// one that ended the connection (r4-transport-05). Dropped with those
+/// unread, the kernel resets the connection and the peer loses the error
+/// and close frames it was just sent. Nothing read here is handled or
+/// counted by the rate limiter. Bounded by `CLOSE_DRAIN`.
+pub(crate) async fn drain_after_close(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(CLOSE_DRAIN, async {
+        while let Some(Ok(msg)) = socket.recv().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// Sends a dropped connection's last error frame and its close frame,
