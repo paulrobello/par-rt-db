@@ -592,6 +592,39 @@ async fn query_search_snippet_highlights_phrase_queries() {
 }
 
 #[tokio::test]
+async fn query_search_snippet_escapes_document_text() {
+    // The snippet is markup a client renders as HTML, so the stored words in
+    // it arrive HTML-escaped — only the engine's own `<mark>` tags stay raw
+    // (mirrors the server's `snippet_escapes_document_text`).
+    let mut c = new_client();
+    seed_search_items(
+        &mut c,
+        &[("<img src=x onerror=alert(1)> & quarterly report", "todo")],
+    )
+    .await;
+    let v = c
+        .run::<Vec<Value>>(
+            &TableQuery::new("items")
+                .search(
+                    "by_content",
+                    "quarterly",
+                    SearchOpts {
+                        filter: None,
+                        mode: None,
+                        snippet: Some(true),
+                    },
+                )
+                .take(5),
+        )
+        .expect("snippet search");
+    assert_eq!(v.len(), 1);
+    assert_eq!(
+        v[0]["_searchSnippet"],
+        "&lt;img src=x onerror=alert(1)&gt; &amp; <mark>quarterly</mark> report"
+    );
+}
+
+#[tokio::test]
 async fn query_search_snippet_rejected_with_trgm_mode() {
     // snippet + trgm is rejected up front — trgm matches substrings, so
     // there is no tsquery tree to highlight (mirrors the server's

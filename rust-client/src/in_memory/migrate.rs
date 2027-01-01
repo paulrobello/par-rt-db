@@ -1240,6 +1240,30 @@ impl InMemorySchemaValidateExt for SchemaDef {
                     }
                 }
             }
+            // Server `validate_column_count`: Postgres takes at most 1600 table
+            // columns — the four fixed ones, `deleted_at` under soft delete, one
+            // per indexed field (a vector index's filter fields) and one
+            // generated column per search or vector index.
+            let mut indexed_fields: HashSet<&str> = HashSet::new();
+            for index in &table.indexes {
+                let names = match &index.vector {
+                    Some(vector) => vector.filter_fields.as_slice(),
+                    None => index.fields.as_slice(),
+                };
+                indexed_fields.extend(names.iter().map(String::as_str));
+            }
+            let generated = table
+                .indexes
+                .iter()
+                .filter(|index| index.search || index.vector.is_some())
+                .count();
+            let columns = 4 + usize::from(table.soft_delete) + indexed_fields.len() + generated;
+            if columns > 1600 {
+                return Err(RtDbError::new(
+                    ErrorCode::SchemaViolation,
+                    format!("table '{table_name}': at most 1600 columns (counted {columns})"),
+                ));
+            }
             if let Some(ttl) = &table.ttl {
                 let field_type = table.fields.get(&ttl.field).ok_or_else(|| {
                     RtDbError::new(

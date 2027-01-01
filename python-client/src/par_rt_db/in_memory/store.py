@@ -1329,6 +1329,7 @@ def _validate_constraints(schema: SchemaDef) -> None:
 
 MAX_VECTOR_INDEX_DIMENSIONS = 2000
 MAX_INDEX_COLUMNS = 32
+MAX_TABLE_COLUMNS = 1600
 
 
 def _validate_field_structure(ty: Any) -> None:
@@ -1460,6 +1461,24 @@ def _validate_schema(schema: SchemaDef) -> None:
                         f"search index '{index.name}' on table '{table_name}' has non-text"
                         f" field '{field_name}'",
                     )
+        # Server `validate_column_count`: Postgres takes at most 1600 table
+        # columns — the 4 fixed ones, `deleted_at` under soft delete, one per
+        # indexed field (a vector index's filter fields) and one generated
+        # column per search or vector index.
+        indexed_fields: set[str] = set()
+        generated = 0
+        for index in table.indexes:
+            indexed_fields.update(
+                index.vector.filter_fields if index.vector is not None else index.fields
+            )
+            if index.search or index.vector is not None:
+                generated += 1
+        columns = 4 + int(table.soft_delete) + len(indexed_fields) + generated
+        if columns > MAX_TABLE_COLUMNS:
+            raise RtDbError(
+                ErrorCode.SCHEMA_VIOLATION,
+                f"table '{table_name}': at most {MAX_TABLE_COLUMNS} columns (counted {columns})",
+            )
         ttl = table.ttl
         if ttl is not None:
             field_type = table.fields.get(ttl.field)

@@ -1419,6 +1419,22 @@ def test_search_snippet_returns_highlighted_fragment() -> None:
     assert "_searchSnippet" not in plain[0]
 
 
+def test_search_snippet_escapes_document_text() -> None:
+    # The snippet is markup a client renders as HTML: the stored words in it
+    # arrive HTML-escaped, so a stored tag cannot pass for the engine's own
+    # <mark> tags. The excerpt starts at the match, so the tag follows it.
+    c = _new_search_client()
+    _seed_note(
+        c, title="quarterly report", body="<img src=x onerror=alert(1)> & done", status="open"
+    )
+
+    docs = c.run_query(TableQuery("notes").search("search_all", "quarterly", snippet=True).build())
+    assert len(docs) == 1
+    assert docs[0]["_searchSnippet"] == (
+        "<mark>quarterly</mark> report &lt;img src=x onerror=alert(1)&gt; &amp; done"
+    )
+
+
 def test_search_snippet_caps_at_35_words() -> None:
     # A long match deep in the text still yields a bounded excerpt that
     # contains the marked term (the MaxWords=35 stand-in).
@@ -4611,6 +4627,49 @@ def test_vector_index_dimension_limit() -> None:
     _push_one(table(2000))
     with pytest.raises(RtDbError, match="at most 2000 dimensions"):
         _push_one(table(2001))
+
+
+def _wide_table(
+    indexed: int, soft_delete: bool = False, extra: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """A table of ``indexed`` string fields ``f0..`` covered by non-unique btree indexes of at
+    most 31 fields, plus the vector field ``v``, the ``extra`` indexes and soft delete as given."""
+    names = [f"f{i}" for i in range(indexed)]
+    fields: dict[str, Any] = {name: {"type": "string"} for name in names}
+    fields["v"] = {"type": "vector", "dimensions": 2}
+    indexes = [
+        {"name": f"by{i}", "fields": names[start : start + 31]}
+        for i, start in enumerate(range(0, indexed, 31))
+    ]
+    table: dict[str, Any] = {"fields": fields, "indexes": indexes + list(extra or [])}
+    if soft_delete:
+        table["softDelete"] = True
+    return table
+
+
+# Postgres refuses a table past 1600 columns at CREATE TABLE, so the schema is refused first:
+# the 4 fixed columns, one per indexed field, one per search or vector index, and `deleted_at`
+# under soft delete.
+def test_table_column_limit_takes_exactly_1600_columns() -> None:
+    # 4 fixed + 1596 indexed = 1600.
+    _push_one(_wide_table(1596))
+    _push_one(_wide_table(1595, soft_delete=True))
+
+
+@pytest.mark.parametrize(
+    ("indexed", "soft_delete", "extra", "columns"),
+    [
+        (1597, False, [], 1601),
+        (1596, True, [], 1601),
+        (1596, False, [{"name": "s", "fields": ["f0"], "search": True}], 1601),
+        (1596, False, [{"name": "by_v", "fields": ["v"], "vector": {"dimensions": 2}}], 1601),
+    ],
+)
+def test_table_column_limit_refuses_past_1600(
+    indexed: int, soft_delete: bool, extra: list[dict[str, Any]], columns: int
+) -> None:
+    with pytest.raises(RtDbError, match=f"table 't': at most 1600 columns \\(counted {columns}\\)"):
+        _push_one(_wide_table(indexed, soft_delete, extra))
 
 
 def test_index_where_must_name_a_declared_field() -> None:

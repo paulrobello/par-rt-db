@@ -15,6 +15,9 @@ import (
 	"github.com/paulrobello/par-rt-db/go-client/wire"
 )
 
+// maxTableColumns is how many columns Postgres takes in one table.
+const maxTableColumns = 1600
+
 // literalSet returns the values a finite literal-union (or lone literal)
 // accepts; nil when the type is not a finite set (server schema::literal_set).
 func literalSet(ty FieldType) []wire.JSONValue {
@@ -533,6 +536,34 @@ func validateSchema(schema *SchemaDef) error {
 						"search index '"+index.Name+"' on table '"+tableName+"' has non-text field '"+fieldName+"'")
 				}
 			}
+		}
+		// Server validate_column_count: Postgres takes at most 1600 table columns,
+		// the four fixed ones, deleted_at under soft delete, one per indexed field
+		// (a vector index's filter fields) and one generated column per search or
+		// vector index.
+		indexedFields := map[string]bool{}
+		generated := 0
+		for _, index := range table.Indexes {
+			if index.Vector != nil {
+				for _, ff := range index.Vector.FilterFields {
+					indexedFields[ff] = true
+				}
+			} else {
+				for _, f := range index.Fields {
+					indexedFields[f] = true
+				}
+			}
+			if index.Search || index.Vector != nil {
+				generated++
+			}
+		}
+		columns := 4 + len(indexedFields) + generated
+		if table.SoftDelete {
+			columns++
+		}
+		if columns > maxTableColumns {
+			return rtdberrors.New(rtdberrors.CodeSchemaViolation,
+				"table '"+tableName+"': at most "+formatI64(maxTableColumns)+" columns (counted "+formatI64(int64(columns))+")")
 		}
 		if table.TTL != nil {
 			if err := validateTTL(table); err != nil {

@@ -141,7 +141,10 @@ private fun tsqueryScore(doc: JsonObject, indexFields: List<String>, positives: 
 private fun searchFieldTexts(doc: JsonObject, indexFields: List<String>): List<String> =
     indexFields.mapNotNull { f -> (doc[f] as? JsonPrimitive)?.takeIf { it.isString }?.content?.lowercase() }
 
-/** Writes `_searchSnippet`: a at-most-35-word excerpt centered on the first matched word, matches wrapped in `<mark>`. */
+/** `&`, `<` and `>` of one snippet word as HTML entities — the replacements the server's `snippet_column` applies to each source column. */
+private fun snippetEscape(word: String): String = word.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+/** Writes `_searchSnippet`: a at-most-35-word excerpt centered on the first matched word, each stored word HTML-escaped, matches wrapped in `<mark>`. */
 private fun attachSearchSnippets(rows: List<JsonObject>, indexFields: List<String>, parsed: WebsearchQuery): List<JsonObject> {
     val terms = positiveLexemes(parsed)
     return rows.map { doc ->
@@ -160,7 +163,7 @@ private fun attachSearchSnippets(rows: List<JsonObject>, indexFields: List<Strin
         }
         val start = maxOf(first - 15, 0)
         val end = minOf(start + 35, words.size)
-        val snippet = words.subList(start, end).joinToString(" ") { if (marked(it)) "<mark>$it</mark>" else it }
+        val snippet = words.subList(start, end).joinToString(" ") { if (marked(it)) "<mark>${snippetEscape(it)}</mark>" else snippetEscape(it) }
         JsonObject(LinkedHashMap(doc).also { it["_searchSnippet"] = jsonStr(snippet) })
     }
 }

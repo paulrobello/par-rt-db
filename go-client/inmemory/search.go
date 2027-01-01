@@ -197,9 +197,14 @@ func searchFieldTexts(doc wire.Object, indexFields []string) []string {
 	return out
 }
 
+// snippetEscaper holds the three replacements the server's snippet_column
+// applies to each source column: the snippet is markup a client renders as
+// HTML, so only this engine's own <mark> tags may stay raw.
+var snippetEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 // attachSearchSnippets writes _searchSnippet on every hit: a ≤35-word excerpt
-// over the index's fields, matched words wrapped in <mark>…</mark>, centered
-// on the first matched word.
+// over the index's fields, each stored word HTML-escaped, matched words
+// wrapped in <mark>…</mark>, centered on the first matched word.
 func attachSearchSnippets(rows wire.Array, indexFields []string, parsed websearchQuery) {
 	terms := positiveLexemes(parsed)
 	for _, rv := range rows {
@@ -244,12 +249,13 @@ func attachSearchSnippets(rows wire.Array, indexFields []string, parsed websearc
 			if i > 0 {
 				sb.WriteByte(' ')
 			}
+			escaped := snippetEscaper.Replace(w)
 			if marked(w) {
 				sb.WriteString("<mark>")
-				sb.WriteString(w)
+				sb.WriteString(escaped)
 				sb.WriteString("</mark>")
 			} else {
-				sb.WriteString(w)
+				sb.WriteString(escaped)
 			}
 		}
 		doc["_searchSnippet"] = wire.String(sb.String())

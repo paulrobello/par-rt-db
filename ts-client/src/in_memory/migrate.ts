@@ -391,6 +391,24 @@ export function validateSchema(schema: SchemaJson): void {
         }
       }
     }
+    // Server `validate_column_count`: Postgres takes at most 1600 table
+    // columns — the four fixed ones, `deleted_at` under soft delete, one per
+    // indexed field (a vector index's filter fields) and one generated column
+    // per search or vector index.
+    const indexedFields = new Set<string>();
+    let generated = 0;
+    for (const index of table.indexes ?? []) {
+      const counted = index.vector ? index.vector.filterFields : index.fields;
+      for (const field of counted ?? []) indexedFields.add(field);
+      if (index.search || index.vector) generated += 1;
+    }
+    const columns = 4 + (table.softDelete ? 1 : 0) + indexedFields.size + generated;
+    if (columns > 1600) {
+      throw new RtDbError(
+        "SCHEMA_VIOLATION",
+        `table '${tableName}': at most 1600 columns (counted ${columns})`,
+      );
+    }
     const ttl = table.ttl;
     if (ttl) {
       const fieldType = table.fields[ttl.field];

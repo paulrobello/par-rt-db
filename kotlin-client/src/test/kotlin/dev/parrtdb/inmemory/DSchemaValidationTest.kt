@@ -201,6 +201,42 @@ class DSchemaValidationTest {
         )
     }
 
+    // --- table column limit ---
+
+    /** A table of [indexed] string fields f0.. covered by non-unique btree indexes of at most 31 fields, the vector field v, [extra] indexes and soft delete as given. */
+    private fun wideTable(indexed: Int, softDelete: Boolean, extra: List<String> = emptyList()): String {
+        val names = (0 until indexed).map { "f$it" }
+        val fields = names.joinToString(",") { "\"$it\":{\"type\":\"string\"}" } + ""","v":{"type":"vector","dimensions":2}"""
+        val indexes =
+            names.chunked(31).mapIndexed { i, chunk -> """{"name":"by$i","fields":[${chunk.joinToString(",") { "\"$it\"" }}]}"""}
+        val soft = if (softDelete) ""","softDelete":true""" else ""
+        return """{"tables":{"t":{"fields":{$fields},"indexes":[${(indexes + extra).joinToString(",")}]$soft}}}"""
+    }
+
+    // Postgres refuses a table past 1600 columns at CREATE TABLE, so the push refuses the schema
+    // first: the four fixed columns, one per indexed field, one generated column per search or
+    // vector index, and deleted_at under soft delete.
+    @Test
+    fun tableColumnLimitTakesExactly1600Columns() {
+        // 4 fixed + 1596 indexed = 1600, and deleted_at is a column too.
+        validate(wideTable(1596, softDelete = false))
+        validate(wideTable(1595, softDelete = true))
+    }
+
+    @Test
+    fun tableColumnLimitRefusesPast1600() {
+        fun over(table: String, columns: Int) {
+            val e = violation(table)
+            assertEquals(ErrorCode.SCHEMA_VIOLATION, e.code)
+            assertEquals("table 't': at most 1600 columns (counted $columns)", e.message)
+        }
+        over(wideTable(1597, softDelete = false), 1601)
+        over(wideTable(1596, softDelete = true), 1601)
+        // Each search index's tsvector column and each vector index's column count.
+        over(wideTable(1596, softDelete = false, listOf("""{"name":"s","fields":["f0"],"search":true}""")), 1601)
+        over(wideTable(1596, softDelete = false, listOf("""{"name":"by_v","fields":["v"],"vector":{"dimensions":2}}""")), 1601)
+    }
+
     @Test
     fun olderThanIsRejectedInAuthorizeAndPartialIndexPredicates() {
         val e =

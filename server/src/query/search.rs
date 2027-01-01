@@ -34,8 +34,9 @@ const VECTOR_SEARCH_MAX_LIMIT: u32 = 256;
 /// Server-fixed `ts_headline` options for `snippet: true` search results
 /// (FM-31). The client opts in with a boolean and can supply none of these —
 /// word bounds and highlight delimiters are server-owned. `<mark>` renders
-/// directly in HTML/React; MaxWords/MinWords are the PostgreSQL defaults made
-/// explicit so the bound is visible and owned here.
+/// directly in HTML/React, which holds only because the document text under
+/// it is HTML-escaped first ([`snippet_column`]); MaxWords/MinWords are the
+/// PostgreSQL defaults made explicit so the bound is visible and owned here.
 const SNIPPET_HEADLINE_OPTS: &str = "StartSel=<mark>, StopSel=</mark>, MaxWords=35, MinWords=15";
 
 // ============ Validation cascade infrastructure (QA-002) ============
@@ -391,13 +392,18 @@ fn validate_search<'a>(
 /// snippet highlights exactly why the doc is a hit — phrases included. Source
 /// text is the index's fields in declared order (`concat_ws` skips NULL
 /// columns; a doc that matched the tsvector necessarily carries text in at
-/// least one of them). Options are the `SNIPPET_HEADLINE_OPTS` server
-/// constant, never client-supplied.
+/// least one of them). Each column is HTML-escaped (`&`, `<`, `>`) before
+/// `ts_headline` sees it: the headline is markup a client renders as HTML, so
+/// only the `StartSel`/`StopSel` tags may reach it raw. Options are the
+/// `SNIPPET_HEADLINE_OPTS` server constant, never client-supplied.
 fn snippet_column(index_def: &IndexDef, tsq: &str) -> String {
     let src = index_def
         .fields
         .iter()
-        .map(|field_name| format!("\"{}\"", pg_col(field_name)))
+        .map(|field_name| {
+            let col = format!("\"{}\"", pg_col(field_name));
+            format!("replace(replace(replace({col}, '&', '&amp;'), '<', '&lt;'), '>', '&gt;')")
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let lang = index_def
