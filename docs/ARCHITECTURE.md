@@ -272,9 +272,9 @@ claims, upload finalization) wait for that pass, and the bounded ones answer
 `409 CONFLICT` after 10 s. A dry-run migrate takes no key, which a quiesce holds until
 release. A push takes `EXTENSION_LOCK_KEY` before the quiesce key only when
 `pg_extension` lacks `vector` or `pg_trgm`: it installs what is missing and holds
-the key to commit. A push that finds both installed takes no advisory key, so one
-that waits for a table lock does not stall database create or the push of another
-database. Database create takes `EXTENSION_LOCK_KEY` then `BOOTSTRAP_LOCK_KEY`,
+the key to commit. A push that finds both installed takes no `EXTENSION_LOCK_KEY`,
+so one that waits for a table lock does not stall database create or the push of
+another database. Database create takes `EXTENSION_LOCK_KEY` then `BOOTSTRAP_LOCK_KEY`,
 and drop takes `BOOTSTRAP_LOCK_KEY` then the quiesce key, so the reverse order
 would let the three deadlock. A gated DDL transaction whose `lock_timeout` (30 s)
 expires waiting for a table or advisory lock answers `409 CONFLICT` (`database is
@@ -490,10 +490,10 @@ and the server's pool sets `client_connection_check_interval = 1s`, so Postgres
 stops the statement. A closed backend lives until that check, outside the pool's
 count, so at most 8 abandoned reads close at a time (one semaphore for the
 process, `READ_CLOSE_PERMITS` in `query/mod.rs`). An abandoned read beyond those
-8 keeps its pool slot until a close permit frees or its statement ends, and its
-connection then returns to the pool. The server therefore holds at most
-`RTDB_POOL_MAX_CONNECTIONS + 8` pool connections ([README, Connection
-budget](../README.md#connection-budget)).
+8 keeps its pool slot until its statement ends, and its connection then returns
+to the pool; when a close permit frees first, it is closed like the first 8.
+The server therefore holds at most `RTDB_POOL_MAX_CONNECTIONS + 8` pool
+connections ([README, Connection budget](../README.md#connection-budget)).
 
 A 60 s loop in the server also removes abandoned anonymous users
 (`auth/guest_sweep.rs`, at most 1000 rows per table and pass): guest sessions
@@ -930,8 +930,9 @@ when nobody does and the connection itself failed, as for a connection-pool
 acquire that times out on the shared pool. Nothing was written either way. The
 spawn that opens the lease runs under a spawn lock with the registry's lock
 released, so one database's cold start, however long its lease connect takes,
-never delays the other databases on the replica (`committer/registry.rs`,
-`channel_for`).
+never delays requests to the other databases on the replica; only another
+database's cold start waits for it, on the same spawn lock
+(`committer/registry.rs`, `channel_for`).
 
 That single-backend coupling is what makes the guarantee structural rather than
 procedural:

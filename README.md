@@ -925,7 +925,7 @@ parameter, JSON body, form body or path segment, and a plain `GET /sync` without
 | `NOT_FOUND`           | 404         | Unknown document/file/route; a write (patch/replace/delete/upsert-update) on another user's row on an `ownerField`/`authorize`-gated table answers the SAME `404` a missing row answers — existence-hiding, so the caller cannot distinguish existing-but-denied from absent (IMP-008); cross-db storage mismatch is reported as 404 (no existence disclosure). |
 | `METHOD_NOT_ALLOWED`  | 405         | The path matches a route but not with the request's HTTP method (e.g. `PUT /api/query`). HTTP-only. |
 | `PAYLOAD_TOO_LARGE`   | 413         | An upload exceeded `RTDB_MAX_FILE_SIZE`, or a JSON request body exceeded the 2 MiB cap; the message names the limit in bytes (`upload exceeds max file size of 1048576 bytes`, `request body exceeds the 2097152-byte limit`). HTTP-only. |
-| `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write, or creation of a database that already exists. |
+| `CONFLICT`            | 409         | `UNIQUE` index violation (`unique_violation`, SQLSTATE 23505) at `CREATE UNIQUE INDEX` time or on a colliding write, or creation of a database that already exists, or a schema push, migrate, restore or import that waited 30 s for a table or advisory lock (`database is busy; retry`; nothing was applied). |
 | `PRECONDITION_FAILED` | 409         | `expectVersion` / `expectFields` / `expectAbsent` / `expectNoMatch` / `expectBefore` guard failed. |
 | `SCHEMA_VIOLATION`    | 422         | Schema push / type-coercion rejection. |
 | `RATE_LIMITED`        | 429         | Per-token or per-db rate limit hit (HTTP and WS frames). Carries `retryAfter`. The WS connection stays open for this error; the separate per-connection frame-rate limit below closes it instead. |
@@ -1150,10 +1150,14 @@ socket was dropped without a close frame.
 
 After it has sent its error frame and close frame for a close it started, the
 server reads and discards inbound frames for up to 1 s, until the client's close
-frame or the end of the stream. Frames the client had already sent behind the
-one that ended the connection would otherwise stay unread, and the connection
-reset that follows can cost the client both frames. `/admin/stream`, which
-closes a connection the same way, drains the same way.
+frame or the end of the stream. A frame the protocol layer refuses before the
+server reads it (over 64 KB, or after the inbound byte allowance is spent) is
+the exception: on an authenticated connection the server sends its error frame
+and close frame, holds the socket for 250 ms without reading, and drops it.
+Frames the client had already sent behind the one that ended the connection
+would otherwise stay unread, and the connection reset that follows can cost
+the client both frames. `/admin/stream`, which closes a connection the same
+way, drains the same way.
 
 `4400` and `4401` are in the WebSocket private-use range. `4401` is kept
 distinct so a client knows not to blind-retry with the same credentials. A
@@ -2303,15 +2307,16 @@ keep-alive connection that stays idle that long, so keep a proxy's or client's
 idle pool below it (cloudflared and reqwest use 90 s). A request body may pause
 at most 90 s between two chunks; streamed uploads and imports keep their own
 60 s idle bound. An answer whose client accepts no byte for 60 s is cut off and
-its connection closed. That covers blob downloads and every answer the server
-buffers in memory, such as a large query result. It limits how long one unread
-answer is held, not how many are held at once: that still follows the number of
-connections and the size of their answers, and there is no cap on connections.
-Memory released by a closed connection stays with the allocator, so the
-server's resident size does not fall at once. Open WebSockets, `/admin/stream`,
-`/admin/export-db`, the backup downloads and uploads are not held to it. No
-bound limits the total time of a request, and none applies to an open
-WebSocket. The bounds are not configurable.
+its connection closed. That covers blob downloads and the JSON answers of the
+data-plane and admin routes, such as a large query result. It limits how long
+one unread answer is held, not how many are held at once: that still follows the
+number of connections and the size of their answers, and there is no cap on
+connections. Memory released by a closed connection stays with the allocator, so
+the server's resident size does not fall at once. Open WebSockets, `/admin/stream`,
+`/admin/export-db`, the backup downloads, uploads, the `/auth/*` routes and the
+static page files are not held to it. No bound limits the total time of a
+request, and none applies to an open WebSocket. The bounds are not
+configurable.
 
 ## Multi-instance
 
@@ -2433,12 +2438,12 @@ once. The backend lives on until it next looks at its socket, within a second
 while a statement runs, and by then the pool has stopped counting it. So that
 abandoned reads cannot take the server past its budget, at most 8 connections
 close at a time, one limit for the whole process. An abandoned read beyond those
-8 keeps its pool slot until a close permit frees or its statement ends, and its
-connection then returns to the pool. A burst of abandoned reads therefore costs
-at most the 8 connections above, and the reads beyond the first 8 hold up to
-`RTDB_POOL_MAX_CONNECTIONS - 8` pool slots for as long as their statements run;
-a request that finds no free slot waits for one and answers `OVERLOADED` when
-the pool's 10 s acquire times out.
+8 keeps its pool slot until its statement ends, and its connection then returns
+to the pool; when a close permit frees first, it is closed like the first 8.
+A burst of abandoned reads therefore costs at most the 8 connections above, and
+the reads beyond the first 8 hold up to `RTDB_POOL_MAX_CONNECTIONS - 8` pool
+slots for as long as their statements run; a request that finds no free slot
+waits for one and answers `OVERLOADED` when the pool's 10 s acquire times out.
 
 A lease is held for as long as its database's committer exists. With
 `RTDB_DB_IDLE_RECLAIM_SECS` set, the idle sweep retires the committer of a

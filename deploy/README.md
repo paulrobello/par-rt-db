@@ -908,11 +908,11 @@ A connection has 120 s to deliver a complete request head; this also closes a
 keep-alive connection that stays idle that long, so keep a proxy's idle pool
 below it (cloudflared uses 90 s). A request body may pause at most 90 s between
 two chunks. An answer whose client accepts no byte for 60 s is cut off and its
-connection closed, whether it is a blob download or an answer the server holds
-in memory, such as a large query result. That bound limits how long one unread
-answer is held, not how many are held at once, and released memory stays with
-the allocator, so resident size does not fall at once. Neither bound applies to
-an open WebSocket, and neither is configurable.
+connection closed, whether it is a blob download or a JSON answer of the
+data-plane or admin routes, such as a large query result. That bound limits how
+long one unread answer is held, not how many are held at once, and released
+memory stays with the allocator, so resident size does not fall at once. None
+of these bounds applies to an open WebSocket, and none is configurable.
 
 ## Dashboard / SPA
 
