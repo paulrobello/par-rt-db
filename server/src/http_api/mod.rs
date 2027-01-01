@@ -491,6 +491,34 @@ pub fn install_admission_probe(probe: AdmissionProbe) -> AdmissionProbeGuard {
     AdmissionProbeGuard { id }
 }
 
+/// The envelope for a body the `Bytes` extractor refused. axum's own answer
+/// is plain text, which no route may send.
+fn body_buffer_rejection(rejection: axum::extract::rejection::BytesRejection) -> RtDbError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        RtDbError::payload_too_large(format!(
+            "request body exceeds the {JSON_BODY_LIMIT_BYTES}-byte limit"
+        ))
+    } else {
+        RtDbError::bad_request("Failed to buffer the request body")
+    }
+}
+
+/// A raw request body, for a route that parses it itself. Over the body limit
+/// it is refused in the envelope, naming the limit a route carries by default;
+/// `Bytes` would answer axum's plain text.
+pub(crate) struct RawBody(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RawBody {
+    type Rejection = RtDbError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Bytes::from_request(request, state)
+            .await
+            .map(Self)
+            .map_err(body_buffer_rejection)
+    }
+}
+
 impl<T, S> FromRequest<S> for ApiJson<T>
 where
     T: serde::de::DeserializeOwned,
@@ -504,15 +532,7 @@ where
         let (parts, body) = req.into_parts();
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
-            .map_err(|rejection| {
-                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    RtDbError::payload_too_large(format!(
-                        "request body exceeds the {JSON_BODY_LIMIT_BYTES}-byte limit"
-                    ))
-                } else {
-                    RtDbError::bad_request("Failed to buffer the request body")
-                }
-            })?;
+            .map_err(body_buffer_rejection)?;
         if let Some(site) = nul_site(&bytes)
             && !site.in_doc_body()
         {

@@ -17,6 +17,7 @@ use crate::AppState;
 use crate::auth::{Principal, authed_user, resolve_bearer, session};
 use crate::db::now_ms;
 use crate::error::RtDbError;
+use crate::http_api::RawBody;
 use crate::protocol::AuthedUser;
 
 use super::bearer_token;
@@ -576,7 +577,7 @@ pub(super) async fn anonymous(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    body_bytes: axum::body::Bytes,
+    RawBody(body_bytes): crate::http_api::RawBody,
 ) -> Response {
     // The boot gate stays first and answers a body-less request exactly as
     // before, so legacy clients that POST without a body keep seeing the
