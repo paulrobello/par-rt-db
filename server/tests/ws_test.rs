@@ -3320,3 +3320,80 @@ async fn admin_stream_ping_flood_is_closed() -> anyhow::Result<()> {
     assert_eq!(u16::from(frame.code), 4400);
     Ok(())
 }
+
+/// Text `ping` frames adding up to about `bytes` on the wire (18 bytes of
+/// payload, 2 of header and 4 of mask each): what a client writes behind
+/// the frame that ends its connection. More of it than the server reads
+/// before it closes is still unread in the kernel then, unless the server
+/// keeps reading: one read takes at most 128 KiB.
+fn ping_tail(bytes: usize) -> Vec<Message> {
+    std::iter::repeat_with(|| Message::Text(json!({"type": "ping"}).to_string().into()))
+        .take(bytes / 24)
+        .collect()
+}
+
+/// Reads to the server's close frame, which must carry `code`, then to the
+/// end of the stream. A reset instead of the close frame, or after it, means
+/// the socket was dropped with input still unread.
+async fn expect_clean_close(ws: &mut WsStream, code: u16) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    assert_eq!(u16::from(frame.code), code);
+                    break;
+                }
+                Some(Ok(_)) => {}
+                other => panic!("expected the close frame {code}, got {other:?}"),
+            }
+        }
+        loop {
+            match ws.next().await {
+                None => break,
+                Some(Ok(_)) => {}
+                other => panic!("the connection was reset after its close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the close never arrived");
+}
+
+// r4-transport-05: after a frame that ends the connection the server sent
+// its error frame and close frame, then dropped the socket while frames the
+// client had written behind that frame were still unread. A socket dropped
+// with unread data is reset by the kernel, and the reset threw away the
+// frames just sent, so the client lost the close frame and often the error
+// frame too. The bad frame, the frames behind it and the client's close are
+// written together, so none of it depends on the client being scheduled
+// again before the server closes.
+#[tokio::test]
+async fn frames_behind_a_terminal_frame_do_not_cost_the_close_frame() -> anyhow::Result<()> {
+    let state = test_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = fresh_db(&state).await;
+    let token = mint_token(addr, &db).await;
+
+    for _ in 0..3 {
+        let mut ws = ws_connect(addr).await;
+        auth(&mut ws, &token, &db).await;
+        // An unknown frame type names no operation to refuse on an id.
+        ws.feed(Message::Text(
+            json!({"type": "Z".repeat(60_000)}).to_string().into(),
+        ))
+        .await?;
+        for frame in ping_tail(200_000) {
+            // A write fails once the server has dropped the socket.
+            if ws.feed(frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws.feed(Message::Close(None)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), ws.flush()).await;
+
+        let msg = recv_json(&mut ws).await;
+        assert_eq!(msg["type"], json!("protocolErr"), "{msg}");
+        expect_clean_close(&mut ws, 4400).await;
+    }
+    Ok(())
+}

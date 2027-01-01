@@ -341,6 +341,7 @@ async fn run_admin_stream(
                                 reason: "rate limit exceeded".into(),
                             })))
                             .await;
+                        crate::ws::drain_after_close(&mut socket).await;
                         break;
                     }
                 }
@@ -386,6 +387,7 @@ async fn run_admin_stream(
                                 reason: "op feed closed".into(),
                             })))
                             .await;
+                        crate::ws::drain_after_close(&mut socket).await;
                         break;
                     }
                 }
@@ -403,6 +405,7 @@ async fn run_admin_stream(
                             reason: "admin credential no longer valid".into(),
                         })))
                         .await;
+                    crate::ws::drain_after_close(&mut socket).await;
                     break;
                 }
                 let (presence_rooms, presence_sessions) =
@@ -436,6 +439,7 @@ async fn run_admin_stream(
                         reason: "server shutting down".into(),
                     })))
                     .await;
+                crate::ws::drain_after_close(&mut socket).await;
                 break;
             }
         }

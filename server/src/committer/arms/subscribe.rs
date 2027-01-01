@@ -105,9 +105,11 @@ pub(in crate::committer) async fn handle_subscribe(
         ));
     };
     // The connection's live results must fit its outbound cap, or the first
-    // fan-out that pushes them all drops a reader that is keeping up. Refused
-    // here, before anything is sent or registered, so the client learns the
-    // limit from this subscribe and its other subscriptions are untouched.
+    // fan-out that pushes them all drops a reader that is keeping up, and
+    // every connection's together must fit the server's budget (r4-transport-01).
+    // Refused here, before anything is sent or registered, so the client
+    // learns the limit from this subscribe and its other subscriptions are
+    // untouched.
     let live = ctx
         .subs
         .reserve_live(&ctx.db, conn, &query_id, &tx, text.len())

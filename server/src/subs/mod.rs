@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
-use crate::ws::{LiveShare, Outbound, OutboundSlot};
+use crate::ws::{LiveBudget, LiveShare, Outbound, OutboundSlot};
 use futures::StreamExt;
 use serde::Serialize;
 use sqlx::PgPool;
@@ -521,11 +521,14 @@ impl SubscriptionManager {
         self.subs.lock().await.keys().cloned().collect()
     }
 
-    /// Reserves `size` bytes of `tx`'s live-result budget for the subscription
-    /// `(conn, query_id)` about to be registered on `db`. A resubscribe under
-    /// the same query id replaces the old subscription, so its bytes do not
-    /// count against the check. Refuses with `PAYLOAD_TOO_LARGE` when the
-    /// connection's live results would pass the outbound byte ceiling.
+    /// Reserves `size` bytes of `tx`'s live-result budget and of the server's
+    /// for the subscription `(conn, query_id)` about to be registered on
+    /// `db`. A resubscribe under the same query id replaces the old
+    /// subscription, so its bytes do not count against the check. Refuses
+    /// with `PAYLOAD_TOO_LARGE` when the connection's live results would pass
+    /// the outbound byte ceiling, and with `OVERLOADED` when the live results
+    /// of every connection together would pass the server's budget: a full
+    /// server is a state to retry, not a query to narrow.
     pub(crate) async fn reserve_live(
         &self,
         db: &str,
@@ -542,14 +545,23 @@ impl SubscriptionManager {
                 .map_or(0, |entry| entry.live.bytes()),
             None => 0,
         };
-        tx.try_live_share(size, replaced).ok_or_else(|| {
-            RtDbError::payload_too_large(format!(
-                "this connection's live query results would total {} bytes, over the {} byte \
-                 outbound limit; unsubscribe from other queries or narrow this one",
-                tx.live_bytes().saturating_sub(replaced) + size as u64,
-                crate::ws::MAX_OUT_BYTES
-            ))
-        })
+        tx.try_live_share(size, replaced)
+            .map_err(|refused| match refused {
+                LiveBudget::Connection => RtDbError::payload_too_large(format!(
+                    "this connection's live query results would total {} bytes, over the {} byte \
+                     outbound limit; unsubscribe from other queries or narrow this one",
+                    tx.live_bytes().saturating_sub(replaced) + size as u64,
+                    crate::ws::MAX_OUT_BYTES
+                )),
+                LiveBudget::Server(total) => RtDbError::new(
+                    ErrorCode::Overloaded,
+                    format!(
+                        "the server's live query results would total {total} bytes, over the {} \
+                         byte limit; retry later or subscribe to less data",
+                        crate::ws::MAX_SERVER_LIVE_BYTES
+                    ),
+                ),
+            })
     }
 
     pub async fn remove(&self, db: &str, conn: ConnId, query_id: &str) {
