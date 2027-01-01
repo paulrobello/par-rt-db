@@ -1,4 +1,3 @@
-import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
@@ -7,23 +6,6 @@ import { defineConfig, type Plugin } from "vite";
 // In dev, Vite proxies the API/WS/auth routes to a backend so the OAuth session
 // cookie and /sync + /admin/stream WebSockets behave as same-origin.
 const backend = process.env.RTDB_BACKEND ?? "http://127.0.0.1:8300";
-
-/** Short commit sha for the build stamp: the docker build arg RTDB_BUILD_COMMIT first
- * (the same arg /healthz bakes in; hex-validated so the "unknown" default degrades to
- * the timestamp fallback), then CI's GITHUB_SHA, then `git`. */
-function gitSha(): string | null {
-  const fromArg = process.env.RTDB_BUILD_COMMIT;
-  if (fromArg && /^[0-9a-f]{7,40}$/i.test(fromArg)) return fromArg.slice(0, 7);
-  if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA.slice(0, 7);
-  try {
-    return execSync("git rev-parse --short HEAD", {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    return null;
-  }
-}
 
 /** Defines `__APP_VERSION__` and writes `version.json` next to index.html for the update check. */
 function versionStamp(version: string): Plugin {
@@ -43,12 +25,14 @@ function versionStamp(version: string): Plugin {
 }
 
 export default defineConfig(({ command }) => {
-  const stamp = new Date()
+  // The stamp is the UTC build time alone, never the commit: version.json and
+  // the bundle are served without a credential, and the exact build commit is
+  // admin-only (/healthz, /metrics). The reload chip only needs a value that
+  // changes between deploys.
+  const version = new Date()
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\.\d+Z$/, "Z");
-  const sha = gitSha();
-  const version = sha ? `${sha}-${stamp}` : stamp;
   return {
     plugins: [react(), versionStamp(version)],
     // Only the source workspace has these files. npm consumers use the compiled exports.
