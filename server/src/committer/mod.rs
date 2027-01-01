@@ -479,7 +479,7 @@ impl Committers {
     ///
     /// ENH-022 Stage 4c: under multi-instance, a WRITE arm that lands on a
     /// SHADOW (non-owner) committer is forwarded to the lease owner over
-    /// NOTIFY (`forward_or_takeover`) instead of replying CONFLICT; only the
+    /// NOTIFY (`forward_or_takeover`) instead of refusing it; only the
     /// owner executes, and its outcome travels back to this replica's caller.
     /// Read arms and single-instance submits are unchanged.
     ///
@@ -619,7 +619,7 @@ impl Committers {
     /// reply (owner dead, or notify failed) attempt the lease takeover —
     /// `channel_for(db, true)` retires the shadow and respawns with an
     /// acquire attempt; if another replica still owns, the respawn is a
-    /// shadow whose write arm replies CONFLICT (the `run_committer`
+    /// shadow whose write arm replies OVERLOADED (the `run_committer`
     /// backstop), which is the honest answer: retry reaches the new owner.
     async fn forward_or_takeover(
         &self,
@@ -645,7 +645,7 @@ impl Committers {
         let Some(write) = forward_write_of(&req) else {
             // Fire-and-forget write arm reaching a shadow — only possible
             // when a poller raced the takeover. Submit locally; the shadow's
-            // CONFLICT backstop (`run_committer`) answers it.
+            // OVERLOADED backstop (`run_committer`) answers it.
             return self.submit_owned(db, req).await;
         };
         match forwarder.forward(db, write).await {
@@ -677,11 +677,11 @@ impl Committers {
     /// The takeover half of the Stage 4c failover path: retire any shadow and
     /// respawn with a lease attempt (`channel_for(db, true)`), then submit the
     /// original request. Owner acquired → the write executes locally; lease
-    /// still held elsewhere → the respawned shadow replies CONFLICT.
+    /// still held elsewhere → the respawned shadow replies OVERLOADED.
     async fn takeover_submit(&self, db: &str, req: CommitterRequest) -> Result<(), RtDbError> {
         // ARC-001: `channel_for(upgrade)` can fail (drain deadline exceeded
         // while the retiring shadow exits, or the db disappeared). Replying
-        // with the ownership CONFLICT here — instead of dropping `req` —
+        // with that error here — instead of dropping `req` —
         // guarantees every reply-carrying write arm gets an answer; a dropped
         // oneshot surfaces to the caller as a generic internal error and the
         // honest "lease is contested, retry" answer is lost.
@@ -1104,7 +1104,7 @@ struct CommitterCtx {
     /// when `multi_instance` is true.
     instance_id: String,
     /// ENH-022 Stage 4: false on a SHADOW committer (a non-owner replica's
-    /// read-only stand-in). Every write arm rejects with CONFLICT; the
+    /// read-only stand-in). Every write arm rejects with OVERLOADED; the
     /// ownership upgrade (the failover path) happens in `submit` before a
     /// write ever reaches a shadow.
     pub owns_writes: bool,
@@ -1171,13 +1171,13 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
         // ENH-022 Stage 4: a SHADOW committer (non-owner replica) serves read
         // arms only — a write arm reaching here lost the ownership-upgrade
         // race in `submit` (another replica holds the lease), so it replies
-        // CONFLICT instead of writing.
+        // OVERLOADED instead of writing.
         if !ctx.owns_writes && request_needs_write(&req) {
             reply_ownership_conflict(&ctx, req).await;
             continue;
         }
         // ARC-001: verify the write lease before any write turn; on a lost
-        // lease `verify_write_lease_and_demote` answers CONFLICT to this
+        // lease `verify_write_lease_and_demote` answers OVERLOADED to this
         // request and everything queued behind it and returns `Lost`, which
         // shuts the committer down so the next submit re-acquires (or
         // demotes to a shadow). See `lease.rs` for the full contract.

@@ -43,7 +43,7 @@ pub(super) struct ChannelEntry {
     /// runs on it (writes and lease share one backend, so no other replica can
     /// ever be mid-write), while its pollers run on the main pool. `None` = a
     /// SHADOW committer on a non-owner: read arms (Subscribe's initial run) work, every write arm
-    /// rejects with CONFLICT, and a write submit attempts the ownership
+    /// rejects with OVERLOADED, and a write submit attempts the ownership
     /// upgrade first (`submit`'s needs-write path) — which is the failover
     /// path when the owner dies and its backend releases the lock.
     pub(super) lease: Option<PgPool>,
@@ -347,7 +347,7 @@ impl Committers {
     /// `upgrade` requests the ownership upgrade (ENH-022 Stage 4): if the
     /// cached entry is a SHADOW (non-owner), retire it and loop; the spawn
     /// path then takes the lease (or loses the race to a new owner, yielding
-    /// a fresh shadow whose write arm replies CONFLICT). Stage 4c moved the
+    /// a fresh shadow whose write arm replies OVERLOADED). Stage 4c moved the
     /// every-write upgrade onto the forward-timeout path — `submit` forwards
     /// a shadow's write to the owner and calls this ONLY when no owner
     /// answered — so ownership now follows demand solely as the failover
@@ -444,7 +444,7 @@ impl Committers {
     /// replica can be mid-write while another owns (the pollers do not run on
     /// it, see ARC-005 below). A replica
     /// that LOSES the acquire gets a SHADOW committer instead: read arms work,
-    /// write arms reject CONFLICT, and a write submit attempts the upgrade
+    /// write arms reject OVERLOADED, and a write submit attempts the upgrade
     /// (the failover path once the owner dies).
     ///
     /// ARC-005 (prereq for ARC-001): pollers (scheduler, mutation-log
