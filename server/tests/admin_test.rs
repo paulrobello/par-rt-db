@@ -3424,3 +3424,125 @@ async fn a_restore_finishes_after_its_request_is_dropped() -> anyhow::Result<()>
     pool.close().await;
     Ok(())
 }
+
+// r4-lifecycle-03: a server stop during a restore drops the target the restore
+// made. Left alone it would be filled by a `pg_restore` nobody waits for, or
+// stay half filled, and a cutover onto it would run with the dump's settings.
+#[tokio::test]
+async fn a_restore_interrupted_by_shutdown_drops_its_target() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::Request;
+    use sqlx::Connection;
+    use tower::ServiceExt;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    if tokio::process::Command::new("pg_restore")
+        .arg("--version")
+        .output()
+        .await
+        .is_err()
+    {
+        eprintln!("pg client tools not on PATH — skipping");
+        return Ok(());
+    }
+    let mut config = crate::common::test_config();
+    let base = config.database_url.clone();
+    let at = |db: &str| {
+        let mut url = url::Url::parse(&base).expect("database url");
+        url.set_path(db);
+        url.to_string()
+    };
+    // A database of its own as the "live" one, as in the test above.
+    let source = format!("t{}", uuid::Uuid::now_v7().simple());
+    let admin = sqlx::PgPool::connect(&base).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{source}\"")))
+        .execute(&admin)
+        .await?;
+    let mut dbs = rtdb_server::test_databases::TestDatabases::new(&base);
+    dbs.track(&source);
+
+    let dir = tempfile::tempdir()?;
+    config.database_url = at(&source);
+    config.backup.dir = dir.path().to_str().expect("utf-8 path").to_string();
+    let pool = crate::common::connect_and_bootstrap(&config.database_url).await?;
+    let hot = serde_json::json!({"allowedOrigins": ["https://dump.example"]});
+    sqlx::query("INSERT INTO rtdb_config (id, hot) VALUES (1, $1)")
+        .bind(hot)
+        .execute(&pool)
+        .await?;
+
+    let random = uuid::Uuid::now_v7().as_u128() as u32;
+    let stamp = format!(
+        "19{:02}0101T{:02}{:02}{:02}Z",
+        random % 100,
+        (random >> 8) % 24,
+        (random >> 16) % 60,
+        (random >> 24) % 60
+    );
+    let name = format!("rtdb-{stamp}.dump");
+    let target = format!("rtdb_restored_{}", stamp.to_ascii_lowercase());
+    let dumped = tokio::process::Command::new("pg_dump")
+        .arg("--format=custom")
+        .arg("--file")
+        .arg(dir.path().join(&name))
+        .arg("--dbname")
+        .arg(&config.database_url)
+        .status()
+        .await?;
+    assert!(dumped.success(), "pg_dump failed");
+
+    // Hold the restore after it made and filled the target, at the step that
+    // reads the live row.
+    let locker = sqlx::PgPool::connect(&config.database_url).await?;
+    let mut lock = locker.begin().await?;
+    sqlx::query("LOCK TABLE rtdb_config IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let state = rtdb_server::AppState::new(pool.clone(), config.clone(), crate::common::test_hot());
+    let request = Request::post("/admin/restore")
+        .header("authorization", "Bearer test-admin-key")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"name": name, "confirm": name}).to_string(),
+        ))?;
+    dbs.track(&target);
+    let call = tokio::spawn(rtdb_server::build_router(state.clone()).oneshot(request));
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = $1 \
+                   AND wait_event_type = 'Lock' AND query LIKE 'SELECT hot FROM rtdb_config%')";
+    let held = crate::common::wait_until(WAIT, || async {
+        sqlx::query_scalar::<_, bool>(waiting)
+            .bind(&source)
+            .fetch_one(&admin)
+            .await
+            .expect("pg_stat_activity")
+    })
+    .await;
+    assert!(held, "the restore never reached the live row");
+    // Stands for the backend of a `pg_restore` that was killed a moment ago:
+    // connected to the target, and closed by nobody.
+    let mut holder = sqlx::PgConnection::connect(&at(&target)).await?;
+    sqlx::query("SELECT 1").execute(&mut holder).await?;
+
+    // What `main` does at a stop: cancel the token, then wait for the tasks.
+    state
+        .background
+        .shutdown(std::time::Duration::from_secs(60))
+        .await;
+
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(&target)
+            .fetch_one(&admin)
+            .await?;
+    let _ = holder.close().await;
+    lock.rollback().await?;
+    let _ = call.await;
+    assert!(
+        !exists,
+        "a restore interrupted by a shutdown left its target behind"
+    );
+    locker.close().await;
+    pool.close().await;
+    admin.close().await;
+    Ok(())
+}

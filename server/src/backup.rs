@@ -426,14 +426,17 @@ fn apply_pg_env(cmd: &mut tokio::process::Command, pg: &PgEnv, db_override: Opti
 /// `pg_restore`, and pre-drops an existing target at the start of a retry so the
 /// restore is idempotent (drop-and-recreate). Best-effort: failures are logged;
 /// the caller maps nothing because a leftover target is not fatal (the next
-/// `createdb` will surface the conflict with the manual recovery step).
+/// `createdb` will surface the conflict with the manual recovery step). It never
+/// forces the target's connections off: a target somebody else holds must fail
+/// the retry with that step, not disappear under them.
 async fn drop_restore_target(pg: &PgEnv, target: &str) -> Result<(), RtDbError> {
     let mut cmd = tokio::process::Command::new("dropdb");
     apply_pg_env(&mut cmd, pg, pg.database.as_deref());
     cmd.arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let out = cmd.output().await.map_err(|e| {
         tracing::error!(error = %e, "failed to spawn dropdb");
         RtDbError::internal("failed to spawn dropdb; see server logs")
@@ -448,18 +451,68 @@ async fn drop_restore_target(pg: &PgEnv, target: &str) -> Result<(), RtDbError> 
     Ok(())
 }
 
+/// `dropdb --force <target>` — ends a restore that a server stop cut short,
+/// once that restore has made its target. Forced, unlike
+/// [`drop_restore_target`]: the backend of the `pg_restore` killed with the
+/// restore may still be closing, and nothing else connects to a target that was
+/// never handed out.
+async fn drop_made_restore_target(pg: &PgEnv, target: &str) {
+    let mut cmd = tokio::process::Command::new("dropdb");
+    apply_pg_env(&mut cmd, pg, pg.database.as_deref());
+    cmd.arg("--force")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => tracing::info!(
+            target = %target,
+            "restore interrupted by shutdown; target dropped"
+        ),
+        Ok(out) => tracing::warn!(
+            stderr = %String::from_utf8_lossy(&out.stderr),
+            target = %target,
+            "restore interrupted by shutdown; dropping the target failed"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            target = %target,
+            "restore interrupted by shutdown; spawning dropdb failed"
+        ),
+    }
+}
+
 /// Restores a dump into a freshly-created `rtdb_restored_<stamp>` Postgres DB.
 /// The live `rtdb` DB is never touched — the committer and all live connections
 /// keep running undisturbed, and the restore never passes `--create` to
 /// `pg_restore` (that would recreate the archived db name `rtdb`, colliding with
-/// the live one). Returns the target DB name.
+/// the live one). Returns the target DB name. Only the unit tests call it: a
+/// server restore goes through [`restore_to_new_db_unless`].
+#[cfg(test)]
 pub(crate) async fn restore_to_new_db(
     database_url: &str,
     dir: &str,
     name: &str,
 ) -> Result<String, RtDbError> {
+    restore_to_new_db_unless(database_url, dir, name, std::future::pending()).await
+}
+
+/// [`restore_to_new_db`], ended as soon as `stopped` resolves, which a server
+/// stop does. Every child of the restore dies with it, so nothing would finish
+/// a target the restore made, let alone carry the live hot config into it: the
+/// target is dropped instead. A crash or a `kill -9` gets no such chance and
+/// leaves the target as it was, until the next restore of the same dump
+/// replaces it.
+pub(crate) async fn restore_to_new_db_unless(
+    database_url: &str,
+    dir: &str,
+    name: &str,
+    stopped: impl std::future::Future<Output = ()>,
+) -> Result<String, RtDbError> {
     validate_dump_name(name)?;
     let target = restore_target_name(name);
+    tokio::pin!(stopped);
 
     let mut path = PathBuf::from(dir);
     path.push(name);
@@ -480,17 +533,23 @@ pub(crate) async fn restore_to_new_db(
     // (drop-and-recreate) instead of dead-ending on a 409. Best-effort: if the
     // drop fails (e.g. an operator still holds a connection to the target),
     // `createdb` below surfaces the conflict with the manual recovery step.
-    let _ = drop_restore_target(&pg, &target).await;
+    tokio::select! {
+        _ = drop_restore_target(&pg, &target) => {}
+        () = &mut stopped => return Err(restore_interrupted()),
+    }
 
     // 1) `createdb <target>` — connects to the original db (PGDATABASE = original)
-    //    so it has somewhere to attach. The target name is the only argv.
+    //    so it has somewhere to attach. The target name is the only argv. A
+    //    stop does not cut it short: whether it made the target decides what
+    //    the stop has to drop.
     let mut createdb = tokio::process::Command::new("createdb");
     apply_pg_env(&mut createdb, &pg, pg.database.as_deref());
     createdb
         .arg(&target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let out = createdb.output().await.map_err(|e| {
         tracing::error!(error = %e, "failed to spawn createdb");
         RtDbError::internal("failed to spawn createdb; see server logs")
@@ -506,7 +565,32 @@ pub(crate) async fn restore_to_new_db(
         return Err(RtDbError::internal("createdb failed; see server logs"));
     }
 
-    // 2) `pg_restore --no-owner --no-privileges --dbname <target> <path>` —
+    // 2) From here the target is this call's, and a stop costs it: left alone it
+    //    would be filled by a `pg_restore` nobody waits for, and its dump's hot
+    //    config would go into a cutover.
+    tokio::select! {
+        result = fill_restore_target(&pg, &target, &path, database_url) => result?,
+        () = &mut stopped => {
+            drop_made_restore_target(&pg, &target).await;
+            return Err(restore_interrupted());
+        }
+    }
+    Ok(target)
+}
+
+fn restore_interrupted() -> RtDbError {
+    RtDbError::internal("restore interrupted by shutdown")
+}
+
+/// `pg_restore` into `target`, then the live hot config carried over the
+/// dump's. A failure drops the target again.
+async fn fill_restore_target(
+    pg: &PgEnv,
+    target: &str,
+    path: &std::path::Path,
+    database_url: &str,
+) -> Result<(), RtDbError> {
+    // `pg_restore --no-owner --no-privileges --dbname <target> <path>` —
     //    into the target DB. `--dbname` is what puts pg_restore into "restore
     //    into a live DB" mode; PGDATABASE alone is NOT enough (pg_restore errors
     //    with "one of -d/--dbname and -f/--file must be specified"). No
@@ -517,13 +601,14 @@ pub(crate) async fn restore_to_new_db(
         .arg("--no-owner")
         .arg("--no-privileges")
         .arg("--dbname")
-        .arg(&target)
-        .arg(&path);
-    apply_pg_env(&mut restore, &pg, Some(&target));
+        .arg(target)
+        .arg(path);
+    apply_pg_env(&mut restore, pg, Some(target));
     restore
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let out = restore.output().await.map_err(|e| {
         tracing::error!(error = %e, "failed to spawn pg_restore");
         RtDbError::internal("failed to spawn pg_restore; see server logs")
@@ -531,18 +616,18 @@ pub(crate) async fn restore_to_new_db(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         tracing::error!(stderr = %stderr, target = %target, "pg_restore failed");
-        let _ = drop_restore_target(&pg, &target).await; // clean up the partial target
+        let _ = drop_restore_target(pg, target).await; // clean up the partial target
         return Err(RtDbError::internal("pg_restore failed; see server logs"));
     }
 
     // The dump carries the source deployment's hot-config row (allowed
     // origins, quotas, rate limits). Replace it with this deployment's own so
     // cutting over cannot silently change them.
-    if let Err(err) = carry_live_hot_config(database_url, &target).await {
-        let _ = drop_restore_target(&pg, &target).await;
+    if let Err(err) = carry_live_hot_config(database_url, target).await {
+        let _ = drop_restore_target(pg, target).await;
         return Err(err);
     }
-    Ok(target)
+    Ok(())
 }
 
 /// Makes the restored `target` database's `rtdb_config` row equal to the live
