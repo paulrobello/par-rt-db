@@ -1,5 +1,14 @@
 # Deploying par-rt-db to a Docker host
 
+> **Build host security update (2026-12-31).** The deploy host now uses a dedicated,
+> non-root BuildKit service for `par-rt-db-builder`. The systemd worker is
+> permanently capped at three CPU cores, with process sandboxing enabled and
+> a private Unix socket. Use `sudo /usr/local/sbin/pardev-buildkit-ensure par-rt-db-builder`
+> (or run as root) before a manual local build and set
+> `BUILDX_BUILDER=par-rt-db-builder`. The former privileged `docker-container` and `docker update` recipes are obsolete on the deploy host;
+> never re-enable the privileged builder to bypass the helper. The normal
+> pinned-image release path remains unchanged.
+
 Runbook for operating par-rt-db in production: deploying and updating the
 server, configuring the Cloudflare tunnel and Postgres image, monitoring and
 tracing, backups and restore, and rolling back a bad deploy.
@@ -88,23 +97,21 @@ Use it for out-of-band deploys (e.g. with an emergency
 `RESERVATION_OVERRIDE=1`) or when the CD path is unavailable; the CD path is
 authoritative for ordinary main pushes.
 
-The deploy target bootstraps the named `par-rt-db-builder` BuildKit
-`docker-container` builder if it does not already exist. The builder reads
-[`buildkitd.toml`](./buildkitd.toml), which limits solver parallelism to two
-steps, and is constrained to four CPUs with `cpu-quota=400000` and
-`cpu-period=100000` in its steady state. `default-load=true` makes the
-resulting image available to the Docker Engine used by Compose. The existing
-builder is reused so deploys retain its cache and do not recreate a running
-builder.
+The deploy target verifies the named `par-rt-db-builder` BuildKit
+remote driver on its private Unix socket through the managed host helper.
+The isolated service runs with a dedicated non-root account, OCI process
+sandbox enabled, solver parallelism of two, and a permanent three-CPU
+quota shared with the bounded parallel worker. `default-load=true` makes
+the resulting image available to the Docker Engine used by Compose.
+The existing managed worker is reused across deploys to retain its cache.
 
-Before the image build starts, the deploy target constrains the builder
-container to two CPUs (`docker update --cpu-quota 200000`) and restores the
-four-CPU steady state as soon as the build exits, including on failure. A cold
-Rust build at the full four-CPU quota coincided with host load 59.6 and
-shared-endpoint 502s (2026-10-16); the identical cold build under the two-CPU
-build window held host load at or below 11.4 with every sampled endpoint
-serving. The deploy aborts before building if the builder container cannot be
-resolved or constrained — it never builds unconstrained.
+A cold Rust build at the former full four-CPU quota coincided with host
+load 59.6 and shared-endpoint 502s (2026-10-16); the identical cold build
+under a two-CPU build window held load at or below 11.4 with every sampled
+endpoint serving. The prior measured quiet-window cap is now permanently
+three CPUs, with additional memory and task limits at the systemd service.
+The deploy fails closed before building if the exact rootless service is
+unavailable; do not recreate the old privileged container builder.
 
 These limits reserve CPU capacity for the host-local `cloudflared` connector
 while Rust and dashboard build steps run. Verify availability under the current
@@ -200,21 +207,9 @@ rsync -az --delete --filter=':- .gitignore' --exclude .git --exclude .claude/ \
 # on docker-host (the .env there holds the secrets, mode 600):
 cd /docker/par-rt-db
 BUILDER=par-rt-db-builder
-if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
-  docker buildx create --name "$BUILDER" --driver docker-container \
-    --driver-opt default-load=true \
-    --driver-opt cpu-quota=400000 --driver-opt cpu-period=100000 \
-    --buildkitd-config /docker/par-rt-db/deploy/buildkitd.toml
-fi
-docker buildx use "$BUILDER"
-docker buildx inspect --bootstrap "$BUILDER" >/dev/null
-BK=$(docker ps --format '{{.Names}}' | grep "^buildx_buildkit_${BUILDER}" | head -1)
-# Two-CPU build window (see the deploy target comment above): constrain the
-# builder container before the build, restore the four-CPU steady state after.
-docker update --cpu-period 100000 --cpu-quota 200000 "$BK"
+/usr/local/sbin/pardev-buildkit-ensure "$BUILDER"
 BUILDX_BUILDER="$BUILDER" docker compose up -d --build
 docker compose ps
-docker update --cpu-period 100000 --cpu-quota 400000 "$BK"
 curl -fsS http://127.0.0.1:8300/healthz | jq .
 # -> {"status":"ok","started_at":..,"uptime_seconds":..,"postgres":true}
 # The build fingerprint ("version"/"git_commit"/"build_timestamp") is

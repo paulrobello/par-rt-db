@@ -52,20 +52,11 @@ else
     docker tag "$OLD_ID" ghcr.io/paulrobello/par-rt-db:rollback 2>/dev/null || true
   fi
   BUILDER=par-rt-db-builder
-  if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
-    docker buildx create --name "$BUILDER" --driver docker-container \
-      --driver-opt default-load=true --driver-opt cpu-quota=400000 --driver-opt cpu-period=100000 \
-      --buildkitd-config /docker/par-rt-db/deploy/buildkitd.toml
-  fi
-  docker buildx use "$BUILDER"
-  docker buildx inspect --bootstrap "$BUILDER" >/dev/null
-  BK=$(docker ps --format "{{.Names}}" | grep "^buildx_buildkit_${BUILDER}" | head -1)
-  [ -n "$BK" ] || { echo "parrtdb-deploy: builder container not found after bootstrap" >&2; exit 1; }
-  docker update --cpu-period 100000 --cpu-quota 300000 "$BK" >/dev/null
-  EC=0
-  RTDB_BUILD_COMMIT="$SHORT" SERVER_IMAGE_TAG="sha-$SHORT" docker compose up -d --build || EC=$?
-  docker update --cpu-period 100000 --cpu-quota 400000 "$BK" >/dev/null
-  [ "$EC" -eq 0 ] || exit "$EC"
+  # The managed rootless worker owns a permanent three-CPU quota. Fail
+  # closed if its Unix endpoint or isolation is unavailable; never silently
+  # recreate the privileged docker-container builder.
+  /usr/local/sbin/pardev-buildkit-ensure "$BUILDER"
+  RTDB_BUILD_COMMIT="$SHORT" SERVER_IMAGE_TAG="sha-$SHORT" BUILDX_BUILDER="$BUILDER" docker compose up -d --build
 fi
 echo "==> parrtdb-deploy: polling /healthz"
 for i in $(seq 1 30); do
