@@ -34,9 +34,12 @@ struct SideTables {
 
 /// True when a `ttl` table holds a row the reaper would delete now. A `ttl`
 /// declaration alone is not work: idle reclaim would retire the database and
-/// every pass would spawn it again. Runs on the probe's connection, so a probe
+/// every pass would spawn it again. Runs on the caller's connection, so a probe
 /// never needs a second one; a missing `meta` table reads as "no schema".
-async fn has_expired_rows(conn: &mut sqlx::PgConnection, schema: &str) -> Result<bool, RtDbError> {
+pub(super) async fn has_expired_rows(
+    conn: &mut sqlx::PgConnection,
+    schema: &str,
+) -> Result<bool, RtDbError> {
     let stored: Option<sqlx::types::Json<crate::schema::SchemaDef>> =
         match sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT value FROM \"{schema}\".meta WHERE key = 'schema'"
@@ -75,6 +78,30 @@ async fn has_expired_rows(conn: &mut sqlx::PgConnection, schema: &str) -> Result
         }
     }
     Ok(false)
+}
+
+/// [`has_expired_rows`] for `db`, on a connection of its own. Idle reclaim asks
+/// this between its other probes, which each release their connection, so it
+/// needs its own.
+pub(super) async fn db_has_expired_rows(pool: &PgPool, db: &str) -> Result<bool, RtDbError> {
+    crate::db::validate_db_name(db)?;
+    let mut tx = probe_transaction(pool).await?;
+    let expired = has_expired_rows(&mut tx, &crate::ddl::pg_schema(db)).await;
+    tx.rollback().await?;
+    expired
+}
+
+/// A transaction for one probe's reads. It carries its own statement timeout,
+/// below `PROBE_TIMEOUT`: a probe the caller drops would otherwise wait on a
+/// table lock inside Postgres and keep its pool connection.
+async fn probe_transaction(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, RtDbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '4s'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 impl Committers {
@@ -205,18 +232,13 @@ impl Committers {
     }
 
     /// True when `db` has pending or orphaned-`running` work, or expired TTL
-    /// rows, and no replica holds its lease. "Pending" matches what keeps idle reclaim from retiring
-    /// a database, so the two never fight.
+    /// rows, and no replica holds its lease. Both are what keep idle reclaim
+    /// from retiring a database (`supervisor::reclaim_idle_pass` runs the same
+    /// checks), so the two never fight.
     async fn needs_waking(&self, db: &str, side: SideTables) -> Result<bool, RtDbError> {
         crate::db::validate_db_name(db)?;
         let schema = crate::ddl::pg_schema(db);
-        // One transaction with its own statement timeout, below `PROBE_TIMEOUT`:
-        // a probe the caller drops would otherwise wait on a table lock inside
-        // Postgres and keep its pool connection.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout = '4s'")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = probe_transaction(&self.pool).await?;
         let mut work = false;
         if side.scheduled {
             let internal = if side.scheduled_external {
