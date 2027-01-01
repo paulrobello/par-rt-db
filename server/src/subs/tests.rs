@@ -1320,3 +1320,50 @@ async fn a_retry_pass_runs_under_the_stored_schema_not_the_stale_one() {
     crate::db::drop_database(&pool, &db).await.unwrap();
     assert!(matches!(pushed, Ok(Some(_))), "no push after the retry");
 }
+
+// r4-transport-01: the error of a refused reservation is the budget's that
+// was crossed. The connection's own ceiling is the client's to fix
+// (`PAYLOAD_TOO_LARGE`); a full server is a state to retry (`OVERLOADED`).
+// `reserve_live` is async, so the turn is taken outside the future.
+#[test]
+fn reserve_live_answers_with_the_error_of_the_budget_that_was_crossed() {
+    let _turn = crate::ws::server_budget_turn();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let manager = SubscriptionManager::new();
+            let tx = crate::ws::Outbound::for_test();
+
+            let error = manager
+                .reserve_live("db", 7, "q", &tx, crate::ws::MAX_OUT_BYTES + 1)
+                .await
+                .expect_err("over the connection's ceiling");
+            assert_eq!(error.code, ErrorCode::PayloadTooLarge);
+            assert_eq!(tx.live_bytes(), 0);
+
+            let (full, _rx) = crate::ws::Outbound::channel(8);
+            let held = full.live_share(crate::ws::MAX_SERVER_LIVE_BYTES);
+            let before = crate::ws::server_live_bytes();
+            let error = manager
+                .reserve_live("db", 7, "q", &tx, 4_096)
+                .await
+                .expect_err("the server's budget is full");
+            assert_eq!(error.code, ErrorCode::Overloaded);
+            assert!(
+                error.message.contains(&format!("{} bytes", before + 4_096))
+                    && error
+                        .message
+                        .contains(&format!("{} byte limit", crate::ws::MAX_SERVER_LIVE_BYTES)),
+                "{}",
+                error.message
+            );
+            assert_eq!(tx.live_bytes(), 0, "a refused share takes nothing");
+
+            drop(held);
+            let live = manager
+                .reserve_live("db", 7, "q", &tx, 4_096)
+                .await
+                .expect("the budget was returned");
+            assert_eq!(live.bytes(), 4_096);
+        });
+}

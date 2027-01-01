@@ -75,6 +75,39 @@ const MAX_OUT_QUEUE: usize = 1024;
 /// gigabytes. `Outbound::send` enforces both caps at enqueue time, before
 /// anything is buffered, and a connection that trips either one is dropped.
 pub(crate) const MAX_OUT_BYTES: usize = 16 * 1024 * 1024;
+/// Process-wide budget for the serialized size of every live query result
+/// held for subscriptions, summed over all connections (r4-transport-01).
+/// `MAX_OUT_BYTES` bounds what one connection may hold, which leaves what
+/// all of them hold together bounded only by the connection count. A
+/// subscribe whose result would cross this is refused with `OVERLOADED`
+/// (see [`Outbound::try_live_share`]); results that grow after subscribe
+/// are not checked, as for the connection's own total. Per process, so per
+/// replica under `RTDB_MULTI_INSTANCE`, and a constant: it is not
+/// configurable.
+pub(crate) const MAX_SERVER_LIVE_BYTES: usize = 128 * 1024 * 1024;
+
+/// What is taken of [`MAX_SERVER_LIVE_BYTES`]: the sum of every
+/// [`LiveShare`]'s bytes.
+static SERVER_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes currently held against the server's live-result budget.
+#[cfg(test)]
+pub(crate) fn server_live_bytes() -> u64 {
+    SERVER_LIVE_BYTES.load(Ordering::Acquire)
+}
+
+/// Takes `bytes` of the server's live-result budget for a share that
+/// replaces `replaced`, or returns the total that would have crossed it.
+fn take_server_live(bytes: u64, replaced: u64) -> Result<(), u64> {
+    SERVER_LIVE_BYTES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            let total = held.saturating_sub(replaced) + bytes;
+            (total <= MAX_SERVER_LIVE_BYTES as u64).then_some(held + bytes)
+        })
+        .map(|_| ())
+        .map_err(|held| held.saturating_sub(replaced) + bytes)
+}
+
 /// Timeout for writing one outbound frame to the socket. On timeout the
 /// connection is dropped, same as any other send failure. (The enqueue-time
 /// caps above bound the backlog; this bounds a single stalled write.)
@@ -169,15 +202,17 @@ pub struct Outbound {
     /// on this connection (see [`LiveShare`]). A subscribe whose result would
     /// take it past `MAX_OUT_BYTES` is refused, because a reader that holds
     /// that many live results is closed by the first fan-out that pushes them
-    /// all, however promptly it reads.
+    /// all, however promptly it reads. The same shares are summed again over
+    /// every connection against `MAX_SERVER_LIVE_BYTES`.
     live_bytes: Arc<AtomicU64>,
 }
 
-/// One subscription's share of its connection's live-result budget: the
-/// serialized size of the result last sent for it. The share is part of the
-/// connection's total while it exists and leaves it when dropped, so every way
-/// a subscription ends (unsubscribe, revocation, liveness eviction, teardown)
-/// returns its bytes without a call site to forget.
+/// One subscription's share of its connection's live-result budget and of
+/// the server's: the serialized size of the result last sent for it. The
+/// share is part of both totals while it exists and leaves both when
+/// dropped, so every way a subscription ends (unsubscribe, revocation,
+/// liveness eviction, teardown) returns its bytes without a call site to
+/// forget.
 #[derive(Debug)]
 pub struct LiveShare {
     total: Arc<AtomicU64>,
@@ -188,10 +223,12 @@ impl LiveShare {
     /// Records the size of a newer result for this subscription.
     pub fn set(&self, size: usize) {
         let old = self.bytes.swap(size as u64, Ordering::AcqRel);
-        if size as u64 >= old {
-            self.total.fetch_add(size as u64 - old, Ordering::AcqRel);
-        } else {
-            sub_saturating(&self.total, old - size as u64);
+        for total in self.totals() {
+            if size as u64 >= old {
+                total.fetch_add(size as u64 - old, Ordering::AcqRel);
+            } else {
+                sub_saturating(total, old - size as u64);
+            }
         }
     }
 
@@ -199,12 +236,29 @@ impl LiveShare {
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Acquire)
     }
+
+    fn totals(&self) -> [&AtomicU64; 2] {
+        [self.total.as_ref(), &SERVER_LIVE_BYTES]
+    }
 }
 
 impl Drop for LiveShare {
     fn drop(&mut self) {
-        sub_saturating(&self.total, self.bytes.load(Ordering::Acquire));
+        let bytes = self.bytes.load(Ordering::Acquire);
+        for total in self.totals() {
+            sub_saturating(total, bytes);
+        }
     }
+}
+
+/// The budget a share was refused against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveBudget {
+    /// The connection's own `MAX_OUT_BYTES`.
+    Connection,
+    /// The server's `MAX_SERVER_LIVE_BYTES`, carrying the total in bytes the
+    /// server's live results would have reached.
+    Server(u64),
 }
 
 fn sub_saturating(counter: &AtomicU64, amount: u64) {
@@ -238,29 +292,39 @@ impl Outbound {
     }
 
     /// Adds a subscription's result of `size` bytes to this connection's live
-    /// total, or returns `None` when that would pass `MAX_OUT_BYTES`.
+    /// total and to the server's, or says which budget that would pass: the
+    /// connection's `MAX_OUT_BYTES` is checked first, then
+    /// `MAX_SERVER_LIVE_BYTES`, and a share refused by the second leaves the
+    /// first as it was.
     /// `replaced` is the size of the share this one will replace (a
     /// resubscribe under the same query id), which stays counted until that
-    /// share is dropped but does not count against the check.
-    pub fn try_live_share(&self, size: usize, replaced: u64) -> Option<LiveShare> {
+    /// share is dropped but does not count against either check.
+    pub fn try_live_share(&self, size: usize, replaced: u64) -> Result<LiveShare, LiveBudget> {
+        let bytes = size as u64;
         self.live_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-                let total = live.saturating_sub(replaced) + size as u64;
-                (total <= MAX_OUT_BYTES as u64).then_some(live + size as u64)
+                let total = live.saturating_sub(replaced) + bytes;
+                (total <= MAX_OUT_BYTES as u64).then_some(live + bytes)
             })
-            .ok()?;
-        Some(LiveShare {
-            total: self.live_bytes.clone(),
-            bytes: AtomicU64::new(size as u64),
-        })
+            .map_err(|_| LiveBudget::Connection)?;
+        if let Err(total) = take_server_live(bytes, replaced) {
+            sub_saturating(&self.live_bytes, bytes);
+            return Err(LiveBudget::Server(total));
+        }
+        Ok(self.share(bytes))
     }
 
-    /// Adds a share without checking the budget.
+    /// Adds a share without checking either budget.
     pub fn live_share(&self, size: usize) -> LiveShare {
         self.live_bytes.fetch_add(size as u64, Ordering::AcqRel);
+        SERVER_LIVE_BYTES.fetch_add(size as u64, Ordering::AcqRel);
+        self.share(size as u64)
+    }
+
+    fn share(&self, bytes: u64) -> LiveShare {
         LiveShare {
             total: self.live_bytes.clone(),
-            bytes: AtomicU64::new(size as u64),
+            bytes: AtomicU64::new(bytes),
         }
     }
 
@@ -2222,6 +2286,15 @@ mod conn_rate_limiter_tests {
     }
 }
 
+/// Tests that hold or read the server's live-result budget take turns: unit
+/// tests share one counter for the whole process, and none may compare it
+/// with zero.
+#[cfg(test)]
+pub(crate) fn server_budget_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod outbound_tests {
     use super::*;
@@ -2298,5 +2371,105 @@ mod outbound_tests {
             rx.try_recv().is_ok(),
             "the writer must be woken to deliver the terminal frame"
         );
+    }
+
+    // r4-transport-01: a share is taken from the server's budget together
+    // with the connection's, follows `set`, and is returned to both.
+    #[test]
+    fn a_live_share_is_taken_from_and_returned_to_the_server_budget() {
+        let _turn = server_budget_turn();
+        let before = server_live_bytes();
+        let (outbound, _rx) = Outbound::channel(8);
+        let share = outbound
+            .try_live_share(1_000, 0)
+            .expect("under both budgets");
+        assert_eq!(server_live_bytes(), before + 1_000);
+        assert_eq!(outbound.live_bytes(), 1_000);
+
+        share.set(1_500);
+        assert_eq!(server_live_bytes(), before + 1_500);
+        share.set(200);
+        assert_eq!(server_live_bytes(), before + 200);
+        assert_eq!(outbound.live_bytes(), 200);
+
+        drop(share);
+        assert_eq!(server_live_bytes(), before);
+        assert_eq!(outbound.live_bytes(), 0);
+    }
+
+    // r4-transport-01: a share that would cross the server's budget is
+    // refused as the server's and leaves the connection's total as it was.
+    #[test]
+    fn a_share_over_the_server_budget_is_refused_and_takes_nothing() {
+        let _turn = server_budget_turn();
+        let (full, _rx) = Outbound::channel(8);
+        // Past the budget, as a result may grow past it after subscribe.
+        let before = server_live_bytes();
+        let held = full.live_share(MAX_SERVER_LIVE_BYTES);
+
+        let (outbound, _rx) = Outbound::channel(8);
+        let refused = outbound
+            .try_live_share(1, 0)
+            .expect_err("the server's budget is full");
+        assert_eq!(
+            refused,
+            LiveBudget::Server(before + MAX_SERVER_LIVE_BYTES as u64 + 1)
+        );
+        assert_eq!(outbound.live_bytes(), 0, "a refused share takes nothing");
+
+        drop(held);
+        assert_eq!(server_live_bytes(), before);
+        let share = outbound
+            .try_live_share(1, 0)
+            .expect("the budget was returned");
+        assert_eq!(share.bytes(), 1);
+    }
+
+    // r4-transport-01: the connection's ceiling is checked first, so a share
+    // too big for the connection is refused as that whichever bytes the
+    // server has left: its refusal is the one the client can act on itself.
+    #[test]
+    fn a_share_over_the_connection_ceiling_is_never_the_servers_refusal() {
+        let _turn = server_budget_turn();
+        let (full, _rx) = Outbound::channel(8);
+        let held = full.live_share(MAX_SERVER_LIVE_BYTES);
+
+        let (outbound, _rx) = Outbound::channel(8);
+        assert_eq!(
+            outbound.try_live_share(MAX_OUT_BYTES + 1, 0).err(),
+            Some(LiveBudget::Connection)
+        );
+
+        drop(held);
+        assert_eq!(
+            outbound.try_live_share(MAX_OUT_BYTES + 1, 0).err(),
+            Some(LiveBudget::Connection)
+        );
+    }
+
+    // r4-transport-01: a resubscribe replaces its own share, so the bytes it
+    // replaces count against the server's check as little as against the
+    // connection's.
+    #[test]
+    fn a_resubscribe_replaces_its_bytes_in_the_server_budget() {
+        let _turn = server_budget_turn();
+        let size = MAX_OUT_BYTES - 1024;
+        let (outbound, _rx) = Outbound::channel(8);
+        let (other, _rx) = Outbound::channel(8);
+        let old = outbound.live_share(size);
+        // Everything but five bytes of the server's budget is taken.
+        let taken = usize::try_from(server_live_bytes()).expect("fits");
+        let filler = other.live_share(MAX_SERVER_LIVE_BYTES - 5 - taken);
+
+        assert!(
+            matches!(outbound.try_live_share(6, 0), Err(LiveBudget::Server(_))),
+            "six new bytes do not fit"
+        );
+        let share = outbound
+            .try_live_share(size, old.bytes())
+            .expect("a replacement fits what its old share held");
+        assert_eq!(share.bytes(), size as u64);
+
+        drop((share, old, filler));
     }
 }
