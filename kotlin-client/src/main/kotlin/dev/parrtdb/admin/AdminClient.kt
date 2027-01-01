@@ -372,7 +372,7 @@ class AdminClient(baseUrl: String, adminKey: String, transport: HttpTransport = 
     /** Revokes the session identified by [tokenHash]. */
     suspend fun revokeSession(tokenHash: String) = ack("DELETE", "/admin/sessions/$tokenHash")
 
-    /** Revokes every session belonging to [userId]. */
+    /** Revokes every session belonging to [userId], a user id or an email address (the value the session listing's `user` filter takes). */
     suspend fun revokeUserSessions(userId: String): RevokeUserSessionsResponse =
         RevokeUserSessionsResponse.fromJson(core.json("DELETE", withQuery("/admin/sessions", listOf("user" to userId))))
 

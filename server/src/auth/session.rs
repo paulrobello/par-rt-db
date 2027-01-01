@@ -273,24 +273,29 @@ pub async fn delete_session_by_hash(pool: &PgPool, token_hash: &str) -> Result<u
     Ok(r1.rows_affected() + r2.rows_affected() + r3.rows_affected())
 }
 
-/// Deletes every session for `user_id` (the admin revoke-all path). Idempotent.
+/// Deletes every session for `user` (the admin revoke-all path): a user id or
+/// an email address, matched the way [`list_sessions`] matches its filter, so
+/// an address names every user row carrying it. Idempotent.
 /// Capability-bearing rows are tombstoned rather than deleted (same anchor
 /// rule as `delete_session`).
-pub async fn delete_sessions_for_user(pool: &PgPool, user_id: &str) -> Result<u64, RtDbError> {
+pub async fn delete_sessions_for_user(pool: &PgPool, user: &str) -> Result<u64, RtDbError> {
     let now = now_ms();
     let r1 = sqlx::query(
         "UPDATE rtdb_auth.sessions \
          SET revoked_at = $2 \
-         WHERE user_id = $1 AND revoked_at IS NULL AND revoke_secret_hash IS NOT NULL",
+         WHERE (user_id = $1 OR user_id IN (SELECT id FROM rtdb_auth.users WHERE email = $1)) \
+         AND revoked_at IS NULL AND revoke_secret_hash IS NOT NULL",
     )
-    .bind(user_id)
+    .bind(user)
     .bind(now)
     .execute(pool)
     .await?;
     let r2 = sqlx::query(
-        "DELETE FROM rtdb_auth.sessions WHERE user_id = $1 AND revoke_secret_hash IS NULL",
+        "DELETE FROM rtdb_auth.sessions \
+         WHERE (user_id = $1 OR user_id IN (SELECT id FROM rtdb_auth.users WHERE email = $1)) \
+         AND revoke_secret_hash IS NULL",
     )
-    .bind(user_id)
+    .bind(user)
     .execute(pool)
     .await?;
     Ok(r1.rows_affected() + r2.rows_affected())

@@ -832,9 +832,10 @@ async fn execute_push(
         gate.fence_ddl(&mut tx).await?;
     }
 
-    // Lock order: EXTENSION_LOCK_KEY, then the quiesce key. Database create
-    // takes EXTENSION then BOOTSTRAP and drop takes BOOTSTRAP then the quiesce
-    // key, so the reverse order here closes a cycle.
+    // Lock order: EXTENSION_LOCK_KEY (taken only when an extension has to be
+    // installed), then the quiesce key. Database create takes EXTENSION then
+    // BOOTSTRAP and drop takes BOOTSTRAP then the quiesce key, so the reverse
+    // order here closes a cycle.
     ensure_extensions(&mut tx).await?;
     if let Some(generation) = quiesce_generation {
         crate::txn::lock_quiesce_fenced(&mut tx, db, generation, true).await?;
@@ -845,20 +846,6 @@ async fn execute_push(
                 .await?;
         }
     }
-
-    // Covers databases created before pgvector shipped: ensure the extension is
-    // present the first time a vector-index schema is pushed. No-op if already
-    // installed (Task 1 installs it at database creation). Serialized by
-    // EXTENSION_LOCK_KEY: concurrent IF NOT EXISTS inserts race on
-    // pg_extension_name_index (see db.rs).
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
-        .execute(&mut *tx)
-        .await?;
-    // Same for pg_trgm (FM-30 trigram search): installed at database creation
-    // since 2026-08-15, backfilled here for older databases.
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-        .execute(&mut *tx)
-        .await?;
 
     apply_push_ddl(&mut tx, db, previous.as_ref(), &schema).await?;
 
@@ -998,17 +985,29 @@ async fn disable_unresolved_webhooks(
     Ok(())
 }
 
-/// Holds EXTENSION_LOCK_KEY for the rest of the transaction: concurrent
-/// `IF NOT EXISTS` inserts race on `pg_extension_name_index`.
+/// Installs `vector` and `pg_trgm` when either is missing: both are installed
+/// at database creation, and this backfills databases created before pgvector
+/// (vector indexes) and pg_trgm (FM-30 trigram search) shipped. The install
+/// takes EXTENSION_LOCK_KEY and holds it for the rest of the transaction,
+/// because concurrent `IF NOT EXISTS` inserts race on
+/// `pg_extension_name_index`. Nothing is taken while both are present, so a
+/// push that then waits for a table lock does not hold the key that database
+/// create and every other database's push wait on.
 async fn ensure_extensions(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), RtDbError> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT count(*) = 2 FROM pg_extension WHERE extname IN ('vector', 'pg_trgm')",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if installed {
+        return Ok(());
+    }
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(crate::db::EXTENSION_LOCK_KEY)
         .execute(&mut **tx)
         .await?;
-    // Both are installed at database creation; this backfills databases
-    // created before pgvector (vector indexes) and pg_trgm (FM-30) shipped.
     sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
         .execute(&mut **tx)
         .await?;
@@ -1093,9 +1092,10 @@ impl ImportPush {
     }
 }
 
-/// Plans an import's push. The extensions commit on their own, because holding
-/// EXTENSION_LOCK_KEY while a client streams the body would stall every push
-/// and database create. A gate that refuses DDL now refuses before the body.
+/// Plans an import's push. The extension install, when one is missing,
+/// commits on its own, because holding EXTENSION_LOCK_KEY while a client
+/// streams the body would stall every push and database create. A gate that
+/// refuses DDL now refuses before the body.
 pub(crate) async fn prepare_import_push(
     pool: &PgPool,
     db: &str,
@@ -1159,8 +1159,8 @@ pub async fn push_schema(
 /// is admitted through the schema gate's concurrency cap, defers while a
 /// backup is in flight (a no-op push skips the gate entirely and succeeds
 /// during a backup), and runs under a transaction-scoped `lock_timeout` so a
-/// stuck table lock surfaces as an error instead of holding a pool
-/// connection. Returns whether DDL actually executed.
+/// stuck table lock surfaces as a retryable `409 CONFLICT` instead of holding
+/// a pool connection. Returns whether DDL actually executed.
 ///
 /// Quiesce: a push with anything to apply answers `READ_ONLY` on a quiesced
 /// database; one with nothing to apply succeeds.

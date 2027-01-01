@@ -69,7 +69,8 @@ const BACKUP_DRAIN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// `lock_timeout` pinned inside gated DDL transactions (`SET LOCAL`, so it is
 /// transaction-scoped and pool-safe). Bounds how long one pass may wait on a
 /// table lock — the incident's 125s ALTER wait — after which the client gets
-/// an error and retries instead of the server holding the connection.
+/// a retryable `409 CONFLICT` and retries instead of the server holding the
+/// connection.
 pub const DDL_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Advisory key a running dump holds SHARED (multi-instance only).

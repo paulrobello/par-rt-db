@@ -87,8 +87,9 @@ pub async fn mint_token_with_schema_read(
 /// Longest accepted machine-token name, in characters.
 const MAX_TOKEN_NAME_CHARS: usize = 128;
 
-/// The one validator for token restrictions, shared by `POST /admin/mint-token`
-/// and `PATCH /admin/token/{id}` (IMP-015): `name` is 1..=128 characters with
+/// The one validator for token restrictions, shared by `POST /admin/mint-token`,
+/// `PATCH /admin/token/{id}` and `POST /admin/enrollment-grants` (IMP-015):
+/// `name` is 1..=128 characters with
 /// no control characters (rejected, never truncated), `expires_at` must lie in
 /// the future, and every `tables` entry must be declared in `db`'s pushed
 /// schema. `None` skips the corresponding check, and an empty `tables` slice

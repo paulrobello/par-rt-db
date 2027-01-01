@@ -18,9 +18,13 @@
 //! 4. **Backup-window serialization** — while a backup holds the gate, a
 //!    changed push defers with a retryable 409; an unchanged push still
 //!    succeeds (it never needs DDL admission).
+//! 5. **A blocked push stalls nobody else** — a push waiting for a table
+//!    lock holds no advisory key another database needs: create-db and the
+//!    push of another database answer at once, and the blocked push ends in
+//!    a retryable 409 once its lock wait times out.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::common::{
     TestDb, admin_get, admin_post, connect_and_bootstrap_pooled, spawn_app, test_config, test_hot,
@@ -409,6 +413,277 @@ async fn backup_window_defers_changed_pushes_only() -> anyhow::Result<()> {
     let resp = push_via_api(addr, &db, collision_schema(true)).await;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     Ok(())
+}
+
+/// One admin POST on a client of its own: the status, the body, when it was
+/// sent and when its answer arrived.
+async fn answer_at(
+    addr: std::net::SocketAddr,
+    path: &str,
+    body: Value,
+) -> anyhow::Result<(reqwest::StatusCode, Value, Instant, Instant)> {
+    let sent = Instant::now();
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(150))
+        .build()?
+        .post(format!("http://{addr}{path}"))
+        .header("Authorization", "Bearer test-admin-key")
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let answered = Instant::now();
+    let body: Value = resp.json().await?;
+    Ok((status, body, sent, answered))
+}
+
+/// How many locks `pg_locks` lists for the physical relation `relation`.
+async fn locks_on(probe: &sqlx::PgPool, relation: &str, filter: &str) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM pg_locks WHERE relation = to_regclass($1) AND {filter}"
+    )))
+    .bind(relation)
+    .fetch_one(probe)
+    .await?)
+}
+
+/// Whether the physical relation `relation` exists.
+async fn relation_exists(probe: &sqlx::PgPool, relation: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(relation)
+        .fetch_one(probe)
+        .await?)
+}
+
+/// r4-sql-schema-01: a push waiting for a table lock must not hold the
+/// server-wide extension advisory lock, which create-db and the push of every
+/// other database take as well. A reader holds ACCESS SHARE on `t_holdme` of
+/// `blocked` past the DDL lock timeout, so the changed push waits for the
+/// table and then gives up. create-db and a changed push to another database
+/// answer while that push is still waiting (they used to queue behind it until
+/// it timed out); the push answers a retryable 409 and applies nothing; and the
+/// same push succeeds once the reader is gone.
+#[tokio::test]
+async fn push_waiting_for_a_table_lock_does_not_stall_other_databases() -> anyhow::Result<()> {
+    let config = test_config();
+    let url = config.database_url.clone();
+    // Room for the parked push, create-db and the other push's DDL at once,
+    // beside the committers.
+    let pool = connect_and_bootstrap_pooled(&url, 12).await?;
+    let state = AppState::new(pool, config, test_hot());
+    let addr = spawn_app(state.clone()).await;
+
+    let (blocked, _blocked_guard) = create_collision_db(&state).await;
+    let (other, _other_guard) = create_collision_db(&state).await;
+    let history_before = history_count(addr, &blocked).await;
+    let table = format!("db_{blocked}.t_holdme");
+    let added_index = format!("db_{blocked}.i_holdme_by_score");
+
+    let probe = sqlx::pool::PoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await?;
+    let mut reader = hold_backup_lock(&url, &blocked).await;
+    let push = tokio::spawn({
+        let (schema, db) = (collision_schema(true), blocked.clone());
+        async move {
+            answer_at(
+                addr,
+                "/admin/push-schema",
+                json!({"db": db, "schema": schema}),
+            )
+            .await
+        }
+    });
+
+    // The push must really be parked on the reader's lock, or this test shows
+    // nothing.
+    let parked = crate::common::wait_until(Duration::from_secs(120), || {
+        let (probe, table) = (probe.clone(), table.clone());
+        async move {
+            locks_on(&probe, &table, "NOT granted")
+                .await
+                .is_ok_and(|waiting| waiting > 0)
+        }
+    })
+    .await;
+    assert!(
+        parked,
+        "the push never waited for the reader's lock on {table}"
+    );
+
+    let created = format!("t{}", uuid::Uuid::now_v7().simple());
+    let create_db = tokio::spawn(answer_at(
+        addr,
+        "/admin/create-db",
+        json!({"name": created}),
+    ));
+    let other_push = tokio::spawn({
+        let (schema, db) = (collision_schema(true), other.clone());
+        async move {
+            answer_at(
+                addr,
+                "/admin/push-schema",
+                json!({"db": db, "schema": schema}),
+            )
+            .await
+        }
+    });
+
+    let (x_status, x_body, _x_sent, x_answered) =
+        tokio::time::timeout(Duration::from_secs(180), push)
+            .await
+            .expect("the blocked push answers once its lock wait times out")??;
+    let (c_status, c_body, c_sent, c_answered) =
+        tokio::time::timeout(Duration::from_secs(150), create_db)
+            .await
+            .expect("create-db answers")??;
+    let _created_guard = wrap_test_db(created.clone());
+    let (y_status, y_body, y_sent, y_answered) =
+        tokio::time::timeout(Duration::from_secs(150), other_push)
+            .await
+            .expect("the other database's push answers")??;
+
+    // THE assertion: neither waited for the first database's table lock. The
+    // order is what matters, not the seconds, which only make a failure legible.
+    assert!(
+        c_answered < x_answered && y_answered < x_answered,
+        "create-db answered {:.1} s and the push to {other} {:.1} s after they were sent, \
+         only after the push to {blocked} gave up: {} {}",
+        (c_answered - c_sent).as_secs_f64(),
+        (y_answered - y_sent).as_secs_f64(),
+        x_status,
+        x_body
+    );
+    assert_eq!(c_status, reqwest::StatusCode::OK, "create-db: {c_body}");
+    assert_eq!(
+        y_status,
+        reqwest::StatusCode::OK,
+        "the push to {other}: {y_body}"
+    );
+
+    // The reader still holds the table, so the push ended on its lock timeout.
+    let holding = locks_on(&probe, &table, "granted AND mode = 'AccessShareLock'").await?;
+    assert!(
+        holding > 0,
+        "the reader released {table} before the push answered"
+    );
+    assert_eq!(
+        x_status,
+        reqwest::StatusCode::CONFLICT,
+        "the push: {x_body}"
+    );
+    assert_eq!(x_body["code"], json!("CONFLICT"), "the push: {x_body}");
+    assert_eq!(
+        x_body["message"],
+        json!("database is busy; retry"),
+        "the push: {x_body}"
+    );
+
+    // Nothing of the timed-out push applied.
+    assert!(
+        !relation_exists(&probe, &added_index).await?,
+        "{added_index} exists"
+    );
+    let stored = db::load_schema(&state.pool, &blocked)
+        .await?
+        .expect("the stored schema");
+    assert!(
+        !stored.tables["holdme"].fields.contains_key("score"),
+        "the stored schema carries the new field"
+    );
+    assert_eq!(
+        history_count(addr, &blocked).await,
+        history_before,
+        "a push that gave up captures no schema-history row"
+    );
+
+    // The reader gone, the same push applies.
+    sqlx::query("ROLLBACK")
+        .execute(&mut reader)
+        .await
+        .expect("release the reader");
+    drop(reader);
+    let resp = push_via_api(addr, &blocked, collision_schema(true)).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        relation_exists(&probe, &added_index).await?,
+        "{added_index} was not created"
+    );
+    Ok(())
+}
+
+/// r4-sql-schema-01: with both extensions installed a push takes
+/// `EXTENSION_LOCK_KEY` not at all, so it does not wait behind a session that
+/// holds the key (it used to take it before the quiesce key and hold it to
+/// commit).
+#[tokio::test]
+async fn push_with_extensions_installed_does_not_take_the_extension_lock() -> anyhow::Result<()> {
+    let (admin, pool, name) = extension_fixture().await?;
+    let mut holder = pool.acquire().await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(db::EXTENSION_LOCK_KEY)
+        .execute(&mut *holder)
+        .await?;
+
+    let changed: rtdb_server::schema::SchemaDef = serde_json::from_value(collision_schema(true))?;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        ddl::push_schema(&pool, "exts", changed),
+    )
+    .await;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(db::EXTENSION_LOCK_KEY)
+        .execute(&mut *holder)
+        .await?;
+    drop(holder);
+    drop_gate_database(&admin, pool, &name).await;
+    outcome.expect("the push returns while another session holds EXTENSION_LOCK_KEY")?;
+    Ok(())
+}
+
+/// How many of `vector` and `pg_trgm` the database behind `conn` has.
+async fn installed_extensions(conn: &mut sqlx::PgConnection) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM pg_extension WHERE extname IN ('vector', 'pg_trgm')",
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+/// r4-sql-schema-01: a push takes `EXTENSION_LOCK_KEY` only to install an
+/// extension that is missing. This is that branch, in a Postgres database of
+/// this test's own so the shared extensions are never touched: with both
+/// dropped, as in a deployment that predates them, the push installs both.
+#[tokio::test]
+async fn push_installs_missing_extensions() -> anyhow::Result<()> {
+    let (admin, pool, name) = extension_fixture().await?;
+    let mut conn = pool.acquire().await?;
+    for ext in ["vector", "pg_trgm"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP EXTENSION {ext} CASCADE")))
+            .execute(&mut *conn)
+            .await?;
+    }
+    assert_eq!(installed_extensions(&mut conn).await?, 0);
+    let changed: rtdb_server::schema::SchemaDef = serde_json::from_value(collision_schema(true))?;
+    ddl::push_schema(&pool, "exts", changed).await?;
+    let installed = installed_extensions(&mut conn).await?;
+    drop(conn);
+    drop_gate_database(&admin, pool, &name).await;
+    assert_eq!(installed, 2, "the push installs the missing extensions");
+    Ok(())
+}
+
+/// A Postgres database of this test's own, bootstrapped, holding one tenant
+/// database `exts` with the base schema. Advisory locks are per Postgres
+/// database, so a lock taken here stalls no other test.
+async fn extension_fixture() -> anyhow::Result<(sqlx::PgPool, sqlx::PgPool, String)> {
+    let (admin, pool, name) = gate_database().await;
+    db::bootstrap(&pool).await?;
+    db::create_database(&pool, "exts").await?;
+    let schema: rtdb_server::schema::SchemaDef = serde_json::from_value(collision_schema(false))?;
+    ddl::push_schema(&pool, "exts", schema).await?;
+    Ok((admin, pool, name))
 }
 
 // ---- the backup window and DDL exclude each other across replicas ----

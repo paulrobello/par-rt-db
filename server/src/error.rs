@@ -414,6 +414,15 @@ impl From<sqlx::Error> for RtDbError {
         {
             return Self::bad_request("value out of range");
         }
+        // A gated DDL transaction pins `lock_timeout`: 55P03 means another
+        // session held a table or advisory lock for that long (a reader, a
+        // dump), which is a state to retry, not a server fault.
+        if let Some(db) = err.as_database_error()
+            && db.code().as_deref() == Some("55P03")
+        {
+            tracing::warn!(error = %err, "lock wait timed out; responding CONFLICT");
+            return Self::conflict("database is busy; retry");
+        }
         if matches!(err, sqlx::Error::PoolTimedOut) {
             // Fast-fail the acquire timeout as a distinct capacity code
             // instead of the generic Internal catch-all below: clients can
@@ -742,6 +751,19 @@ mod tests {
             assert_eq!(mapped.message, "internal error", "sqlstate {code}");
         }
         assert_eq!(from_sqlstate("23505").code, ErrorCode::Conflict);
+    }
+
+    // r4-sql-schema-01: a gated DDL transaction pins `lock_timeout`, so a
+    // push blocked by another session's table lock ends in 55P03. Another
+    // session is holding the table, which is a retryable state — the answer
+    // the bounded quiesce waits already give — not a server fault. It used to
+    // land in the catch-all as 500 INTERNAL.
+    #[test]
+    fn lock_timeout_sqlstate_maps_to_conflict_409() {
+        let mapped = from_sqlstate("55P03");
+        assert_eq!(mapped.code, ErrorCode::Conflict);
+        assert_eq!(mapped.status(), StatusCode::CONFLICT);
+        assert_eq!(mapped.message, "database is busy; retry");
     }
 
     // RT-016: a NUL in a bound string (text → 22021, jsonb → 22P05) is the
