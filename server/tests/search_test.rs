@@ -1489,6 +1489,43 @@ async fn snippet_composes_with_filter() {
     }
 }
 
+// The snippet is markup a client renders as HTML, so the document text in it
+// arrives HTML-escaped: a stored tag or ampersand cannot pass for the
+// server's own `<mark>` tags (r4-sql-schema-02).
+#[tokio::test]
+async fn snippet_escapes_document_text() {
+    let state = test_state().await;
+    let (db, schema) = fresh_search_db(&state).await;
+    let pool = &state.pool;
+    insert_note(
+        pool,
+        &db,
+        &schema,
+        "plain title",
+        "<img src=x onerror=alert(1)> & quarterly",
+    )
+    .await;
+
+    let q: Query = serde_json::from_value(serde_json::json!({
+        "table": "notes",
+        "search": {"index": "search_content", "query": "quarterly", "snippet": true}
+    }))
+    .expect("snippet query");
+    let res = execute_query(pool, &db, &schema, &q, &PrincipalCtx::bypass(), false)
+        .await
+        .expect("snippet search");
+    match res {
+        QueryResult::Docs(docs) => {
+            assert_eq!(docs.len(), 1);
+            assert_eq!(
+                docs[0]["_searchSnippet"],
+                "plain title &lt;img src=x onerror=alert(1)&gt; &amp; <mark>quarterly</mark>"
+            );
+        }
+        other => panic!("expected Docs variant, got {other:?}"),
+    }
+}
+
 // snippet + trgm mode is rejected up front — trgm matches substrings, so
 // there is no tsquery tree to highlight.
 #[tokio::test]

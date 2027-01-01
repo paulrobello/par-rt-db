@@ -157,6 +157,25 @@ func TestSearchSnippet(t *testing.T) {
 	}
 }
 
+// The snippet is markup a client renders as HTML, so the stored words in it
+// arrive HTML-escaped — only the engine's own <mark> tags stay raw.
+func TestSearchSnippetEscapesDocumentText(t *testing.T) {
+	s := searchStore(t)
+	seedRow(t, s, "items", 400, docObj("name", "<img src=x onerror=alert(1)> & quarterly report", "status", "todo", "order", int64(4)))
+	mark := true
+	v := mustEval(t, s, wire.Query{Table: "items", Search: &wire.SearchQuery{
+		Index: "by_content", Query: "quarterly", Snippet: &mark,
+	}})
+	arr := v.(wire.Array)
+	if len(arr) != 1 {
+		t.Fatalf("want 1 hit, got %v", arr)
+	}
+	doc := arr[0].(wire.Object)
+	if sn, ok := doc["_searchSnippet"].(wire.String); !ok || string(sn) != "&lt;img src=x onerror=alert(1)&gt; &amp; <mark>quarterly</mark> report" {
+		t.Fatalf("snippet: %v", doc["_searchSnippet"])
+	}
+}
+
 func TestSearchTrgmModeRejectedWhenNotDeclared(t *testing.T) {
 	// FM-30: an index without trgm: true rejects mode: "trgm" as BAD_REQUEST
 	// naming the missing declaration (mirrors rust

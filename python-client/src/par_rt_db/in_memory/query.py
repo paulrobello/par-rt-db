@@ -10,6 +10,7 @@ mirroring the server's single ``execute_query`` tail."""
 
 from __future__ import annotations
 
+import html
 import json
 import math
 from collections.abc import Callable, Mapping
@@ -1050,11 +1051,21 @@ def _websearch_snippet(parsed: _Websearch, words: list[str]) -> str:
     ``ts_headline`` ``MaxWords`` bound) starting at the first matched word,
     with every positive-unit word wrapped in ``<mark>...</mark>`` — phrases
     render as adjacent per-word marks, like the server. Excluded words are
-    not marked (the headline renders the positive tree only)."""
+    not marked (the headline renders the positive tree only). Each stored
+    word is HTML-escaped like the server's headline source, so only these
+    ``<mark>`` tags are raw markup."""
     mark = _positive_lexemes(parsed)
     start = next((i for i, w in enumerate(words) if w.lower() in mark), 0)
     window = words[start : start + _WEBSEARCH_SNIPPET_MAX_WORDS]
-    return " ".join(f"<mark>{w}</mark>" if w.lower() in mark else w for w in window)
+    return " ".join(_snippet_word(w, w.lower() in mark) for w in window)
+
+
+def _snippet_word(word: str, matched: bool) -> str:
+    """One word of the ``_searchSnippet`` excerpt: HTML-escaped like the server's
+    headline source (``&``, ``<`` and ``>`` as entities), wrapped in ``<mark>``
+    when it is a match."""
+    escaped = html.escape(word, quote=False)
+    return f"<mark>{escaped}</mark>" if matched else escaped
 
 
 class _QueryEngine(_Core):

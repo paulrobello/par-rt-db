@@ -1419,6 +1419,22 @@ def test_search_snippet_returns_highlighted_fragment() -> None:
     assert "_searchSnippet" not in plain[0]
 
 
+def test_search_snippet_escapes_document_text() -> None:
+    # The snippet is markup a client renders as HTML: the stored words in it
+    # arrive HTML-escaped, so a stored tag cannot pass for the engine's own
+    # <mark> tags. The excerpt starts at the match, so the tag follows it.
+    c = _new_search_client()
+    _seed_note(
+        c, title="quarterly report", body="<img src=x onerror=alert(1)> & done", status="open"
+    )
+
+    docs = c.run_query(TableQuery("notes").search("search_all", "quarterly", snippet=True).build())
+    assert len(docs) == 1
+    assert docs[0]["_searchSnippet"] == (
+        "<mark>quarterly</mark> report &lt;img src=x onerror=alert(1)&gt; &amp; done"
+    )
+
+
 def test_search_snippet_caps_at_35_words() -> None:
     # A long match deep in the text still yields a bounded excerpt that
     # contains the marked term (the MaxWords=35 stand-in).

@@ -198,12 +198,22 @@ pub(super) fn search_field_texts(doc: &Value, index_fields: &[String]) -> Vec<St
         .collect()
 }
 
+/// `&`, `<` and `>` of one snippet word as HTML entities — the three
+/// replacements the server's `snippet_column` applies to each source column.
+fn html_escape(word: &str) -> String {
+    word.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Attaches the harness's `_searchSnippet` approximation (FM-31) to every
 /// hit: a plain excerpt of at most 35 words over the index's fields (joined
 /// like the server's `concat_ws(' ', …)` headline source), with every word
 /// containing a matched term wrapped in `<mark>…</mark>` (the server's
-/// ts_headline StartSel/StopSel; MaxWords=35). The excerpt window is centered
-/// on the first matched word so it shows why the doc is a hit.
+/// ts_headline StartSel/StopSel; MaxWords=35). Each stored word is
+/// HTML-escaped like the server's headline source, so only these `<mark>`
+/// tags are raw markup. The excerpt window is centered on the first matched
+/// word so it shows why the doc is a hit.
 pub(super) fn attach_search_snippets(
     rows: &mut [Value],
     index_fields: &[String],
@@ -229,10 +239,11 @@ pub(super) fn attach_search_snippets(
         let snippet = words[start..end]
             .iter()
             .map(|w| {
+                let escaped = html_escape(w);
                 if marked(w) {
-                    format!("<mark>{w}</mark>")
+                    format!("<mark>{escaped}</mark>")
                 } else {
-                    (*w).to_string()
+                    escaped
                 }
             })
             .collect::<Vec<_>>()

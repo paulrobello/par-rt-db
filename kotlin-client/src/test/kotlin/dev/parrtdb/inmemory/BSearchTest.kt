@@ -49,6 +49,18 @@ class BSearchTest {
     }
 
     @Test
+    fun snippetEscapesDocumentText() {
+        // The snippet is markup a client renders as HTML: stored words arrive
+        // HTML-escaped, only the engine's own <mark> tags stay raw.
+        val s = BSupport.store()
+        put(s, "items", "s4", 400, """{"name":"<img src=x onerror=alert(1)> & quarterly report","status":"t","score":1,"big":"1"}""")
+        val r = search(s, "quarterly", snippet = true) as JsonArray
+        assertEquals(1, r.size)
+        val doc = r[0] as JsonObject
+        assertEquals("&lt;img src=x onerror=alert(1)&gt; &amp; <mark>quarterly</mark> report", (doc["_searchSnippet"] as JsonPrimitive).content)
+    }
+
+    @Test
     fun trgmRanksBySimilarity() {
         val s = seeded()
         // "alpha" is 5/21 of "alpha document here" and 5/16 of "beta paper alpha": shorter text ranks first.
