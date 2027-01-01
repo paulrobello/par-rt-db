@@ -276,8 +276,9 @@ pub struct Committers {
     /// 0 = idle reclamation off (default, preserves today's behavior — a db's
     /// tasks live for the process once spawned). When non-zero, a background
     /// sweep retires per-db committers whose last client activity is older than
-    /// this and which hold no live subscriptions and no pending or running job
-    /// or workflow run (ARC-102 step 4). See `reclaim_idle_once` / `spawn_idle_reclaimer`.
+    /// this and which hold no live subscriptions, no pending or running job or
+    /// workflow run (ARC-102 step 4), and no expired row of a ttl table. See
+    /// `reclaim_idle_once` / `spawn_idle_reclaimer`.
     idle_threshold: std::time::Duration,
     /// This process's replica id, used to tag cross-instance NOTIFY payloads so
     /// a receiving instance can skip its own notifications (ENH-022 Stage 2).
@@ -299,6 +300,14 @@ pub struct Committers {
     /// `crate::schema_gate`.
     schema_gate: Arc<crate::schema_gate::SchemaGate>,
     channels: ChannelRegistry,
+    /// Taken by every path that spawns a committer or removes an entry
+    /// (`channel_for`'s miss path, `drop_db`), so two callers cannot spawn one
+    /// database and a removal cannot interleave with a spawn. It is held
+    /// across the ownership-lease connect, a Postgres connect that can wait
+    /// out its 5 s limit, so it is always taken BEFORE the registry lock in
+    /// `channels` and never while that lock is held: lookups of every other
+    /// database must not wait for it.
+    spawn_lock: Arc<tokio::sync::Mutex<()>>,
     quiesce_leases: Arc<Mutex<HashMap<String, sqlx::PgConnection>>>,
 }
 
@@ -395,6 +404,7 @@ impl Committers {
             forwarder: cfg.forwarder,
             schema_gate: cfg.schema_gate,
             channels,
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             quiesce_leases: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -427,7 +437,14 @@ impl Committers {
     /// `Shutdown` runs inside the committer's serialized turn behind any
     /// queued work, and no new requests can reach the retiring tasks once the
     /// map entry is gone.
+    ///
+    /// Lock order: the spawn lock first, then the registry lock, as everywhere.
+    /// A spawn of `db` that is still opening its lease connection has the
+    /// spawn lock, so it finishes first and the removal below retires its
+    /// entry too, instead of leaving a committer for a database that no
+    /// longer exists.
     pub async fn drop_db(&self, db: &str) {
+        let _spawn_guard = self.spawn_lock.lock().await;
         if let Some(entry) = self.channels.remove(db).await {
             let _ = entry.sender.try_send(CommitterRequest::Shutdown);
         }
@@ -479,7 +496,7 @@ impl Committers {
     ///
     /// ENH-022 Stage 4c: under multi-instance, a WRITE arm that lands on a
     /// SHADOW (non-owner) committer is forwarded to the lease owner over
-    /// NOTIFY (`forward_or_takeover`) instead of replying CONFLICT; only the
+    /// NOTIFY (`forward_or_takeover`) instead of refusing it; only the
     /// owner executes, and its outcome travels back to this replica's caller.
     /// Read arms and single-instance submits are unchanged.
     ///
@@ -619,7 +636,7 @@ impl Committers {
     /// reply (owner dead, or notify failed) attempt the lease takeover —
     /// `channel_for(db, true)` retires the shadow and respawns with an
     /// acquire attempt; if another replica still owns, the respawn is a
-    /// shadow whose write arm replies CONFLICT (the `run_committer`
+    /// shadow whose write arm replies OVERLOADED (the `run_committer`
     /// backstop), which is the honest answer: retry reaches the new owner.
     async fn forward_or_takeover(
         &self,
@@ -645,7 +662,7 @@ impl Committers {
         let Some(write) = forward_write_of(&req) else {
             // Fire-and-forget write arm reaching a shadow — only possible
             // when a poller raced the takeover. Submit locally; the shadow's
-            // CONFLICT backstop (`run_committer`) answers it.
+            // OVERLOADED backstop (`run_committer`) answers it.
             return self.submit_owned(db, req).await;
         };
         match forwarder.forward(db, write).await {
@@ -677,11 +694,11 @@ impl Committers {
     /// The takeover half of the Stage 4c failover path: retire any shadow and
     /// respawn with a lease attempt (`channel_for(db, true)`), then submit the
     /// original request. Owner acquired → the write executes locally; lease
-    /// still held elsewhere → the respawned shadow replies CONFLICT.
+    /// still held elsewhere → the respawned shadow replies OVERLOADED.
     async fn takeover_submit(&self, db: &str, req: CommitterRequest) -> Result<(), RtDbError> {
         // ARC-001: `channel_for(upgrade)` can fail (drain deadline exceeded
         // while the retiring shadow exits, or the db disappeared). Replying
-        // with the ownership CONFLICT here — instead of dropping `req` —
+        // with that error here — instead of dropping `req` —
         // guarantees every reply-carrying write arm gets an answer; a dropped
         // oneshot surfaces to the caller as a generic internal error and the
         // honest "lease is contested, retry" answer is lost.
@@ -1104,7 +1121,7 @@ struct CommitterCtx {
     /// when `multi_instance` is true.
     instance_id: String,
     /// ENH-022 Stage 4: false on a SHADOW committer (a non-owner replica's
-    /// read-only stand-in). Every write arm rejects with CONFLICT; the
+    /// read-only stand-in). Every write arm rejects with OVERLOADED; the
     /// ownership upgrade (the failover path) happens in `submit` before a
     /// write ever reaches a shadow.
     pub owns_writes: bool,
@@ -1171,13 +1188,13 @@ async fn run_committer(ctx: CommitterCtx, mut rx: mpsc::Receiver<CommitterReques
         // ENH-022 Stage 4: a SHADOW committer (non-owner replica) serves read
         // arms only — a write arm reaching here lost the ownership-upgrade
         // race in `submit` (another replica holds the lease), so it replies
-        // CONFLICT instead of writing.
+        // OVERLOADED instead of writing.
         if !ctx.owns_writes && request_needs_write(&req) {
             reply_ownership_conflict(&ctx, req).await;
             continue;
         }
         // ARC-001: verify the write lease before any write turn; on a lost
-        // lease `verify_write_lease_and_demote` answers CONFLICT to this
+        // lease `verify_write_lease_and_demote` answers OVERLOADED to this
         // request and everything queued behind it and returns `Lost`, which
         // shuts the committer down so the next submit re-acquires (or
         // demotes to a shadow). See `lease.rs` for the full contract.

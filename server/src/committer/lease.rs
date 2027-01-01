@@ -1,5 +1,5 @@
 //! Per-database write-ownership lease (ENH-022 Stage 4): the advisory-lock
-//! key, the lease acquisition, and the CONFLICT reply a SHADOW committer gives
+//! key, the lease acquisition, and the OVERLOADED reply a SHADOW committer gives
 //! a write it must not execute.
 
 use super::arms::recheck::{release_job, release_run};
@@ -8,7 +8,7 @@ use super::*;
 /// Stable advisory-lock key for `db`'s ownership lease (ENH-022 Stage 4,
 /// option A1 of docs/superpowers/specs/2026-08-22-multi-instance-stage4-design.md):
 /// the first 8 bytes of the db name's SHA-256, read as an i64.
-/// The fixed substring every ownership-conflict CONFLICT carries. ARC-009:
+/// The fixed substring every lease-contested OVERLOADED answer carries. ARC-009:
 /// producer (`acquire_ownership_lease`, `reply_ownership_conflict`) and
 /// consumer (`forward::is_shadow_ownership_conflict`) both interpolate this
 /// constant, so the wording can no longer drift — previously `forward.rs`
@@ -45,7 +45,7 @@ pub(in crate::committer) async fn lease_is_held(
 /// releases the lock — the next replica's acquire is the failover. Unbounded
 /// idle/lifetime keep the locked connection alive for as long as the pool
 /// lives; eviction/drop-db drops it, closing the session and releasing the
-/// lease. Returns `CONFLICT` when another replica holds the lease.
+/// lease. Returns `OVERLOADED` when another replica holds the lease.
 ///
 /// Connection cost (ARC-309): the pool is separate from the shared pool, so
 /// each owned database adds exactly one Postgres connection to the replica,
@@ -61,7 +61,7 @@ pub(in crate::committer) async fn lease_is_held(
 /// Fencing is therefore applied at TWO points, both cheap:
 /// 1. Right after the pool acquire inside this function (fresh acquisition):
 ///    `pg_try_advisory_lock` is taken explicitly; `false` => another replica
-///    owns the lease => `CONFLICT`.
+///    owns the lease => `OVERLOADED`.
 /// 2. [`verify_lease`] at the start of every write turn: confirms the lease
 ///    backend STILL holds the lock. A lost lock (backend replaced, operator
 ///    `pg_advisory_unlock_all`) flips the `lease_lost` flag and demotes the
@@ -104,12 +104,11 @@ pub(in crate::committer) async fn acquire_ownership_lease(
     let mut conn = match lease.acquire().await {
         Ok(conn) => conn,
         Err(err) => {
-            // ARC-001: a failed acquire here means the advisory lock is held
-            // by SOMEONE (another replica). Probe pg_locks to decide: if the
-            // lock is taken, the correct answer to the caller is CONFLICT
-            // (the lease is contested), not an internal error — the
-            // shadow/takeover machinery relies on CONFLICT to retry or
-            // demote.
+            // A failed acquire has two readings: another replica holds the
+            // advisory lock, or the connection itself failed. Probe pg_locks
+            // to decide. If the lock is taken, the answer is the lease-contested
+            // OVERLOADED, not an internal error — the shadow/takeover
+            // machinery relies on it to retry or demote.
             let held = lease_is_held(pool, key).await.unwrap_or(true);
             tracing::error!(
                 db,
@@ -127,7 +126,13 @@ pub(in crate::committer) async fn acquire_ownership_lease(
                     ),
                 ));
             }
-            return Err(RtDbError::internal(
+            // Nobody else holds the lease, so the connection itself failed:
+            // the acquire timed out or Postgres refused the connect. That is
+            // the server's backing Postgres being out of reach or out of
+            // connections, the fault `From<sqlx::Error>` answers OVERLOADED
+            // for a shared-pool acquire — not a server bug, so not INTERNAL.
+            return Err(RtDbError::new(
+                crate::error::ErrorCode::Overloaded,
                 "failed to establish ownership lease connection",
             ));
         }
@@ -283,7 +288,7 @@ pub(in crate::committer) enum LeaseVerification {
     /// normal dispatch by `run_committer`.
     Held(Box<CommitterRequest>),
     /// The lease is lost: this request and everything queued behind it were
-    /// answered CONFLICT and the committer task must shut itself down so the
+    /// answered OVERLOADED and the committer task must shut itself down so the
     /// supervisor clears the entry and the next submit re-acquires (or
     /// demotes to a shadow).
     Lost,
@@ -295,8 +300,8 @@ pub(in crate::committer) enum LeaseVerification {
 /// a still-alive backend whose lock was taken away (e.g.
 /// `pg_advisory_unlock_all`), as well as first-turn detection when the
 /// flag was set by a concurrent arm. Fail closed: a verification error counts
-/// as lost. On a lost lease the write replies CONFLICT (shadow behavior),
-/// everything already queued behind it is drained and answered CONFLICT too,
+/// as lost. On a lost lease the write replies OVERLOADED (shadow behavior),
+/// everything already queued behind it is drained and answered OVERLOADED too,
 /// and [`LeaseVerification::Lost`] tells the caller to shut the task down so
 /// the supervisor clears the entry; the next submit respawns via
 /// `channel_for`, which re-acquires the lease (or becomes a shadow).
@@ -348,7 +353,7 @@ pub(in crate::committer) async fn verify_write_lease_and_demote(
     }
     reply_ownership_conflict(ctx, req).await;
     // ARC-001: drain anything already queued behind this request and answer
-    // CONFLICT, otherwise those oneshot reply channels would be dropped
+    // OVERLOADED, otherwise those oneshot reply channels would be dropped
     // silently when this task exits (surfacing as a generic "task dropped the
     // reply" error instead of the honest lease-conflict retry signal).
     // Close first: a send arriving after the close fails and hands the request

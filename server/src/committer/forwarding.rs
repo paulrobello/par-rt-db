@@ -23,7 +23,7 @@ pub(in crate::committer) fn mint_forward_idempotency_key(req: &mut CommitterRequ
 /// The forwardable projection of a write arm (Stage 4c): every reply-carrying
 /// write arm has a `ForwardWrite` variant; fire-and-forget arms (scheduler,
 /// reaper, workflow) return `None` — they originate only from an owner's own
-/// pollers and keep the `run_committer` CONFLICT backstop.
+/// pollers and keep the `run_committer` OVERLOADED backstop.
 pub(in crate::committer) fn forward_write_of(
     req: &CommitterRequest,
 ) -> Option<crate::forward::ForwardWrite> {
