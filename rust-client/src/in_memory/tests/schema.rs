@@ -468,3 +468,56 @@ fn push_schema_rechecks_authorize_when_indexes_change() {
     c.push_schema(&indexed).unwrap();
     c.push_schema(&more).unwrap();
 }
+
+/// A schema whose one table `t` has `indexed` string fields `f0..` covered by
+/// non-unique btree indexes of at most 31 fields, the vector field `v`, the
+/// `extra` indexes and soft delete as given.
+fn wide_table(indexed: usize, soft_delete: bool, extra: Vec<serde_json::Value>) -> SchemaDef {
+    let names: Vec<String> = (0..indexed).map(|i| format!("f{i}")).collect();
+    let mut fields = serde_json::Map::new();
+    for name in &names {
+        fields.insert(name.clone(), json!({"type": "string"}));
+    }
+    fields.insert("v".to_string(), json!({"type": "vector", "dimensions": 2}));
+    let mut indexes = Vec::new();
+    for (i, chunk) in names.chunks(31).enumerate() {
+        indexes.push(json!({"name": format!("by{i}"), "fields": chunk}));
+    }
+    indexes.extend(extra);
+    let mut table = json!({"fields": fields, "indexes": indexes});
+    if soft_delete {
+        table["softDelete"] = json!(true);
+    }
+    serde_json::from_value(json!({"tables": {"t": table}})).expect("schema json")
+}
+
+/// r4-sql-schema-04: Postgres refuses a table past 1600 columns at
+/// `CREATE TABLE`, so the push refuses the schema first — the four fixed
+/// columns, one per indexed field, one generated column per search or vector
+/// index, and `deleted_at` under soft delete.
+#[test]
+fn push_schema_rejects_a_table_past_the_column_limit() {
+    let push = |schema: &SchemaDef| {
+        InMemoryRtDbClient::new(InMemoryRtDbClientOptions::default()).push_schema(schema)
+    };
+    // 4 fixed + 1596 indexed = 1600: the widest table Postgres takes.
+    push(&wide_table(1596, false, vec![])).expect("at the limit");
+    // `deleted_at` is a column too.
+    push(&wide_table(1595, true, vec![])).expect("at the limit with soft delete");
+
+    let over = |schema: SchemaDef, columns: usize| {
+        let err = push(&schema).unwrap_err();
+        assert!(matches!(err.code, ErrorCode::SchemaViolation), "got: {err}");
+        assert_eq!(
+            err.message,
+            format!("table 't': at most 1600 columns (counted {columns})")
+        );
+    };
+    over(wide_table(1597, false, vec![]), 1601);
+    over(wide_table(1596, true, vec![]), 1601);
+    // Each search index's tsvector column and each vector index's column count.
+    let search = json!({"name": "s", "fields": ["f0"], "search": true});
+    let vector = json!({"name": "by_v", "fields": ["v"], "vector": {"dimensions": 2}});
+    over(wide_table(1596, false, vec![search]), 1601);
+    over(wide_table(1596, false, vec![vector]), 1601);
+}

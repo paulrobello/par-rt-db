@@ -25,6 +25,7 @@ use super::value::{
 
 const MAX_VECTOR_INDEX_DIMENSIONS: u32 = 2000;
 const MAX_INDEX_COLUMNS: usize = 32;
+const MAX_TABLE_COLUMNS: usize = 1600;
 
 pub(crate) fn is_valid_identifier(s: &str, max_len: usize) -> bool {
     if s.is_empty() || s.len() > max_len {
@@ -106,6 +107,28 @@ fn validate_field_type(ty: &FieldType) -> Result<(), RtDbError> {
     }
 }
 
+/// Postgres refuses a table with more than [`MAX_TABLE_COLUMNS`] columns at
+/// `CREATE TABLE`, which would leave the push answering `INTERNAL`: the
+/// schema is refused here instead. Counted as `ddl::create_table_ddl` and the
+/// per-index DDL build them — the four fixed columns, `deleted_at` under soft
+/// delete, one typed column per indexed field, one generated tsvector column
+/// per search index and one vector column per vector index.
+fn validate_column_count(table: &TableDef, table_name: &str) -> Result<(), RtDbError> {
+    let generated = table
+        .indexes
+        .iter()
+        .filter(|index| index.search || index.vector.is_some())
+        .count();
+    let columns =
+        4 + usize::from(table.soft_delete) + crate::ddl::indexed_fields(table).len() + generated;
+    if columns > MAX_TABLE_COLUMNS {
+        return Err(RtDbError::schema(format!(
+            "table '{table_name}': at most {MAX_TABLE_COLUMNS} columns (counted {columns})"
+        )));
+    }
+    Ok(())
+}
+
 /// `TableDef`/`SchemaDef` are now `par_rt_db_core::schema` types (ARC-004), so
 /// these validation methods -- server-specific, not shared with the Rust
 /// client's in-memory engine -- move from inherent `impl`s (the orphan rule
@@ -143,6 +166,7 @@ impl TableDefExt for TableDef {
             validate_filter_expr_fields(authorize, self, true, false)?;
         }
         self.validate_indexes(table_name)?;
+        validate_column_count(self, table_name)?;
         self.validate_ttl()?;
         self.validate_updated_at()?;
         self.validate_auto_increment()?;
@@ -926,6 +950,64 @@ mod tests {
     #[test]
     fn trgm_search_index_field_limit() {
         assert_field_limit(json!({"search": true, "trgm": true}), 32);
+    }
+
+    /// Validates a table of `indexed` string fields `f0..`, covered by
+    /// non-unique btree indexes of at most 31 fields, the vector field `v`,
+    /// the `extra` indexes and soft delete as given.
+    fn wide_table(indexed: usize, soft_delete: bool, extra: Vec<Value>) -> Result<(), RtDbError> {
+        let mut fields = serde_json::Map::new();
+        let mut names = Vec::with_capacity(indexed);
+        for i in 0..indexed {
+            let name = format!("f{i}");
+            fields.insert(name.clone(), json!({"type": "string"}));
+            names.push(name);
+        }
+        fields.insert("v".to_string(), json!({"type": "vector", "dimensions": 2}));
+        let mut indexes = Vec::new();
+        for (i, chunk) in names.chunks(31).enumerate() {
+            indexes.push(json!({"name": format!("by{i}"), "fields": chunk}));
+        }
+        indexes.extend(extra);
+        let mut table = json!({"fields": fields, "indexes": indexes});
+        if soft_delete {
+            table["softDelete"] = json!(true);
+        }
+        let schema: SchemaDef =
+            serde_json::from_value(json!({"tables": {"t": table}})).expect("schema parses");
+        schema.validate()
+    }
+
+    // Postgres refuses a table past 1600 columns at `CREATE TABLE` (the push
+    // would answer INTERNAL), so the schema is refused here first: the four
+    // fixed columns, one per indexed field, one generated column per search
+    // or vector index, and `deleted_at` under soft delete.
+    #[test]
+    fn table_column_limit() {
+        let over = |indexed, soft_delete, extra, columns| {
+            let err = wide_table(indexed, soft_delete, extra).expect_err("over the limit");
+            assert_eq!(err.code, crate::error::ErrorCode::SchemaViolation);
+            assert_eq!(
+                err.message,
+                format!("table 't': at most 1600 columns (counted {columns})")
+            );
+        };
+        // 4 fixed + 1596 indexed = 1600: the widest table Postgres takes.
+        assert!(wide_table(1596, false, vec![]).is_ok());
+        over(1597, false, vec![], 1601);
+        // `deleted_at` is a column too.
+        assert!(wide_table(1595, true, vec![]).is_ok());
+        over(1596, true, vec![], 1601);
+        // So is each search index's tsvector column, over a field that is
+        // already counted.
+        let search = json!({"name": "s", "fields": ["f0"], "search": true});
+        assert!(wide_table(1595, false, vec![search.clone()]).is_ok());
+        over(1596, false, vec![search.clone()], 1601);
+        // And each vector index's column: its vector field is not an
+        // indexed field, so only the generated column counts.
+        let vector = json!({"name": "by_v", "fields": ["v"], "vector": {"dimensions": 2}});
+        assert!(wide_table(1595, false, vec![vector.clone()]).is_ok());
+        over(1596, true, vec![search, vector], 1603);
     }
 
     #[test]

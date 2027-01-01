@@ -178,6 +178,32 @@ func grandfatherTrgm(old: SchemaDef?, next: inout SchemaDef) {
 
 // MARK: - Push-time validation
 
+/// Server `validate_column_count`: Postgres takes at most 1600 table columns —
+/// the four fixed ones, `deleted_at` under soft delete, one per indexed field
+/// (a vector index's filter fields) and one generated column per search or
+/// vector index.
+private func validateColumnCount(_ table: TableDef, _ tableName: String) throws {
+    var indexedFields = Set<String>()
+    var generated = 0
+    for index in table.indexes ?? [] {
+        if let vector = index.vector {
+            indexedFields.formUnion(vector.filterFields)
+        } else {
+            indexedFields.formUnion(index.fields)
+        }
+        if index.search || index.vector != nil {
+            generated += 1
+        }
+    }
+    let columns = 4 + (table.softDelete ? 1 : 0) + indexedFields.count + generated
+    if columns > 1600 {
+        throw RtDbError(
+            code: .schemaViolation,
+            message: "table '\(tableName)': at most 1600 columns (counted \(columns))"
+        )
+    }
+}
+
 // swiftlint:disable cyclomatic_complexity function_body_length
 /// Push-time schema validation — the TTL, updatedAtField, autoIncrementField,
 /// and index-field rules of server `schema::validate` (migrate.ts
@@ -188,6 +214,7 @@ func grandfatherTrgm(old: SchemaDef?, next: inout SchemaDef) {
 /// `autoIncrementField` must name a declared `int64` field differing from
 /// both, and per-field write `constraints` must sit on declared fields of
 /// the right type with compiling patterns (server `validate_constraints`).
+/// A table may not hold more than 1600 columns (`validateColumnCount`).
 /// Deliberately a subset — identifier formats and `defaults` shapes stay
 /// server-side (`onDelete` has its own `validateOnDelete` pass).
 public func validateSchema(_ schema: SchemaDef) throws {
@@ -275,6 +302,7 @@ public func validateSchema(_ schema: SchemaDef) throws {
                 }
             }
         }
+        try validateColumnCount(table, tableName)
         if let ttl = table.ttl {
             guard let fieldType = table.fields[ttl.field] else {
                 throw RtDbError(

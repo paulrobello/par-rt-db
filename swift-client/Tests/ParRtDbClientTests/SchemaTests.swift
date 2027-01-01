@@ -822,3 +822,68 @@ struct SchemaPushAuthorizeTests {
         try rejectUnfitAuthorize(indexed, more)
     }
 }
+
+// MARK: - Table column limit
+
+struct SchemaTableColumnLimitTests {
+    /// The JSON of a table with `indexed` string fields `f0..` covered by
+    /// non-unique btree indexes of at most 31 fields, the vector field `v`,
+    /// the `extra` indexes and soft delete as given.
+    private func wideTable(indexed: Int, softDelete: Bool, extra: [String] = []) -> String {
+        var names: [String] = []
+        var fields: [String] = []
+        for idx in 0 ..< indexed {
+            names.append("f\(idx)")
+            fields.append("{\"f\(idx)\":{\"type\":\"string\"}}")
+        }
+        fields.append("\"v\":{\"type\":\"vector\",\"dimensions\":2}")
+        var indexes: [String] = []
+        var start = 0
+        while start < names.count {
+            let end = min(start + 31, names.count)
+            let quoted = names[start ..< end].map { "\"\($0)\"" }.joined(separator: ",")
+            indexes.append("{\"name\":\"by\(indexes.count)\",\"fields\":[\(quoted)]}")
+            start = end
+        }
+        indexes.append(contentsOf: extra)
+        let soft = softDelete ? ",\"softDelete\":true" : ""
+        let fieldsJson = fields.joined(separator: ",")
+        let indexesJson = indexes.joined(separator: ",")
+        return "{\"fields\":{\(fieldsJson)},\"indexes\":[\(indexesJson)]\(soft)}"
+    }
+
+    private func validate(_ table: String) throws {
+        let schema = try decodeStruct(SchemaDef.self, "{\"tables\":{\"t\":" + table + "}}")
+        try validateSchema(schema)
+    }
+
+    /// Postgres refuses a table past 1600 columns at CREATE TABLE, so the push
+    /// refuses the schema first: the four fixed columns, one per indexed field,
+    /// one generated column per search or vector index, and `deleted_at` under
+    /// soft delete.
+    @Test func takesExactly1600Columns() throws {
+        // 4 fixed + 1596 indexed = 1600, and `deleted_at` is a column too.
+        try validate(wideTable(indexed: 1596, softDelete: false))
+        try validate(wideTable(indexed: 1595, softDelete: true))
+    }
+
+    @Test func refusesPast1600Columns() throws {
+        let search = "{\"name\":\"s\",\"fields\":[\"f0\"],\"search\":true}"
+        let vector = "{\"name\":\"by_v\",\"fields\":[\"v\"],\"vector\":{\"dimensions\":2}}"
+        let cases = [
+            (wideTable(indexed: 1597, softDelete: false), 1601),
+            (wideTable(indexed: 1596, softDelete: true), 1601),
+            (wideTable(indexed: 1596, softDelete: false, extra: [search]), 1601),
+            (wideTable(indexed: 1596, softDelete: false, extra: [vector]), 1601)
+        ]
+        for (table, columns) in cases {
+            do {
+                try validate(table)
+                Issue.record("a table of \(columns) columns was accepted")
+            } catch let error as RtDbError {
+                #expect(error.code == .schemaViolation)
+                #expect(error.message == "table 't': at most 1600 columns (counted \(columns))")
+            }
+        }
+    }
+}

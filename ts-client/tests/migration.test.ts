@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { InMemoryRtDbClient } from "../src/in_memory/index.js";
 import { Migration } from "../src/migration.js";
 import { mutation } from "../src/mutation.js";
-import type { SchemaJson } from "../src/protocol.js";
+import type { IndexJson, SchemaJson, TableJson } from "../src/protocol.js";
 import { defineSchema, defineTable, t } from "../src/schema.js";
 
 describe("Migration builder", () => {
@@ -213,4 +213,44 @@ describe("InMemoryRtDbClient — long onDelete cascade chain (r3-lifecycle-01)",
 
     expect(rows.size).toBe(0);
   }, 600_000);
+});
+
+describe("InMemoryRtDbClient push — table column limit (r4-sql-schema-04)", () => {
+  // Postgres refuses a table past 1600 columns at CREATE TABLE, so the push
+  // refuses the schema first: the four fixed columns, one per indexed field,
+  // one generated column per search or vector index, and `deleted_at` under
+  // softDelete.
+  function wideTable(indexed: number, softDelete: boolean, extra: IndexJson[] = []): TableJson {
+    const names = Array.from({ length: indexed }, (_, i) => `f${i}`);
+    const fields: TableJson["fields"] = { v: { type: "vector", dimensions: 2 } };
+    for (const name of names) fields[name] = { type: "string" };
+    const indexes: IndexJson[] = [];
+    for (let start = 0; start < indexed; start += 31) {
+      indexes.push({ name: `by${start / 31}`, fields: names.slice(start, start + 31) });
+    }
+    return {
+      fields,
+      indexes: [...indexes, ...extra],
+      ...(softDelete ? { softDelete: true } : {}),
+    };
+  }
+  const search: IndexJson = { name: "s", fields: ["f0"], search: true };
+  const vector: IndexJson = { name: "by_v", fields: ["v"], vector: { dimensions: 2 } };
+  const push = (table: TableJson) => new InMemoryRtDbClient().pushSchema({ tables: { t: table } });
+
+  it("takes a table of exactly 1600 columns", () => {
+    // 4 fixed + 1596 indexed = 1600, and `deleted_at` is a column too.
+    expect(() => push(wideTable(1596, false))).not.toThrow();
+    expect(() => push(wideTable(1595, true))).not.toThrow();
+  });
+
+  it("refuses a table past 1600 columns, naming the table, the count and the limit", () => {
+    const over = (table: TableJson, columns: number) =>
+      expect(() => push(table)).toThrow(`table 't': at most 1600 columns (counted ${columns})`);
+    over(wideTable(1597, false), 1601);
+    over(wideTable(1596, true), 1601);
+    // Each search index's tsvector column and each vector index's column count.
+    over(wideTable(1596, false, [search]), 1601);
+    over(wideTable(1596, false, [vector]), 1601);
+  });
 });

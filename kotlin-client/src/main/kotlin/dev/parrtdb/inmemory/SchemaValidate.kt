@@ -27,7 +27,8 @@ private fun validateFieldStructure(ty: FieldType) {
 
 /**
  * Push-time schema validation (server schema::validate subset): authorize/index/TTL/updatedAt/
- * autoIncrement rules, then computed and constraint validation. Throws on the first violation.
+ * autoIncrement rules, the 1600-column table limit, then computed and constraint validation.
+ * Throws on the first violation.
  */
 fun validateSchema(schema: SchemaDef) {
     for ((tableName, table) in schema.tables) {
@@ -71,6 +72,20 @@ fun validateSchema(schema: SchemaDef) {
                     throw schemaViolation("search index '${index.name}' on table '$tableName' has non-text field '$fieldName'")
                 }
             }
+        }
+        // Server validate_column_count: Postgres takes at most 1600 table columns — the four fixed
+        // ones, deleted_at under soft delete, one per indexed field (a vector index's filter
+        // fields) and one generated column per search or vector index.
+        val indexedFields = mutableSetOf<String>()
+        var generated = 0
+        for (index in table.indexes) {
+            val vector = index.vector
+            indexedFields.addAll(if (vector != null) vector.filterFields else index.fields)
+            if (index.search || vector != null) generated++
+        }
+        val columns = 4 + (if (table.softDelete) 1 else 0) + indexedFields.size + generated
+        if (columns > 1600) {
+            throw schemaViolation("table '$tableName': at most 1600 columns (counted $columns)")
         }
         if (table.ttl != null) validateTtl(table)
         if (table.updatedAtField != null) validateUpdatedAtField(table)
