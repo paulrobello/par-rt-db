@@ -879,7 +879,10 @@ export class RtDbClient {
    * server fans out a fresh `presenceSnapshot` to every member of the room.
    * Also updates the cached join state so a reconnect re-joins with the latest.
    * After `ttlMs` the state becomes `null` and the member stays; a re-join
-   * sends only what is left of it.
+   * sends only what is left of it. A `ttlMs` that is not a positive integer
+   * is refused before anything is cached or sent, as the server refuses it on
+   * every call: the room's `onError` listeners get `BAD_REQUEST`, and the
+   * cached state and its expiry stay as they were.
    * No-op on the wire when not authenticated — without a join the server has
    * no member to update — but still updates `joinedRooms` so the buffered join
    * (if any) replays with the latest state on authOk. */
@@ -888,6 +891,14 @@ export class RtDbClient {
       ttlMs == null
         ? { type: "presenceState", room, state }
         : { type: "presenceState", room, state, ttlMs };
+    if (ttlMs != null && (!Number.isInteger(ttlMs) || ttlMs <= 0)) {
+      const error = new RtDbError("BAD_REQUEST", "ttl must be positive");
+      const listeners = [...(this.presenceErrorListeners.get(room)?.keys() ?? [])];
+      for (const fn of listeners) {
+        isolate(() => fn(error));
+      }
+      return;
+    }
     assertFrameFits(frame);
     if (this.joinedRooms.has(room)) {
       this.joinedRooms.set(room, state);

@@ -250,13 +250,19 @@ extension RtDbClient {
     /// replay, which re-joins with the freshest value. A `state` that cannot
     /// be encoded, or whose frame is over 64 KiB, is dropped, keeping the
     /// previous one; the handles' streams yield `.rejected` and `current` is
-    /// unchanged.
+    /// unchanged. A `ttlMs` of zero is refused the same way before anything is
+    /// cached, as the server refuses it on every call, and the cached state and
+    /// its expiry stay as they were.
     public func updatePresence(room: String, state: JSONValue, ttlMs: UInt64? = nil) async {
         guard var entry = presenceRooms[room] else { return }
         let update = ClientMessage.presenceState(room: room, state: state, ttlMs: ttlMs)
-        if let error = Self.presenceRefusal(update) {
-            // Reported without replacing `latest`: the membership still stands,
-            // and deltas fold only onto a `.members` view.
+        // Both are reported without replacing `latest`: the membership still
+        // stands, and deltas fold only onto a `.members` view.
+        let refused: RtDbError? =
+            ttlMs == 0
+                ? RtDbError(code: .badRequest, message: "ttl must be positive")
+                : Self.presenceRefusal(update)
+        if let error = refused {
             for sink in entry.sinks {
                 sink.report(error)
             }

@@ -748,6 +748,24 @@ describe("RtDbClient presence ttl on re-join (r3-new-code-04)", () => {
     expect(presenceFrames(s)).toEqual([nullJoin, rest(4_000)]);
   });
 
+  it.each([0, -5, 1500.5, Number.NaN])(
+    "an update with ttlMs %s is refused before the cache, so the re-join keeps the last good state",
+    (ttlMs) => {
+      const h = joined();
+      const errors: string[] = [];
+      h.client.presence("r", undefined, undefined, (e) => errors.push(`${e.code}: ${e.message}`));
+      h.client.updatePresence("r", typing, 5_000);
+      h.clock.t += 1_000;
+      const s = h.sockets[0] as FakeSocket;
+      s.sent.length = 0;
+      h.client.updatePresence("r", { stale: true }, ttlMs);
+      expect(errors).toEqual(["BAD_REQUEST: ttl must be positive"]);
+      expect(presenceFrames(s)).toEqual([]);
+      h.clock.t += 1_000;
+      expect(h.reconnect()).toEqual([nullJoin, rest(3_000)]);
+    },
+  );
+
   it.each([
     ["an update without ttl", (c: RtDbClient) => c.updatePresence("r", typing)],
     ["a join with an explicit state", (c: RtDbClient) => void c.presence("r", typing)],

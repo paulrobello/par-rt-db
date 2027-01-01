@@ -162,6 +162,42 @@ struct PresenceEncodingTests {
         await harness.client.close()
     }
 
+    /// The server refuses a ttl that is not positive on every call, and one
+    /// that reached the cache would be replayed as a dropped state.
+    @Test(.timeLimit(.minutes(1)))
+    func zeroTtlUpdateIsRejectedAndNotSent() async throws {
+        let harness = try await connectedHarness()
+        let handle = await harness.client.presence(room: "r", state: good)
+        await harness.fake.release(snapshotFrame(["c1"]))
+        try await waitUntil("snapshot") { handle.current == members(["c1"]) }
+        var snapshots = handle.stream.makeAsyncIterator()
+        _ = await snapshots.next()
+        let typing = JSONValue.object(["mode": .string("typing")])
+        await harness.client.updatePresence(room: "r", state: typing, ttlMs: 5000)
+        try await waitUntil("update sent") { await frames("presenceState", harness).count == 1 }
+        await harness.client.updatePresence(
+            room: "r", state: JSONValue.object(["mode": .string("stale")]), ttlMs: 0
+        )
+        guard case let .rejected(error)? = await snapshots.next() else {
+            Issue.record("the refusal was not reported on the stream")
+            return
+        }
+        #expect(error == RtDbError(code: .badRequest, message: "ttl must be positive"))
+        #expect(handle.current == members(["c1"]))
+        // Nothing was sent, and the cache is as it was: the re-join carries the
+        // typing state with the time left of its ttl.
+        try await reconnect(harness)
+        try await waitUntil("replayed join") { await frames("presence", harness).count == 2 }
+        let join = await frames("presence", harness).last
+        #expect(join?.contains("mode") == false)
+        try await waitUntil("replayed state") { await frames("presenceState", harness).count == 2 }
+        let replayed = await frames("presenceState", harness)
+        #expect(replayed.last?.contains(#""mode":"typing""#) == true)
+        #expect(replayed.last?.contains("ttlMs") == true)
+        #expect(replayed.contains { $0.contains("stale") } == false)
+        await harness.client.close()
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func unencodableUpdateDoesNotBreakTheGapResend() async throws {
         let harness = try await connectedHarness()

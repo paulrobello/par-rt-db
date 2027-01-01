@@ -9,6 +9,7 @@ package wsclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -259,5 +260,46 @@ func TestCutEchoReportsTheLongerJoin(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+// The server refuses a zero ttl on every call, and one that reached the cache
+// would be replayed: the re-join then drops the accepted state.
+func TestZeroTtlUpdateIsRefusedBeforeTheCache(t *testing.T) {
+	frames, conns := make(chan map[string]any, 16), make(chan *websocket.Conn, 4)
+	c := r8Connect(t, r8Recorder(t, frames, conns), WithBackoff(10*time.Millisecond, 10*time.Millisecond))
+	conn := r8Next(t, conns)
+	ctx := context.Background()
+	if err := c.JoinPresence(ctx, "r", wire.String("start")); err != nil {
+		t.Fatal(err)
+	}
+	r8Next(t, frames)
+	five := uint64(5000)
+	if err := c.UpdatePresence(ctx, "r", wire.String("typing"), &five); err != nil {
+		t.Fatal(err)
+	}
+	if m := r8Next(t, frames); m["type"] != "presenceState" {
+		t.Fatalf("frame = %v", m)
+	}
+	zero := uint64(0)
+	err := c.UpdatePresence(ctx, "r", wire.String("stale"), &zero)
+	var refused *rtdberrors.RtDbError
+	if !errors.As(err, &refused) || refused.Code != rtdberrors.CodeBadRequest ||
+		refused.Message != "ttl must be positive" {
+		t.Fatalf("err = %v", err)
+	}
+	// Nothing was sent, and the cache is as it was: the next session re-joins
+	// with the typing state and the time left of its ttl.
+	_ = conn.CloseNow()
+	r8Next(t, conns)
+	if m := r8Next(t, frames); m["type"] != "presence" || m["state"] != nil {
+		t.Fatalf("join = %v", m)
+	}
+	m := r8Next(t, frames)
+	if m["type"] != "presenceState" || m["state"] != "typing" {
+		t.Fatalf("state = %v", m)
+	}
+	if ttl, ok := m["ttlMs"].(float64); !ok || ttl <= 0 || ttl > 5000 {
+		t.Fatalf("ttlMs = %v", m["ttlMs"])
 	}
 }

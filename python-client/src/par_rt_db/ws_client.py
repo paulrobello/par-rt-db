@@ -1343,10 +1343,15 @@ class RtDbClient:
         ``ttl_ms`` (ENH-015 follow-up) arms a per-state expiry on the server
         (forwarded as ``ttlMs``; omitted when ``None``); the server clears this
         connection's ``state`` to ``null`` ``ttl_ms`` after the last refresh and
-        the member stays listed. A later re-join keeps what is left of it."""
+        the member stays listed. A later re-join keeps what is left of it. A
+        ``ttl_ms`` that is not a positive integer is refused before anything is
+        cached or sent, as the server refuses it on every call: it raises
+        ``RtDbError`` and the cached state and its expiry stay as they were."""
         rm = self._presence_by_room.get(room)
         if rm is None:
             return  # not joined — mirrors the live server ignoring a non-member
+        if ttl_ms is not None and not _positive_int(ttl_ms):
+            raise RtDbError(ErrorCode.BAD_REQUEST, "ttl must be positive")
         frame = _ClientPresenceState(room=room, state=state, ttl_ms=ttl_ms).model_dump_json(
             by_alias=True
         )
@@ -1900,6 +1905,11 @@ def _feed_subscribe_frame(feed: _Feed) -> str:
 
 def _tag(msg: Any) -> str:
     return getattr(msg, "type", "")
+
+
+def _positive_int(value: object) -> bool:
+    """Whether ``value`` is an ``int`` above zero (``True`` is an ``int`` too)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _presence_join_frame(room: str, state: Any | None) -> str:

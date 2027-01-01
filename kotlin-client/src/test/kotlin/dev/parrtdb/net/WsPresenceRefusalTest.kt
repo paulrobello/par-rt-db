@@ -16,9 +16,10 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonPrimitive
 
-/** The server cuts the room name a `presenceErr` echoes to its cap, so a join refused for an
- * oversize name is echoed under a shorter one. */
+/** A `presenceErr` for a join refused for an oversize room name, and a presence state refused
+ * for its ttl. */
 class WsPresenceRefusalTest {
     private val echo = "r".repeat(256)
     private val oversize = "r".repeat(300)
@@ -54,6 +55,41 @@ class WsPresenceRefusalTest {
             second.next("subscribe")
             val joins = second.log.filter { type(it) == "presence" }.map { field(it, "room") }
             assertEquals(listOf(echo), joins)
+            c.close()
+        }
+    }
+
+    /** The server refuses such a ttl on every call. One that reached the cache would be replayed as
+     * a null join that drops the accepted state. */
+    @Test
+    fun `a ttl that is not positive is refused before the cache`() = runBlocking(Dispatchers.Default) {
+        withTimeout(20_000) {
+            val first = Peer()
+            val second = Peer()
+            val errs = Channel<Throwable>(Channel.UNLIMITED)
+            val options = WsOptions(backoffBaseMs = 10, backoffMaxMs = 20, heartbeatMs = 600_000, onError = { errs.trySend(it) })
+            val c = RtDbWsClient("ws://x", "app", { "t" }, options, Peers(first, second))
+            c.connect()
+            val room = launch { c.presence("r", JsonPrimitive("start")).collect() }
+            first.next("presence")
+            c.setPresenceState("r", JsonPrimitive("typing"), 5_000)
+            first.next("presenceState")
+            val before = first.log.size
+            for (ttl in listOf(0L, -5L)) {
+                c.setPresenceState("r", JsonPrimitive("stale"), ttl)
+                // Reported as a presenceErr for the room is.
+                val e = errs.tryReceive().getOrNull()
+                assertTrue(e is RtDbException && e.code == ErrorCode.BAD_REQUEST && e.message == "ttl must be positive", "$e")
+            }
+            // Nothing was sent, and the cache is as it was: the next session re-joins with the
+            // typing state and the time left of its ttl.
+            first.drop()
+            val join = second.next("presence")
+            assertTrue("typing" !in join && "stale" !in join, join)
+            val state = second.next("presenceState")
+            assertEquals("typing", field(state, "state"))
+            assertTrue(field(state, "ttlMs").toLong() in 1..5000, state)
+            assertEquals(before, first.log.size)
             c.close()
         }
     }

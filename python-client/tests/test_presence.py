@@ -1097,3 +1097,44 @@ async def test_presence_delta_stale_duplicate_is_ignored() -> None:
         assert members is not None and [m.connection_id for m in members] == ["c1", "c2"]
     finally:
         await client.close()
+
+
+async def test_presence_ttl_update_refuses_a_ttl_that_is_not_positive() -> None:
+    """The server refuses such a ttl on every call. One that reached the cache
+    would be replayed as a null join that drops the accepted state."""
+    from par_rt_db.errors import ErrorCode
+
+    from .test_ws_review_r8 import Clock, build, frames, settle, up
+    from .test_ws_routing import FakeConn
+
+    ttl: Any
+    for ttl in (0, -5, 1500.5, float("nan")):
+        clock, first, second = Clock(), FakeConn(), FakeConn()
+        client, _ = build([first, second], now=clock.now, sleep=clock.sleep)
+        try:
+            await up(client, first)
+            client.presence("r", {"typing": False})
+            client.update_presence("r", {"typing": True}, ttl_ms=5000)
+            await settle()
+            await clock.advance(1.0)
+            first.sent.clear()
+            with pytest.raises(RtDbError) as caught:
+                client.update_presence("r", {"stale": True}, ttl_ms=ttl)
+            assert (caught.value.code, caught.value.message) == (
+                ErrorCode.BAD_REQUEST,
+                "ttl must be positive",
+            )
+            await settle()
+            assert frames(first, "presenceState") == []
+            await clock.advance(1.0)
+            await first.close(1006)
+            await clock.advance(1.0)
+            await second.deliver('{"type":"authOk","user":{"kind":"machine"}}')
+            await settle()
+            replayed = frames(second, "presence", "presenceState")
+            assert [f["type"] for f in replayed] == ["presence", "presenceState"]
+            assert replayed[0].get("state") is None
+            assert replayed[1]["state"] == {"typing": True}
+            assert 0 < replayed[1]["ttlMs"] <= 3000
+        finally:
+            await client.close()

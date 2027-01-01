@@ -2233,6 +2233,66 @@ async fn rejoin_frames(ttl_ms: Option<u64>, expire: bool, gap: bool) -> Vec<Valu
     frames
 }
 
+/// The server refuses a zero ttl on every call, and one that reached the
+/// cache would be replayed as a null join that drops the accepted state.
+#[tokio::test]
+async fn a_zero_ttl_update_is_refused_before_the_cache() {
+    let (listener, client) = tuned_client(Config::default(), Tuning::default()).await;
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let mut room = client.presence("r", Some(json!("start")));
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "start");
+    send_json(
+        &mut ws,
+        json!({"type":"presenceSnapshot","room":"r","members":[]}),
+    )
+    .await;
+    timeout(WAIT, room.changed()).await.unwrap().unwrap();
+    client.update_presence("r", json!("typing"), Some(300_000));
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presenceState");
+    client.update_presence("r", json!("stale"), Some(0));
+    timeout(WAIT, room.changed())
+        .await
+        .expect("the room never reports the refusal")
+        .unwrap();
+    let refusal = room.error().expect("the room does not report the refusal");
+    assert_eq!(
+        (refusal.code, refusal.message.as_str()),
+        (ErrorCode::BadRequest, "ttl must be positive")
+    );
+    // The next frame is the resync, not the refused update.
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "presence");
+    assert_eq!(next_frame(&mut ws).await.unwrap()["state"], "typing");
+    // The cache is as it was: the next session re-joins with the typing state
+    // and the time left of its ttl. Leaving marks the end of the re-join.
+    ws.close(None).await.unwrap();
+    let mut ws = accept_dial(&listener).await;
+    auth_ok(&mut ws).await;
+    let mut frames = Vec::new();
+    for _ in 0..2 {
+        frames.push(next_frame(&mut ws).await.unwrap());
+    }
+    client.leave_presence("r");
+    loop {
+        let frame = next_frame(&mut ws).await.unwrap();
+        if frame["type"] == "leavePresence" {
+            break;
+        }
+        frames.push(frame);
+    }
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0]["type"], "presence", "{frames:?}");
+    assert!(frames[0]["state"].is_null(), "{frames:?}");
+    assert_eq!(
+        (frames[1]["type"].as_str(), frames[1]["state"].as_str()),
+        (Some("presenceState"), Some("typing")),
+        "{frames:?}"
+    );
+    let ttl = frames[1]["ttlMs"].as_u64().expect("ttlMs");
+    assert!((1..=300_000).contains(&ttl), "{frames:?}");
+    client.close();
+}
+
 #[tokio::test]
 async fn a_rejoin_keeps_what_is_left_of_a_ttl() {
     for gap in [false, true] {

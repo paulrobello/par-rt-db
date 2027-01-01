@@ -789,8 +789,13 @@ func (c *Client) resyncRoom(room string) {
 // every member) and updates the cached join state so a seq-gap resync re-joins
 // with the latest state. The fold baseline is untouched — an update is not a
 // join — and for a room never joined the frame still goes out (the server has
-// no member to update and ignores it).
+// no member to update and ignores it). A zero ttlMs is refused before anything is
+// cached, as the server refuses it on every call; the cached state and its expiry
+// stay as they were.
 func (c *Client) UpdatePresence(ctx context.Context, room string, state wire.JSONValue, ttlMs *uint64) error {
+	if ttlMs != nil && *ttlMs == 0 {
+		return rtdberrors.New(rtdberrors.CodeBadRequest, "ttl must be positive")
+	}
 	frame, err := json.Marshal(wire.ClientPresenceState{Room: room, State: state, TtlMs: ttlMs})
 	if err != nil {
 		return err

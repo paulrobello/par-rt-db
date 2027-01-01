@@ -1015,8 +1015,18 @@ class RtDbWsClient(
             }
         }
 
-    /** Updates this connection's state in a joined room; [ttlMs] makes it expire server-side. */
+    /**
+     * Updates this connection's state in a joined room; [ttlMs] makes it expire server-side. A ttl
+     * that is not positive is refused before anything is cached or sent, as the server refuses it on
+     * every call: the error goes to [WsOptions.onError] and the cached state and its expiry stay as
+     * they were.
+     */
     suspend fun setPresenceState(room: String, state: JsonElement, ttlMs: Long? = null) {
+        if (ttlMs != null && ttlMs <= 0) {
+            runCatching { options.onError?.invoke(badRequest("ttl must be positive")) }
+                .onFailure { logger.log(System.Logger.Level.DEBUG, "onError failed", it) }
+            return
+        }
         encode(ClientMessage.PresenceState(room, state, ttlMs))
         synchronized(lock) {
             rooms[room]?.let {
