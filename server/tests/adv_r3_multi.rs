@@ -260,3 +260,132 @@ async fn imp022_failover_logs_one_takeover_warning_for_many_stale_forwards() -> 
     );
     Ok(())
 }
+
+/// r4-new-code-02: a database's first request on a multi-instance replica
+/// opens that database's ownership-lease connection before its committer can
+/// start. While it is being opened, the replica's other databases must keep
+/// answering, and a lease connection that cannot be opened answers
+/// `OVERLOADED` (the README's code for a connection-pool acquire that timed
+/// out), not `INTERNAL`.
+#[tokio::test]
+async fn a_cold_databases_lease_connect_delays_no_other_database() -> anyhow::Result<()> {
+    use crate::common::cluster::{
+        ReplicaOpts, connect_gate, gated_pool, insert_item, push_schema, shared_pool,
+        standalone_replica,
+    };
+    use rtdb_server::auth::PrincipalCtx;
+    use rtdb_server::error::ErrorCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Only catches a hang: a lease connect that is held open fails on its
+    /// own after the lease pool's 5 s acquire limit.
+    const HANG: Duration = Duration::from_secs(60);
+
+    let control = shared_pool().await;
+    let gate = connect_gate().await;
+    let pool = gated_pool(&gate);
+    let replica = standalone_replica(
+        &pool,
+        ReplicaOpts {
+            label: "lease-gate".to_string(),
+            ..ReplicaOpts::default()
+        },
+    )
+    .await;
+    let committers = &replica.state.realtime.committers;
+    let warm = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    let cold = crate::common::wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    for db in [warm.as_str(), cold.as_str()] {
+        rtdb_server::db::create_database(&control, db).await?;
+    }
+    let schema = crate::multi_instance_stage4_test::items_schema(false);
+    push_schema(&replica, warm.as_str(), schema.clone()).await;
+
+    // The gate relays: the warm database owns its lease and its write lands.
+    committers
+        .mutate(
+            warm.as_str(),
+            None,
+            insert_item("before"),
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    // The pool must serve the cold spawn's earlier statements out of
+    // connections it opened already, so only the lease connect is starved.
+    assert!(
+        crate::common::wait_until(HANG, || async { pool.num_idle() >= 2 }).await,
+        "the replica's pool never came to rest with a spare connection"
+    );
+
+    // The cold database's first request opens a lease connection, which the
+    // gate holds open. The warm database's write runs meanwhile; `place`
+    // records which of the two finished first.
+    gate.hold_new_connections();
+    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    fn place(finished: &AtomicUsize) -> usize {
+        finished.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    let cold_push = tokio::spawn({
+        let committers = committers.clone();
+        let cold = cold.as_str().to_string();
+        let cold_schema = schema.clone();
+        let finished = std::sync::Arc::clone(&finished);
+        async move {
+            let answer = committers.push_schema(&cold, cold_schema).await;
+            (place(&finished), answer)
+        }
+    });
+    assert!(
+        crate::common::wait_until(HANG, || async { gate.held() > 0 }).await,
+        "the cold database's push never opened a lease connection"
+    );
+    committers
+        .mutate(
+            warm.as_str(),
+            None,
+            insert_item("meanwhile"),
+            PrincipalCtx::bypass(),
+        )
+        .await?;
+    let warm_place = place(&finished);
+    let (cold_place, cold_answer) = cold_push.await?;
+    eprintln!(
+        "the warm database's write finished {warm_place} of 2, the cold database's push {cold_place} of 2: {cold_answer:?}"
+    );
+    assert!(
+        warm_place < cold_place,
+        "the warm database's write finished only after the cold database's push: its lease connect held the committer registry's lock"
+    );
+
+    let err = cold_answer.expect_err(
+        "the gate held the lease connection open, so the cold database's push must fail",
+    );
+    assert_eq!(
+        err.code,
+        ErrorCode::Overloaded,
+        "a lease connection that cannot be opened is a pool acquire that timed out"
+    );
+    assert_eq!(
+        err.message,
+        "failed to establish ownership lease connection"
+    );
+    assert!(
+        !committers.is_spawned(cold.as_str()).await,
+        "a spawn that could not open its lease leaves no committer behind"
+    );
+
+    // Connections open again: the cold database's push lands, and both
+    // databases answer.
+    gate.release().await;
+    tokio::time::timeout(HANG, push_schema(&replica, cold.as_str(), schema.clone()))
+        .await
+        .expect("the spawn lock was still held after the failed spawn");
+    for db in [cold.as_str(), warm.as_str()] {
+        committers
+            .mutate(db, None, insert_item("after"), PrincipalCtx::bypass())
+            .await?;
+        committers.drop_db(db).await;
+    }
+    drop(replica);
+    Ok(())
+}

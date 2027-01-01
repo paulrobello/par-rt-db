@@ -126,7 +126,13 @@ pub(in crate::committer) async fn acquire_ownership_lease(
                     ),
                 ));
             }
-            return Err(RtDbError::internal(
+            // Nobody else holds the lease, so the connection itself failed:
+            // the acquire timed out or Postgres refused the connect. That is
+            // the server's backing Postgres being out of reach or out of
+            // connections, the fault `From<sqlx::Error>` answers OVERLOADED
+            // for a shared-pool acquire — not a server bug, so not INTERNAL.
+            return Err(RtDbError::new(
+                crate::error::ErrorCode::Overloaded,
                 "failed to establish ownership lease connection",
             ));
         }

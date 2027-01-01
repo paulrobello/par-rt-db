@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -544,6 +545,108 @@ pub fn named_pool(app: &str) -> PgPool {
         .connect_lazy_with(options)
 }
 
+/// A TCP relay between a replica and Postgres that can hold new connections
+/// open without relaying anything, so a connect through it never completes.
+/// That starves exactly the connections opened while it holds — a replica's
+/// next ownership-lease connect — and leaves Postgres alone, which every other
+/// test shares. Connections opened before it holds stay relayed.
+pub struct ConnectGate {
+    /// The address a replica's pool connects to instead of Postgres.
+    pub addr: SocketAddr,
+    holding: Arc<AtomicBool>,
+    held: Arc<AtomicUsize>,
+    parked: Arc<tokio::sync::Mutex<Vec<tokio::net::TcpStream>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl ConnectGate {
+    /// Connections held open so far.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    /// From now on, hold every new connection open.
+    pub fn hold_new_connections(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+    }
+
+    /// Relay again, and close the connections that were held.
+    pub async fn release(&self) {
+        self.holding.store(false, Ordering::SeqCst);
+        self.parked.lock().await.clear();
+    }
+}
+
+impl Drop for ConnectGate {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+pub async fn connect_gate() -> ConnectGate {
+    let pg = crate::common::test_config()
+        .database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("parse test database url");
+    let pg_host = pg.get_host().to_string();
+    let pg_port = pg.get_port();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the connect gate");
+    let addr = listener.local_addr().expect("read the gate's address");
+    let holding = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicUsize::new(0));
+    let parked: Arc<tokio::sync::Mutex<Vec<tokio::net::TcpStream>>> = Arc::default();
+    let accept = tokio::spawn({
+        let holding = Arc::clone(&holding);
+        let held = Arc::clone(&held);
+        let parked = Arc::clone(&parked);
+        async move {
+            while let Ok((client, _)) = listener.accept().await {
+                if holding.load(Ordering::SeqCst) {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    parked.lock().await.push(client);
+                    continue;
+                }
+                tokio::spawn(relay(client, pg_host.clone(), pg_port));
+            }
+        }
+    });
+    ConnectGate {
+        addr,
+        holding,
+        held,
+        parked,
+        accept,
+    }
+}
+
+async fn relay(mut client: tokio::net::TcpStream, pg_host: String, pg_port: u16) {
+    // A relay that cannot reach Postgres closes its client, which then fails
+    // its connect as it would have without the gate.
+    let Ok(mut server) = tokio::net::TcpStream::connect((pg_host.as_str(), pg_port)).await else {
+        return;
+    };
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+}
+
+/// A replica pool like `named_pool`, but connecting through `gate`. Its
+/// connections never idle out, so the pool keeps serving out of what it opened
+/// before the gate held.
+pub fn gated_pool(gate: &ConnectGate) -> PgPool {
+    let options = crate::common::test_config()
+        .database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("parse test database url")
+        .host("127.0.0.1")
+        .port(gate.addr.port());
+    sqlx::postgres::PgPoolOptions::new()
+        .min_connections(8)
+        .max_connections(16)
+        .acquire_timeout(crate::common::TEST_POOL_ACQUIRE_TIMEOUT)
+        .connect_lazy_with(options)
+}
+
 /// A replica on its own pool, for tests that single one out: terminate its
 /// LISTEN sessions, or starve its pool. The caller keeps it alive.
 pub async fn standalone_replica(pool: &PgPool, opts: ReplicaOpts) -> Replica {
@@ -581,7 +684,7 @@ pub async fn push_schema(replica: &Replica, db: &str, schema: SchemaDef) {
         match pushed {
             Ok(_) => return,
             Err(e)
-                if e.code == ErrorCode::Internal
+                if e.code == ErrorCode::Overloaded
                     && e.message == "failed to establish ownership lease connection"
                     && tokio::time::Instant::now() < deadline => {}
             Err(e) => panic!("cluster push_schema failed: {e:?}"),

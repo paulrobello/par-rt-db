@@ -299,6 +299,14 @@ pub struct Committers {
     /// `crate::schema_gate`.
     schema_gate: Arc<crate::schema_gate::SchemaGate>,
     channels: ChannelRegistry,
+    /// Taken by every path that spawns a committer or removes an entry
+    /// (`channel_for`'s miss path, `drop_db`), so two callers cannot spawn one
+    /// database and a removal cannot interleave with a spawn. It is held
+    /// across the ownership-lease connect, a Postgres connect that can wait
+    /// out its 5 s limit, so it is always taken BEFORE the registry lock in
+    /// `channels` and never while that lock is held: lookups of every other
+    /// database must not wait for it.
+    spawn_lock: Arc<tokio::sync::Mutex<()>>,
     quiesce_leases: Arc<Mutex<HashMap<String, sqlx::PgConnection>>>,
 }
 
@@ -395,6 +403,7 @@ impl Committers {
             forwarder: cfg.forwarder,
             schema_gate: cfg.schema_gate,
             channels,
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             quiesce_leases: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -427,7 +436,14 @@ impl Committers {
     /// `Shutdown` runs inside the committer's serialized turn behind any
     /// queued work, and no new requests can reach the retiring tasks once the
     /// map entry is gone.
+    ///
+    /// Lock order: the spawn lock first, then the registry lock, as everywhere.
+    /// A spawn of `db` that is still opening its lease connection has the
+    /// spawn lock, so it finishes first and the removal below retires its
+    /// entry too, instead of leaving a committer for a database that no
+    /// longer exists.
     pub async fn drop_db(&self, db: &str) {
+        let _spawn_guard = self.spawn_lock.lock().await;
         if let Some(entry) = self.channels.remove(db).await {
             let _ = entry.sender.try_send(CommitterRequest::Shutdown);
         }

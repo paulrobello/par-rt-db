@@ -89,10 +89,12 @@ pub(super) struct ChannelRegistry {
     metrics: Arc<Metrics>,
 }
 
-/// The locked map. Transitions that must be atomic with each other
-/// (`channel_for`'s check-then-spawn) run against one `Entries`, so the lock
-/// scope stays visible at the call site. Every method is synchronous: no
-/// `.await` is hidden inside a transition.
+/// The locked map. Every transition of the map runs against one `Entries`, so
+/// the lock scope stays visible at the call site, and every method is
+/// synchronous: no `.await` is hidden inside a transition. The lock guards the
+/// map alone and is never held across a spawn, which opens a Postgres
+/// connection; `channel_for`'s check-then-spawn is made atomic by
+/// `Committers::spawn_lock` around it, not by this lock.
 pub(super) struct Entries<'a> {
     map: tokio::sync::MutexGuard<'a, HashMap<String, ChannelEntry>>,
     metrics: &'a Metrics,
@@ -329,12 +331,20 @@ impl Committers {
 
     /// Returns `db`'s committer sender, lazily spawning the task on first use.
     ///
-    /// Lock discipline: the cache-hit fast path checks and releases the lock
-    /// immediately, and the drain-wait arms release it before awaiting. On a
-    /// miss the lock is dropped before the `database_exists` query, then
-    /// re-acquired and HELD through the spawn (double-checking in case
-    /// another task won the race, and across the ownership-lease acquire, so
-    /// two callers cannot both spawn a committer for one db).
+    /// Lock discipline: two locks, and the spawn lock is always taken before
+    /// the registry lock, never the other way round. The registry lock guards
+    /// the map alone and is held only for a lookup or a transition: the
+    /// cache-hit fast path checks and releases it, the drain-wait arms release
+    /// it before awaiting, and the miss path takes it for the double-check and
+    /// again for the insert, each time only for that step. On a miss the lock
+    /// is dropped before the `database_exists` query. The caller then takes
+    /// the spawn lock and holds it across `plan_spawn`, which under
+    /// multi-instance opens the database's ownership-lease connection — a
+    /// Postgres connect that waits out its 5 s limit whenever Postgres is slow
+    /// or out of connections. The registry lock is released for all of that,
+    /// so requests of every other database on the replica pass meanwhile. The
+    /// double-check lookup under the registry lock, inside the spawn lock, is
+    /// what keeps two callers from spawning one database.
     ///
     /// ARC-102 step 4: an entry flagged `draining` (the idle-reclaim sweep has
     /// enqueued `Shutdown`) is NEVER handed out — its task is exiting, so a
@@ -416,22 +426,30 @@ impl Committers {
                 Lookup::Absent => drop(entries),
             }
 
-            // Miss: confirm the db exists, then spawn under the lock with a
-            // double-check (another caller may have spawned while we queried).
+            // Miss: confirm the db exists with no lock held, then spawn under
+            // the spawn lock, double-checking under the registry lock in case
+            // another caller spawned while we queried. The registry lock is
+            // released before the lease connect and taken again for the
+            // insert; the spawn lock is held from the double-check to the
+            // insert, which is what makes check-then-spawn atomic.
             if !database_exists(&self.pool, db).await? {
                 return Err(RtDbError::not_found(format!("database '{db}' not found")));
             }
+            let spawn_guard = self.spawn_lock.lock().await;
             let mut entries = self.channels.lock().await;
             match entries.lookup(db) {
                 Lookup::Live { sender, shadow } => return Ok((sender, shadow)),
                 // Someone marked it draining while we checked existence.
                 Lookup::Draining(_) => {
                     drop(entries);
+                    drop(spawn_guard);
                     continue;
                 }
                 Lookup::Absent => {}
             }
+            drop(entries);
             let plan = self.plan_spawn(db).await?;
+            let mut entries = self.channels.lock().await;
             return Ok(self.spawn_entry(db, plan, &mut entries));
         }
     }
@@ -495,7 +513,8 @@ impl Committers {
 
     /// Spawns `db`'s committer, its supervisor and (on a writer) its pollers,
     /// then inserts the entry. Runs under the registry lock the caller holds
-    /// in `entries`; it has no `.await`.
+    /// in `entries` and under the spawn lock (`channel_for`'s miss path, which
+    /// has double-checked the map inside that lock); it has no `.await`.
     fn spawn_entry(
         &self,
         db: &str,
