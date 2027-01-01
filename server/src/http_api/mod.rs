@@ -491,6 +491,34 @@ pub fn install_admission_probe(probe: AdmissionProbe) -> AdmissionProbeGuard {
     AdmissionProbeGuard { id }
 }
 
+/// The envelope for a body the `Bytes` extractor refused. axum's own answer
+/// is plain text, which no route may send.
+fn body_buffer_rejection(rejection: axum::extract::rejection::BytesRejection) -> RtDbError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        RtDbError::payload_too_large(format!(
+            "request body exceeds the {JSON_BODY_LIMIT_BYTES}-byte limit"
+        ))
+    } else {
+        RtDbError::bad_request("Failed to buffer the request body")
+    }
+}
+
+/// A raw request body, for a route that parses it itself. Over the body limit
+/// it is refused in the envelope, naming the limit a route carries by default;
+/// `Bytes` would answer axum's plain text.
+pub(crate) struct RawBody(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RawBody {
+    type Rejection = RtDbError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Bytes::from_request(request, state)
+            .await
+            .map(Self)
+            .map_err(body_buffer_rejection)
+    }
+}
+
 impl<T, S> FromRequest<S> for ApiJson<T>
 where
     T: serde::de::DeserializeOwned,
@@ -504,15 +532,7 @@ where
         let (parts, body) = req.into_parts();
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
-            .map_err(|rejection| {
-                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    RtDbError::payload_too_large(format!(
-                        "request body exceeds the {JSON_BODY_LIMIT_BYTES}-byte limit"
-                    ))
-                } else {
-                    RtDbError::bad_request("Failed to buffer the request body")
-                }
-            })?;
+            .map_err(body_buffer_rejection)?;
         if let Some(site) = nul_site(&bytes)
             && !site.in_doc_body()
         {
@@ -543,8 +563,11 @@ where
 }
 
 /// HTTP one-shot routes, authorized via `Authorization: Bearer <token>`
-/// (machine token or user session) resolved and checked per-request.
-pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+/// (machine token or user session) resolved and checked per-request. Every
+/// answer buffered in memory is held to the write-stall bound `write_stall`
+/// (`serve::bound_writes`); the upload, which takes a body of any length
+/// before it answers, is not.
+pub fn http_api_routes(state: Arc<AppState>, write_stall: Duration) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/query", post(query_handler))
         .route("/api/query-batch", post(batch_query_handler))
@@ -578,16 +601,12 @@ pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         // The durable per-db change feed (seq-cursor polling for HTTP-only
         // clients). Machine tokens only; see the change-feed design spec.
         .route("/api/db/{db}/changes", get(changes_handler))
-        // Upload bypasses axum's 2 MiB default body limit; `to_bytes` inside
-        // the handler enforces `RTDB_MAX_FILE_SIZE` as the sole ceiling. GET
-        // on the same path lists the db's files (bearer-authed like every
-        // sibling here; the disable-limit layer is a POST concern only).
-        .route(
-            "/api/storage/{db}",
-            get(storage_list_handler)
-                .post(upload_handler)
-                .layer(DefaultBodyLimit::disable()),
-        )
+        // GET on this path lists the db's files, bearer-authed like every
+        // sibling here. The upload POST is registered further down, off the
+        // write-stall bound: it bypasses axum's 2 MiB default body limit, and
+        // `to_bytes` inside the handler enforces `RTDB_MAX_FILE_SIZE` as the
+        // sole ceiling (the disable-limit layer is a POST concern only).
+        .route("/api/storage/{db}", get(storage_list_handler))
         // Authed serve lives in `storage_serve_routes` (kept outside the
         // router-wide gzip layer — see that fn's docs); this path stays here
         // for the DELETE twin, which returns JSON.
@@ -613,6 +632,21 @@ pub fn http_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             state.clone(),
             stamp_admission_epoch,
         ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            write_stall,
+            crate::serve::bound_writes,
+        ))
+        .merge(
+            Router::new()
+                .route(
+                    "/api/storage/{db}",
+                    post(upload_handler).layer(DefaultBodyLimit::disable()),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    stamp_admission_epoch,
+                )),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             host_surface_guard,
@@ -752,7 +786,10 @@ async fn db_schema_handler(
 ///    client IP to whatever chain the caller supplied, so the *leftmost* entry
 ///    is attacker-controlled and the *rightmost* is CF's observation. The prior
 ///    implementation took the leftmost and was therefore trivially bypassable
-///    by varying the XFF header per request (SEC-004 recurrence).
+///    by varying the XFF header per request (SEC-004 recurrence). The rightmost
+///    hop is used only when it is a bare IP address: a proxy that appends
+///    `ip:port`, `[v6]:port` or `unknown` makes every caller behind it share
+///    the connection's peer address, rather than the entry the caller wrote.
 /// 3. The connection's peer IP, for direct (non-tunneled) calls.
 ///
 /// `Forwarded:` (RFC 7239) is intentionally NOT consulted — its `for=` value
@@ -789,10 +826,8 @@ pub(crate) fn client_ip_key(
     }
     if headers_trusted
         && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(last) = xff
-            .split(',')
-            .map(str::trim)
-            .rfind(|s| s.parse::<std::net::IpAddr>().is_ok())
+        && let Some(last) = xff.split(',').map(str::trim).rfind(|s| !s.is_empty())
+        && last.parse::<std::net::IpAddr>().is_ok()
     {
         return last.to_string();
     }
@@ -919,6 +954,28 @@ mod client_ip_tests {
             "198.51.100.20",
             "rightmost XFF hop is Cloudflare's observation"
         );
+    }
+
+    // r4-auth-02: the last hop must be a bare address. A proxy that appends
+    // "ip:port" leaves the rightmost entry unparsable, and the next one to the
+    // left is whatever the caller wrote, so the key is the peer address.
+    #[test]
+    fn xff_last_hop_with_a_port_falls_back_to_the_peer() {
+        let h = headers_with(&[("x-forwarded-for", "1.1.2.3, 1.1.2.4:99")]);
+        assert_eq!(client_ip_key(&h, peer(), true, &[]), peer().to_string());
+    }
+
+    #[test]
+    fn xff_last_bracketed_v6_hop_with_a_port_falls_back_to_the_peer() {
+        let h = headers_with(&[("x-forwarded-for", "1.1.2.5, [::1]:443")]);
+        assert_eq!(client_ip_key(&h, peer(), true, &[]), peer().to_string());
+    }
+
+    // An empty last entry (a trailing comma) is skipped, not read as a hop.
+    #[test]
+    fn xff_ignores_an_empty_last_entry() {
+        let h = headers_with(&[("x-forwarded-for", "198.51.100.60, 198.51.100.61,")]);
+        assert_eq!(client_ip_key(&h, peer(), true, &[]), "198.51.100.61");
     }
 
     // SEC-112: a single-hop XFF (the common case) returns that hop.

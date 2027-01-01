@@ -493,3 +493,70 @@ async fn abandoned_guests_are_swept_and_everyone_else_is_kept() -> anyhow::Resul
     assert_eq!(expired_real, 1, "a real user's sessions are not touched");
     Ok(())
 }
+
+// r4-transport-03: a mint body over the 2 MiB cap answered axum's plain-text
+// 413 here, the one body-taking route whose over-limit answer was outside the
+// {code, message} envelope. With and without a bearer token; the empty-body
+// and invalid-JSON answers must stay as they were.
+#[tokio::test]
+async fn a_mint_body_over_the_cap_answers_the_envelope() -> anyhow::Result<()> {
+    let state = anon_enabled_state().await;
+    let addr = spawn_app(state.clone()).await;
+    let db = wrap_test_db(format!("t{}", uuid::Uuid::now_v7().simple()));
+    rtdb_server::db::create_database(&state.pool, &db)
+        .await
+        .expect("create database");
+    let minted = crate::common::admin_post(
+        addr,
+        "/admin/mint-token",
+        json!({"db": db.as_str(), "name": "over-cap"}),
+    )
+    .await;
+    let token = minted.json::<serde_json::Value>().await?["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let over = json!({"db": db.as_str(), "pad": "x".repeat(2 * 1024 * 1024)}).to_string();
+    assert!(over.len() > 2 * 1024 * 1024);
+    for bearer in [None, Some(token.as_str())] {
+        let mut request = reqwest::Client::new()
+            .post(format!("http://{addr}/auth/anonymous"))
+            .body(over.clone());
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        let resp = request.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        assert_eq!(status, reqwest::StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+        let body: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| panic!("not the envelope: {text}"));
+        assert_eq!(body["code"], "PAYLOAD_TOO_LARGE", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("2097152")),
+            "the message must name the limit: {body}"
+        );
+    }
+
+    let malformed = reqwest::Client::new()
+        .post(format!("http://{addr}/auth/anonymous"))
+        .body("{\"db\":")
+        .send()
+        .await?;
+    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = malformed.json().await?;
+    assert_eq!(body["code"], "BAD_REQUEST", "{body}");
+    assert_eq!(body["message"], "invalid JSON body", "{body}");
+
+    let empty = reqwest::Client::new()
+        .post(format!("http://{addr}/auth/anonymous"))
+        .send()
+        .await?;
+    assert_eq!(empty.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: serde_json::Value = empty.json().await?;
+    assert_eq!(body["code"], "FORBIDDEN", "{body}");
+    Ok(())
+}

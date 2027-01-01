@@ -40,8 +40,12 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// bound the total time of an upload.
 pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// How long a blob download may go without the client accepting a byte before
-/// its connection is closed. It does not bound the total time of a download.
+/// How long a blob download, or any other answer, may go without the client
+/// accepting a byte before its connection is closed. It bounds the time an
+/// unread answer is held, not how many are held at once: that still follows
+/// the number of connections and the size of their answers, and memory freed
+/// by a closed connection stays with the allocator. It does not bound the
+/// total time of a response.
 pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Test-only switch (`test-support` feature): while set, no meter refills, so

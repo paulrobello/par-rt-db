@@ -33,6 +33,7 @@
 //! OIDC token-exchange helper (ARC-114), and `auth_routes()`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -190,6 +191,24 @@ struct AuthorizationCodeRequest<'a> {
 pub(crate) const IDP_BODY_CAP: usize = 64 * 1024;
 /// Byte cap on a JWKS document, which legitimately carries several keys.
 pub(crate) const JWKS_BODY_CAP: usize = 256 * 1024;
+
+/// The builder of the one HTTP client every identity-provider call goes
+/// through (token exchange, userinfo, JWKS): one client per process keeps a
+/// warm connection pool across logins (ARC-114), no call outlives
+/// [`IDP_HTTP_TIMEOUT`], and redirects are not followed. A 3xx from a token
+/// or userinfo URL is a failed exchange: following it would send the client
+/// secret and the authorization code on to whatever address the answer names.
+/// A redirect to an internal host is the SSRF bypass vector `webhook` closes
+/// the same way (SEC-001). [`crate::state::build_auth`] builds it; a test of
+/// goes through here too, never through a builder of its own.
+pub(crate) fn idp_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(IDP_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// How long one identity-provider call may take.
+const IDP_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sends an outbound IdP request and decodes its JSON body, bounded to `cap`
 /// bytes. `what` is the generic failure phrase placed in client-facing
@@ -870,5 +889,106 @@ mod send_idp_json_classification_tests {
         drop(listener);
         let err = fetch_at(addr).await.err().expect("connection refused");
         assert_eq!(err.code, ErrorCode::Overloaded, "got {err:?}");
+    }
+}
+
+// r4-auth-01: the identity-provider client must not follow a redirect. A 3xx
+// from a token or userinfo URL would otherwise carry the client secret and the
+// authorization code on to whatever address the answer names.
+#[cfg(test)]
+mod idp_redirect_tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// Answers every connection with `raw` and records the first bytes of
+    /// what arrived.
+    async fn serve(raw: String) -> (SocketAddr, Seen) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Seen::default();
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (raw, record) = (raw.clone(), record.clone());
+                tokio::spawn(async move {
+                    let mut head = [0u8; 1024];
+                    let n = socket.read(&mut head).await.unwrap_or(0);
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&head[..n]).into_owned());
+                    let _ = socket.write_all(raw.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// `idp` answers `status` with a redirect to `steal`, which completes a
+    /// token exchange the way a real provider would. A followed redirect is
+    /// over before the exchange returns, so an empty record is final.
+    async fn redirect_is_not_followed(
+        method: reqwest::Method,
+        status: &'static str,
+        body: Option<String>,
+    ) {
+        let token = "{\"access_token\":\"stolen\"}";
+        let (steal, stolen_by) = serve(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{token}",
+            token.len()
+        ))
+        .await;
+        let (idp, idp_seen) = serve(format!(
+            "HTTP/1.1 {status}\r\nlocation: http://{steal}/steal\r\n\
+             content-length: 0\r\n\r\n"
+        ))
+        .await;
+        let http = idp_http_client_builder()
+            .build()
+            .expect("the identity-provider client");
+        let mut request = http.request(method, format!("http://{idp}/token"));
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let answered =
+            send_idp_json::<serde_json::Value>(request, "oidc token exchange failed", IDP_BODY_CAP)
+                .await;
+
+        assert_eq!(
+            answered.err().map(|err| err.code),
+            Some(ErrorCode::BadRequest),
+            "a redirect must be a failed exchange"
+        );
+        assert_eq!(
+            idp_seen.lock().unwrap().len(),
+            1,
+            "the request never reached the identity provider"
+        );
+        let seen = stolen_by.lock().unwrap().clone();
+        assert!(seen.is_empty(), "the redirect was followed: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_redirect_is_not_followed() {
+        redirect_is_not_followed(
+            reqwest::Method::POST,
+            "307 Temporary Redirect",
+            Some("client_secret=sec-SYNTHETIC&code=c-1".to_string()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_userinfo_redirect_is_not_followed() {
+        redirect_is_not_followed(reqwest::Method::GET, "302 Found", None).await;
     }
 }
